@@ -49,6 +49,9 @@
 #include "common/utilities/window_icon.h"
 #include "nx/runtime/platform/controls_png.h"
 #include "common/utilities/build_info.h"
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 
 /* the mode of this moment: the frontend resolves it after gamepad_scan and on a change of input_mode, and the renderer
    reads it for the UI's hints. Atomic: the frontend writes it, the frontend and the renderer read it */
@@ -366,6 +369,18 @@ void video_init(const char* title, const char* addons) {
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     SDL_SetHint(SDL_HINT_PEN_MOUSE_EVENTS, "0");
+#ifdef __APPLE__
+    { /* the MoltenVK deployed beside a game's runtime, which SDL's own search does not find, and the system may have no
+         loader (docs/APPLE.md). Elsewhere the system's loader */
+        char* self = snx_executable(NULL), *driver = self ? snx_vulkan_driver(self) : NULL;
+        if (driver && !SDL_GetHint(SDL_HINT_VULKAN_LIBRARY)) {
+            SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, driver);
+            LOG("vulkan: the Vulkan driver at %s\n", driver);
+        }
+        free(self);
+        free(driver);
+    }
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) fatal("SDL could not start its video: %s", SDL_GetError());
     gamepad_scan();
     input_mode_refresh();
@@ -412,7 +427,23 @@ void video_init(const char* title, const char* addons) {
 
 void* backend_vk_loader(void) { return (void*)SDL_Vulkan_GetVkGetInstanceProcAddr(); }
 void* backend_vk_driver(void) {
+#ifdef __APPLE__
+    /* the library the program's folder carries (snx_vulkan_driver), for a run with no window: a game's runtime copy is
+       outside any bundle. It stays loaded for the run, as SDL's does */
+    static void* module;
+    static int looked;
+    if (!looked) {
+        char* self = snx_executable(NULL), *driver = self ? snx_vulkan_driver(self) : NULL;
+        looked = 1;
+        if (driver && (module = dlopen(driver, RTLD_NOW | RTLD_LOCAL)) != NULL)
+            LOG("vulkan: the Vulkan driver at %s\n", driver);
+        free(self);
+        free(driver);
+    }
+    return module ? (void*)dlsym(module, "vkGetInstanceProcAddr") : NULL;
+#else
     return NULL;
+#endif
 }
 const char* const* backend_vk_extensions(u32* n) {
     Uint32 c = 0;
