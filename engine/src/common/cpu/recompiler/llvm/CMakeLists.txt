@@ -23,8 +23,13 @@ endif()
 # module with the module's target machine, the host CPU as for the generated code; the object below is the one the
 # runtime JIT loads (jit_service.c). A CI runner's -march=native library used AVX-512, an illegal instruction on a Ryzen 3000 the
 # first time a module called a helper using it.
-# A Linux cross build's target and sysroot, and the CPU baseline (cmake/cross.cmake)
-set(snx_rtlib_flags ${SNX_TARGET_FLAGS})
+if(APPLE) # the architecture, SDK and oldest system version (cmake/apple.cmake)
+    # Apple's headers fortify an optimized compile on their own, which makes memcpy, memmove and memset macros for the
+    # __*_chk functions: libc.inc's definitions would not parse, and a module links no C library to have those
+    set(snx_rtlib_flags ${SNX_APPLE_FLAGS} -D_FORTIFY_SOURCE=0)
+else() # a Linux cross build's target and sysroot, and the CPU baseline (cmake/cross.cmake)
+    set(snx_rtlib_flags ${SNX_TARGET_FLAGS})
+endif()
 list(APPEND snx_rtlib_flags -O2 -fvisibility=hidden -w -fno-semantic-interposition
     -foptimize-sibling-calls -fno-stack-protector)
 # its own flags, which no target carries (cmake/banned_flags.cmake checks those)
@@ -44,9 +49,15 @@ if(WIN32)
 else()
     list(APPEND snx_rtlib_flags -fPIC)
 endif()
-# The object is the JIT loader's (code_loader.c), which reads ELF. The bitcode below is the AOT modules'
+# The object is the JIT loader's (code_loader.c), which reads ELF: on macOS too, where the triple's object format says
+# so and the code stays Darwin's (ir.c's host_triple). The bitcode below keeps the Mach-O triple of the AOT modules
+set(snx_rtlib_object_flags "")
+set(snx_rtlib_object_base ${snx_rtlib_flags})
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+    set(snx_rtlib_object_flags --target=arm64-apple-macos${CMAKE_OSX_DEPLOYMENT_TARGET}-elf)
+endif()
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rtlib${CMAKE_C_OUTPUT_EXTENSION}"
-    COMMAND "${CMAKE_C_COMPILER}" ${snx_rtlib_flags} -I "${CMAKE_CURRENT_BINARY_DIR}"
+    COMMAND "${CMAKE_C_COMPILER}" ${snx_rtlib_object_base} ${snx_rtlib_object_flags} -I "${CMAKE_CURRENT_BINARY_DIR}"
         -I "${PROJECT_SOURCE_DIR}/src" -c "${CMAKE_CURRENT_SOURCE_DIR}/rtlib.c"
         -o "${CMAKE_CURRENT_BINARY_DIR}/rtlib${CMAKE_C_OUTPUT_EXTENSION}"
     DEPENDS rtlib.c libc.inc ${snx_rtlib_sources} VERBATIM)
@@ -116,6 +127,9 @@ add_library(snx_llvm STATIC ir.c ir_state.c ir_promote.c ir_emit.c ir_profile.c 
     code_loader.c code_loader_coff.c gdb_jit.c jit_service.c jit_cache.c "${PROJECT_SOURCE_DIR}/src/common/cpu/arm/exec.c"
     "${CMAKE_CURRENT_BINARY_DIR}/rtlib_object.c" "${CMAKE_CURRENT_BINARY_DIR}/rtlib_bitcode.c"
     "${CMAKE_CURRENT_BINARY_DIR}/armlib_bitcode.c")
+if(APPLE) # the Mach-O linker, for the game's module as a dylib (link.c)
+    target_sources(snx_llvm PRIVATE link_macho.c)
+endif()
 set_target_properties(snx_llvm PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS ON)
 # The object loader needs no LLVM headers: strict C99 (RFC #142), after the target's -std
 set_source_files_properties(elf_object.c code_loader.c code_loader_coff.c gdb_jit.c PROPERTIES COMPILE_OPTIONS "-std=c99;-pedantic-errors")

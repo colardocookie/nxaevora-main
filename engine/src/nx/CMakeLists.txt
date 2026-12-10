@@ -38,6 +38,11 @@ snx_component(core runtime/main.c runtime/arm.c runtime/loader.c runtime/rtapi.c
               runtime/cheats.c runtime/arceus_clock.c runtime/arceus_graphics.c runtime/discord_presence.c)
 target_link_libraries(snx_core PRIVATE snx_driver snx_lz4 snx_zstd snx_build_info)
 target_link_libraries(snx_core PUBLIC snx_settings_runtime) # the game's .ini's tables (cmake/settings.cmake)
+if(APPLE)
+    # main.c's weak snx_module_static, which no build defines yet: ld64 refuses an undefined symbol, weak or not,
+    # unless told it is resolved at run time
+    target_link_options(snx_core INTERFACE "LINKER:-U,_snx_module_static")
+endif()
 snx_component(kernel hle/hle.c hle/kernel/kernel.c hle/kernel/thread.c hle/kernel/sync.c hle/svc/svc.c hle/svc/svc_mem.c hle/kernel/debug.c
               memory/mem.c memory/own.c hle/kernel/ipc.c)
 # the SVC dispatch, generated from hle/svc/hos.svc

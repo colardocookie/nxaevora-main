@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 the ScarletNX contributors
-# Builds the ScarletNX runtime for Linux or FreeBSD, or for Windows with llvm-mingw (natively, or cross-built). The
+# Builds the ScarletNX runtime for Linux or FreeBSD, for Windows with llvm-mingw (natively, or cross-built), or for
+# macOS on Apple silicon with Xcode's Clang (the macos preset, docs/APPLE.md). The
 # game module (<Game>_code.so or .dll) comes from `scarletnx -r`. The
 # third-party libraries are fetched and built with the runtime, see cmake/dependencies.cmake.
 #

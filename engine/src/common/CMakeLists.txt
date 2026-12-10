@@ -72,6 +72,8 @@ target_compile_options(scarletnx-net PRIVATE -Wall -Wextra -Werror=missing-proto
 target_link_libraries(scarletnx-net PUBLIC Threads::Threads)
 if(WIN32)
     target_link_libraries(scarletnx-net PUBLIC ws2_32 iphlpapi)
+elseif(APPLE) # the system resolver's DNS servers (network/net_iface.c)
+    target_link_libraries(scarletnx-net PUBLIC resolv)
 endif()
 
 # Local wireless for nx's ldn and bsd (network/net_ldn.h): over the LAN, or through an Eden room (network/net_room.h),
