@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright 2026 the NXAevora contributors
+#
+# Build the engine for macOS on Apple silicon (arm64) with Xcode's Clang and run its ctest suite.
+# No game file, key or save is used: the tests need none, and the game is never run on a hosted runner.
+# It runs on pushes to branches named macos/... and by hand. Every step's output is kept as an artifact.
+name: Build NXAevora (macOS arm64)
+
+on:
+  push:
+    branches: ['macos/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS arm64 build and test
+    runs-on: macos-15
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Homebrew's LLVM carries every code generator and its llvm-config (docs: SNX_LLVM_CONFIG).
+      - name: Install the toolchain
+        run: |
+          set -uo pipefail
+          brew update > /dev/null || true
+          for formula in llvm ninja pkgconf glslang spirv-tools molten-vk vulkan-loader vulkan-headers patchutils nasm; do
+            brew list "$formula" > /dev/null 2>&1 || brew install "$formula" || echo "::warning::brew install $formula failed"
+          done
+
+      - name: Show the toolchain
+        run: |
+          set -uo pipefail
+          mkdir -p ci-logs
+          {
+            uname -a
+            sw_vers
+            sysctl -n machdep.cpu.brand_string hw.pagesize hw.memsize
+            xcodebuild -version
+            clang --version
+            "$(brew --prefix llvm)/bin/llvm-config" --version
+            cmake --version
+            ninja --version
+          } 2>&1 | tee ci-logs/toolchain.txt
+
+      # Source archives that CPM downloads, each checked by SHA-256. A miss only means a download.
+      - name: Cache the CPM sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: engine/.cache/cpm
+          key: cpm-macos-${{ hashFiles('engine/cmake/dependencies.cmake') }}
+
+      # The FFmpeg and OpenSSL builds, reused between runs of one branch (cmake/deps_cache.cmake checks its own inputs).
+      - name: Cache the FFmpeg and OpenSSL builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: engine/.cache/deps
+          key: deps-macos-${{ hashFiles('engine/cmake/dependencies.cmake', 'engine/cmake/ffmpeg*', 'engine/cmake/openssl.cmake', 'engine/cmake/apple.cmake') }}-${{ github.run_id }}
+          restore-keys: deps-macos-${{ hashFiles('engine/cmake/dependencies.cmake', 'engine/cmake/ffmpeg*', 'engine/cmake/openssl.cmake', 'engine/cmake/apple.cmake') }}-
+
+      # SNX_DEPLOY=OFF: CI has no recompiled game to copy the runtime to.
+      - name: Configure
+        id: configure
+        run: |
+          set -uo pipefail
+          export SNX_DEPS_CACHE="$PWD/.cache/deps"
+          cmake --preset macos \
+            -DSNX_LLVM_CONFIG="$(brew --prefix llvm)/bin/llvm-config" \
+            -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON \
+            -DSNX_DEPLOY=OFF 2>&1 | tee ci-logs/configure.txt
+          exit "${PIPESTATUS[0]}"
+
+      # -k 0 keeps going after an error, so one run lists every file that fails.
+      - name: Build
+        id: build
+        if: steps.configure.outcome == 'success'
+        run: |
+          set -uo pipefail
+          export SNX_DEPS_CACHE="$PWD/.cache/deps"
+          cmake --build --preset macos --parallel "$(sysctl -n hw.ncpu)" -- -k 0 2>&1 | tee ci-logs/build.txt
+          exit "${PIPESTATUS[0]}"
+
+      - name: List the errors
+        if: always()
+        run: |
+          set -uo pipefail
+          mkdir -p ci-logs
+          touch ci-logs/build.txt ci-logs/configure.txt
+          {
+            echo "configure: ${{ steps.configure.outcome }}, build: ${{ steps.build.outcome }}"
+            echo "--- CMake errors"
+            grep -n -A6 "CMake Error" ci-logs/configure.txt | head -120
+            echo "--- failed build steps: $(grep -c '^FAILED: ' ci-logs/build.txt)"
+            grep '^FAILED: ' ci-logs/build.txt | head -200
+            echo "--- compiler and linker errors, each kind once with its count"
+            grep -E "(error|fatal error):|Undefined symbols|ld: |clang(\+\+)?: error" ci-logs/build.txt \
+              | sed -E 's/^.*\/engine\///' | sort | uniq -c | sort -rn | head -400
+          } > ci-logs/errors.txt 2>&1
+          head -c 60000 ci-logs/errors.txt
+          {
+            echo '```'
+            head -c 60000 ci-logs/errors.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run ctest
+        id: ctest
+        if: steps.build.outcome == 'success'
+        run: |
+          set -uo pipefail
+          export HOME="$RUNNER_TEMP/snx-home"
+          mkdir -p "$HOME"
+          ctest --test-dir build/macos --output-on-failure --no-tests=error --timeout 900 --parallel 3 2>&1 \
+            | tee ci-logs/ctest.txt
+          status="${PIPESTATUS[0]}"
+          grep -E "tests passed|tests failed|\*\*\*Failed|\(Failed\)|Timeout|Not Run" ci-logs/ctest.txt | head -200 \
+            > ci-logs/ctest-summary.txt
+          {
+            echo '```'
+            cat ci-logs/ctest-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      # The programs the build made, with what each is (a Mach-O arm64 file) and what it links.
+      - name: Collect the programs
+        if: always() && steps.configure.outcome == 'success'
+        run: |
+          set -uo pipefail
+          mkdir -p ci-out
+          find build/macos -maxdepth 2 -type f -perm +111 ! -name '*.sh' ! -name '*.py' ! -name '*.cmake' \
+            ! -path '*/CMakeFiles/*' ! -path '*/_deps/*' 2> /dev/null | head -400 > ci-logs/programs.txt
+          while read -r program; do
+            case "$(basename "$program")" in
+              snx-test-*|test_*|*_test) continue ;;
+            esac
+            if file "$program" | grep -q 'Mach-O'; then
+              { file "$program"; otool -L "$program"; codesign -dv "$program" 2>&1; echo; } >> ci-logs/programs-info.txt
+              cp "$program" ci-out/ 2> /dev/null || true
+            fi
+          done < ci-logs/programs.txt
+          find build/macos -maxdepth 3 -name '*.dylib' ! -path '*/_deps/*' -exec cp {} ci-out/ \; 2> /dev/null || true
+          ls -la ci-out | head -100
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            engine/ci-logs
+            engine/build/macos/Testing/Temporary/LastTest*.log
+            engine/build/macos/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload the programs
+        if: always() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nxaevora-macos-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: engine/ci-out
+          if-no-files-found: ignore
+          retention-days: 7
