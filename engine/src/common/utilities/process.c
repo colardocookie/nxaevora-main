@@ -178,7 +178,7 @@ static int run_stage(const char* const* argv, const char* cwd, const char* stage
         tty = 1;
     }
     /* The stage leads a process group of its own, which the parent alone makes, and the child waits on this pipe for
-       it before going on: both sides making the same group at once had one refused with EPERM, the
+       it before going on: both sides making the same group at once had macOS refuse one of them with EPERM, the
        group not made yet as the loser saw it. The child reads the parent's errno, 0 when the group is made */
     if (pipe(group) || fcntl(group[0], F_SETFD, FD_CLOEXEC) || fcntl(group[1], F_SETFD, FD_CLOEXEC)) goto setup_failed;
     fflush(NULL);

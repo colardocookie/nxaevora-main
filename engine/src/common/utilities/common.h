@@ -91,6 +91,15 @@ int snx_link_file(const char* src, const char* dst);
 /* link a symbolic link to target, which it names as given: nonzero when it cannot be made (on Windows, without the
    right to make one: developer mode or an administrator) */
 int snx_symlink(const char* target, const char* link);
+#ifdef __APPLE__
+/* the Vulkan driver a program's own folders carry, for SDL to load instead of the system's loader: the MoltenVK beside
+   it (a game's runtime copy) or the app bundle's Frameworks. NULL when its folders have none (the system's loader) */
+char* snx_vulkan_driver(const char* program);
+/* put the Vulkan driver program carries in folder, beside the program a game runs there: its copy of the runtime is
+   outside the app's bundle, where neither SDL's search nor a system's loader reaches the library. 0, or 1 with the
+   reason said. Nothing to do, and 0, where the program carries none */
+int snx_deploy_vulkan_driver(const char* program, const char* folder);
+#endif
 int snx_path_within(const char* path, const char* parent);
 int snx_replace(const char* src, const char* dst);
 int snx_list_dir(const char* path, char*** names, size_t* count);
@@ -112,7 +121,7 @@ char* snx_temp_dir(const char* parent);
 char* snx_temp_root(void);
 char* snx_user_data_dir(void);
 /* Systems that follow the XDG Base Directory spec, where settings, state and caches have folders of their own */
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__APPLE__)
 #define SNX_XDG 1
 #endif
 enum { SNX_USER_DATA, SNX_USER_CONFIG, SNX_USER_STATE, SNX_USER_CACHE };
@@ -221,13 +230,14 @@ size_t snx_vm_page_size(void);
    asking: the player's abort sets this, and the long loops (the recompiler's units) end early once it is set */
 void snx_abort_request(int on);
 int snx_abort_requested(void);
-/* the memory this process is charged for now, in bytes: its resident set on Linux and FreeBSD, its working set on
-   Windows; 0 where the system does not tell */
+/* the memory this process is charged for now, in bytes: its footprint on macOS, its resident set on Linux and FreeBSD,
+   its working set on Windows; 0 where the system does not tell */
 SnxU64 snx_footprint(void);
 /* the processor time this process has used, every thread's together, in ns; 0 where the system does not tell */
 SnxU64 snx_process_cpu_ns(void);
 /* the memory the system can still give this process, in bytes, into *bytes: the memory available on Linux
-   (MemAvailable) and on Windows (available physical memory); whether the system told it */
+   (MemAvailable), on macOS (free, inactive and purgeable pages) and on Windows (available physical memory); whether
+   the system told it */
 int snx_memory_available(SnxU64* bytes);
 void* snx_vm_reserve(size_t size); /* NULL when the system refuses */
 int snx_vm_protect(void* p, size_t size, int access);

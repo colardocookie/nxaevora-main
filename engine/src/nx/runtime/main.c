@@ -61,6 +61,8 @@
 /* The old user data folder, named without the account's path in the log */
 #ifdef _WIN32
 #define SNX_OLD_USER_FOLDER_TEXT "the old user data folder (%APPDATA%\\scarletnx)"
+#elif defined(__APPLE__)
+#define SNX_OLD_USER_FOLDER_TEXT "the old user data folder (~/Library/Application Support/scarletnx)"
 #else
 #define SNX_OLD_USER_FOLDER_TEXT "the old user data folder ($XDG_DATA_HOME/scarletnx or ~/.local/share/scarletnx)"
 #endif
