@@ -51,6 +51,33 @@
 #include "common/utilities/build_info.h"
 #ifdef __APPLE__
 #include <dlfcn.h>
+/* The Vulkan library for SDL and a run with no window, in this order: SDL_VULKAN_LIBRARY, the loader when
+   VK_DRIVER_FILES or VK_ICD_FILENAMES names a driver (KosmicKrisp), the MoltenVK beside the program, Homebrew's or
+   /usr/local's loader. SDL always gets a name: with none it first looks up vkGetInstanceProcAddr in the process,
+   where volk has a variable of that name */
+static char* apple_vulkan_library(void) {
+    static const char* const loaders[] = {"/opt/homebrew/lib/libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib"};
+    const size_t count = sizeof loaders / sizeof *loaders;
+    const char* named = getenv("SDL_VULKAN_LIBRARY");
+    char *self, *driver;
+    if (named && named[0]) return snx_strdup(named);
+    const char* var = "VK_DRIVER_FILES";
+    named = getenv(var);
+    if (!named || !named[0]) named = getenv(var = "VK_ICD_FILENAMES");
+    if (named && named[0]) {
+        for (size_t i = 0; i < count; i++)
+            if (snx_is_file(loaders[i])) return snx_strdup(loaders[i]);
+        WARN("vulkan: %s names a driver, but no Vulkan loader is in /opt/homebrew/lib or /usr/local/lib "
+             "(SDL_VULKAN_LIBRARY can name one): the MoltenVK beside the program runs, if there is one\n", var);
+    }
+    self = snx_executable(NULL);
+    driver = self ? snx_vulkan_driver(self) : NULL;
+    free(self);
+    if (driver) return driver;
+    for (size_t i = 0; i < count; i++)
+        if (snx_is_file(loaders[i])) return snx_strdup(loaders[i]);
+    return NULL;
+}
 #endif
 
 /* the mode of this moment: the frontend resolves it after gamepad_scan and on a change of input_mode, and the renderer
@@ -370,15 +397,11 @@ void video_init(const char* title, const char* addons) {
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     SDL_SetHint(SDL_HINT_PEN_MOUSE_EVENTS, "0");
 #ifdef __APPLE__
-    { /* the MoltenVK deployed beside a game's runtime, which SDL's own search does not find, and the system may have no
-         loader (docs/APPLE.md). Elsewhere the system's loader */
-        char* self = snx_executable(NULL), *driver = self ? snx_vulkan_driver(self) : NULL;
-        if (driver && !SDL_GetHint(SDL_HINT_VULKAN_LIBRARY)) {
-            SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, driver);
-            LOG("vulkan: the Vulkan driver at %s\n", driver);
-        }
-        free(self);
-        free(driver);
+    { /* the library apple_vulkan_library picks, which SDL's own search may not find */
+        char* library = apple_vulkan_library();
+        if (library && !SDL_GetHint(SDL_HINT_VULKAN_LIBRARY) && SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, library))
+            LOG("vulkan: the Vulkan library at %s\n", library);
+        free(library);
     }
 #endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) fatal("SDL could not start its video: %s", SDL_GetError());
@@ -428,17 +451,16 @@ void video_init(const char* title, const char* addons) {
 void* backend_vk_loader(void) { return (void*)SDL_Vulkan_GetVkGetInstanceProcAddr(); }
 void* backend_vk_driver(void) {
 #ifdef __APPLE__
-    /* the library the program's folder carries (snx_vulkan_driver), for a run with no window: a game's runtime copy is
-       outside any bundle. It stays loaded for the run, as SDL's does */
+    /* the library apple_vulkan_library picks, for a run with no window: volk's own search misses Homebrew's loader.
+       It stays loaded for the run, as SDL's does */
     static void* module;
     static int looked;
     if (!looked) {
-        char* self = snx_executable(NULL), *driver = self ? snx_vulkan_driver(self) : NULL;
+        char* library = apple_vulkan_library();
         looked = 1;
-        if (driver && (module = dlopen(driver, RTLD_NOW | RTLD_LOCAL)) != NULL)
-            LOG("vulkan: the Vulkan driver at %s\n", driver);
-        free(self);
-        free(driver);
+        if (library && (module = dlopen(library, RTLD_NOW | RTLD_LOCAL)) != NULL)
+            LOG("vulkan: the Vulkan library at %s\n", library);
+        free(library);
     }
     return module ? (void*)dlsym(module, "vkGetInstanceProcAddr") : NULL;
 #else
