@@ -73,6 +73,11 @@ int mem_map(u64 addr, u64 size, u32 state, u32 perm) {
 u64 mem_total(void) { return 0; }
 u64 used_memory(void) { return 0; }
 void plat_exit_now(int code) { exit(code); }
+/* thread.c's progress lines at a process's end (common/utilities/progress.c), which this test does not link */
+void snx_progress_done(const char* stage) { (void)stage; }
+void snx_progress_game_error(const char* message, int code, int game_code) {
+    (void)message, (void)code, (void)game_code;
+}
 /* a guest thread's host thread, never run here: the stack it was asked with; thread_fails makes the system refuse
    it, as one out of room does */
 static size_t started_stack;

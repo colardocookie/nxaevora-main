@@ -8,6 +8,8 @@
    new channel's render enable override starts at USE_RENDER_ENABLE, as Eden's does.
    Each mark is a ClearBuffers value the stand-in renderer records; the platform's locks are pthreads */
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/nvn/diag/nvn_measure.h"
+#include "nx/gpu/nvn/diag/nvn_trace.h"
 #include "nx/gpu/maxwell/engines_int.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/renderer.h"
@@ -61,6 +63,10 @@ void mem_query(u64 addr, MemBlock* out) {
     (void)addr;
 }
 u64 guest_ns(void) { return 0; }
+/* gpu.c's NVN diagnostics (nvn_measure.c, nvn_trace.c), which this test does not link: off */
+void nvn_measure_old_guest(uint64_t ns) { (void)ns; }
+void nvn_measure_old_gpu(uint64_t ns) { (void)ns; }
+int nvn_trace_active(void) { return 0; }
 /* save states' function names, which nothing here takes */
 const char* state_fn_name(StateFnPtr fn) {
     (void)fn;

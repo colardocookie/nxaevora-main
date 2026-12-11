@@ -96,6 +96,8 @@ jobs:
       - name: List the errors
         if: always()
         run: |
+          # GitHub runs bash -eo pipefail, and set -uo keeps -e: a grep that finds nothing would end the step early
+          set +e
           set -uo pipefail
           mkdir -p ci-logs
           touch ci-logs/build.txt ci-logs/configure.txt
@@ -120,6 +122,8 @@ jobs:
         id: ctest
         if: steps.build.outcome == 'success'
         run: |
+          # GitHub runs bash -eo pipefail, and set -uo keeps -e: a grep that finds nothing would end the step early
+          set +e
           set -uo pipefail
           export HOME="$RUNNER_TEMP/snx-home"
           mkdir -p "$HOME"
