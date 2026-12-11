@@ -11,12 +11,16 @@ The commands are the ones of the CI job `macOS arm64 build and test` in
 
 Read this first.
 
-- The build and its tests pass on Apple silicon. The CI job builds the engine on GitHub's `macos-15` runner (a virtual
-  M1, macOS 15.8, Xcode 16.4, so its GPU results are not those of a real Mac) and runs the ctest suite there. On 2026-12-11, 329 of 329 tests passed. Nine of them were
-  skips, among them `memory_alias`, `memory_alias_copies` and `memory_own`, which skip on a host without 4 KiB pages.
-  So the suite does not test guest memory on a Mac's own 16 KiB pages. The end-to-end smoke (a recompiled program run
-  with Vulkan) runs only in a build with `-DSNX_TEST_VULKAN=ON`. One test, `aot_variants`, is turned off on macOS
-  because it links an ELF unit into a Mach-O module.
+- The build and its tests pass on Apple silicon. The CI job builds the engine on GitHub's `macos-15` runner (a
+  virtual M1, macOS 15.8, Xcode 16.4, so its GPU results are not those of a real Mac) and runs the ctest suite there.
+  On 2026-12-11, 329 of 329 tests passed. Nine of them were skips, among them `memory_alias`, `memory_alias_copies`
+  and `memory_own`, which skip on a host without 4 KiB pages. So the suite does not test guest memory on a Mac's own
+  16 KiB pages. The end-to-end smoke (a recompiled program run with Vulkan) runs only in a build with
+  `-DSNX_TEST_VULKAN=ON`. One test, `aot_variants`, is turned off on macOS because it links an ELF unit into a Mach-O
+  module.
+- On a real Mac (an M4 with macOS 27.2.1) the same build passes too, except `unit_cache`, which fails on a disk with
+  less than a tenth free (see [the unit cache's disk rule](#the-unit-caches-disk-rule)). The five Vulkan tests pass
+  4 of 5 on MoltenVK and 5 of 5 on KosmicKrisp (see [step 6](#6-choose-the-vulkan-driver)).
 - No game has run on a Mac with this code yet. The CI never runs a game, because it has no game files. Nobody on the
   project has run a game on a Mac yet.
 - The engine this code comes from (ScarletNX) had a macOS port, which this project removed on 2026-11-20 and restored
@@ -31,25 +35,29 @@ Read this first.
 - Xcode, or the Xcode Command Line Tools (`xcode-select --install`). The build uses Xcode's Clang (AppleClang).
 - [Homebrew](https://brew.sh/), in its Apple silicon prefix `/opt/homebrew`.
 - CMake 3.25 or later. The CI runner has CMake preinstalled. On your Mac, install it with Homebrew (see step 1).
-- Free disk space for the build folder and the cached FFmpeg and OpenSSL builds. This is not measured yet. Expect
-  several GB.
+- Free disk space. The build folder took about 1 GB on an M4. The game's dump, its recompiled folder and the caches
+  come on top, and the unit cache wants a tenth of the disk free (see
+  [the unit cache's disk rule](#the-unit-caches-disk-rule)).
 - A path without spaces for the clone. The FFmpeg build fails when a path has a space.
 
 ## 1. Install the packages
 
-Install the formulas of the CI job, and also `cmake` and `git`:
+Install the formulas of the CI job, and also `cmake` and `git`. On macOS 26 or later also install `mesa`, which has
+KosmicKrisp, the Vulkan driver this guide recommends there (step 6):
 
 ```sh
 brew update
 brew install cmake git llvm ninja pkgconf glslang spirv-tools molten-vk vulkan-loader vulkan-headers patchutils nasm
+brew install mesa   # macOS 26 or later
 ```
 
 - `llvm` is Homebrew's LLVM. The recompiler links its libraries, and the build finds it through `llvm-config` (step 3).
   The compiler stays Xcode's Clang.
-- `molten-vk` is MoltenVK, the Vulkan driver that runs on Metal. The engine needs a Vulkan 1.3 device and finds no
-  usable GPU without one. A MoltenVK that reports Vulkan 1.3 should be enough. This is expected, not measured: the
-  Vulkan version that Homebrew's MoltenVK reports on a Mac has not been read from a run yet.
-- `vulkan-loader` and `vulkan-headers` are the Vulkan loader and headers.
+- `molten-vk` is MoltenVK, a Vulkan driver that runs on Metal. Homebrew's MoltenVK 1.4.2 reports Vulkan 1.3.357 on
+  an M4, which meets the engine's need for a Vulkan 1.3 device.
+- `mesa` is Mesa, whose KosmicKrisp is another Vulkan driver on Metal. Homebrew's mesa 26.3.2 reports Vulkan 1.4.363 on
+  an M4. It needs macOS 26 or later and Apple silicon.
+- `vulkan-loader` and `vulkan-headers` are the Vulkan loader and headers. KosmicKrisp runs through the loader.
 
 ## 2. Get the source
 
@@ -100,22 +108,40 @@ build/macos/nxaevora-engine --help
 ctest --test-dir build/macos --output-on-failure --no-tests=error --timeout 900 --parallel 3
 ```
 
-The Vulkan tests (with `-DSNX_TEST_VULKAN=ON`) need MoltenVK beside each test program. The CI copies
+The Vulkan tests (with `-DSNX_TEST_VULKAN=ON`) need a Vulkan driver. The CI copies
 `$(brew --prefix molten-vk)/lib/libMoltenVK.dylib` next to `nxaevora-engine`, `snx-test-vulkan` and
-`snx-test-astc-vulkan` before it runs them.
+`snx-test-astc-vulkan` before it runs them. To run them on KosmicKrisp, set `VK_DRIVER_FILES` as in step 6.
 
-## 6. Put MoltenVK beside the program
+## 6. Choose the Vulkan driver
 
-On macOS the engine looks for the Vulkan driver in this order (`snx_vulkan_driver` in
-`src/common/utilities/common.c`):
+A Mac has two Vulkan drivers that run on Metal. Both were measured on an M4 with macOS 27.2.1, with the same five
+Vulkan tests:
 
-1. `libMoltenVK.dylib` in the program's own folder.
-2. `../Frameworks/libMoltenVK.dylib` from the program's folder, which is where an app bundle would carry it.
-3. If it finds neither, the system's Vulkan loader (Homebrew's `vulkan-loader` with its `molten-vk`).
+| Driver | Device line | Samplers per shader stage (ordinary sets) | The five Vulkan tests |
+| --- | --- | --- | --- |
+| MoltenVK 1.4.2 (Homebrew `molten-vk`) | Apple M4, Vulkan 1.3.357 | 16 | 4 of 5: an atomic operation on a 3D storage image is not applied |
+| KosmicKrisp (Homebrew `mesa` 26.3.2) | Apple M4, Vulkan 1.4.363 | 1048576 | 5 of 5 |
 
-Before SDL starts, the engine gives SDL the driver it found (`SDL_HINT_VULKAN_LIBRARY`, unless that hint is set
-already). Without a window it loads the driver itself. Put the driver beside the program, so that the engine uses one
-known copy:
+**On macOS 26 or later, use KosmicKrisp.** It passes every Vulkan test, and its limits hold the engine's descriptor
+layout as it is. MoltenVK has 16 samplers per shader stage in ordinary descriptor sets, fewer than the engine's layout
+wants (the engine says so in a log line), and it does not apply atomic operations on 3D storage images. None of the 258
+programs in the project's shader corpus uses such an atomic, so the second limit is not known to matter for a game.
+The original project also reports a GPU lockup on MoltenVK that it did not see on KosmicKrisp. On a Mac older than
+macOS 26, MoltenVK is the only choice.
+
+KosmicKrisp is still experimental. The original project reports that on it transform feedback is not captured, a
+custom border colour becomes black or white, and wireframe draws are solid. Which driver is faster depends on the
+scene.
+
+**KosmicKrisp.** Name its driver file in `VK_DRIVER_FILES`:
+
+```sh
+export VK_DRIVER_FILES=/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
+build/macos/nxaevora-engine ...
+```
+
+**MoltenVK.** Leave `VK_DRIVER_FILES` unset, and put MoltenVK beside the program, so that the engine uses one known
+copy:
 
 ```sh
 cp "$(brew --prefix molten-vk)/lib/libMoltenVK.dylib" build/macos/
@@ -124,11 +150,26 @@ cp "$(brew --prefix molten-vk)/lib/libMoltenVK.dylib" build/macos/
 Use only one MoltenVK in a process. The original project saw a crash when SDL loaded one copy of MoltenVK and the
 Vulkan loader took another copy from Homebrew's driver folder.
 
+**How the engine picks the Vulkan library.** With a window and without one, in this order:
+
+1. The library that `SDL_VULKAN_LIBRARY` names.
+2. When `VK_DRIVER_FILES` or `VK_ICD_FILENAMES` names a driver: the Vulkan loader, `/opt/homebrew/lib/libvulkan.1.dylib`
+   or `/usr/local/lib/libvulkan.1.dylib`, which then runs the driver they name. If neither loader is there, the log says
+   so in one warning, and the next step applies.
+3. `libMoltenVK.dylib` beside the program, or in `../Frameworks` from the program's folder (`snx_vulkan_driver` in
+   `src/common/utilities/common.c`).
+4. The Vulkan loader in `/opt/homebrew/lib` or `/usr/local/lib`, with the drivers it finds itself.
+
+The log line `vulkan: the Vulkan library at <path>` names the library the engine applied. The device line after it
+names the device and its Vulkan version, which tells the two drivers apart (1.3.357 for MoltenVK, 1.4.363 for
+KosmicKrisp in the table above).
+
 **A game's copy of the runtime.** When the engine recompiles a game, it copies itself into the game's folder (see
-step 8). On macOS it also puts the Vulkan driver it carries next to that copy (`snx_deploy_vulkan_driver`). It makes a
+step 8). On macOS it also puts the MoltenVK it carries next to that copy (`snx_deploy_vulkan_driver`). It makes a
 link to its own copy where the disk allows one, else a copy. If the engine itself has no `libMoltenVK.dylib` beside
-it, the game's folder gets none, and the game uses the system's loader. A copy that fails is written to the output,
-and it does not stop the run. A game folder that lost its driver gets it again from the engine.
+it, the game's folder gets none. A copy that fails is written to the output, and it does not stop the run. A game
+folder that lost its driver gets it again from the engine. `VK_DRIVER_FILES` still picks KosmicKrisp for a game whose
+folder holds MoltenVK, because the environment comes first.
 
 ## 7. The data folder
 
@@ -146,6 +187,15 @@ The macOS build does not use the XDG folders (`~/.config`, `~/.local/state`, `~/
 `app.ini` can move the state and cache folders. A `.nxaevora` folder beside the program takes the place of the user's
 data folder (a portable install). `--data DIR` names another data folder. The engine also recognizes an older
 version's folder, `~/Library/Application Support/scarletnx`.
+
+### The unit cache's disk rule
+
+The unit cache keeps the game's compiled code units on disk, so that the next run does not compile them again. It
+always leaves a tenth of its disk free (`room` in `src/nx/loader/unit_cache.c`). When a unit would cut into that tenth,
+the cache first removes its oldest units. If that does not make room, the unit is not cached, and the log says once
+`unit cache: ... GB free on ..., under the ... GB (a tenth of ... GB) it leaves free: units without room are not
+cached`. The game still runs, but those units are compiled again in each run. The test `unit_cache` fails on such a
+disk for the same reason. Keep more than a tenth of the disk free, for example more than 50 GB on a 500 GB disk.
 
 ## 8. Recompile and start a game
 
@@ -183,7 +233,11 @@ questions (language, folders, first user). `--no-setup` skips them.
 - **MoltenVK lacks some Vulkan features** that the renderer uses when a driver has them: geometry shaders, transform
   feedback, conditional rendering and video decode. The engine runs without them, but scenes that use them can draw
   wrong or run slowly. The original project measured one cutscene at about 2 frames a second on MoltenVK, because
-  MoltenVK has no conditional rendering.
+  MoltenVK has no conditional rendering. Use KosmicKrisp where the Mac can (step 6).
+- **No video decode on the GPU with MoltenVK.** It has no H.264 decode queue (measured on the M4), so FFmpeg decodes
+  the game's movies on the CPU. KosmicKrisp's decode queue was not checked.
+- **No automatic driver choice.** The engine does not pick KosmicKrisp by itself. Name it with `VK_DRIVER_FILES`
+  (step 6).
 - **Not tested with a game.** See [State](#state).
 
 ## Clean build
