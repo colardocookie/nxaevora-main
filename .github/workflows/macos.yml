@@ -24,6 +24,9 @@ jobs:
     name: macOS arm64 build and test
     runs-on: macos-15
     timeout-minutes: 120
+    env:
+      # the tests SNX_TEST_VULKAN adds, run apart from the rest (tests/architecture.cmake, src/nx/CMakeLists.txt)
+      SNX_VULKAN_TESTS: '^(nx_runtime_homebrew|nx_runtime_homebrew_64k_pages|nx_runtime_arm32|vulkan_headless|vulkan_headless_vic_validation|astc_vulkan|astc_vulkan_pieces)$'
     defaults:
       run:
         shell: bash
@@ -81,6 +84,7 @@ jobs:
           cmake --preset macos \
             -DSNX_LLVM_CONFIG="$(brew --prefix llvm)/bin/llvm-config" \
             -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON \
+            -DSNX_TEST_VULKAN=ON \
             -DSNX_DEPLOY=OFF 2>&1 | tee ci-logs/configure.txt
           exit "${PIPESTATUS[0]}"
 
@@ -117,6 +121,24 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Homebrew's MoltenVK beside each program the Vulkan tests start, under the name the runtime's Apple search opens
+      # with no window (common.c's snx_vulkan_driver, device.c). No DYLD variable: ctest starts the smoke through
+      # Python, and the system's Python drops those. A game's copy of the runtime gets it from the deploy (recompile.c).
+      - name: Put MoltenVK beside the programs
+        if: steps.build.outcome == 'success'
+        run: |
+          set +e -uo pipefail # the runner starts bash with -e: a grep that finds nothing must not end the step
+          lib="$(brew --prefix molten-vk)/lib/libMoltenVK.dylib"
+          {
+            ls -la "$lib"
+            for program in nxaevora-engine snx-test-vulkan snx-test-astc-vulkan; do
+              find build/macos -name "$program" -type f -perm +111 ! -path '*/CMakeFiles/*' | while read -r path; do
+                cp "$lib" "$(dirname "$path")/libMoltenVK.dylib" && echo "MoltenVK beside $path"
+              done
+            done
+          } 2>&1 | tee ci-logs/moltenvk.txt
+
+      # The suite without the SNX_TEST_VULKAN tests, which must pass, then those alone (the next step)
       - name: Run ctest
         id: ctest
         if: steps.build.outcome == 'success'
@@ -124,14 +146,52 @@ jobs:
           set +e -uo pipefail # the runner starts bash with -e: a grep that finds nothing must not end the step
           export HOME="$RUNNER_TEMP/snx-home"
           mkdir -p "$HOME"
-          ctest --test-dir build/macos --output-on-failure --no-tests=error --timeout 900 --parallel 3 2>&1 \
-            | tee ci-logs/ctest.txt
+          ctest --test-dir build/macos --output-on-failure --no-tests=error --timeout 900 --parallel 3 \
+            -E "$SNX_VULKAN_TESTS" 2>&1 | tee ci-logs/ctest.txt
           status="${PIPESTATUS[0]}"
           grep -E "tests passed|tests failed|\*\*\*Failed|\(Failed\)|Timeout|Not Run" ci-logs/ctest.txt | head -200 \
             > ci-logs/ctest-summary.txt
           {
             echo '```'
             cat ci-logs/ctest-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      # Guest code on Apple silicon: a recompiled program run on 16 KiB pages (and as on 64 KiB), MoltenVK on the runner's
+      # virtual GPU. Its result is read, not required. The smoke's "[game] NX runtime smoke" line says the guest code
+      # ran, whatever Vulkan did: a passed smoke required it, a failed one keeps its logs in its failure folder.
+      - name: Run the Vulkan tests
+        id: ctest_vulkan
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set +e -uo pipefail # the runner starts bash with -e: a grep that finds nothing must not end the step
+          export HOME="$RUNNER_TEMP/snx-home"
+          mkdir -p "$HOME"
+          ctest --test-dir build/macos --output-on-failure --no-tests=error --timeout 900 --parallel 1 \
+            -R "$SNX_VULKAN_TESTS" 2>&1 | tee ci-logs/ctest-vulkan.txt
+          status="${PIPESTATUS[0]}"
+          {
+            for test in nx_runtime_homebrew nx_runtime_homebrew_64k_pages; do
+              case "$test" in
+                nx_runtime_homebrew) folder=build/macos/nx-smoke-failures ;;
+                *) folder=build/macos/nx-smoke-64k-failures ;;
+              esac
+              if grep -Eq "Test +#[0-9]+: $test \.+ +Passed" ci-logs/ctest-vulkan.txt; then
+                echo "$test: '[game] NX runtime smoke' found (the test passed, which requires the line)"
+              elif grep -rqF '[game] NX runtime smoke' "$folder" 2> /dev/null; then
+                echo "$test: '[game] NX runtime smoke' found in $folder (the test failed after the guest code ran)"
+              else
+                echo "$test: '[game] NX runtime smoke' not found (the test failed before, or kept no logs)"
+              fi
+            done
+          } | tee ci-logs/smoke-marker.txt
+          {
+            echo '```'
+            grep -E "tests passed|tests failed|\*\*\*Failed|\(Failed\)|Timeout|Not Run|Passed" ci-logs/ctest-vulkan.txt \
+              | head -60
+            cat ci-logs/smoke-marker.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
@@ -165,6 +225,9 @@ jobs:
             engine/ci-logs
             engine/build/macos/Testing/Temporary/LastTest*.log
             engine/build/macos/CMakeFiles/CMakeConfigureLog.yaml
+            engine/build/macos/nx-smoke-failures
+            engine/build/macos/nx-smoke-64k-failures
+            engine/build/macos/nx-arm32-failures
           if-no-files-found: ignore
           retention-days: 7
 
