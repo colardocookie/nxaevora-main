@@ -4,6 +4,7 @@
 # Build the engine for macOS on Apple silicon (arm64) with Xcode's Clang and run its ctest suite.
 # No game file, key or save is used: the tests need none, and the game is never run on a hosted runner.
 # It runs on pushes to branches named macos/... and by hand. Every step's output is kept as an artifact.
+# Each step turns bash's -e off and ends with the status it means, so its lists are written whatever a grep finds.
 name: Build NXAevora (macOS arm64)
 
 on:
@@ -35,7 +36,7 @@ jobs:
       # Homebrew's LLVM carries every code generator and its llvm-config (docs: SNX_LLVM_CONFIG).
       - name: Install the toolchain
         run: |
-          set -uo pipefail
+          set +e -uo pipefail # the runner starts bash with -e: a grep that finds nothing must not end the step
           brew update > /dev/null || true
           for formula in llvm ninja pkgconf glslang spirv-tools molten-vk vulkan-loader vulkan-headers patchutils nasm; do
             brew list "$formula" > /dev/null 2>&1 || brew install "$formula" || echo "::warning::brew install $formula failed"
@@ -43,7 +44,7 @@ jobs:
 
       - name: Show the toolchain
         run: |
-          set -uo pipefail
+          set +e -uo pipefail # the runner starts bash with -e: a grep that finds nothing must not end the step
           mkdir -p ci-logs
           {
             uname -a
@@ -75,7 +76,7 @@ jobs:
       - name: Configure
         id: configure
         run: |
-          set -uo pipefail
+          set +e -uo pipefail # the runner starts bash with -e: a grep that finds nothing must not end the step
           export SNX_DEPS_CACHE="$PWD/.cache/deps"
           cmake --preset macos \
             -DSNX_LLVM_CONFIG="$(brew --prefix llvm)/bin/llvm-config" \
@@ -88,7 +89,7 @@ jobs:
         id: build
         if: steps.configure.outcome == 'success'
         run: |
-          set -uo pipefail
+          set +e -uo pipefail # the runner starts bash with -e: a grep that finds nothing must not end the step
           export SNX_DEPS_CACHE="$PWD/.cache/deps"
           cmake --build --preset macos --parallel "$(sysctl -n hw.ncpu)" -- -k 0 2>&1 | tee ci-logs/build.txt
           exit "${PIPESTATUS[0]}"
@@ -96,9 +97,7 @@ jobs:
       - name: List the errors
         if: always()
         run: |
-          # GitHub runs bash -eo pipefail, and set -uo keeps -e: a grep that finds nothing would end the step early
-          set +e
-          set -uo pipefail
+          set +e -uo pipefail # the runner starts bash with -e: a grep that finds nothing must not end the step
           mkdir -p ci-logs
           touch ci-logs/build.txt ci-logs/configure.txt
           {
@@ -122,9 +121,7 @@ jobs:
         id: ctest
         if: steps.build.outcome == 'success'
         run: |
-          # GitHub runs bash -eo pipefail, and set -uo keeps -e: a grep that finds nothing would end the step early
-          set +e
-          set -uo pipefail
+          set +e -uo pipefail # the runner starts bash with -e: a grep that finds nothing must not end the step
           export HOME="$RUNNER_TEMP/snx-home"
           mkdir -p "$HOME"
           ctest --test-dir build/macos --output-on-failure --no-tests=error --timeout 900 --parallel 3 2>&1 \
@@ -143,7 +140,7 @@ jobs:
       - name: Collect the programs
         if: always() && steps.configure.outcome == 'success'
         run: |
-          set -uo pipefail
+          set +e -uo pipefail # the runner starts bash with -e: a grep that finds nothing must not end the step
           mkdir -p ci-out
           find build/macos -maxdepth 2 -type f -perm +111 ! -name '*.sh' ! -name '*.py' ! -name '*.cmake' \
             ! -path '*/CMakeFiles/*' ! -path '*/_deps/*' 2> /dev/null | head -400 > ci-logs/programs.txt
