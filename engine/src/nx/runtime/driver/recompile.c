@@ -116,7 +116,7 @@ static int copy_dlls(const char* run, const char* out) {
 int snx_deploy_runtime(const char* run, const char* exe) {
     char* tmp = snx_format("%s.tmp", exe);
     int rc;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     char* folder = snx_dirname(exe); /* what a program loads from its own folder goes beside it before it does */
 #endif
 #ifdef _WIN32
@@ -128,7 +128,13 @@ int snx_deploy_runtime(const char* run, const char* exe) {
         return rc;
     }
 #endif
-#ifdef _WIN32
+#ifdef __APPLE__
+    /* MoltenVK, the Vulkan driver beside the runtime or in its app's Frameworks: a game's copy of the runtime plays
+       outside both, where SDL finds no driver (docs/APPLE.md). A copy the disk refuses is said, and no reason to refuse
+       the run: the system's loader may serve it */
+    if (folder) snx_deploy_vulkan_driver(run, folder);
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
     free(folder);
 #endif
     rc = snx_copy_file(run, tmp) || snx_make_executable(tmp) || snx_replace(tmp, exe);

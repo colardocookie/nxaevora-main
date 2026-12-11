@@ -62,6 +62,8 @@ static void usage(void) {
          "                         else the user's data folder,\n"
 #ifdef _WIN32
          "                         %APPDATA%\\nxaevora)");
+#elif defined(__APPLE__)
+         "                         ~/Library/Application Support/nxaevora)");
 #else
          "                         ~/.local/share/nxaevora)");
 #endif
@@ -99,6 +101,18 @@ static int same_bytes(const char* a, const char* b) {
     if (y) fclose(y);
     return same;
 }
+#ifdef __APPLE__
+/* 1 when the runtime a game runs carries a Vulkan driver its folder has not (snx_vulkan_driver): the deploy puts it
+   there, and a folder that lost it gets it again (docs/APPLE.md) */
+static int driver_missing(const char* run, const char* game) {
+    char* carried = snx_vulkan_driver(run);
+    char* there = carried ? snx_vulkan_driver(game) : NULL;
+    int missing = carried && !there;
+    free(carried);
+    free(there);
+    return missing;
+}
+#endif
 /* A game made by another build of this ABI runs the code it was recompiled into (stamped), with its folder's copy of
    that build's runtime: replaced by this build's when the two differ, so its fixes reach the games made before it. 0,
    or nonzero with a line saying why */
@@ -108,8 +122,13 @@ static int refresh_runtime(const SnxPaths* paths, const char* game) {
     /* a build without the runtime deploys one it builds, not itself: there is nothing here to hold the copy to */
     if (!run) return 0;
     same = same_bytes(run, game);
-    /* the library beside the runtime is deployed with it (snx_deploy_runtime) */
+    /* the library beside the runtime is deployed with it (snx_deploy_runtime), and on macOS a folder that lost the
+       Vulkan driver gets it back */
+#ifdef __APPLE__
+    if (!same || driver_missing(run, game)) {
+#else
     if (!same) {
+#endif
         rc = snx_deploy_runtime(run, game);
         if (!rc && !same) printf("%s ran another build's runtime: it runs %s now\n", game, run);
     }
