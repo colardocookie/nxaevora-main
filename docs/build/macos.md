@@ -195,7 +195,7 @@ always leaves a tenth of its disk free (`room` in `src/nx/loader/unit_cache.c`).
 the cache first removes its oldest units. If that does not make room, the unit is not cached, and the log says once
 `unit cache: ... GB free on ..., under the ... GB (a tenth of ... GB) it leaves free: units without room are not
 cached`. The game still runs, but those units are compiled again in each run. The test `unit_cache` fails on such a
-disk for the same reason. Keep more than a tenth of the disk free, for example 25 GB on a 245 GB disk.
+disk for the same reason. Keep more than a tenth of the disk free, for example more than 50 GB on a 500 GB disk.
 
 ## 8. Recompile and start a game
 
