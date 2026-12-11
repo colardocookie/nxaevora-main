@@ -12,8 +12,11 @@ The commands are the ones of the CI job `macOS arm64 build and test` in
 Read this first.
 
 - The build and its tests pass on Apple silicon. The CI job builds the engine on GitHub's `macos-15` runner (an M1,
-  macOS 15, Xcode 16.4) and runs the ctest suite there. On 2026-12-11, 329 of 329 tests passed. One test,
-  `aot_variants`, is turned off on macOS because it links an ELF unit into a Mach-O module.
+  macOS 15, Xcode 16.4) and runs the ctest suite there. On 2026-12-11, 329 of 329 tests passed. Nine of them were
+  skips, among them `memory_alias`, `memory_alias_copies` and `memory_own`, which skip on a host without 4 KiB pages.
+  So the suite does not test guest memory on a Mac's own 16 KiB pages. The end-to-end smoke (a recompiled program run
+  with Vulkan) runs only in a build with `-DSNX_TEST_VULKAN=ON`. One test, `aot_variants`, is turned off on macOS
+  because it links an ELF unit into a Mach-O module.
 - No game has run on a Mac with this code yet. The CI never runs a game, because it has no game files. Nobody on the
   project has run a game on a Mac yet.
 - The engine this code comes from (ScarletNX) had a macOS port, which this project removed on 2026-11-20 and restored
@@ -49,9 +52,12 @@ brew install cmake git llvm ninja pkgconf glslang spirv-tools molten-vk vulkan-l
 
 ## 2. Get the source
 
+Clone this repository and check out the branch `macos/port`, which holds the macOS port. Then go to its `engine`
+folder:
+
 ```sh
-git clone https://github.com/nxaevora/NXAevora.git nxaevora
-cd nxaevora/engine
+git checkout macos/port
+cd engine
 ```
 
 Run all of the next commands in the `engine` folder.
