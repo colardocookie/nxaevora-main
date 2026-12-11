@@ -11,8 +11,8 @@ The commands are the ones of the CI job `macOS arm64 build and test` in
 
 Read this first.
 
-- The build and its tests pass on Apple silicon. The CI job builds the engine on GitHub's `macos-15` runner (an M1,
-  macOS 15, Xcode 16.4) and runs the ctest suite there. On 2026-12-11, 329 of 329 tests passed. Nine of them were
+- The build and its tests pass on Apple silicon. The CI job builds the engine on GitHub's `macos-15` runner (a virtual
+  M1, macOS 15.8, Xcode 16.4, so its GPU results are not those of a real Mac) and runs the ctest suite there. On 2026-12-11, 329 of 329 tests passed. Nine of them were
   skips, among them `memory_alias`, `memory_alias_copies` and `memory_own`, which skip on a host without 4 KiB pages.
   So the suite does not test guest memory on a Mac's own 16 KiB pages. The end-to-end smoke (a recompiled program run
   with Vulkan) runs only in a build with `-DSNX_TEST_VULKAN=ON`. One test, `aot_variants`, is turned off on macOS
@@ -30,8 +30,9 @@ Read this first.
 - A Mac with Apple silicon and macOS 13 or later. The build sets the deployment target to 13.0.
 - Xcode, or the Xcode Command Line Tools (`xcode-select --install`). The build uses Xcode's Clang (AppleClang).
 - [Homebrew](https://brew.sh/), in its Apple silicon prefix `/opt/homebrew`.
-- CMake 3.x or 4.x. The CI runner has CMake preinstalled. On your Mac, install it with Homebrew (see step 1).
-- About 20 GB of free disk space for the build folder and the cached FFmpeg and OpenSSL builds.
+- CMake 3.25 or later. The CI runner has CMake preinstalled. On your Mac, install it with Homebrew (see step 1).
+- Free disk space for the build folder and the cached FFmpeg and OpenSSL builds. This is not measured yet. Expect
+  several GB.
 - A path without spaces for the clone. The FFmpeg build fails when a path has a space.
 
 ## 1. Install the packages
@@ -45,9 +46,9 @@ brew install cmake git llvm ninja pkgconf glslang spirv-tools molten-vk vulkan-l
 
 - `llvm` is Homebrew's LLVM. The recompiler links its libraries, and the build finds it through `llvm-config` (step 3).
   The compiler stays Xcode's Clang.
-- `molten-vk` is MoltenVK, the Vulkan driver that runs on Metal. The engine needs Vulkan 1.3, so it needs MoltenVK 1.3
-  or later. Homebrew's current version is new enough. An older MoltenVK reports Vulkan 1.2, and the engine then finds
-  no usable GPU.
+- `molten-vk` is MoltenVK, the Vulkan driver that runs on Metal. The engine needs a Vulkan 1.3 device and finds no
+  usable GPU without one. A MoltenVK that reports Vulkan 1.3 should be enough. This is expected, not measured: the
+  Vulkan version that Homebrew's MoltenVK reports on a Mac has not been read from a run yet.
 - `vulkan-loader` and `vulkan-headers` are the Vulkan loader and headers.
 
 ## 2. Get the source
