@@ -57,16 +57,24 @@
    where volk has a variable of that name */
 static char* apple_vulkan_library(void) {
     static const char* const loaders[] = {"/opt/homebrew/lib/libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib"};
+    const size_t count = sizeof loaders / sizeof *loaders;
     const char* named = getenv("SDL_VULKAN_LIBRARY");
+    char *self, *driver;
     if (named && named[0]) return snx_strdup(named);
-    named = getenv("VK_DRIVER_FILES");
-    if (!named || !named[0]) named = getenv("VK_ICD_FILENAMES");
-    if (!named || !named[0]) {
-        char* self = snx_executable(NULL), *driver = self ? snx_vulkan_driver(self) : NULL;
-        free(self);
-        if (driver) return driver;
+    const char* var = "VK_DRIVER_FILES";
+    named = getenv(var);
+    if (!named || !named[0]) named = getenv(var = "VK_ICD_FILENAMES");
+    if (named && named[0]) {
+        for (size_t i = 0; i < count; i++)
+            if (snx_is_file(loaders[i])) return snx_strdup(loaders[i]);
+        WARN("vulkan: %s names a driver, but no Vulkan loader is in /opt/homebrew/lib or /usr/local/lib "
+             "(SDL_VULKAN_LIBRARY can name one): the MoltenVK beside the program runs, if there is one\n", var);
     }
-    for (size_t i = 0; i < sizeof loaders / sizeof *loaders; i++)
+    self = snx_executable(NULL);
+    driver = self ? snx_vulkan_driver(self) : NULL;
+    free(self);
+    if (driver) return driver;
+    for (size_t i = 0; i < count; i++)
         if (snx_is_file(loaders[i])) return snx_strdup(loaders[i]);
     return NULL;
 }
@@ -391,8 +399,8 @@ void video_init(const char* title, const char* addons) {
 #ifdef __APPLE__
     { /* the library apple_vulkan_library picks, which SDL's own search may not find */
         char* library = apple_vulkan_library();
-        if (library && !SDL_GetHint(SDL_HINT_VULKAN_LIBRARY)) SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, library);
-        if (library) LOG("vulkan: the Vulkan library at %s\n", library);
+        if (library && !SDL_GetHint(SDL_HINT_VULKAN_LIBRARY) && SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, library))
+            LOG("vulkan: the Vulkan library at %s\n", library);
         free(library);
     }
 #endif
