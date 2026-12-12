@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+// The Better Lighting System's diagnostic compare pass: one invocation for each pixel of the colour target. It reads
+// the copy of the game program's result and the host program's result, buckets the largest relative difference of the
+// three channels, keeps the largest absolute difference, and counts the pixels above 1/16 for each of the 8 classes of
+// the base colour's alpha. The rules and thresholds are bls_math.h's.
+#version 450
+#define BLS_DIFF_BUCKETS 5
+#define BLS_DIFF_CLASSES 8
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_game;  // the copy of the game program's colour target
+layout(set = 0, binding = 1) uniform sampler2D u_host;  // the host program's colour target
+layout(set = 0, binding = 2) uniform sampler2D u_class; // the base colour texture (handle 0x2A), alpha is the id
+layout(set = 0, binding = 3, std430) buffer BlsDiffCounters {
+    uint bucket[BLS_DIFF_BUCKETS]; // rel == 0, <= 1/64, <= 1/16, <= 1/4, > 1/4
+    uint nan;                      // the pixels with both values not finite
+    uint max_abs;                  // the largest |h - g| as float bits
+    uint cls[BLS_DIFF_CLASSES];    // the pixels above 1/16 for each class
+} c;
+
+layout(push_constant) uniform BlsDiffPush {
+    uint class_on; // 1 when u_class is bound to the base colour texture
+} pc;
+
+const float BLS_DIFF_REL_1_64 = 1.0 / 64.0;
+const float BLS_DIFF_REL_1_16 = 1.0 / 16.0;
+const float BLS_DIFF_REL_1_4 = 1.0 / 4.0;
+const float BLS_DIFF_REL_FLOOR = 1e-4;
+
+// The class of a material id, as bls_math.h's bls_diff_class: the shading model of bits 6..7 times two, plus bit 5.
+uint diff_class(uint id) { return ((id >> 6u) & 3u) * 2u + ((id >> 5u) & 1u); }
+
+// The bucket of a channel's relative difference, as bls_math.h's bls_diff_bucket.
+uint diff_bucket(float diff, float host, float game) {
+    float high = host > game ? host : game;
+    float denom = high > BLS_DIFF_REL_FLOOR ? high : BLS_DIFF_REL_FLOOR;
+    float rel = diff / denom;
+    if (rel == 0.0) return 0u;
+    if (rel <= BLS_DIFF_REL_1_64) return 1u;
+    if (rel <= BLS_DIFF_REL_1_16) return 2u;
+    if (rel <= BLS_DIFF_REL_1_4) return 3u;
+    return 4u;
+}
+
+bool finite(float value) { return !(isnan(value) || isinf(value)); }
+
+void main() {
+    ivec2 size = textureSize(u_game, 0);
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    if (pix.x >= size.x || pix.y >= size.y) return;
+    vec4 game = texelFetch(u_game, pix, 0);
+    vec4 host = texelFetch(u_host, pix, 0);
+    uint bucket = 0u;
+    bool nan = false;
+    for (int ch = 0; ch < 3; ++ch) {
+        float g = game[ch], h = host[ch];
+        if (!finite(g) && !finite(h)) {
+            nan = true;
+            bucket = 4u;
+            continue;
+        }
+        float diff = abs(h - g);
+        bucket = max(bucket, diff_bucket(diff, h, g));
+        if (finite(diff)) atomicMax(c.max_abs, floatBitsToUint(diff));
+    }
+    atomicAdd(c.bucket[bucket], 1u);
+    if (nan) atomicAdd(c.nan, 1u);
+    // A pixel above 1/16 is in bucket 3 or 4; its class comes from the base colour's alpha byte.
+    if (pc.class_on != 0u && bucket >= 3u) {
+        ivec2 csize = textureSize(u_class, 0);
+        if (pix.x < csize.x && pix.y < csize.y) {
+            float alpha = texelFetch(u_class, pix, 0).a;
+            uint id = uint(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5);
+            atomicAdd(c.cls[diff_class(id)], 1u);
+        }
+    }
+}

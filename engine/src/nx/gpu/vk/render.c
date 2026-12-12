@@ -3208,6 +3208,21 @@ static void spatial_draw(GpuChannel* ch, const VkSh* vs, const VkSh* fs0, int ot
     }
 }
 
+/* Records one draw of a channel's rendering pass, with its predicate. */
+static void record_draw_call(VkCommandBuffer cb, int indexed, VkBuffer ibuf, VkDeviceSize ioff, VkIndexType itype,
+                             u32 icount, u32 count, u32 first, u32 instances, u32 base_vertex, u32 base_instance,
+                             int quads_indexed, u32 pred) {
+    pred_begin(cb, pred);
+    if (indexed) {
+        rec_CmdBindIndexBuffer(cb, ibuf, ioff, itype);
+        /* quads made from guest indices keep the base vertex, quads made from vertex numbers have it in them */
+        rec_CmdDrawIndexed(cb, icount, instances, 0, indexed == 2 && !quads_indexed ? 0 : (i32)base_vertex,
+                           base_instance);
+    } else
+        rec_CmdDraw(cb, count, instances, first, base_instance);
+    pred_end(cb, pred);
+}
+
 static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,
                         u32 base_instance, u32 instances);
 /* a draw as a profiler zone (SNX_TRACY builds), around its many ways out */
@@ -3420,6 +3435,7 @@ retry:
     VkSh* last = gs ? gs : tes ? tes : vs;
     VkSh* fs = NULL;
     FsKey fk = {0};
+    int bls_diff = 0; /* SNX_BLS_DIFF: 0, BLS_DIFF_COMPARE or BLS_DIFF_SELF for this draw */
     /* the targets: read before the fragment program's variant only while the hand-over watches, as its decision needs
        their size; otherwise after the prefetches, where the draw has always read them (reading them may make target
        surfaces and record uploads, which the textures' resolve must not see changed) */
@@ -3489,9 +3505,15 @@ retry:
            the game program after a kept draw. */
         if (sh.fs0->hash == BLS_LIT_HASH) {
             const int fk_zero = fs_key_zero(&fk);
-            if (fk_zero)
+            if (fk_zero) {
                 fs = vk_bls_substitute(sh.fs0);
-            else if (vk_bls_on() && vk_bls_debug_view() != BLS_VIEW_OFF) {
+                bls_diff = vk_bls_diff_measure(sh.fs0, fk_zero);
+                if (bls_diff && (!n || !rt[0] || rt[0]->f.depth || rt[0]->f.stencil || rt[0]->f.is_int ||
+                                 rt[0]->layers != 1)) {
+                    vk_bls_diff_off("target", "colour target 0 is absent or not a sampleable colour image");
+                    bls_diff = 0;
+                }
+            } else if (vk_bls_on() && vk_bls_debug_view() != BLS_VIEW_OFF) {
                 static int fk_said;
                 if (!fk_said) {
                     fk_said = 1;
@@ -3611,6 +3633,12 @@ retry:
         k = &made_k;
         pl = &made_pl;
     }
+    /* SNX_BLS_DIFF: the game program's pipeline, for the first of the two draws */
+    PipeKey bls_game_k;
+    VertexPlan bls_game_pl;
+    int bls_game_key = 0;
+    if (bls_diff)
+        bls_game_key = draw_key(ch, &sh, sh.fs0, rt, zt, n, &bls_game_k, &bls_game_pl);
     /* each binding's buffer: all of them prefetched first (vk_buf_prefetch), then looked up */
     VkBuffer vbuf[33];
     VkDeviceSize voff[33], vsize[33];
@@ -3960,6 +3988,21 @@ retry:
         PERF_DRAW_RETURN();
     }
     PERF_DRAW_END();
+    /* SNX_BLS_DIFF: the game program's pipeline for the first draw; the host set's interface is the same */
+    VkPipeline bls_game_pipe = VK_NULL_HANDLE;
+    if (bls_diff) {
+        if (bls_game_key) bls_game_pipe = vk_pipeline_get_deferred(&bls_game_k);
+        if (!bls_game_pipe) {
+            vk_bls_diff_off("pipeline", "the game program's pipeline could not be made");
+            bls_diff = 0;
+        }
+    }
+    /* SNX_BLS_DIFF: a colour attachment the draw samples cannot be copied between the two passes: skip this draw */
+    if (bls_diff && fb) {
+        LOG_LIMIT(1, "bls: diff skip: the draw samples its colour attachment\n");
+        bls_diff = 0;
+    }
+    if (bls_diff && !vk_bls_diff_prepare(rt[0])) bls_diff = 0;
     /* A guest read while preparing descriptors can submit and land an older graphics output into memory these
        descriptors and staged inputs were read from. Rebuild them before recording the draw. */
     if (setup_frame != vk_submit_number()) {
@@ -4217,15 +4260,59 @@ retry:
         rec_CmdBindTransformFeedbackBuffersEXT(cb, 0, xcount, xbuf, xoff, xsize);
         rec_CmdBeginTransformFeedbackEXT(cb, 0, xcount, from, counter_offs);
     }
-    pred_begin(cb, ch->render_pred);
-    if (indexed) {
-        rec_CmdBindIndexBuffer(cb, ibuf, ioff, itype);
-        /* quads made from guest indices keep the base vertex, quads made from vertex numbers have it in them */
-        rec_CmdDrawIndexed(cb, icount, instances, 0, indexed == 2 && !quads_indexed ? 0 : (i32)base_vertex,
-                         base_instance);
-    } else
-        rec_CmdDraw(cb, count, instances, first, base_instance);
-    pred_end(cb, ch->render_pred);
+    /* SNX_BLS_DIFF: a transform feedback capture would run twice: skip this draw */
+    if (bls_diff && xcount) {
+        LOG_LIMIT(1, "bls: diff skip: a transform feedback capture\n");
+        bls_diff = 0;
+    }
+    if (bls_diff && !vk_bls_diff_begin()) bls_diff = 0;
+    if (bls_diff) {
+        const VkPipeline bls_second = bls_diff == BLS_DIFF_SELF ? bls_game_pipe : pipe;
+        /* a. the game program: the host set's interface is the same, so only the pipeline changes */
+        if (g_dyn.pipe != bls_game_pipe) {
+            g_dyn.pipe = bls_game_pipe;
+            rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bls_game_pipe);
+        }
+        record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex, base_instance,
+                         quads_indexed, ch->render_pred);
+        /* b. copy the game result, then begin again with the attachments loaded */
+        vk_render_end();
+        const int copied = vk_bls_diff_copy(rt[0]);
+        if (!render_begin(rt, zt, n, zt_ro, r[0x56E] & 1, fb)) {
+            vk_bls_diff_off("begin", "the rendering pass could not begin again");
+            bls_diff = 0;
+        } else if (!copied) {
+            /* the copy failed and the diagnostic is off: draw the substituted program once, as without it */
+            bls_diff = 0;
+            cb = vk_cmd();
+            if (g_dyn.pipe != pipe) {
+                g_dyn.pipe = pipe;
+                rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            }
+            record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex,
+                             base_instance, quads_indexed, ch->render_pred);
+        } else {
+            /* c. the host program */
+            cb = vk_cmd();
+            if (g_dyn.pipe != bls_second) {
+                g_dyn.pipe = bls_second;
+                rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bls_second);
+            }
+            record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex,
+                             base_instance, quads_indexed, ch->render_pred);
+            /* d. compare the copy and the host result, then begin again */
+            vk_render_end();
+            vk_bls_diff_compare(rt[0], fres[BLS_SLOT_BASE_COLOUR].t);
+            cb = vk_cmd();
+            if (!render_begin(rt, zt, n, zt_ro, r[0x56E] & 1, fb)) {
+                vk_bls_diff_off("begin", "the rendering pass could not begin again");
+                bls_diff = 0;
+            }
+        }
+    } else {
+        record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex, base_instance,
+                         quads_indexed, ch->render_pred);
+    }
     PERF_DRAW_END();
     if (xcount) {
         rec_CmdEndTransformFeedbackEXT(cb, 0, xcount, counters, counter_offs);
@@ -4368,11 +4455,8 @@ retry:
                 rec_CmdSetDepthTestEnable(cb, 0);
                 rec_CmdSetDepthWriteEnable(cb, 0);
                 rec_CmdSetStencilTestEnable(cb, 0);
-                if (indexed)
-                    rec_CmdDrawIndexed(cb, icount, 1, 0, indexed == 2 && !quads_indexed ? 0 : (i32)base_vertex,
-                                       base_instance);
-                else
-                    rec_CmdDraw(cb, count, 1, first, base_instance);
+                record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, 1, base_vertex, base_instance,
+                                 quads_indexed, 0);
                 rec_CmdEndRendering(cb);
                 skinned = 1;
             }
@@ -4432,11 +4516,8 @@ retry:
                     rec_CmdSetDepthWriteEnable(cb, 0);
                     rec_CmdSetDepthCompareOp(cb, VK_COMPARE_OP_EQUAL);
                     rec_CmdSetStencilTestEnable(cb, 0);
-                    if (indexed)
-                        rec_CmdDrawIndexed(cb, icount, 1, 0, indexed == 2 && !quads_indexed ? 0 : (i32)base_vertex,
-                                           base_instance);
-                    else
-                        rec_CmdDraw(cb, count, 1, first, base_instance);
+                    record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, 1, base_vertex,
+                                     base_instance, quads_indexed, 0);
                     rec_CmdEndRendering(cb);
                 }
                 /* the next draw sets its pipeline, sets and state again */

@@ -4,6 +4,7 @@
    as the host's, with the same ShaderInfo, textures, banks, render scale and push constants. The substitution copies the
    game program's interface, keeps sh.fs0 so the other hooks still see the game's program, and adds nothing to guest
    memory. The host modules live for the process: the g_pcache key holds the handle. The rules are in bls_math.h. */
+#include <stdlib.h>
 #include <string.h>
 
 #include "nx/gpu/vk/bls.h"
@@ -24,6 +25,8 @@ typedef struct {
 static BlsView g_bls_views[BLS_VIEW_SHADOW + 1];
 /* Set by a refused interface or a failed make: the session draws the game program. */
 static int g_bls_off;
+/* Set by a failed SNX_BLS_DIFF stage: the diagnostic runs no more this run. */
+static int g_bls_diff_off;
 /* The game program object whose interface was compared last, and the result for it. */
 static const VkSh* g_bls_checked;
 static int g_bls_checked_ok;
@@ -127,4 +130,342 @@ VkSh* vk_bls_substitute(const VkSh* game) {
     if (!bls_substitute(1, view, game->hash, 1, iface_ok)) return (VkSh*)game;
     if (!bls_view_make(view, game)) return (VkSh*)game;
     return &g_bls_views[view].sh;
+}
+
+/* Reads SNX_BLS_DIFF one time. An invalid text writes one line and leaves the diagnostic off for the run. */
+int vk_bls_diff_mode(void) {
+    static int mode = BLS_DIFF_INVALID + 1; /* unread: outside the enum */
+    if (mode != BLS_DIFF_INVALID + 1) return mode;
+    const char* text = getenv("SNX_BLS_DIFF");
+    const int parsed = (int)bls_diff_mode(text);
+    if (parsed == BLS_DIFF_INVALID) {
+        LOG("bls: diff off: switch: SNX_BLS_DIFF=%s is not 0, 1 or self\n", text ? text : "");
+        mode = BLS_DIFF_OFF;
+    } else {
+        mode = parsed;
+        if (mode == BLS_DIFF_COMPARE || mode == BLS_DIFF_SELF)
+            LOG("bls: diff on: mode=%s\n", mode == BLS_DIFF_SELF ? "self" : "1");
+    }
+    return mode;
+}
+
+/* The mode of a lit draw: the substitution's conditions, or in self mode those without a debug view. */
+int vk_bls_diff_measure(const VkSh* game, int fk_zero) {
+    if (game == NULL) return 0;
+    const int mode = vk_bls_diff_mode();
+    if (mode == BLS_DIFF_OFF || g_bls_off || g_bls_diff_off || !vk_bls_on()) return 0;
+    const int iface_ok = bls_iface(game);
+    return bls_diff_measures(mode, 1, vk_bls_debug_view(), game->hash, fk_zero, iface_ok) ? mode : 0;
+}
+
+/* ------------------------------------------------------------ SNX_BLS_DIFF: the GPU compare */
+/* The counters of shaders/bls_diff.comp's storage buffer, one block for each frame slot. The CPU reads a slot after
+   its frame wait and sums the draws of that frame. */
+typedef struct {
+    uint32_t bucket[BLS_DIFF_BUCKETS];
+    uint32_t nan;
+    uint32_t max_abs;
+    uint32_t cls[BLS_DIFF_CLASSES];
+} BlsDiffCounters;
+
+static int g_bls_diff_tried, g_bls_diff_ok;
+static VkSampler g_bls_diff_sampler;
+static VkDescriptorSetLayout g_bls_diff_dsl;
+static VkPipelineLayout g_bls_diff_pl;
+static VkPipeline g_bls_diff_pipe;
+static VkBuffer g_bls_diff_buf[VK_FRAMES];
+static VmaAllocation g_bls_diff_buf_mem[VK_FRAMES];
+static BlsDiffCounters* g_bls_diff_counters[VK_FRAMES];
+static VkImage g_bls_diff_img;
+static VmaAllocation g_bls_diff_img_mem;
+static VkImageView g_bls_diff_img_view;
+static u64 g_bls_diff_img_bytes;
+static VkImageLayout g_bls_diff_img_layout;
+static u32 g_bls_diff_w, g_bls_diff_h;
+static VkFormat g_bls_diff_fmt;
+static u64 g_bls_diff_slot_frame[VK_FRAMES];
+static u32 g_bls_diff_draws[VK_FRAMES];
+static u64 g_bls_diff_index[VK_FRAMES];
+static int g_bls_diff_frame_mode[VK_FRAMES];
+static u64 g_bls_diff_frames;
+static u32 g_bls_diff_lines;
+
+/* Turns the diagnostic off for the run with one line: the lit draw then runs as without it. */
+int vk_bls_diff_off(const char* stage, const char* reason) {
+    if (!g_bls_diff_off) {
+        g_bls_diff_off = 1;
+        LOG("bls: diff off: %s: %s\n", stage, reason);
+    }
+    return 0;
+}
+
+/* Makes the sampler, the layout, the pipeline and the result buffer of each frame slot, once. */
+static int bls_diff_objects(void) {
+    if (g_bls_diff_tried) return g_bls_diff_ok;
+    g_bls_diff_tried = 1;
+    VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                               .magFilter = VK_FILTER_NEAREST,
+                               .minFilter = VK_FILTER_NEAREST,
+                               .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                               .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                               .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                               .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                               .minLod = 0.0f,
+                               .maxLod = 0.0f};
+    if (!VK_OK(vkCreateSampler(g_vk.dev, &sci, NULL, &g_bls_diff_sampler)))
+        return vk_bls_diff_off("sampler", "the sampler could not be made");
+    VkDescriptorSetLayoutBinding bind[4] = {
+        {.binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+        {.binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+        {.binding = 2,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+        {.binding = 3,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT}};
+    VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                            .bindingCount = 4,
+                                            .pBindings = bind};
+    if (!VK_OK(vkCreateDescriptorSetLayout(g_vk.dev, &dci, NULL, &g_bls_diff_dsl)))
+        return vk_bls_diff_off("layout", "the descriptor set layout could not be made");
+    VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t)};
+    VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                      .setLayoutCount = 1,
+                                      .pSetLayouts = &g_bls_diff_dsl,
+                                      .pushConstantRangeCount = 1,
+                                      .pPushConstantRanges = &range};
+    if (!VK_OK(vkCreatePipelineLayout(g_vk.dev, &pli, NULL, &g_bls_diff_pl)))
+        return vk_bls_diff_off("layout", "the pipeline layout could not be made");
+    VkShaderModule mod = vk_module_spv(bls_diff_spv, (size_t)(bls_diff_spv_size / 4));
+    if (!mod) return vk_bls_diff_off("pipeline", "the compare module could not be made");
+    VkComputePipelineCreateInfo cpi = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                                                 .module = mod,
+                                                 .pName = "main"},
+                                       .layout = g_bls_diff_pl};
+    const VkResult made = vkCreateComputePipelines(g_vk.dev, vk_pipeline_cache(), 1, &cpi, NULL, &g_bls_diff_pipe);
+    vkDestroyShaderModule(g_vk.dev, mod, NULL);
+    if (!VK_OK(made) || !g_bls_diff_pipe)
+        return vk_bls_diff_off("pipeline", "the compare pipeline could not be made");
+    for (u32 i = 0; i < VK_FRAMES; ++i) {
+        VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                  .size = sizeof(BlsDiffCounters),
+                                  .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                  .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        VmaAllocationCreateInfo aci = {.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                                                VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                                       .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST};
+        VmaAllocationInfo info;
+        if (!VK_OK(vmaCreateBuffer(g_vk.vma, &bci, &aci, &g_bls_diff_buf[i], &g_bls_diff_buf_mem[i], &info)))
+            return vk_bls_diff_off("result", "the result buffer could not be made");
+        g_bls_diff_counters[i] = info.pMappedData;
+        if (!g_bls_diff_counters[i]) return vk_bls_diff_off("result", "the result buffer is not mapped");
+        memset(g_bls_diff_counters[i], 0, sizeof(BlsDiffCounters));
+        vmaFlushAllocation(g_vk.vma, g_bls_diff_buf_mem[i], 0, VK_WHOLE_SIZE);
+    }
+    g_bls_diff_ok = 1;
+    return 1;
+}
+
+/* Makes the copy image for the target's size and format, again when either changes. The old image goes after the
+   frames in flight (vk_defer_image). */
+static int bls_diff_image(Surf* rt) {
+    const u32 w = rt->sw, h = rt->sh;
+    if (!w || !h) return vk_bls_diff_off("copy", "the colour target has no area");
+    if (g_bls_diff_img && g_bls_diff_w == w && g_bls_diff_h == h && g_bls_diff_fmt == rt->f.vk) return 1;
+    if (g_bls_diff_img) {
+        vk_defer_image(g_bls_diff_img, g_bls_diff_img_mem, g_bls_diff_img_view, VK_NULL_HANDLE);
+        vk_defer_bytes(g_bls_diff_img_bytes);
+        g_bls_diff_img = VK_NULL_HANDLE;
+        g_bls_diff_img_mem = NULL;
+        g_bls_diff_img_view = VK_NULL_HANDLE;
+        g_bls_diff_img_bytes = 0;
+    }
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .imageType = VK_IMAGE_TYPE_2D,
+                            .format = rt->f.vk,
+                            .extent = {w, h, 1},
+                            .mipLevels = 1,
+                            .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VkViewFormats vf;
+    vk_view_formats(&ii, &vf);
+    if (!vk_cache_image_create(&ii, &g_bls_diff_img, &g_bls_diff_img_mem, &g_bls_diff_img_bytes))
+        return vk_bls_diff_off("copy", "the copy image could not be made");
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                .image = g_bls_diff_img,
+                                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                .format = vk_srgb_as(rt->f.vk, 0),
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (!VK_OK(vkCreateImageView(g_vk.dev, &vi, NULL, &g_bls_diff_img_view))) {
+        vk_defer_image(g_bls_diff_img, g_bls_diff_img_mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        vk_defer_bytes(g_bls_diff_img_bytes);
+        g_bls_diff_img = VK_NULL_HANDLE;
+        g_bls_diff_img_mem = NULL;
+        g_bls_diff_img_bytes = 0;
+        return vk_bls_diff_off("copy", "the copy view could not be made");
+    }
+    g_bls_diff_img_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    g_bls_diff_w = w;
+    g_bls_diff_h = h;
+    g_bls_diff_fmt = rt->f.vk;
+    return 1;
+}
+
+/* Reads the slot's last use after its frame wait and writes its line when the schedule wants it. */
+static void bls_diff_flush(u32 slot) {
+    if (g_bls_diff_draws[slot] == 0 || g_bls_diff_off) return;
+    vmaInvalidateAllocation(g_vk.vma, g_bls_diff_buf_mem[slot], 0, VK_WHOLE_SIZE);
+    const BlsDiffCounters* c = g_bls_diff_counters[slot];
+    uint64_t hist[BLS_DIFF_BUCKETS], cls[BLS_DIFF_CLASSES];
+    for (u32 i = 0; i < BLS_DIFF_BUCKETS; ++i) hist[i] = c->bucket[i];
+    for (u32 i = 0; i < BLS_DIFF_CLASSES; ++i) cls[i] = c->cls[i];
+    if (!bls_diff_logs(g_bls_diff_index[slot], g_bls_diff_lines)) return;
+    char line[BLS_DIFF_LINE_MAX];
+    if (bls_diff_format(line, sizeof line, g_bls_diff_index[slot], g_bls_diff_frame_mode[slot],
+                        g_bls_diff_draws[slot], hist, c->nan, c->max_abs, cls) > 0) {
+        LOG("%s", line);
+        g_bls_diff_lines++;
+    }
+}
+
+/* Makes the host objects and the copy image for the target, before the pass opens. One line and off on failure. */
+int vk_bls_diff_prepare(Surf* rt) {
+    if (g_bls_diff_off) return 0;
+    if (!bls_diff_objects()) return 0;
+    if (!rt || !rt->img) return vk_bls_diff_off("copy", "the colour target has no image");
+    if (rt->f.depth || rt->f.stencil) return vk_bls_diff_off("copy", "the colour target is not a colour image");
+    if (rt->f.is_int) return vk_bls_diff_off("copy", "the colour target has an integer format");
+    if (rt->layers != 1) return vk_bls_diff_off("copy", "the colour target has more than one layer");
+    return bls_diff_image(rt);
+}
+
+/* Starts one measured draw: the slot's buffer is cleared at its first draw of the frame, after the slot's last use. */
+int vk_bls_diff_begin(void) {
+    if (g_bls_diff_off) return 0;
+    if (!bls_diff_objects()) return 0;
+    vk_cmd(); /* the slot's previous use is done before its buffer is touched */
+    const u32 slot = vk_frame_slot();
+    const u64 frame = vk_frame_id() + 1; /* 0 is empty, so a measured draw on frame 0 is not mistaken for it */
+    if (g_bls_diff_slot_frame[slot] != frame) {
+        if (g_bls_diff_slot_frame[slot] != 0) bls_diff_flush(slot);
+        memset(g_bls_diff_counters[slot], 0, sizeof(BlsDiffCounters));
+        vmaFlushAllocation(g_vk.vma, g_bls_diff_buf_mem[slot], 0, VK_WHOLE_SIZE);
+        g_bls_diff_slot_frame[slot] = frame;
+        g_bls_diff_draws[slot] = 0;
+        g_bls_diff_index[slot] = ++g_bls_diff_frames;
+        g_bls_diff_frame_mode[slot] = vk_bls_diff_mode();
+    }
+    return 1;
+}
+
+/* Copies the game program's colour target into the host copy image, in the copy path's layouts. */
+int vk_bls_diff_copy(Surf* rt) {
+    if (g_bls_diff_off) return 0;
+    if (!rt || !rt->img) return vk_bls_diff_off("copy", "the colour target has no image");
+    if (rt->f.depth || rt->f.stencil) return vk_bls_diff_off("copy", "the colour target is not a colour image");
+    if (rt->f.is_int) return vk_bls_diff_off("copy", "the colour target has an integer format");
+    if (rt->layers != 1) return vk_bls_diff_off("copy", "the colour target has more than one layer");
+    if (!bls_diff_image(rt)) return 0;
+    VkCommandBuffer cb = vk_cmd();
+    vk_surf_use(cb, rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_READ_BIT);
+    const int first = g_bls_diff_img_layout == VK_IMAGE_LAYOUT_UNDEFINED;
+    vk_barrier(cb, g_bls_diff_img, VK_IMAGE_ASPECT_COLOR_BIT,
+               first ? 0 : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+               first ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+               g_bls_diff_img_layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, rt->base_layer, 1},
+                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                          .extent = {g_bls_diff_w, g_bls_diff_h, 1}};
+    rec_CmdCopyImage(cb, rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_bls_diff_img,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    vk_barrier(cb, g_bls_diff_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+               VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    g_bls_diff_img_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    return 1;
+}
+
+/* Runs the compare program over the full target: the copy is the game, rt is the host, base is the class source. */
+int vk_bls_diff_compare(Surf* rt, Surf* base) {
+    if (g_bls_diff_off) return 0;
+    if (!rt || !g_bls_diff_img) return vk_bls_diff_off("compare", "there is no copy image");
+    const VkComponentMapping identity = {0};
+    VkImageView host_view = vk_tex_view(rt, VK_IMAGE_VIEW_TYPE_2D, 0, &identity, 0);
+    if (!host_view) return vk_bls_diff_off("compare", "no image view of the colour target");
+    /* the class texelFetch must stay in bounds: the class extent must equal the target's */
+    VkImageView class_view = NULL;
+    if (base && !base->f.depth && !base->f.stencil && !base->f.is_int && base->sw == rt->sw && base->sh == rt->sh)
+        class_view = vk_tex_view(base, VK_IMAGE_VIEW_TYPE_2D, 0, &identity, 0);
+    VkCommandBuffer cb = vk_cmd();
+    vk_surf_use(cb, rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    if (class_view)
+        vk_surf_use(cb, base, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    const u32 slot = vk_frame_slot();
+    VkDescriptorSet set = vk_desc_alloc(g_bls_diff_dsl);
+    if (!set) return vk_bls_diff_off("set", "a descriptor set could not be made");
+    VkDescriptorImageInfo img[3] = {
+        {g_bls_diff_sampler, g_bls_diff_img_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {g_bls_diff_sampler, host_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {g_bls_diff_sampler, class_view ? class_view : g_bls_diff_img_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    VkDescriptorBufferInfo buf = {g_bls_diff_buf[slot], 0, sizeof(BlsDiffCounters)};
+    VkWriteDescriptorSet wr[4] = {
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &img[0]},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set,
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &img[1]},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set,
+         .dstBinding = 2,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &img[2]},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set,
+         .dstBinding = 3,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &buf}};
+    vkUpdateDescriptorSets(g_vk.dev, 4, wr, 0, NULL);
+    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bls_diff_pipe);
+    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bls_diff_pl, 0, 1, &set, 0, NULL);
+    const uint32_t class_on = class_view ? 1u : 0u;
+    rec_CmdPushConstants(cb, g_bls_diff_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof class_on, &class_on);
+    rec_CmdDispatch(cb, (g_bls_diff_w + 7) / 8, (g_bls_diff_h + 7) / 8, 1);
+    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                           .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+                           .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    rec_CmdPipelineBarrier2(cb, &di);
+    g_bls_diff_draws[slot]++; /* only a compared draw counts */
+    return 1;
 }

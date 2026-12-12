@@ -6,6 +6,7 @@
 #include "nx/gpu/vk/bls_math.h"
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 
 /* The 13 slots of 89619027 in ShaderInfo order, with their types: 1 is 2D and 3 cube. The banks are 1, 3, 4 and 16. */
 static void test_slots(void) {
@@ -106,6 +107,100 @@ static void test_fetch_pixel(void) {
     assert(bls_fetch_pixel(10.5f, 1.0f, 1.0f, 1, 0) == 10);
 }
 
+/* The switch's text: NULL, "" and 0 are off, 1 compares, self is the self-check and every other text is invalid. */
+static void test_diff_mode(void) {
+    assert(bls_diff_mode(NULL) == BLS_DIFF_OFF);
+    assert(bls_diff_mode("") == BLS_DIFF_OFF);
+    assert(bls_diff_mode("0") == BLS_DIFF_OFF);
+    assert(bls_diff_mode("1") == BLS_DIFF_COMPARE);
+    assert(bls_diff_mode("self") == BLS_DIFF_SELF);
+    assert(bls_diff_mode("2") == BLS_DIFF_INVALID);
+    assert(bls_diff_mode("Self") == BLS_DIFF_INVALID);
+    assert(bls_diff_mode("1x") == BLS_DIFF_INVALID);
+}
+
+/* Compare mode needs the five substitution conditions; self mode reads the same draw without a debug view. */
+static void test_diff_measures(void) {
+    const uint64_t hash = BLS_LIT_HASH;
+    assert(bls_diff_measures(BLS_DIFF_COMPARE, 1, BLS_VIEW_MATERIAL, hash, 1, 1) == 1);
+    assert(bls_diff_measures(BLS_DIFF_COMPARE, 1, BLS_VIEW_OFF, hash, 1, 1) == 0);
+    assert(bls_diff_measures(BLS_DIFF_COMPARE, 0, BLS_VIEW_MATERIAL, hash, 1, 1) == 0);
+    assert(bls_diff_measures(BLS_DIFF_SELF, 1, BLS_VIEW_OFF, hash, 1, 1) == 1);
+    assert(bls_diff_measures(BLS_DIFF_SELF, 0, BLS_VIEW_MATERIAL, hash, 1, 1) == 0);
+    assert(bls_diff_measures(BLS_DIFF_SELF, 1, BLS_VIEW_MATERIAL, hash, 0, 1) == 0);
+    assert(bls_diff_measures(BLS_DIFF_SELF, 1, BLS_VIEW_MATERIAL, BLS_LIT_HASH_SECOND, 1, 1) == 0);
+    assert(bls_diff_measures(BLS_DIFF_SELF, 1, BLS_VIEW_MATERIAL, hash, 1, 0) == 0);
+    assert(bls_diff_measures(BLS_DIFF_OFF, 1, BLS_VIEW_MATERIAL, hash, 1, 1) == 0);
+}
+
+/* rel 0, 1/128, 1/64, 1/32, 1/16, 1/8, 1/4 and 1/2 give buckets 0, 1, 1, 2, 2, 3, 3, 4. rel is |h - g| over the
+   larger of h and g: h is 1 and g is 1 - rel. Both values not finite give bucket 4 and the NaN flag; one value not
+   finite with the other finite gives bucket 4 without the flag. Below the floor the floor is the divisor. */
+static void test_diff_bucket(void) {
+    const float rel[8] = {0.0f,      1.0f / 128.0f, 1.0f / 64.0f, 1.0f / 32.0f,
+                          1.0f / 16.0f, 1.0f / 8.0f,   1.0f / 4.0f,  1.0f / 2.0f};
+    const uint32_t want[8] = {0u, 1u, 1u, 2u, 2u, 3u, 3u, 4u};
+    for (int i = 0; i < 8; ++i) {
+        const float h = 1.0f, g = h - rel[i];
+        const float diff = h > g ? h - g : g - h;
+        int nan = -1;
+        assert(bls_diff_bucket(diff, h, g, &nan) == want[i]);
+        assert(nan == 0);
+    }
+    int nan = 0;
+    const float q = NAN;
+    assert(bls_diff_bucket(NAN, q, q, &nan) == 4u);
+    assert(nan == 1);
+    assert(bls_diff_bucket(INFINITY, INFINITY, 1.0f, &nan) == 4u);
+    assert(nan == 0);
+    assert(bls_diff_bucket(NAN, q, 1.0f, &nan) == 4u);
+    assert(nan == 0);
+    assert(bls_diff_bucket(1e-5f, 1e-5f, 0.0f, &nan) == 3u);
+    assert(nan == 0);
+    assert(bls_diff_bucket(5e-6f, 5e-6f, 0.0f, &nan) == 2u);
+    assert(nan == 0);
+}
+
+/* The ids 0x00, 0x20, 0x40, 0x60, 0x80, 0xA0, 0xC0, 0xE0, 0x1F and 0x3F give classes 0 to 7, then 0 and 1. */
+static void test_diff_class(void) {
+    const uint32_t id[10] = {0x00u, 0x20u, 0x40u, 0x60u, 0x80u, 0xA0u, 0xC0u, 0xE0u, 0x1Fu, 0x3Fu};
+    const uint32_t want[10] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 0u, 1u};
+    for (int i = 0; i < 10; ++i) assert(bls_diff_class(id[i]) == want[i]);
+}
+
+/* A fixed set of counters gives the exact line; 16 bytes hold a truncated, terminated text and a 0. */
+static void test_diff_format(void) {
+    const uint64_t hist[BLS_DIFF_BUCKETS] = {10u, 20u, 30u, 40u, 50u};
+    const uint64_t cls[BLS_DIFF_CLASSES] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+    const float max_abs = 0.5f;
+    uint32_t bits;
+    memcpy(&bits, &max_abs, sizeof bits);
+    char out[BLS_DIFF_LINE_MAX];
+    const int n = bls_diff_format(out, sizeof out, 5u, BLS_DIFF_COMPARE, 2u, hist, 3u, bits, cls);
+    const char* want = "bls: diff frame=5 mode=1 draws=2 px=150 h0=10 h1=20 h2=30 h3=40 h4=50 nan=3 max_abs=0.5 "
+                       "cls=1 2 3 4 5 6 7 8\n";
+    assert(n == (int)strlen(want));
+    assert(strcmp(out, want) == 0);
+    char small[16];
+    assert(bls_diff_format(small, sizeof small, 5u, BLS_DIFF_COMPARE, 2u, hist, 3u, bits, cls) == 0);
+    assert(small[sizeof small - 1] == '\0');
+    assert(strlen(small) == sizeof small - 1);
+    char self[BLS_DIFF_LINE_MAX];
+    assert(bls_diff_format(self, sizeof self, 308u, BLS_DIFF_SELF, 1u, hist, 0u, 0u, cls) > 0);
+    assert(strstr(self, "mode=self") != NULL);
+}
+
+/* Frames 1..8 log, 9..307 do not, 308 and 608 do, and no line comes after 64. */
+static void test_diff_logs(void) {
+    for (uint64_t f = 1; f <= 8; ++f) assert(bls_diff_logs(f, 0) == 1);
+    for (uint64_t f = 9; f <= 307; ++f) assert(bls_diff_logs(f, 0) == 0);
+    assert(bls_diff_logs(308, 0) == 1);
+    assert(bls_diff_logs(309, 0) == 0);
+    assert(bls_diff_logs(608, 0) == 1);
+    assert(bls_diff_logs(1, BLS_DIFF_MAX_LINES) == 0);
+    assert(bls_diff_logs(308, BLS_DIFF_MAX_LINES) == 0);
+}
+
 int main(void) {
     test_slots();
     test_iface();
@@ -114,6 +209,12 @@ int main(void) {
     test_palette();
     test_debug_view();
     test_fetch_pixel();
+    test_diff_mode();
+    test_diff_measures();
+    test_diff_bucket();
+    test_diff_class();
+    test_diff_format();
+    test_diff_logs();
     puts("bls_math: ok");
     return 0;
 }
