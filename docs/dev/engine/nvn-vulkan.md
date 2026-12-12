@@ -169,6 +169,7 @@ These log and profile switches are off unless set:
 | --- | --- |
 | `SNX_ARCEUS_PERF_TIMES` | `1` logs a `perf-times:` line every 600 presents; `2` also records every byte as it is written. |
 | `SNX_ARCEUS_PERF_PROBES` | Adds the `perf-p29:` and the other probe lines; it needs `SNX_ARCEUS_PERF_TIMES`. |
+| `SNX_ARCEUS_PERF_DRAW` | `1` adds a `perf-draw:` line to the same 600 present window as `SNX_ARCEUS_PERF_TIMES`. The switch has no effect without `SNX_ARCEUS_PERF_TIMES`. The line times six steps of one draw (`step_kept`, `step_frag`, `step_bufs`, `step_xfb`, `step_pipe` and `step_record`) and the whole draw (`step_draw`). It counts the packets and bytes of `rec_push` (`packets` and `packet_KB`), the hit and miss counts of the texture, view, sampler, prefetch and input caches (`tex`, `view`, `sampler`, `prefetch` and `input`), and the kept and drawn draws (`kept` and `drawn`). With the switch off, each new site tests one int. |
 | `SNX_ARCEUS_FRAME_LOG` | Logs the interval between the game's present posts, every 600 presents. |
 | `SNX_ARCEUS_LATENCY_PROBE` | Logs a scripted press from the HID update to the presented frames. |
 | `SNX_ARCEUS_PROFILE` | `1` sets the `profiler` option. |
