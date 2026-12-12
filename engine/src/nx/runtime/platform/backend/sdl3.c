@@ -8,6 +8,7 @@
 #include "nx/runtime/pause.h"
 #include "nx/runtime/clock.h"
 #include "nx/runtime/state.h"
+#include "nx/runtime/state_slots.h"
 #include "nx/hle/hle.h" /* g_hle.hid: the players and the touch screen hid samples */
 #include "nx/hle/services/hid.h"
 #include "nx/hle/services/services.h" /* am_keyboard_answered: the keyboard's box's answer */
@@ -1069,11 +1070,11 @@ int EngineMenuGamePlayerPaused(void) { return game_player_paused(); }
 void EngineMenuGameAction(int action) {
     overlay_action_request(action == ENGINE_MENU_GAME_PAUSE ? OVERLAY_ACTION_PAUSE : OVERLAY_ACTION_EXIT);
 }
-/* The save states' card (engine_menu_game.h): state.c keeps the list, and the page reads a copy of it and sends its
-   requests */
-int EngineMenuStateSlotsCopy(StateSlotCopy* out, int max, unsigned* generation) {
-    return state_slots_copy(out, max, generation);
-}
+/* The save states' card (engine_menu_game.h): state.c publishes the list, and the page holds it by reference and
+   sends its requests */
+void EngineMenuStateSlotsWant(void) { state_slots_want(); }
+const StateSlots* EngineMenuStateSlotsAcquire(unsigned have_gen) { return state_slots_acquire(have_gen); }
+void EngineMenuStateSlotsRelease(const StateSlots* block) { state_slots_release(block); }
 void EngineMenuStateRequest(int op, int slot) { state_request(op, slot); }
 void EngineMenuStateRefresh(void) { state_slots_refresh(); }
 int EngineMenuStateAutoBackup(void) { return g_settings.save_state_backup; }

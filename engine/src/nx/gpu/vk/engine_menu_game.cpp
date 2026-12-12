@@ -58,12 +58,16 @@ void EngineMenuGameSlotName(int slot, char* out, size_t size) {
         std::snprintf(out, size, "Slot %d", slot);
 }
 
-int EngineMenuGameSlotActions(int slot, const StateSlotCopy* copy, bool load_supported) {
+int EngineMenuGameSlotActions(int slot, const StateSlot* copy, bool load_supported) {
     int actions = slot != 0 ? ENGINE_MENU_SLOT_SAVE : 0;
     if (copy == nullptr || copy->used == 0) return actions;
     actions |= ENGINE_MENU_SLOT_DELETE;
     if (load_supported && copy->why[0] == '\0') actions |= ENGINE_MENU_SLOT_LOAD;
     return actions;
+}
+
+bool EngineMenuGameSlotHasPicture(const StateSlot* slot) {
+    return slot != nullptr && slot->used != 0 && slot->thumb != nullptr;
 }
 
 void EngineMenuGameLoadTitle(int slot, char* out, size_t size) {
@@ -186,13 +190,12 @@ struct GameInfo {
 
 GameInfo g_info;
 
-// The slots as last copied, in the page's own buffers, and the setting that the copy follows.
-StateSlotCopy g_slots[STATE_SLOTS_MAX];
+// The held block, which the page keeps while the menu is closed, and the setting that the copy follows.
+const StateSlots* g_held = nullptr;
 unsigned g_slots_generation;
 int g_slot_count;
 int g_selected_slot;
 int g_slots_setting = -1; // the state_slots value of the last copy: -1 asks the first one
-bool g_slots_failed;      // the last copy was refused: the page draws no slot
 
 // The dialog that a button of the selected slot asks for.
 enum class SlotDialog { None, Load, Delete };
@@ -272,26 +275,24 @@ void DrawExitButton() {
     md3::DialogEnd(open);
 }
 
-// The runtime's slots copied when it publishes a new list. 0 keeps the buffers; -1 is an error that the page says one
-// time, and then it draws no slot.
+// The runtime's slots taken by reference when it publishes a newer list: no bytes are copied. Its cells are marked
+// before the old block is released, so none points into a freed block. A NULL acquire is no new block.
 void CopySlots() {
-    const int count = EngineMenuStateSlotsCopy(g_slots, STATE_SLOTS_MAX, &g_slots_generation);
-    if (count < 0) {
-        g_slots_failed = true;
-        LOG_LIMIT(kSlotsLogMax, "engine menu: the save state list could not be read\n");
-        return;
-    }
-    g_slots_failed = false;
-    if (count == 0) return;
-    g_slot_count = count;
-    for (int i = 0; i < count; ++i)
-        if (g_slots[i].used) imgui_state_thumbs_dirty(i, g_slots[i].thumb);
-    if (g_selected_slot >= count) g_selected_slot = count - 1;
+    const StateSlots* next = EngineMenuStateSlotsAcquire(g_slots_generation);
+    if (next == nullptr) return;
+    imgui_state_thumbs_forget();
+    for (int i = 0; i < next->n; ++i)
+        if (next->slot[i].used) imgui_state_thumbs_dirty(i, next->slot[i].thumb);
+    if (g_held != nullptr) EngineMenuStateSlotsRelease(g_held);
+    g_held = next;
+    g_slots_generation = next->gen;
+    g_slot_count = next->n;
+    if (g_selected_slot >= g_slot_count) g_selected_slot = g_slot_count - 1;
     if (g_selected_slot < 0) g_selected_slot = 0;
 }
 
 // The second line of a slot's row: its date and play time, why it cannot load, or that it is empty.
-const char* SlotDetail(const StateSlotCopy& slot) {
+const char* SlotDetail(const StateSlot& slot) {
     if (!slot.used) return kSlotEmpty;
     return slot.why[0] != '\0' ? slot.why : slot.when;
 }
@@ -302,13 +303,14 @@ void DrawSlotList() {
     char name[kSlotNameMax];
     char id[32];
     for (int i = 0; i < g_slot_count; ++i) {
-        const StateSlotCopy& slot = g_slots[i];
+        const StateSlot& slot = g_held->slot[i];
         float u0, v0, u1, v1;
         EngineMenuGameSlotName(i, name, sizeof name);
         EngineMenuGameCellUv(i, &u0, &v0, &u1, &v1);
         std::snprintf(id, sizeof id, "##save_slot_%d", i);
+        const ImTextureRef picture = EngineMenuGameSlotHasPicture(&slot) ? thumbnail : ImTextureRef();
         if (md3::StateSlotRow(id, name, SlotDetail(slot), slot.used != 0, slot.why[0] != '\0',
-                              g_selected_slot == i, thumbnail, ImVec2(u0, v0), ImVec2(u1, v1)))
+                              g_selected_slot == i, picture, ImVec2(u0, v0), ImVec2(u1, v1)))
             g_selected_slot = i;
     }
 }
@@ -316,7 +318,7 @@ void DrawSlotList() {
 // The buttons of the selected slot. The Auto slot has no Save: the runtime writes that slot before a load, never by hand.
 void DrawSlotActions() {
     const int slot = g_selected_slot;
-    const int actions = EngineMenuGameSlotActions(slot, &g_slots[slot], EngineMenuStateLoadSupported() != 0);
+    const int actions = EngineMenuGameSlotActions(slot, &g_held->slot[slot], EngineMenuStateLoadSupported() != 0);
     if ((actions & ENGINE_MENU_SLOT_SAVE) != 0) {
         if (md3::Button("##slot_save", kSlotSaveLabel, md3::ButtonKind::Filled))
             EngineMenuStateRequest(STATE_SAVE, slot);
@@ -414,8 +416,9 @@ void DrawAutoBackupRow() {
 void DrawSaveStatesCard() {
     md3::CardBegin(kSaveStatesCardId);
     md3::SectionTitle(kSaveStatesTitle);
+    EngineMenuStateSlotsWant();
     CopySlots();
-    if (!g_slots_failed && g_slot_count > 0) {
+    if (g_held != nullptr && g_slot_count > 0) {
         DrawSlotList();
         ImGui::Spacing();
         DrawSlotActions();
@@ -426,7 +429,7 @@ void DrawSaveStatesCard() {
     DrawStateSlotsRow();
     DrawAutoBackupRow();
     md3::CardEnd();
-    if (!g_slots_failed && g_slot_count > 0) DrawSlotDialogs();
+    if (g_held != nullptr && g_slot_count > 0) DrawSlotDialogs();
 }
 
 // The Input card: the input_mode setting row, drawn with the settings model's own rule.

@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "nx/runtime/state.h" /* StateSlotCopy and the STATE_* limits, which the save states' card reads */
+#include "nx/runtime/state_slots.h" /* StateSlot, StateSlots and the STATE_* limits, which the save states' card reads */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -47,7 +47,9 @@ void EngineMenuGameSlotName(int slot, char* out, size_t size);
 // The buttons of slot from its copy, and whether the host can load a save state at all: a mask of ENGINE_MENU_SLOT_*.
 // The Auto slot has no Save; a used slot has Delete; a used slot with an empty why has Load too, when load_supported
 // is set.
-int EngineMenuGameSlotActions(int slot, const StateSlotCopy* copy, bool load_supported);
+int EngineMenuGameSlotActions(int slot, const StateSlot* copy, bool load_supported);
+// Whether a slot's row shows a picture: true only for a used slot with a thumbnail.
+bool EngineMenuGameSlotHasPicture(const StateSlot* slot);
 // "Load Slot N?" and "Delete Slot N?", with the auto slot's name.
 void EngineMenuGameLoadTitle(int slot, char* out, size_t size);
 void EngineMenuGameDeleteTitle(int slot, char* out, size_t size);
@@ -87,12 +89,14 @@ int EngineMenuGamePlayerPaused(void);
 enum { ENGINE_MENU_GAME_PAUSE, ENGINE_MENU_GAME_EXIT };
 void EngineMenuGameAction(int action);
 
-// The save states' card (the Game page): state.c keeps the slot list, and the page reads a copy of it and sends its
-// requests. The slots are state.h's StateSlotCopy, with its STATE_SLOTS_MAX, STATE_SLOT_WHEN, STATE_SLOT_WHY,
-// STATE_THUMB_W, STATE_THUMB_H and STATE_SAVE, STATE_LOAD, STATE_DELETE.
-// The slots changed since *generation, copied under the list's lock: the count (1 or more) and *generation set; 0 when
-// the list did not change; -1 for bad arguments. The caller owns out and its thumbnails.
-int EngineMenuStateSlotsCopy(StateSlotCopy* out, int max, unsigned* generation);
+// The save states' card (the Game page): state.c publishes the slot list, and the page holds it by reference and
+// sends its requests. The slots are state_slots.h's StateSlot, with state.h's STATE_SLOTS_MAX, STATE_SLOT_WHEN,
+// STATE_SLOT_WHY, STATE_THUMB_W, STATE_THUMB_H and STATE_SAVE, STATE_LOAD, STATE_DELETE.
+// The page asks for a read at the next state_poll. The published block is returned when its generation is newer than
+// have_gen (NULL when there is none or no new one), with one reference that the page releases when it holds the next.
+void EngineMenuStateSlotsWant(void);
+const StateSlots* EngineMenuStateSlotsAcquire(unsigned have_gen);
+void EngineMenuStateSlotsRelease(const StateSlots* block);
 // A save, load or delete of slot (0 the auto slot), and the slot list read again: done on the frontend's thread.
 void EngineMenuStateRequest(int op, int slot);
 void EngineMenuStateRefresh(void);

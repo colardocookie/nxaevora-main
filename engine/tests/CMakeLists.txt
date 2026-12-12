@@ -991,6 +991,15 @@ target_link_libraries(snx-test-hud PRIVATE scarletnx-common m)
 target_include_directories(snx-test-hud PRIVATE "${PROJECT_BINARY_DIR}/generated")
 add_test(NAME hud COMMAND snx-test-hud)
 
+# The save state slot lists' store (src/nx/runtime/state_slots.c): the read rule and a block's reference count and
+# release, with a counting destroy function.
+add_executable(snx-test-state-slots state_slots.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/state_slots.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c")
+snx_test_target(snx-test-state-slots 11)
+target_link_libraries(snx-test-state-slots PRIVATE scarletnx-common m)
+target_include_directories(snx-test-state-slots PRIVATE "${PROJECT_BINARY_DIR}/generated")
+add_test(NAME state_slots COMMAND snx-test-state-slots)
+
 add_executable(snx-test-stats stats.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/stats.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/vpad.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")

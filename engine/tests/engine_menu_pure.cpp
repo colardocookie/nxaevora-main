@@ -320,7 +320,7 @@ void CheckSaveStates() {
     Check(name[0] == '\0', "a slot past 32 has no name");
 
     // An empty slot has Save only; the Auto slot has no Save even when it holds a state.
-    static StateSlotCopy slot{};
+    static StateSlot slot{};
     Check(EngineMenuGameSlotActions(0, &slot, true) == 0, "the auto slot has no Save");
     Check(EngineMenuGameSlotActions(3, &slot, true) == ENGINE_MENU_SLOT_SAVE, "an empty slot has Save only");
 
@@ -368,6 +368,19 @@ void CheckSaveStates() {
     EngineMenuGameLoadBody(0, 1, body, sizeof body);
     Check(std::strstr(body, "The Auto slot first keeps the current game.") == nullptr,
           "no auto backup sentence for the auto slot");
+
+    // A slot shows a picture only when it is used and has a thumbnail.
+    {
+        unsigned char thumb[4] = {};
+        StateSlot picture{};
+        picture.thumb = thumb;
+        Check(!EngineMenuGameSlotHasPicture(&picture), "an unused slot has no picture");
+        picture.used = 1;
+        Check(EngineMenuGameSlotHasPicture(&picture), "a used slot with a thumbnail has a picture");
+        picture.thumb = nullptr;
+        Check(!EngineMenuGameSlotHasPicture(&picture), "a used slot without a thumbnail has no picture");
+        Check(!EngineMenuGameSlotHasPicture(nullptr), "no slot has no picture");
+    }
 
     // Cells of 6 columns by 6 rows: cell 0, cell 7 (column 1, row 1) and cell 32 (column 2, row 5).
     CheckCellUv(0, 0.0f, 0.0f, 1.0f / 6.0f, 1.0f / 6.0f, "cell 0 is the first cell");

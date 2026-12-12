@@ -15,14 +15,6 @@
 #define STATE_THUMB_W   320
 #define STATE_THUMB_H   180
 
-/* a slot's copy for the renderer's thread: the state file's fields and a thumbnail in the caller's buffer */
-typedef struct {
-    char when[STATE_SLOT_WHEN]; /* when it was saved, and the play time then; "" for an empty slot */
-    char why[STATE_SLOT_WHY];   /* why it can't be loaded, "" when it can */
-    int used;                   /* the slot's file was read: when says what it holds */
-    unsigned char thumb[STATE_THUMB_W * STATE_THUMB_H * 4]; /* RGBA8, zeroed when it has no thumbnail */
-} StateSlotCopy;
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -45,9 +37,6 @@ void state_slot_next(void); /* F9: the next slot, said with what it holds */
 void state_request(int op, int slot);
 /* the slot list read again at the next state_poll, from any thread: the Game page opens, or the slot count changed */
 void state_slots_refresh(void);
-/* The slots as last published, copied under ui_lock into out, max of them: the count copied (1 or more) when the list
-   changed since *generation, which it sets; 0 when not changed; -1 for bad arguments. The caller owns out */
-int state_slots_copy(StateSlotCopy* out, int max, unsigned* generation);
 /* at each pass of the frontend's loop: an unattended run's saves and loads (the state_save and state_load settings),
    what the player asked for, and the slot list that the Game page reads */
 void state_poll(void);

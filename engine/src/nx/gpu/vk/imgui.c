@@ -460,6 +460,14 @@ void imgui_state_thumbs_dirty(int cell, const unsigned char* rgba) {
     g_thumb_dirty |= 1ull << cell;
 }
 
+/* every cell forgotten: the page calls it before it marks a new list's cells, so no cell keeps the old block. The
+   atlas is not needed: the cells and their dirty bits are cleared either way */
+void imgui_state_thumbs_forget(void) {
+    int cell;
+    for (cell = 0; cell < ENGINE_MENU_THUMB_CELLS; ++cell) g_thumb_cells[cell] = NULL;
+    g_thumb_dirty = 0;
+}
+
 /* the dirty cells' copies into the frame, before the draw data; a cell that the frame's staging cannot hold waits */
 static void thumb_upload(VkCommandBuffer cb) {
     const VkDeviceSize cell_bytes = (VkDeviceSize)STATE_THUMB_W * STATE_THUMB_H * 4;
