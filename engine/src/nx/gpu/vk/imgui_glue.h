@@ -108,6 +108,8 @@ void imgui_glue_thumb_unregister(VkDescriptorSet set);
    changed. imgui.c records the copies of the dirty cells into the frame before the draw data. */
 unsigned long long imgui_state_thumbs_texture(void);
 void imgui_state_thumbs_dirty(int cell, const unsigned char* rgba);
+/* every cell forgotten, also when the atlas is not ready: the page calls it before it marks a new list's cells */
+void imgui_state_thumbs_forget(void);
 
 #ifdef __cplusplus
 }
