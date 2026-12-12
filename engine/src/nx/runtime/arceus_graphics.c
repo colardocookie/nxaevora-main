@@ -4,8 +4,6 @@
 #include "nx/runtime/arceus_graphics.h"
 
 void arceus_graphics_note_disabled(int upscaler, int quality, int render_resolution) {
-    if (upscaler == ARCEUS_UPSCALER_DLSS)
-        LOG_LIMIT(1, "arceus-graphics: Upscaler %d (DLSS) is not available; it counts as Off\n", upscaler);
     if (quality == ARCEUS_UPSCALING_QUALITY_ULTRA_PERFORMANCE)
         LOG_LIMIT(1, "arceus-graphics: Upscaling quality %d (Ultra Performance) is not available; it counts as "
                      "Native\n", quality);

@@ -439,8 +439,9 @@ setting Upscaler
     default 0
     startup
     words Off|DLSS|FSR|XeSS|Spatial
-    help An upscaler scales the scene up to the render resolution. It uses TAA, so TAA is on with it. DLSS is not
-    help available in this build. A change applies at the next start. Spatial is this engine's own scaler.
+    help An upscaler scales the scene up to the render resolution. It uses TAA, so TAA is on with it. DLSS needs
+    help NVIDIA's DLSS module, snx_upscaler_dlss.dll, beside the program, built by the user, and the item is grey
+    help without it. A change applies at the next start. Spatial is this engine's own scaler.
 setting Upscaling quality
     key upscaling_quality
     group Anti-aliasing and upscaling

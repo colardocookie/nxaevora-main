@@ -31,6 +31,14 @@ static inline const char* snx_module_text(int why) {
     }
 }
 
+/* The name of the DLSS module in SNX_ARCEUS_UPSCALER and the Upscaler row, and its file beside the program. */
+#define SNX_MODULE_DLSS_NAME "dlss"
+#ifdef _WIN32
+#define SNX_MODULE_DLSS_FILE "snx_upscaler_dlss.dll"
+#else
+#define SNX_MODULE_DLSS_FILE "snx_upscaler_dlss.so"
+#endif
+
 /* Where a name is known. fsr and xess are part of the program. dlss is a module, in the self-test and, since DL2, in
    the game. NOT_IN_GAME is kept for a name known to the self-test alone; none is so now. */
 enum { SNX_MODULE_NAME_UNKNOWN, SNX_MODULE_NAME_BUILT_IN, SNX_MODULE_NAME_MODULE, SNX_MODULE_NAME_NOT_IN_GAME };
@@ -38,8 +46,40 @@ static inline int snx_module_name(const char* name, int selftest) {
     if (!name) return SNX_MODULE_NAME_UNKNOWN;
     if (!strcmp(name, "fsr") || !strcmp(name, "xess")) return SNX_MODULE_NAME_BUILT_IN;
     (void)selftest;
-    if (!strcmp(name, "dlss")) return SNX_MODULE_NAME_MODULE;
+    if (!strcmp(name, SNX_MODULE_DLSS_NAME)) return SNX_MODULE_NAME_MODULE;
     return SNX_MODULE_NAME_UNKNOWN;
+}
+
+/* Why the path of the DLSS module beside the program was not made. */
+enum {
+    SNX_MODULE_PATH_OK,
+    SNX_MODULE_PATH_NO_PROGRAM, /* the program's path is not known */
+    SNX_MODULE_PATH_NO_FOLDER,  /* the program's path has no separator */
+    SNX_MODULE_PATH_TOO_LONG    /* the caller's buffer has no room */
+};
+static inline const char* snx_module_path_text(int why) {
+    switch (why) {
+        case SNX_MODULE_PATH_OK: return "the module's file is named by its full path";
+        case SNX_MODULE_PATH_NO_PROGRAM: return "the program's path is not known";
+        case SNX_MODULE_PATH_NO_FOLDER: return "the program's path has no folder";
+        default: return "the module's path has no room in the buffer";
+    }
+}
+/* The full path of the DLSS module's file: the program's folder, up to its last separator, then the file's name.
+   path is empty on a refusal. */
+static inline int snx_module_dlss_path(const char* program, char* path, size_t size) {
+    if (!path || size == 0) return SNX_MODULE_PATH_TOO_LONG;
+    path[0] = 0;
+    if (!program || !program[0]) return SNX_MODULE_PATH_NO_PROGRAM;
+    size_t folder = 0;
+    for (size_t i = 0; program[i]; i++)
+        if (program[i] == '/' || program[i] == '\\') folder = i + 1;
+    if (!folder) return SNX_MODULE_PATH_NO_FOLDER;
+    const size_t file = sizeof SNX_MODULE_DLSS_FILE;
+    if (folder + file > size) return SNX_MODULE_PATH_TOO_LONG;
+    memcpy(path, program, folder);
+    memcpy(path + folder, SNX_MODULE_DLSS_FILE, file);
+    return SNX_MODULE_PATH_OK;
 }
 
 /* 1 when the path names one file fully, so that loading it searches no folder. On Windows: a drive, a colon and
