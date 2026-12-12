@@ -5,6 +5,10 @@
 // every row the model has, and the number field parses on its own.
 
 #include "nx/gpu/vk/menu_settings.h"
+// arceus_graphics.h holds C functions and has no extern "C" guard: a C++ unit needs the block.
+extern "C" {
+#include "nx/runtime/arceus_graphics.h"
+}
 
 #include <climits>
 #include <cmath>
@@ -73,9 +77,7 @@ extern "C" int menu_settings_row_shown(const ImguiSettingRow* row, const ImguiSe
     if (anti_aliasing == nullptr || !WordValue(anti_aliasing, "TAA", &taa) || anti_aliasing->ivalue != taa)
         return 0;
     if (upscaler_row) return 1;
-    int off = 0;
-    if (upscaler == nullptr || !WordValue(upscaler, "Off", &off) || upscaler->ivalue == off) return 0;
-    return 1;
+    return upscaler != nullptr && arceus_graphics_upscaler_active(upscaler->ivalue);
 }
 
 extern "C" int menu_settings_cards(const ImguiSettingRow* rows, const int* shown, int count, int* out, int max) {

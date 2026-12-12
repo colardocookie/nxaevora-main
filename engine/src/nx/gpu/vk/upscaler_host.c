@@ -75,28 +75,17 @@ static const SnxUpscalerApi* module_adapter(const char* name) {
     static int tried;
     if (tried) return api;
     tried = 1;
-#ifdef _WIN32
-    static const char file[] = "snx_upscaler_dlss.dll";
-#else
-    static const char file[] = "snx_upscaler_dlss.so";
-#endif
     char* program = snx_executable(NULL);
-    char path[4096];
-    size_t folder = 0;
+    char path[SNX_PATH_SIZE];
     int why = SNX_MODULE_NOT_FULL_PATH;
-    /* the program's own folder: up to its last separator */
-    for (size_t i = 0; program && program[i]; i++)
-        if (program[i] == '/' || program[i] == '\\') folder = i + 1;
-    if (program && folder && folder + sizeof file <= sizeof path) {
-        memcpy(path, program, folder);
-        memcpy(path + folder, file, sizeof file);
+    if (snx_module_dlss_path(program, path, sizeof path) == SNX_MODULE_PATH_OK)
         api = vk_upscaler_module_load(path, module_log, &why);
-    } else
+    else
         path[0] = 0;
     free(program);
     if (!api)
         WARN("arceus-upscaler: %s is not available: %s (%s beside the program%s%s)\n", name, snx_module_text(why),
-             file, path[0] ? ", " : "", path);
+             SNX_MODULE_DLSS_FILE, path[0] ? ", " : "", path);
     return api;
 }
 void* vk_upscaler_library_beside(const char* file, char* tried, size_t tried_size) {

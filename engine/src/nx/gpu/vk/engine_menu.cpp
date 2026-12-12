@@ -142,12 +142,14 @@ extern "C" EngineMenuPointer engine_menu_pointer(int phase, uint64_t id, float f
 #include "nx/gpu/vk/md3/md3_theme.h"
 #include "nx/gpu/vk/md3/md3_widgets.h"
 #include "nx/gpu/vk/menu_settings.h"
-// log.h and arceus_graphics.h hold C functions and have no extern "C" guard: a C++ unit needs the block.
+// common.h, log.h and arceus_graphics.h hold C functions and have no extern "C" guard: a C++ unit needs the block.
 extern "C" {
+#include "common/utilities/common.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/input_mode.h"
 #include "nx/runtime/arceus_graphics.h"
 }
+#include "nx/gpu/vk/upscaler_module.h"
 
 namespace {
 
@@ -203,6 +205,7 @@ constexpr const char* kPerformancePageName = "Performance";
 constexpr const char* kMousePageName = "Mouse";
 constexpr const char* kControllersPageName = "Controllers";
 constexpr const char* kRestartSupporting = "Saved. Applies after a restart.";
+constexpr const char* kDlssModuleReason = "needs " SNX_MODULE_DLSS_FILE " beside the program";
 constexpr const char* kTextOnlySupporting = "Edit it in the .ini file";
 constexpr double kPresetEpsilon = 1e-6;
 
@@ -587,6 +590,19 @@ void DrawTextFieldRow(const ImguiSettingRow& row, char* text) {
     if (md3::TextField("##value", text, row.text_size)) imgui_settings_set(row.key, text);
 }
 
+// 1 when the DLSS module's file is beside the program. The file is tested once for the session, and it is not
+// loaded.
+bool DlssModuleBesideProgram() {
+    static int present = -1;
+    if (present >= 0) return present != 0;
+    char* program = snx_executable(nullptr);
+    char path[SNX_PATH_SIZE];
+    const int named = snx_module_dlss_path(program, path, sizeof path);
+    free(program);
+    present = named == SNX_MODULE_PATH_OK && snx_is_file(path);
+    return present != 0;
+}
+
 void DrawIntWordsRow(const ImguiSettingRow& row) {
     const int step = row.step > 0 ? row.step : 1;
     const int lo = static_cast<int>(row.lo);
@@ -613,7 +629,7 @@ void DrawIntWordsRow(const ImguiSettingRow& row) {
     for (int i = 0; i < count; ++i) {
         const int value = lo + i * step;
         const bool dlss = row.key != nullptr && std::strcmp(row.key, "upscaler") == 0 &&
-                          value == ARCEUS_UPSCALER_DLSS;
+                          value == ARCEUS_UPSCALER_DLSS && !DlssModuleBesideProgram();
         const bool quality = quality_row && !arceus_graphics_quality_usable(value, render_choice);
         if (dlss || quality) disabled[disabled_count++] = i;
     }
@@ -750,6 +766,8 @@ void DrawSettingRow(const ImguiSettingRow& row) {
     const char* supporting = row.help;
     if (row.flags & IMGUI_SETTING_RESTART)
         supporting = kRestartSupporting;
+    else if (row.key != nullptr && std::strcmp(row.key, "upscaler") == 0 && !DlssModuleBesideProgram())
+        supporting = kDlssModuleReason;
     else if (widget == MENU_WIDGET_TEXT_ONLY)
         supporting = kTextOnlySupporting;
     char id[96];

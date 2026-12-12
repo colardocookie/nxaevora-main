@@ -8,13 +8,14 @@
 #include "nx/gpu/vk/scale.h" /* vk_render_scale, vk_render_word: the render resolution sizes and words */
 #include "nx/gpu/vk/temporal_spatial.h" /* temporal_spatial_size: the size the spatial hand-over takes */
 #include "nx/runtime/platform/log.h" /* LOG_LIMIT: a row value this build does not offer */
+#include "nx/gpu/vk/upscaler_module.h" /* SNX_MODULE_DLSS_NAME: the module that the DLSS row value names */
 enum {
     ARCEUS_ANTI_ALIASING_OFF,
     ARCEUS_ANTI_ALIASING_FXAA,
     ARCEUS_ANTI_ALIASING_SMAA,
     ARCEUS_ANTI_ALIASING_TAA
 };
-/* The values of the Upscaler row. This build does not offer DLSS. */
+/* The values of the Upscaler row; DLSS is a module beside the program. */
 enum {
     ARCEUS_UPSCALER_OFF,
     ARCEUS_UPSCALER_DLSS,
@@ -73,14 +74,18 @@ static inline const char* arceus_graphics_quality_word(int value) {
     if (value == ARCEUS_UPSCALING_QUALITY_ULTRA_PERFORMANCE) return "Ultra Performance";
     return "unknown";
 }
-/* 1 for the Upscaler row's values that scale the scene: FSR, XeSS and Spatial. Off and DLSS do not. */
+/* 1 for the Upscaler row's values that run an upscaler: DLSS, FSR, XeSS and Spatial. Off does not. */
 static inline int arceus_graphics_upscaler_active(int value) {
-    return value == ARCEUS_UPSCALER_FSR || value == ARCEUS_UPSCALER_XESS || value == ARCEUS_UPSCALER_SPATIAL;
+    return value == ARCEUS_UPSCALER_DLSS || value == ARCEUS_UPSCALER_FSR || value == ARCEUS_UPSCALER_XESS ||
+           value == ARCEUS_UPSCALER_SPATIAL;
 }
-/* The switch's name for the Upscaler row: fsr, xess or spatial, else none. */
+/* The switch's name for the Upscaler row: dlss, fsr, xess or spatial, else none. */
 static inline const char* arceus_graphics_upscaler(int value) {
-    if (!arceus_graphics_upscaler_active(value)) return NULL;
-    return value == ARCEUS_UPSCALER_FSR ? "fsr" : value == ARCEUS_UPSCALER_XESS ? "xess" : "spatial";
+    if (value == ARCEUS_UPSCALER_DLSS) return SNX_MODULE_DLSS_NAME;
+    if (value == ARCEUS_UPSCALER_FSR) return "fsr";
+    if (value == ARCEUS_UPSCALER_XESS) return "xess";
+    if (value == ARCEUS_UPSCALER_SPATIAL) return "spatial";
+    return NULL;
 }
 /* The SNX_ARCEUS_SCENE_SCALE text for the Upscaling quality row: Native and Ultra Performance give none. */
 static inline const char* arceus_graphics_scene_scale(int value) {

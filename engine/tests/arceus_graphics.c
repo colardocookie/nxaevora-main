@@ -57,10 +57,10 @@ int main(void) {
     clear_switches();
 
     /* One line in a run from two translation units: this unit's query and arceus_graphics_unit.c's share the
-       DLSS line's counter, so the run writes it once. */
+       Ultra Performance line's counter, so the run writes it once. */
     {
-        g_settings.upscaler = ARCEUS_UPSCALER_DLSS;
-        g_settings.upscaling_quality = ARCEUS_UPSCALING_QUALITY_NATIVE;
+        g_settings.upscaler = ARCEUS_UPSCALER_OFF;
+        g_settings.upscaling_quality = ARCEUS_UPSCALING_QUALITY_ULTRA_PERFORMANCE;
         g_settings.anti_aliasing = ARCEUS_ANTI_ALIASING_OFF;
         const int shared_before = g_log_lines;
         arceus_graphics("SNX_ARCEUS_UPSCALER");
@@ -82,13 +82,39 @@ int main(void) {
                 assert(arceus_graphics_quality_usable(quality, render) == expected[render][quality]);
     }
 
-    /* The Upscaler row's names: Off and the unavailable DLSS have none */
+    /* The Upscaler row's active values: every value but Off */
+    assert(!arceus_graphics_upscaler_active(ARCEUS_UPSCALER_OFF));
+    assert(arceus_graphics_upscaler_active(ARCEUS_UPSCALER_DLSS));
+    assert(arceus_graphics_upscaler_active(ARCEUS_UPSCALER_FSR));
+    assert(arceus_graphics_upscaler_active(ARCEUS_UPSCALER_XESS));
+    assert(arceus_graphics_upscaler_active(ARCEUS_UPSCALER_SPATIAL));
+
+    /* The Upscaler row's names: Off has none, DLSS gives the module's name, and the built-in ones are unchanged */
     assert(arceus_graphics_upscaler(ARCEUS_UPSCALER_OFF) == NULL);
-    assert(arceus_graphics_upscaler(ARCEUS_UPSCALER_DLSS) == NULL);
+    assert(equals(arceus_graphics_upscaler(ARCEUS_UPSCALER_DLSS), SNX_MODULE_DLSS_NAME));
+    assert(snx_module_name(arceus_graphics_upscaler(ARCEUS_UPSCALER_DLSS), 0) == SNX_MODULE_NAME_MODULE);
     assert(equals(arceus_graphics_upscaler(ARCEUS_UPSCALER_FSR), "fsr"));
     assert(equals(arceus_graphics_upscaler(ARCEUS_UPSCALER_XESS), "xess"));
     assert(equals(arceus_graphics_upscaler(ARCEUS_UPSCALER_SPATIAL), "spatial"));
     assert(arceus_graphics_upscaler(5) == NULL);
+
+    /* The DLSS module's file beside the program: its folder and the platform's file name */
+    {
+        char path[256];
+#ifdef _WIN32
+        assert(snx_module_dlss_path("C:\\a\\b\\prog.exe", path, sizeof path) == SNX_MODULE_PATH_OK);
+        assert(equals(path, "C:\\a\\b\\snx_upscaler_dlss.dll"));
+#else
+        assert(snx_module_dlss_path("/a/b/prog", path, sizeof path) == SNX_MODULE_PATH_OK);
+        assert(equals(path, "/a/b/snx_upscaler_dlss.so"));
+#endif
+        assert(snx_module_dlss_path("prog", path, sizeof path) == SNX_MODULE_PATH_NO_FOLDER && path[0] == 0);
+        assert(snx_module_dlss_path("", path, sizeof path) == SNX_MODULE_PATH_NO_PROGRAM && path[0] == 0);
+        assert(snx_module_dlss_path(NULL, path, sizeof path) == SNX_MODULE_PATH_NO_PROGRAM && path[0] == 0);
+        assert(snx_module_dlss_path("C:\\a\\b\\prog.exe", path, 8) == SNX_MODULE_PATH_TOO_LONG &&
+               path[0] == 0);
+        assert(snx_module_path_text(SNX_MODULE_PATH_NO_FOLDER) != NULL);
+    }
 
     /* The Upscaling quality row's scale: Native and the unavailable Ultra Performance have none */
     assert(arceus_graphics_scene_scale(ARCEUS_UPSCALING_QUALITY_NATIVE) == NULL);
@@ -159,6 +185,13 @@ int main(void) {
     assert(equals(arceus_graphics("SNX_ARCEUS_UPSCALER"), "fsr"));
     assert(equals(arceus_graphics("SNX_ARCEUS_SCENE_SCALE"), "2/3"));
     assert(equals(arceus_graphics("SNX_ARCEUS_FIXED_RESOLUTION"), "1"));
+
+    /* DLSS with Quality: the module's name, 2/3 and the fixed resolution 1, as the built-in upscalers */
+    g_settings.upscaler = ARCEUS_UPSCALER_DLSS;
+    assert(equals(arceus_graphics("SNX_ARCEUS_UPSCALER"), SNX_MODULE_DLSS_NAME));
+    assert(equals(arceus_graphics("SNX_ARCEUS_SCENE_SCALE"), "2/3"));
+    assert(equals(arceus_graphics("SNX_ARCEUS_FIXED_RESOLUTION"), "1"));
+    g_settings.upscaler = ARCEUS_UPSCALER_FSR;
 
     /* #191: the row lookup gives the row's own values for each kind, and no value for an unknown name */
     assert(equals(arceus_graphics_row("SNX_ARCEUS_UPSCALER"), "fsr"));
@@ -246,12 +279,12 @@ int main(void) {
     g_settings.upscaler = ARCEUS_UPSCALER_DLSS;
     assert(arceus_graphics("SNX_ARCEUS_TEMPORAL_RECT") == NULL);
 
-    /* A disabled INI value counts as Off or Native, and its row and value go to the log */
+    /* A disabled INI quality counts as Native, and its row and value go to the log. DLSS is active and keeps TAA */
     g_settings.upscaler = ARCEUS_UPSCALER_DLSS;
     g_settings.upscaling_quality = ARCEUS_UPSCALING_QUALITY_ULTRA_PERFORMANCE;
     g_settings.anti_aliasing = ARCEUS_ANTI_ALIASING_OFF;
-    assert(arceus_graphics("SNX_ARCEUS_UPSCALER") == NULL);
-    assert(arceus_graphics("SNX_ARCEUS_TEMPORAL") == NULL);
+    assert(equals(arceus_graphics("SNX_ARCEUS_UPSCALER"), SNX_MODULE_DLSS_NAME));
+    assert(equals(arceus_graphics("SNX_ARCEUS_TEMPORAL"), "taa"));
     assert(arceus_graphics("SNX_ARCEUS_SCENE_SCALE") == NULL);
     assert(arceus_graphics("SNX_ARCEUS_FIXED_RESOLUTION") == NULL);
     assert(g_log_lines > 0);
