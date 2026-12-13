@@ -14,7 +14,7 @@
 #endif
 #include "nx/gpu/vk/upscaler_preset.h" /* SNX_UPSCALER_PRESET_*: the render preset's values */
 
-#define SNX_UPSCALER_ABI 6
+#define SNX_UPSCALER_ABI 7
 /* the one symbol a separate module exports: it returns its functions for this ABI number, or NULL */
 #define SNX_UPSCALER_ENTRY "snx_upscaler_api"
 
@@ -172,15 +172,15 @@ typedef struct SnxUpscalerApi {
 /* The host's log for a module of its own, which cannot use the runtime's: one whole line without its newline. It
    copies the line, may be called from any thread, and never calls into the module. */
 typedef void (*SnxUpscalerLog)(const char* line);
-/* A separate module's one export (since ABI 4 it is handed the log): its table for this ABI number, or NULL.
-   It starts nothing. */
-typedef const SnxUpscalerApi* (*SnxUpscalerEntry)(uint32_t abi, SnxUpscalerLog log);
+/* A separate module's one export (since ABI 4 it is handed the log, and since ABI 7 the NGX data folder, a full
+   path in UTF-8, or NULL when the host has none): its table for this ABI number, or NULL. It starts nothing. */
+typedef const SnxUpscalerApi* (*SnxUpscalerEntry)(uint32_t abi, SnxUpscalerLog log, const char* data_dir);
 #ifdef __cplusplus
 extern "C"
 #endif
-/* gpu/vk/upscaler_module.c: the table of the module at this full path, handed the log, or NULL with why
-   (upscaler_module.h) */
-const SnxUpscalerApi* vk_upscaler_module_load(const char* path, SnxUpscalerLog log, int* why);
+/* gpu/vk/upscaler_module.c: the table of the module at this full path, handed the log and the NGX data folder
+   (NULL when the host has none), or NULL with why (upscaler_module.h) */
+const SnxUpscalerApi* vk_upscaler_module_load(const char* path, SnxUpscalerLog log, const char* data_dir, int* why);
 #ifdef __cplusplus
 extern "C" {
 #endif

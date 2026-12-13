@@ -110,8 +110,12 @@ int join(wchar_t* out, const wchar_t* format, ...) {
 }
 
 // The folders, fixed before the instance exists: NGX looks for the feature library in the module's own folder (a
-// request, not a guarantee), and writes its data in snx-ngx-data under it. 1 when both are there and writable.
+// request, not a guarantee), and writes its data in the folder the host gave at the entry call. 1 when both are
+// there and writable.
 wchar_t g_folder[kPath], g_data[kPath];
+// Whether g_data holds the host's NGX data folder, and if not, why
+enum { kDataMissing, kDataNotConverted, kDataGiven };
+int g_data_state = kDataMissing;
 int g_folders; // 0 not asked yet, 1 ready, -1 refused
 int folders() {
     if (g_folders) return g_folders > 0;
@@ -141,8 +145,10 @@ int folders() {
         return 0;
     }
     g_folder[cut] = 0;
-    if (!join(g_data, L"%ls\\snx-ngx-data", g_folder)) {
-        say("arceus-upscaler: dlss is not available: the path of NGX's data folder could not be made whole");
+    if (g_data_state != kDataGiven) {
+        say("arceus-upscaler: dlss is not available: %s",
+            g_data_state == kDataNotConverted ? "the host's NGX data folder could not be converted from UTF-8"
+                                              : "the host gave no NGX data folder");
         return 0;
     }
     utf8(g_data, shown, sizeof shown);
@@ -893,10 +899,17 @@ const SnxUpscalerApi g_api = {SNX_UPSCALER_ABI, "dlss", instance_extensions, dev
                               evaluate, destroy, shutdown, VK_FORMAT_UNDEFINED};
 } // namespace
 
-// The one export: the table for our number, or nothing. It keeps the host's log and starts nothing.
-extern "C" __declspec(dllexport) const SnxUpscalerApi* snx_upscaler_api(uint32_t abi, SnxUpscalerLog log) {
+// The one export: the table for our number, or nothing. It keeps the host's log, copies and converts the host's
+// NGX data folder, and starts nothing.
+extern "C" __declspec(dllexport) const SnxUpscalerApi* snx_upscaler_api(uint32_t abi, SnxUpscalerLog log,
+                                                                        const char* data_dir) {
     if (abi != SNX_UPSCALER_ABI) return nullptr;
     g_log = log;
+    if (data_dir && data_dir[0]) {
+        const int wide = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data_dir, -1, g_data, (int)kPath);
+        g_data_state = wide > 0 ? kDataGiven : kDataNotConverted;
+    } else
+        g_data_state = kDataMissing;
     char value[16] = "";
     const DWORD n = GetEnvironmentVariableA("SNX_ARCEUS_DLSS_JITTER_SIGN", value, sizeof value);
     if (n && n < sizeof value) {
