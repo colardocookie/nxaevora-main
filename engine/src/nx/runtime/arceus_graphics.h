@@ -169,4 +169,13 @@ static inline const char* arceus_graphics(const char* name) {
     arceus_graphics_note_disabled(g_settings.upscaler, g_settings.upscaling_quality, g_settings.render_resolution);
     return row;
 }
+/* The contract's render preset for the adapter named, as the game hands it: DLSS's SNX_ARCEUS_DLSS_PRESET value, K
+   when that is unset; every other adapter the module's default. */
+static inline int arceus_graphics_upscaler_preset(const char* adapter) {
+    if (adapter && !strcmp(adapter, "dlss")) {
+        const char* text = arceus_graphics("SNX_ARCEUS_DLSS_PRESET");
+        return text ? arceus_graphics_dlss_preset_value(text) : SNX_UPSCALER_PRESET_K;
+    }
+    return SNX_UPSCALER_PRESET_DEFAULT;
+}
 #endif

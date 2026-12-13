@@ -24,15 +24,9 @@ namespace {
 // ours, fixed, GUID-like as NGX asks of a project id (CUSTOM engine)
 const char kProjectId[] = "0f297030-0b63-4170-ac30-3c0d1cb0de45";
 const unsigned kNgxPrinted = 256; // NGX's messages printed in full, the rest counted
-// DL2 point 5: the jitter's sign against NGX's. The self-test's protocol left it unresolved (DL-S3); the user's look
-// in the game chose (+1, +1), the forced (-1, -1) shaking (research 21:20). Every line says so.
-const bool kJitterSignResolved = false; // by the protocol: it is the user's look that chose it
-// SNX_ARCEUS_DLSS_JITTER_SIGN (research 18:45): an experiment that forces the sign handed to NGX in place of the
-// protocol's, read once at the module's entry. Unset or not one of the eight values: as without it.
-int g_sign[2] = {1, 1};
-bool g_sign_forced;
-char g_sign_note[96] =
-    " [the jitter's sign (+1, +1), chosen by the user's look in the game (forced -- shook)]";
+// DL2 point 5: the jitter's sign against NGX's is (+1, +1), chosen by the self-test's sign protocol at native size
+// and at 1/2 (2026-12-13, DLSS 310.9.16, preset K and preset M).
+const int kSign[2] = {1, 1};
 const uint32_t kNamesMost = 32;
 
 SnxUpscalerLog g_log;
@@ -51,12 +45,6 @@ void say(const char* format, ...) {
     if ((size_t)n >= sizeof line) memcpy(line + sizeof line - sizeof cut, cut, sizeof cut);
     size_t end = strlen(line);
     while (end && (line[end - 1] == '\n' || line[end - 1] == '\r')) line[--end] = 0;
-    const bool append_sign_note = !kJitterSignResolved || g_sign_forced;
-    if (append_sign_note) {
-        const size_t note = strlen(g_sign_note) + 1;
-        if (end + note > sizeof line) end = sizeof line - note;
-        memcpy(line + end, g_sign_note, note);
-    }
     g_log(line);
 }
 
@@ -801,7 +789,7 @@ NVSDK_NGX_Resource_VK resource(const SnxUpscalerImage& im, VkImageAspectFlags as
 }
 int evaluate(SnxUpscaler* u, const SnxUpscalerFrame* f) {
     Context* x = reinterpret_cast<Context*>(u);
-    const int* plus = g_sign; /* (+1, +1), or the experiment's forced sign */
+    const int* plus = kSign;
     const SnxUpscalerImage* frame_images[4] = {&f->colour, &f->depth, &f->motion, &f->output};
     snx_dlss::Handed handed[4];
     for (int k = 0; k < 4; k++) {
@@ -910,18 +898,6 @@ extern "C" __declspec(dllexport) const SnxUpscalerApi* snx_upscaler_api(uint32_t
         g_data_state = wide > 0 ? kDataGiven : kDataNotConverted;
     } else
         g_data_state = kDataMissing;
-    char value[16] = "";
-    const DWORD n = GetEnvironmentVariableA("SNX_ARCEUS_DLSS_JITTER_SIGN", value, sizeof value);
-    if (n && n < sizeof value) {
-        g_sign_forced = snx_dlss::jitter_sign_forced(value, g_sign) != 0;
-        if (g_sign_forced)
-            snprintf(g_sign_note, sizeof g_sign_note, " [the jitter's sign (%+d, %+d) forced by experiment, not chosen "
-                     "by the protocol]", g_sign[0], g_sign[1]);
-        else
-            say("arceus-upscaler: dlss: SNX_ARCEUS_DLSS_JITTER_SIGN=%s is not --, -+, +-, ++ (or mm, mp, pm, pp): not "
-                "used", value);
-    } else if (n)
-        say("arceus-upscaler: dlss: SNX_ARCEUS_DLSS_JITTER_SIGN is too long: not used");
     return &g_api;
 }
 static_assert(std::is_same<decltype(&snx_upscaler_api), SnxUpscalerEntry>::value, "the export's type");

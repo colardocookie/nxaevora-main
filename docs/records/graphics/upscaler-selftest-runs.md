@@ -28,7 +28,30 @@ history and can be out of date.
 - The self-test runs the DL1 integration matrix and judges no quality. Its result is FAIL with one known library
   deviation alone: the reset at 1/2 in performance mode (`engine/src/nx/gpu/vk/upscaler_selftest.c:2151`,
   `:2911`; `engine/src/nx/gpu/vk/temporal.c:3939`).
+  Correction, 2026-12-13: the known deviation is the reset with preset M, in every suite, and not the reset at 1/2
+  alone. The runs of 2026-12-13 are in the section below. Before the self-test gave NGX the game's preset, its 2/3 suite
+  ran with preset K and was exact.
 - No report number is recorded for this run.
+
+## DLSS, runs of 2026-12-13
+
+These runs used DLSS 310.9.16 on an RTX 2060 SUPER. The rule of the known deviation is in
+[ai-upscaling.md](../../dev/engine/ai-upscaling.md), in the DLSS part.
+
+- Run A, with preset K (the default): the overall line was `DL1 integration checks, quality unassessed: PASS`, with no
+  FAIL. The sign protocol at (+1, +1) passed. The reset at 2/3 up, against a fresh context, was 0.000786.
+- Run B, with preset M (`SNX_ARCEUS_DLSS_PRESET=m`), in its final state: the overall line was `FAIL, with 1 known
+  library deviation alone (the reset with preset M, 6 lines)`. The six FAIL lines are the reset suites at 1/2 up and
+  down (0.005978) and at 2/3 up (0.005015), each at the far plane 5000 and at infinity. The budget is 0.005. The control
+  without the reset flag is 0.041 to 0.043, so the reset improves. The sign protocol at 1/2 passed with (+1, +1), and
+  case 7 had no validation message and passed.
+- With preset M at native size, the reset leaves 0.003862 and 0.004223, under the budget. Native did not fail in run B.
+- The cause: the 2/3 suite runs in Quality mode, whose library default is preset K. Before the self-test gave the game's
+  preset, 2/3 ran with preset K and was exact. The game's preset now goes to every mode, so with preset M every suite
+  shows the M reset behaviour.
+- An earlier run, before the self-test gave NGX the game's preset, had the driver's DLSS override on (`Using DRS Overridden Preset K`). Its reset at 1/2 was
+  0.000927 and passed. Runs without the override give 0.005978 at 1/2 with preset M.
+- No report number is recorded for these runs.
 
 ## What was built and not run
 

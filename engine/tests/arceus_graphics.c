@@ -50,6 +50,26 @@ static void clear_switches(void) {
     unset_flag("SNX_ARCEUS_TEMPORAL_NEAREST");
 }
 
+/* The contract's render preset for an adapter: DLSS's switch (K when unset), the module's default otherwise */
+static void test_upscaler_preset(void) {
+    g_settings.dlss_model_presets = ARCEUS_DLSS_PRESET_K;
+    unset_flag("SNX_ARCEUS_DLSS_PRESET");
+    assert(arceus_graphics_upscaler_preset("dlss") == SNX_UPSCALER_PRESET_K);
+    flag("SNX_ARCEUS_DLSS_PRESET", "k");
+    assert(arceus_graphics_upscaler_preset("dlss") == SNX_UPSCALER_PRESET_K);
+    flag("SNX_ARCEUS_DLSS_PRESET", "m");
+    assert(arceus_graphics_upscaler_preset("dlss") == SNX_UPSCALER_PRESET_M);
+    flag("SNX_ARCEUS_DLSS_PRESET", "l");
+    assert(arceus_graphics_upscaler_preset("dlss") == SNX_UPSCALER_PRESET_L);
+    flag("SNX_ARCEUS_DLSS_PRESET", "x");
+    assert(arceus_graphics_upscaler_preset("dlss") == SNX_UPSCALER_PRESET_DEFAULT);
+    flag("SNX_ARCEUS_DLSS_PRESET", "m");
+    assert(arceus_graphics_upscaler_preset("fsr") == SNX_UPSCALER_PRESET_DEFAULT);
+    assert(arceus_graphics_upscaler_preset("xess") == SNX_UPSCALER_PRESET_DEFAULT);
+    assert(arceus_graphics_upscaler_preset(NULL) == SNX_UPSCALER_PRESET_DEFAULT);
+    unset_flag("SNX_ARCEUS_DLSS_PRESET");
+}
+
 int main(void) {
     const int saved_aa = g_settings.anti_aliasing;
     const int saved_upscaler = g_settings.upscaler;
@@ -345,6 +365,8 @@ int main(void) {
     flag("SNX_ARCEUS_TEMPORAL_CLAMP", "minmax");
     assert(equals(arceus_graphics("SNX_ARCEUS_TEMPORAL_CLAMP"), "minmax"));
     unset_flag("SNX_ARCEUS_TEMPORAL_CLAMP");
+
+    test_upscaler_preset();
 
     g_settings.anti_aliasing = saved_aa;
     g_settings.upscaler = saved_upscaler;

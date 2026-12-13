@@ -21,7 +21,6 @@ See [arceus-timing.md](arceus-timing.md).
 | `SNX_ARCEUS_SCENE_SCALE` | `1/2`, `3/5`, `2/3`, `3/4`, `4/5` | unset | Sets a scene scale below native size. The rectangle is the render size. With an active upscaler, the Upscaling quality row sets it to the scale of its value, when that value fits the render resolution (see [engine-menu.md](engine-menu.md)). See `docs/records/game/arceus-timing.md`, "Scene scale". |
 | `SNX_ARCEUS_TARGET_FPS` | a number | unset | Sets the nominal frame time. It is 1 divided by the number, when that is at most 0.25 second. Otherwise, and when the switch is unset, it is a sixtieth of a second (`temporal.c:3929`, `temporal_math.h:1449`). |
 | `SNX_ARCEUS_XESS_OUTPUT=b10g11r11` | `b10g11r11` | four 32 bit floats | A test override for the XeSS output format. No run uses it. |
-| `SNX_ARCEUS_DLSS_JITTER_SIGN` | `--`, `-+`, `+-`, `++`, `mm`, `mp`, `pm`, `pp` | protocol (+1, +1) | Forces the DLSS jitter sign. This is an experiment. |
 
 ## How it works
 
@@ -278,11 +277,19 @@ The DLSS Model Presets row, which sets `SNX_ARCEUS_DLSS_PRESET`, chooses the ren
 
 When the NVIDIA App's DLSS override is on, NGX loads the driver's DLSS library and not the file beside the program, and the App's preset can win over the game's preset.
 
-In the game, DLSS runs DLAA at native size, and its vectors have two channels. The jitter sign is (+1, +1), following the user's look. `SNX_ARCEUS_DLSS_JITTER_SIGN`
-forces one of eight values. Below native size, the mode is NGX's optimal mode.
+In the game, DLSS runs DLAA at native size, and its vectors have two channels. The jitter sign is (+1, +1), the sign
+that the self-test's sign protocol chose. Any other jitter sign is a FAIL in the protocol. Below native size, the mode
+is NGX's optimal mode.
 
-The self-test runs the integration matrix at native size, at 1/2 and at 2/3. It makes no quality claim. The result is FAIL, with one known deviation of the
-library: a reset at 1/2 in performance mode (`gpu/vk/upscaler_selftest.c:2151`, `:2911`; `gpu/vk/temporal.c:3939`). The licence question is open, in issue #120.
+The self-test runs the integration matrix at native size, at 1/2 and at 2/3. It makes no quality claim. It gives NGX the
+game's render preset in all six suites: each size, up and down. The preset is the value of `SNX_ARCEUS_DLSS_PRESET` when
+that is set, and the settings row otherwise. The default is preset K. With preset K, the default, the result is PASS. With preset M, the result is FAIL, with one known deviation of
+the library: the reset with preset M. The licence question is open, in issue #120.
+
+A reset FAIL is the known deviation only when the reset improves on no reset, the upscaler is DLSS and the preset is M.
+The gate is `selftest_reset_known` in `gpu/vk/upscaler_selftest.h`. With preset M, NGX keeps state across the reset, and
+the error stays at about 0.004 to 0.006 in each suite. A reset FAIL with preset K, with preset L or with the default is
+a plain FAIL.
 
 ### The upscaler's self-test (`SNX_ARCEUS_UPSCALER_SELFTEST=<adapter>`)
 
@@ -442,5 +449,5 @@ that they agree with the SDK on that scene. Region means can pass with a few bad
 
 - The game path is experimental, and it has not been played.
 - The self-test results are these. XeSS PASS. FSR FAIL, with the open edge budgets and case 4, whose open point is in [upscaler-selftest-runs.md](../../records/graphics/upscaler-selftest-runs.md).
-  DLSS FAIL, with one known library deviation, a reset at 1/2.
+  DLSS PASS with preset K (the default), and FAIL with preset M, with one known library deviation, the reset with preset M.
 - The pre-run checks are open. The DLSS licence is open, in issue #120.
