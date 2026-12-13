@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright 2026 the NXAevora contributors
+#
+# Publish the newest green build of a push to main as a nightly in nxaevora/NXAevora-Nightly.
+# The build is the Windows zip that "Build NXAevora (Windows)" uploaded. This workflow does not build or test.
+name: Publish nightly
+
+on:
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+# One publish at a time. A run that waits is not cancelled, so no nightly is lost.
+concurrency:
+  group: nightly-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish the nightly
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Find the newest successful run
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIGHTLY_TOKEN: ${{ secrets.NIGHTLY_TOKEN }}
+        run: python3 tools/publish_nightly.py --repo ${{ github.repository }} --to nxaevora/NXAevora-Nightly --find-run
+
+      - name: Download the Windows artifact
+        if: steps.run.outputs.sha != ''
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: nxaevora-windows-x86_64
+          run-id: ${{ steps.run.outputs.run }}
+          github-token: ${{ github.token }}
+          path: artifacts
+
+      - name: Publish the nightly
+        if: steps.run.outputs.sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIGHTLY_TOKEN: ${{ secrets.NIGHTLY_TOKEN }}
+        run: >-
+          python3 tools/publish_nightly.py
+          --repo ${{ github.repository }}
+          --to nxaevora/NXAevora-Nightly
+          --sha ${{ steps.run.outputs.sha }}
+          --artifacts artifacts
+          --keep 10

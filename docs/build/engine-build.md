@@ -118,6 +118,8 @@ The DLL names in this list are those of the state with `libLLVM-23`. The number 
 major version. When MSYS2 ships another major version, the names change, and you must find the new names again. Make the
 copy again after each build, because the build changes the program file.
 
+The CI makes the same kind of copy after each build of `main`. It runs `tools/package_portable.py`, which also copies the DLLs by itself and adds their licence texts. It then writes one zip with the top folder `NXAevora`. The steps of the CI and of the nightly builds are in [nightly-release.md](nightly-release.md).
+
 ## 8. Build the DLSS module (optional)
 
 The DLSS module, `snx_upscaler_dlss.dll`, is optional. Without it, the DLSS item of the Upscaler row in the engine menu is grey, and the other upscalers work. The [DLSS section of the upscaling guide](../dev/engine/ai-upscaling.md#dlss) says where the module must be when the program runs.
