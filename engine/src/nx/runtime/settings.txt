@@ -452,6 +452,15 @@ setting Upscaling quality
     help How much the active upscaler scales the scene: Native no scale, Quality 2/3, Balanced 3/5, Performance 1/2.
     help Ultra Performance is not available in this build. Native gives no scene scale. A change applies at the next
     help start. A value that the upscaler cannot take at the render resolution is greyed out and counts as Native.
+setting DLSS Model Presets
+    key dlss_preset
+    group Anti-aliasing and upscaling
+    int 0 2
+    default 0
+    startup
+    words DLSS 4 - Preset K|DLSS 4.5 - Preset M|DLSS 4.5 - Preset L
+    help The preset for NVIDIA's DLSS module only. K is DLSS 4, and M and L are DLSS 4.5. A preset that the
+    help driver or the module does not have falls back to the module's default. A change applies at the next start.
 setting Vsync
     key vsync
     group Presentation and video

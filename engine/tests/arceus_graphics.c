@@ -38,6 +38,7 @@ static int equals(const char* got, const char* want) {
 }
 static void clear_switches(void) {
     unset_flag("SNX_ARCEUS_UPSCALER");
+    unset_flag("SNX_ARCEUS_DLSS_PRESET");
     unset_flag("SNX_ARCEUS_SCENE_SCALE");
     unset_flag("SNX_ARCEUS_FIXED_RESOLUTION");
     unset_flag("SNX_ARCEUS_TEMPORAL_RECT");
@@ -54,6 +55,7 @@ int main(void) {
     const int saved_upscaler = g_settings.upscaler;
     const int saved_quality = g_settings.upscaling_quality;
     const int saved_render = g_settings.render_resolution;
+    const int saved_preset = g_settings.dlss_model_presets;
     clear_switches();
 
     /* One line in a run from two translation units: this unit's query and arceus_graphics_unit.c's share the
@@ -122,6 +124,27 @@ int main(void) {
     assert(equals(arceus_graphics_scene_scale(ARCEUS_UPSCALING_QUALITY_BALANCED), "3/5"));
     assert(equals(arceus_graphics_scene_scale(ARCEUS_UPSCALING_QUALITY_PERFORMANCE), "1/2"));
     assert(arceus_graphics_scene_scale(ARCEUS_UPSCALING_QUALITY_ULTRA_PERFORMANCE) == NULL);
+
+    /* The DLSS Model Presets row: its switch text, the environment's value over it, and the preset a text names */
+    {
+        g_settings.upscaler = ARCEUS_UPSCALER_DLSS;
+        g_settings.dlss_model_presets = ARCEUS_DLSS_PRESET_K;
+        assert(equals(arceus_graphics_row("SNX_ARCEUS_DLSS_PRESET"), "k"));
+        g_settings.dlss_model_presets = ARCEUS_DLSS_PRESET_M;
+        assert(equals(arceus_graphics_row("SNX_ARCEUS_DLSS_PRESET"), "m"));
+        g_settings.dlss_model_presets = ARCEUS_DLSS_PRESET_L;
+        assert(equals(arceus_graphics_row("SNX_ARCEUS_DLSS_PRESET"), "l"));
+        assert(arceus_graphics_dlss_preset(3) == NULL);
+        g_settings.dlss_model_presets = ARCEUS_DLSS_PRESET_K;
+        assert(equals(arceus_graphics("SNX_ARCEUS_DLSS_PRESET"), "k"));
+        assert(arceus_graphics_dlss_preset_value("k") == SNX_UPSCALER_PRESET_K);
+        assert(arceus_graphics_dlss_preset_value("m") == SNX_UPSCALER_PRESET_M);
+        assert(arceus_graphics_dlss_preset_value("l") == SNX_UPSCALER_PRESET_L);
+        const int preset_lines = g_log_lines;
+        assert(arceus_graphics_dlss_preset_value("x") == SNX_UPSCALER_PRESET_DEFAULT);
+        assert(g_log_lines == preset_lines + 1);
+        assert(arceus_graphics_dlss_preset_value(NULL) == SNX_UPSCALER_PRESET_DEFAULT);
+    }
 
     /* The TAA set with no active upscaler, and with one: REJECT alone is left out */
     assert(equals(arceus_graphics_taa("SNX_ARCEUS_TEMPORAL", 0), "taa"));
@@ -298,6 +321,10 @@ int main(void) {
     flag("SNX_ARCEUS_UPSCALER", "off");
     assert(equals(arceus_graphics("SNX_ARCEUS_UPSCALER"), "off"));
     unset_flag("SNX_ARCEUS_UPSCALER");
+    g_settings.dlss_model_presets = ARCEUS_DLSS_PRESET_K;
+    flag("SNX_ARCEUS_DLSS_PRESET", "m");
+    assert(equals(arceus_graphics("SNX_ARCEUS_DLSS_PRESET"), "m"));
+    unset_flag("SNX_ARCEUS_DLSS_PRESET");
     flag("SNX_ARCEUS_SCENE_SCALE", "0.75");
     assert(equals(arceus_graphics("SNX_ARCEUS_SCENE_SCALE"), "0.75"));
     unset_flag("SNX_ARCEUS_SCENE_SCALE");
@@ -323,6 +350,7 @@ int main(void) {
     g_settings.upscaler = saved_upscaler;
     g_settings.upscaling_quality = saved_quality;
     g_settings.render_resolution = saved_render;
+    g_settings.dlss_model_presets = saved_preset;
     clear_switches();
     puts("arceus_graphics: all checks passed");
     return 0;

@@ -105,19 +105,26 @@ int main() {
         upscaler_row.key = "upscaler";
         ImguiSettingRow quality_row = upscaler;
         quality_row.key = "upscaling_quality";
+        ImguiSettingRow preset_row = upscaler;
+        preset_row.key = "dlss_preset";
         for (int aa = 0; aa < 4; ++aa) {
             anti_aliasing.ivalue = aa;
-            for (int up = 0; up < 2; ++up) {
+            for (int up = 0; up < 5; ++up) {
                 upscaler.ivalue = up;
                 const bool taa = aa == 3;
                 Check((menu_settings_row_shown(&upscaler_row, &anti_aliasing, &upscaler) != 0) == taa,
                       "the upscaler row shows only for TAA");
                 Check((menu_settings_row_shown(&quality_row, &anti_aliasing, &upscaler) != 0) == (taa && up != 0),
                       "the quality row shows only for TAA and an upscaler that is not Off");
+                Check((menu_settings_row_shown(&preset_row, &anti_aliasing, &upscaler) != 0) == (taa && up == 1),
+                      "the preset row shows only for TAA and DLSS");
             }
         }
         Check(menu_settings_row_shown(&anti_aliasing, &anti_aliasing, &upscaler) != 0,
               "another row of the page shows");
+        anti_aliasing.ivalue = 3;
+        Check(menu_settings_row_shown(&preset_row, &anti_aliasing, nullptr) == 0,
+              "the preset row does not show without an upscaler row");
     }
 
     // Decision 7: a whole number in lo to hi, and an int overflow is a failure.

@@ -72,11 +72,13 @@ extern "C" int menu_settings_row_shown(const ImguiSettingRow* row, const ImguiSe
     if (row == nullptr || row->key == nullptr) return 1;
     const bool upscaler_row = std::strcmp(row->key, "upscaler") == 0;
     const bool quality_row = std::strcmp(row->key, "upscaling_quality") == 0;
-    if (!upscaler_row && !quality_row) return 1;
+    const bool preset_row = std::strcmp(row->key, "dlss_preset") == 0;
+    if (!upscaler_row && !quality_row && !preset_row) return 1;
     int taa = 0;
     if (anti_aliasing == nullptr || !WordValue(anti_aliasing, "TAA", &taa) || anti_aliasing->ivalue != taa)
         return 0;
     if (upscaler_row) return 1;
+    if (preset_row) return upscaler != nullptr && upscaler->ivalue == ARCEUS_UPSCALER_DLSS;
     return upscaler != nullptr && arceus_graphics_upscaler_active(upscaler->ivalue);
 }
 

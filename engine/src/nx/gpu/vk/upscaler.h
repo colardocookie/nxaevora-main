@@ -12,8 +12,9 @@
 #ifndef VULKAN_CORE_H_
 #include <vulkan/vulkan_core.h>
 #endif
+#include "nx/gpu/vk/upscaler_preset.h" /* SNX_UPSCALER_PRESET_*: the render preset's values */
 
-#define SNX_UPSCALER_ABI 5
+#define SNX_UPSCALER_ABI 6
 /* the one symbol a separate module exports: it returns its functions for this ABI number, or NULL */
 #define SNX_UPSCALER_ENTRY "snx_upscaler_api"
 
@@ -86,6 +87,7 @@ typedef struct {
     uint32_t flags; /* SNX_UPSCALER_* above */
     VkFormat colour_format, depth_format, motion_format, output_format;
     const char* folder; /* one the library may write to, UTF-8 */
+    uint32_t render_preset; /* SNX_UPSCALER_PRESET_* since ABI 6 */
 } SnxUpscalerCreate;
 
 /* What the adapter says of itself at create. One that must submit work on its own is refused by the runtime, but one
@@ -223,7 +225,7 @@ SNX_UPSCALER_AT(SnxUpscalerSizes, image_w, 8);
 SNX_UPSCALER_AT(SnxUpscalerSizes, image_h, 12);
 SNX_UPSCALER_AT(SnxUpscalerSizes, output_w, 16);
 SNX_UPSCALER_AT(SnxUpscalerSizes, output_h, 20);
-SNX_UPSCALER_LAID(SnxUpscalerCreate, 104, 8);
+SNX_UPSCALER_LAID(SnxUpscalerCreate, 112, 8);
 SNX_UPSCALER_AT(SnxUpscalerCreate, sizes, 0);
 SNX_UPSCALER_AT(SnxUpscalerCreate, instance, 24);
 SNX_UPSCALER_AT(SnxUpscalerCreate, physical_device, 32);
@@ -238,6 +240,7 @@ SNX_UPSCALER_AT(SnxUpscalerCreate, depth_format, 84);
 SNX_UPSCALER_AT(SnxUpscalerCreate, motion_format, 88);
 SNX_UPSCALER_AT(SnxUpscalerCreate, output_format, 92);
 SNX_UPSCALER_AT(SnxUpscalerCreate, folder, 96);
+SNX_UPSCALER_AT(SnxUpscalerCreate, render_preset, 104);
 SNX_UPSCALER_LAID(SnxUpscalerTraits, 32, 4);
 SNX_UPSCALER_AT(SnxUpscalerTraits, submits_itself, 0);
 SNX_UPSCALER_AT(SnxUpscalerTraits, takes_rectangle, 4);
