@@ -31,7 +31,6 @@ static void reset_start(const char* name) {
     flag("SNX_ARCEUS_TARGET_FPS", "120");
     flag("SNX_ARCEUS_TEMPORAL_VIEW", NULL);
     flag("SNX_ARCEUS_TEMPORAL_SHARPEN", NULL);
-    flag("SNX_ARCEUS_DLSS_JITTER_SIGN", NULL);
 }
 static int ready(void) {
     TemporalRectGate gate = {0};

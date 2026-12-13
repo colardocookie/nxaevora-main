@@ -13,6 +13,7 @@
 #include "common/gpu/vk/vk_common.h"
 #include "nx/gpu/vk/upscaler.h"
 #include "nx/gpu/vk/upscaler_selftest.h"
+#include "nx/runtime/arceus_graphics.h"
 #include "nx/gpu/vk/temporal_math.h"
 #include "nx/gpu/vk/upscaler_protocol.h"
 #include "nx/runtime/platform/log.h"
@@ -58,6 +59,7 @@ static struct {
     const SnxUpscalerApi* api;
     VkFormat motion_format; /* the vectors' images: two halves for dlss, four for the others */
     VkFormat output_format; /* the adapter's own since ABI 5: four 32 bit floats, or B10G11R11 */
+    int render_preset; /* SNX_UPSCALER_PRESET_*: what the self-test hands NGX, as the game does */
     int dlss; /* DLSS's matrix (DL1b revision 2, research's rulings for N4, D3-4): integration only, not quality */
     int matrix; /* that matrix, for DLSS and for XeSS (XESS-DESIGN.md: DLSS's DL1 matrix and bars) */
     const char* name; /* the adapter's, for the lines */
@@ -90,6 +92,14 @@ static struct {
     SelftestHanded* record; /* when set: what each frame of the inputs handed the adapter, by the frame's number */
     int record_n;
 } g;
+
+/* The preset's name for the start line: k, m, l, or default. */
+static const char* preset_word(int preset) {
+    if (preset == SNX_UPSCALER_PRESET_K) return "k";
+    if (preset == SNX_UPSCALER_PRESET_M) return "m";
+    if (preset == SNX_UPSCALER_PRESET_L) return "l";
+    return "default";
+}
 
 /* one run's inputs, made once and never changed: a sign variant changes only the numbers handed to the adapter */
 typedef struct {
@@ -1097,7 +1107,7 @@ static int context_ready(Session* s, const Inputs* in, const TemporalUpscalerCon
                                     .motion_format = g.motion_format,
                                     .output_format = g.output_format,
                                     .folder = ".",
-                                    .render_preset = SNX_UPSCALER_PRESET_DEFAULT};
+                                    .render_preset = g.render_preset};
     /* An adapter that submits on its own is refused, and so is one that needs a usage the pictures were not made
        with: inputs sampled, the output sampled and storage, all of them copy sources and destinations. */
     const VkImageUsageFlags copies = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -2147,16 +2157,16 @@ static int native_cases(Native* n, NativeForm* F) {
     verdict = reset ? selftest_resized(same, twice, kept) : SELFTEST_FAIL;
     /* research 22:40: a reset nearer than the control but over the bar is said as such, and still fails */
     const int improves = verdict == SELFTEST_FAIL && same < kept;
-    /* research 22:50, astra AGREE: at 1/2 (performance) such a reset is NGX's known deviation, still a FAIL, counted
-       apart so that the summary tells it from any other failure */
-    const int known = improves && g.dlss && n->size == HALF_SIZE;
+    /* research 22:50, astra AGREE: a reset with preset M is NGX's known deviation, still a FAIL, counted apart so
+       that the summary tells it from any other failure */
+    const int known = selftest_reset_known(improves, g.dlss, g.render_preset);
     SAY(ST "%s: the reset frame against a fresh context's %.6f (at most %.3f), two fresh contexts given the same two "
            "frames (the gate's first and the reset frame) %.6f, the control without the flag %.6f (over %.3f and "
            "over the noise): %s%s%s\n",
         name, same, SELFTEST_RESIZED, twice, kept, SELFTEST_RESIZED, native_word(reset, verdict),
         improves ? ". The reset improves on no reset, and is not equivalent to a fresh context" : "",
-        known ? ". Performance mode keeps state across InReset (DL-S5: 0.004 lasting, 2/3 exact): the known library "
-                "deviation" : "");
+        known ? ". With preset M, NGX keeps state across InReset (DL-S5: 0.004 to 0.006 lasting at every size): "
+                "the known library deviation" : "");
     g.known += known;
     pass &= (verdict == SELFTEST_PASS || known) || skip_rest();
     pass &= (reset && native_asserted(name, &proof, 1, far, &cut, cut.frames - 1, F->form)) || skip_rest();
@@ -2307,8 +2317,8 @@ static int below_native(int up, int half) {
 /* DL2's sign protocol (UPSCALER-DESIGN.md, DL2 revision 2), for DLSS after both native suites: the jitter case's still
    scene at the native size and the finite far plane, at both viewport signs, its first evaluated frame the reset at
    phase 0 (inputs one offset behind). Each of the four jitter sign variants three times, each from a fresh context.
-   Scored: evaluated frames 8 to 15, every pixel, red, green and blue. Decided by selftest_sign_choose. The sign is a
-   finding, not a verdict: only a run that cannot be made fails. */
+   Scored: evaluated frames 8 to 15, every pixel, red, green and blue. Decided by selftest_sign_choose: the expected
+   (+1, +1) is variant 0, another chosen sign is a FAIL, and a protocol that cannot choose is logged only. */
 /* the callbacks so far that are not NGX's own (research 22:20) */
 static u32 messages_now(void) {
     while (__atomic_exchange_n(&g_said_lock, 1, __ATOMIC_ACQUIRE)) {}
@@ -2316,8 +2326,7 @@ static u32 messages_now(void) {
     __atomic_store_n(&g_said_lock, 0, __ATOMIC_RELEASE);
     return n;
 }
-/* D3-4: at below, the 1/2 size on the hand-over's form, a diagnostic only that never sets the sign (5f7a6715): its
-   result is printed apart from the sign's source, and a valid unique one other than (+1, +1) says the step stops */
+/* D3-4: at below, the 1/2 size on the hand-over's form, the same protocol. Its verdict counts in the result. */
 static int sign_protocol(int below) {
     enum { REPEATS = 3, FIRST_SCORED = 8, SCORED = 8, EVALUATED = 16 }; /* the run ends at EVALUATED frames */
     const char* const at = below ? "the sign protocol at 1/2" : "the sign protocol";
@@ -2327,16 +2336,6 @@ static int sign_protocol(int below) {
     int valid = 1, made = 1;
     if (skip_rest()) return 1;
     step(at);
-    /* the experiment's forced sign multiplies every variant's: the protocol would not compare what it says */
-    const char* forced = getenv("SNX_ARCEUS_DLSS_JITTER_SIGN");
-    if (g.dlss && selftest_sign_forcing(forced)) { /* as the module: a value other than its eight is not used */
-        SAY(ST "%s: not run, SNX_ARCEUS_DLSS_JITTER_SIGN is %s (an experiment that forces the sign the module hands "
-               "NGX), and the protocol compares the signs itself\n", at, forced);
-        return 1;
-    }
-    if (g.dlss && forced && forced[0])
-        SAY(ST "%s: SNX_ARCEUS_DLSS_JITTER_SIGN=%s is not one of the module's eight values, which does not use it: "
-               "run as without it\n", at, forced);
     double *reference = malloc(sizeof(double) * picture), *work = malloc(sizeof(double) * picture);
     double* outputs = malloc(sizeof(double) * picture * SCORED * REPEATS);
     u8 *regions = malloc(pixels), *everywhere = malloc(pixels);
@@ -2425,29 +2424,20 @@ static int sign_protocol(int below) {
     if (skip_rest()) return 1;
     const u32 said = messages_now() - messages;
     if (!g.validation || !g.checks_asked || said) valid = 0;
+    int verdict = SELFTEST_SIGN_UNRESOLVED;
     if (made) {
         for (int sign = 0; sign < 2; sign++)
             SAY(ST "%s %s: scores %.6f %.6f %.6f %.6f for %s %s %s %s\n", at, sign ? "down" : "up", score[sign][0],
                 score[sign][1], score[sign][2], score[sign][3], variants[0], variants[1], variants[2], variants[3]);
         const int chosen = selftest_sign_choose(score, noise, valid);
-        if (!below)
-            SAY(ST "the sign protocol: noise %.6f (the floor %.3f), %u validation messages during it (NGX's own "
-                   "not counted), runs %s. The jitter's sign: %s%s\n", noise, SELFTEST_SIGN_NOISE_FLOOR, said,
-                valid ? "valid" : "NOT all valid",
-                chosen < 0 ? "UNRESOLVED, (+1, +1) is used" : variants[chosen < 0 ? 0 : chosen],
-                chosen < 0 ? "" : ", lowest at both viewport signs by more than four times the noise");
-        else {
-            SAY(ST "%s: noise %.6f (the floor %.3f), %u validation messages during it (NGX's own not counted), runs "
-                   "%s. The protocol: %s%s. The sign (+1, +1), from the user's look\n", at, noise,
-                SELFTEST_SIGN_NOISE_FLOOR, said,
-                valid ? "valid" : "NOT all valid", chosen < 0 ? "unresolved" : variants[chosen],
-                chosen < 0 ? "" : ", lowest at both viewport signs by more than four times the noise");
-            if (chosen > 0)
-                SAY(ST "%s: STOP: a valid, unique result other than (+1, +1) contradicts the user's look. DLSS below "
-                       "native is not to be run in the game until it is understood (nothing is switched)\n", at);
-        }
+        verdict = selftest_sign_verdict(chosen);
+        SAY(ST "%s: noise %.6f (the floor %.3f), %u validation messages during it (NGX's own not counted), runs %s. "
+               "The jitter's sign: %s. The expected sign is (+1, +1): %s\n", at, noise, SELFTEST_SIGN_NOISE_FLOOR, said,
+            valid ? "valid" : "NOT all valid", chosen < 0 ? "UNRESOLVED, (+1, +1) is used" : variants[chosen],
+            verdict == SELFTEST_SIGN_PASS ? "PASS"
+                                          : verdict == SELFTEST_SIGN_FAIL ? "FAIL" : "not a failure, logged only");
     }
-    return made;
+    return made && verdict != SELFTEST_SIGN_FAIL;
 }
 
 /* The edge case, for the jitter's signs, on a still grey picture with two edges. Seven pictures of the same frozen
@@ -2759,7 +2749,9 @@ static int edges_announce(void) {
 /* The mode. The process's result: 0 when every case passed and the validation layer was there and silent. */
 int vk_upscaler_selftest(const char* adapter) {
     int pass = 1;
-    LOG(ST "started for the adapter \"%s\". No game is loaded and no window is opened\n", adapter);
+    g.render_preset = arceus_graphics_upscaler_preset(adapter);
+    LOG(ST "started for the adapter \"%s\", its render preset %s. No game is loaded and no window is opened\n",
+        adapter, preset_word(g.render_preset));
     if (!edges_announce()) return 1;
     g.api = vk_upscaler_adapter_selftest(adapter);
     g.dlss = !strcmp(adapter, "dlss");
@@ -2800,7 +2792,7 @@ int vk_upscaler_selftest(const char* adapter) {
         pass &= native(0) || skip_rest();
         g.generation++;
         pass &= sign_protocol(0) || skip_rest();
-        /* D3-4: below the native size at 1/2 and 2/3 of the output, then the sign protocol at 1/2 as a diagnostic */
+        /* D3-4: below the native size at 1/2 and 2/3 of the output, then the sign protocol at 1/2 (a wrong sign fails) */
         for (int half = 1; half >= 0; half--)
             for (int up = 1; up >= 0; up--) {
                 g.generation++;
@@ -2911,10 +2903,12 @@ int vk_upscaler_selftest(const char* adapter) {
     if (g.matrix) { /* DL1 judges integration only: every call, every value, every run, the lifecycle, case 7 */
         if (pass && g.known) /* every other check passed: the failure is the known deviation's alone */
             LOG(ST "DL1 integration checks, quality unassessed: FAIL, with 1 known library deviation alone (the reset "
-                   "at 1/2 in performance mode, %d lines, research 22:50) and nothing else failed\n", g.known);
+                   "with preset M, %d lines, research 22:50) and nothing else failed\n",
+                g.known);
         else
             LOG(ST "%s integration checks, quality unassessed: %s%s\n", g.dlss ? "DL1" : g.name, pass ? "PASS" : "FAIL",
-                !pass && g.known ? ", and besides the known library deviation (the reset at 1/2) another check failed"
+                !pass && g.known ? ", and besides the known library deviation (the reset with preset M) another check "
+                                       "failed"
                                  : "");
         LOG(ST "quality: not assessed in %s\n", g.dlss ? "DL1" : "this matrix");
     } else

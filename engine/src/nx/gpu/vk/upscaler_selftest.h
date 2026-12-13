@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "nx/gpu/vk/upscaler_preset.h"
 
 /* A viewport as Vulkan has it: a point at ndc n is at pixel (n x 0.5 + 0.5) x (w, h) + (x, y). h may be negative. */
 /* Whether the switch's value asks for the self-test: any value but none, an empty one, "0" and "off". A launcher
@@ -371,6 +372,14 @@ static inline int selftest_sign_choose(const double score[2][4], double noise, i
     return chosen;
 }
 
+/* The sign protocol's verdict (selftest_sign_choose's result): variant 0 is the expected (+1, +1). Another variant is
+   a FAIL; a result that cannot choose (-1) is logged only. */
+enum { SELFTEST_SIGN_PASS, SELFTEST_SIGN_FAIL, SELFTEST_SIGN_UNRESOLVED };
+static inline int selftest_sign_verdict(int chosen) {
+    if (chosen < 0) return SELFTEST_SIGN_UNRESOLVED;
+    return chosen == 0 ? SELFTEST_SIGN_PASS : SELFTEST_SIGN_FAIL;
+}
+
 /* The verdict of a case whose variants turn the jitter's signs too (cases 1 and 2). The configured variant must
    have strictly the lowest error of all. The margin is asked only of the variants marked in needs: those that
    turn vector signs and leave the jitter's as configured, which the pattern excites. The jitter's own margin
@@ -665,6 +674,11 @@ static inline int selftest_resized(double apart, double noise, double control) {
     if (!(control > SELFTEST_RESIZED) || !(control > noise)) return SELFTEST_BLIND;
     return apart <= SELFTEST_RESIZED ? SELFTEST_PASS : SELFTEST_FAIL;
 }
+/* The reset with preset M is the known library deviation: with preset M, NGX keeps state across InReset, in
+   every mode. It is a FAIL still, counted apart so that the summary tells it from any other failure. */
+static inline int selftest_reset_known(int improves, int dlss, int preset) {
+    return improves && dlss && preset == SNX_UPSCALER_PRESET_M;
+}
 /* research 22:20: VUID-vkCmdDraw-None-09600 inside NGX's evaluation on an image NGX names itself is the library's
    own, counted apart and never silenced. All three must hold: the id, the debug region (a label of the callback or
    the text's own prefix) and at least one image named, every named or unnamed image being NGX's. */
@@ -683,15 +697,6 @@ static inline int selftest_ngx_own(const char* id, const char* text, const char*
         images++;
     }
     return region && images > 0;
-}
-/* SNX_ARCEUS_DLSS_JITTER_SIGN as DLSS's module takes it (dlss_eval.h jitter_sign_forced): 1 for one of its eight
-   values ("--", "-+", "+-", "++", "mm", "mp", "pm", "pp"), 0 for anything else, which the module does not use */
-static inline int selftest_sign_forcing(const char* value) {
-    if (!value || strlen(value) != 2) return 0;
-    const int letters = value[0] == 'm' || value[0] == 'p';
-    for (int k = 0; k < 2; k++)
-        if (letters ? value[k] != 'm' && value[k] != 'p' : value[k] != '+' && value[k] != '-') return 0;
-    return 1;
 }
 static inline int selftest_apart(double difference) { return isfinite(difference) && difference >= SELFTEST_APART; }
 /* How the loader's list of instance layers was read, from the results of the call for the count and of the call

@@ -3956,12 +3956,7 @@ int vk_temporal_spatial_decide(const GpuChannel* ch, const VkSh* vs, const VkSh*
    one line, and the run goes on as without the switch. */
 static void upscaler_start(void) {
     const char* name = arceus_graphics("SNX_ARCEUS_UPSCALER");
-    if (name && !strcmp(name, "dlss")) {
-        const char* preset = arceus_graphics("SNX_ARCEUS_DLSS_PRESET");
-        g_u.render_preset = preset ? arceus_graphics_dlss_preset_value(preset) : SNX_UPSCALER_PRESET_K;
-    } else {
-        g_u.render_preset = SNX_UPSCALER_PRESET_DEFAULT;
-    }
+    g_u.render_preset = arceus_graphics_upscaler_preset(name);
     const char* target = getenv("SNX_ARCEUS_TARGET_FPS");
     g_u.asked = 0;
     if (!name || !name[0] || !strcmp(name, "0") || !strcmp(name, "off")) return;
@@ -3982,20 +3977,10 @@ static void upscaler_start(void) {
     const SnxUpscalerApi* api = vk_upscaler_adapter(name);
     /* DLSS and XeSS take the vectors in two channels (DL2 point 3, XESS-DESIGN.md) */
     g_u.two_channel = !strcmp(name, "dlss") || !strcmp(name, "xess");
-    if (!strcmp(name, "dlss")) {
-        /* SNX_ARCEUS_DLSS_JITTER_SIGN, the module's experiment (research 18:45): said here as the module reads it */
-        const char* forced = getenv("SNX_ARCEUS_DLSS_JITTER_SIGN");
-        int is_forced = 0;
-        static const char* const forcing[8] = {"--", "-+", "+-", "++", "mm", "mp", "pm", "pp"};
-        for (int k = 0; forced && k < 8; k++) is_forced |= !strcmp(forced, forcing[k]);
-        if (is_forced)
-            LOG("arceus-upscaler: dlss in the game (DL2): DLAA at full size, the vectors in two channels. The jitter's "
-                "sign %s is forced by experiment (SNX_ARCEUS_DLSS_JITTER_SIGN), not chosen by the protocol, below "
-                "native too\n", forced);
-        else
-            LOG("arceus-upscaler: dlss in the game (DL2): DLAA at full size, the vectors in two channels. The jitter's "
-                "sign (+1, +1), chosen by the user's look in the game (forced -- shook), below native too (D3-4)\n");
-    }
+    if (!strcmp(name, "dlss"))
+        LOG("arceus-upscaler: dlss in the game (DL2): DLAA at full size, the vectors in two channels. The jitter's "
+            "sign (+1, +1), chosen by the self-test's sign protocol at native size and at 1/2 (2026-12-13, DLSS "
+            "310.9.16), below native too (D3-4)\n");
     SnxUpscalerExtensions instance = {0};
     SnxUpscalerDeviceNeeds device = {0};
     const char* why = NULL;
@@ -4047,7 +4032,7 @@ static void upscaler_start(void) {
     g_t.rect_extras_off = 1;
     /* each adapter's own self-test result (FSR's quality suite, DLSS's and XeSS's integration matrix) */
     const char* tested = !strcmp(name, "dlss") ? "its integration self-test fails on one known library deviation "
-                                                 "alone (the reset at 1/2 in performance mode)"
+                                                 "alone (the reset with preset M)"
                          : !strcmp(name, "xess") ? "its integration self-test passes"
                                                  : "its self-test's result is FAIL (the edge case's budgets and case "
                                                    "4's comparison with a plainly scaled frame are not met)";
