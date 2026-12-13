@@ -645,7 +645,8 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
                 imgui_frame_upscaler(upscaler.kind, upscaler.quality, upscaler.in_w, upscaler.in_h, upscaler.out_w,
                                      upscaler.out_h);
             }
-            vk_imgui_draw(cb, sc, src && game ? g_last_w : fw, src && game ? g_last_h : fh); /* the scaled size */
+            vk_imgui_draw(cb, sc, src && game ? g_last_w : fw, src && game ? g_last_h : fh,
+                          game ? g_vk_present + 1 : g_vk_present); /* the scaled size, and the frame the label reports */
             vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0,
                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);

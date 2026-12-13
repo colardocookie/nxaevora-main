@@ -139,6 +139,26 @@ static void image_barrier(VkCommandBuffer cb, VkImage img, VkPipelineStageFlags2
     vkCmdPipelineBarrier2(cb, &d);
 }
 
+/* the same barrier through the recording ring, for a pass whose draws it holds: it is recorded in their order */
+static void image_barrier_rec(VkCommandBuffer cb, VkImage img, VkPipelineStageFlags2 src_stage,
+                              VkAccessFlags2 src_access, VkImageLayout from, VkPipelineStageFlags2 dst_stage,
+                              VkAccessFlags2 dst_access, VkImageLayout to) {
+    VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                               .srcStageMask = src_stage,
+                               .srcAccessMask = src_access,
+                               .dstStageMask = dst_stage,
+                               .dstAccessMask = dst_access,
+                               .oldLayout = from,
+                               .newLayout = to,
+                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .image = img,
+                               .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1,
+                          .pImageMemoryBarriers = &b};
+    rec_CmdPipelineBarrier2(cb, &d);
+}
+
 /* the game's keyboard box into the frame: its state, under ui_lock (vk_lock then ui_lock, as vk_ui_draw takes them) */
 static void keyboard_view(ImguiKeyboard* k) {
     OverlayKeyboardView v;
@@ -174,6 +194,8 @@ static VkImage g_menu_img;
 static VmaAllocation g_menu_mem;
 static VkImageView g_menu_view;
 static VkExtent2D g_menu_extent;
+/* These live for the process like the device: the engine has no device destroy path; g_menu_pipe is remade on a
+   format change */
 static VkDescriptorSetLayout g_menu_dsl;
 static VkPipelineLayout g_menu_layout;
 static VkPipeline g_menu_pipe;
@@ -356,10 +378,10 @@ static void menu_record(VkCommandBuffer cb, VkImage sc, VkImageView view) {
                                    .pImageInfo = &di};
         vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
     }
-    image_barrier(cb, sc, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                  VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    image_barrier_rec(cb, sc, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     {
         VkRenderingAttachmentInfo at = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
                                         .imageView = view,
@@ -373,7 +395,7 @@ static void menu_record(VkCommandBuffer cb, VkImage sc, VkImageView view) {
                               .pColorAttachments = &at};
         VkViewport vport = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
         VkRect2D sci = {{0, 0}, g_vk.sc_extent};
-        vkCmdBeginRendering(cb, &ri);
+        rec_CmdBeginRendering(cb, &ri);
         vk_render_forget_state();
         rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_menu_pipe);
         rec_CmdSetViewport(cb, 0, 1, &vport);
@@ -381,12 +403,13 @@ static void menu_record(VkCommandBuffer cb, VkImage sc, VkImageView view) {
         rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_menu_layout, 0, 1, &set, 0, NULL);
         rec_CmdPushConstants(cb, g_menu_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof alpha, &alpha);
         rec_CmdDraw(cb, 3, 1, 0, 0);
-        vkCmdEndRendering(cb);
+        rec_CmdEndRendering(cb);
     }
     vk_render_forget_state();
-    image_barrier(cb, sc, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
-                  VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    image_barrier_rec(cb, sc, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 }
 
 /* ---- the save states' thumbnails: one RGBA8 atlas, a cell per slot (engine_menu_game.h), written when the runtime
@@ -708,7 +731,7 @@ void vk_imgui_swapchain_gone(void) {
     g_failed = 0;
 }
 
-void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h) {
+void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h, u32 frame_no) {
     u64 now = plat_ns();
     float dt = g_last_ns ? (float)((double)(now - g_last_ns) * 1e-9) : 0;
     VkImageView view;
@@ -741,6 +764,7 @@ void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h) {
     frame.game_h = (int)game_h;
     frame.vsync = __atomic_load_n(&g_settings.vsync, __ATOMIC_RELAXED);
     frame.anti_aliasing = __atomic_load_n(&g_settings.anti_aliasing, __ATOMIC_RELAXED);
+    frame.aa_frame = vk_temporal_frame(frame_no, &frame.aa_reason);
     frame.scaling_filter = __atomic_load_n(&g_settings.scaling_filter, __ATOMIC_RELAXED);
     frame.fps_limit = limit;
     frame.gpu_uuid = gpu_uuid();

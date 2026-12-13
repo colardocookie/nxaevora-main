@@ -1,31 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* What a fatal error's box (overlay.c's panel, drawn by sdl3.c) is made of: quads of one small atlas, the menu's 8x16
-   CP437 font with a white block for plain fills under it, made in code when the box opens */
+/* The UI's lock: the controls and the menu change on the main thread while the renderer draws them on its own */
 #ifndef SNX_UI_H
 #define SNX_UI_H
 #include "common/cpu/aarch64/cpu.h"
-
-typedef struct {
-    float x, y, w, h; /* where, in the pixels of the picture drawn on */
-    u16 u, v, uw, vh; /* the atlas texels drawn there */
-    u32 rgba;         /* each texel times this colour, R G B A from the low byte */
-} SnxUiQuad;
-typedef struct {
-    SnxUiQuad* q;
-    int n, max; /* quads past max are dropped */
-} SnxUiList;
-
-/* the atlas: glyph c at SNX_UI_FONT_X + c % 16 * 8, SNX_UI_FONT_Y + c / 16 * 16, and 4x4 white texels under them */
-#define SNX_UI_FONT_X       0
-#define SNX_UI_FONT_Y       0
-#define SNX_UI_WHITE_X      0
-#define SNX_UI_WHITE_Y      256
-
-/* a plain rectangle */
-void ui_fill(SnxUiList* l, float x, float y, float w, float h, u32 rgba);
-/* ASCII text, 0xFE the font's square, in 8x16 glyphs at a whole scale; returns the width drawn */
-float ui_text(SnxUiList* l, float x, float y, int scale, const char* s, u32 rgba);
 
 /* the controls and the menu change on the main thread while the renderer draws them on its own: both under this */
 void ui_lock(void);

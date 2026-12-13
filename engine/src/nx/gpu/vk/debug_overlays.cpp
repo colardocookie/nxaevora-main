@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "nx/gpu/vk/debug_overlays_layout.h"
+#include "nx/gpu/vk/aa_label.h"
 #include "nx/gpu/vk/engine_menu.h"
 #include "nx/gpu/vk/imgui_text.h"
 #include "nx/gpu/vk/md3/md3_motion.h"
@@ -394,11 +395,7 @@ ImDrawList* DrawPerformanceWindow(const OverlayRect& rect, const ImVec2& viewpor
                         frame.scaling_filter == 1 ? "Bicubic" : "Bilinear");
             y += row_height + kPerfRowGapPx * s;
 
-            const char* anti_aliasing =
-                frame.anti_aliasing == 3   ? "TAA"
-                : frame.anti_aliasing == 2 ? "SMAA"
-                : frame.anti_aliasing == 1 ? "FXAA"
-                                           : "Off";
+            const char* anti_aliasing = aa_label(frame.anti_aliasing, frame.aa_frame, frame.aa_reason);
             DrawPerfRow(draw, origin, size, y, row_height, s, alpha, "Anti-aliasing", nullptr, anti_aliasing);
             y += row_height + kPerfRowGapPx * s;
 
@@ -607,7 +604,7 @@ ImDrawList* DrawHudWindow(const OverlayRect& rect, const ImVec2& viewport_pos, f
     return draw;
 }
 
-void UpdateFades(bool panel_closed) {
+void UpdateFades(bool panel_closed, const char* hud_list) {
     if (!g_fades_started) {
         md3::ResetTween(kPerfFadeTweenId, 0.0f);
         md3::ResetTween(kInputFadeTweenId, 0.0f);
@@ -616,11 +613,9 @@ void UpdateFades(bool panel_closed) {
     }
     const int level = stats_level();
     if (level != kLevelOff) g_perf_last_level = level;
-    char list[HUD_DEBUG_MAX];
-    hud_debug_get(list, sizeof list);
     const bool perf_on = level != kLevelOff;
     const bool input_on = __atomic_load_n(&g_settings.showcase, __ATOMIC_RELAXED) != 0;
-    const bool hud_on = list[0] != '\0';
+    const bool hud_on = hud_list[0] != '\0';
     const float perf_target = (perf_on && panel_closed) ? 1.0f : 0.0f;
     const float input_target = (input_on && panel_closed) ? 1.0f : 0.0f;
     const float hud_target = (hud_on && panel_closed) ? 1.0f : 0.0f;
@@ -650,7 +645,9 @@ OverlayDrawLists Draw(const ImguiFrame* frame, bool panel_closed) {
                     md3::UiScale(frame->window_h, frame->display_scale));
     md3::SetReduceMotion(engine_menu_reduce_motion());
 
-    UpdateFades(panel_closed);
+    char hud_list[HUD_DEBUG_MAX];
+    hud_debug_get(hud_list, sizeof hud_list);
+    UpdateFades(panel_closed, hud_list);
 
     const bool perf_shown = g_perf_alpha > 0.0f;
     const bool input_shown = g_input_alpha > 0.0f;
@@ -681,12 +678,10 @@ OverlayDrawLists Draw(const ImguiFrame* frame, bool panel_closed) {
     if (perf_shown) PerfCardSize(g_perf_last_level, UpscalerRowShown(frame->upscaler), s, &in.perf_w, &in.perf_h);
     if (input_shown) ShowcaseCardSize(s, &in.input_w, &in.input_h);
     if (hud_shown) {
-        char list[HUD_DEBUG_MAX];
-        hud_debug_get(list, sizeof list);
-        if (list[0] != '\0') {
+        if (hud_list[0] != '\0') {
             const float max_width = kHudMaxWidthRatio * viewport_size.x;
             float text_px = theme.label_large;
-            g_hud_lines = HudWrapText(list, max_width, HudTextWidth, &text_px, g_hud_text, sizeof g_hud_text);
+            g_hud_lines = HudWrapText(hud_list, max_width, HudTextWidth, &text_px, g_hud_text, sizeof g_hud_text);
         }
         float widest = 0.0f;
         ForEachHudLine(g_hud_text, [&](const char* line) {

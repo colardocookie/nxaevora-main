@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* The game's menu (runtime/platform/overlay.c): where it goes, its pages, what a tap, a move or a step does, its look;
-   and ui.c's text and fills */
+/* The game's menu (runtime/platform/overlay.c): where it goes and the toast, and the software keyboard's box */
 #include "nx/runtime/platform/overlay.h"
 #include "nx/runtime/platform/prepare_screen.h"
 #include "nx/runtime/platform/fatal_screen.h"
@@ -41,42 +40,7 @@ void logf_(int lvl, const char* fmt, ...) {
     (void)lvl;
     (void)fmt;
 }
-static SnxUiQuad quads[2048];
-static SnxUiList list;
-static void reset_list(void) {
-    list.q = quads;
-    list.n = 0;
-    list.max = 2048;
-}
-/* the quad of a glyph at a cell, or -1 */
-static int glyph_at(int col, int row, u8 c) {
-    int i;
-    for (i = 0; i < list.n; ++i)
-        if (list.q[i].x == (float)(px + col * 8 * s) && list.q[i].y == (float)(py + row * 16 * s) &&
-            list.q[i].u == SNX_UI_FONT_X + c % 16 * 8 && list.q[i].v == SNX_UI_FONT_Y + c / 16 * 16)
-            return i;
-    return -1;
-}
-/* whether a line of text is drawn from that cell on, in the font's glyphs (a space draws none) */
-static int text_at(int col, int row, const char* text) {
-    int k;
-    for (k = 0; text[k]; ++k)
-        if (text[k] != ' ' && glyph_at(col + k, row, (u8)text[k]) < 0) return 0;
-    return 1;
-}
 
-/* a stopped panel's texts, Close in focus */
-static SnxOverlayError panel_of(const char* name, const char* msg, const char* how, const char* log, const char* said) {
-    SnxOverlayError e;
-    memset(&e, 0, sizeof e);
-    e.name = name;
-    e.msg = msg;
-    e.how = how;
-    e.log = log;
-    e.said = said;
-    e.focus = SNX_OVERLAY_ERROR_CLOSE;
-    return e;
-}
 /* The screen before the game (prepare_screen.c): hidden until told, then up with the name and the steps, and hidden
    again; the copy that the render thread takes says the same */
 static void prepare_screen(void) {
@@ -225,160 +189,6 @@ int main(void) {
         assert(!t.shown && !t.text[0]);
     }
 
-    /* ui.c: a fill draws the block's inner texels and a glyph its cell */
-    {
-        reset_list();
-        ui_fill(&list, 10, 20, 30, 40, 0x11223344u);
-        assert(list.n == 1 && list.q[0].u == SNX_UI_WHITE_X + 1 && list.q[0].v == SNX_UI_WHITE_Y + 1 &&
-               list.q[0].uw == 2 && list.q[0].vh == 2 && list.q[0].rgba == 0x11223344u);
-        assert(ui_text(&list, 0, 0, 2, "A B", 0xFFu) == 3 * 16.0f && list.n == 3); /* a space draws no quad */
-        assert(list.q[1].u == SNX_UI_FONT_X + 'A' % 16 * 8 && list.q[1].v == SNX_UI_FONT_Y + 'A' / 16 * 16 &&
-               list.q[1].uw == 8 && list.q[1].vh == 16 && list.q[1].w == 16.0f && list.q[1].h == 32.0f);
-        assert(list.q[2].x == 2 * 16.0f && list.q[2].u == SNX_UI_FONT_X + 'B' % 16 * 8);
-    }
-    /* a fatal error's panel: a dialog centred on its own rows; the head, the game's name, the error in the failure's
-       colour, its hint, then Share Log and Close at its foot, Close in focus. UTF-8 comes out in the font's bytes, and
-       on a short picture the last paragraphs give up rows so the panel stays on it, what Share Log did last */
-    {
-        float top, row_h;
-        int total, i, close_band = -1, share_band = -1;
-        unsigned plain, focused;
-        SnxOverlayError panel = panel_of("ENDER MAGNOLIA", "vulkan: the GPU device was lost (driver reset or crash)",
-                                         "Share Log sends the game's log, which has what ran last.", NULL, NULL);
-        reset_list();
-        overlay_error_draw(&list, SW, SH, &panel);
-        overlay_place(SW, SH, &px, &py, &s);
-        row_h = 16.0f * (float)s;
-        top = list.q[0].y;
-        total = (int)(list.q[0].h / row_h);
-        C = overlay_cols(SW, s);
-        assert(list.n > 4 && list.q[0].x == (float)px && list.q[0].w == (float)(C * 8 * s) &&
-               list.q[0].rgba >> 24 == 0xFFu);
-        assert(top >= 0 && top + list.q[0].h <= (float)SH && list.q[1].y == top && list.q[1].h == row_h);
-        py = (int)top;
-        assert(text_at(1, 0, "SCARLETNX  /  STOPPED") && text_at(1, 1, "ENDER MAGNOLIA"));
-        assert(
-            text_at(1, 3, "vulkan: the GPU device was lost (driver reset or crash)")); /* one row, as wide as it is */
-        i = glyph_at(1, 3, 'v');
-        assert(i >= 0 && list.q[i].rgba == 0xFF3C47A5u);
-        assert(text_at(1, 5, "The GPU stopped answering and its"));
-        for (i = 0; i < list.n; ++i)
-            if (list.q[i].y == top + row_h * (float)(total - 2) && list.q[i].h == row_h && list.q[i].w == list.q[0].w)
-                close_band = i;
-        assert(close_band >= 0 && text_at(1, total - 2, "\xFE Close") && text_at(1, total - 3, "\xFE Copy path") &&
-               text_at(1, total - 4, "\xFE Share Log"));
-        i = glyph_at(3, total - 4, 'S');
-        assert(i >= 0);
-        plain = list.q[i].rgba;
-        i = glyph_at(3, total - 2, 'C');
-        assert(i >= 0 && list.q[i].rgba != plain);
-        focused = list.q[i].rgba;
-        for (i = 0; i < SNX_OVERLAY_ERROR_ITEMS; ++i)
-            assert(panel.items[i].y == top + row_h * (float)(total - 1 - SNX_OVERLAY_ERROR_ITEMS + i) &&
-                   panel.items[i].h == row_h && panel.items[i].x == list.q[0].x && panel.items[i].w == list.q[0].w);
-        assert(overlay_error_hit(&panel.items[SNX_OVERLAY_ERROR_SHARE], panel.items[0].x + 1, panel.items[0].y + 1));
-        assert(!overlay_error_hit(&panel.items[SNX_OVERLAY_ERROR_SHARE], panel.items[1].x + 1, panel.items[1].y + 1));
-        /* the band follows the focus */
-        panel.focus = SNX_OVERLAY_ERROR_SHARE;
-        list.n = 0;
-        overlay_error_draw(&list, SW, SH, &panel);
-        for (i = 0; i < list.n; ++i)
-            if (list.q[i].y == top + row_h * (float)(total - 4) && list.q[i].h == row_h && list.q[i].w == list.q[0].w)
-                share_band = i;
-        assert(share_band >= 0);
-        i = glyph_at(3, total - 2, 'C');
-        assert(i >= 0 && list.q[i].rgba == plain);
-        i = glyph_at(3, total - 4, 'S');
-        assert(i >= 0 && list.q[i].rgba == focused);
-        /* what Share Log did, over the items, and kept when the picture is short */
-        panel.said = "Log saved to /home/player/.local/state/nxaevora/games/0100ABCD12345000/scarletnx.log.";
-        list.n = 0;
-        overlay_error_draw(&list, SW, 260, &panel);
-        overlay_place(SW, 260, &px, &py, &s);
-        py = (int)list.q[0].y;
-        assert(list.q[0].y >= 0 && list.q[0].y + list.q[0].h <= 260.0f);
-        total = (int)(list.q[0].h / (16.0f * (float)s));
-        for (i = 1, share_band = 0; i < total - 5; ++i) share_band |= text_at(1, i, "Log saved to");
-        assert(share_band);
-        list.n = 0;
-        panel = panel_of("CAF\xC3\x89", "x", "y", NULL, NULL);
-        overlay_error_draw(&list, SW, SH, &panel);
-        overlay_place(SW, SH, &px, &py, &s);
-        py = (int)list.q[0].y;
-        assert(text_at(1, 1, "CAF\x90"));
-        list.n = 0;
-        panel =
-            panel_of("N", "message",
-                     "a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d e f g h i j k l m n o p q r s t u "
-                     "v w x y z a b c d e f g h i j k l m n o p q r s t u v w x y z",
-                     NULL, NULL);
-        overlay_error_draw(&list, SW, 200, &panel);
-        assert(list.q[0].y >= 0 && list.q[0].y + list.q[0].h <= 200.0f);
-    }
-    /* Only visible log rows are a link. Wrapped paths remain one target, and a
-       short screen that hides the path leaves no invisible click target. */
-    {
-        int i, underlines = 0;
-        const char* path = "/home/player/.local/state/nxaevora/A game with a long name.log";
-        SnxOverlayError panel = panel_of("GAME", "message", "The game's log:", path, NULL);
-        SnxOverlayRect link;
-        list.n = 0;
-        overlay_error_draw(&list, SW, SH, &panel);
-        link = panel.link;
-        assert(link.w > 0 && link.h >= 16.0f * (float)s);
-        /* right under its label, no blank row between */
-        overlay_place(SW, SH, &px, &py, &s);
-        py = (int)list.q[0].y;
-        assert(text_at(1, (int)((link.y - (float)py) / (16.0f * (float)s)) - 1, "The game's log:"));
-        assert(overlay_error_hit(&link, link.x, link.y));
-        assert(overlay_error_hit(&link, link.x + link.w - 1, link.y + link.h - 1));
-        assert(!overlay_error_hit(&link, link.x - 1, link.y));
-        assert(!overlay_error_hit(&link, link.x + link.w, link.y));
-        assert(!overlay_error_hit(&link, link.x, link.y + link.h));
-        for (i = 0; i < list.n; ++i)
-            if (list.q[i].x == link.x && list.q[i].h == (float)s && list.q[i].w > 0 && list.q[i].y >= link.y &&
-                list.q[i].y < link.y + link.h)
-                ++underlines;
-        assert(underlines == (int)(link.h / (16.0f * (float)s)));
-        list.n = 0;
-        overlay_error_draw(&list, SW, 160, &panel);
-        assert(!overlay_error_hit(&panel.link, panel.link.x, panel.link.y) && !panel.link.h);
-        list.n = 0;
-        panel = panel_of("GAME", "message", "Share Log", NULL, NULL);
-        overlay_error_draw(&list, SW, SH, &panel);
-        assert(!panel.link.w && !panel.link.h && !overlay_error_hit(NULL, 0, 0));
-        /* Share Log's line takes room from the log's label and the hint first: on a picture the panel just fills with
-           both, the whole path is still there and still a link */
-        {
-            const char* said =
-                "Log saved to /home/player/.local/state/nxaevora/games/0100ABCD12345000/scarletnx.log (path copied).";
-            int whole;
-            panel = panel_of("GAME", "Unsupported instruction ce62c820 at 801b67c",
-                             "The game's log has what ran last:", path, NULL);
-            list.n = 0;
-            overlay_error_draw(&list, 1280, 720, &panel);
-            overlay_place(1280, 720, &px, &py, &s);
-            whole = (int)(panel.link.h / (16.0f * (float)s));
-            for (int height = 720, cut = 0; height >= 200; height -= 4) {
-                int label = 0, rows;
-                panel.said = NULL; /* the log whole at this size, its columns and scale */
-                list.n = 0;
-                overlay_error_draw(&list, 1280, height, &panel);
-                overlay_place(1280, height, &px, &py, &s);
-                whole = (int)(panel.link.h / (16.0f * (float)s));
-                panel.said = said;
-                list.n = 0;
-                overlay_error_draw(&list, 1280, height, &panel);
-                py = (int)list.q[0].y;
-                assert(list.q[0].y >= 0 && list.q[0].y + list.q[0].h <= (float)height);
-                rows = (int)(panel.link.h / (16.0f * (float)s));
-                for (int r = 0; r < 64; ++r) label |= text_at(1, r, "The game's log has");
-                assert(rows == whole || !label);
-                cut |= !label;
-                if (height == 200) assert(cut); /* the sweep got to where rows are cut */
-            }
-        }
-    }
     {
         char url[256];
         assert(fatal_log_url("/tmp/a b#c%?.log", url, sizeof url));
@@ -397,6 +207,6 @@ int main(void) {
         assert(!fatal_log_url("/tmp/a.log", NULL, 0));
     }
     keyboard_box();
-    puts("overlay: placing, the toast, the error's panel, the text and the keyboard's box passed");
+    puts("overlay: placing, the toast and the keyboard's box passed");
     return 0;
 }

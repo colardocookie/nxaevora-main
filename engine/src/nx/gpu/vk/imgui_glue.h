@@ -77,6 +77,8 @@ typedef struct {
     float display_scale;    /* the display's scale, 1.0 for none: the engine menu's UI scale (overlay_display_percent) */
     int vsync;
     int anti_aliasing; /* the setting: 0 off, 1 FXAA, 2 SMAA, 3 TAA */
+    int aa_frame;      /* the temporal pass's result for this frame: AA_FRAME_* (aa_label.h) */
+    int aa_reason;     /* why it did not run, when aa_frame is AA_FRAME_TAA_NOT_RUN */
     int scaling_filter; /* the setting: 0 bilinear, 1 bicubic */
     const char* fps_limit;  /* the setting's text: game, 0 or a number */
     const unsigned char* gpu_uuid; /* the rendering device: 16 bytes */

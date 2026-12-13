@@ -162,7 +162,7 @@ The keys screen was removed by phase 7. `GUI_KEYS` and `--keys` do not exist. Th
 The cache clean is `src/gui/main.c` (`GUI_ASK_CACHE`, about `:3590-3648`), not `clean.c`. `clean.c` cleans old
 `.ini` keys and belongs to the migrate row.
 
-**Old in-game menu** (`src/nx/runtime/platform/overlay.c`, drawn with the quad list of `src/nx/runtime/platform/ui.c`)
+**Old in-game menu** (`src/nx/runtime/platform/overlay.c`, drawn with the quad list of `src/nx/runtime/platform/ui.c`, which `p75-g1` removed)
 
 | Function | Code (current `path:line`) | Target | Shared code to keep |
 |---|---|---|---|
@@ -191,11 +191,11 @@ The cache clean is `src/gui/main.c` (`GUI_ASK_CACHE`, about `:3590-3648`), not `
 
 | Function | Code (current `path:line`) | Target | Shared code to keep |
 |---|---|---|---|
-| Crash panel | `src/nx/runtime/platform/backend/sdl3.c:813` (`fatal_screen`, loop `:813-988`) | stderr, the log and the exit code always. New UI display when the window works | `src/nx/runtime/platform/fatal_screen.c` holds text helpers only (`fatal_share_log` `:10`, `fatal_log_url` `:29`, `fatal_wrap` `:86`, `fatal_cut` `:115`, `fatal_cp437` `:133`). `overlay.c` and `prepare_screen.c:70` use them |
+| Crash panel | `src/nx/runtime/platform/backend/sdl3.c:813` (`fatal_screen`, loop `:813-988`) | stderr, the log and the exit code always. New UI display when the window works | `src/nx/runtime/platform/fatal_screen.c` held text helpers (`fatal_share_log` `:10`, `fatal_log_url` `:29`, `fatal_wrap` `:86` and `fatal_cp437` `:133`). Phase 7.5 change `p75-g1` removed `fatal_wrap` and `fatal_cp437`. `overlay.c` and `prepare_screen.c:70` used them |
 | Shader preparation screen before the game | `prepare_screen.c:38,115` (`prepare_screen_set`, `prepare_screen_draw`) | Progress lines (CLI) and a new UI display | Drawn by `vk_ui_draw` (`src/nx/gpu/vk/ui.c:353`). No other user |
 | Debug warning line | `hud.c:19,46` (`hud_debug_set`, `hud_draw`) | Log. New UI where the user must see it | Drawn by `vk_ui_draw` (`src/nx/gpu/vk/ui.c:364`) |
 | Error and help message boxes | `backend/sdl3.c:1027,1048,1050,1071,1623`, `src/gui/main.c:14484,14486` | stderr, the log and the exit code. No dialog in a normal run | None |
-| Old UI drawing base | `src/nx/runtime/platform/ui.c` (`ui_fill` `:78`, `ui_text` `:82`, `ui_icon` `:92`, `ui_image` `:98`), `src/nx/gpu/vk/ui.c` (`vk_ui_draw` `:333`), `ui_draw_sdl` (`backend/sdl3.c:741`, used `:981`) | Delete after the last user moves | It has the users of the on-screen controls, stats, keyboard, crash panel, prepare screen and debug warning rows |
+| Old UI drawing base | `src/nx/runtime/platform/ui.c` (`ui_fill` `:78` and `ui_text` `:82`, removed by `p75-g1`; `ui_lock` and `ui_unlock` stay), `src/nx/gpu/vk/ui.c` (`vk_ui_draw` `:333`), `ui_draw_sdl` (`backend/sdl3.c:741`, used `:981`, removed by `p75-g1`) | Delete after the last user moves | Its users were the on-screen controls, stats, keyboard, crash panel, prepare screen and debug warning rows. `p75-g1` removed the crash panel's use of it |
 
 **Missing rows found in unit 2**
 
@@ -488,7 +488,7 @@ Remove, after each function has moved:
 - The start GUI (`src/gui/`, `SNX_BUILD_GUI`, `SNX_MULTICALL_GUI`, the call of `snx_gui_main` in `entry.c`,
   `cmake/gui_icons.cmake`, the menu translations in `po/` that only the GUI uses, and the tests of the GUI).
 - The old in-game menu (`overlay.c` drawing and pages) and the old drawing base (`src/nx/runtime/platform/ui.c`,
-  `src/nx/gpu/vk/ui.c`, `ui_draw_sdl`), after their last user moves.
+  `src/nx/gpu/vk/ui.c`), after their last user moves. `p75-g1` removed `ui_draw_sdl`, the fatal panel and the quads `ui_fill` and `ui_text`.
 - The message boxes of the normal path.
 
 List each removal in `docs/build/runtime-changes.md`. Check that the settings files of a user still load: a key

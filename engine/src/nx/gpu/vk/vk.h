@@ -34,6 +34,7 @@
 #include "common/cpu/aarch64/cpu.h"
 #include "common/utilities/endian.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/aa_label.h"
 #include "nx/runtime/platform/tracy.h"
 #include "volk.h"
 #include "vk_mem_alloc.h"
@@ -1135,13 +1136,18 @@ void vk_postfx_scale(VkCommandBuffer cb, VkImage sc, VkImageView sc_view, VkImag
                      const float uv[4], const int dst[4], int mode, float sharpness);
 void vk_ui_swapchain_gone(void); /* its images' views go before the swapchain does */
 VkImageView vk_ui_swapchain_view(VkImage sc); /* the view of a swapchain image that ui.c made (gpu/vk/imgui.c draws on it) */
-/* gpu/vk/imgui.c: Dear ImGui's windows over the image, under vk_lock; its backend ends with the swapchain */
-void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h);
+/* gpu/vk/imgui.c: Dear ImGui's windows over the image, under vk_lock; its backend ends with the swapchain. frame is the
+   presented frame the label reports (g_vk_present + 1 for the game's, g_vk_present for vkr_refresh) */
+void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h, u32 frame);
 void vk_imgui_swapchain_gone(void);
 void vk_render_clear(GpuChannel* ch, u32 v);
 /* gpu/vk/temporal.c: the temporal probe (SNX_ARCEUS_TEMPORAL=probe). A draw is shown to it before it is recorded,
    and it runs its passes before the draw of the scene colour's first reader */
 int vk_temporal_enabled(void);
+/* This frame's result for the label: AA_FRAME_OFF, AA_FRAME_PROBE, AA_FRAME_TAA_RAN or AA_FRAME_TAA_NOT_RUN
+   (aa_label.h). On AA_FRAME_TAA_NOT_RUN, *reason is AA_REASON_VIEWPORT, AA_REASON_SCENE_UNKNOWN or
+   AA_REASON_GATE_STOPPED. Read on the GPU thread or by vkr_refresh on the main thread, both under vk_lock */
+int vk_temporal_frame(u32 frame, int* reason);
 void vk_temporal_draw(GpuChannel* ch, const VkSh* vs, const VkSh* fs0, Surf* const* sampled,
                       const u32* const* tic, const u32* const* tsc, int nt, Surf* const* rt, u32 n, Surf* zt);
 void vk_temporal_recorded(const VkViewport* viewport, const VkRect2D* scissor);
