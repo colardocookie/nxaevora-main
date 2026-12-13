@@ -17,12 +17,16 @@
 </p>
 
 <p align="center">
-<a href="ROADMAP.md"><strong>ROADMAP</strong></a> · <a href="docs/dev/engine/overview.md"><strong>Engine Specifications</strong></a> · <a href="#recompile-and-run"><strong>How to Recompile</strong></a> · <a href="docs/usage/README.md"><strong>Player Guides</strong></a>
+<strong>NXAevora is a project aimed at running Pokémon Legends: Arceus fully natively.<br>
+The game's code is compiled using <a href="https://github.com/scarletnx/ScarletNX">ScarletNX</a>, a static compiler, while NXAevora provides a wide range of modifications, including the framework for native execution, runtime modifications, patches to the game's code, and a dedicated launcher.</strong>
 </p>
 
-NXAevora is a project aimed at running Pokémon Legends: Arceus fully natively.<br>
-The game's code is compiled using <a href="https://github.com/scarletnx/ScarletNX">ScarletNX</a>, a static compiler, while NXAevora provides a wide range of modifications, including the framework for native execution, runtime modifications, patches to the game's code, and a dedicated launcher.
+<p align="center">
+<a href="https://github.com/nxaevora/NXAevora/releases"><strong>Stable Release</strong></a> | <a href="https://github.com/nxaevora/NXAevora-Nightly/releases"><strong>Nightly Release</strong></a>
+<br><a href="ROADMAP.md"><strong>ROADMAP</strong></a> | <a href="docs/dev/engine/overview.md"><strong>Engine Specifications</strong></a> | <a href="#recompile-and-run"><strong>How to Recompile</strong></a> | <a href="docs/usage/README.md"><strong>Player Guides</strong></a>
+</p>
 
+## 
 
 > [!IMPORTANT]
 > While AI is used as the primary means of development, human maintainers are responsible for determining the project's development direction, verifying functionality, reviewing and approving changes, and managing the project.
@@ -41,13 +45,15 @@ If you would like to contribute, please read the [CONTRIBUTING.md](CONTRIBUTING.
 
 ## Status
 
-NXAevora is currently in alpha. We may release a nightly build of the Engine soon, but since it doesn't include the launcher yet, you will need to recompile it manually via the NXAevora Engine CLI.
+NXAevora is currently in alpha. A nightly build of the Engine is published every day that `main` has a new commit that passed the build and the tests, in [NXAevora-Nightly](https://github.com/nxaevora/NXAevora-Nightly/releases). It has no launcher yet, so you recompile the game with the NXAevora Engine CLI. The [nightly builds guide](docs/usage/nightly-builds.md) tells you how to get and use it.
 
 Azunel, the project owner and one of its main developers, is currently developing the native path, creating the launcher, and refactoring the code, while colardocookie is implementing patches related to improving game quality (such as accurate dynamic FPS, and temporal anti-aliasing and AI upscaling built on the game's motion vectors).
 
 ## Features
 
-### Implemented features
+<details>
+<summary><strong>Implemented features</strong></summary> 
+
 ・Native NVN processing that bypasses the command stream built by the library (complete, now in the maintenance phase with bug fixes)
 
 ・An accurate dynamic FPS patch (now in the maintenance phase, with changes limited to bug fixes)
@@ -68,7 +74,10 @@ Azunel, the project owner and one of its main developers, is currently developin
 
 ・DLSS, FSR3.1, and XeSS AI upscaling technologies (EXPERIMENTAL)
 
-### Planned features
+</details>
+
+<details>
+<summary><strong>Planned features</strong></summary> 
 
 ・Implementation of the Better Lighting System (BLS)
 
@@ -88,7 +97,9 @@ Azunel, the project owner and one of its main developers, is currently developin
 
 ・Linux x64 and MacOS support
 
-<br>The list of the changes in the runtime is in [docs/build/runtime-changes.md](docs/build/runtime-changes.md). 
+</details>
+
+The list of the changes in the runtime is in [docs/build/runtime-changes.md](docs/build/runtime-changes.md). 
 
 Also, the plan for native implementation is also documented in [ROADMAP.md](ROADMAP.md).
 

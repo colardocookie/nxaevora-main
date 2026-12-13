@@ -3,12 +3,13 @@
 
 # Player guides
 
-This folder holds the guides for players who run NXAevora on Windows. Each guide starts after the engine is built and the game is recompiled. The steps to build the engine are in [engine-build.md](../build/engine-build.md). The full reference of the settings, the command line and the keys is in [USAGE.md](../../engine/docs/USAGE.md), and the guides link to its sections.
+This folder holds the guides for players who run NXAevora on Windows. Each guide starts after the engine is built and the game is recompiled. The nightly builds guide is the exception: it tells how to get a built engine without building it. The steps to build the engine are in [engine-build.md](../build/engine-build.md). The full reference of the settings, the command line and the keys is in [USAGE.md](../../engine/docs/USAGE.md), and the guides link to its sections.
 
 ## Guides
 
 The guides are in this order.
 
+- [nightly-builds.md](nightly-builds.md): the daily nightly build of the engine, with its download, its contents and the check of the zip.
 - `getting-started.md` (planned): the player goes from the recompiled game to its first start.
 - `engine-menu-and-settings.md` (planned): the player finds and changes a setting.
 - `input-and-controllers.md` (planned): the player plays with a keyboard, a mouse or a controller.
