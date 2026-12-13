@@ -171,6 +171,8 @@ Freak. Pokemon and Pokemon Legends Arceus are trademarks of their owners.
 You must own the game to use NXAevora. The files that you make with it, such as the recompiled code, come from the
 game and are for your own use. Do not distribute them.
 
+NXAevora does not include or distribute the NVIDIA DLSS SDK or any NVIDIA file. You build the optional DLSS module yourself, and you get `nvngx_dlss.dll` from NVIDIA under NVIDIA's own licence. The licence question of the project is open, in issue #120.
+
 ## License
 
 NXAevora is free software under the GNU General Public License, version 3 or later. See [LICENSE](LICENSE).

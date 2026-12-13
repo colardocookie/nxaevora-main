@@ -5,6 +5,10 @@
 
 The notes of NXAevora, by subject.
 
+## Guides for players
+
+- [usage/README.md](usage/README.md): the guides for players on Windows, which start after the engine build and the game recompile.
+
 ## Guides for contributors
 
 - [engine-build.md](build/engine-build.md): how ScarletNX is built on Windows in MSYS2 CLANG64.
