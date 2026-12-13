@@ -23,6 +23,26 @@ foreach(need "${SNX_DLSS_SDK_DIR}/include/nvsdk_ngx_vk.h" "${snx_ngx_lib}")
     endif()
 endforeach()
 
+# The NGX runtime the loader reads: from the rel folder of the SDK only (dev and nvngx_dlssd/nvngx_dlssg are unused)
+set(snx_ngx_rel "lib/Windows_x86_64/rel")
+set(snx_ngx_runtime_name "nvngx_dlss.dll")
+set(snx_ngx_runtime "${SNX_DLSS_SDK_DIR}/${snx_ngx_rel}/${snx_ngx_runtime_name}")
+
+# The folder of the program that loads the module. Empty: no copy. Set: each build copies the module and the NGX
+# runtime into it. Configure does not make the folder: a wrong path must not make a new one.
+set(SNX_DLSS_DEPLOY_DIR "" CACHE PATH "folder of the program that loads the module; empty copies nothing")
+if(SNX_DLSS_DEPLOY_DIR)
+    if(NOT IS_DIRECTORY "${SNX_DLSS_DEPLOY_DIR}")
+        message(FATAL_ERROR "snx_upscaler_dlss: SNX_DLSS_DEPLOY_DIR (${SNX_DLSS_DEPLOY_DIR}) is not a folder")
+    endif()
+    if(NOT EXISTS "${snx_ngx_runtime}")
+        message(FATAL_ERROR "snx_upscaler_dlss: SNX_DLSS_DEPLOY_DIR is set but ${snx_ngx_runtime} is not there")
+    endif()
+    message(STATUS "snx_upscaler_dlss: deploy folder is SNX_DLSS_DEPLOY_DIR (${SNX_DLSS_DEPLOY_DIR})")
+else()
+    message(STATUS "snx_upscaler_dlss: SNX_DLSS_DEPLOY_DIR is empty, the module and the NGX runtime are not copied")
+endif()
+
 # Vulkan's headers: the archive and hash the runtime pins (cmake/dependencies.cmake), never the SDK's
 include(FetchContent)
 FetchContent_Declare(snx_vulkan_headers
@@ -55,3 +75,13 @@ add_custom_command(TARGET snx_upscaler_dlss POST_BUILD
                    COMMAND "${CMAKE_COMMAND}" "-DDUMPBIN=${SNX_DUMPBIN}" "-DMODULE=$<TARGET_FILE:snx_upscaler_dlss>"
                            -P "${CMAKE_CURRENT_SOURCE_DIR}/dependents.cmake"
                    VERBATIM)
+
+# After the dependents check: a module that imports vulkan-1.dll is not copied. A copy failure (for example a running
+# game holds the file) fails the build.
+if(SNX_DLSS_DEPLOY_DIR)
+    add_custom_command(TARGET snx_upscaler_dlss POST_BUILD
+                       COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                               "$<TARGET_FILE:snx_upscaler_dlss>" "${snx_ngx_runtime}"
+                               "${SNX_DLSS_DEPLOY_DIR}"
+                       VERBATIM)
+endif()
