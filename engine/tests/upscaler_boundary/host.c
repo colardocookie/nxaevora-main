@@ -48,23 +48,25 @@ int main(int argc, char** argv) {
         return 2;
     }
     /* refused before anything is loaded: a name that is not a full path, also the good module's own */
-    assert(!vk_upscaler_module_load(bare(argv[1]), host_log, &why) && why == SNX_MODULE_NOT_FULL_PATH);
-    assert(!vk_upscaler_module_load("", host_log, &why) && why == SNX_MODULE_NOT_FULL_PATH);
+    assert(!vk_upscaler_module_load(bare(argv[1]), host_log, NULL, &why) && why == SNX_MODULE_NOT_FULL_PATH);
+    assert(!vk_upscaler_module_load("", host_log, NULL, &why) && why == SNX_MODULE_NOT_FULL_PATH);
     /* a full path to no file */
     {
         char missing[4096];
         snprintf(missing, sizeof missing, "%s.is-not-there", argv[1]);
-        assert(!vk_upscaler_module_load(missing, host_log, &why) && why == SNX_MODULE_NOT_LOADED);
+        assert(!vk_upscaler_module_load(missing, host_log, SENTINEL_DATA_DIR, &why) && why == SNX_MODULE_NOT_LOADED);
     }
     /* the four that are refused. For the two with a table, any call of it would have ended this process. */
-    assert(!vk_upscaler_module_load(argv[2], host_log, &why) && why == SNX_MODULE_OTHER_VERSION);
-    assert(!vk_upscaler_module_load(argv[3], host_log, &why) && why == SNX_MODULE_MISSING_CALL);
-    assert(!vk_upscaler_module_load(argv[4], host_log, &why) && why == SNX_MODULE_NO_TABLE);
-    assert(!vk_upscaler_module_load(argv[5], host_log, &why) && why == SNX_MODULE_NO_EXPORT);
+    assert(!vk_upscaler_module_load(argv[2], host_log, SENTINEL_DATA_DIR, &why) && why == SNX_MODULE_OTHER_VERSION);
+    assert(!vk_upscaler_module_load(argv[3], host_log, SENTINEL_DATA_DIR, &why) && why == SNX_MODULE_MISSING_CALL);
+    assert(!vk_upscaler_module_load(argv[4], host_log, SENTINEL_DATA_DIR, &why) && why == SNX_MODULE_NO_TABLE);
+    assert(!vk_upscaler_module_load(argv[5], host_log, SENTINEL_DATA_DIR, &why) && why == SNX_MODULE_NO_EXPORT);
 
     /* the one that answers: its number was read first by the loader, and is ours */
-    const SnxUpscalerApi* api = vk_upscaler_module_load(argv[1], host_log, &why);
+    const SnxUpscalerApi* api = vk_upscaler_module_load(argv[1], host_log, SENTINEL_DATA_DIR, &why);
     assert(api && why == SNX_MODULE_OK && api->abi == SNX_UPSCALER_ABI && !strcmp(api->name, SENTINEL_NAME));
+    /* the data folder reaches the entry as the caller's string, and NULL as NULL */
+    assert(vk_upscaler_module_load(argv[1], host_log, NULL, &why) == api && why == SNX_MODULE_OK);
     assert(api->shutdown && !g_lines); /* the exports wrote nothing through the log */
 
     /* needs of the instance: the module's own arrays, read here */

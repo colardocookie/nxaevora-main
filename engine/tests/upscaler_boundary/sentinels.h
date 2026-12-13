@@ -25,6 +25,8 @@
 #define SENTINEL_CORE 0xC0DE0003u
 #define SENTINEL_NAME "stand-in"
 #define SENTINEL_DESTROYED 77 /* what prepare answers for a context that was destroyed */
+#define SENTINEL_ABI_OTHER 6 /* the ABI before the host gave the NGX data folder: a module of it is refused */
+#define SENTINEL_DATA_DIR "C:\\host-cache\\ngx_data-of-the-host-with-\xc3\xa9" /* a full path, UTF-8 */
 #define SENTINEL_LOG_LINE "arceus-upscaler: stand-in: a line through the host's log, with \xc3\xa9"
 static const unsigned char SENTINEL_FEATURES[16] = {0xF0, 0xE1, 0xD2, 0xC3, 0xB4, 0xA5, 0x96, 0x87,
                                                     0x78, 0x69, 0x5A, 0x4B, 0x3C, 0x2D, 0x1E, 0x0F};

@@ -14,6 +14,7 @@
 #include "nx/gpu/vk/upscaler_needs.h"
 #include "common/gpu/vk/vk_common.h"
 #include "common/utilities/common.h"
+#include "nx/runtime/main.h"
 #include "nx/runtime/platform/log.h"
 #ifdef _WIN32
 #include <windows.h>
@@ -68,6 +69,9 @@ static void module_log(const char* line) {
     copy[n] = 0;
     LOG("%s%s\n", copy, line[n] ? " (cut)" : "");
 }
+/* The NGX data folder's name in the game's cache folder (g_cachedir): the host makes it and gives its path to the
+   module */
+static const char kNgxDataFolder[] = "ngx_data";
 /* An adapter that is a module of its own (snx_module_name): one file beside the program, named by its full path and
    loaded as upscaler_module.c says, once for the session. A load that failed is not tried again. */
 static const SnxUpscalerApi* module_adapter(const char* name) {
@@ -78,9 +82,19 @@ static const SnxUpscalerApi* module_adapter(const char* name) {
     char* program = snx_executable(NULL);
     char path[SNX_PATH_SIZE];
     int why = SNX_MODULE_NOT_FULL_PATH;
-    if (snx_module_dlss_path(program, path, sizeof path) == SNX_MODULE_PATH_OK)
-        api = vk_upscaler_module_load(path, module_log, &why);
-    else
+    if (snx_module_dlss_path(program, path, sizeof path) == SNX_MODULE_PATH_OK) {
+        char* data_dir = snx_format("%s%s", g_cachedir, kNgxDataFolder);
+        const char* given = data_dir;
+        if (!data_dir) {
+            WARN("arceus-upscaler: %s is not available: the path of NGX's data folder could not be made\n", name);
+            given = NULL;
+        } else if (snx_mkdirs(data_dir)) {
+            WARN("arceus-upscaler: %s is not available: NGX's data folder %s could not be made\n", name, data_dir);
+            given = NULL;
+        }
+        api = vk_upscaler_module_load(path, module_log, given, &why);
+        free(data_dir);
+    } else
         path[0] = 0;
     free(program);
     if (!api)
