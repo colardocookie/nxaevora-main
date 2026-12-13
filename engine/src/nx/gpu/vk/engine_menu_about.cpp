@@ -47,7 +47,6 @@ constexpr Notice kNotices[] = {
     {"ENet / zstd", "MIT / BSD-3-Clause"},
     {"miniz 3.1.2", "MIT"},
     {"lunasvg / plutovg", "MIT / MIT"},
-    {"VGA BIOS font", "Public domain"},
 };
 
 constexpr int kNoticeCount = static_cast<int>(sizeof kNotices / sizeof kNotices[0]);

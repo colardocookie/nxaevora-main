@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* The runtime's dialogs over the game in the YoRHa theme's look: the stopped game's panel, drawn
-   by the renderer as quads (ui.h), the state of the software keyboard's box, and the toast's state, which the engine
+/* The runtime's state over the game: the state of the software keyboard's box, and the toast's state, which the engine
    ImGui snackbar draws (gpu/vk/toast_view.cpp). The in-game menu is the engine menu (gpu/vk/engine_menu.h) */
 #ifndef SNX_OVERLAY_H
 #define SNX_OVERLAY_H
@@ -58,25 +57,6 @@ void overlay_toast_copy(SnxOverlayToastCopy* out, u64 now_ns); /* under ui_lock 
 /* the columns a dialog takes at scale on a picture sw wide: as many as three quarters of it holds, within OVERLAY_COLS
    and OVERLAY_COLS_MAX */
 int overlay_cols(int sw, int scale);
-/* a fatal error's panel (backend/sdl3.c): the head, the game's name, the error, what it means and what to do, cut to its
-   width, then Share Log, Copy path and Close, one in focus */
-typedef struct {
-    float x, y, w, h;
-} SnxOverlayRect;
-enum { SNX_OVERLAY_ERROR_SHARE, SNX_OVERLAY_ERROR_COPY, SNX_OVERLAY_ERROR_CLOSE, SNX_OVERLAY_ERROR_ITEMS };
-typedef struct {
-    const char *name, *msg, *how;
-    const char* log;  /* the game's log, underlined as a link; NULL for none */
-    const char* said; /* what Share Log or Copy path did, over the items; NULL before either */
-    int focus;        /* one of SNX_OVERLAY_ERROR_SHARE, _COPY and _CLOSE */
-    /* drawn: where the log's link and each item are, empty when not shown */
-    SnxOverlayRect link, items[SNX_OVERLAY_ERROR_ITEMS];
-} SnxOverlayError;
-#ifndef __cplusplus /* a SnxUiList is the C units' (ui.h) */
-void overlay_error_draw(SnxUiList* l, int sw, int sh, SnxOverlayError* e);
-#endif
-/* 1 when x, y falls in r, an empty one taking nothing */
-int overlay_error_hit(const SnxOverlayRect* r, float x, float y);
 
 /* The software keyboard's box, for a game that asks the player for text (am.c, through backend_keyboard_show): the
    engine menu's ImGui dialog, with the game's header, sub and guide texts, the line the player types into, how many

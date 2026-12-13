@@ -60,8 +60,9 @@ Sources to find in step 1 (a value that no source gives shows as `?`, as the sta
 
 ## Facts that shape the design
 
-- The UI is a list of quads (`SnxUiList`) that `vk_ui_draw` (`gpu/vk/ui.c`, called at `gpu/vk/renderer.c:446`) draws
-  over the swapchain image. The SDL backend has its own path (`ui_draw_sdl`, `backend/sdl3.c`).
+- The UI was a list of quads (`SnxUiList`) that `vk_ui_draw` (`gpu/vk/ui.c`, called at `gpu/vk/renderer.c:446`) drew
+  over the swapchain image. The SDL backend had its own path (`ui_draw_sdl`, `backend/sdl3.c`). Phase 7.5 change `p75-g1`
+  removed the list and the SDL path.
 - The menu changes on the main thread and the renderer draws on its own thread. Both use `ui_lock`.
 - The keyboard hook is `overlay_keyboard_show`, `overlay_keyboard_hide`, `overlay_keyboard_type`,
   `overlay_keyboard_key` and `overlay_keyboard_take`. The game side calls `backend_keyboard_show/hide`

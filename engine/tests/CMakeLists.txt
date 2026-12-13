@@ -579,6 +579,11 @@ add_executable(snx-test-imgui-text imgui_text.c "${PROJECT_SOURCE_DIR}/src/nx/gp
 snx_test_target(snx-test-imgui-text 11)
 add_test(NAME imgui_text COMMAND snx-test-imgui-text)
 
+# The Anti-aliasing label (src/nx/gpu/vk/aa_label.h): the setting's name, or the temporal pass's result for TAA.
+add_executable(snx-test-aa-label aa_label.c)
+snx_test_target(snx-test-aa-label 11)
+add_test(NAME aa_label COMMAND snx-test-aa-label)
+
 # The MD3 core of the engine menu (docs/dev/engine/engine-menu.md): the palette, the eased curves and the UI scale have no
 # ImGui, so each test links its module alone. The motion test builds md3_motion.cpp without its ImGui part.
 add_executable(snx-test-md3-palette md3_palette.cpp "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/md3/md3_palette.cpp")
