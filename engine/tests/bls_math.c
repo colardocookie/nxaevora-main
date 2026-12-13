@@ -214,6 +214,43 @@ static void test_diff_logs(void) {
     assert(bls_diff_logs(308, BLS_DIFF_MAX_LINES) == 0);
 }
 
+/* The fault rule: a fault when a pixel is in bucket 3 or 4, or a NaN pixel was counted. */
+static void test_diff_is_fault(void) {
+    const uint64_t none[BLS_DIFF_BUCKETS] = {10u, 20u, 30u, 0u, 0u};
+    const uint64_t b3[BLS_DIFF_BUCKETS] = {0u, 0u, 0u, 1u, 0u};
+    const uint64_t b4[BLS_DIFF_BUCKETS] = {0u, 0u, 0u, 0u, 1u};
+    assert(bls_diff_is_fault(none, 0u) == 0);
+    assert(bls_diff_is_fault(b3, 0u) == 1);
+    assert(bls_diff_is_fault(b4, 0u) == 1);
+    assert(bls_diff_is_fault(none, 1u) == 1);
+}
+
+/* A fixed set of fault counters gives the exact line; 16 bytes hold a truncated, terminated text and a 0. */
+static void test_diff_format_fault(void) {
+    const uint64_t cls[BLS_DIFF_CLASSES] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+    const float max_abs = 0.5f;
+    uint32_t bits;
+    memcpy(&bits, &max_abs, sizeof bits);
+    char out[BLS_DIFF_LINE_MAX];
+    const int n = bls_diff_format_fault(out, sizeof out, 5u, bits, 3u, cls);
+    const char* want = "bls: diff fault frame=5 max_abs=0.5 nan=3 cls=1 2 3 4 5 6 7 8\n";
+    assert(n == (int)strlen(want));
+    assert(strcmp(out, want) == 0);
+    char small[16];
+    assert(bls_diff_format_fault(small, sizeof small, 5u, bits, 3u, cls) == 0);
+    assert(small[sizeof small - 1] == '\0');
+    assert(strlen(small) == sizeof small - 1);
+}
+
+/* The fault cap: 31 lines and fewer write a fault line, 32 writes the limit once, 33 and more write none. */
+static void test_diff_fault_logs(void) {
+    assert(BLS_DIFF_MAX_FAULT_LINES == 32u);
+    assert(BLS_DIFF_MAX_DRAW_STATES == 8u);
+    assert(bls_diff_fault_logs(31u) == BLS_DIFF_FAULT_FRAME);
+    assert(bls_diff_fault_logs(32u) == BLS_DIFF_FAULT_LIMIT);
+    assert(bls_diff_fault_logs(33u) == BLS_DIFF_FAULT_NONE);
+}
+
 int main(void) {
     test_slots();
     test_iface();
@@ -228,6 +265,9 @@ int main(void) {
     test_diff_class();
     test_diff_format();
     test_diff_logs();
+    test_diff_is_fault();
+    test_diff_format_fault();
+    test_diff_fault_logs();
     puts("bls_math: ok");
     return 0;
 }

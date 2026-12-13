@@ -4003,6 +4003,17 @@ retry:
         bls_diff = 0;
     }
     if (bls_diff && !vk_bls_diff_prepare(rt[0])) bls_diff = 0;
+    /* SNX_BLS_DIFF: the bank 3 word for the measured draw's fault log. A guest read may submit GPU work, so
+       read it here, before a pass opens. */
+    uint32_t bls_bank3_word = 0;
+    int bls_bank3_ok = 0;
+    {
+        const uint64_t bank3 = ch->cbind[ST_FS][3];
+        if (bls_diff && bank3 && ch->cbind_size[ST_FS][3] >= BLS_DIFF_BANK3_WORD_OFF + 4u) {
+            bls_bank3_word = gmem_r32(bank3 + BLS_DIFF_BANK3_WORD_OFF);
+            bls_bank3_ok = 1;
+        }
+    }
     /* A guest read while preparing descriptors can submit and land an older graphics output into memory these
        descriptors and staged inputs were read from. Rebuild them before recording the draw. */
     if (setup_frame != vk_submit_number()) {
@@ -4267,6 +4278,16 @@ retry:
     }
     if (bls_diff && !vk_bls_diff_begin()) bls_diff = 0;
     if (bls_diff) {
+        /* SNX_BLS_DIFF: the measured draw's state for the fault log */
+        uint64_t img_diffuse = 0, img_size = 0;
+        const int ntex = sh.fs0->si.ntex > SH_MAXTEX ? SH_MAXTEX : sh.fs0->si.ntex;
+        for (int i = 0; i < ntex; ++i) {
+            const uint32_t word = sh.fs0->si.tex[i].cbuf_off;
+            const uint64_t img = fres[i].t ? (uint64_t)(uintptr_t)fres[i].t->img : 0;
+            if (word == BLS_HANDLE_DIFFUSE) img_diffuse = img;
+            else if (word == BLS_HANDLE_SIZE) img_size = img;
+        }
+        vk_bls_diff_record_draw(k->blend[0].en, img_diffuse, img_size, bls_bank3_ok, bls_bank3_word);
         const VkPipeline bls_second = bls_diff == BLS_DIFF_SELF ? bls_game_pipe : pipe;
         /* a. the game program: the host set's interface is the same, so only the pipeline changes */
         if (g_dyn.pipe != bls_game_pipe) {

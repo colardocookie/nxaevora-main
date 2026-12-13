@@ -195,6 +195,16 @@ typedef struct {
     uint32_t cls[BLS_DIFF_CLASSES];
 } BlsDiffCounters;
 
+/* One measured lit draw's state, for the fault log of its frame. */
+typedef struct {
+    uint32_t draw;      /* the draw index in the frame */
+    uint32_t blend;     /* attachment 0's colour blend enable */
+    uint64_t img34;     /* the image of the texture at handle 0x34 */
+    uint64_t img36;     /* the image of the texture at handle 0x36 */
+    uint32_t bank3_49c; /* bank 3 +0x49C as raw bits */
+    uint32_t have_bank3;
+} BlsDiffDrawState;
+
 static int g_bls_diff_tried, g_bls_diff_ok;
 static VkSampler g_bls_diff_sampler;
 static VkDescriptorSetLayout g_bls_diff_dsl;
@@ -216,6 +226,9 @@ static u64 g_bls_diff_index[VK_FRAMES];
 static int g_bls_diff_frame_mode[VK_FRAMES];
 static u64 g_bls_diff_frames;
 static u32 g_bls_diff_lines;
+static u32 g_bls_diff_fault_lines;
+static BlsDiffDrawState g_bls_diff_states[VK_FRAMES][BLS_DIFF_MAX_DRAW_STATES];
+static u32 g_bls_diff_state_total[VK_FRAMES];
 
 /* Turns the diagnostic off for the run with one line: the lit draw then runs as without it. */
 int vk_bls_diff_off(const char* stage, const char* reason) {
@@ -352,6 +365,41 @@ static int bls_diff_image(Surf* rt) {
     return 1;
 }
 
+/* Records one measured lit draw in the current frame slot: the first BLS_DIFF_MAX_DRAW_STATES records, then a count. */
+void vk_bls_diff_record_draw(uint32_t blend_enable, uint64_t img_diffuse, uint64_t img_size, int bank3_ok,
+                             uint32_t bank3_word) {
+    if (g_bls_diff_off) return;
+    const u32 slot = vk_frame_slot();
+    const u32 total = g_bls_diff_state_total[slot];
+    if (total < BLS_DIFF_MAX_DRAW_STATES) {
+        BlsDiffDrawState* s = &g_bls_diff_states[slot][total];
+        s->draw = total;
+        s->blend = blend_enable;
+        s->img34 = img_diffuse;
+        s->img36 = img_size;
+        s->bank3_49c = bank3_word;
+        s->have_bank3 = bank3_ok ? 1u : 0u;
+    }
+    g_bls_diff_state_total[slot] = total + 1;
+}
+
+/* Writes one line for each recorded draw state of a fault frame, and the count of the draws not recorded. */
+static void bls_diff_flush_states(u32 slot) {
+    const u32 total = g_bls_diff_state_total[slot];
+    const u32 stored = total < BLS_DIFF_MAX_DRAW_STATES ? total : BLS_DIFF_MAX_DRAW_STATES;
+    for (u32 i = 0; i < stored; ++i) {
+        const BlsDiffDrawState* s = &g_bls_diff_states[slot][i];
+        if (s->have_bank3)
+            LOG("bls: diff fault draw=%u blend=%u img34=%llx img36=%llx bank3_49c=%x\n", s->draw, s->blend,
+                (unsigned long long)s->img34, (unsigned long long)s->img36, s->bank3_49c);
+        else
+            LOG("bls: diff fault draw=%u blend=%u img34=%llx img36=%llx\n", s->draw, s->blend,
+                (unsigned long long)s->img34, (unsigned long long)s->img36);
+    }
+    if (total > BLS_DIFF_MAX_DRAW_STATES)
+        LOG("bls: diff fault draw states not recorded=%u\n", total - BLS_DIFF_MAX_DRAW_STATES);
+}
+
 /* Reads the slot's last use after its frame wait and writes its line when the schedule wants it. */
 static void bls_diff_flush(u32 slot) {
     if (g_bls_diff_draws[slot] == 0 || g_bls_diff_off) return;
@@ -360,12 +408,27 @@ static void bls_diff_flush(u32 slot) {
     uint64_t hist[BLS_DIFF_BUCKETS], cls[BLS_DIFF_CLASSES];
     for (u32 i = 0; i < BLS_DIFF_BUCKETS; ++i) hist[i] = c->bucket[i];
     for (u32 i = 0; i < BLS_DIFF_CLASSES; ++i) cls[i] = c->cls[i];
-    if (!bls_diff_logs(g_bls_diff_index[slot], g_bls_diff_lines)) return;
+    if (bls_diff_logs(g_bls_diff_index[slot], g_bls_diff_lines)) {
+        char line[BLS_DIFF_LINE_MAX];
+        if (bls_diff_format(line, sizeof line, g_bls_diff_index[slot], g_bls_diff_frame_mode[slot],
+                            g_bls_diff_draws[slot], hist, c->nan, c->max_abs, cls) > 0) {
+            LOG("%s", line);
+            g_bls_diff_lines++;
+        }
+    }
+    if (!bls_diff_is_fault(hist, c->nan)) return;
+    const int fault = bls_diff_fault_logs(g_bls_diff_fault_lines);
+    if (fault == BLS_DIFF_FAULT_LIMIT) {
+        LOG("bls: diff fault: line limit reached\n");
+        g_bls_diff_fault_lines++;
+        return;
+    }
+    if (fault != BLS_DIFF_FAULT_FRAME) return;
     char line[BLS_DIFF_LINE_MAX];
-    if (bls_diff_format(line, sizeof line, g_bls_diff_index[slot], g_bls_diff_frame_mode[slot],
-                        g_bls_diff_draws[slot], hist, c->nan, c->max_abs, cls) > 0) {
+    if (bls_diff_format_fault(line, sizeof line, g_bls_diff_index[slot], c->max_abs, c->nan, cls) > 0) {
         LOG("%s", line);
-        g_bls_diff_lines++;
+        g_bls_diff_fault_lines++;
+        bls_diff_flush_states(slot);
     }
 }
 
@@ -395,6 +458,8 @@ int vk_bls_diff_begin(void) {
         g_bls_diff_draws[slot] = 0;
         g_bls_diff_index[slot] = ++g_bls_diff_frames;
         g_bls_diff_frame_mode[slot] = vk_bls_diff_mode();
+        memset(g_bls_diff_states[slot], 0, sizeof g_bls_diff_states[slot]);
+        g_bls_diff_state_total[slot] = 0;
     }
     return 1;
 }

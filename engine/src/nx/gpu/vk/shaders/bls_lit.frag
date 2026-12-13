@@ -159,7 +159,7 @@ void main() {
     vec3 cube_dir_r = vec3(R.x, R.y, -R.z) / cubeRden;
     bool scaled2 = ((pc.texel.x >> 2u) & 1u) != 0u;
     float cube_width = float(textureSize(u_size, 0).x);
-    float cube_lod = log2(round(cube_width * (scaled2 ? render_scale.scale[0].x : 1.0))) * r;
+    float cube_lod = log2(float(uint(cube_width * (scaled2 ? render_scale.scale[0].x : 1.0) + 0.5))) * r;
     vec3 refl_cube = textureLod(u_reflection, cube_dir_r, cube_lod).rgb;
     vec4 spec_vol = texture(u_specular_vol, u);
     vec3 refl = lerp3(spec * refl_cube * b3c(0x970u), spec_vol.rgb / (spec_vol.a + 1e-5),

@@ -206,6 +206,10 @@ static inline int bls_debug_view(int value) {
 #define BLS_DIFF_FIRST_FRAMES 8u
 #define BLS_DIFF_FRAME_STEP 300u
 #define BLS_DIFF_MAX_LINES 64u
+#define BLS_DIFF_MAX_FAULT_LINES 32u
+#define BLS_DIFF_MAX_DRAW_STATES 8u
+/* The bank 3 word that the fault log records. */
+#define BLS_DIFF_BANK3_WORD_OFF 0x49Cu
 
 /* The switch's four results: off, compare the host program, the self-check, or an invalid text. */
 typedef enum {
@@ -279,6 +283,39 @@ static inline int bls_diff_format(char* out, size_t cap, uint64_t frame, int mod
                            (unsigned long long)cls[6], (unsigned long long)cls[7]);
     if (n < 0 || (size_t)n >= cap) return 0;
     return n;
+}
+
+/* Writes the fault line into out, at most cap bytes with its terminator. 0 and a terminated, truncated text when it
+   does not fit, else the number of bytes written. */
+static inline int bls_diff_format_fault(char* out, size_t cap, uint64_t frame, uint32_t max_abs_bits, uint64_t nan,
+                                        const uint64_t cls[BLS_DIFF_CLASSES]) {
+    if (out == NULL || cap == 0 || cls == NULL) return 0;
+    float max_abs;
+    memcpy(&max_abs, &max_abs_bits, sizeof max_abs);
+    const int n = snprintf(out, cap,
+                           "bls: diff fault frame=%llu max_abs=%g nan=%llu cls=%llu %llu %llu %llu %llu %llu %llu "
+                           "%llu\n",
+                           (unsigned long long)frame, (double)max_abs, (unsigned long long)nan,
+                           (unsigned long long)cls[0], (unsigned long long)cls[1], (unsigned long long)cls[2],
+                           (unsigned long long)cls[3], (unsigned long long)cls[4], (unsigned long long)cls[5],
+                           (unsigned long long)cls[6], (unsigned long long)cls[7]);
+    if (n < 0 || (size_t)n >= cap) return 0;
+    return n;
+}
+
+/* 1 when the frame is a fault: a pixel in bucket 3 or 4, or a NaN pixel was counted. */
+static inline int bls_diff_is_fault(const uint64_t hist[BLS_DIFF_BUCKETS], uint64_t nan) {
+    return hist[3] > 0 || hist[4] > 0 || nan > 0;
+}
+
+/* The fault line to write: a fault frame before the cap, the limit line once at it, else none. */
+#define BLS_DIFF_FAULT_NONE 0
+#define BLS_DIFF_FAULT_FRAME 1
+#define BLS_DIFF_FAULT_LIMIT 2
+static inline int bls_diff_fault_logs(uint32_t fault_lines) {
+    if (fault_lines < BLS_DIFF_MAX_FAULT_LINES) return BLS_DIFF_FAULT_FRAME;
+    if (fault_lines == BLS_DIFF_MAX_FAULT_LINES) return BLS_DIFF_FAULT_LIMIT;
+    return BLS_DIFF_FAULT_NONE;
 }
 
 /* 1 when the frame's line is written: the first 8 measured frames, then each 300th after them, at most 64 lines. */

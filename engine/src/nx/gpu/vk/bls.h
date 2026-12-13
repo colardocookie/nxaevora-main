@@ -44,6 +44,10 @@ int vk_bls_diff_mode(void);
 /* The mode of a lit draw, 0 when it is not measured, else BLS_DIFF_COMPARE or BLS_DIFF_SELF. fk_zero is 1 when the
    draw has no variant key, as vk_bls_substitute needs. */
 int vk_bls_diff_measure(const VkSh* game, int fk_zero);
+/* Records the draw state of a measured lit draw in the current frame slot. At most BLS_DIFF_MAX_DRAW_STATES records
+   for a frame; later draws are counted and not recorded. */
+void vk_bls_diff_record_draw(uint32_t blend_enable, uint64_t img_diffuse, uint64_t img_size, int bank3_ok,
+                             uint32_t bank3_word);
 /* The sequence of one measured draw: prepare its objects and copy image, begin it, copy the game result of rt,
    compare it with the host result of rt. */
 int vk_bls_diff_prepare(Surf* rt);
