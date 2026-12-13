@@ -803,7 +803,7 @@ Temporal anti-aliasing (TAA) and the upscalers are experimental, and they work i
 
 The libraries are not in this repository. They go beside the program: `amd_fidelityfx_loader_vk.dll` and
 `amd_fidelityfx_upscaler_vk.dll` for FSR, `libxess.dll` for XeSS, and the optional module `snx_upscaler_dlss.dll`,
-which is built apart from the program, for DLSS. FSR and XeSS run on Windows only. The other variables, the log
+which is built apart from the program ([section 8 of the engine build guide](../../docs/build/engine-build.md#8-build-the-dlss-module-optional)), for DLSS. FSR and XeSS run on Windows only. The other variables, the log
 lines and the limits are in [ai-upscaling.md](../../docs/dev/engine/ai-upscaling.md) and
 [temporal-anti-aliasing.md](../../docs/dev/engine/temporal-anti-aliasing.md).
 

@@ -8,7 +8,7 @@
 `SNX_ARCEUS_UPSCALER` gives the frame to a library (FSR, XeSS or DLSS), or to our spatial hand-over, in place of the temporal
 resolve. The base of this feature is [motion-vector.md](motion-vector.md), which provides the vectors, the rectangle and the
 projection. The option needs `SNX_ARCEUS_TEMPORAL=taa`, and it is refused when the environment sets `SNX_ARCEUS_TEMPORAL_REJECT=1`. The feature
-is experimental and works for Pokemon Legends: Arceus only. The Upscaler, Upscaling quality and DLSS Model Presets rows of the Graphics page of the [engine menu](../ui/engine-menu.md#display-graphics-and-performance-pages) set its switches, and the environment wins for each one.
+is experimental and works for Pokemon Legends: Arceus only. The Upscaler, Upscaling quality and DLSS Model Presets rows of the Graphics page of the [engine menu](engine-menu.md#display-visuals-graphics-and-performance-pages) set its switches, and the environment wins for each one.
 See [arceus-timing.md](arceus-timing.md).
 
 ## Switches
@@ -18,7 +18,7 @@ See [arceus-timing.md](arceus-timing.md).
 | `SNX_ARCEUS_UPSCALER=fsr` | `fsr`, `xess`, `dlss`, `spatial` | off | Selects a named library, or our spatial hand-over. `0`, `off` and unset all mean off. The Upscaler row sets `dlss`, `fsr`, `xess` or `spatial`. The option needs `taa`, and it is refused when the environment sets `SNX_ARCEUS_TEMPORAL_REJECT=1`. The Spatial value of the Upscaler row also sets `SNX_ARCEUS_TEMPORAL_RECT=1`, unless the environment sets it, because the spatial hand-over refuses to start without a rectangle. An environment `spatial` does not set it, so set `SNX_ARCEUS_TEMPORAL_RECT=1` too. |
 | `SNX_ARCEUS_UPSCALER_SELFTEST=<adapter>` | `fsr`, `dlss`, `xess` | off | Runs the adapter self-test instead of the game. `0`, `off` and unset all mean off. |
 | `SNX_ARCEUS_FIXED_RESOLUTION` | `1`, other | on | Needed below native size. It is on unless it is set to another value (`fixed_resolution_on` in `gpu/vk/temporal.c`). The Upscaling quality row sets it to `1` when it gives a scale, and Native leaves it alone, since it is on by default. |
-| `SNX_ARCEUS_SCENE_SCALE` | `1/2`, `3/5`, `2/3`, `3/4`, `4/5` | unset | Sets a scene scale below native size. The rectangle is the render size. With an active upscaler, the Upscaling quality row sets it to the scale of its value, when that value fits the render resolution (see [engine-menu.md](../ui/engine-menu.md)). See `docs/records/game/arceus-timing.md`, "Scene scale". |
+| `SNX_ARCEUS_SCENE_SCALE` | `1/2`, `3/5`, `2/3`, `3/4`, `4/5` | unset | Sets a scene scale below native size. The rectangle is the render size. With an active upscaler, the Upscaling quality row sets it to the scale of its value, when that value fits the render resolution (see [engine-menu.md](engine-menu.md)). See `docs/records/game/arceus-timing.md`, "Scene scale". |
 | `SNX_ARCEUS_TARGET_FPS` | a number | unset | Sets the nominal frame time. It is 1 divided by the number, when that is at most 0.25 second. Otherwise, and when the switch is unset, it is a sixtieth of a second (`temporal.c:3929`, `temporal_math.h:1449`). |
 | `SNX_ARCEUS_XESS_OUTPUT=b10g11r11` | `b10g11r11` | four 32 bit floats | A test override for the XeSS output format. No run uses it. |
 | `SNX_ARCEUS_DLSS_JITTER_SIGN` | `--`, `-+`, `+-`, `++`, `mm`, `mp`, `pm`, `pp` | protocol (+1, +1) | Forces the DLSS jitter sign. This is an experiment. |
@@ -271,6 +271,8 @@ The module is `snx_upscaler_dlss.dll` in `engine/msvc/upscaler_dlss/`. It is bui
 supplies. The SDK is never in this repository, and its folder is named by `SNX_DLSS_SDK_DIR`. The build fails on the import of `vulkan-1.dll`. The lifetimes
 and frame numbers are in `dlss_core.h`, `dlss_eval.h` and `dlss_record.h`. The test in `engine/tests/upscaler_boundary` runs them against a stand-in NGX.
 To use DLSS, the user puts two files beside the program. The first is `snx_upscaler_dlss.dll`, which the builder makes. The second is `nvngx_dlss.dll`, from the SDK's `lib/Windows_x86_64/rel/` folder. Without the module, the DLSS item of the Upscaler row is greyed out. The module's folder must be a folder below a drive's root, such as `X:\folder`, and not the root itself. NGX is asked to look for the feature library in that folder. The program's folder does not need to be writable. NGX's data folder is `ngx_data` in the game's cache folder, which also holds `shader_cache`. The program makes the folder when it loads the module, and it gives the path to the module. The data folder must be writable, and the module checks this. If the folder cannot be made, DLSS is not available, and the log says why.
+
+The build of the module, and the copy of its two files beside the program, is described in [section 8 of the engine build guide](../../build/engine-build.md#8-build-the-dlss-module-optional).
 
 The DLSS Model Presets row, which sets `SNX_ARCEUS_DLSS_PRESET`, chooses the render preset that NGX gets. Preset K is DLSS 4 and the default. Presets M and L are DLSS 4.5. A preset that the driver or the module does not have falls back to the module's default. A change applies at the next start.
 
