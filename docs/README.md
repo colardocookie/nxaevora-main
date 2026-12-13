@@ -27,7 +27,7 @@ These documents tell how the engine works now. They come from the code. The stat
 - [ai-upscaling.md](dev/engine/ai-upscaling.md): the upscaler step (FSR, XeSS and DLSS), with the contract, the hand-over, the device needs and the self-test.
 - [ambient-occlusion.md](dev/engine/ambient-occlusion.md): the ambient occlusion pass (XeGTAO), with the settings, the passes, the fog fade and the G-buffer normal.
 - [foliage-light.md](dev/engine/foliage-light.md): the foliage light pass, with the settings, the pixel selection, the sun visibility, the debug views and the open points.
-- [better-lighting.md](dev/engine/better-lighting.md): the Better Lighting System, unit 1, with the settings, the substitution, the debug views, the open points and the plan.
+- [better-lighting.md](dev/engine/better-lighting.md): the Better Lighting System, units 1 and 2, with the settings, the substitution, the debug views, the lit program, the SNX_BLS_DIFF diagnostic, the open points and the plan.
 - [color-grading.md](dev/engine/color-grading.md): the colour grade of the game's look, with the Visuals settings, the correction, the look matrix and the open points.
 - [volumetric-fog.md](dev/engine/volumetric-fog.md): the volumetric fog pass, stage 1, with the settings, the capture and the mute, the froxel passes, the debug views and the open points.
 - [volumetric-light.md](dev/engine/volumetric-light.md): the volumetric light, stage 2 of the fog pass: the sun light, the haze, the shaft medium, the radial sun shafts, the debug views and the open points.
