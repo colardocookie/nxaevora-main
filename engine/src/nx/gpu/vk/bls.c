@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
-/* The Better Lighting System's program substitution: when a debug view is on, the game's lit fragment program is drawn
-   as the host's, with the same ShaderInfo, textures, banks, render scale and push constants. The substitution copies the
-   game program's interface, keeps sh.fs0 so the other hooks still see the game's program, and adds nothing to guest
-   memory. The host modules live for the process: the g_pcache key holds the handle. The rules are in bls_math.h. */
+/* The Better Lighting System's program substitution: the game's lit fragment program is drawn as a host program (a
+   debug view, or the lit program when the debug view is Off), with the same ShaderInfo, textures, banks, render scale
+   and push constants. The substitution copies the game program's interface, keeps sh.fs0 so the other hooks still see
+   the game's program, and adds nothing to guest memory. The host modules live for the process: the g_pcache key holds
+   the handle. The rules are in bls_math.h. */
 #include <stdlib.h>
 #include <string.h>
 
@@ -23,6 +24,8 @@ typedef struct {
 } BlsView;
 
 static BlsView g_bls_views[BLS_VIEW_SHADOW + 1];
+/* The lit program's host object, made once like a view's. */
+static BlsView g_bls_lit;
 /* Set by a refused interface or a failed make: the session draws the game program. */
 static int g_bls_off;
 /* Set by a failed SNX_BLS_DIFF stage: the diagnostic runs no more this run. */
@@ -94,19 +97,14 @@ static int bls_iface(const VkSh* game) {
     return g_bls_checked_ok;
 }
 
-/* Makes a view's module once and fills its VkSh, which copies the game program's interface. 0 and one log line when the
+/* Makes a module once from a SPIR-V array and fills a VkSh, which copies the game program's interface. 0 when the
    module cannot be made, and the session keeps the game program. */
-static int bls_view_make(int view, const VkSh* game) {
-    BlsView* v = &g_bls_views[view];
-    if (v->made) return !v->failed;
+static int bls_made_from_spv(BlsView* v, const u32* spv, u64 bytes, const VkSh* game) {
     v->made = 1;
-    const u32* spv = bls_view_spv(view);
-    const u64 bytes = bls_view_spv_size(view);
     VkShaderModule mod = spv && bytes ? vk_module_spv(spv, (size_t)(bytes / 4)) : VK_NULL_HANDLE;
     if (!mod) {
         v->failed = 1;
         g_bls_off = 1;
-        LOG("bls: the debug view %d cannot make its fragment module: the game's lit program is drawn\n", view);
         return 0;
     }
     v->mod = mod;
@@ -120,16 +118,45 @@ static int bls_view_make(int view, const VkSh* game) {
     return 1;
 }
 
+/* Makes a view's module once and fills its VkSh, which copies the game program's interface. 0 and one log line when the
+   module cannot be made, and the session keeps the game program. */
+static int bls_view_make(int view, const VkSh* game) {
+    BlsView* v = &g_bls_views[view];
+    if (v->made) return !v->failed;
+    if (!bls_made_from_spv(v, bls_view_spv(view), bls_view_spv_size(view), game)) {
+        LOG("bls: the debug view %d cannot make its fragment module: the game's lit program is drawn\n", view);
+        return 0;
+    }
+    return 1;
+}
+
+/* Makes the lit program's module once and fills its VkSh, which copies the game program's interface. 0 and one log line
+   when the module cannot be made, and the session keeps the game program. */
+static int bls_lit_make(const VkSh* game) {
+    BlsView* v = &g_bls_lit;
+    if (v->made) return !v->failed;
+    if (!bls_made_from_spv(v, bls_lit_spv, bls_lit_spv_size, game)) {
+        LOG("bls: the lit program cannot make its fragment module: the game's lit program is drawn\n");
+        return 0;
+    }
+    return 1;
+}
+
 VkSh* vk_bls_substitute(const VkSh* game) {
     if (game == NULL) return NULL;
     if (!vk_bls_on() || g_bls_off) return (VkSh*)game;
-    const int view = vk_bls_debug_view();
-    if (view == BLS_VIEW_OFF) return (VkSh*)game;
     if (game->hash != BLS_LIT_HASH) return (VkSh*)game;
+    const int view = vk_bls_debug_view();
     const int iface_ok = bls_iface(game);
-    if (!bls_substitute(1, view, game->hash, 1, iface_ok)) return (VkSh*)game;
-    if (!bls_view_make(view, game)) return (VkSh*)game;
-    return &g_bls_views[view].sh;
+    switch (bls_select(1, view, game->hash, 1, iface_ok)) {
+        case BLS_PROGRAM_DEBUG:
+            if (!bls_view_make(view, game)) return (VkSh*)game;
+            return &g_bls_views[view].sh;
+        case BLS_PROGRAM_LIT:
+            if (!bls_lit_make(game)) return (VkSh*)game;
+            return &g_bls_lit.sh;
+        default: return (VkSh*)game;
+    }
 }
 
 /* Reads SNX_BLS_DIFF one time. An invalid text writes one line and leaves the diagnostic off for the run. */

@@ -127,10 +127,23 @@ static inline int bls_iface_diff(const uint32_t handle[BLS_SLOT_COUNT], const ui
     return BLS_IFACE_OK;
 }
 
-/* 1 when the host program replaces the drawn one: the setting on, a debug view chosen, the game program 89619027,
-   no variant key and a matching interface. */
+/* The program a lit draw is drawn by: the game's own, a debug view, or the host lit program. */
+typedef enum {
+    BLS_PROGRAM_GAME = 0,
+    BLS_PROGRAM_DEBUG = 1,
+    BLS_PROGRAM_LIT = 2
+} BlsProgram;
+
+/* The selected program. The game program unless the setting is on, the program is 89619027, the draw has no variant
+   key and the interface matches; then the debug view when one is chosen, else the lit program. */
+static inline BlsProgram bls_select(int better_lighting, int debug_view, uint64_t hash, int fk_zero, int iface_ok) {
+    if (!better_lighting || hash != BLS_LIT_HASH || !fk_zero || !iface_ok) return BLS_PROGRAM_GAME;
+    return debug_view != BLS_VIEW_OFF ? BLS_PROGRAM_DEBUG : BLS_PROGRAM_LIT;
+}
+
+/* 1 when the host program replaces the drawn one: the debug view or the lit program (bls_select is not the game). */
 static inline int bls_substitute(int better_lighting, int debug_view, uint64_t hash, int fk_zero, int iface_ok) {
-    return better_lighting && debug_view != BLS_VIEW_OFF && hash == BLS_LIT_HASH && fk_zero && iface_ok;
+    return bls_select(better_lighting, debug_view, hash, fk_zero, iface_ok) != BLS_PROGRAM_GAME;
 }
 
 /* The material id: the low six bits of the alpha byte. */
@@ -212,8 +225,8 @@ static inline BlsDiffMode bls_diff_mode(const char* text) {
     return BLS_DIFF_INVALID;
 }
 
-/* 1 when the draw is measured: compare mode measures a substituted draw, self mode a draw that a debug view would
-   replace. The interface and the variant key are the caller's facts. */
+/* 1 when the draw is measured: compare mode measures the selected host program, self mode the game program twice on
+   a lit draw. The interface and the variant key are the caller's facts. */
 static inline int bls_diff_measures(int mode, int better_lighting, int debug_view, uint64_t hash, int fk_zero,
                                     int iface_ok) {
     if (mode == BLS_DIFF_COMPARE) return bls_substitute(better_lighting, debug_view, hash, fk_zero, iface_ok);

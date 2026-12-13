@@ -3513,7 +3513,7 @@ retry:
                     vk_bls_diff_off("target", "colour target 0 is absent or not a sampleable colour image");
                     bls_diff = 0;
                 }
-            } else if (vk_bls_on() && vk_bls_debug_view() != BLS_VIEW_OFF) {
+            } else if (bls_substitute(vk_bls_on(), vk_bls_debug_view(), sh.fs0->hash, 1, 1)) {
                 static int fk_said;
                 if (!fk_said) {
                     fk_said = 1;

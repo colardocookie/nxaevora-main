@@ -22,6 +22,10 @@ extern const u64 bls_debug_occlusion_spv_size;
 extern const u32 bls_debug_shadow_spv[];
 extern const u64 bls_debug_shadow_spv_size;
 
+/* The lit program's fragment program (shaders/bls_lit.frag), in generated/spirv/. */
+extern const u32 bls_lit_spv[];
+extern const u64 bls_lit_spv_size;
+
 /* The diagnostic's compare compute program (shaders/bls_diff.comp), in generated/spirv/. */
 extern const u32 bls_diff_spv[];
 extern const u64 bls_diff_spv_size;
@@ -30,7 +34,8 @@ extern const u64 bls_diff_spv_size;
 int vk_bls_on(void);
 /* The debug view of this frame, 0 when the setting is off. */
 int vk_bls_debug_view(void);
-/* The program a lit draw is drawn by: the host debug program when it replaces this draw, else game unchanged. */
+/* The program a lit draw is drawn by: a host program (a debug view, or the lit program when the view is Off) when it
+   replaces this draw, else game unchanged. */
 VkSh* vk_bls_substitute(const VkSh* game);
 
 /* The SNX_BLS_DIFF mode of this run: BLS_DIFF_OFF, BLS_DIFF_COMPARE or BLS_DIFF_SELF, read at the first call.

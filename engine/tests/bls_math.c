@@ -47,16 +47,24 @@ static void test_iface(void) {
     assert(bls_iface_diff(NULL, type, array, bls_bank_mask()) == BLS_IFACE_BANKS);
 }
 
-/* The substitution needs all five conditions: the setting on, a view, the program 89619027, no variant key and the
-   interface. Each one false alone refuses it. */
-static void test_substitute(void) {
+/* Decision 2: Off gives the game program. On gives the debug view when one is chosen and the lit program when the
+   view is Off, under the same hash, variant-key and interface conditions as before. Each condition false alone gives
+   the game program. */
+static void test_select(void) {
     const uint64_t hash = BLS_LIT_HASH;
-    assert(bls_substitute(1, BLS_VIEW_MATERIAL, hash, 1, 1) == 1);
-    assert(bls_substitute(0, BLS_VIEW_MATERIAL, hash, 1, 1) == 0);
-    assert(bls_substitute(1, BLS_VIEW_OFF, hash, 1, 1) == 0);
-    assert(bls_substitute(1, BLS_VIEW_MATERIAL, BLS_LIT_HASH_SECOND, 1, 1) == 0);
-    assert(bls_substitute(1, BLS_VIEW_MATERIAL, hash, 0, 1) == 0);
-    assert(bls_substitute(1, BLS_VIEW_MATERIAL, hash, 1, 0) == 0);
+    for (int view = BLS_VIEW_OFF; view <= BLS_VIEW_SHADOW; ++view) {
+        assert(bls_select(0, view, hash, 1, 1) == BLS_PROGRAM_GAME);
+        assert(bls_select(1, view, hash, 0, 1) == BLS_PROGRAM_GAME);
+        assert(bls_select(1, view, hash, 1, 0) == BLS_PROGRAM_GAME);
+        assert(bls_select(1, view, BLS_LIT_HASH_SECOND, 1, 1) == BLS_PROGRAM_GAME);
+        assert(bls_substitute(0, view, hash, 1, 1) == 0);
+    }
+    for (int view = BLS_VIEW_MATERIAL; view <= BLS_VIEW_SHADOW; ++view) {
+        assert(bls_select(1, view, hash, 1, 1) == BLS_PROGRAM_DEBUG);
+        assert(bls_substitute(1, view, hash, 1, 1) == 1);
+    }
+    assert(bls_select(1, BLS_VIEW_OFF, hash, 1, 1) == BLS_PROGRAM_LIT);
+    assert(bls_substitute(1, BLS_VIEW_OFF, hash, 1, 1) == 1);
 }
 
 /* m = 0b10100110: the low six bits 0b100110 are 38; bit 1 is 1; bits 2..4 are 0b001 = 1; bit 5 is 1; bits 6..7 are
@@ -119,13 +127,18 @@ static void test_diff_mode(void) {
     assert(bls_diff_mode("1x") == BLS_DIFF_INVALID);
 }
 
-/* Compare mode needs the five substitution conditions; self mode reads the same draw without a debug view. */
+/* Decision 3: compare mode measures the program that the selection gives, the lit program when the view is Off; self
+   mode reads the same draw without a debug view and keeps its conditions. Each condition false alone refuses it. */
 static void test_diff_measures(void) {
     const uint64_t hash = BLS_LIT_HASH;
+    assert(bls_diff_measures(BLS_DIFF_COMPARE, 1, BLS_VIEW_OFF, hash, 1, 1) == 1);
     assert(bls_diff_measures(BLS_DIFF_COMPARE, 1, BLS_VIEW_MATERIAL, hash, 1, 1) == 1);
-    assert(bls_diff_measures(BLS_DIFF_COMPARE, 1, BLS_VIEW_OFF, hash, 1, 1) == 0);
-    assert(bls_diff_measures(BLS_DIFF_COMPARE, 0, BLS_VIEW_MATERIAL, hash, 1, 1) == 0);
+    assert(bls_diff_measures(BLS_DIFF_COMPARE, 0, BLS_VIEW_OFF, hash, 1, 1) == 0);
+    assert(bls_diff_measures(BLS_DIFF_COMPARE, 1, BLS_VIEW_OFF, BLS_LIT_HASH_SECOND, 1, 1) == 0);
+    assert(bls_diff_measures(BLS_DIFF_COMPARE, 1, BLS_VIEW_OFF, hash, 0, 1) == 0);
+    assert(bls_diff_measures(BLS_DIFF_COMPARE, 1, BLS_VIEW_OFF, hash, 1, 0) == 0);
     assert(bls_diff_measures(BLS_DIFF_SELF, 1, BLS_VIEW_OFF, hash, 1, 1) == 1);
+    assert(bls_diff_measures(BLS_DIFF_SELF, 1, BLS_VIEW_MATERIAL, hash, 1, 1) == 1);
     assert(bls_diff_measures(BLS_DIFF_SELF, 0, BLS_VIEW_MATERIAL, hash, 1, 1) == 0);
     assert(bls_diff_measures(BLS_DIFF_SELF, 1, BLS_VIEW_MATERIAL, hash, 0, 1) == 0);
     assert(bls_diff_measures(BLS_DIFF_SELF, 1, BLS_VIEW_MATERIAL, BLS_LIT_HASH_SECOND, 1, 1) == 0);
@@ -204,7 +217,7 @@ static void test_diff_logs(void) {
 int main(void) {
     test_slots();
     test_iface();
-    test_substitute();
+    test_select();
     test_material();
     test_palette();
     test_debug_view();
