@@ -70,6 +70,7 @@ static inline void sentinel_create(SnxUpscalerCreate* c, PFN_vkGetInstanceProcAd
     c->motion_format = (VkFormat)0x33;
     c->output_format = (VkFormat)0x34;
     c->folder = SENTINEL_FOLDER;
+    c->render_preset = 0x35u;
 }
 /* 0 when every member but the two lookups is the sentinel, else the member's number from 1 */
 static inline int sentinel_create_wrong(const SnxUpscalerCreate* c) {
@@ -90,6 +91,7 @@ static inline int sentinel_create_wrong(const SnxUpscalerCreate* c) {
     if ((int)c->motion_format != 0x33) return 17;
     if ((int)c->output_format != 0x34) return 18;
     if (!c->folder || strcmp(c->folder, SENTINEL_FOLDER)) return 19;
+    if (c->render_preset != 0x35u) return 20;
     return 0;
 }
 

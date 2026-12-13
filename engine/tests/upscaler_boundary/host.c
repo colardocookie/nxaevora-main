@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
                        {AT(sizes.output_w), 5}, {AT(sizes.output_h), 6}, {AT(instance), 7}, {AT(physical_device), 8},
                        {AT(device), 9}, {AT(queue), 12}, {AT(queue_family), 13}, {AT(flags), 14},
                        {AT(colour_format), 15}, {AT(depth_format), 16},
-                       {AT(motion_format), 17}, {AT(output_format), 18}};
+                       {AT(motion_format), 17}, {AT(output_format), 18}, {AT(render_preset), 20}};
 #undef AT
         for (size_t k = 0; k < sizeof members / sizeof members[0]; k++) {
             SnxUpscalerCreate changed = make;

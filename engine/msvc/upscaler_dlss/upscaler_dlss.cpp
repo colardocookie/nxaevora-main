@@ -51,7 +51,8 @@ void say(const char* format, ...) {
     if ((size_t)n >= sizeof line) memcpy(line + sizeof line - sizeof cut, cut, sizeof cut);
     size_t end = strlen(line);
     while (end && (line[end - 1] == '\n' || line[end - 1] == '\r')) line[--end] = 0;
-    if (!kJitterSignResolved || g_sign_forced) {
+    const bool append_sign_note = !kJitterSignResolved || g_sign_forced;
+    if (append_sign_note) {
         const size_t note = strlen(g_sign_note) + 1;
         if (end + note > sizeof line) end = sizeof line - note;
         memcpy(line + end, g_sign_note, note);
@@ -446,6 +447,7 @@ struct Context {
     snx_dlss::Made made_with; // what each frame is held to
     PFN_vkCmdPipelineBarrier barrier;
     uint64_t frames;
+    uint32_t preset; // SnxUpscalerCreate.render_preset: the render preset hint for every quality mode
 };
 int ngx_release(void*, void* context) {
     Context* x = static_cast<Context*>(context);
@@ -620,6 +622,7 @@ int create(const SnxUpscalerCreate* c, SnxUpscalerTraits* traits, SnxUpscaler** 
     const int flags = snx_dlss::ngx_flags(c->flags);
     x->device = c->device;
     x->sizes = c->sizes;
+    x->preset = c->render_preset;
     x->made_with = snx_dlss::Made{c->sizes.render_w, c->sizes.render_h, c->sizes.image_w, c->sizes.image_h,
                                   c->sizes.output_w, c->sizes.output_h,
                                   {(int)c->colour_format, (int)c->depth_format, (int)c->motion_format,
@@ -649,22 +652,49 @@ int create(const SnxUpscalerCreate* c, SnxUpscalerTraits* traits, SnxUpscaler** 
     return SNX_UPSCALER_OK;
 }
 
-// The feature's creation, recorded into the runtime's command buffer, with the presets left at their defaults
+// The SDK's hint of the render preset for every quality mode, from the contract's value: 1 with *name set for K, M
+// and L, 0 for the module's default, -1 for a value this build does not know (nothing is set).
+int set_render_preset(Context* x, uint32_t preset, const char** name) {
+    if (!x || !x->params) return 0;
+    unsigned int value = NVSDK_NGX_DLSS_Hint_Render_Preset_Default;
+    switch (preset) {
+        case SNX_UPSCALER_PRESET_DEFAULT: return 0;
+        case SNX_UPSCALER_PRESET_K: value = NVSDK_NGX_DLSS_Hint_Render_Preset_K; *name = "K"; break;
+        case SNX_UPSCALER_PRESET_M: value = NVSDK_NGX_DLSS_Hint_Render_Preset_M; *name = "M"; break;
+        case SNX_UPSCALER_PRESET_L: value = NVSDK_NGX_DLSS_Hint_Render_Preset_L; *name = "L"; break;
+        default: return -1;
+    }
+    static const char* const hints[6] = {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance};
+    for (int k = 0; k < 6; k++) NVSDK_NGX_Parameter_SetUI(x->params, hints[k], value);
+    return 1;
+}
+
+// The feature's creation, recorded into the runtime's command buffer, after the render preset hint of every quality
+// mode is set
 int prepare(SnxUpscaler* u, VkCommandBuffer cb) {
     Context* x = reinterpret_cast<Context*>(u);
     static int presets_said;
     AcquireSRWLockExclusive(&g_lock);
-    if (!presets_said++)
-        say("arceus-upscaler: dlss: the SDK's header names the presets default %d, E %d and F %d (deprecated), J %d, "
-            "K %d, L %d, M %d: the defaults are left", NVSDK_NGX_DLSS_Hint_Render_Preset_Default,
-            NVSDK_NGX_DLSS_Hint_Render_Preset_E, NVSDK_NGX_DLSS_Hint_Render_Preset_F,
-            NVSDK_NGX_DLSS_Hint_Render_Preset_J, NVSDK_NGX_DLSS_Hint_Render_Preset_K,
-            NVSDK_NGX_DLSS_Hint_Render_Preset_L, NVSDK_NGX_DLSS_Hint_Render_Preset_M);
     int answer = SNX_UPSCALER_FAILED;
     if (!snx_dlss::core_known(&g_core, device_key(x->device)))
         say("arceus-upscaler: dlss: a context not prepared: NGX's state for its device is not known");
     else if (x->prepared || x->feature) say("arceus-upscaler: dlss: a context was prepared twice");
     else {
+        const char* preset_name = nullptr;
+        const int preset_sent = set_render_preset(x, x->preset, &preset_name);
+        if (!presets_said++) {
+            if (preset_sent > 0)
+                say("arceus-upscaler: dlss: the render preset %s is set for every quality mode", preset_name);
+            else if (preset_sent == 0)
+                say("arceus-upscaler: dlss: no render preset is set: the module's defaults");
+            else
+                say("arceus-upscaler: dlss: the render preset %u is not known: none is set", x->preset);
+        }
         const double began = now_ms();
         const NVSDK_NGX_Result r = NGX_VULKAN_CREATE_DLSS_EXT1(x->device, cb, 1, 1, &x->feature, x->params, &x->made);
         const double took = now_ms() - began;

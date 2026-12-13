@@ -276,6 +276,7 @@ static struct {
     /* DL2 point 3: an adapter that takes the vectors in two channels (DLSS) is handed a private copy of red and
        green of the motion image, made each evaluated frame (upscaler_motion) */
     int two_channel;
+    uint32_t render_preset; /* SNX_ARCEUS_DLSS_PRESET as the contract's value: K, M or L */
     Image motion2;
     VkPipeline motion2_pipe;
     TemporalUpscalerHanded handed; /* for the log: the four images as last said */
@@ -3241,7 +3242,8 @@ static void upscaler_warm(u32 frame, Surf* scene, Surf* depth, int steady) {
                                     .depth_format = depth->f.vk,
                                     .motion_format = upscaler_motion_format(),
                                     .output_format = g_u.output_format,
-                                    .folder = "."};
+                                    .folder = ".",
+                                    .render_preset = g_u.render_preset};
     /* what the images handed over are made with: sampled inputs, a sampled storage image for the output */
     const VkImageUsageFlags inputs = VK_IMAGE_USAGE_SAMPLED_BIT;
     const VkImageUsageFlags output =
@@ -3954,6 +3956,12 @@ int vk_temporal_spatial_decide(const GpuChannel* ch, const VkSh* vs, const VkSh*
    one line, and the run goes on as without the switch. */
 static void upscaler_start(void) {
     const char* name = arceus_graphics("SNX_ARCEUS_UPSCALER");
+    if (name && !strcmp(name, "dlss")) {
+        const char* preset = arceus_graphics("SNX_ARCEUS_DLSS_PRESET");
+        g_u.render_preset = preset ? arceus_graphics_dlss_preset_value(preset) : SNX_UPSCALER_PRESET_K;
+    } else {
+        g_u.render_preset = SNX_UPSCALER_PRESET_DEFAULT;
+    }
     const char* target = getenv("SNX_ARCEUS_TARGET_FPS");
     g_u.asked = 0;
     if (!name || !name[0] || !strcmp(name, "0") || !strcmp(name, "off")) return;

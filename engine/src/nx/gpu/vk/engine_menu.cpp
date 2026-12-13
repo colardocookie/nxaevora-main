@@ -737,6 +737,8 @@ void DrawSettingRow(const ImguiSettingRow& row) {
     const float s = theme.scale;
     const bool locked = (row.flags & IMGUI_SETTING_LOCKED) != 0;
     const bool restart = (row.flags & IMGUI_SETTING_STARTUP) != 0;
+    const bool dlss_preset = row.key != nullptr && std::strcmp(row.key, "dlss_preset") == 0;
+    const bool dlss_missing = dlss_preset && !DlssModuleBesideProgram();
     const bool custom_field = widget == MENU_WIDGET_COMBO && PresetShowsCustom(row);
     float right_width = 0.0f;
     float right_height = 0.0f;
@@ -768,11 +770,13 @@ void DrawSettingRow(const ImguiSettingRow& row) {
         supporting = kRestartSupporting;
     else if (row.key != nullptr && std::strcmp(row.key, "upscaler") == 0 && !DlssModuleBesideProgram())
         supporting = kDlssModuleReason;
+    else if (dlss_missing)
+        supporting = kDlssModuleReason;
     else if (widget == MENU_WIDGET_TEXT_ONLY)
         supporting = kTextOnlySupporting;
     char id[96];
     std::snprintf(id, sizeof id, "##setting_%s", row.key);
-    ImGui::BeginDisabled(locked);
+    ImGui::BeginDisabled(locked || dlss_missing);
     md3::RowBegin(id, row.name != nullptr ? row.name : row.key, supporting, restart, right_width, right_height);
     ImGui::PushID(row.key);
     switch (widget) {

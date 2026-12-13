@@ -26,8 +26,9 @@ enum {
 /* The widget of a row, from its type, flags, range, step, words and presets. A NULL row has no widget. */
 int menu_settings_widget(const ImguiSettingRow* row);
 
-/* 1 when row is drawn, 0 when it is hidden. The upscaler row shows only while anti_aliasing has the word TAA, and the
-   upscaling quality row only then while upscaler is not the word Off. A row that is neither shows; a NULL row shows. */
+/* 1 when row is drawn, 0 when it is hidden. The upscaler row shows only while anti_aliasing has the word TAA; the
+   upscaling quality row only then while upscaler is not the word Off; the DLSS preset row only then while upscaler is
+   the word DLSS. A row that is none of these shows; a NULL row shows. */
 int menu_settings_row_shown(const ImguiSettingRow* row, const ImguiSettingRow* anti_aliasing,
                             const ImguiSettingRow* upscaler);
 

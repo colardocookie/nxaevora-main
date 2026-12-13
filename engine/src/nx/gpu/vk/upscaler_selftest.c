@@ -1096,7 +1096,8 @@ static int context_ready(Session* s, const Inputs* in, const TemporalUpscalerCon
                                     .depth_format = VK_FORMAT_D24_UNORM_S8_UINT,
                                     .motion_format = g.motion_format,
                                     .output_format = g.output_format,
-                                    .folder = "."};
+                                    .folder = ".",
+                                    .render_preset = SNX_UPSCALER_PRESET_DEFAULT};
     /* An adapter that submits on its own is refused, and so is one that needs a usage the pictures were not made
        with: inputs sampled, the output sampled and storage, all of them copy sources and destinations. */
     const VkImageUsageFlags copies = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
