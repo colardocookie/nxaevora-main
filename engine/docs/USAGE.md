@@ -792,12 +792,13 @@ Scripts/disasm/shaders: [DEVELOPMENT](DEVELOPMENT.md).
 
 ## Anti-aliasing and upscaling (Arceus)
 
-Temporal anti-aliasing (TAA) and the upscalers are experimental, and they work in Pokemon Legends: Arceus only. The Graphics page of the engine menu has rows for them: Anti-aliasing (its TAA value), Upscaler and Upscaling quality. The Upscaler row shows only when Anti-aliasing is TAA, and the Upscaling quality row shows only then and when the Upscaler is not Off. You can use the rows instead of the environment variables below. The rows apply at the next start. An environment variable that is set wins over its row for each switch, so set the variables before you start the game if you use them. [engine-menu.md](../../docs/dev/engine/engine-menu.md#display-visuals-graphics-and-performance-pages) describes the rows.
+Temporal anti-aliasing (TAA) and the upscalers are experimental, and they work in Pokemon Legends: Arceus only. The Graphics page of the engine menu has rows for them: Anti-aliasing (its TAA value), Upscaler, Upscaling quality and DLSS Model Presets. The Upscaler row shows only when Anti-aliasing is TAA, and the Upscaling quality row shows only then and when the Upscaler is not Off. You can use the rows instead of the environment variables below. The rows apply at the next start. An environment variable that is set wins over its row for each switch, so set the variables before you start the game if you use them. [engine-menu.md](../../docs/dev/engine/engine-menu.md#display-visuals-graphics-and-performance-pages) describes the rows.
 
 | Variable | Values | Default | Effect |
 | --- | --- | --- | --- |
 | `SNX_ARCEUS_TEMPORAL` | `taa` | unset | `taa` turns on temporal anti-aliasing. Any other value turns it off |
 | `SNX_ARCEUS_UPSCALER` | `fsr`, `xess`, `dlss`, `spatial` | off | Gives the frame to FSR, XeSS or DLSS, or to the spatial hand-over, in place of the TAA resolve. It needs `SNX_ARCEUS_TEMPORAL=taa`. `0`, `off` and unset all mean off |
+| `SNX_ARCEUS_DLSS_PRESET` | `k`, `m`, `l` | `k` | Sets the render preset that DLSS gets: `k` is DLSS 4, and `m` and `l` are DLSS 4.5. It is read only with `SNX_ARCEUS_UPSCALER=dlss`. Another value gives the module's default and one log line |
 | `SNX_ARCEUS_SCENE_SCALE` | `1/2`, `3/5`, `2/3`, `3/4`, `4/5` | unset | Renders the scene below native size. An upscaler brings it back to native size. Without one, the game stretches it, which gives a softer picture. It needs the fixed resolution, which is on by default. Unset is native size |
 
 The libraries are not in this repository. They go beside the program: `amd_fidelityfx_loader_vk.dll` and
