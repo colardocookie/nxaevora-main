@@ -241,7 +241,7 @@ void main() {
     vec3 loc;
     float sigma;
     if (hi16 > 0u) {
-        E = float(hi16) / 65535.0;
+        E = float(hi16) * (10.0 / 65535.0);
         loc = float(w8 & 0xFFu) *
               vec3(float((w12 >> 24) & 0xFFu), float((w12 >> 16) & 0xFFu), float((w12 >> 8) & 0xFFu)) / 255.0;
         sigma = float(w12 & 0xFFu) / 255.0;
