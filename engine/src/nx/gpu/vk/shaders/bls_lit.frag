@@ -1,14 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
-// The Better Lighting System's lit program: our own code for the behavior of the game's lit fragment program
-// 0x89619027ba43e5d3. It has the game program's interface (fragment set 1, the textures at 34 + slot, the banks 1, 3,
-// 4 and 16, the render scale, the 48-byte push constant and output 0) and reads every value from them at run time.
-// Section and line numbers below are the specification of the BLS explorer report (reports/bls-explorer-3c.md).
+// The Better Lighting System's lit program: our own code for the game's two lit fragment programs. BLS_LIT_SECOND=0 (or
+// absent) is 0x89619027ba43e5d3; BLS_LIT_SECOND=1 is 0xfddd1ce88da11da0, the second lit draw that lights the terrain
+// ground. Both have the game program's interface (fragment set 1, the textures at 34 + slot, the constant banks, the
+// render scale, the 48-byte push constant and output 0) and read every value from them at run time.
+// Section and line numbers below are the specification of the BLS explorer reports (bls-explorer-3c.md, and
+// bls-explorer-8.md for the second program).
 #version 450
+#ifndef BLS_LIT_SECOND
+#define BLS_LIT_SECOND 0
+#endif
 
 layout(location = 0) in vec4 v_attr0; // the game program's fragment input
 layout(location = 0) out vec4 o_colour;
 
+#if BLS_LIT_SECOND
+// fddd1ce8's fragment set 1 (explorer-8 Inputs): 12 slots at 34-45, binding 37 the cascade 2D array (explorer-7 Q3).
+layout(set = 1, binding = 34) uniform sampler2D u_depth;         // slot 0, 0x32
+layout(set = 1, binding = 35) uniform sampler2D u_normal;        // slot 1, 0x2C
+layout(set = 1, binding = 36) uniform sampler2D u_size;          // slot 2, 0x36 as 2D, the cube size query
+layout(set = 1, binding = 37) uniform sampler2DArray u_cascade;  // slot 3, 0x28: the cascade shadow layers
+layout(set = 1, binding = 38) uniform sampler2D u_specular_vol;  // slot 4, 0xA
+layout(set = 1, binding = 39) uniform samplerCube u_reflection;  // slot 5, 0x36 as a cube
+layout(set = 1, binding = 40) uniform samplerCube u_diffuse;     // slot 6, 0x34
+layout(set = 1, binding = 41) uniform sampler2D u_material;      // slot 7, 0x2A: base colour and the material byte
+layout(set = 1, binding = 42) uniform sampler2D u_diffuse_vol;   // slot 8, 0x8
+layout(set = 1, binding = 43) uniform sampler2D u_cloud;         // slot 9, 0x40: the cloud shadow
+layout(set = 1, binding = 44) uniform sampler2D u_unknown;       // slot 10, 0x3A
+layout(set = 1, binding = 45) uniform sampler2D u_metal;         // slot 11, 0x2E: the material record in .b/.a
+layout(set = 1, binding = 1) uniform BlsBank1 { uvec4 word[4096]; } b1;
+layout(set = 1, binding = 3) uniform BlsBank3 { uvec4 word[4096]; } b3;
+layout(set = 1, binding = 4) uniform BlsBank4 { uvec4 word[4096]; } b4;
+layout(set = 1, binding = 5) uniform BlsBank5 { uvec4 word[4096]; } b5;
+layout(set = 1, binding = 16) uniform BlsBank16 { uvec4 word[4096]; } b16;
+layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[1]; } render_scale; // x: 1 / the resolution scale
+#else
 // The game program's fragment set 1: its texture slots and constant banks (spec 6-9).
 layout(set = 1, binding = 34) uniform sampler2D u_normal;       // slot 0, 0x2C: octahedral normal and roughness
 layout(set = 1, binding = 35) uniform sampler2D u_depth;        // slot 1, 0x32
@@ -28,6 +54,7 @@ layout(set = 1, binding = 3) uniform BlsBank3 { uvec4 word[4096]; } b3;
 layout(set = 1, binding = 4) uniform BlsBank4 { uvec4 word[4096]; } b4;
 layout(set = 1, binding = 16) uniform BlsBank16 { uvec4 word[4096]; } b16;
 layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[1]; } render_scale; // x: 1 / the resolution scale
+#endif
 
 layout(push_constant) uniform BlsPush {
     vec4 vert;   // offset 0
@@ -37,12 +64,61 @@ layout(push_constant) uniform BlsPush {
 
 const float PI = 3.141592653589793;
 
+#if BLS_LIT_SECOND
+// fddd1ce8's constants, each with its specification line (reports/bls-explorer-8.md). The offsets are byte offsets in
+// their bank. Bank 1 is read to 0xB8, so BLS_VOLUME is its last word.
+const uint BLS_ENV_F0 = 0x1Cu;             // F2 item 2: the environment BRDF's F0 (bank 1)
+const uint BLS_BRDF_C = 0x04u;             // F2 item 2: c = r * cb1[0x04] + 0.0425 (bank 1)
+const uint BLS_BRDF_A1 = 0x08u;            // F2 item 2: A = g * cb1[0x14] + r * cb1[0x08] + 1.04 (bank 1)
+const uint BLS_BRDF_B1 = 0x0Cu;            // F2 item 2: B = g * cb1[0x18] + r * cb1[0x0C] - 0.04 (bank 1)
+const uint BLS_BRDF_A0 = 0x14u;            // F2 item 2: cb1[0x14] (bank 1)
+const uint BLS_BRDF_B0 = 0x18u;            // F2 item 2: cb1[0x18] (bank 1)
+const uint BLS_VOLUME = 0xB8u;             // new line 14: cb1[0xB8] scales the volume term (bank 1)
+const uint BLS_RECV_ROUGH = 0x24u;         // F1 item 3: cb1[0x24] in the receiver depth (bank 1)
+const uint BLS_RATIO_SCALE = 0x650u;       // new line 1: ratio = Vlen / cb3[0x650] (bank 3)
+const uint BLS_CASCADE_COUNT = 0x65Cu;     // new line 2: the cap int(cb3[0x65C]) - 1 (bank 3)
+const uint BLS_CASCADE_T0 = 0x660u;        // new line 2: the first distance threshold (bank 3)
+const uint BLS_CASCADE_T1 = 0x664u;        // new line 2: the second distance threshold (bank 3)
+const uint BLS_CASCADE_T2 = 0x668u;        // new line 2: the third distance threshold (bank 3)
+const uint BLS_CASCADE_FADE = 0x654u;      // new line 6: the cascade fade exponent (bank 3)
+const uint BLS_CASCADE_TAP_SCALE = 0x344u; // new line 4: the tap uv scale (bank 3)
+const uint BLS_RECV_SLOPE = 0x340u;        // F1 item 3: cb3[0x340] in the receiver depth (bank 3)
+const uint BLS_CLOUD_U = 0x5A0u;           // new line 8: the cloud u scale (bank 3)
+const uint BLS_CLOUD_V = 0x5A4u;           // new line 8: the cloud v scale (bank 3)
+const uint BLS_CLOUD_OFF_U = 0x5A8u;       // new line 8: the cloud u offset (bank 3)
+const uint BLS_CLOUD_OFF_V = 0x5ACu;       // new line 8: the cloud v offset (bank 3)
+const uint BLS_CLOUD_RAMP_START = 0x5B0u;  // new line 9: the cloud ramp start (bank 3)
+const uint BLS_CLOUD_RAMP_END = 0x5B4u;    // new line 9: the cloud ramp end (bank 3)
+const uint BLS_CLOUD_STRENGTH = 0x52Cu;    // new line 10: the cloud strength (bank 3)
+const uint BLS_SUN_SHADOW = 0x678u;        // new line 13: the sun shadow scale (bank 3)
+const float BLS_SUN_F0 = 0.04;             // F2 item 3: the sun BRDF's F0
+const float BLS_TAP_ONE = 0.0625;          // new line 5: 1/16
+// The 16 (dx, dy) pairs of cb1[0x28..0xA4] in tap order (new line 5; F3).
+const uint BLS_TAP_X[16] = uint[16](0x30u, 0x38u, 0x28u, 0x40u, 0x48u, 0x50u, 0x58u, 0x60u,
+                                    0x68u, 0x70u, 0x78u, 0x80u, 0x88u, 0x90u, 0x98u, 0xA0u);
+const uint BLS_TAP_Y[16] = uint[16](0x34u, 0x3Cu, 0x2Cu, 0x44u, 0x4Cu, 0x54u, 0x5Cu, 0x64u,
+                                    0x6Cu, 0x74u, 0x7Cu, 0x84u, 0x8Cu, 0x94u, 0x9Cu, 0xA4u);
+#endif
+
 // A constant of a bank at its byte offset, as cbN[offset] in the game program (spec 1).
 float b1f(uint off) { return uintBitsToFloat(b1.word[off >> 4][(off >> 2) & 3u]); }
 float b3f(uint off) { return uintBitsToFloat(b3.word[off >> 4][(off >> 2) & 3u]); }
 uint b3u(uint off) { return b3.word[off >> 4][(off >> 2) & 3u]; }
 float b4f(uint off) { return uintBitsToFloat(b4.word[off >> 4][(off >> 2) & 3u]); }
 uint b16u(uint off) { return b16.word[off >> 4][(off >> 2) & 3u]; }
+#if BLS_LIT_SECOND
+float b5f(uint off) { return uintBitsToFloat(b5.word[off >> 4][(off >> 2) & 3u]); }
+
+// The cascade's 4x4 matrix: 16 floats at byte 64 * k of bank 5 (new line 3).
+// SPEC-OPEN: the spec does not state the storage order; the four consecutive vec4 are used as the four columns.
+mat4 cascade_matrix(uint k) {
+    const uint base = 64u * k;
+    return mat4(b5f(base + 0u), b5f(base + 4u), b5f(base + 8u), b5f(base + 12u),
+                b5f(base + 16u), b5f(base + 20u), b5f(base + 24u), b5f(base + 28u),
+                b5f(base + 32u), b5f(base + 36u), b5f(base + 40u), b5f(base + 44u),
+                b5f(base + 48u), b5f(base + 52u), b5f(base + 56u), b5f(base + 60u));
+}
+#endif
 
 // A colour of bank 3: the three channels at the byte offsets off, off+4 and off+8 (spec 15, 20, 21).
 vec3 b3c(uint off) { return vec3(b3f(off), b3f(off + 4u), b3f(off + 8u)); }
@@ -86,15 +162,32 @@ void main() {
     float ndcy = v_attr0.y / v_attr0.w;
     vec2 u = vec2((ndcx * 0.5 + 0.5) * b3f(0x628u), (ndcy * (-0.5) + 0.5) * b3f(0x62Cu));
 
+#if BLS_LIT_SECOND
+    // explorer-8 Inputs: depth is slot 0, normal slot 1, material slot 7, and 0x2E's record in slot 11.
+    float depth = texelFetch(u_depth, fetch_pixel(0u), 0).r;
+    vec4 normal_tex = texelFetch(u_normal, fetch_pixel(1u), 0);
+    vec4 material_tex = texelFetch(u_material, fetch_pixel(7u), 0);
+    vec4 metal_tex = texelFetch(u_metal, fetch_pixel(11u), 0);
+#else
     // spec 6-9: the G-buffer and volume reads, each at its pixel or screen UV.
     vec4 normal_tex = texelFetch(u_normal, fetch_pixel(0u), 0);
     float depth = texelFetch(u_depth, fetch_pixel(1u), 0).r;
     vec4 material_tex = texelFetch(u_material, fetch_pixel(4u), 0);
     vec4 metal_tex = texelFetch(u_metal, fetch_pixel(5u), 0);
+#endif
 
     // spec 1-3: the material fields and the shading model.
     uint id = uint(trunc(material_tex.a * 255.0 + 0.5));
     vec3 base = material_tex.rgb;
+#if BLS_LIT_SECOND
+    // explorer-8 Differs 1 and 5: no metal or occlusion, a = base, and no 0x49C model override.
+    float r_raw = normal_tex.a;
+    float r = r_raw;
+    vec3 a = base;
+    vec3 F0 = vec3(b1f(BLS_ENV_F0)); // F2 item 2: the environment F0, one constant word
+    uint li = (id >> 2) & 7u;
+    uint bit0 = id & 1u;
+#else
     float metal = metal_tex.g;
     float occ_raw = metal_tex.r;
     float r_raw = normal_tex.a;
@@ -107,6 +200,7 @@ void main() {
     uint model = b3u(0x49Cu) > 0u ? b3u(0x49Cu) : ((id >> 6) & 3u);
     uint bit0 = id & 1u;
     uint bit1 = (id >> 1) & 1u;
+#endif
 
     // spec 10-11: the world position, the to-camera vector, and W.
     float w = b4f(0xCCu) * ndcx + b4f(0xDCu) * ndcy + b4f(0xECu) * depth + b4f(0xFCu);
@@ -134,7 +228,11 @@ void main() {
     vec3 N = normalize(vec3(Nx, Ny, Nz));
     vec3 L = -normalize(vec3(b3f(0x490u), b3f(0x494u), b3f(0x498u)));
     vec3 H = normalize(Vv + L);
+#if BLS_LIT_SECOND
+    float nv = sat(nmax(dot(N, Vv), b1f(0x10u)));
+#else
     float nv = sat(nmax(dot(N, Vv), b1f(0x08u)));
+#endif
     float nh = clamp(dot(N, H), 0.0, 1.0);
     float NdotL = dot(N, L);
     float nl = clamp(NdotL, 0.0, 1.0);
@@ -149,10 +247,18 @@ void main() {
                          diffuse_vol.rgb / (diffuse_vol.a + 1e-5), nmin(diffuse_vol.a, 1.0));
     float one_minus_r = 1.0 - r;
     float tbrdf = nmin(one_minus_r * one_minus_r, exp2(-9.28 * nv));
+#if BLS_LIT_SECOND
+    // F2 item 2: the second program's environment BRDF constant offsets.
+    float cbrdf = r * b1f(BLS_BRDF_C) + 0.0425;
+    float gbrdf = (1.0 - r) * tbrdf + cbrdf;
+    float Abrdf = gbrdf * b1f(BLS_BRDF_A0) + r * b1f(BLS_BRDF_A1) + 1.04;
+    float Bbrdf = gbrdf * b1f(BLS_BRDF_B0) + r * b1f(BLS_BRDF_B1) - 0.04;
+#else
     float cbrdf = b1f(0x0Cu) * r + 0.0425;
     float gbrdf = (1.0 - r) * tbrdf + cbrdf;
     float Abrdf = b1f(0x1Cu) * gbrdf + b1f(0x10u) * r + 1.04;
     float Bbrdf = b1f(0x18u) * gbrdf + b1f(0x14u) * r - 0.04;
+#endif
     vec3 spec = F0 * Abrdf + Bbrdf;
     vec3 R = reflect(-Vv, N);
     float cubeRden = nmax(nmax(abs(R.x), abs(R.y)), abs(R.z));
@@ -165,6 +271,44 @@ void main() {
     vec3 refl = lerp3(spec * refl_cube * b3c(0x970u), spec_vol.rgb / (spec_vol.a + 1e-5),
                       nmin(spec_vol.a, 1.0));
 
+#if BLS_LIT_SECOND
+    // explorer-8 new lines 1-13: the second program's own cascade shadow and cloud shadow; no occlusion, fade, emissive
+    // or sun mask. The mask of the first program's diffuse light-2 scale is its cascadeCloud here (Differs 4).
+    float ratio = Vlen / b3f(BLS_RATIO_SCALE);
+    int cascade_k = int(ratio > b3f(BLS_CASCADE_T0)) + int(ratio > b3f(BLS_CASCADE_T1)) +
+                     int(ratio > b3f(BLS_CASCADE_T2));
+    cascade_k = min(cascade_k, int(b3f(BLS_CASCADE_COUNT)) - 1);
+    vec4 cascade = cascade_matrix(uint(cascade_k)) * vec4(world, 1.0);
+    vec2 cascade_uv = vec2(0.5 * cascade.x / cascade.w + 0.5, 1.0 - (0.5 * cascade.y / cascade.w + 0.5));
+    float inv_w = 1.0 / cascade.w;
+    float recv = fma(sqrt(max(1.0 / (NdotL * NdotL + b1f(BLS_RECV_ROUGH)) - 1.0, 0.0)) *
+                     b3f(BLS_RECV_SLOPE), inv_w, cascade.z * inv_w);
+    recv = max(recv, 0.0);
+    vec2 cascade_size = vec2(textureSize(u_cascade, 0).xy);
+    float tap_lit = 0.0;
+    for (int t = 0; t < 16; ++t) {
+        vec2 tap_uv = cascade_uv + vec2(b1f(BLS_TAP_X[t]), b1f(BLS_TAP_Y[t])) * b3f(BLS_CASCADE_TAP_SCALE) /
+                                  cascade_size;
+        float tap = texture(u_cascade, vec3(tap_uv, float(cascade_k)), float(cascade_k)).r;
+        tap_lit += recv >= tap ? 1.0 : 0.0;
+    }
+    float cascade_fade = exp2(log2(abs(nmin(ratio, 2.0 * length(cascade_uv - vec2(0.5))))) *
+                              b3f(BLS_CASCADE_FADE));
+    float cascade_vis = sat(fma(tap_lit, BLS_TAP_ONE, cascade_fade));
+    vec2 cloud_uv = vec2(world.x * b3f(BLS_CLOUD_U) + b3f(BLS_CLOUD_OFF_U),
+                         world.z * b3f(BLS_CLOUD_V) + b3f(BLS_CLOUD_OFF_V));
+    float cloud = texture(u_cloud, cloud_uv).r;
+    float cloud_ramp = sat((Vlen - b3f(BLS_CLOUD_RAMP_START)) /
+                           nmax(b3f(BLS_CLOUD_RAMP_END) - b3f(BLS_CLOUD_RAMP_START), b1f(0x20u)));
+    float cloud_strength = b3f(BLS_CLOUD_STRENGTH) * (1.0 - cloud_ramp);
+    float cascade_cloud = cascade_vis * (1.0 + cloud_strength * (cloud - 1.0));
+
+    vec3 env = (amb + refl) * b3f(0x95Cu) * b3c(0x950u) * b3f(0x3E0u);
+    vec3 sun = PI * b3c(0x240u + 16u * li);
+    float nlr = sat((NdotL - b3f(0x1C8u + 16u * li)) /
+                    nmax(b3f(0x1CCu + 16u * li) - b3f(0x1C8u + 16u * li), b1f(0x20u)));
+    float shadow_f = 1.0 + b3f(BLS_SUN_SHADOW) * (nlr * cascade_cloud - 1.0);
+#else
     // spec 18-19: the occlusion and the fade.
     float occ_tex = texture(u_occlusion, u).r;
     float occ = b3f(0x708u) > 0.0 ? nmin(1.0 - occ_raw, occ_tex) : (1.0 - occ_raw);
@@ -181,11 +325,21 @@ void main() {
     float nlr = sat((NdotL - b3f(0x1C8u + 16u * li)) /
                     nmax(b3f(0x1CCu + 16u * li) - b3f(0x1C8u + 16u * li), b1f(0x20u)));
     float shadow_f = 1.0 + fade * b3f(0x678u) * (nlr * mask - 1.0);
+#endif
 
-    // spec 24-25: the specular lobe, GGX when bit 5 is clear and the grazing lobe when it is set.
+    // spec 24-25: the specular lobe; the second program always uses GGX (explorer-8 Differs 4).
     float R2 = nmax(r * r, b1f(0x24u));
     float R4 = R2 * R2;
     vec3 lobe;
+#if BLS_LIT_SECOND
+    {
+        float G = b1f(0xA8u) + nh * nh * (R4 - 1.0);
+        float D1 = nv * sqrt(nl * nl * (1.0 - R4) + R4) + nl * sqrt(nv * nv * (1.0 - R4) + R4);
+        // F2 item 3: the sun BRDF's F0 is the constant 0.04.
+        vec3 F = fma(vec3(pow(1.0 - lh, 5.0)), vec3(b1f(0xACu)), vec3(BLS_SUN_F0));
+        lobe = nl * F * R4 / (G * G * D1) * (0.5 / PI);
+    }
+#else
     if (bit5 == 0u) {
         float G = b1f(0x28u) + nh * nh * (R4 - 1.0);
         float D1 = nv * sqrt(nl * nl * (1.0 - R4) + R4) + nl * sqrt(nv * nv * (1.0 - R4) + R4);
@@ -197,8 +351,14 @@ void main() {
         lobe = nl * F * (4.0 * exp(-nh * nh / (d * R4)) + d * d) /
                (d * d * (4.0 * R4 + 1.0) * (nv + nl - nv * nl)) * 0.0795774683;
     }
+#endif
 
-    // spec 26-29: the diffuse term, the light-2 scale and the two shading models.
+    // spec 26-29: the diffuse term; the second program has no light-2 scale and no model 2 branch.
+#if BLS_LIT_SECOND
+    float luma = 0.299 * a.r + b1f(0xB0u) * a.g + b1f(0xB4u) * a.b;
+    vec3 light2 = b3c(0x2C0u + 16u * li);
+    vec3 diffuse = lerp3(a, luma * light2, b3f(0x2CCu + 16u * li));
+#else
     float light2_scale = model == 1u ? mask
                                      : lerp1(b3f(0x24Cu + 16u * li), 1.0, nmin(nlr + mask, 1.0));
     vec3 diffuse;
@@ -220,18 +380,40 @@ void main() {
         vec3 relu = nmax3(vec3(0.0), Lc * (1.0 - 1.0 / DEN));
         diffuse = relu + (Lc / DEN) * (P - m2 * (P - a * MAXL));
     }
+#endif
 
     // spec 30-31: the direct light and the first-path sum.
+#if BLS_LIT_SECOND
+    // new line 14: shadowF enters as the fused Fma(shadowF, lit - D, D) with the direct light lit.
+    vec3 direct_lit = sun * (lobe + b1f(BLS_VOLUME) * a);
+    vec3 direct = fma(vec3(shadow_f), direct_lit - diffuse, diffuse);
+#else
     vec3 direct = shadow_f * occ_mix * sun * (lobe + b1f(0x34u) * a) +
                   (1.0 - shadow_f * occ_mix) * diffuse;
+#endif
     vec3 vol3a = texture(u_unknown, u).rgb;
+#if BLS_LIT_SECOND
+    vec3 S0 = env + direct;
+    S0 = fma(base * vol3a, vec3(b1f(BLS_VOLUME)), S0);
+#else
     vec3 S0 = emi + env + direct;
     S0 = fma(a * vol3a * occ_mix, vec3(b1f(0x34u)), S0);
+#endif
 
     // spec 32-35: the per-material record of bank 16 and the local-light mix.
     uint qa = uint(trunc(metal_tex.a * 255.0 + 0.5));
     uint qb = uint(trunc(metal_tex.b * 255.0 + 0.5));
     uint bi = 16u * ((qb << 8) + qa);
+#if BLS_LIT_SECOND
+    // explorer-8: bank 16 is read only for the cookie (w4); E, loc and sigma are always the bank-3 path.
+    uint w4 = b16u(bi + 4u);
+    float E = b3f(0x1C0u + 16u * li);
+    vec3 loc = vec3(
+        lerp1(b3f(0x140u + 16u * li), b3f(0xC0u + 16u * li), shadow_f),
+        lerp1(b3f(0x144u + 16u * li), b3f(0xC4u + 16u * li), shadow_f),
+        lerp1(b3f(0x148u + 16u * li), b3f(0xC8u + 16u * li), shadow_f));
+    float sigma = lerp1(b3f(0x14Cu + 16u * li), b3f(0xCCu + 16u * li), shadow_f);
+#else
     uint w0 = b16u(bi);
     uint w4 = b16u(bi + 4u);
     uint w8 = b16u(bi + 8u);
@@ -253,19 +435,23 @@ void main() {
             lerp1(b3f(0x148u + 16u * li), b3f(0xC8u + 16u * li), shadow_f));
         sigma = lerp1(b3f(0x14Cu + 16u * li), b3f(0xCCu + 16u * li), shadow_f);
     }
+#endif
     float wloc = pow(1.0 - nv, E) * (1.0 + b3f(0x1C4u + 16u * li) * (0.5 * N.y + 0.5 - 1.0)) * sigma;
     vec3 lit = lerp3(S0, loc, wloc);
+#if BLS_LIT_SECOND
+    // explorer-8 Differs 2: the second program reads no per-light rim record and no tint mix.
+    vec3 mixed = lit;
+#else
     uint n = (w8 >> 8) & 0xFFu;
     if (n != 0u) {
         float rim_w = b3f(0x68Cu + 16u * (n - 1u)) * pow(1.0 - nv, b3f(0x67Cu));
         lit = lerp3(lit, b3c(0x680u + 16u * (n - 1u)), rim_w);
     }
-
-    // spec 36-37: the second colour mix and the distance fog.
     float w2 = float(w0 & 0xFFu) / 255.0;
     vec3 tint = vec3(float((w0 >> 24) & 0xFFu), float((w0 >> 16) & 0xFFu), float((w0 >> 8) & 0xFFu)) *
                 b1f(0x38u);
     vec3 mixed = lerp3(lit, tint, w2);
+#endif
     float fa = sat((abs(world.y - b4f(0x134u)) - b3f(0x408u)) /
                    nmax(b3f(0x40Cu) - b3f(0x408u), b1f(0x20u)));
     float fb = sat((Vlen - b3f(0x400u)) / nmax(b3f(0x404u) - b3f(0x400u), b1f(0x20u)));

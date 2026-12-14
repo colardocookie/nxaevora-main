@@ -14,7 +14,7 @@
 
 /* The fragment program of the game's lit draws that the debug view replaces (89619027ba43e5d3). */
 #define BLS_LIT_HASH UINT64_C(0x89619027ba43e5d3)
-/* The second lit program, printed by the diagnostic and never replaced (fddd1ce88da11da0). */
+/* The second lit program, replaced by the second host program (fddd1ce88da11da0). */
 #define BLS_LIT_HASH_SECOND UINT64_C(0xfddd1ce88da11da0)
 /* The texture slots of 89619027: the handle word, the ShaderInfo type (1 2D, 3 cube) and the constant banks. */
 #define BLS_SLOT_COUNT 13
@@ -36,6 +36,16 @@
 #define BLS_SLOT_BASE_COLOUR 4
 /* The banks the program reads: 1, 3, 4 and 16. */
 #define BLS_BANK_MASK ((UINT32_C(1) << 1) | (UINT32_C(1) << 3) | (UINT32_C(1) << 4) | (UINT32_C(1) << 16))
+
+/* The texture slots of the second lit program fddd1ce88da11da0 (bls-explorer-7.md Q3, bls-explorer-8.md Inputs): 12
+   slots at 34-45, slot 3 the 0x28 cascade 2D array. It has its own handles, types and banks. */
+#define BLS_SLOT_COUNT_SECOND 12
+#define BLS_HANDLE_CASCADE 0x28u
+#define BLS_HANDLE_CLOUD 0x40u
+/* The banks fddd1ce88da11da0 reads: 1, 3, 4, 5 and 16; bank 1 is read up to byte 0xB8. */
+#define BLS_BANK_MASK_SECOND                                                                                           \
+    ((UINT32_C(1) << 1) | (UINT32_C(1) << 3) | (UINT32_C(1) << 4) | (UINT32_C(1) << 5) | (UINT32_C(1) << 16))
+#define BLS_BANK1_SECOND_MIN 0xBCu /* 0xB8 plus its one 4-byte word */
 
 /* The debug views, in the order the setting lists them. 0 is off, so no host program is drawn. */
 enum {
@@ -128,18 +138,83 @@ static inline int bls_iface_diff(const uint32_t handle[BLS_SLOT_COUNT], const ui
     return BLS_IFACE_OK;
 }
 
-/* The program a lit draw is drawn by: the game's own, a debug view, or the host lit program. */
+/* The handle word of a second-program slot, 0 for a slot out of the table. */
+static inline uint32_t bls_second_slot_handle(int slot) {
+    switch (slot) {
+        case 0: return BLS_HANDLE_DEPTH;
+        case 1: return BLS_HANDLE_NORMAL;
+        case 2: return BLS_HANDLE_SIZE;
+        case 3: return BLS_HANDLE_CASCADE;
+        case 4: return BLS_HANDLE_SPECULAR_VOLUME;
+        case 5: return BLS_HANDLE_SIZE;
+        case 6: return BLS_HANDLE_DIFFUSE;
+        case 7: return BLS_HANDLE_MATERIAL;
+        case 8: return BLS_HANDLE_DIFFUSE_VOLUME;
+        case 9: return BLS_HANDLE_CLOUD;
+        case 10: return BLS_HANDLE_UNKNOWN;
+        case 11: return BLS_HANDLE_METAL;
+        default: return 0u;
+    }
+}
+
+/* The ShaderInfo type of a second-program slot: 3 for the two cubes (the size query at slot 2 is 2D), 1 for the other
+   slots, 0 for a slot out of the table. */
+static inline uint8_t bls_second_slot_type(int slot) {
+    switch (slot) {
+        case 5:
+        case 6: return 3u;
+        case 0:
+        case 1:
+        case 2:
+        case 3:
+        case 4:
+        case 7:
+        case 8:
+        case 9:
+        case 10:
+        case 11: return 1u;
+        default: return 0u;
+    }
+}
+
+/* The array flag of a second-program slot: 1 only for the 0x28 cascade at slot 3. */
+static inline uint8_t bls_second_slot_array(int slot) { return slot == 3 ? 1u : 0u; }
+
+/* The bank set of fddd1ce88da11da0. */
+static inline uint32_t bls_bank_mask_second(void) { return BLS_BANK_MASK_SECOND; }
+
+/* The first difference of the second program's interface against its own table: a slot 0..11, BLS_IFACE_BANKS when
+   only the bank mask or the bank 1 read size differs, or BLS_IFACE_OK. A NULL table is refused with BLS_IFACE_BANKS. */
+static inline int bls_iface_diff_second(const uint32_t handle[BLS_SLOT_COUNT_SECOND],
+                                        const uint8_t type[BLS_SLOT_COUNT_SECOND],
+                                        const uint8_t array[BLS_SLOT_COUNT_SECOND], uint32_t bank_mask,
+                                        uint32_t bank1_bytes) {
+    if (handle == NULL || type == NULL || array == NULL) return BLS_IFACE_BANKS;
+    for (int i = 0; i < BLS_SLOT_COUNT_SECOND; ++i)
+        if (handle[i] != bls_second_slot_handle(i) || type[i] != bls_second_slot_type(i) ||
+            array[i] != bls_second_slot_array(i))
+            return i;
+    if (bank_mask != bls_bank_mask_second() || bank1_bytes < BLS_BANK1_SECOND_MIN) return BLS_IFACE_BANKS;
+    return BLS_IFACE_OK;
+}
+
+/* The program a lit draw is drawn by: the game's own, a debug view, the host lit program, or the second host lit
+   program. */
 typedef enum {
     BLS_PROGRAM_GAME = 0,
     BLS_PROGRAM_DEBUG = 1,
-    BLS_PROGRAM_LIT = 2
+    BLS_PROGRAM_LIT = 2,
+    BLS_PROGRAM_LIT_SECOND = 3
 } BlsProgram;
 
-/* The selected program. The game program unless the setting is on, the program is 89619027, the draw has no variant
-   key and the interface matches; then the debug view when one is chosen, else the lit program. */
+/* The selected program. The game program unless the setting is on, the draw has no variant key and the interface
+   matches. The first hash gives the debug view when one is chosen, else the lit program. The second hash gives the
+   second lit program only when the view is Off: with a debug view on it keeps the game program. */
 static inline BlsProgram bls_select(int better_lighting, int debug_view, uint64_t hash, int fk_zero, int iface_ok) {
-    if (!better_lighting || hash != BLS_LIT_HASH || !fk_zero || !iface_ok) return BLS_PROGRAM_GAME;
-    return debug_view != BLS_VIEW_OFF ? BLS_PROGRAM_DEBUG : BLS_PROGRAM_LIT;
+    if (!better_lighting || !fk_zero || !iface_ok) return BLS_PROGRAM_GAME;
+    if (hash == BLS_LIT_HASH) return debug_view != BLS_VIEW_OFF ? BLS_PROGRAM_DEBUG : BLS_PROGRAM_LIT;
+    if (hash == BLS_LIT_HASH_SECOND) return debug_view != BLS_VIEW_OFF ? BLS_PROGRAM_GAME : BLS_PROGRAM_LIT_SECOND;
+    return BLS_PROGRAM_GAME;
 }
 
 /* 1 when the host program replaces the drawn one: the debug view or the lit program (bls_select is not the game). */
@@ -230,11 +305,13 @@ static inline BlsDiffMode bls_diff_mode(const char* text) {
     return BLS_DIFF_INVALID;
 }
 
-/* 1 when the draw is measured: compare mode measures the selected host program, self mode the game program twice on
-   a lit draw. The interface and the variant key are the caller's facts. */
+/* 1 when the draw is measured: compare mode measures the selected host program on the first lit draw, self mode the game
+   program twice on that draw. The second lit program is not measured: the frame's counters and line are per frame and
+   name no hash. The interface and the variant key are the caller's facts. */
 static inline int bls_diff_measures(int mode, int better_lighting, int debug_view, uint64_t hash, int fk_zero,
                                     int iface_ok) {
-    if (mode == BLS_DIFF_COMPARE) return bls_substitute(better_lighting, debug_view, hash, fk_zero, iface_ok);
+    if (mode == BLS_DIFF_COMPARE)
+        return hash == BLS_LIT_HASH && bls_substitute(better_lighting, debug_view, hash, fk_zero, iface_ok);
     if (mode == BLS_DIFF_SELF) return better_lighting && hash == BLS_LIT_HASH && fk_zero && iface_ok;
     return 0;
 }

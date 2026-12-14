@@ -49,14 +49,20 @@ static void test_iface(void) {
 
 /* Decision 2: Off gives the game program. On gives the debug view when one is chosen and the lit program when the
    view is Off, under the same hash, variant-key and interface conditions as before. Each condition false alone gives
-   the game program. */
+   the game program. Decision 3: the second hash gives the second lit program only with the view Off; with a debug view
+   on it keeps the game program. */
 static void test_select(void) {
     const uint64_t hash = BLS_LIT_HASH;
     for (int view = BLS_VIEW_OFF; view <= BLS_VIEW_TERRAIN; ++view) {
         assert(bls_select(0, view, hash, 1, 1) == BLS_PROGRAM_GAME);
         assert(bls_select(1, view, hash, 0, 1) == BLS_PROGRAM_GAME);
         assert(bls_select(1, view, hash, 1, 0) == BLS_PROGRAM_GAME);
-        assert(bls_select(1, view, BLS_LIT_HASH_SECOND, 1, 1) == BLS_PROGRAM_GAME);
+        assert(bls_select(1, view, BLS_LIT_HASH_SECOND, 1, 1) ==
+               (view == BLS_VIEW_OFF ? BLS_PROGRAM_LIT_SECOND : BLS_PROGRAM_GAME));
+        assert(bls_select(0, view, BLS_LIT_HASH_SECOND, 1, 1) == BLS_PROGRAM_GAME);
+        assert(bls_select(1, view, BLS_LIT_HASH_SECOND, 0, 1) == BLS_PROGRAM_GAME);
+        assert(bls_select(1, view, BLS_LIT_HASH_SECOND, 1, 0) == BLS_PROGRAM_GAME);
+        assert(bls_substitute(1, view, BLS_LIT_HASH_SECOND, 1, 1) == (view == BLS_VIEW_OFF));
         assert(bls_substitute(0, view, hash, 1, 1) == 0);
     }
     for (int view = BLS_VIEW_MATERIAL; view <= BLS_VIEW_TERRAIN; ++view) {
@@ -65,6 +71,42 @@ static void test_select(void) {
     }
     assert(bls_select(1, BLS_VIEW_OFF, hash, 1, 1) == BLS_PROGRAM_LIT);
     assert(bls_substitute(1, BLS_VIEW_OFF, hash, 1, 1) == 1);
+}
+
+/* The second lit program's table (bls-explorer-7.md Q3, bls-explorer-8.md Inputs): 12 slots, slot 3 the 0x28 2D array,
+   slots 5 and 6 the cubes, and the banks 1, 3, 4, 5 and 16 with bank 1 at least 0xBC bytes. */
+static void test_second_slots_and_iface(void) {
+    const uint32_t handle[12] = {0x32u, 0x2Cu, 0x36u, 0x28u, 0x0Au, 0x36u,
+                                 0x34u, 0x2Au, 0x08u, 0x40u, 0x3Au, 0x2Eu};
+    const uint8_t type[12] = {1u, 1u, 1u, 1u, 1u, 3u, 3u, 1u, 1u, 1u, 1u, 1u};
+    const uint8_t array[12] = {0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    for (int i = 0; i < BLS_SLOT_COUNT_SECOND; ++i) {
+        assert(bls_second_slot_handle(i) == handle[i]);
+        assert(bls_second_slot_type(i) == type[i]);
+        assert(bls_second_slot_array(i) == array[i]);
+    }
+    assert(bls_second_slot_handle(-1) == 0u);
+    assert(bls_second_slot_handle(BLS_SLOT_COUNT_SECOND) == 0u);
+    assert(bls_second_slot_type(-1) == 0u);
+    assert(bls_second_slot_array(-1) == 0u);
+    assert(bls_second_slot_array(BLS_SLOT_COUNT_SECOND) == 0u);
+    assert(bls_bank_mask_second() == ((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 16)));
+    assert(bls_iface_diff_second(handle, type, array, bls_bank_mask_second(), 0xBCu) == BLS_IFACE_OK);
+    assert(bls_iface_diff_second(handle, type, array, bls_bank_mask_second(), 0xB8u) == BLS_IFACE_BANKS);
+    assert(bls_iface_diff_second(handle, type, array, bls_bank_mask_second() & ~(1u << 5), 0xBCu) == BLS_IFACE_BANKS);
+    uint32_t bad_handle[12];
+    memcpy(bad_handle, handle, sizeof bad_handle);
+    bad_handle[3] = 0x38u;
+    assert(bls_iface_diff_second(bad_handle, type, array, bls_bank_mask_second(), 0xBCu) == 3);
+    uint8_t bad_array[12];
+    memcpy(bad_array, array, sizeof bad_array);
+    bad_array[3] = 0u;
+    assert(bls_iface_diff_second(handle, type, bad_array, bls_bank_mask_second(), 0xBCu) == 3);
+    uint8_t bad_type[12];
+    memcpy(bad_type, type, sizeof bad_type);
+    bad_type[3] = 3u;
+    assert(bls_iface_diff_second(handle, bad_type, array, bls_bank_mask_second(), 0xBCu) == 3);
+    assert(bls_iface_diff_second(NULL, type, array, bls_bank_mask_second(), 0xBCu) == BLS_IFACE_BANKS);
 }
 
 /* m = 0b10100110: the low six bits 0b100110 are 38; bit 1 is 1; bits 2..4 are 0b001 = 1; bit 5 is 1; bits 6..7 are
@@ -561,6 +603,7 @@ static void test_diag3_format_missing(void) {
 int main(void) {
     test_slots();
     test_iface();
+    test_second_slots_and_iface();
     test_select();
     test_material();
     test_palette();

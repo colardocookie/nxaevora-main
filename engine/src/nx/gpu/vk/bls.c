@@ -27,6 +27,8 @@ typedef struct {
 static BlsView g_bls_views[BLS_VIEW_TERRAIN + 1];
 /* The lit program's host object, made once like a view's. */
 static BlsView g_bls_lit;
+/* The second lit program's host object (fddd1ce88da11da0), made once like a view's. */
+static BlsView g_bls_lit_second;
 /* Set by a refused interface or a failed make: the session draws the game program. */
 static int g_bls_off;
 /* Set by a failed SNX_BLS_DIFF stage: the diagnostic runs no more this run. */
@@ -34,6 +36,9 @@ static int g_bls_diff_off;
 /* The game program object whose interface was compared last, and the result for it. */
 static const VkSh* g_bls_checked;
 static int g_bls_checked_ok;
+/* The same for the second lit program, with its own table. */
+static const VkSh* g_bls_checked_second;
+static int g_bls_checked_second_ok;
 
 /* The generated SPIR-V of a view's fragment program, NULL for none. */
 static const u32* bls_view_spv(int view) {
@@ -100,14 +105,46 @@ static int bls_iface(const VkSh* game) {
     return g_bls_checked_ok;
 }
 
+/* 1 when the second lit program's interface is its own table's. Compared once for each program object; a difference
+   logs one line with the first one and the second draw keeps the game program. It does not refuse the first program. */
+static int bls_iface_second(const VkSh* game) {
+    if (g_bls_checked_second == game) return g_bls_checked_second_ok;
+    uint32_t handle[BLS_SLOT_COUNT_SECOND];
+    uint8_t type[BLS_SLOT_COUNT_SECOND];
+    uint8_t array[BLS_SLOT_COUNT_SECOND];
+    for (int i = 0; i < BLS_SLOT_COUNT_SECOND; ++i) {
+        const int have = i < game->si.ntex;
+        handle[i] = have ? game->si.tex[i].cbuf_off : 0u;
+        type[i] = have ? game->si.tex[i].type : 0u;
+        array[i] = have ? game->si.tex[i].array : 0u;
+    }
+    const int diff = bls_iface_diff_second(handle, type, array, game->si.cbuf_mask, game->si.cbuf_max[1]);
+    g_bls_checked_second = game;
+    g_bls_checked_second_ok = diff == BLS_IFACE_OK;
+    if (!g_bls_checked_second_ok) {
+        if (diff == BLS_IFACE_BANKS)
+            LOG("bls: second lit program %llx refuses the interface: constant banks %x and bank 1 bytes 0x%x, the table "
+                "has %x and at least %x\n",
+                (unsigned long long)game->hash, game->si.cbuf_mask, game->si.cbuf_max[1], bls_bank_mask_second(),
+                (unsigned)BLS_BANK1_SECOND_MIN);
+        else
+            LOG("bls: second lit program %llx refuses the interface: slot %d is handle %x type %u array %u, the table "
+                "has %x type %u array %u\n",
+                (unsigned long long)game->hash, diff, handle[diff], (unsigned)type[diff], (unsigned)array[diff],
+                bls_second_slot_handle(diff), (unsigned)bls_second_slot_type(diff),
+                (unsigned)bls_second_slot_array(diff));
+    }
+    return g_bls_checked_second_ok;
+}
+
 /* Makes a module once from a SPIR-V array and fills a VkSh, which copies the game program's interface. 0 when the
    module cannot be made, and the session keeps the game program. */
-static int bls_made_from_spv(BlsView* v, const u32* spv, u64 bytes, const VkSh* game) {
+static int bls_made_from_spv(BlsView* v, const u32* spv, u64 bytes, const VkSh* game, int off_on_failure) {
     v->made = 1;
     VkShaderModule mod = spv && bytes ? vk_module_spv(spv, (size_t)(bytes / 4)) : VK_NULL_HANDLE;
     if (!mod) {
         v->failed = 1;
-        g_bls_off = 1;
+        if (off_on_failure) g_bls_off = 1;
         return 0;
     }
     v->mod = mod;
@@ -126,7 +163,7 @@ static int bls_made_from_spv(BlsView* v, const u32* spv, u64 bytes, const VkSh* 
 static int bls_view_make(int view, const VkSh* game) {
     BlsView* v = &g_bls_views[view];
     if (v->made) return !v->failed;
-    if (!bls_made_from_spv(v, bls_view_spv(view), bls_view_spv_size(view), game)) {
+    if (!bls_made_from_spv(v, bls_view_spv(view), bls_view_spv_size(view), game, 1)) {
         LOG("bls: the debug view %d cannot make its fragment module: the game's lit program is drawn\n", view);
         return 0;
     }
@@ -138,8 +175,20 @@ static int bls_view_make(int view, const VkSh* game) {
 static int bls_lit_make(const VkSh* game) {
     BlsView* v = &g_bls_lit;
     if (v->made) return !v->failed;
-    if (!bls_made_from_spv(v, bls_lit_spv, bls_lit_spv_size, game)) {
+    if (!bls_made_from_spv(v, bls_lit_spv, bls_lit_spv_size, game, 1)) {
         LOG("bls: the lit program cannot make its fragment module: the game's lit program is drawn\n");
+        return 0;
+    }
+    return 1;
+}
+
+/* Makes the second lit program's module once and fills its VkSh, which copies the game program's interface. 0 and one
+   log line when the module cannot be made, and the session keeps the game program. */
+static int bls_lit_second_make(const VkSh* game) {
+    BlsView* v = &g_bls_lit_second;
+    if (v->made) return !v->failed;
+    if (!bls_made_from_spv(v, bls_lit_second_spv, bls_lit_second_spv_size, game, 0)) {
+        LOG("bls: the second lit program cannot make its fragment module: the game's lit program is drawn\n");
         return 0;
     }
     return 1;
@@ -148,9 +197,10 @@ static int bls_lit_make(const VkSh* game) {
 VkSh* vk_bls_substitute(const VkSh* game) {
     if (game == NULL) return NULL;
     if (!vk_bls_on() || g_bls_off) return (VkSh*)game;
-    if (game->hash != BLS_LIT_HASH) return (VkSh*)game;
+    if (game->hash != BLS_LIT_HASH && game->hash != BLS_LIT_HASH_SECOND) return (VkSh*)game;
     const int view = vk_bls_debug_view();
-    const int iface_ok = bls_iface(game);
+    const int second = game->hash == BLS_LIT_HASH_SECOND;
+    const int iface_ok = second ? bls_iface_second(game) : bls_iface(game);
     switch (bls_select(1, view, game->hash, 1, iface_ok)) {
         case BLS_PROGRAM_DEBUG:
             if (!bls_view_make(view, game)) return (VkSh*)game;
@@ -158,6 +208,9 @@ VkSh* vk_bls_substitute(const VkSh* game) {
         case BLS_PROGRAM_LIT:
             if (!bls_lit_make(game)) return (VkSh*)game;
             return &g_bls_lit.sh;
+        case BLS_PROGRAM_LIT_SECOND:
+            if (!bls_lit_second_make(game)) return (VkSh*)game;
+            return &g_bls_lit_second.sh;
         default: return (VkSh*)game;
     }
 }
@@ -179,9 +232,10 @@ int vk_bls_diff_mode(void) {
     return mode;
 }
 
-/* The mode of a lit draw: the substitution's conditions, or in self mode those without a debug view. */
+/* The mode of the first lit draw: the substitution's conditions, or in self mode those without a debug view. The second
+   lit program is not measured. */
 int vk_bls_diff_measure(const VkSh* game, int fk_zero) {
-    if (game == NULL) return 0;
+    if (game == NULL || game->hash != BLS_LIT_HASH) return 0;
     const int mode = vk_bls_diff_mode();
     if (mode == BLS_DIFF_OFF || g_bls_off || g_bls_diff_off || !vk_bls_on()) return 0;
     const int iface_ok = bls_iface(game);

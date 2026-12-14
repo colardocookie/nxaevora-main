@@ -3504,11 +3504,12 @@ retry:
            sh.fs0 stays the game's program, so the hooks and base_fs keep it. A variant key names another program, which
            the debug view refuses and logs once. The program is chosen again so that turning the setting off restores
            the game program after a kept draw. */
-        if (sh.fs0->hash == BLS_LIT_HASH) {
+        if (sh.fs0->hash == BLS_LIT_HASH || sh.fs0->hash == BLS_LIT_HASH_SECOND) {
             const int fk_zero = fs_key_zero(&fk);
             if (fk_zero) {
                 fs = vk_bls_substitute(sh.fs0);
-                bls_diff = vk_bls_diff_measure(sh.fs0, fk_zero);
+                /* SNX_BLS_DIFF measures the first lit draw only: the frame's counters and line name no hash. */
+                if (sh.fs0->hash == BLS_LIT_HASH) bls_diff = vk_bls_diff_measure(sh.fs0, fk_zero);
                 if (bls_diff && (!n || !rt[0] || rt[0]->f.depth || rt[0]->f.stencil || rt[0]->f.is_int ||
                                  rt[0]->layers != 1)) {
                     vk_bls_diff_off("target", "colour target 0 is absent or not a sampleable colour image");

@@ -201,6 +201,9 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_debug.frag NAME bls_debug_terrai
                DEFINES BLS_VIEW=7)
 # the Better Lighting System's lit program, drawn when the debug view is Off (bls_math.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_lit.frag NAME bls_lit_spv HEADER nx/gpu/vk/bls.h)
+# the Better Lighting System's second lit program (fddd1ce8), drawn when the debug view is Off (bls_math.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_lit.frag NAME bls_lit_second_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_LIT_SECOND=1)
 # the Better Lighting System's diagnostic compare pass (bls_math.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_diff.comp NAME bls_diff_spv HEADER nx/gpu/vk/bls.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/smaa.frag NAME smaa_edges_fs_spv HEADER nx/gpu/vk/post_spv.h

@@ -27,6 +27,9 @@ extern const u64 bls_debug_terrain_spv_size;
 /* The lit program's fragment program (shaders/bls_lit.frag), in generated/spirv/. */
 extern const u32 bls_lit_spv[];
 extern const u64 bls_lit_spv_size;
+/* The second lit program's fragment program (shaders/bls_lit.frag with BLS_LIT_SECOND=1), in generated/spirv/. */
+extern const u32 bls_lit_second_spv[];
+extern const u64 bls_lit_second_spv_size;
 
 /* The diagnostic's compare compute program (shaders/bls_diff.comp), in generated/spirv/. */
 extern const u32 bls_diff_spv[];
