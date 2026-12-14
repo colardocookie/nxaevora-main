@@ -75,6 +75,12 @@ int vk_bls_debug_view(void) {
     return bls_debug_view(__atomic_load_n(&g_settings.bls_debug_view, __ATOMIC_RELAXED));
 }
 
+float vk_bls_terrain_shine(void) {
+    float value;
+    __atomic_load((const float*)&g_settings.terrain_shine, &value, __ATOMIC_RELAXED);
+    return bls_terrain_shine_clamp(value);
+}
+
 /* 1 when the game program's interface is the table's. Compared once for each program object; a difference refuses the
    substitution for the session and writes one line with the first one. */
 static int bls_iface(const VkSh* game) {

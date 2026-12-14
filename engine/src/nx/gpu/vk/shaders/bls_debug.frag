@@ -30,7 +30,7 @@ layout(set = 1, binding = 1) uniform BlsBank1 { uvec4 word[4096]; } bank1;
 layout(set = 1, binding = 3) uniform BlsBank3 { uvec4 word[4096]; } bank3;
 layout(set = 1, binding = 4) uniform BlsBank4 { uvec4 word[4096]; } bank4;
 layout(set = 1, binding = 16) uniform BlsBank16 { uvec4 word[4096]; } bank16;
-layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[1]; } render_scale; // x: 1 / the resolution scale
+layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[2]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine
 
 layout(push_constant) uniform BlsPush {
     vec4 vert;   // offset 0

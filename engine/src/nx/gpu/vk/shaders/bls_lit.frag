@@ -33,7 +33,7 @@ layout(set = 1, binding = 3) uniform BlsBank3 { uvec4 word[4096]; } b3;
 layout(set = 1, binding = 4) uniform BlsBank4 { uvec4 word[4096]; } b4;
 layout(set = 1, binding = 5) uniform BlsBank5 { uvec4 word[4096]; } b5;
 layout(set = 1, binding = 16) uniform BlsBank16 { uvec4 word[4096]; } b16;
-layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[1]; } render_scale; // x: 1 / the resolution scale
+layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[2]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine
 #else
 // The game program's fragment set 1: its texture slots and constant banks (spec 6-9).
 layout(set = 1, binding = 34) uniform sampler2D u_normal;       // slot 0, 0x2C: octahedral normal and roughness
@@ -53,7 +53,7 @@ layout(set = 1, binding = 1) uniform BlsBank1 { uvec4 word[4096]; } b1;
 layout(set = 1, binding = 3) uniform BlsBank3 { uvec4 word[4096]; } b3;
 layout(set = 1, binding = 4) uniform BlsBank4 { uvec4 word[4096]; } b4;
 layout(set = 1, binding = 16) uniform BlsBank16 { uvec4 word[4096]; } b16;
-layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[1]; } render_scale; // x: 1 / the resolution scale
+layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[2]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine
 #endif
 
 layout(push_constant) uniform BlsPush {
@@ -135,6 +135,27 @@ vec4 lerp4(vec4 a, vec4 b, float t) { return fma(b - a, vec4(t), a); }
 
 float sat(float x) { return clamp(x, 0.0, 1.0); }
 
+// Unit B, the terrain shine. The host helpers bls_terrain_shine_clamp, bls_terrain_factor and bls_terrain_roughness in
+// bls_math.h are the reference for the tests; these use the same formulas.
+const float BLS_TERRAIN_ROUGH_MIN = 0.6;
+const uint BLS_TERRAIN_MODEL_BYTE = 66u; // the material alpha byte of terrain (BLS_TERRAIN_MODEL_BYTE in bls_math.h)
+
+// 1 when the pixel is terrain: the material alpha byte is 66 and all four 0x2E bytes are 0 (the clear value C).
+bool bls_terrain(float alpha, vec4 metal) {
+    const uint model = uint(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5);
+    const uvec4 record = uvec4(clamp(metal, 0.0, 1.0) * 255.0 + 0.5);
+    return model == BLS_TERRAIN_MODEL_BYTE && all(equal(record, uvec4(0u)));
+}
+
+// m = mix(1, shine, terrain): the shine on a terrain pixel, 1 on every other pixel.
+float bls_terrain_factor(float shine, bool terrain) { return terrain ? shine : 1.0; }
+
+// The roughness with the terrain floor: the floor when m is 0, r when m is 1, the mix between. m = 1 keeps r exactly.
+float bls_terrain_roughness(float r, float m) {
+    const float floor_ = max(r, BLS_TERRAIN_ROUGH_MIN);
+    return floor_ * (1.0 - m) + r * m;
+}
+
 // One axis of the G-buffer pixel: the guest pixel from the fragment over the reciprocal, clamped, then the scaled and
 // rounded pixel or, with the own-position bit, the fragment's own pixel (spec 5).
 int fetch_axis(float fragment, float reciprocal, float scale, bool scaled, bool own) {
@@ -201,6 +222,11 @@ void main() {
     uint bit0 = id & 1u;
     uint bit1 = (id >> 1) & 1u;
 #endif
+
+    // Unit B: on a terrain pixel the shine scales the reflection and the sun lobe, and raises the roughness floor.
+    const bool terrain = bls_terrain(material_tex.a, metal_tex);
+    const float m = bls_terrain_factor(render_scale.scale[1].x, terrain);
+    r = bls_terrain_roughness(r, m);
 
     // spec 10-11: the world position, the to-camera vector, and W.
     float w = b4f(0xCCu) * ndcx + b4f(0xDCu) * ndcy + b4f(0xECu) * depth + b4f(0xFCu);
@@ -303,7 +329,7 @@ void main() {
     float cloud_strength = b3f(BLS_CLOUD_STRENGTH) * (1.0 - cloud_ramp);
     float cascade_cloud = cascade_vis * (1.0 + cloud_strength * (cloud - 1.0));
 
-    vec3 env = (amb + refl) * b3f(0x95Cu) * b3c(0x950u) * b3f(0x3E0u);
+    vec3 env = (amb + refl * m) * b3f(0x95Cu) * b3c(0x950u) * b3f(0x3E0u);
     vec3 sun = PI * b3c(0x240u + 16u * li);
     float nlr = sat((NdotL - b3f(0x1C8u + 16u * li)) /
                     nmax(b3f(0x1CCu + 16u * li) - b3f(0x1C8u + 16u * li), b1f(0x20u)));
@@ -317,7 +343,7 @@ void main() {
     float occ_mix = model != 1u ? 1.0 + fade * (occ - 1.0) : occ;
 
     // spec 20-23: the environment, emissive, sun colour, sun mask, ramp and shadow factor.
-    vec3 env = (amb + refl) * b3f(0x95Cu) * b3c(0x950u) * occ * b3f(0x3E0u);
+    vec3 env = (amb + refl * m) * b3f(0x95Cu) * b3c(0x950u) * occ * b3f(0x3E0u);
     vec3 emi = texelFetch(u_emissive, fetch_pixel(11u), 0).rgb;
     vec3 sun = PI * b3c(0x240u + 16u * li);
     float mask = 1.0;
@@ -385,10 +411,10 @@ void main() {
     // spec 30-31: the direct light and the first-path sum.
 #if BLS_LIT_SECOND
     // new line 14: shadowF enters as the fused Fma(shadowF, lit - D, D) with the direct light lit.
-    vec3 direct_lit = sun * (lobe + b1f(BLS_VOLUME) * a);
+    vec3 direct_lit = sun * (lobe * m + b1f(BLS_VOLUME) * a);
     vec3 direct = fma(vec3(shadow_f), direct_lit - diffuse, diffuse);
 #else
-    vec3 direct = shadow_f * occ_mix * sun * (lobe + b1f(0x34u) * a) +
+    vec3 direct = shadow_f * occ_mix * sun * (lobe * m + b1f(0x34u) * a) +
                   (1.0 - shadow_f * occ_mix) * diffuse;
 #endif
     vec3 vol3a = texture(u_unknown, u).rgb;

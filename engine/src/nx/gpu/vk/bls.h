@@ -39,6 +39,9 @@ extern const u64 bls_diff_spv_size;
 int vk_bls_on(void);
 /* The debug view of this frame, 0 when the setting is off. */
 int vk_bls_debug_view(void);
+/* The terrain shine of this frame, held to 0..1 (the default for a NaN). Read atomically, so it applies at the next
+   frame. */
+float vk_bls_terrain_shine(void);
 /* The program a lit draw is drawn by: a host program (a debug view, or the lit program when the view is Off) when it
    replaces this draw, else game unchanged. */
 VkSh* vk_bls_substitute(const VkSh* game);

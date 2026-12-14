@@ -707,4 +707,29 @@ static inline int bls_diag4_clear_changed(const BlsDiag4Clear* before, const Bls
     return 0;
 }
 
+/* Unit B, the terrain shine: the setting's range and default, the roughness floor of a terrain pixel, and the three
+   rules of shaders/bls_lit.frag (it uses the same formulas). Pure C. */
+#define BLS_TERRAIN_SHINE_MIN 0.0f
+#define BLS_TERRAIN_SHINE_MAX 1.0f
+#define BLS_TERRAIN_SHINE_DEFAULT 0.5f
+#define BLS_TERRAIN_ROUGH_MIN 0.6f
+
+/* The terrain shine setting held to 0..1; a NaN gives the default. */
+static inline float bls_terrain_shine_clamp(float value) {
+    if (isnan(value)) return BLS_TERRAIN_SHINE_DEFAULT;
+    if (value < BLS_TERRAIN_SHINE_MIN) return BLS_TERRAIN_SHINE_MIN;
+    if (value > BLS_TERRAIN_SHINE_MAX) return BLS_TERRAIN_SHINE_MAX;
+    return value;
+}
+
+/* m = mix(1, shine, terrain): the shine on a terrain pixel, 1 on every other pixel. */
+static inline float bls_terrain_factor(float shine, int terrain) { return terrain ? shine : 1.0f; }
+
+/* The roughness with the terrain floor: the floor when m is 0, r when m is 1, the mix between. m = 1 returns r
+   unchanged, so shine 1 gives the same arithmetic as before. */
+static inline float bls_terrain_roughness(float r, float m) {
+    const float floor_ = r > BLS_TERRAIN_ROUGH_MIN ? r : BLS_TERRAIN_ROUGH_MIN;
+    return floor_ * (1.0f - m) + r * m;
+}
+
 #endif

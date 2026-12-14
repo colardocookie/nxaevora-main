@@ -1608,21 +1608,24 @@ static void cb_prefetch(const GpuChannel* ch, int stage, const VkSh* s, int step
     }
 }
 
-/* small constants in this frame's staging: 1/resolution scale (SNX_RS) at 0, the 0,0,0,1 of attributes without
-   data at 16 (float) and 32 (integer) */
+/* small constants in this frame's staging: 1/resolution scale (SNX_RS) at 0, the BLS scale block at 0..31 (scale[0]
+   the render scale, scale[1] the terrain shine at 16), the 0,0,0,1 of attributes without data at 32 (float) and 48
+   (integer), and the zeros of an empty binding at 64 */
 static int frame_consts(VkBuffer* buf, u64* off) {
     static u64 frame = ~0ull, o;
     static VkBuffer b;
     if (frame != vk_submit_number()) {
-        u8* p = vk_stage(64, vk_stage_align(), &b, &o);
+        u8* p = vk_stage(80, vk_stage_align(), &b, &o);
         if (!p) return 0;
         float rs[4] = {1 / g_vk_scale, 1 / g_vk_scale, g_vk_scale, 0}, fa[4] = {0, 0, 0, 1};
         u32 ia[4] = {0, 0, 0, 1};
+        float bls[4] = {vk_bls_terrain_shine(), 0, 0, 0}; /* unit B: y/z/w are the sky ambient and AO of units C/D */
         memcpy(p, rs, 16);
-        memcpy(p + 16, fa, 16);
-        memcpy(p + 32, ia, 16);
-        memset(p + 48, 0, 16); /* empty vertex bindings retain their original format */
-        snx_le32_array(p, 12); /* the device reads them little-endian */
+        memcpy(p + 16, bls, 16);
+        memcpy(p + 32, fa, 16);
+        memcpy(p + 48, ia, 16);
+        memset(p + 64, 0, 16); /* empty vertex bindings retain their original format */
+        snx_le32_array(p, 20); /* the device reads them little-endian */
         frame = vk_submit_number();
     }
     *buf = b;
@@ -2189,7 +2192,7 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
     VkBuffer cb;
     u64 co;
     if (stage == 4 && frame_consts(&cb, &co))
-        dw_buffer(&d, set, SNX_VKB_RS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cb, co, 16);
+        dw_buffer(&d, set, SNX_VKB_RS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cb, co, 32);
     u32 tcb = r[0x982];
     /* Ryujinx (TextureBindingsManager): a fragment texture takes the target's scale only at its aspect ratio */
     const Surf* target = any_target(rt, n, zt);
@@ -3661,7 +3664,7 @@ retry:
                 PERF_DRAW_RETURN();
             }
             int zero = pl->key[v] == ~1u;
-            voff[v] += zero ? 48 : 16;
+            voff[v] += zero ? 64 : 32;
             vsize[v] = zero ? 16 : 32; /* typed zero, or float/integer defaults */
             continue;
         }
@@ -3688,7 +3691,7 @@ retry:
                 g_vk_skipped++;
                 PERF_DRAW_RETURN();
             }
-            voff[v] += 48;
+            voff[v] += 64;
             vsize[v] = 0;
             continue;
         }

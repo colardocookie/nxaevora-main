@@ -164,6 +164,29 @@ static void test_terrain_bank3_readable(void) {
     assert(bls_terrain_bank3_readable(0u) == 0);
 }
 
+/* The terrain shine setting: -1 gives 0, 0.5 gives 0.5, 2 gives 1, and a NaN gives the default 0.5. */
+static void test_terrain_shine_clamp(void) {
+    assert(bls_terrain_shine_clamp(-1.0f) == 0.0f);
+    assert(bls_terrain_shine_clamp(0.5f) == 0.5f);
+    assert(bls_terrain_shine_clamp(2.0f) == 1.0f);
+    assert(bls_terrain_shine_clamp(NAN) == 0.5f);
+}
+
+/* m = mix(1, shine, terrain): shine 0.5 is 0.5 on terrain and 1 elsewhere; shine 1 is 1 on terrain too. */
+static void test_terrain_factor(void) {
+    assert(bls_terrain_factor(0.5f, 1) == 0.5f);
+    assert(bls_terrain_factor(0.5f, 0) == 1.0f);
+    assert(bls_terrain_factor(1.0f, 1) == 1.0f);
+}
+
+/* The roughness floor 0.6: r 0.2 at m 0 gives 0.6, at m 1 gives 0.2, at m 0.5 gives 0.4; r 0.8 stays 0.8 at m 0. */
+static void test_terrain_roughness(void) {
+    assert(bls_terrain_roughness(0.2f, 0.0f) == 0.6f);
+    assert(bls_terrain_roughness(0.2f, 1.0f) == 0.2f);
+    assert(bls_terrain_roughness(0.8f, 0.0f) == 0.8f);
+    assert(bls_terrain_roughness(0.2f, 0.5f) == 0.4f);
+}
+
 /* The clear line: the first logs (no before), the same address and words do not, another word or address does. */
 static void test_diag4_clear_changed(void) {
     BlsDiag4Clear a = {0x1234u, {1u, 2u, 3u, 4u}};
@@ -610,6 +633,9 @@ int main(void) {
     test_debug_view();
     test_terrain_model();
     test_terrain_bank3_readable();
+    test_terrain_shine_clamp();
+    test_terrain_factor();
+    test_terrain_roughness();
     test_diag4_clear_changed();
     test_fetch_pixel();
     test_diff_mode();
