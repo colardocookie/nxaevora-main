@@ -379,15 +379,30 @@ static SettingText g_restart[RESTART_MAX];
 static int g_nrestart;
 static PMutex g_restart_lock = PMUTEX_INIT;
 
-static void restart_note(const char* key, const char* value) {
-    pm_lock(&g_restart_lock);
+/* 1 when key's note is new or its value changed, 0 when it is the same or the table is full */
+static int restart_note(const char* key, const char* value) {
+    int changed = 0;
     int i = 0;
+    pm_lock(&g_restart_lock);
     while (i < g_nrestart && strcmp(g_restart[i].key, key)) i++;
     if (i < RESTART_MAX && strlen(key) < sizeof g_restart[i].key && strlen(value) < sizeof g_restart[i].value) {
-        if (i == g_nrestart) g_nrestart++;
+        if (i == g_nrestart) {
+            g_nrestart++;
+            changed = 1;
+        } else if (strcmp(g_restart[i].value, value))
+            changed = 1;
         snprintf(g_restart[i].key, sizeof g_restart[i].key, "%s", key);
         snprintf(g_restart[i].value, sizeof g_restart[i].value, "%s", value);
     }
+    pm_unlock(&g_restart_lock);
+    return changed;
+}
+/* key's note goes when the file gives again the value in effect: no false "restart needed" in the window */
+static void restart_clear(const char* key) {
+    int i = 0;
+    pm_lock(&g_restart_lock);
+    while (i < g_nrestart && strcmp(g_restart[i].key, key)) i++;
+    if (i < g_nrestart) g_restart[i] = g_restart[--g_nrestart];
     pm_unlock(&g_restart_lock);
 }
 
@@ -463,6 +478,49 @@ static void apply_all(void) {
     }
     for (i = 0; i < g_nover; i++)
         if (!find_row(g_over[i].key, NULL)) apply(g_over[i].key, g_over[i].value);
+}
+
+/* 1 when value is the value that o has in effect now. A value that the next start would not take counts as the same,
+   since ini_read leaves the setting alone then too */
+static int same_as_effect(const IniOpt* o, const char* value) {
+    char why[128];
+    double d;
+    if (!o->var) return 1;
+    if (o->type == INI_TEXT) return !strcmp(value, (const char*)o->var);
+    if (ini_check(o, value, why, sizeof why)) return 1;
+    d = strtod(value, NULL);
+    if (d < o->lo) d = o->lo;
+    if (d > o->hi) d = o->hi;
+    if (o->type == INI_INT) return (int)d == __atomic_load_n((const int*)o->var, __ATOMIC_RELAXED);
+    {
+        float f = (float)d, cur;
+        __atomic_load((const float*)o->var, &cur, __ATOMIC_RELAXED);
+        return f == cur;
+    }
+}
+/* A reload's startup settings (INI_STARTUP): the file's value for the next start is kept as the restart note when it
+   differs from the value in effect, and the note goes when the file gives the value in effect again. The store's lock
+   is not held when the note's lock is taken, and the note's lock is a leaf */
+static void restart_sync(void) {
+    int s, t;
+    for (s = 0; s < g_ini_sections_count; s++)
+        for (t = 0; t < 3 && g_ini_sections[s].table[t]; t++) {
+            const IniOpt* o;
+            for (o = g_ini_sections[s].table[t]; o->key; o++) {
+                char buf[VALUE_MAX];
+                const char* v;
+                if (!(o->flags & INI_STARTUP)) continue;
+                if (override_of(o->key)) continue; /* the command line holds this run and the next */
+                v = row_value(o, buf);
+                if (!v) continue;
+                if (same_as_effect(o, v)) {
+                    restart_clear(o->key);
+                    continue;
+                }
+                if (restart_note(o->key, v))
+                    LOG("settings: %s=%s was read from the file; it takes effect at the next start\n", o->key, v);
+            }
+        }
 }
 
 /* ---- writing ---- */
@@ -755,6 +813,7 @@ void ini_poll(int final) {
         /* changed, and settled (seen the same a second before), or the game's changes are to be saved at exit */
         set_write_blocked(store_reparse((char*)text) != 0);
         apply_all();
+        restart_sync();
         LOG("settings: %s reloaded\n", g_path);
         debug_shown(1);
         write_file();
