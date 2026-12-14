@@ -33,7 +33,7 @@ layout(set = 1, binding = 3) uniform BlsBank3 { uvec4 word[4096]; } b3;
 layout(set = 1, binding = 4) uniform BlsBank4 { uvec4 word[4096]; } b4;
 layout(set = 1, binding = 5) uniform BlsBank5 { uvec4 word[4096]; } b5;
 layout(set = 1, binding = 16) uniform BlsBank16 { uvec4 word[4096]; } b16;
-layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[2]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine
+layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[2]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine; [1].y: the sky ambient
 #else
 // The game program's fragment set 1: its texture slots and constant banks (spec 6-9).
 layout(set = 1, binding = 34) uniform sampler2D u_normal;       // slot 0, 0x2C: octahedral normal and roughness
@@ -53,7 +53,7 @@ layout(set = 1, binding = 1) uniform BlsBank1 { uvec4 word[4096]; } b1;
 layout(set = 1, binding = 3) uniform BlsBank3 { uvec4 word[4096]; } b3;
 layout(set = 1, binding = 4) uniform BlsBank4 { uvec4 word[4096]; } b4;
 layout(set = 1, binding = 16) uniform BlsBank16 { uvec4 word[4096]; } b16;
-layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[2]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine
+layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[2]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine; [1].y: the sky ambient
 #endif
 
 layout(push_constant) uniform BlsPush {
@@ -155,6 +155,22 @@ float bls_terrain_roughness(float r, float m) {
     const float floor_ = max(r, BLS_TERRAIN_ROUGH_MIN);
     return floor_ * (1.0 - m) + r * m;
 }
+
+// Unit C, the sky ambient. The host helpers bls_luma, bls_tint and bls_hemi_weight in bls_math.h are the reference
+// for the tests; these use the same formulas.
+const float BLS_TINT_LUMA_MIN = 1e-4;
+
+// The Rec. 709 luma of a colour.
+float bls_luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+// The hue of a colour: c / luma(c), or white when the luma is below BLS_TINT_LUMA_MIN or NaN (so the divisor is not zero).
+vec3 bls_tint(vec3 c) {
+    const float l = bls_luma(c);
+    return !(l >= BLS_TINT_LUMA_MIN) ? vec3(1.0) : c / l;
+}
+
+// t = clamp(0.5 * up + 0.5, 0, 1): the sky weight of a surface whose normal faces up by this component.
+float bls_hemi_weight(float up) { return clamp(0.5 * up + 0.5, 0.0, 1.0); }
 
 // One axis of the G-buffer pixel: the guest pixel from the fragment over the reciprocal, clamped, then the scaled and
 // rounded pixel or, with the own-position bit, the fragment's own pixel (spec 5).
@@ -271,6 +287,12 @@ void main() {
     vec4 diffuse_vol = texture(u_diffuse_vol, u);
     vec3 amb = a * lerp3(diffuse_cube * b3c(0x960u) / PI,
                          diffuse_vol.rgb / (diffuse_vol.a + 1e-5), nmin(diffuse_vol.a, 1.0));
+    // Unit C, the sky ambient: the hue of the sky on an up-facing surface and of the ground on a down-facing one. Only
+    // the hue changes; s = 0 keeps the term exactly (mix(vec3(1), hemi, 0) is vec3(1)).
+    const vec3 sky_amb_tint = bls_tint(b3c(0x590u));
+    const vec3 ground_amb_tint = bls_tint(textureLod(u_diffuse, vec3(0.0, -1.0, 0.0), 0.0).rgb);
+    const vec3 hemi = lerp3(ground_amb_tint, sky_amb_tint, bls_hemi_weight(N.y));
+    amb = amb * lerp3(vec3(1.0), hemi, render_scale.scale[1].y);
     float one_minus_r = 1.0 - r;
     float tbrdf = nmin(one_minus_r * one_minus_r, exp2(-9.28 * nv));
 #if BLS_LIT_SECOND

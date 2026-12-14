@@ -732,4 +732,48 @@ static inline float bls_terrain_roughness(float r, float m) {
     return floor_ * (1.0f - m) + r * m;
 }
 
+/* Unit C, the sky ambient: the setting's range and default, the Rec. 709 luma floor, and the rules of
+   shaders/bls_lit.frag (it uses the same formulas). Pure C. */
+#define BLS_SKY_AMBIENT_MIN 0.0f
+#define BLS_SKY_AMBIENT_MAX 1.0f
+#define BLS_SKY_AMBIENT_DEFAULT 0.5f
+#define BLS_TINT_LUMA_MIN 1e-4f
+
+/* The sky ambient setting held to 0..1; a NaN gives the default. */
+static inline float bls_sky_ambient_clamp(float value) {
+    if (isnan(value)) return BLS_SKY_AMBIENT_DEFAULT;
+    if (value < BLS_SKY_AMBIENT_MIN) return BLS_SKY_AMBIENT_MIN;
+    if (value > BLS_SKY_AMBIENT_MAX) return BLS_SKY_AMBIENT_MAX;
+    return value;
+}
+
+/* The Rec. 709 luma of a colour: the three floats at c[0], c[1] and c[2]. */
+static inline float bls_luma(const float c[3]) {
+    return c[0] * 0.2126f + c[1] * 0.7152f + c[2] * 0.0722f;
+}
+
+/* The hue of a colour: c / luma(c), or white when the luma is below BLS_TINT_LUMA_MIN or NaN (so the divisor is not
+   zero). in and out may be the same array. */
+static inline void bls_tint(const float in[3], float out[3]) {
+    const float l = bls_luma(in);
+    if (!(l >= BLS_TINT_LUMA_MIN)) {
+        out[0] = out[1] = out[2] = 1.0f;
+        return;
+    }
+    out[0] = in[0] / l;
+    out[1] = in[1] / l;
+    out[2] = in[2] / l;
+}
+
+/* t = clamp(0.5 * up + 0.5, 0, 1): the sky weight of a surface whose normal faces up by this component. */
+static inline float bls_hemi_weight(float up) {
+    const float t = 0.5f * up + 0.5f;
+    if (t < 0.0f) return 0.0f;
+    if (t > 1.0f) return 1.0f;
+    return t;
+}
+
+/* One channel of mix(1, hemi, s): 1 at s 0, hemi at s 1, the mix between. */
+static inline float bls_sky_ambient_factor(float s, float hemi) { return fmaf(hemi - 1.0f, s, 1.0f); }
+
 #endif

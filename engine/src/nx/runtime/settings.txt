@@ -216,6 +216,13 @@ setting Terrain shine
     default 0.5
     help How shiny the terrain is with Better lighting on: 0 the least, 1 the game's own. It lowers the terrain's
     help reflection and sun highlight and raises its roughness.
+setting Sky ambient
+    key bls_sky_ambient
+    group Lighting
+    float 0.0 1.0
+    default 0.5
+    help How the sky tints the indirect light with Better lighting on: 0 the game's own, 1 the full sky hue. An
+    help up-facing surface takes the sky colour and a down-facing surface the ground colour. Only the hue changes.
 setting Ambient occlusion
     key ambient_occlusion
     group Ambient occlusion

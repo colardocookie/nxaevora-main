@@ -81,6 +81,12 @@ float vk_bls_terrain_shine(void) {
     return bls_terrain_shine_clamp(value);
 }
 
+float vk_bls_sky_ambient(void) {
+    float value;
+    __atomic_load((const float*)&g_settings.sky_ambient, &value, __ATOMIC_RELAXED);
+    return bls_sky_ambient_clamp(value);
+}
+
 /* 1 when the game program's interface is the table's. Compared once for each program object; a difference refuses the
    substitution for the session and writes one line with the first one. */
 static int bls_iface(const VkSh* game) {

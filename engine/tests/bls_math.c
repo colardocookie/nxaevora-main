@@ -187,6 +187,60 @@ static void test_terrain_roughness(void) {
     assert(bls_terrain_roughness(0.2f, 0.5f) == 0.4f);
 }
 
+/* The sky ambient setting: -1 gives 0, 0.25 gives 0.25, 2 gives 1, and a NaN gives the default 0.5. */
+static void test_sky_ambient_clamp(void) {
+    assert(bls_sky_ambient_clamp(-1.0f) == 0.0f);
+    assert(bls_sky_ambient_clamp(0.25f) == 0.25f);
+    assert(bls_sky_ambient_clamp(2.0f) == 1.0f);
+    assert(bls_sky_ambient_clamp(NAN) == 0.5f);
+}
+
+/* The Rec. 709 luma: white is 1 and pure red is 0.2126. The tolerance covers the rounded decimal constants. */
+static void test_luma(void) {
+    const float white[3] = {1.0f, 1.0f, 1.0f}, red[3] = {1.0f, 0.0f, 0.0f};
+    assert(fabsf(bls_luma(white) - 1.0f) < 1e-6f);
+    assert(fabsf(bls_luma(red) - 0.2126f) < 1e-6f);
+}
+
+/* The hue c / luma(c): grey 2 is white, black is white (luma 0), red is 4.7036689 in red, a luma below
+   BLS_TINT_LUMA_MIN and a NaN luma are white, and the in-place call gives the hue. */
+static void test_tint(void) {
+    const float grey[3] = {2.0f, 2.0f, 2.0f}, black[3] = {0.0f, 0.0f, 0.0f};
+    const float red[3] = {1.0f, 0.0f, 0.0f}, low[3] = {5e-5f, 5e-5f, 5e-5f};
+    const float nan_luma[3] = {NAN, NAN, NAN};
+    float out[3], x[3] = {0.5f, 0.25f, 0.1f};
+    bls_tint(grey, out);
+    assert(fabsf(out[0] - 1.0f) < 1e-6f && fabsf(out[1] - 1.0f) < 1e-6f && fabsf(out[2] - 1.0f) < 1e-6f);
+    bls_tint(black, out);
+    assert(out[0] == 1.0f && out[1] == 1.0f && out[2] == 1.0f);
+    bls_tint(red, out);
+    assert(fabsf(out[0] - 4.7036689f) < 1e-6f && out[1] == 0.0f && out[2] == 0.0f);
+    bls_tint(low, out);
+    assert(out[0] == 1.0f && out[1] == 1.0f && out[2] == 1.0f);
+    bls_tint(nan_luma, out);
+    assert(out[0] == 1.0f && out[1] == 1.0f && out[2] == 1.0f);
+    bls_tint(x, x);
+    assert(fabsf(x[0] - 1.7104543f) < 1e-6f && fabsf(x[1] - 0.8552272f) < 1e-6f);
+    assert(fabsf(x[2] - 0.3420909f) < 1e-6f);
+}
+
+/* The hemisphere weight: up 1 is sky, up -1 is ground, up 0 is half, and a value out of range is held to 0..1
+   (up -2 is 0). */
+static void test_hemi_weight(void) {
+    assert(bls_hemi_weight(1.0f) == 1.0f);
+    assert(bls_hemi_weight(-1.0f) == 0.0f);
+    assert(bls_hemi_weight(0.0f) == 0.5f);
+    assert(bls_hemi_weight(-2.0f) == 0.0f);
+    assert(bls_hemi_weight(2.0f) == 1.0f);
+}
+
+/* One channel of mix(1, hemi, s): s 0 is 1 for any hemi, s 1 is hemi, and s 0.5 at hemi 3 is 2. */
+static void test_sky_ambient_factor(void) {
+    assert(bls_sky_ambient_factor(0.0f, 3.0f) == 1.0f);
+    assert(bls_sky_ambient_factor(1.0f, 0.5f) == 0.5f);
+    assert(bls_sky_ambient_factor(0.5f, 3.0f) == 2.0f);
+}
+
 /* The clear line: the first logs (no before), the same address and words do not, another word or address does. */
 static void test_diag4_clear_changed(void) {
     BlsDiag4Clear a = {0x1234u, {1u, 2u, 3u, 4u}};
@@ -636,6 +690,11 @@ int main(void) {
     test_terrain_shine_clamp();
     test_terrain_factor();
     test_terrain_roughness();
+    test_sky_ambient_clamp();
+    test_luma();
+    test_tint();
+    test_hemi_weight();
+    test_sky_ambient_factor();
     test_diag4_clear_changed();
     test_fetch_pixel();
     test_diff_mode();

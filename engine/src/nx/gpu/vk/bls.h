@@ -42,6 +42,9 @@ int vk_bls_debug_view(void);
 /* The terrain shine of this frame, held to 0..1 (the default for a NaN). Read atomically, so it applies at the next
    frame. */
 float vk_bls_terrain_shine(void);
+/* The sky ambient of this frame, held to 0..1 (the default for a NaN). Read atomically, so it applies at the next
+   frame. */
+float vk_bls_sky_ambient(void);
 /* The program a lit draw is drawn by: a host program (a debug view, or the lit program when the view is Off) when it
    replaces this draw, else game unchanged. */
 VkSh* vk_bls_substitute(const VkSh* game);

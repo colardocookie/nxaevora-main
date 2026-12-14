@@ -1609,7 +1609,7 @@ static void cb_prefetch(const GpuChannel* ch, int stage, const VkSh* s, int step
 }
 
 /* small constants in this frame's staging: 1/resolution scale (SNX_RS) at 0, the BLS scale block at 0..31 (scale[0]
-   the render scale, scale[1] the terrain shine at 16), the 0,0,0,1 of attributes without data at 32 (float) and 48
+   the render scale, scale[1].x the terrain shine and .y the sky ambient at 16), the 0,0,0,1 of attributes without data at 32 (float) and 48
    (integer), and the zeros of an empty binding at 64 */
 static int frame_consts(VkBuffer* buf, u64* off) {
     static u64 frame = ~0ull, o;
@@ -1619,7 +1619,7 @@ static int frame_consts(VkBuffer* buf, u64* off) {
         if (!p) return 0;
         float rs[4] = {1 / g_vk_scale, 1 / g_vk_scale, g_vk_scale, 0}, fa[4] = {0, 0, 0, 1};
         u32 ia[4] = {0, 0, 0, 1};
-        float bls[4] = {vk_bls_terrain_shine(), 0, 0, 0}; /* unit B: y/z/w are the sky ambient and AO of units C/D */
+        float bls[4] = {vk_bls_terrain_shine(), vk_bls_sky_ambient(), 0, 0}; /* x the terrain shine (unit B), y the sky ambient (unit C), z/w the AO of unit D */
         memcpy(p, rs, 16);
         memcpy(p + 16, bls, 16);
         memcpy(p + 32, fa, 16);
