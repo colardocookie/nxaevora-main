@@ -677,6 +677,14 @@ static void test_diag3_format_missing(void) {
     assert(strlen(small) == sizeof small - 1);
 }
 
+/* The AO target clamp: below Indirect only gives it, above As before gives it, and both ends keep their value. */
+static void test_ao_target_clamp(void) {
+    assert(bls_ao_target_clamp(-1) == BLS_AO_TARGET_INDIRECT);
+    assert(bls_ao_target_clamp(0) == BLS_AO_TARGET_INDIRECT);
+    assert(bls_ao_target_clamp(1) == BLS_AO_TARGET_AS_BEFORE);
+    assert(bls_ao_target_clamp(2) == BLS_AO_TARGET_AS_BEFORE);
+}
+
 int main(void) {
     test_slots();
     test_iface();
@@ -691,6 +699,7 @@ int main(void) {
     test_terrain_factor();
     test_terrain_roughness();
     test_sky_ambient_clamp();
+    test_ao_target_clamp();
     test_luma();
     test_tint();
     test_hemi_weight();

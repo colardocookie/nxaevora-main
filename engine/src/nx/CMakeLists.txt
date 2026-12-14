@@ -176,6 +176,7 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/xegtao_denoise.comp NAME xegtao_deno
                HEADER nx/gpu/vk/ao_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/ao_blur.comp NAME ao_blur_spv HEADER nx/gpu/vk/ao_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/ao_apply.frag NAME ao_apply_spv HEADER nx/gpu/vk/ao_spv.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/ao_resolve.frag NAME ao_resolve_spv HEADER nx/gpu/vk/ao_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/foliage_apply.frag NAME foliage_apply_spv HEADER nx/gpu/vk/foliage.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_apply.frag NAME vfog_apply_spv HEADER nx/gpu/vk/vfog.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_inject.comp NAME vfog_inject_spv HEADER nx/gpu/vk/vfog.h)

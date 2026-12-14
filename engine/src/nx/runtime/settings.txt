@@ -223,6 +223,14 @@ setting Sky ambient
     default 0.5
     help How the sky tints the indirect light with Better lighting on: 0 the game's own, 1 the full sky hue. An
     help up-facing surface takes the sky colour and a down-facing surface the ground colour. Only the hue changes.
+setting BLS AO target
+    key bls_ao_target
+    group Lighting
+    int 0 1
+    default 0
+    words Indirect only|As before
+    help Where the host AO darkens with Better lighting on: Indirect only darkens the ambient and reflection light,
+    help As before the whole lit colour as today. The default is Indirect only.
 setting Ambient occlusion
     key ambient_occlusion
     group Ambient occlusion

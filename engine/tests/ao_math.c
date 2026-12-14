@@ -768,6 +768,56 @@ static void test_normal_blur_weight(void) {
     assert(fabs((double)ao_normal_blur_weight(0.0f, 10.0f) - 0.0) <= tol);
 }
 
+/* The pre-lit ownership rule (decisions 6): all seven conditions true gives owned; any one false gives not owned. */
+static void test_prelit_ok(void) {
+    assert(ao_prelit_ok(1, 0, 1, 0, 0, BLS_AO_TARGET_INDIRECT, 1) == 1);
+    assert(ao_prelit_ok(0, 0, 1, 0, 0, BLS_AO_TARGET_INDIRECT, 1) == 0);
+    assert(ao_prelit_ok(1, 1, 1, 0, 0, BLS_AO_TARGET_INDIRECT, 1) == 0);
+    assert(ao_prelit_ok(1, 0, 0, 0, 0, BLS_AO_TARGET_INDIRECT, 1) == 0);
+    assert(ao_prelit_ok(1, 0, 1, 1, 0, BLS_AO_TARGET_INDIRECT, 1) == 0);
+    assert(ao_prelit_ok(1, 0, 1, 0, 1, BLS_AO_TARGET_INDIRECT, 1) == 0);
+    assert(ao_prelit_ok(1, 0, 1, 0, 0, BLS_AO_TARGET_AS_BEFORE, 1) == 0);
+    assert(ao_prelit_ok(1, 0, 1, 0, 0, BLS_AO_TARGET_INDIRECT, 0) == 0);
+}
+
+/* The pre-lit reason: all true gives OK; each false condition alone gives its own reason; the first false wins. */
+static void test_prelit_reason(void) {
+    assert(ao_prelit_reason(1, 0, 1, 0, 0, BLS_AO_TARGET_INDIRECT, 1) == AO_PRELIT_OK);
+    assert(ao_prelit_reason(0, 0, 1, 0, 0, BLS_AO_TARGET_INDIRECT, 1) == AO_PRELIT_AO_OFF);
+    assert(ao_prelit_reason(1, 1, 1, 0, 0, BLS_AO_TARGET_INDIRECT, 1) == AO_PRELIT_AO_DEBUG);
+    assert(ao_prelit_reason(1, 0, 0, 0, 0, BLS_AO_TARGET_INDIRECT, 1) == AO_PRELIT_BLS_OFF);
+    assert(ao_prelit_reason(1, 0, 1, 1, 0, BLS_AO_TARGET_INDIRECT, 1) == AO_PRELIT_BLS_SESSION_OFF);
+    assert(ao_prelit_reason(1, 0, 1, 0, 1, BLS_AO_TARGET_INDIRECT, 1) == AO_PRELIT_BLS_DEBUG);
+    assert(ao_prelit_reason(1, 0, 1, 0, 0, BLS_AO_TARGET_AS_BEFORE, 1) == AO_PRELIT_TARGET_AS_BEFORE);
+    assert(ao_prelit_reason(1, 0, 1, 0, 0, BLS_AO_TARGET_INDIRECT, 0) == AO_PRELIT_NOT_BLS_LIT);
+    assert(ao_prelit_reason(0, 0, 1, 0, 0, BLS_AO_TARGET_AS_BEFORE, 1) == AO_PRELIT_AO_OFF);
+}
+
+/* The pre-lit draw gate: the first BLS host lit program on the hook's lit colour and depth, once a frame, before the
+   hook fires. */
+static void test_prelit_draw(void) {
+    assert(ao_prelit_draw(0, 0, 1, 1, 1) == 1);
+    assert(ao_prelit_draw(1, 0, 1, 1, 1) == 0);
+    assert(ao_prelit_draw(0, 1, 1, 1, 1) == 0); /* fired: no ownership, all else true */
+    assert(ao_prelit_draw(0, 0, 1, 0, 1) == 0);
+    assert(ao_prelit_draw(0, 0, 1, 1, 0) == 0);
+    assert(ao_prelit_draw(0, 0, 0, 1, 1) == 0);
+}
+
+/* The mixed-frame check (decision 7): a line is due only when lit writes exist and not all are BLS host lit. */
+static void test_mixed_frame(void) {
+    assert(ao_mixed_frame(3, 3) == 0);
+    assert(ao_mixed_frame(3, 2) == 1);
+    assert(ao_mixed_frame(0, 0) == 0);
+}
+
+/* The shared AO formula's C mirror: 1 with k 0, 0.5 at power 1, and 1 with k 1 (the fade). */
+static void test_resolve_value(void) {
+    assert(ao_resolve_value(1.0f, 2.2f, 0.0f) == 1.0f);
+    assert(fabs((double)ao_resolve_value(0.5f, 1.0f, 0.0f) - 0.5) <= 1e-6);
+    assert(ao_resolve_value(0.25f, 2.2f, 1.0f) == 1.0f);
+}
+
 int main(void) {
     test_constants();
     test_constants_refusal();
@@ -777,6 +827,11 @@ int main(void) {
     test_size();
     test_pixels();
     test_active();
+    test_prelit_ok();
+    test_prelit_reason();
+    test_prelit_draw();
+    test_mixed_frame();
+    test_resolve_value();
     test_debug_mask();
     test_hook();
     test_hook_game();

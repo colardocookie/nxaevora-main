@@ -4099,6 +4099,38 @@ int vk_temporal_probe_read(VkAoProbe* out) {
     return 1;
 }
 
+/* The same read at a lit draw before the scene colour's first reader: the lit colour passed in is the scene, and this
+   frame's scene colour need not have been noted yet. */
+int vk_temporal_probe_read_prelit(VkAoProbe* out, const Surf* scene) {
+    if (out == NULL) return 0;
+    *out = (VkAoProbe){0};
+    const u32 frame = g_vk_present + 1;
+    if (g_t.camera_at != frame || scene == NULL || !g_t.depth_rt || !g_t.have_projection) return 0;
+    out->scene = scene;
+    out->depth = g_t.depth_rt;
+    memcpy(out->projection, g_t.projection, sizeof out->projection);
+    out->depth_translate = g_t.depth_translate;
+    out->depth_scale = g_t.depth_scale;
+    out->viewport[0] = g_t.viewport.x;
+    out->viewport[1] = g_t.viewport.y;
+    out->viewport[2] = g_t.viewport.width;
+    out->viewport[3] = g_t.viewport.height;
+    {
+        double jx, jy;
+        frame_jitter(frame, &jx, &jy);
+        out->jitter[0] = (float)jx;
+        out->jitter[1] = (float)jy;
+    }
+    out->use_area = rect_hook_ok(scene, frame);
+    if (out->use_area) {
+        out->area_x = g_t.rect_gate.now.rect.x;
+        out->area_y = g_t.rect_gate.now.rect.y;
+        out->area_w = g_t.rect_gate.now.rect.w;
+        out->area_h = g_t.rect_gate.now.rect.h;
+    }
+    return 1;
+}
+
 void vk_temporal_before(u64 fs0_hash) {
     if (!temporal_on() || !g_t.reader || fs0_hash != g_t.reader) return;
     const u32 frame = g_vk_present + 1;

@@ -87,6 +87,16 @@ float vk_bls_sky_ambient(void) {
     return bls_sky_ambient_clamp(value);
 }
 
+int vk_bls_session_off(void) { return g_bls_off; }
+
+int vk_bls_lit_program(const VkSh* s) {
+    return s != NULL && (s == &g_bls_lit.sh || s == &g_bls_lit_second.sh);
+}
+
+int vk_bls_ao_target(void) {
+    return bls_ao_target_clamp(__atomic_load_n(&g_settings.bls_ao_target, __ATOMIC_RELAXED));
+}
+
 /* 1 when the game program's interface is the table's. Compared once for each program object; a difference refuses the
    substitution for the session and writes one line with the first one. */
 static int bls_iface(const VkSh* game) {

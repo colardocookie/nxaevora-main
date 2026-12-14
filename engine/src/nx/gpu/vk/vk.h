@@ -1162,6 +1162,9 @@ typedef struct {
     int area_x, area_y, area_w, area_h;
 } VkAoProbe;
 int vk_temporal_probe_read(VkAoProbe* out);
+/* The read of a pre-lit frame: the same numbers, with the lit draw's colour target as the scene and no requirement that
+   the scene was already written this frame. 0 when a number is not known; the struct is zeroed then. */
+int vk_temporal_probe_read_prelit(VkAoProbe* out, const Surf* scene);
 /* 1 at the draw where camera_take runs (the scene depth with 3 or more colour targets), the hook and the probe. */
 int vk_temporal_gbuffer_draw(const Surf* zt, u32 colours);
 /* SNX_ARCEUS_UPSCALER=spatial (D3): the hand-over of the scaled picture. g_vk_watch is the scene colour's Surf while

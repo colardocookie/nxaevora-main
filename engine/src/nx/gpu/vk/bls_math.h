@@ -59,6 +59,12 @@ enum {
     BLS_VIEW_TERRAIN = 7
 };
 
+/* The AO target with Better lighting on: the indirect term only, or the whole lit colour as before. */
+enum {
+    BLS_AO_TARGET_INDIRECT = 0,
+    BLS_AO_TARGET_AS_BEFORE = 1
+};
+
 /* The material byte's fields: the low six bits are the id, bit 1 the sun shadow, bits 2..4 the light index, bit 5
    the roughness remap and bits 6..7 the shading model. */
 #define BLS_MATERIAL_ID_BITS 0x3Fu
@@ -744,6 +750,14 @@ static inline float bls_sky_ambient_clamp(float value) {
     if (isnan(value)) return BLS_SKY_AMBIENT_DEFAULT;
     if (value < BLS_SKY_AMBIENT_MIN) return BLS_SKY_AMBIENT_MIN;
     if (value > BLS_SKY_AMBIENT_MAX) return BLS_SKY_AMBIENT_MAX;
+    return value;
+}
+
+/* The AO target setting held to Indirect only (0) or As before (1): a value at or below Indirect gives Indirect
+   only, and a value at or above As before gives As before. */
+static inline int bls_ao_target_clamp(int value) {
+    if (value <= BLS_AO_TARGET_INDIRECT) return BLS_AO_TARGET_INDIRECT;
+    if (value >= BLS_AO_TARGET_AS_BEFORE) return BLS_AO_TARGET_AS_BEFORE;
     return value;
 }
 

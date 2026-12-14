@@ -55,6 +55,8 @@ layout(set = 1, binding = 4) uniform BlsBank4 { uvec4 word[4096]; } b4;
 layout(set = 1, binding = 16) uniform BlsBank16 { uvec4 word[4096]; } b16;
 layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[2]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine; [1].y: the sky ambient
 #endif
+// The host AO of the indirect term at binding 47: the resolved AO, or white (1) when the AO is not applied.
+layout(set = 1, binding = 47) uniform sampler2D u_ao;
 
 layout(push_constant) uniform BlsPush {
     vec4 vert;   // offset 0
@@ -63,6 +65,14 @@ layout(push_constant) uniform BlsPush {
 } pc;
 
 const float PI = 3.141592653589793;
+
+// The host AO factor of this pixel: the resolved AO's red, or white (1) when the AO is not applied. The resolve writes
+// the scene's full size, so the lit pixel index is the texel.
+float ao_indirect(void) {
+    // texelFetch ignores the sampler's clamp: hold the coordinate in the image, so the 1 x 1 white image reads (0, 0).
+    const ivec2 at = clamp(ivec2(gl_FragCoord.xy), ivec2(0), textureSize(u_ao, 0) - ivec2(1));
+    return texelFetch(u_ao, at, 0).r;
+}
 
 #if BLS_LIT_SECOND
 // fddd1ce8's constants, each with its specification line (reports/bls-explorer-8.md). The offsets are byte offsets in
@@ -351,7 +361,7 @@ void main() {
     float cloud_strength = b3f(BLS_CLOUD_STRENGTH) * (1.0 - cloud_ramp);
     float cascade_cloud = cascade_vis * (1.0 + cloud_strength * (cloud - 1.0));
 
-    vec3 env = (amb + refl * m) * b3f(0x95Cu) * b3c(0x950u) * b3f(0x3E0u);
+    vec3 env = (amb + refl * m) * ao_indirect() * b3f(0x95Cu) * b3c(0x950u) * b3f(0x3E0u);
     vec3 sun = PI * b3c(0x240u + 16u * li);
     float nlr = sat((NdotL - b3f(0x1C8u + 16u * li)) /
                     nmax(b3f(0x1CCu + 16u * li) - b3f(0x1C8u + 16u * li), b1f(0x20u)));
@@ -365,7 +375,7 @@ void main() {
     float occ_mix = model != 1u ? 1.0 + fade * (occ - 1.0) : occ;
 
     // spec 20-23: the environment, emissive, sun colour, sun mask, ramp and shadow factor.
-    vec3 env = (amb + refl * m) * b3f(0x95Cu) * b3c(0x950u) * occ * b3f(0x3E0u);
+    vec3 env = (amb + refl * m) * ao_indirect() * b3f(0x95Cu) * b3c(0x950u) * occ * b3f(0x3E0u);
     vec3 emi = texelFetch(u_emissive, fetch_pixel(11u), 0).rgb;
     vec3 sun = PI * b3c(0x240u + 16u * li);
     float mask = 1.0;

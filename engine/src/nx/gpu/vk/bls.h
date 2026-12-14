@@ -45,6 +45,12 @@ float vk_bls_terrain_shine(void);
 /* The sky ambient of this frame, held to 0..1 (the default for a NaN). Read atomically, so it applies at the next
    frame. */
 float vk_bls_sky_ambient(void);
+/* 1 when a refused interface or a failed make turned BLS off for the session. */
+int vk_bls_session_off(void);
+/* 1 when s is one of the two host lit programs (not a debug view). */
+int vk_bls_lit_program(const VkSh* s);
+/* The AO target of this frame held to Indirect only or As before. Read atomically, so it applies at the next frame. */
+int vk_bls_ao_target(void);
 /* The program a lit draw is drawn by: a host program (a debug view, or the lit program when the view is Off) when it
    replaces this draw, else game unchanged. */
 VkSh* vk_bls_substitute(const VkSh* game);

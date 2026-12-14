@@ -2323,6 +2323,21 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
                                             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                             .pImageInfo = &d.ii[b]};
     }
+    /* binding 47: the AO of the indirect term, written by every BLS host lit draw (it is not in si.ntex) */
+    if (stage == ST_FS && vk_bls_lit_program(s)) {
+        VkImageView ao_view;
+        VkSampler ao_sampler;
+        VkImageLayout ao_layout;
+        if (!vk_ao_lit_image(&ao_view, &ao_sampler, &ao_layout)) return VK_NULL_HANDLE;
+        const u32 b47 = SNX_VKB_BLS_AO;
+        d.ii[b47] = (VkDescriptorImageInfo){ao_sampler, ao_view, ao_layout};
+        d.w[d.n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                            .dstSet = set,
+                                            .dstBinding = b47,
+                                            .descriptorCount = 1,
+                                            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            .pImageInfo = &d.ii[b47]};
+    }
     for (int i = 0; i < s->si.nimg; i++) {
         const u32 bank = s->si.img[i].bindless ? s->si.img[i].bl_cbuf : tcb;
         u64 cba = bank < 18 ? ch->cbind[stage][bank] : 0;
@@ -3536,6 +3551,8 @@ retry:
             PERF_DRAW_RETURN();
         }
     }
+    /* BLS: the AO's frame ownership and lit-write counts, after this draw's substitution result */
+    if (ao_on) vk_ao_after_substitute(fs, rt, n, zt);
     cb_prefetch(ch, 0, vs, 0);
     if (fs) cb_prefetch(ch, 4, fs, 0);
     PERF_DRAW_END();

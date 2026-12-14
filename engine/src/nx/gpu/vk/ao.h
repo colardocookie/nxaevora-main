@@ -21,6 +21,13 @@ void vk_ao_before(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n, Surf*
 /* The one-run probe of the lit draw's occlusion input: 1 while the hook holds the frame's lit scene colour, and
    *pass gets the current pass index. Reads only. */
 int vk_ao_hook_lit(int* pass);
+/* After the draw's substitution: counts the frame's lit writes, and at the first draw that is a BLS host lit program
+   on the hook's lit colour and depth runs the AO before it and makes the frame BLS-owned when every condition of
+   ao_prelit_ok holds. fs is the final fragment program (NULL without one), rt its colour targets, zt its depth. */
+void vk_ao_after_substitute(const VkSh* fs, Surf* const* rt, u32 n, Surf* zt);
+/* The image a BLS lit draw samples at binding 47: the resolved AO in a BLS-owned frame, else a 1 x 1 white image. 1
+   when set; view, sampler and layout are the binding's. Ends the open render pass before the white image's clear. */
+int vk_ao_lit_image(VkImageView* view, VkSampler* sampler, VkImageLayout* layout);
 /* The pass counter for a draw_texture (kind 1) so that the pass indices stay the census's own. */
 void vk_ao_note_pass(int kind, Surf* const* rt, u32 n, const Surf* zt);
 /* A frame was shown: the hook's state and the pass counter end there. */
