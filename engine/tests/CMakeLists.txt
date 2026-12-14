@@ -1497,6 +1497,13 @@ add_executable(snx-test-runtime-settings-dirty runtime_settings_dirty.c runtime_
 snx_test_target(snx-test-runtime-settings-dirty 11)
 target_link_libraries(snx-test-runtime-settings-dirty PRIVATE scarletnx-common)
 add_test(NAME runtime_settings_dirty COMMAND snx-test-runtime-settings-dirty)
+# a reload's startup settings (runtime/options.c): a new value is noted for the next start, the note stays while the
+# file keeps it, and it goes when the file gives the value in effect again
+add_executable(snx-test-runtime-settings-restart runtime_settings_restart.c
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/options.c" "${PROJECT_SOURCE_DIR}/src/common/utilities/ini_lines.c")
+snx_test_target(snx-test-runtime-settings-restart 11)
+target_link_libraries(snx-test-runtime-settings-restart PRIVATE scarletnx-common)
+add_test(NAME runtime_settings_restart COMMAND snx-test-runtime-settings-restart)
 # the module contract's layout as recorded when SNX_ABI last rose (docs/ARCHITECTURE.md, Module ABI)
 add_executable(snx-test-module-contract module_contract.c)
 snx_test_target(snx-test-module-contract 99)
