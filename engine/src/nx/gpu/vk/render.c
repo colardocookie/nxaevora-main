@@ -589,6 +589,7 @@ void vk_render_clear(GpuChannel* ch, u32 v) {
     VkClearAttachment at[2];
     u32 na = 0;
     if (mask && slot < g_rp.n && g_rp.rt[slot]) {
+        vk_bls_diag4_clear(slot, g_rp.rt[slot]->gva, &r[0x360]);
         if (mask == 15) {
             at[na] = (VkClearAttachment){.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = slot};
             /* an integer target's clear color registers hold the integers themselves, not floats to convert: an
@@ -4013,6 +4014,38 @@ retry:
             bls_bank3_word = gmem_r32(bank3 + BLS_DIFF_BANK3_WORD_OFF);
             bls_bank3_ok = 1;
         }
+    }
+    /* SNX_BLS_DIAG2: the material, ambient and slot-3 words of this draw. A guest read may submit GPU work, so read
+       them here, before a pass opens. The image search is the one of SNX_BLS_DIFF's record. */
+    if (vk_bls_diag2_on()) {
+        const uint64_t diag2_hash = sh.fs0 ? sh.fs0->hash : 0;
+        uint64_t diag2_img34 = 0, diag2_img08 = 0;
+        if (diag2_hash == BLS_LIT_HASH) {
+            const int diag2_ntex = sh.fs0->si.ntex > SH_MAXTEX ? SH_MAXTEX : sh.fs0->si.ntex;
+            for (int i = 0; i < diag2_ntex; ++i) {
+                const uint32_t word = sh.fs0->si.tex[i].cbuf_off;
+                const uint64_t img = fres[i].t ? (uint64_t)(uintptr_t)fres[i].t->img : 0;
+                if (word == BLS_HANDLE_DIFFUSE) diag2_img34 = img;
+                else if (word == BLS_HANDLE_DIFFUSE_VOLUME) diag2_img08 = img;
+            }
+        }
+        vk_bls_diag2_mat(diag2_hash, ch->cbind[ST_FS][6], ch->cbind_size[ST_FS][6]);
+        vk_bls_diag2_lit(diag2_hash, ch->cbind[ST_FS][3], ch->cbind_size[ST_FS][3], diag2_img34, diag2_img08);
+        vk_bls_diag2_s3(diag2_hash, ch->cbind[ST_FS][3]);
+    }
+    /* SNX_BLS_DIAG3: the slot-3 bank words of this draw. A guest read may submit GPU work, so read them here, before a
+       pass opens. */
+    if (vk_bls_diag3_on()) {
+        const uint64_t diag3_hash = sh.fs0 ? sh.fs0->hash : 0;
+        vk_bls_diag3(diag3_hash, ch->cbind[ST_FS][3], ch->cbind_size[ST_FS][3]);
+    }
+    /* SNX_BLS_DIAG4: the 0x2E target and bank-3 size of the lit draw that BLS substitutes. Read here, before a pass
+       opens. The kept address is read by a clear on the same render thread, under vk_lock. */
+    if (vk_bls_diag4_on() && sh.fs0 != NULL && sh.fs0->hash == BLS_LIT_HASH && fs_key_zero(&fk) && fs != sh.fs0) {
+        u64 diag4_metal = 0;
+        u32 diag4_w = 0, diag4_h = 0, diag4_fmt = 0;
+        bls_lit_texture(sh.fs0, fres, BLS_HANDLE_METAL, &diag4_metal, &diag4_w, &diag4_h, &diag4_fmt);
+        vk_bls_diag4_lit(diag4_metal, cb_range(ch, ST_FS, fs, 3));
     }
     /* A guest read while preparing descriptors can submit and land an older graphics output into memory these
        descriptors and staged inputs were read from. Rebuild them before recording the draw. */

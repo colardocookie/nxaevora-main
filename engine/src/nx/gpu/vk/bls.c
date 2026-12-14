@@ -10,6 +10,7 @@
 
 #include "nx/gpu/vk/bls.h"
 #include "nx/gpu/vk/bls_math.h"
+#include "nx/gpu/vk/vfog_math.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
@@ -23,7 +24,7 @@ typedef struct {
     int failed;
 } BlsView;
 
-static BlsView g_bls_views[BLS_VIEW_SHADOW + 1];
+static BlsView g_bls_views[BLS_VIEW_TERRAIN + 1];
 /* The lit program's host object, made once like a view's. */
 static BlsView g_bls_lit;
 /* Set by a refused interface or a failed make: the session draws the game program. */
@@ -43,6 +44,7 @@ static const u32* bls_view_spv(int view) {
         case BLS_VIEW_METALNESS: return bls_debug_metalness_spv;
         case BLS_VIEW_OCCLUSION: return bls_debug_occlusion_spv;
         case BLS_VIEW_SHADOW: return bls_debug_shadow_spv;
+        case BLS_VIEW_TERRAIN: return bls_debug_terrain_spv;
         default: return NULL;
     }
 }
@@ -56,6 +58,7 @@ static u64 bls_view_spv_size(int view) {
         case BLS_VIEW_METALNESS: return bls_debug_metalness_spv_size;
         case BLS_VIEW_OCCLUSION: return bls_debug_occlusion_spv_size;
         case BLS_VIEW_SHADOW: return bls_debug_shadow_spv_size;
+        case BLS_VIEW_TERRAIN: return bls_debug_terrain_spv_size;
         default: return 0;
     }
 }
@@ -183,6 +186,302 @@ int vk_bls_diff_measure(const VkSh* game, int fk_zero) {
     if (mode == BLS_DIFF_OFF || g_bls_off || g_bls_diff_off || !vk_bls_on()) return 0;
     const int iface_ok = bls_iface(game);
     return bls_diff_measures(mode, 1, vk_bls_debug_view(), game->hash, fk_zero, iface_ok) ? mode : 0;
+}
+
+/* ------------------------------------------------------------ SNX_BLS_DIAG2: the material and ambient log */
+static int g_bls_diag2_on = -1; /* -1 unread, 0 off, 1 on */
+static BlsDiag2Mat g_bls_diag2_mat[BLS_DIAG2_MAX_MAT];
+static uint32_t g_bls_diag2_mat_seen;
+static int g_bls_diag2_mat_closed;
+static BlsDiag2Lit g_bls_diag2_lit_last;
+static int g_bls_diag2_lit_have_last;
+static uint32_t g_bls_diag2_lit_lines;
+static int g_bls_diag2_lit_closed;
+static uint32_t g_bls_diag2_s3_lines;
+static uint64_t g_bls_diag2_s3_frame;
+static uint64_t g_bls_diag2_s3_sky, g_bls_diag2_s3_lit;
+static int g_bls_diag2_s3_have_sky, g_bls_diag2_s3_have_lit;
+static uint64_t g_bls_diag2_s3_last_sky, g_bls_diag2_s3_last_lit;
+static int g_bls_diag2_s3_have_last;
+
+/* Reads SNX_BLS_DIAG2 one time: on when the value is set and is not "0". */
+int vk_bls_diag2_on(void) {
+    if (g_bls_diag2_on < 0) {
+        const char* text = getenv("SNX_BLS_DIAG2");
+        g_bls_diag2_on = text != NULL && !(text[0] == '0' && text[1] == '\0');
+        if (g_bls_diag2_on) LOG("bls: diag2 on\n");
+    }
+    return g_bls_diag2_on;
+}
+
+/* Writes the material line of a G-buffer draw when its triple is new, and the one limit line when the seen array is
+   full. Reads bank 6 only when its address is set and its size covers the two words. */
+void vk_bls_diag2_mat(uint64_t fs, uint64_t bank6, uint32_t bank6_size) {
+    if (!vk_bls_diag2_on() || g_bls_diag2_mat_closed) return;
+    if (bank6 == 0 || bank6_size < BLS_DIAG2_MAT_BANK_MIN) return;
+    BlsDiag2Mat triple;
+    triple.fs = fs;
+    triple.w50 = gmem_r32(bank6 + BLS_DIAG2_MAT_W50_OFF);
+    triple.w54 = gmem_r32(bank6 + BLS_DIAG2_MAT_W54_OFF);
+    if (bls_diag2_mat_found(g_bls_diag2_mat, g_bls_diag2_mat_seen, &triple)) return;
+    const int cap = bls_diag2_mat_cap(g_bls_diag2_mat_seen);
+    if (cap == BLS_DIAG2_LOG_LIMIT) {
+        LOG("bls: diag2 mat: limit reached\n");
+        g_bls_diag2_mat_closed = 1;
+        return;
+    }
+    if (cap != BLS_DIAG2_LOG_LINE) return;
+    g_bls_diag2_mat[g_bls_diag2_mat_seen++] = triple;
+    char line[BLS_DIAG2_LINE_MAX];
+    if (bls_diag2_format_mat(line, sizeof line, vk_frame_id(), &triple, 3u) > 0) LOG("%s", line);
+}
+
+/* Writes the lit line when its ten values differ from the last one, and the one limit line at the cap. Each bank 3
+   word is read only when the bank address is set and its size covers the word. */
+void vk_bls_diag2_lit(uint64_t fs, uint64_t bank3, uint32_t bank3_size, uint64_t img34, uint64_t img08) {
+    if (!vk_bls_diag2_on() || g_bls_diag2_lit_closed || fs != BLS_LIT_HASH) return;
+    BlsDiag2Lit lit;
+    memset(&lit, 0, sizeof lit);
+    lit.img34 = img34;
+    lit.img08 = img08;
+    lit.have = BLS_DIAG2_LIT_HAVE_IMG34 | BLS_DIAG2_LIT_HAVE_IMG08;
+    for (uint32_t i = 0; i < BLS_DIAG2_LIT_WORD_COUNT; ++i) {
+        const uint32_t off = bls_diag2_lit_off(i);
+        if (bank3 == 0 || bank3_size < off + 4u) continue;
+        lit.word[i] = gmem_r32(bank3 + off);
+        lit.have |= 1u << i;
+    }
+    if (g_bls_diag2_lit_have_last && !bls_diag2_lit_changed(&g_bls_diag2_lit_last, &lit)) return;
+    const int cap = bls_diag2_lit_cap(g_bls_diag2_lit_lines);
+    if (cap == BLS_DIAG2_LOG_LIMIT) {
+        LOG("bls: diag2 lit: limit reached\n");
+        g_bls_diag2_lit_closed = 1;
+        return;
+    }
+    if (cap != BLS_DIAG2_LOG_LINE) return;
+    g_bls_diag2_lit_last = lit;
+    g_bls_diag2_lit_have_last = 1;
+    g_bls_diag2_lit_lines++;
+    char line[BLS_DIAG2_LINE_MAX];
+    if (bls_diag2_format_lit(line, sizeof line, vk_frame_id(), &lit) > 0) LOG("%s", line);
+}
+
+/* Writes the frame's slot-3 pair when it differs from the last written pair. */
+static void bls_diag2_s3_flush(void) {
+    if (!g_bls_diag2_s3_have_sky && !g_bls_diag2_s3_have_lit) return;
+    if (g_bls_diag2_s3_have_last && g_bls_diag2_s3_last_sky == g_bls_diag2_s3_sky &&
+        g_bls_diag2_s3_last_lit == g_bls_diag2_s3_lit)
+        return;
+    const int cap = bls_diag2_s3_cap(g_bls_diag2_s3_lines);
+    if (cap == BLS_DIAG2_LOG_LIMIT) {
+        LOG("bls: diag2 s3: limit reached\n");
+        g_bls_diag2_s3_lines++;
+        return;
+    }
+    if (cap != BLS_DIAG2_LOG_LINE) return;
+    BlsDiag2S3 pair;
+    memset(&pair, 0, sizeof pair);
+    pair.sky = g_bls_diag2_s3_sky;
+    pair.lit = g_bls_diag2_s3_lit;
+    pair.show_sky = 1;
+    pair.show_lit = 1;
+    pair.same = g_bls_diag2_s3_have_sky && g_bls_diag2_s3_have_lit && g_bls_diag2_s3_sky == g_bls_diag2_s3_lit;
+    char line[BLS_DIAG2_LINE_MAX];
+    if (bls_diag2_format_s3(line, sizeof line, g_bls_diag2_s3_frame, &pair) > 0) {
+        LOG("%s", line);
+        g_bls_diag2_s3_last_sky = g_bls_diag2_s3_sky;
+        g_bls_diag2_s3_last_lit = g_bls_diag2_s3_lit;
+        g_bls_diag2_s3_have_last = 1;
+        g_bls_diag2_s3_lines++;
+    }
+}
+
+/* Records the slot-3 bank of the frame's first sky draw and first lit draw. A new frame writes the one before it. */
+void vk_bls_diag2_s3(uint64_t fs, uint64_t bank3) {
+    if (!vk_bls_diag2_on()) return;
+    const uint64_t frame = vk_frame_id();
+    if (g_bls_diag2_s3_frame != frame) {
+        bls_diag2_s3_flush();
+        g_bls_diag2_s3_frame = frame;
+        g_bls_diag2_s3_sky = 0;
+        g_bls_diag2_s3_lit = 0;
+        g_bls_diag2_s3_have_sky = 0;
+        g_bls_diag2_s3_have_lit = 0;
+    }
+    if (fs == VFOG_SKY_HASH) {
+        if (!g_bls_diag2_s3_have_sky) {
+            g_bls_diag2_s3_sky = bank3;
+            g_bls_diag2_s3_have_sky = 1;
+        }
+    } else if (fs == BLS_LIT_HASH) {
+        if (!g_bls_diag2_s3_have_lit) {
+            g_bls_diag2_s3_lit = bank3;
+            g_bls_diag2_s3_have_lit = 1;
+        }
+    }
+}
+
+/* ------------------------------------------------------------ SNX_BLS_DIAG3: the sky and lit slot-3 compare */
+static int g_bls_diag3_on = -1; /* -1 unread, 0 off, 1 on */
+static uint64_t g_bls_diag3_frame;
+static int g_bls_diag3_have_sky, g_bls_diag3_have_lit;
+static uint32_t g_bls_diag3_sky[BLS_DIAG3_WORDS];
+static uint32_t g_bls_diag3_lit[BLS_DIAG3_WORDS];
+static BlsDiag3Mask g_bls_diag3_sky_read, g_bls_diag3_lit_read;
+static BlsDiag3Line g_bls_diag3_last;
+static int g_bls_diag3_have_last;
+static uint32_t g_bls_diag3_lines;
+static int g_bls_diag3_closed;
+
+/* The index of the first colour word +0x590 in the diag3 range. */
+#define BLS_DIAG3_COLOUR_INDEX ((0x590u - BLS_DIAG3_FIRST) / 4u)
+
+/* Reads SNX_BLS_DIAG3 one time: on when the value is set and is not "0". */
+int vk_bls_diag3_on(void) {
+    if (g_bls_diag3_on < 0) {
+        const char* text = getenv("SNX_BLS_DIAG3");
+        g_bls_diag3_on = text != NULL && !(text[0] == '0' && text[1] == '\0');
+        if (g_bls_diag3_on) LOG("bls: diag3 on\n");
+    }
+    return g_bls_diag3_on;
+}
+
+/* Reads the range's words that the bank address and its size cover. A word not covered stays 0 and not readable. */
+static void bls_diag3_read(uint32_t* word, BlsDiag3Mask* mask, uint64_t bank3, uint32_t bank3_size) {
+    memset(word, 0, BLS_DIAG3_WORDS * sizeof *word);
+    memset(mask, 0, sizeof *mask);
+    if (bank3 == 0) return;
+    for (uint32_t i = 0; i < BLS_DIAG3_WORDS; ++i) {
+        const uint32_t off = BLS_DIAG3_FIRST + 4u * i;
+        if (bank3_size < off + 4u) continue;
+        word[i] = gmem_r32(bank3 + off);
+        bls_diag3_mask_set(mask, i);
+    }
+}
+
+/* Makes the frame's one result line when its tuple differs from the last written line, and the one limit line at the
+   cap. A frame with no sky or lit draw writes the missing line and does no compare. */
+static void bls_diag3_flush(void) {
+    if (!g_bls_diag3_have_sky && !g_bls_diag3_have_lit) return;
+    if (g_bls_diag3_closed) return;
+    BlsDiag3Line line;
+    memset(&line, 0, sizeof line);
+    if (!g_bls_diag3_have_sky) {
+        line.missing = BLS_DIAG3_MISSING_SKY;
+    } else if (!g_bls_diag3_have_lit) {
+        line.missing = BLS_DIAG3_MISSING_LIT;
+    } else {
+        BlsDiag3Compare cmp;
+        bls_diag3_compare(g_bls_diag3_sky, g_bls_diag3_lit, &g_bls_diag3_sky_read, &g_bls_diag3_lit_read, &cmp);
+        line.nread = cmp.nread;
+        line.ndiff = cmp.ndiff;
+        line.off0 = cmp.off0;
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t w = BLS_DIAG3_COLOUR_INDEX + i;
+        if (bls_diag3_mask_test(&g_bls_diag3_sky_read, w)) {
+            line.sky[i] = g_bls_diag3_sky[w];
+            line.sky_have |= (uint8_t)(1u << i);
+        }
+        if (bls_diag3_mask_test(&g_bls_diag3_lit_read, w)) {
+            line.lit[i] = g_bls_diag3_lit[w];
+            line.lit_have |= (uint8_t)(1u << i);
+        }
+    }
+    if (g_bls_diag3_have_last && !bls_diag3_line_changed(&g_bls_diag3_last, &line)) return;
+    const int cap = bls_diag3_cap(g_bls_diag3_lines);
+    if (cap == BLS_DIAG2_LOG_LIMIT) {
+        LOG("bls: diag3: limit reached\n");
+        g_bls_diag3_closed = 1;
+        return;
+    }
+    if (cap != BLS_DIAG2_LOG_LINE) return;
+    char text[BLS_DIAG3_LINE_MAX];
+    const int n = line.missing != BLS_DIAG3_MISSING_NONE
+                      ? bls_diag3_format_missing(text, sizeof text, g_bls_diag3_frame, line.missing)
+                      : bls_diag3_format_line(text, sizeof text, g_bls_diag3_frame, &line);
+    if (n > 0) {
+        LOG("%s", text);
+        g_bls_diag3_last = line;
+        g_bls_diag3_have_last = 1;
+        g_bls_diag3_lines++;
+    }
+}
+
+/* Records the slot-3 bank of the frame's first sky draw and first lit draw. A new frame writes the one before it. */
+void vk_bls_diag3(uint64_t fs, uint64_t bank3, uint32_t bank3_size) {
+    if (!vk_bls_diag3_on()) return;
+    const uint64_t frame = vk_frame_id();
+    if (g_bls_diag3_frame != frame) {
+        bls_diag3_flush();
+        g_bls_diag3_frame = frame;
+        g_bls_diag3_have_sky = 0;
+        g_bls_diag3_have_lit = 0;
+        memset(&g_bls_diag3_sky_read, 0, sizeof g_bls_diag3_sky_read);
+        memset(&g_bls_diag3_lit_read, 0, sizeof g_bls_diag3_lit_read);
+    }
+    if (fs == VFOG_SKY_HASH) {
+        if (!g_bls_diag3_have_sky) {
+            bls_diag3_read(g_bls_diag3_sky, &g_bls_diag3_sky_read, bank3, bank3_size);
+            g_bls_diag3_have_sky = 1;
+        }
+    } else if (fs == BLS_LIT_HASH) {
+        if (!g_bls_diag3_have_lit) {
+            bls_diag3_read(g_bls_diag3_lit, &g_bls_diag3_lit_read, bank3, bank3_size);
+            g_bls_diag3_have_lit = 1;
+        }
+    }
+}
+
+/* ------------------------------------------------------------ SNX_BLS_DIAG4: the 0x2E target and its clear */
+static int g_bls_diag4_on = -1; /* -1 unread, 0 off, 1 on */
+/* The kept 0x2E guest address and bank-3 size, written by a lit draw and read by a clear. Both run on the render
+   thread, under vk_lock. */
+static uint64_t g_bls_diag4_metal;
+static uint32_t g_bls_diag4_bank3_size;
+static int g_bls_diag4_have_metal, g_bls_diag4_have_bank3;
+static BlsDiag4Clear g_bls_diag4_last_clear;
+static int g_bls_diag4_have_clear;
+
+/* Reads SNX_BLS_DIAG4 one time: on when the value is set and is not "0". */
+int vk_bls_diag4_on(void) {
+    if (g_bls_diag4_on < 0) {
+        const char* text = getenv("SNX_BLS_DIAG4");
+        g_bls_diag4_on = text != NULL && !(text[0] == '0' && text[1] == '\0');
+        if (g_bls_diag4_on) LOG("bls: diag4 on\n");
+    }
+    return g_bls_diag4_on;
+}
+
+/* Keeps the lit draw's 0x2E guest address and its bank-3 size; a changed one writes its line. */
+void vk_bls_diag4_lit(uint64_t metal, uint32_t bank3_size) {
+    if (!vk_bls_diag4_on()) return;
+    if (!g_bls_diag4_have_metal || g_bls_diag4_metal != metal) {
+        LOG("bls-diag4: 0x2E target %llx\n", (unsigned long long)metal);
+        g_bls_diag4_metal = metal;
+        g_bls_diag4_have_metal = 1;
+    }
+    if (!g_bls_diag4_have_bank3 || g_bls_diag4_bank3_size != bank3_size) {
+        LOG("bls-diag4: bank3 size %u (sky words 0x590..0x59C readable: %s)\n", bank3_size,
+            bls_terrain_bank3_readable(bank3_size) ? "yes" : "no");
+        g_bls_diag4_bank3_size = bank3_size;
+        g_bls_diag4_have_bank3 = 1;
+    }
+}
+
+/* Logs a clear of the kept 0x2E target when its address or its four words differ from the last line. The slot is the
+   one the clear writes; it does not take part in the changed test. */
+void vk_bls_diag4_clear(uint32_t slot, uint64_t target, const uint32_t value[4]) {
+    if (!vk_bls_diag4_on() || value == NULL) return;
+    if (!g_bls_diag4_have_metal || g_bls_diag4_metal != target) return;
+    BlsDiag4Clear line;
+    line.target = target;
+    for (uint32_t i = 0; i < BLS_DIAG4_CLEAR_WORDS; ++i) line.value[i] = value[i];
+    if (g_bls_diag4_have_clear && !bls_diag4_clear_changed(&g_bls_diag4_last_clear, &line)) return;
+    LOG("bls-diag4: 0x2E clear slot %u target %llx value %08x,%08x,%08x,%08x\n", slot,
+        (unsigned long long)target, line.value[0], line.value[1], line.value[2], line.value[3]);
+    g_bls_diag4_last_clear = line;
+    g_bls_diag4_have_clear = 1;
 }
 
 /* ------------------------------------------------------------ SNX_BLS_DIFF: the GPU compare */

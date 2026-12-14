@@ -21,6 +21,8 @@ extern const u32 bls_debug_occlusion_spv[];
 extern const u64 bls_debug_occlusion_spv_size;
 extern const u32 bls_debug_shadow_spv[];
 extern const u64 bls_debug_shadow_spv_size;
+extern const u32 bls_debug_terrain_spv[];
+extern const u64 bls_debug_terrain_spv_size;
 
 /* The lit program's fragment program (shaders/bls_lit.frag), in generated/spirv/. */
 extern const u32 bls_lit_spv[];
@@ -56,5 +58,29 @@ int vk_bls_diff_copy(Surf* rt);
 int vk_bls_diff_compare(Surf* rt, Surf* base);
 /* Turns the diagnostic off for the run with one line: "bls: diff off: <stage>: <reason>". */
 int vk_bls_diff_off(const char* stage, const char* reason);
+
+/* SNX_BLS_DIAG2, the material and ambient log: 1 when the switch is on, read once; 0 makes the three record calls do
+   nothing. */
+int vk_bls_diag2_on(void);
+/* The three line kinds: the material triple of a G-buffer draw (bank 6), the lit draw's set (bank 3 and the two image
+   identities), and the frame's first sky and lit slot-3 banks. Each call does nothing when the switch is off. */
+void vk_bls_diag2_mat(uint64_t fs, uint64_t bank6, uint32_t bank6_size);
+void vk_bls_diag2_lit(uint64_t fs, uint64_t bank3, uint32_t bank3_size, uint64_t img34, uint64_t img08);
+void vk_bls_diag2_s3(uint64_t fs, uint64_t bank3);
+
+/* SNX_BLS_DIAG3, the sky and lit bank-3 compare: 1 when the switch is on, read once; 0 makes the record call do
+   nothing. */
+int vk_bls_diag3_on(void);
+/* Records the bank-3 words of the frame's first sky draw or first lit draw, and writes the frame's one result line. */
+void vk_bls_diag3(uint64_t fs, uint64_t bank3, uint32_t bank3_size);
+
+/* SNX_BLS_DIAG4, the 0x2E target and clear log: 1 when the switch is on, read once. The lit record keeps the 0x2E
+   guest address and logs a changed one; the clear call logs a changed clear of that address. Both run on the render
+   thread. */
+int vk_bls_diag4_on(void);
+/* Records the lit draw's 0x2E guest address and its bank-3 size, and logs each change. */
+void vk_bls_diag4_lit(uint64_t metal, uint32_t bank3_size);
+/* Logs a clear of the kept 0x2E target when its address or its four value words differ from the last line. */
+void vk_bls_diag4_clear(uint32_t slot, uint64_t target, const uint32_t value[4]);
 
 #endif

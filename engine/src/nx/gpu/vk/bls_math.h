@@ -45,7 +45,8 @@ enum {
     BLS_VIEW_ROUGHNESS = 3,
     BLS_VIEW_METALNESS = 4,
     BLS_VIEW_OCCLUSION = 5,
-    BLS_VIEW_SHADOW = 6
+    BLS_VIEW_SHADOW = 6,
+    BLS_VIEW_TERRAIN = 7
 };
 
 /* The material byte's fields: the low six bits are the id, bit 1 the sun shadow, bits 2..4 the light index, bit 5
@@ -189,9 +190,9 @@ static inline void bls_palette_colour(uint32_t id, float out[3]) {
     out[2] = bls_palette_level(id >> 4);
 }
 
-/* The debug view of a setting value: the value 0 to 6, else 0. */
+/* The debug view of a setting value: the value 0 to 7, else 0. */
 static inline int bls_debug_view(int value) {
-    return value >= BLS_VIEW_OFF && value <= BLS_VIEW_SHADOW ? value : BLS_VIEW_OFF;
+    return value >= BLS_VIEW_OFF && value <= BLS_VIEW_TERRAIN ? value : BLS_VIEW_OFF;
 }
 
 /* SNX_BLS_DIFF, the diagnostic that compares the game's lit draw with the host program: the switch's values, the
@@ -323,6 +324,309 @@ static inline int bls_diff_logs(uint64_t frame, uint32_t lines) {
     if (lines >= BLS_DIFF_MAX_LINES) return 0;
     if (frame >= 1 && frame <= BLS_DIFF_FIRST_FRAMES) return 1;
     if (frame > BLS_DIFF_FIRST_FRAMES && (frame - BLS_DIFF_FIRST_FRAMES) % BLS_DIFF_FRAME_STEP == 0) return 1;
+    return 0;
+}
+
+/* SNX_BLS_DIAG2, the diagnostic log of the G-buffer material words, the lit draw's ambient words and image identities,
+   and the sky and lit slot-3 banks: the seen triples, the lit set compare, the line formats and the caps. Pure C. */
+#define BLS_DIAG2_MAX_MAT 256u
+#define BLS_DIAG2_MAX_LIT 512u
+#define BLS_DIAG2_MAX_S3 256u
+#define BLS_DIAG2_LINE_MAX 320u
+#define BLS_DIAG2_MAT_BANK_MIN 0x58u
+#define BLS_DIAG2_MAT_W50_OFF 0x050u
+#define BLS_DIAG2_MAT_W54_OFF 0x054u
+#define BLS_DIAG2_LIT_WORD_COUNT 8u
+#define BLS_DIAG2_LIT_WORD_FIRST 0x950u
+#define BLS_DIAG2_LIT_WORD_LAST 0x3E0u
+#define BLS_DIAG2_LIT_HAVE_IMG34 (1u << 8)
+#define BLS_DIAG2_LIT_HAVE_IMG08 (1u << 9)
+
+/* One unique material triple of a G-buffer draw. */
+typedef struct {
+    uint64_t fs;
+    uint32_t w50;
+    uint32_t w54;
+} BlsDiag2Mat;
+
+/* One lit draw's set: word[0..6] are bank 3 +0x950..+0x968, word[7] is +0x3E0; have has a bit for each word and for
+   the two image identities. */
+typedef struct {
+    uint32_t word[BLS_DIAG2_LIT_WORD_COUNT];
+    uint64_t img34;
+    uint64_t img08;
+    uint32_t have;
+} BlsDiag2Lit;
+
+/* The slot-3 banks of one frame's first sky draw and first lit draw. show_sky and show_lit print the value; 0 prints
+   "-", which a missing draw does not use: its value is 0. */
+typedef struct {
+    uint64_t sky;
+    uint64_t lit;
+    int show_sky;
+    int show_lit;
+    int same;
+} BlsDiag2S3;
+
+/* The bank 3 offset of a lit word: 0..6 are +0x950..+0x968 and 7 is +0x3E0. */
+static inline uint32_t bls_diag2_lit_off(uint32_t word) {
+    return word < BLS_DIAG2_LIT_WORD_COUNT - 1u ? BLS_DIAG2_LIT_WORD_FIRST + 4u * word : BLS_DIAG2_LIT_WORD_LAST;
+}
+
+/* 1 when the triple is one of the count seen entries. A NULL pointer is not found. */
+static inline int bls_diag2_mat_found(const BlsDiag2Mat* seen, uint32_t count, const BlsDiag2Mat* triple) {
+    if (seen == NULL || triple == NULL) return 0;
+    for (uint32_t i = 0; i < count; ++i)
+        if (seen[i].fs == triple->fs && seen[i].w50 == triple->w50 && seen[i].w54 == triple->w54) return 1;
+    return 0;
+}
+
+/* 1 when the two lit sets differ: a word, an image identity or which fields are readable. */
+static inline int bls_diag2_lit_changed(const BlsDiag2Lit* before, const BlsDiag2Lit* after) {
+    if (before == NULL || after == NULL) return 1;
+    if (before->have != after->have || before->img34 != after->img34 || before->img08 != after->img08) return 1;
+    for (uint32_t i = 0; i < BLS_DIAG2_LIT_WORD_COUNT; ++i)
+        if (before->word[i] != after->word[i]) return 1;
+    return 0;
+}
+
+/* The cap decision: a line before the limit, the one limit line at it, nothing after it. */
+#define BLS_DIAG2_LOG_LINE 0
+#define BLS_DIAG2_LOG_LIMIT 1
+#define BLS_DIAG2_LOG_NONE 2
+static inline int bls_diag2_cap(uint32_t count, uint32_t limit) {
+    if (count < limit) return BLS_DIAG2_LOG_LINE;
+    if (count == limit) return BLS_DIAG2_LOG_LIMIT;
+    return BLS_DIAG2_LOG_NONE;
+}
+
+/* The cap of each line kind. */
+static inline int bls_diag2_mat_cap(uint32_t seen) { return bls_diag2_cap(seen, BLS_DIAG2_MAX_MAT); }
+static inline int bls_diag2_lit_cap(uint32_t lines) { return bls_diag2_cap(lines, BLS_DIAG2_MAX_LIT); }
+static inline int bls_diag2_s3_cap(uint32_t lines) { return bls_diag2_cap(lines, BLS_DIAG2_MAX_S3); }
+
+/* Writes value as 8 hex digits, or "-" when it is not readable. */
+static inline void bls_diag2_hex8(char out[9], uint32_t value, int have) {
+    if (out == NULL) return;
+    if (have) {
+        snprintf(out, 9, "%08x", value);
+    } else {
+        out[0] = '-';
+        out[1] = '\0';
+    }
+}
+
+/* Writes value as 16 hex digits, or "-" when it is not readable. */
+static inline void bls_diag2_hex16(char out[17], uint64_t value, int have) {
+    if (out == NULL) return;
+    if (have) {
+        snprintf(out, 17, "%016llx", (unsigned long long)value);
+    } else {
+        out[0] = '-';
+        out[1] = '\0';
+    }
+}
+
+/* Writes the material line into out, at most cap bytes with its terminator. 0 and a terminated text when it does not
+   fit, else the number of bytes written. have has bit 0 for word 0x050 and bit 1 for word 0x054. */
+static inline int bls_diag2_format_mat(char* out, size_t cap, uint64_t frame, const BlsDiag2Mat* triple,
+                                       uint32_t have) {
+    if (out == NULL || cap == 0 || triple == NULL) return 0;
+    char w50[9];
+    char w54[9];
+    bls_diag2_hex8(w50, triple->w50, (have & 1u) != 0u);
+    bls_diag2_hex8(w54, triple->w54, (have & 2u) != 0u);
+    const int n = snprintf(out, cap, "bls: diag2 mat frame=%llu fs=%016llx w50=%s w54=%s\n",
+                           (unsigned long long)frame, (unsigned long long)triple->fs, w50, w54);
+    if (n < 0 || (size_t)n >= cap) return 0;
+    return n;
+}
+
+/* Writes the lit line into out, at most cap bytes with its terminator. 0 and a terminated text when it does not fit,
+   else the number of bytes written. */
+static inline int bls_diag2_format_lit(char* out, size_t cap, uint64_t frame, const BlsDiag2Lit* lit) {
+    if (out == NULL || cap == 0 || lit == NULL) return 0;
+    char word[BLS_DIAG2_LIT_WORD_COUNT][9];
+    for (uint32_t i = 0; i < BLS_DIAG2_LIT_WORD_COUNT; ++i)
+        bls_diag2_hex8(word[i], lit->word[i], (lit->have & (1u << i)) != 0u);
+    char img34[17];
+    char img08[17];
+    bls_diag2_hex16(img34, lit->img34, (lit->have & BLS_DIAG2_LIT_HAVE_IMG34) != 0u);
+    bls_diag2_hex16(img08, lit->img08, (lit->have & BLS_DIAG2_LIT_HAVE_IMG08) != 0u);
+    const int n = snprintf(out, cap,
+                           "bls: diag2 lit frame=%llu w950=%s w954=%s w958=%s w95c=%s w960=%s w964=%s w968=%s "
+                           "w3e0=%s img34=%s img08=%s\n",
+                           (unsigned long long)frame, word[0], word[1], word[2], word[3], word[4], word[5], word[6],
+                           word[7], img34, img08);
+    if (n < 0 || (size_t)n >= cap) return 0;
+    return n;
+}
+
+/* Writes the slot-3 line into out, at most cap bytes with its terminator. 0 and a terminated text when it does not
+   fit, else the number of bytes written. */
+static inline int bls_diag2_format_s3(char* out, size_t cap, uint64_t frame, const BlsDiag2S3* pair) {
+    if (out == NULL || cap == 0 || pair == NULL) return 0;
+    char sky[17];
+    char lit[17];
+    bls_diag2_hex16(sky, pair->sky, pair->show_sky);
+    bls_diag2_hex16(lit, pair->lit, pair->show_lit);
+    const int n = snprintf(out, cap, "bls: diag2 s3 frame=%llu sky=%s lit=%s same=%d\n",
+                           (unsigned long long)frame, sky, lit, pair->same ? 1 : 0);
+    if (n < 0 || (size_t)n >= cap) return 0;
+    return n;
+}
+
+/* SNX_BLS_DIAG3, the compare of the bank-3 words that the sky draw and the lit draw see: the word count, the compare,
+   the line tuple, the cap and the two line formats. Pure C. */
+#define BLS_DIAG3_FIRST 0x4A0u
+#define BLS_DIAG3_LAST 0x614u
+#define BLS_DIAG3_WORDS ((BLS_DIAG3_LAST - BLS_DIAG3_FIRST) / 4u + 1u)
+#define BLS_DIAG3_LINE_MAX 256u
+#define BLS_DIAG3_MAX_LINES 512u
+#define BLS_DIAG3_MISSING_NONE 0
+#define BLS_DIAG3_MISSING_SKY 1
+#define BLS_DIAG3_MISSING_LIT 2
+_Static_assert(BLS_DIAG3_WORDS == 94u, "the diag3 range is 94 words");
+
+/* A readable mask of BLS_DIAG3_WORDS bits: bit i is word BLS_DIAG3_FIRST + 4 * i. */
+typedef struct {
+    uint64_t lo;
+    uint64_t hi;
+} BlsDiag3Mask;
+
+/* The count of 4-byte words from first to last inclusive, 0 when last is below first. */
+static inline uint32_t bls_diag3_word_count(uint32_t first, uint32_t last) {
+    if (last < first) return 0;
+    return (last - first) / 4u + 1u;
+}
+
+/* 1 when the mask marks the word readable. */
+static inline int bls_diag3_mask_test(const BlsDiag3Mask* mask, uint32_t word) {
+    if (mask == NULL || word >= BLS_DIAG3_WORDS) return 0;
+    return word < 64u ? (int)((mask->lo >> word) & 1u) : (int)((mask->hi >> (word - 64u)) & 1u);
+}
+
+/* Marks the word readable. */
+static inline void bls_diag3_mask_set(BlsDiag3Mask* mask, uint32_t word) {
+    if (mask == NULL || word >= BLS_DIAG3_WORDS) return;
+    if (word < 64u) mask->lo |= UINT64_C(1) << word;
+    else mask->hi |= UINT64_C(1) << (word - 64u);
+}
+
+/* The compare of two word arrays under their readable masks: the count readable in both, the count that differ, and the
+   byte offset of the first difference (-1 for none). */
+typedef struct {
+    uint32_t nread;
+    uint32_t ndiff;
+    int32_t off0;
+} BlsDiag3Compare;
+
+static inline void bls_diag3_compare(const uint32_t* sky, const uint32_t* lit, const BlsDiag3Mask* sky_read,
+                                     const BlsDiag3Mask* lit_read, BlsDiag3Compare* out) {
+    if (out == NULL) return;
+    out->nread = 0;
+    out->ndiff = 0;
+    out->off0 = -1;
+    if (sky == NULL || lit == NULL || sky_read == NULL || lit_read == NULL) return;
+    for (uint32_t i = 0; i < BLS_DIAG3_WORDS; ++i) {
+        if (!bls_diag3_mask_test(sky_read, i) || !bls_diag3_mask_test(lit_read, i)) continue;
+        out->nread++;
+        if (sky[i] != lit[i]) {
+            if (out->ndiff == 0) out->off0 = (int32_t)(BLS_DIAG3_FIRST + 4u * i);
+            out->ndiff++;
+        }
+    }
+}
+
+/* One frame's result: the compare, the missing draw, and the four bank-3 colour words +0x590..+0x59C of each draw. A set
+   bit in sky_have or lit_have marks a readable colour word. */
+typedef struct {
+    uint32_t nread;
+    uint32_t ndiff;
+    int32_t off0;
+    int missing;
+    uint32_t sky[4];
+    uint32_t lit[4];
+    uint8_t sky_have;
+    uint8_t lit_have;
+} BlsDiag3Line;
+
+/* 1 when the two line tuples differ: the compare result, the missing draw or a colour word with its readability. */
+static inline int bls_diag3_line_changed(const BlsDiag3Line* before, const BlsDiag3Line* after) {
+    if (before == NULL || after == NULL) return 1;
+    if (before->ndiff != after->ndiff || before->off0 != after->off0 || before->missing != after->missing) return 1;
+    if (before->sky_have != after->sky_have || before->lit_have != after->lit_have) return 1;
+    for (uint32_t i = 0; i < 4; ++i)
+        if (before->sky[i] != after->sky[i] || before->lit[i] != after->lit[i]) return 1;
+    return 0;
+}
+
+/* The diag3 cap decision, with the diag2 log constants. */
+static inline int bls_diag3_cap(uint32_t lines) { return bls_diag2_cap(lines, BLS_DIAG3_MAX_LINES); }
+
+/* Writes the compare line into out, at most cap bytes with its terminator. 0 and a terminated text when it does not
+   fit, else the number of bytes written. */
+static inline int bls_diag3_format_line(char* out, size_t cap, uint64_t frame, const BlsDiag3Line* line) {
+    if (out == NULL || cap == 0 || line == NULL) return 0;
+    char off[4];
+    if (line->off0 >= 0) {
+        snprintf(off, sizeof off, "%03x", (unsigned)line->off0);
+    } else {
+        off[0] = '-';
+        off[1] = '\0';
+    }
+    char word[8][9];
+    for (uint32_t i = 0; i < 4; ++i) {
+        bls_diag2_hex8(word[i], line->sky[i], (line->sky_have & (1u << i)) != 0u);
+        bls_diag2_hex8(word[4 + i], line->lit[i], (line->lit_have & (1u << i)) != 0u);
+    }
+    const int n = snprintf(out, cap,
+                           "bls: diag3 frame=%llu nread=%u ndiff=%u off0=%s s590=%s s594=%s s598=%s s59c=%s "
+                           "l590=%s l594=%s l598=%s l59c=%s\n",
+                           (unsigned long long)frame, line->nread, line->ndiff, off, word[0], word[1], word[2],
+                           word[3], word[4], word[5], word[6], word[7]);
+    if (n < 0 || (size_t)n >= cap) return 0;
+    return n;
+}
+
+/* Writes the missing line into out, at most cap bytes with its terminator. 0 and a terminated text when it does not
+   fit, else the number of bytes written. */
+static inline int bls_diag3_format_missing(char* out, size_t cap, uint64_t frame, int missing) {
+    if (out == NULL || cap == 0) return 0;
+    const char* which = missing == BLS_DIAG3_MISSING_SKY ? "sky" : "lit";
+    const int n = snprintf(out, cap, "bls: diag3 frame=%llu missing=%s\n", (unsigned long long)frame, which);
+    if (n < 0 || (size_t)n >= cap) return 0;
+    return n;
+}
+
+/* SNX_BLS_DIAG4, the terrain mask view and the 0x2E clear log: the model byte test, the bank-3 readable size and the
+   changed-line test of the clear. Pure C. */
+#define BLS_TERRAIN_MODEL_BYTE 66
+#define BLS_TERRAIN_BYTE_SCALE 255.0f
+#define BLS_TERRAIN_BYTE_ROUND 0.5f
+#define BLS_DIAG4_SKY_END 0x5A0u
+#define BLS_DIAG4_CLEAR_WORDS 4u
+
+/* 1 when the alpha byte of a material colour is the terrain model byte (66). */
+static inline int bls_terrain_model(float alpha) {
+    return (int)floorf(alpha * BLS_TERRAIN_BYTE_SCALE + BLS_TERRAIN_BYTE_ROUND) == BLS_TERRAIN_MODEL_BYTE;
+}
+
+/* 1 when bank 3 is at least large enough to read the sky words 0x590..0x59C. */
+static inline int bls_terrain_bank3_readable(uint32_t size) { return size >= BLS_DIAG4_SKY_END; }
+
+/* One clear log line's target and colour words. */
+typedef struct {
+    uint64_t target;
+    uint32_t value[BLS_DIAG4_CLEAR_WORDS];
+} BlsDiag4Clear;
+
+/* 1 when the line differs from the last logged one: the target or a colour word. */
+static inline int bls_diag4_clear_changed(const BlsDiag4Clear* before, const BlsDiag4Clear* after) {
+    if (before == NULL || after == NULL) return 1;
+    if (before->target != after->target) return 1;
+    for (uint32_t i = 0; i < BLS_DIAG4_CLEAR_WORDS; ++i)
+        if (before->value[i] != after->value[i]) return 1;
     return 0;
 }
 

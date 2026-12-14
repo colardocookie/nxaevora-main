@@ -3,7 +3,7 @@
 // The Better Lighting System's debug view: one G-buffer channel of the lit draw, written in place of the game's lit
 // colour. It declares the game program's interface (fragment set 1, the textures at 34 + slot, the constant banks, the
 // render scale, the 48-byte push constant and output 0) and reads the G-buffer at the translated program's pixel. One
-// build for each view: BLS_VIEW is 1 material, 2 normal, 3 roughness, 4 metalness, 5 occlusion and 6 shadow.
+// build for each view: BLS_VIEW is 1 material, 2 normal, 3 roughness, 4 metalness, 5 occlusion, 6 shadow and 7 terrain.
 #version 450
 #ifndef BLS_VIEW
 #define BLS_VIEW 1
@@ -103,6 +103,18 @@ void main() {
     if ((material_id(fetch_pixel(4u)) & 2u) != 0u)
         colour = vec4(vec3(texelFetch(u_shadow, fetch_pixel(10u), 0).r), 1.0);
     else colour = vec4(0.0, 0.0, 1.0, 1.0);
+#elif BLS_VIEW == 7
+    // The terrain model: red when the 0x2E bytes are all 0, yellow when not; every other pixel is the albedo at 25 %.
+    const uint terrain_model_byte = 66u;
+    const float byte_scale = 255.0;
+    const float byte_round = 0.5;
+    const float albedo_shade = 0.25;
+    uint m = material_id(fetch_pixel(4u));
+    vec4 metal = texelFetch(u_metal, fetch_pixel(5u), 0);
+    uvec4 metal_byte = uvec4(clamp(metal, 0.0, 1.0) * byte_scale + byte_round);
+    if (m == terrain_model_byte)
+        colour = all(equal(metal_byte, uvec4(0u))) ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(1.0, 1.0, 0.0, 1.0);
+    else colour = vec4(texelFetch(u_material, fetch_pixel(4u), 0).rgb * albedo_shade, 1.0);
 #endif
     o_colour = colour;
 }

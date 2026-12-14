@@ -52,14 +52,14 @@ static void test_iface(void) {
    the game program. */
 static void test_select(void) {
     const uint64_t hash = BLS_LIT_HASH;
-    for (int view = BLS_VIEW_OFF; view <= BLS_VIEW_SHADOW; ++view) {
+    for (int view = BLS_VIEW_OFF; view <= BLS_VIEW_TERRAIN; ++view) {
         assert(bls_select(0, view, hash, 1, 1) == BLS_PROGRAM_GAME);
         assert(bls_select(1, view, hash, 0, 1) == BLS_PROGRAM_GAME);
         assert(bls_select(1, view, hash, 1, 0) == BLS_PROGRAM_GAME);
         assert(bls_select(1, view, BLS_LIT_HASH_SECOND, 1, 1) == BLS_PROGRAM_GAME);
         assert(bls_substitute(0, view, hash, 1, 1) == 0);
     }
-    for (int view = BLS_VIEW_MATERIAL; view <= BLS_VIEW_SHADOW; ++view) {
+    for (int view = BLS_VIEW_MATERIAL; view <= BLS_VIEW_TERRAIN; ++view) {
         assert(bls_select(1, view, hash, 1, 1) == BLS_PROGRAM_DEBUG);
         assert(bls_substitute(1, view, hash, 1, 1) == 1);
     }
@@ -92,7 +92,7 @@ static void test_palette(void) {
     bls_palette_colour(0, NULL);
 }
 
-/* The names of the debug views map to their values and off is 0; a value out of 0 to 6 gives 0. */
+/* The names of the debug views map to their values and off is 0; a value out of 0 to 7 gives 0. */
 static void test_debug_view(void) {
     assert(BLS_VIEW_OFF == 0);
     assert(BLS_VIEW_MATERIAL == 1);
@@ -101,9 +101,38 @@ static void test_debug_view(void) {
     assert(BLS_VIEW_METALNESS == 4);
     assert(BLS_VIEW_OCCLUSION == 5);
     assert(BLS_VIEW_SHADOW == 6);
-    for (int i = 0; i <= BLS_VIEW_SHADOW; ++i) assert(bls_debug_view(i) == i);
+    assert(BLS_VIEW_TERRAIN == 7);
+    for (int i = 0; i <= BLS_VIEW_TERRAIN; ++i) assert(bls_debug_view(i) == i);
     assert(bls_debug_view(-1) == 0);
-    assert(bls_debug_view(7) == 0);
+    assert(bls_debug_view(8) == 0);
+}
+
+/* The terrain model byte: 66/255 is terrain; 65/255, 67/255 and 0 are not. */
+static void test_terrain_model(void) {
+    assert(bls_terrain_model(66.0f / 255.0f) == 1);
+    assert(bls_terrain_model(65.0f / 255.0f) == 0);
+    assert(bls_terrain_model(67.0f / 255.0f) == 0);
+    assert(bls_terrain_model(0.0f) == 0);
+}
+
+/* The sky words 0x590..0x59C need a bank 3 of at least 0x5A0 bytes. */
+static void test_terrain_bank3_readable(void) {
+    assert(bls_terrain_bank3_readable(0x5A0u) == 1);
+    assert(bls_terrain_bank3_readable(0x59Cu) == 0);
+    assert(bls_terrain_bank3_readable(0u) == 0);
+}
+
+/* The clear line: the first logs (no before), the same address and words do not, another word or address does. */
+static void test_diag4_clear_changed(void) {
+    BlsDiag4Clear a = {0x1234u, {1u, 2u, 3u, 4u}};
+    assert(bls_diag4_clear_changed(NULL, &a) == 1);
+    assert(bls_diag4_clear_changed(&a, &a) == 0);
+    BlsDiag4Clear b = a;
+    b.value[2] = 9u;
+    assert(bls_diag4_clear_changed(&a, &b) == 1);
+    b = a;
+    b.target = 0x5678u;
+    assert(bls_diag4_clear_changed(&a, &b) == 1);
 }
 
 /* frag 10.5 at scale 2 (reciprocal 0.5) is guest pixel 5: bit off floor((5+0.5)*1)=5, own floor(5*2+fmod(10.5,2))=10,
@@ -251,6 +280,284 @@ static void test_diff_fault_logs(void) {
     assert(bls_diff_fault_logs(33u) == BLS_DIFF_FAULT_NONE);
 }
 
+/* The diag2 caps are 256, 512 and 256: cap - 1 writes a line, cap writes the one limit line, cap + 1 writes none. */
+static void test_diag2_cap(void) {
+    assert(BLS_DIAG2_MAX_MAT == 256u);
+    assert(BLS_DIAG2_MAX_LIT == 512u);
+    assert(BLS_DIAG2_MAX_S3 == 256u);
+    assert(bls_diag2_mat_cap(BLS_DIAG2_MAX_MAT - 1u) == BLS_DIAG2_LOG_LINE);
+    assert(bls_diag2_mat_cap(BLS_DIAG2_MAX_MAT) == BLS_DIAG2_LOG_LIMIT);
+    assert(bls_diag2_mat_cap(BLS_DIAG2_MAX_MAT + 1u) == BLS_DIAG2_LOG_NONE);
+    assert(bls_diag2_lit_cap(BLS_DIAG2_MAX_LIT - 1u) == BLS_DIAG2_LOG_LINE);
+    assert(bls_diag2_lit_cap(BLS_DIAG2_MAX_LIT) == BLS_DIAG2_LOG_LIMIT);
+    assert(bls_diag2_lit_cap(BLS_DIAG2_MAX_LIT + 1u) == BLS_DIAG2_LOG_NONE);
+    assert(bls_diag2_s3_cap(BLS_DIAG2_MAX_S3 - 1u) == BLS_DIAG2_LOG_LINE);
+    assert(bls_diag2_s3_cap(BLS_DIAG2_MAX_S3) == BLS_DIAG2_LOG_LIMIT);
+    assert(bls_diag2_s3_cap(BLS_DIAG2_MAX_S3 + 1u) == BLS_DIAG2_LOG_NONE);
+}
+
+/* The seen array finds a triple only when all three values are equal, not when only the hash is equal. */
+static void test_diag2_mat_found(void) {
+    const BlsDiag2Mat seen[2] = {{UINT64_C(0x0123456789abcdef), 0x0000002Au, 0x0000BEEFu},
+                                 {UINT64_C(0xfedcba9876543210), 0x00000011u, 0x00000022u}};
+    BlsDiag2Mat t = seen[0];
+    assert(bls_diag2_mat_found(seen, 2, &t) == 1);
+    t.w54 = 0x0000BEF0u;
+    assert(bls_diag2_mat_found(seen, 2, &t) == 0);
+    t = seen[0];
+    t.fs = BLS_LIT_HASH;
+    assert(bls_diag2_mat_found(seen, 2, &t) == 0);
+    assert(bls_diag2_mat_found(NULL, 2, &t) == 0);
+    assert(bls_diag2_mat_found(seen, 2, NULL) == 0);
+}
+
+/* The lit set compares all ten values: a word, an image identity or a readability bit changed is a change. */
+static void test_diag2_lit_changed(void) {
+    BlsDiag2Lit a;
+    memset(&a, 0, sizeof a);
+    a.word[0] = 0x3F800000u;
+    a.word[1] = 0x40000000u;
+    a.word[2] = 0x40400000u;
+    a.word[3] = 0x40800000u;
+    a.word[4] = 0x40A00000u;
+    a.word[5] = 0x40C00000u;
+    a.word[6] = 0x40E00000u;
+    a.word[7] = 0x3E800000u;
+    a.img34 = UINT64_C(0x0000000012345678);
+    a.img08 = UINT64_C(0x000000009abcdef0);
+    a.have = 0x3FFu;
+    BlsDiag2Lit b = a;
+    assert(bls_diag2_lit_changed(&a, &b) == 0);
+    b.word[3] ^= 1u;
+    assert(bls_diag2_lit_changed(&a, &b) == 1);
+    b = a;
+    b.img08 += 1u;
+    assert(bls_diag2_lit_changed(&a, &b) == 1);
+    b = a;
+    b.have &= ~1u;
+    assert(bls_diag2_lit_changed(&a, &b) == 1);
+    assert(bls_diag2_lit_changed(NULL, &a) == 1);
+}
+
+/* Decision 2: the exact material line; a missing word is "-"; 16 bytes are too small and give 0. */
+static void test_diag2_format_mat(void) {
+    const BlsDiag2Mat t = {UINT64_C(0x0123456789abcdef), 0x0000002Au, 0x0000BEEFu};
+    char out[BLS_DIAG2_LINE_MAX];
+    const char* want = "bls: diag2 mat frame=5 fs=0123456789abcdef w50=0000002a w54=0000beef\n";
+    const int n = bls_diag2_format_mat(out, sizeof out, 5u, &t, 3u);
+    assert(n == (int)strlen(want));
+    assert(strcmp(out, want) == 0);
+    const char* want_one = "bls: diag2 mat frame=5 fs=0123456789abcdef w50=0000002a w54=-\n";
+    assert(bls_diag2_format_mat(out, sizeof out, 5u, &t, 1u) == (int)strlen(want_one));
+    assert(strcmp(out, want_one) == 0);
+    char small[16];
+    assert(bls_diag2_format_mat(small, sizeof small, 5u, &t, 3u) == 0);
+    assert(small[sizeof small - 1] == '\0');
+    assert(strlen(small) == sizeof small - 1);
+}
+
+/* Decision 3: the exact lit line in the order w950..w968, w3e0, img34, img08; a missing word is "-"; 16 bytes are too
+   small and give 0. */
+static void test_diag2_format_lit(void) {
+    BlsDiag2Lit lit;
+    memset(&lit, 0, sizeof lit);
+    lit.word[0] = 0x3F800000u;
+    lit.word[1] = 0x40000000u;
+    lit.word[2] = 0x40400000u;
+    lit.word[3] = 0x40800000u;
+    lit.word[4] = 0x40A00000u;
+    lit.word[5] = 0x40C00000u;
+    lit.word[6] = 0x40E00000u;
+    lit.word[7] = 0x3E800000u;
+    lit.img34 = UINT64_C(0x0000000012345678);
+    lit.img08 = UINT64_C(0x000000009abcdef0);
+    lit.have = 0x3FFu;
+    char out[BLS_DIAG2_LINE_MAX];
+    const char* want = "bls: diag2 lit frame=7 w950=3f800000 w954=40000000 w958=40400000 w95c=40800000 "
+                       "w960=40a00000 w964=40c00000 w968=40e00000 w3e0=3e800000 img34=0000000012345678 "
+                       "img08=000000009abcdef0\n";
+    const int n = bls_diag2_format_lit(out, sizeof out, 7u, &lit);
+    assert(n == (int)strlen(want));
+    assert(strcmp(out, want) == 0);
+    lit.have &= ~1u;
+    const char* want_one = "bls: diag2 lit frame=7 w950=- w954=40000000 w958=40400000 w95c=40800000 "
+                           "w960=40a00000 w964=40c00000 w968=40e00000 w3e0=3e800000 img34=0000000012345678 "
+                           "img08=000000009abcdef0\n";
+    assert(bls_diag2_format_lit(out, sizeof out, 7u, &lit) == (int)strlen(want_one));
+    assert(strcmp(out, want_one) == 0);
+    char small[16];
+    assert(bls_diag2_format_lit(small, sizeof small, 7u, &lit) == 0);
+    assert(small[sizeof small - 1] == '\0');
+    assert(strlen(small) == sizeof small - 1);
+}
+
+/* Decision 4: the exact slot-3 line; a pair that is equal has same=1, a missing draw prints 0 and same=0, "-" is the
+   unreadable field, and 16 bytes are too small and give 0. */
+static void test_diag2_format_s3(void) {
+    BlsDiag2S3 pair = {UINT64_C(0x1111111122222222), UINT64_C(0x1111111122222222), 1, 1, 1};
+    char out[BLS_DIAG2_LINE_MAX];
+    const char* want = "bls: diag2 s3 frame=9 sky=1111111122222222 lit=1111111122222222 same=1\n";
+    const int n = bls_diag2_format_s3(out, sizeof out, 9u, &pair);
+    assert(n == (int)strlen(want));
+    assert(strcmp(out, want) == 0);
+    BlsDiag2S3 miss = {0, 0, 1, 1, 0};
+    const char* want_miss = "bls: diag2 s3 frame=9 sky=0000000000000000 lit=0000000000000000 same=0\n";
+    assert(bls_diag2_format_s3(out, sizeof out, 9u, &miss) == (int)strlen(want_miss));
+    assert(strcmp(out, want_miss) == 0);
+    BlsDiag2S3 one = {UINT64_C(0x1111111122222222), 0, 1, 0, 0};
+    const char* want_one = "bls: diag2 s3 frame=9 sky=1111111122222222 lit=- same=0\n";
+    assert(bls_diag2_format_s3(out, sizeof out, 9u, &one) == (int)strlen(want_one));
+    assert(strcmp(out, want_one) == 0);
+    char small[16];
+    assert(bls_diag2_format_s3(small, sizeof small, 9u, &pair) == 0);
+    assert(small[sizeof small - 1] == '\0');
+    assert(strlen(small) == sizeof small - 1);
+}
+
+/* The lit word offsets: 0..6 are +0x950..+0x968 with a stride of 4, and 7 is +0x3E0. */
+static void test_diag2_lit_off(void) {
+    assert(bls_diag2_lit_off(0u) == 0x950u);
+    assert(bls_diag2_lit_off(1u) == 0x954u);
+    assert(bls_diag2_lit_off(6u) == 0x968u);
+    assert(bls_diag2_lit_off(7u) == 0x3E0u);
+}
+
+/* The diag3 word count is 94 from 0x4A0 to 0x614 inclusive. */
+static void test_diag3_word_count(void) {
+    assert(BLS_DIAG3_FIRST == 0x4A0u);
+    assert(BLS_DIAG3_LAST == 0x614u);
+    assert(BLS_DIAG3_WORDS == 94u);
+    assert(bls_diag3_word_count(BLS_DIAG3_FIRST, BLS_DIAG3_LAST) == 94u);
+}
+
+/* The diag3 compare: all equal; one word at 0x590; two words with the first reported; a word not readable in one array
+   is not counted in nread or ndiff. */
+static void test_diag3_compare(void) {
+    uint32_t sky[BLS_DIAG3_WORDS];
+    uint32_t lit[BLS_DIAG3_WORDS];
+    BlsDiag3Mask sky_read = {~UINT64_C(0), (UINT64_C(1) << (BLS_DIAG3_WORDS - 64u)) - 1u};
+    BlsDiag3Mask lit_read = sky_read;
+    for (uint32_t i = 0; i < BLS_DIAG3_WORDS; ++i) sky[i] = lit[i] = 0x3F800000u + i;
+    BlsDiag3Compare c;
+    bls_diag3_compare(sky, lit, &sky_read, &lit_read, &c);
+    assert(c.nread == 94u);
+    assert(c.ndiff == 0u);
+    assert(c.off0 == -1);
+    lit[60] ^= 1u;
+    bls_diag3_compare(sky, lit, &sky_read, &lit_read, &c);
+    assert(c.nread == 94u);
+    assert(c.ndiff == 1u);
+    assert(c.off0 == 0x590);
+    lit[61] ^= 1u;
+    lit[62] ^= 1u;
+    bls_diag3_compare(sky, lit, &sky_read, &lit_read, &c);
+    assert(c.nread == 94u);
+    assert(c.ndiff == 3u);
+    assert(c.off0 == 0x590);
+    lit[60] ^= 1u;
+    bls_diag3_compare(sky, lit, &sky_read, &lit_read, &c);
+    assert(c.nread == 94u);
+    assert(c.ndiff == 2u);
+    assert(c.off0 == 0x594);
+    sky_read = lit_read;
+    sky_read.lo &= ~(UINT64_C(1) << 62u);
+    lit[62] ^= 1u;
+    bls_diag3_compare(sky, lit, &sky_read, &lit_read, &c);
+    assert(c.nread == 93u);
+    assert(c.ndiff == 1u);
+    assert(c.off0 == 0x594);
+    bls_diag3_compare(NULL, lit, &sky_read, &lit_read, &c);
+    assert(c.nread == 0u && c.ndiff == 0u && c.off0 == -1);
+}
+
+/* The diag3 tuple test: equal tuples, one changed colour word, and a changed missing flag. */
+static void test_diag3_line_changed(void) {
+    BlsDiag3Line a;
+    memset(&a, 0, sizeof a);
+    a.nread = 94u;
+    a.ndiff = 1u;
+    a.off0 = 0x590;
+    a.sky[0] = 0x3F800000u;
+    a.sky_have = 0xFu;
+    a.lit_have = 0xFu;
+    BlsDiag3Line b = a;
+    assert(bls_diag3_line_changed(&a, &b) == 0);
+    b.lit[3] ^= 1u;
+    assert(bls_diag3_line_changed(&a, &b) == 1);
+    b = a;
+    b.missing = BLS_DIAG3_MISSING_LIT;
+    assert(bls_diag3_line_changed(&a, &b) == 1);
+    b = a;
+    b.sky_have &= (uint8_t)~(1u << 2);
+    assert(bls_diag3_line_changed(&a, &b) == 1);
+    assert(bls_diag3_line_changed(NULL, &a) == 1);
+}
+
+/* The diag3 cap is 512: cap - 1 writes a line, cap writes the one limit line, cap + 1 writes none. */
+static void test_diag3_cap(void) {
+    assert(BLS_DIAG3_MAX_LINES == 512u);
+    assert(bls_diag3_cap(BLS_DIAG3_MAX_LINES - 1u) == BLS_DIAG2_LOG_LINE);
+    assert(bls_diag3_cap(BLS_DIAG3_MAX_LINES) == BLS_DIAG2_LOG_LIMIT);
+    assert(bls_diag3_cap(BLS_DIAG3_MAX_LINES + 1u) == BLS_DIAG2_LOG_NONE);
+}
+
+/* The exact diag3 compare line in the order s590..s59c, l590..l59c; a missing colour word is "-"; off0 none is "-";
+   16 bytes are too small and give 0. */
+static void test_diag3_format_line(void) {
+    BlsDiag3Line line;
+    memset(&line, 0, sizeof line);
+    line.nread = 94u;
+    line.ndiff = 1u;
+    line.off0 = 0x590;
+    line.sky[0] = 0x3F800000u;
+    line.sky[1] = 0x40000000u;
+    line.sky[2] = 0x40400000u;
+    line.sky[3] = 0x40800000u;
+    line.lit[0] = 0x3F800000u;
+    line.lit[1] = 0x40000000u;
+    line.lit[2] = 0x40400000u;
+    line.lit[3] = 0x40C00000u;
+    line.sky_have = 0xFu;
+    line.lit_have = 0xFu;
+    char out[BLS_DIAG3_LINE_MAX];
+    const char* want = "bls: diag3 frame=5 nread=94 ndiff=1 off0=590 s590=3f800000 s594=40000000 "
+                       "s598=40400000 s59c=40800000 l590=3f800000 l594=40000000 l598=40400000 l59c=40c00000\n";
+    const int n = bls_diag3_format_line(out, sizeof out, 5u, &line);
+    assert(n == (int)strlen(want));
+    assert(strcmp(out, want) == 0);
+    line.lit_have &= (uint8_t)~(1u << 3);
+    const char* want_one = "bls: diag3 frame=5 nread=94 ndiff=1 off0=590 s590=3f800000 s594=40000000 "
+                           "s598=40400000 s59c=40800000 l590=3f800000 l594=40000000 l598=40400000 l59c=-\n";
+    assert(bls_diag3_format_line(out, sizeof out, 5u, &line) == (int)strlen(want_one));
+    assert(strcmp(out, want_one) == 0);
+    line.ndiff = 0u;
+    line.off0 = -1;
+    const char* want_off = "bls: diag3 frame=5 nread=94 ndiff=0 off0=- s590=3f800000 s594=40000000 "
+                           "s598=40400000 s59c=40800000 l590=3f800000 l594=40000000 l598=40400000 l59c=-\n";
+    assert(bls_diag3_format_line(out, sizeof out, 5u, &line) == (int)strlen(want_off));
+    assert(strcmp(out, want_off) == 0);
+    char small[16];
+    assert(bls_diag3_format_line(small, sizeof small, 5u, &line) == 0);
+    assert(small[sizeof small - 1] == '\0');
+    assert(strlen(small) == sizeof small - 1);
+}
+
+/* The exact diag3 missing line for each missing draw; 16 bytes are too small and give 0. */
+static void test_diag3_format_missing(void) {
+    char out[BLS_DIAG3_LINE_MAX];
+    const char* want_sky = "bls: diag3 frame=9 missing=sky\n";
+    const int n = bls_diag3_format_missing(out, sizeof out, 9u, BLS_DIAG3_MISSING_SKY);
+    assert(n == (int)strlen(want_sky));
+    assert(strcmp(out, want_sky) == 0);
+    const char* want_lit = "bls: diag3 frame=9 missing=lit\n";
+    assert(bls_diag3_format_missing(out, sizeof out, 9u, BLS_DIAG3_MISSING_LIT) == (int)strlen(want_lit));
+    assert(strcmp(out, want_lit) == 0);
+    char small[16];
+    assert(bls_diag3_format_missing(small, sizeof small, 9u, BLS_DIAG3_MISSING_SKY) == 0);
+    assert(small[sizeof small - 1] == '\0');
+    assert(strlen(small) == sizeof small - 1);
+}
+
 int main(void) {
     test_slots();
     test_iface();
@@ -258,6 +565,9 @@ int main(void) {
     test_material();
     test_palette();
     test_debug_view();
+    test_terrain_model();
+    test_terrain_bank3_readable();
+    test_diag4_clear_changed();
     test_fetch_pixel();
     test_diff_mode();
     test_diff_measures();
@@ -268,6 +578,19 @@ int main(void) {
     test_diff_is_fault();
     test_diff_format_fault();
     test_diff_fault_logs();
+    test_diag2_cap();
+    test_diag2_mat_found();
+    test_diag2_lit_changed();
+    test_diag2_format_mat();
+    test_diag2_format_lit();
+    test_diag2_format_s3();
+    test_diag2_lit_off();
+    test_diag3_word_count();
+    test_diag3_compare();
+    test_diag3_line_changed();
+    test_diag3_cap();
+    test_diag3_format_line();
+    test_diag3_format_missing();
     puts("bls_math: ok");
     return 0;
 }
