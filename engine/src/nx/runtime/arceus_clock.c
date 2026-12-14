@@ -4179,6 +4179,161 @@ static void cloud_shadow_init(int may_defer) {
     __atomic_store_n(&g_disp[(owner - g_code_lo) / 4], cloud_shadow_update, __ATOMIC_RELEASE);
     LOG("arceus-shadow: cloud shadow distance multiplier wraps the writer at main+%x\n", CLOUD_SHADOW_WRITER);
 }
+/* The cascade writer (main+29C42FC) copies the scene's reach and split fractions into p+0x6F4 and p+0x704 on every
+   call. Both rows scale those copies after the call, once per write; the next call writes the raw scene values again.
+   The depth-pass builder reads the same two keys through the getters, so their outputs for the builder's own calls
+   scale the same way. Both readers must see the same scaled values, or the lit pass samples the wrong cascade. */
+#define CASCADE_WRITER 0x29c42fcu
+/* The getters sit at absolute 0xAA27400 and 0xAA2756C; main loads at 0x8005000, so these are module-relative. */
+#define CASCADE_REACH_GETTER 0x2a22400u
+#define CASCADE_SPLITS_GETTER 0x2a2256cu
+#define CASCADE_REACH_KEY 0xd780927e607fc640ull
+#define CASCADE_SPLITS_KEY 0x357152db8e0fe284ull
+/* Both getters begin ldp x8,x9,[x0,#0xa0]; add x8,x9,x8 (0x8b080128) -> add x8,x8,x9 (0x8b090108), the same sum,
+   selects an independent JIT body. The spans are the compiled function lengths from the disassembly. */
+#define CASCADE_GETTER_HEAD 0xa94a2408u
+#define CASCADE_GETTER_REWRITE 0x4u
+#define CASCADE_GETTER_ADD_X9X8 0x8b080128u
+#define CASCADE_GETTER_ADD_X8X9 0x8b090108u
+#define CASCADE_REACH_GETTER_SIZE 0x16cu
+#define CASCADE_SPLITS_GETTER_SIZE 0x164u
+/* The guest return addresses of the builder's calls at abs 0xAA0E5C0 and 0xAA0E628. */
+#define CASCADE_REACH_CALLER 0x2a095c4u
+#define CASCADE_SPLITS_CALLER 0x2a0962cu
+static GuestFn cascade_writer_original;
+static GuestFn cascade_reach_original;
+static GuestFn cascade_splits_original;
+static int cascade_shadow_settled;
+static u64 cascade_reach_caller;
+static u64 cascade_splits_caller;
+static void cascade_writer_update(CPU* c, u64 entry) {
+    const u64 object = c->x[0];
+    cascade_writer_original(c, entry);
+    if (!object || !readable(object + 0x58, 8)) return;
+    const u64 scene = gr64(object + 0x58);
+    if (!scene || !writable(scene + 0x6f4, 4) || !writable(scene + 0x704, 12)) return;
+    float distance, sharp;
+    __atomic_load((const float*)&g_settings.shadow_draw_distance, &distance, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.sharp_shadow_range, &sharp, __ATOMIC_RELAXED);
+    float reach;
+    if (arceus_shadow_scale_reach(guest_float(scene + 0x6f4), distance, &reach))
+        guest_float_write(scene + 0x6f4, reach);
+    const float splits[ARCEUS_SHADOW_SPLIT_COUNT] = {guest_float(scene + 0x704), guest_float(scene + 0x708),
+                                                     guest_float(scene + 0x70c)};
+    float scaled[ARCEUS_SHADOW_SPLIT_COUNT];
+    if (arceus_shadow_scale_splits(splits, distance, sharp, scaled))
+        for (unsigned i = 0; i < ARCEUS_SHADOW_SPLIT_COUNT; ++i) guest_float_write(scene + 0x704 + 4 * i, scaled[i]);
+}
+static void cascade_reach_update(CPU* c, u64 entry) {
+    const u64 key = c->x[2], output = c->x[3], caller = c->x[30];
+    cascade_reach_original(c, entry);
+    if (!cascade_reach_caller || caller != cascade_reach_caller) return;
+    if (!c->x[0]) return;
+    if (!key || !readable(key, 8) || gr64(key) != CASCADE_REACH_KEY) return;
+    if (!output || !writable(output, 4)) return;
+    float multiplier;
+    __atomic_load((const float*)&g_settings.shadow_draw_distance, &multiplier, __ATOMIC_RELAXED);
+    float reach;
+    if (!arceus_shadow_scale_reach(guest_float(output), multiplier, &reach)) return;
+    guest_float_write(output, reach);
+}
+static void cascade_splits_update(CPU* c, u64 entry) {
+    const u64 key = c->x[2], output = c->x[3], caller = c->x[30];
+    cascade_splits_original(c, entry);
+    if (!cascade_splits_caller || caller != cascade_splits_caller) return;
+    if (!c->x[0]) return;
+    if (!key || !readable(key, 8) || gr64(key) != CASCADE_SPLITS_KEY) return;
+    if (!output || !writable(output, 12)) return;
+    float distance, sharp;
+    __atomic_load((const float*)&g_settings.shadow_draw_distance, &distance, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.sharp_shadow_range, &sharp, __ATOMIC_RELAXED);
+    const float splits[ARCEUS_SHADOW_SPLIT_COUNT] = {guest_float(output), guest_float(output + 4),
+                                                     guest_float(output + 8)};
+    float scaled[ARCEUS_SHADOW_SPLIT_COUNT];
+    if (!arceus_shadow_scale_splits(splits, distance, sharp, scaled)) return;
+    for (unsigned i = 0; i < ARCEUS_SHADOW_SPLIT_COUNT; ++i) guest_float_write(output + 4 * i, scaled[i]);
+}
+/* One install for the writer and both getters, all or none. AOT code reaches the getters through direct BL calls,
+   so each getter gets one equivalent instruction so that its AOT entry reads stale and every call goes to the
+   wrapper. The saved original is then a fresh JIT body of the rewritten code. */
+static void cascade_shadow_init(void) {
+    if (cascade_shadow_settled) return;
+    cascade_shadow_settled = 1;
+    const SnxModInfo* mod = find_arceus_main();
+    if (!mod) {
+        WARN("arceus-shadow: refused the cascade wrappers: no main module\n");
+        return;
+    }
+    const u64 writer = mod->base + CASCADE_WRITER, reach = mod->base + CASCADE_REACH_GETTER;
+    const u64 splits = mod->base + CASCADE_SPLITS_GETTER;
+    if (!g_disp) {
+        WARN("arceus-shadow: refused the cascade wrappers: no dispatch slot\n");
+        return;
+    }
+    if (writer < g_code_lo || writer >= g_code_hi || !readable(writer, 4)) {
+        WARN("arceus-shadow: refused the cascade wrappers: no dispatch slot at main+%x\n", CASCADE_WRITER);
+        return;
+    }
+    if (reach < g_code_lo || reach >= g_code_hi || !readable(reach, 4)) {
+        WARN("arceus-shadow: refused the cascade wrappers: no dispatch slot at main+%x\n", CASCADE_REACH_GETTER);
+        return;
+    }
+    if (splits < g_code_lo || splits >= g_code_hi || !readable(splits, 4)) {
+        WARN("arceus-shadow: refused the cascade wrappers: no dispatch slot at main+%x\n", CASCADE_SPLITS_GETTER);
+        return;
+    }
+    GuestFn writer_original = __atomic_load_n(&g_disp[(writer - g_code_lo) / 4], __ATOMIC_ACQUIRE);
+    if (!writer_original) writer_original = jit_wait(writer);
+    if (!writer_original) {
+        WARN("arceus-shadow: refused the cascade wrappers: compile failed at main+%x\n", CASCADE_WRITER);
+        return;
+    }
+    if (!g_mod || !g_mod->nfns || !g_mod->fn_lo || !g_mod->fn_len || !g_mod->stale || !g_mod->entry_fn) {
+        WARN("arceus-shadow: refused the getter wrappers: no AOT function table\n");
+        return;
+    }
+    if (!covers_exactly(reach, CASCADE_REACH_GETTER_SIZE) || !readable(reach, CASCADE_REACH_GETTER_SIZE) ||
+        gr32(reach) != CASCADE_GETTER_HEAD || gr32(reach + CASCADE_GETTER_REWRITE) != CASCADE_GETTER_ADD_X9X8) {
+        WARN("arceus-shadow: refused the getter wrappers: reach guard at main+%x\n", CASCADE_REACH_GETTER);
+        return;
+    }
+    if (!covers_exactly(splits, CASCADE_SPLITS_GETTER_SIZE) || !readable(splits, CASCADE_SPLITS_GETTER_SIZE) ||
+        gr32(splits) != CASCADE_GETTER_HEAD || gr32(splits + CASCADE_GETTER_REWRITE) != CASCADE_GETTER_ADD_X9X8) {
+        WARN("arceus-shadow: refused the getter wrappers: splits guard at main+%x\n", CASCADE_SPLITS_GETTER);
+        return;
+    }
+    /* ADD X8,X9,X8 -> ADD X8,X8,X9: the same sum, so the fresh JIT body computes the original. */
+    gw32(reach + CASCADE_GETTER_REWRITE, CASCADE_GETTER_ADD_X8X9);
+    jit_code_changed(reach, CASCADE_REACH_GETTER_SIZE);
+    GuestFn reach_original = jit_wait(reach);
+    if (!reach_original) {
+        gw32(reach + CASCADE_GETTER_REWRITE, CASCADE_GETTER_ADD_X9X8);
+        jit_code_changed(reach, CASCADE_REACH_GETTER_SIZE);
+        WARN("arceus-shadow: refused the getter wrappers: recompile failed at main+%x\n", CASCADE_REACH_GETTER);
+        return;
+    }
+    gw32(splits + CASCADE_GETTER_REWRITE, CASCADE_GETTER_ADD_X8X9);
+    jit_code_changed(splits, CASCADE_SPLITS_GETTER_SIZE);
+    GuestFn splits_original = jit_wait(splits);
+    if (!splits_original) {
+        gw32(splits + CASCADE_GETTER_REWRITE, CASCADE_GETTER_ADD_X9X8);
+        jit_code_changed(splits, CASCADE_SPLITS_GETTER_SIZE);
+        gw32(reach + CASCADE_GETTER_REWRITE, CASCADE_GETTER_ADD_X9X8);
+        jit_code_changed(reach, CASCADE_REACH_GETTER_SIZE);
+        WARN("arceus-shadow: refused the getter wrappers: recompile failed at main+%x\n", CASCADE_SPLITS_GETTER);
+        return;
+    }
+    cascade_reach_caller = mod->base + CASCADE_REACH_CALLER;
+    cascade_splits_caller = mod->base + CASCADE_SPLITS_CALLER;
+    cascade_writer_original = writer_original;
+    cascade_reach_original = reach_original;
+    cascade_splits_original = splits_original;
+    __atomic_store_n(&g_disp[(writer - g_code_lo) / 4], cascade_writer_update, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_disp[(reach - g_code_lo) / 4], cascade_reach_update, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_disp[(splits - g_code_lo) / 4], cascade_splits_update, __ATOMIC_RELEASE);
+    LOG("arceus-shadow: cascade distance and near split wrap the writer at main+%x and the getters at +%x/+%x\n",
+        CASCADE_WRITER, CASCADE_REACH_GETTER, CASCADE_SPLITS_GETTER);
+}
 static void script_tick_init(void) {
     static const GuestFn wrappers[SCRIPT_TICK_CLASSES][2] = {
         {script_tick_pre_0, script_tick_post_0}, {script_tick_pre_1, script_tick_post_1},
@@ -6343,6 +6498,7 @@ void arceus_clock_post_jit(void) {
     /* ahead of the master's return: presence without the layer, or the line saying it is off (DISCORD-30) */
     if (!timing_enabled || !clocks_installed) discord_layer_off();
     cloud_shadow_init(1); /* waits for cloud_fix_init when the timing layer installs it */
+    cascade_shadow_init(); /* the cascade rows, outside the timing layer */
     if (!arceus_switch_enabled("SNX_ARCEUS_TIMING_FIXES", 1)) return;
     event_probe_init(); /* read-only, before the return below so that 30 FPS has it too */
     demo_probe_init(arceus_probe_base());

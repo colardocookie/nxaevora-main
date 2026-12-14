@@ -200,6 +200,18 @@ setting Cloud shadow distance
     float 0.5 8.0
     default 1.0
     help Multiplies the camera distance over which the cloud shadows fade in. 1.0 is the original game.
+setting Shadow draw distance
+    key shadow_draw_distance
+    group Shadows
+    float 0.5 4.0
+    default 1.0
+    help Multiplies how far the sun shadows reach; the sharp shadows near the camera keep their size.
+setting Sharp shadow range
+    key sharp_shadow_range
+    group Shadows
+    float 0.25 2.0
+    default 1.0
+    help Multiplies the distance up to which the shadows near the camera use the sharp shadow map.
 setting Better lighting
     key better_lighting
     group Lighting
