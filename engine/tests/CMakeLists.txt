@@ -718,6 +718,13 @@ snx_test_target(snx-test-bls-math 11)
 target_link_libraries(snx-test-bls-math PRIVATE m)
 add_test(NAME bls_math COMMAND snx-test-bls-math)
 
+# The rule of the cloud shadow distance multiplier (src/nx/runtime/arceus_shadow.h): the two ramp floats scaled by
+# the row, and every refused multiplier or ramp left unchanged.
+add_executable(snx-test-arceus-shadow arceus_shadow.c)
+snx_test_target(snx-test-arceus-shadow 11)
+target_link_libraries(snx-test-arceus-shadow PRIVATE m)
+add_test(NAME arceus_shadow COMMAND snx-test-arceus-shadow)
+
 # The rules of the screen-space radial sun shafts (src/nx/gpu/vk/vfog_shaft_math.h): the direction to the sun, its
 # screen position, the two fades, the source mask, the weight sum and the composite.
 add_executable(snx-test-vfog-shaft-math vfog_shaft_math.c)

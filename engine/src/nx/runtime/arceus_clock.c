@@ -6,6 +6,7 @@
 #include "nx/runtime/arceus_step.h"
 #include "nx/runtime/arceus_camera.h"
 #include "nx/runtime/arceus_scene_scale.h"
+#include "nx/runtime/arceus_shadow.h"
 #include "nx/runtime/arceus_graphics.h"
 #include "nx/runtime/guest_jit.h"
 #include "nx/runtime/discord_presence.h"
@@ -4128,6 +4129,56 @@ static void cloud_fix_init(void) {
     LOG("arceus-cloud: EXPERIMENT: sky cloud layers +614/+64C/+650 use min(1/30, elapsed), cell=%llx\n",
         (unsigned long long)frame_step_address);
 }
+/* The cloud shadow writer (main+29BFDAC) copies the scene's ramp start and end into the sky block on every call.
+   The distance row scales both after that call, and the game writes the raw values again next time, so the scale is
+   applied once per write and never accumulates. */
+#define CLOUD_SHADOW_WRITER 0x29bfdacu
+static GuestFn cloud_shadow_original;
+static int cloud_shadow_settled; /* the one install attempt ran: success, or a failure with its line */
+static void cloud_shadow_update(CPU* c, u64 entry) {
+    const u64 object = c->x[0];
+    cloud_shadow_original(c, entry);
+    if (!object || !readable(object + 0x58, 8)) return;
+    const u64 scene = gr64(object + 0x58);
+    if (!scene || !writable(scene + 0x654, 8)) return;
+    float multiplier;
+    __atomic_load((const float*)&g_settings.cloud_shadow_distance, &multiplier, __ATOMIC_RELAXED);
+    float start, end;
+    if (!arceus_shadow_scale(guest_float(scene + 0x654), guest_float(scene + 0x658), multiplier, &start, &end))
+        return;
+    guest_float_write(scene + 0x654, start);
+    guest_float_write(scene + 0x658, end);
+}
+/* 1 when arceus_clock_post_jit will reach cloud_fix_init, which can put its wrapper in the writer's slot. */
+static int cloud_fix_planned(void) {
+    return arceus_switch_enabled("SNX_ARCEUS_TIMING_FIXES", 1) && timing_enabled && clocks_installed &&
+           cloud_fix_value() != 0;
+}
+/* may_defer is 1 from before the timing gates: wait for cloud_fix_init and wrap its slot. It is 0 from just after
+   cloud_fix_init, which installs now. The wrapper calls the slot's host wrapper when it is cloud_phase_update. */
+static void cloud_shadow_init(int may_defer) {
+    if (cloud_shadow_settled || (may_defer && cloud_fix_planned())) return;
+    cloud_shadow_settled = 1;
+    const SnxModInfo* mod = find_arceus_main();
+    if (!mod) {
+        WARN("arceus-shadow: refused the writer at main+%x: no main module\n", CLOUD_SHADOW_WRITER);
+        return;
+    }
+    const u64 owner = mod->base + CLOUD_SHADOW_WRITER;
+    if (!g_disp || owner < g_code_lo || owner >= g_code_hi || !readable(owner, 4)) {
+        WARN("arceus-shadow: refused the writer at main+%x: no dispatch slot\n", CLOUD_SHADOW_WRITER);
+        return;
+    }
+    GuestFn callee = __atomic_load_n(&g_disp[(owner - g_code_lo) / 4], __ATOMIC_ACQUIRE);
+    if (callee != cloud_phase_update) callee = jit_wait(owner);
+    if (!callee) {
+        WARN("arceus-shadow: refused the writer at main+%x: compile failed\n", CLOUD_SHADOW_WRITER);
+        return;
+    }
+    cloud_shadow_original = callee;
+    __atomic_store_n(&g_disp[(owner - g_code_lo) / 4], cloud_shadow_update, __ATOMIC_RELEASE);
+    LOG("arceus-shadow: cloud shadow distance multiplier wraps the writer at main+%x\n", CLOUD_SHADOW_WRITER);
+}
 static void script_tick_init(void) {
     static const GuestFn wrappers[SCRIPT_TICK_CLASSES][2] = {
         {script_tick_pre_0, script_tick_post_0}, {script_tick_pre_1, script_tick_post_1},
@@ -6291,6 +6342,7 @@ void arceus_clock_post_jit(void) {
     scene_scale_init(); /* after the governor's patch above, at every rate, outside the timing layer */
     /* ahead of the master's return: presence without the layer, or the line saying it is off (DISCORD-30) */
     if (!timing_enabled || !clocks_installed) discord_layer_off();
+    cloud_shadow_init(1); /* waits for cloud_fix_init when the timing layer installs it */
     if (!arceus_switch_enabled("SNX_ARCEUS_TIMING_FIXES", 1)) return;
     event_probe_init(); /* read-only, before the return below so that 30 FPS has it too */
     demo_probe_init(arceus_probe_base());
@@ -6319,6 +6371,7 @@ void arceus_clock_post_jit(void) {
     battle_sequence_fix_init();
     map_cursor_fix_init();
     cloud_fix_init();
+    cloud_shadow_init(0);
     fade_fix_init();
     climb_step_init();
     wall_jump_fix_init();

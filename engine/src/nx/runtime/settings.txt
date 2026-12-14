@@ -194,6 +194,12 @@ setting Color temperature
     float -1.0 1.0
     default 0.3
     help The colour balance: -1 cooler with more blue, 0 the game's own, 1 warmer with more red. The default is 0.3. It covers the whole picture, after the game's own colour grade.
+setting Cloud shadow distance
+    key cloud_shadow_distance
+    group Shadows
+    float 0.5 8.0
+    default 1.0
+    help Multiplies the camera distance over which the cloud shadows fade in. 1.0 is the original game.
 setting Better lighting
     key better_lighting
     group Lighting
