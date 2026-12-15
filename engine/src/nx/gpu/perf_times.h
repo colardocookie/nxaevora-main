@@ -87,11 +87,48 @@ typedef struct {
     uint64_t sum, max, count;
 } PerfTime;
 /* PERF-DRAW (issue #246), log only, with SNX_ARCEUS_PERF_DRAW=1: the six steps of one render_draw and the whole
-   draw, each its ns and the draws that entered it. The GPU thread's only. */
+   draw, each its ns and the draws that entered it. The GPU thread's only. Level 2 (PERF_DRAW_SUBS) adds the 25
+   parts between and inside the steps. */
+#define PERF_DRAW_SUBS 2
 enum { PD_KEPT, PD_FRAG, PD_BUFS, PD_XFB, PD_PIPE, PD_RECORD, PD_STEPS };
 typedef struct {
     uint64_t ns, draws;
 } PerfDrawStep;
+/* the 25 parts of render_draw, in the order of the draw, with PDS_PARTS as the count and PDS_NONE for none open */
+enum {
+    PDS_NONE = -1,
+    PDS_HEAD_ENTRY,
+    PDS_HEAD_CHECK,
+    PDS_HEAD_SUBMIT,
+    PDS_HEAD_REST,
+    PDS_GAP_HEAD,
+    PDS_GAP_HOOKS,
+    PDS_GAP_TGT,
+    PDS_GAP_CPERF,
+    PDS_GAP_TDRAW,
+    PDS_GAP_CHECK,
+    PDS_GAP_KEY,
+    PDS_BUFS_VTX,
+    PDS_BUFS_PREF,
+    PDS_BUFS_STOR,
+    PDS_BUFS_SETVS,
+    PDS_BUFS_SETFS,
+    PDS_BUFS_IDX,
+    PDS_GAP_XFBPRE,
+    PDS_GAP_PKEY,
+    PDS_GAP_KEEP,
+    PDS_GAP_PASS,
+    PDS_GAP_XEND,
+    PDS_GAP_OBJECT,
+    PDS_GAP_DONE,
+    PDS_TAIL_EXIT,
+    PDS_PARTS
+};
+/* the part open and its start: one clock read closes a part and opens the next */
+typedef struct {
+    int part;
+    uint64_t t0;
+} PerfDrawSubOpen;
 /* where a graphics submission came from (PERF-12, research 21:46): set by the caller just before vk_submit */
 enum {
     SW_OTHER = 0,
@@ -159,6 +196,7 @@ typedef struct {
     /* PERF-DRAW: the GPU thread's, written only when g_perf_draw is set */
     PerfDrawStep draw_step[PD_STEPS]; /* the six steps */
     PerfDrawStep draw_all;
+    PerfDrawStep draw_sub[PDS_PARTS]; /* the 25 parts, at level 2 */
     uint64_t draw_packets, draw_packet_bytes;              /* rec_push packets and bytes during a draw */
     uint64_t tex_hit, tex_miss, view_hit, view_miss;       /* tex_resolve and the view cache */
     uint64_t sampler_hit, sampler_miss;                    /* vk_sampler */
@@ -171,8 +209,9 @@ extern int g_perf_times;
 /* SNX_ARCEUS_PERF_PROBES=1 with PERF_TIMES (PERF-29 and the index bound's counts): the perf-p29 line and what it
    counts, which costs in the code it times. 0 unless both are set */
 extern int g_perf_probes;
-/* SNX_ARCEUS_PERF_DRAW=1 with PERF_TIMES (issue #246): the perf-draw line and the step timers in render_draw.
-   0 unless both are set; a frame's counts are written by the GPU thread alone. */
+/* SNX_ARCEUS_PERF_DRAW=1 or 2 with PERF_TIMES (issue #246): the perf-draw line and the step timers in render_draw;
+   2 adds the 25 sub-timers and the perf-draw-sub line. 0 unless both are set; a frame's counts are written by the
+   GPU thread alone. */
 #ifdef SNX_TEST_PERF_DRAW_STUBS
 static int g_perf_draw;
 extern int g_perf_draw_active;
@@ -266,6 +305,10 @@ void perf_rel_interval(PerfTimes* p, int state, uint64_t start, uint64_t end, ui
 size_t perf_times_line(PerfTimes* p, uint32_t frames, char* out, size_t size);
 /* PERF-DRAW's line: the same window, and starts the next one */
 size_t perf_draw_line(PerfTimes* p, uint32_t frames, char* out, size_t size);
+/* closes the open part (PDS_NONE only closes) and opens next at now */
+void perf_draw_sub_mark(PerfTimes* p, PerfDrawSubOpen* o, int next, uint64_t now);
+/* PERF-DRAW level 2's line: the same window, and starts the next one */
+size_t perf_draw_sub_line(PerfTimes* p, uint32_t frames, char* out, size_t size);
 
 /* PERF-16 (research 23:05): the buffer copies by call site, the passes they ended by the pass's first target, and
    what the draws on a target did with an earlier draw's result. The GPU thread's: the hooks (vk/render.c) count
@@ -601,6 +644,20 @@ void perf_caps_landed(PerfCaps* c, int release, const uint64_t ns[PCL_STEPS], co
 void perf_caps_hold(PerfCaps* c, uint64_t compute, uint64_t graphics, uint64_t releases);
 /* PERF-27's line, after perf-landed: the window's counts a frame, which it starts again */
 size_t perf_caps_line(PerfCaps* c, uint32_t frames, char* out, size_t size);
+/* PERF-DRAW level 2 (issue #246): write_changed split into its five parts: [0] the release thread, [1] elsewhere.
+   The times and counts are atomic. write_changed can nest through vk_rt_before_write: the time of the inner call is
+   then also in rt of the outer call. This is accepted. */
+enum { PWC_COMPARE, PWC_RT, PWC_PTR, PWC_LAND, PWC_MARK, PWC_PARTS };
+typedef struct {
+    uint64_t ns[2][PWC_PARTS];                /* atomic: the parts' ns */
+    uint64_t results[2], same[2], bytes[2];   /* atomic: calls with size, ended at the first memcmp, their bytes */
+} PerfWriteSub;
+extern PerfWriteSub g_perf_write_sub;
+/* one write_changed call of size bytes: its parts' ns (PWC_*), same 1 when the first memcmp found no change */
+void perf_write_sub_add(PerfWriteSub* c, int release, const uint64_t ns[PWC_PARTS], uint64_t results, uint64_t same,
+                        uint64_t bytes);
+/* the line, for frames presents: the parts' ms a frame and us a result, then starts the next window */
+size_t perf_write_sub_line(PerfWriteSub* c, uint32_t frames, char* out, size_t size);
 /* PERF-29 (research 01:36), log only, with SNX_ARCEUS_PERF_PROBES=1: vk_hash's and vk_hash_copy's callers by return
    address (the first PERF_HASH_SITES, the rest together), the replay's draws timed by step on one in
    PERF_REPLAY_SAMPLE, and the release thread's releases by kind */
