@@ -19,6 +19,7 @@ int g_perf_sample;
 int g_perf_compare;
 int g_patch_hash;
 PerfCaps g_perf_caps;
+PerfWriteSub g_perf_write_sub;
 PerfP29 g_perf_p29;
 PerfMem g_perf_mem;
 PerfWaits g_perf_waits;
@@ -1045,6 +1046,33 @@ size_t perf_draw_line(PerfTimes* p, uint32_t frames, char* out, size_t size) {
     return at < size ? at : size - 1;
 }
 
+void perf_draw_sub_mark(PerfTimes* p, PerfDrawSubOpen* o, int next, uint64_t now) {
+    if (o->part != PDS_NONE) {
+        p->draw_sub[o->part].ns += now - o->t0;
+        p->draw_sub[o->part].draws++;
+    }
+    o->part = next;
+    o->t0 = now;
+}
+
+/* PERF-DRAW level 2: the 25 parts (ms a frame and us a draw), and starts the next window. */
+size_t perf_draw_sub_line(PerfTimes* p, uint32_t frames, char* out, size_t size) {
+    static const char* const parts[PDS_PARTS] = {
+        "head_entry", "head_check", "head_submit", "head_rest",  "gap_head",   "gap_hooks",  "gap_tgt",
+        "gap_cperf",  "gap_tdraw",  "gap_check",   "gap_key",    "bufs_vtx",   "bufs_pref",  "bufs_stor",
+        "bufs_setvs", "bufs_setfs", "bufs_idx",    "gap_xfbpre", "gap_pkey",   "gap_keep",   "gap_pass",
+        "gap_xend",   "gap_object", "gap_done",    "tail_exit"};
+    if (!size) return 0;
+    const double f = frames ? frames : 1;
+    size_t at = putf(out, size, 0, "perf-draw-sub: frames=%u", frames ? frames : 1);
+    for (int i = 0; i < PDS_PARTS; i++) {
+        const double us = p->draw_sub[i].draws ? (double)p->draw_sub[i].ns / p->draw_sub[i].draws / 1e3 : 0.0;
+        at = putf(out, size, at, " %s=%.3f/%.1f", parts[i], (double)p->draw_sub[i].ns / f / 1e6, us);
+    }
+    memset(p->draw_sub, 0, sizeof p->draw_sub);
+    return at < size ? at : size - 1;
+}
+
 static uint64_t own_score(const PerfCopyTarget* g) {
     uint64_t s = 0;
     for (int k = 0; k < PO_N; k++) s += g->own[k];
@@ -1639,5 +1667,33 @@ size_t perf_caps_line(PerfCaps* c, uint32_t frames, char* out, size_t size) {
     for (int i = 0; i < PCH_N; i++) at = putf(out, size, at, i ? "/%.3f" : "%.3f", take64(&c->hold_ns[i]) / f / 1e6);
     at = putf(out, size, at, " holds=%.1f", take64(&c->holds) / f);
     memset(c->count, 0, sizeof c->count);
+    return at < size ? at : size - 1;
+}
+void perf_write_sub_add(PerfWriteSub* c, int release, const uint64_t ns[PWC_PARTS], uint64_t results, uint64_t same,
+                        uint64_t bytes) {
+    const int k = release ? 0 : 1;
+    for (int i = 0; i < PWC_PARTS; i++) __atomic_fetch_add(&c->ns[k][i], ns[i], __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c->results[k], results, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c->same[k], same, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c->bytes[k], bytes, __ATOMIC_RELAXED);
+}
+size_t perf_write_sub_line(PerfWriteSub* c, uint32_t frames, char* out, size_t size) {
+    static const char* const where[2] = {"release", "elsewhere"};
+    static const char* const parts[PWC_PARTS] = {"compare", "rt", "ptr", "land", "mark"};
+    if (!size) return 0;
+    const double f = frames ? frames : 1;
+    size_t at = putf(out, size, 0, "perf-write-sub: frames=%u", frames ? frames : 1);
+    for (int k = 0; k < 2; k++) {
+        uint64_t ns[PWC_PARTS];
+        for (int i = 0; i < PWC_PARTS; i++) ns[i] = take64(&c->ns[k][i]);
+        const uint64_t results = take64(&c->results[k]), same = take64(&c->same[k]), bytes = take64(&c->bytes[k]);
+        const uint64_t other = results - same;
+        at = putf(out, size, at, " %s=%.1f same=%.1f KB=%.1f", where[k], results / f, same / f, bytes / f / 1024);
+        for (int i = 0; i < PWC_PARTS; i++) {
+            const uint64_t n = i == PWC_COMPARE ? results : other;
+            at = putf(out, size, at, " %s=%.3f/%.2f", parts[i], (double)ns[i] / f / 1e6,
+                      n ? (double)ns[i] / n / 1e3 : 0.0);
+        }
+    }
     return at < size ? at : size - 1;
 }

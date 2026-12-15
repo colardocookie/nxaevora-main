@@ -1412,6 +1412,118 @@ static void test_draw_line_zero(void) {
     CHECK(strstr(line, "perf-draw: frames=1 "));
 }
 
+/* PERF-DRAW level 2's parts: a mark closes the open part and opens the next one, and a close at the end adds no sum */
+static void test_draw_sub_mark(void) {
+    static PerfTimes p;
+    memset(&p, 0, sizeof p);
+    PerfDrawSubOpen o = {PDS_NONE, 0};
+    perf_draw_sub_mark(&p, &o, PDS_GAP_HEAD, 100);
+    CHECK(o.part == PDS_GAP_HEAD && o.t0 == 100);
+    perf_draw_sub_mark(&p, &o, PDS_GAP_HOOKS, 350);
+    CHECK(p.draw_sub[PDS_GAP_HEAD].ns == 250 && p.draw_sub[PDS_GAP_HEAD].draws == 1);
+    perf_draw_sub_mark(&p, &o, PDS_NONE, 400);
+    CHECK(p.draw_sub[PDS_GAP_HOOKS].ns == 50 && p.draw_sub[PDS_GAP_HOOKS].draws == 1);
+    CHECK(o.part == PDS_NONE && o.t0 == 400);
+    for (int i = 0; i < PDS_PARTS; i++)
+        if (i != PDS_GAP_HEAD && i != PDS_GAP_HOOKS) CHECK(p.draw_sub[i].ns == 0 && p.draw_sub[i].draws == 0);
+    perf_draw_sub_mark(&p, &o, PDS_NONE, 900); /* a second close changes no sum */
+    CHECK(p.draw_sub[PDS_GAP_HEAD].ns == 250 && p.draw_sub[PDS_GAP_HEAD].draws == 1);
+    CHECK(p.draw_sub[PDS_GAP_HOOKS].ns == 50 && p.draw_sub[PDS_GAP_HOOKS].draws == 1);
+    CHECK(o.part == PDS_NONE);
+}
+
+/* a retried draw opens the same part twice: its times add and it counts 2 draws */
+static void test_draw_sub_mark_retry(void) {
+    static PerfTimes p;
+    memset(&p, 0, sizeof p);
+    PerfDrawSubOpen o = {PDS_NONE, 0};
+    perf_draw_sub_mark(&p, &o, PDS_BUFS_VTX, 100);
+    perf_draw_sub_mark(&p, &o, PDS_BUFS_VTX, 160);
+    perf_draw_sub_mark(&p, &o, PDS_NONE, 230);
+    CHECK(p.draw_sub[PDS_BUFS_VTX].ns == 130 && p.draw_sub[PDS_BUFS_VTX].draws == 2);
+}
+
+/* PERF-DRAW level 2's line: each part's ms a frame and us a draw, in table order, and then the reset of draw_sub */
+static void test_draw_sub_line(void) {
+    static PerfTimes p;
+    char line[4096];
+    memset(&p, 0, sizeof p);
+    /* 2 frames: part i has draws = i + 1 and ns = (i + 1) * (i + 2) * 250000, so ms a frame = (i + 1) * (i + 2) * 0.125
+       and us a draw = (i + 2) * 250.0 */
+    for (int i = 0; i < PDS_PARTS; i++) {
+        p.draw_sub[i].ns = (uint64_t)(i + 1) * (uint64_t)(i + 2) * 250000u;
+        p.draw_sub[i].draws = (uint64_t)(i + 1);
+    }
+    p.draw_step[PD_KEPT].ns = 1234;
+    p.draw_step[PD_KEPT].draws = 56;
+    p.draw_all.ns = 7890;
+    p.draw_all.draws = 12;
+    perf_draw_sub_line(&p, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-draw-sub: frames=2 head_entry=0.250/500.0 head_check=0.750/750.0"
+                       " head_submit=1.500/1000.0 head_rest=2.500/1250.0 gap_head=3.750/1500.0"
+                       " gap_hooks=5.250/1750.0 gap_tgt=7.000/2000.0 gap_cperf=9.000/2250.0"
+                       " gap_tdraw=11.250/2500.0 gap_check=13.750/2750.0 gap_key=16.500/3000.0"
+                       " bufs_vtx=19.500/3250.0 bufs_pref=22.750/3500.0 bufs_stor=26.250/3750.0"
+                       " bufs_setvs=30.000/4000.0 bufs_setfs=34.000/4250.0 bufs_idx=38.250/4500.0"
+                       " gap_xfbpre=42.750/4750.0 gap_pkey=47.500/5000.0 gap_keep=52.500/5250.0"
+                       " gap_pass=57.750/5500.0 gap_xend=63.250/5750.0 gap_object=69.000/6000.0"
+                       " gap_done=75.000/6250.0 tail_exit=81.250/6500.0") == 0);
+    CHECK(p.draw_step[PD_KEPT].ns == 1234 && p.draw_step[PD_KEPT].draws == 56);
+    CHECK(p.draw_all.ns == 7890 && p.draw_all.draws == 12);
+    perf_draw_sub_line(&p, 2, line, sizeof line); /* the next window starts empty */
+    CHECK(strcmp(line, "perf-draw-sub: frames=2 head_entry=0.000/0.0 head_check=0.000/0.0"
+                       " head_submit=0.000/0.0 head_rest=0.000/0.0 gap_head=0.000/0.0 gap_hooks=0.000/0.0"
+                       " gap_tgt=0.000/0.0 gap_cperf=0.000/0.0 gap_tdraw=0.000/0.0 gap_check=0.000/0.0"
+                       " gap_key=0.000/0.0 bufs_vtx=0.000/0.0 bufs_pref=0.000/0.0 bufs_stor=0.000/0.0"
+                       " bufs_setvs=0.000/0.0 bufs_setfs=0.000/0.0 bufs_idx=0.000/0.0"
+                       " gap_xfbpre=0.000/0.0 gap_pkey=0.000/0.0 gap_keep=0.000/0.0 gap_pass=0.000/0.0"
+                       " gap_xend=0.000/0.0 gap_object=0.000/0.0 gap_done=0.000/0.0"
+                       " tail_exit=0.000/0.0") == 0);
+    CHECK(p.draw_step[PD_KEPT].ns == 1234 && p.draw_step[PD_KEPT].draws == 56);
+    CHECK(p.draw_all.ns == 7890 && p.draw_all.draws == 12);
+}
+
+/* no draws: no division by zero, every part prints 0; frames 0 reads as 1, size 0 returns 0 */
+static void test_draw_sub_line_zero(void) {
+    static PerfTimes p;
+    char line[4096];
+    memset(&p, 0, sizeof p);
+    perf_draw_sub_line(&p, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-draw-sub: frames=2 head_entry=0.000/0.0 head_check=0.000/0.0"
+                       " head_submit=0.000/0.0 head_rest=0.000/0.0 gap_head=0.000/0.0 gap_hooks=0.000/0.0"
+                       " gap_tgt=0.000/0.0 gap_cperf=0.000/0.0 gap_tdraw=0.000/0.0 gap_check=0.000/0.0"
+                       " gap_key=0.000/0.0 bufs_vtx=0.000/0.0 bufs_pref=0.000/0.0 bufs_stor=0.000/0.0"
+                       " bufs_setvs=0.000/0.0 bufs_setfs=0.000/0.0 bufs_idx=0.000/0.0"
+                       " gap_xfbpre=0.000/0.0 gap_pkey=0.000/0.0 gap_keep=0.000/0.0 gap_pass=0.000/0.0"
+                       " gap_xend=0.000/0.0 gap_object=0.000/0.0 gap_done=0.000/0.0"
+                       " tail_exit=0.000/0.0") == 0);
+    CHECK(perf_draw_sub_line(&p, 1, line, 0) == 0);
+    perf_draw_sub_line(&p, 0, line, sizeof line);
+    CHECK(strstr(line, "perf-draw-sub: frames=1 head_entry=0.000/0.0 "));
+}
+
+/* PERF-DRAW level 2: write_changed's five parts by thread, ms a frame and us a result, then the window's reset */
+static void test_write_sub_line(void) {
+    static PerfWriteSub c;
+    char line[1024];
+    memset(&c, 0, sizeof c);
+    const uint64_t release_ns[PWC_PARTS] = {2000000, 3600000, 4800000, 6000000, 7200000};
+    const uint64_t elsewhere_ns[PWC_PARTS] = {600000, 1200000, 1800000, 2400000, 3000000};
+    perf_write_sub_add(&c, 1, release_ns, 10, 4, 20480);
+    perf_write_sub_add(&c, 0, elsewhere_ns, 6, 2, 12288);
+    perf_write_sub_line(&c, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-write-sub: frames=2 release=5.0 same=2.0 KB=10.0 compare=1.000/200.00"
+                       " rt=1.800/600.00 ptr=2.400/800.00 land=3.000/1000.00 mark=3.600/1200.00"
+                       " elsewhere=3.0 same=1.0 KB=6.0 compare=0.300/100.00 rt=0.600/300.00"
+                       " ptr=0.900/450.00 land=1.200/600.00 mark=1.500/750.00") == 0);
+    perf_write_sub_line(&c, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-write-sub: frames=2 release=0.0 same=0.0 KB=0.0 compare=0.000/0.00"
+                       " rt=0.000/0.00 ptr=0.000/0.00 land=0.000/0.00 mark=0.000/0.00"
+                       " elsewhere=0.0 same=0.0 KB=0.0 compare=0.000/0.00 rt=0.000/0.00"
+                       " ptr=0.000/0.00 land=0.000/0.00 mark=0.000/0.00") == 0);
+    CHECK(perf_write_sub_line(&c, 1, line, 0) == 0);
+}
+
 /* PC_END_XFB is the count of PE_XFB: perf_times_line prints it at its own place, the other end counts unchanged */
 static void test_end_xfb(void) {
     static PerfTimes p;
@@ -1440,6 +1552,11 @@ int main(void) {
     test_small_buffers();
     test_draw_line();
     test_draw_line_zero();
+    test_draw_sub_mark();
+    test_draw_sub_mark_retry();
+    test_draw_sub_line();
+    test_draw_sub_line_zero();
+    test_write_sub_line();
     test_end_xfb();
     test_copies();
     test_copies_full();

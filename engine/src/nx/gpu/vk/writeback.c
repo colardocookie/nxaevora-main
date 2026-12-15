@@ -7,6 +7,7 @@
 #include "nx/gpu/gpu.h"
 #include "nx/memory/mem.h"
 #include "nx/runtime/platform/log.h"
+#include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/landing.h"
@@ -49,9 +50,28 @@ static int write_changed(u64 addr, const u8* res, const u8* org, u32 size, Landi
        can't fault on one the GPU holds. Only cur below reads guest memory, after vk_rt_before_write */
     if (!size) return 1;
     if (in_guest(res, size) || in_guest(org, size)) fatal("vulkan: a storage result compared in guest memory");
-    if (!memcmp(res, org, size)) return 1; /* nothing written: no guest read, allocation or flush */
+    const int perf = g_perf_draw >= PERF_DRAW_SUBS; /* PERF-DRAW level 2: the five parts of issue #246 */
+    uint64_t ns[PWC_PARTS] = {0}, t0 = 0;
+    if (perf) t0 = plat_ns();
+    if (!memcmp(res, org, size)) { /* nothing written: no guest read, allocation or flush */
+        if (perf) {
+            ns[PWC_COMPARE] = plat_ns() - t0;
+            perf_write_sub_add(&g_perf_write_sub, g_perf_release_thread, ns, 1, 1, size);
+        }
+        return 1;
+    }
+    if (perf) {
+        const uint64_t now = plat_ns();
+        ns[PWC_COMPARE] = now - t0;
+        t0 = now;
+    }
     vk_result_begin();
     vk_rt_before_write(addr, size);
+    if (perf) {
+        const uint64_t now = plat_ns();
+        ns[PWC_RT] = now - t0;
+        t0 = now;
+    }
     u8* dst = gmem_ptr(addr, size);
     u8* tmp = NULL;
     const u8* cur = dst;
@@ -62,6 +82,11 @@ static int write_changed(u64 addr, const u8* res, const u8* org, u32 size, Landi
         if (!tmp) fatal("Out of memory landing a shader storage buffer");
         gmem_read(addr, tmp, size);
         cur = tmp;
+    }
+    if (perf) {
+        const uint64_t now = plat_ns();
+        ns[PWC_PTR] = now - t0;
+        t0 = now;
     }
     if (g_perf_landing) { /* SNX_ARCEUS_PERF_LANDING=3: the same bytes, a 64-byte masked store a step */
         LandingDst d = {addr, res, dst};
@@ -105,8 +130,17 @@ static int write_changed(u64 addr, const u8* res, const u8* org, u32 size, Landi
     }
     free(tmp);
     if (written && g_perf_times) perf_count(&g_perf, PC_WC_BYTES, written);
+    if (perf) {
+        const uint64_t now = plat_ns();
+        ns[PWC_LAND] = now - t0;
+        t0 = now;
+    }
     if (changed) gpu_mem_written_shader(addr, size); /* other GPU virtual addresses can alias these guest pages */
     vk_result_end();
+    if (perf) {
+        ns[PWC_MARK] = plat_ns() - t0;
+        perf_write_sub_add(&g_perf_write_sub, g_perf_release_thread, ns, 1, 0, size);
+    }
     return found;
 }
 void vk_write_changed(u64 addr, const u8* res, const u8* org, u32 size) {

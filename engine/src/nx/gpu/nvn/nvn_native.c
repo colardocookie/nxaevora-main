@@ -7033,6 +7033,12 @@ static void perf_line(void) {
         perf_draw_line(&g_perf, PERF_TIMES_WINDOW, line, sizeof line);
         LOG("%s\n", line);
     }
+    if (g_perf_draw >= PERF_DRAW_SUBS) { /* issue #246: level 2's parts, the same window, and its own reset */
+        perf_draw_sub_line(&g_perf, PERF_TIMES_WINDOW, line, sizeof line);
+        LOG("%s\n", line);
+        perf_write_sub_line(&g_perf_write_sub, PERF_TIMES_WINDOW, line, sizeof line);
+        LOG("%s\n", line);
+    }
     perf_inplace_line(&g_perf_cp, PERF_TIMES_WINDOW, line, PERF_COPIES_LINE); /* the same window, before its reset */
     LOG("%s\n", line);
     perf_writable_line(&g_perf_cp, PERF_TIMES_WINDOW, line, PERF_COPIES_LINE);
