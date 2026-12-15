@@ -204,6 +204,13 @@ constexpr const char* kMousePageName = "Mouse";
 constexpr const char* kControllersPageName = "Controllers";
 constexpr const char* kRestartSupporting = "Saved. Applies after a restart.";
 constexpr const char* kTextOnlySupporting = "Edit it in the .ini file";
+constexpr const char* kShadowQualityKey = "shadow_quality";
+constexpr const char* kShadowDistanceKey = "shadow_draw_distance";
+constexpr const char* kSharpRangeKey = "sharp_shadow_range";
+constexpr const char* kShadowResolutionKey = "shadow_map_resolution";
+constexpr const char* kShadowsGroup = "Shadows";
+constexpr const char* kShadowPresetSupporting =
+    "Sets the draw distance, the sharp range and the map resolution together. The resolution applies at the next start.";
 constexpr double kPresetEpsilon = 1e-6;
 
 // The row limits and right part sizes of the settings pages. The widths are
@@ -789,6 +796,68 @@ void DrawSettingRow(const ImguiSettingRow& row) {
     ImGui::EndDisabled();
 }
 
+const ImguiSettingRow* FindSettingRow(const ImguiSettingRow* rows, int count, const char* key) {
+    for (int i = 0; i < count; ++i)
+        if (rows[i].key != nullptr && std::strcmp(rows[i].key, key) == 0) return &rows[i];
+    return nullptr;
+}
+
+void DrawShadowPresetRow(const ImguiSettingRow& distance, const ImguiSettingRow& sharp_range,
+                         const ImguiSettingRow& resolution) {
+    const int index = menu_shadow_preset_index(distance.fvalue, sharp_range.fvalue, resolution.ivalue);
+    const int preset_count = menu_shadow_preset_count();
+    const char* items[kMenuComboMax];
+    int count = preset_count < kMenuComboMax ? preset_count : kMenuComboMax;
+    for (int i = 0; i < count; ++i) {
+        const char* name = nullptr;
+        float value = 0.0f;
+        float range = 0.0f;
+        int choice = 0;
+        if (!menu_shadow_preset_get(i, &name, &value, &range, &choice)) break;
+        items[i] = name;
+    }
+    const int custom_index = count;
+    if (index < 0) {
+        if (count >= kMenuComboMax) return;
+        items[count] = "Custom";
+        ++count;
+    }
+    const int shown = index < 0 ? custom_index : index;
+    const bool locked = ((distance.flags | sharp_range.flags | resolution.flags) & IMGUI_SETTING_LOCKED) != 0;
+    const bool restart = (resolution.flags & IMGUI_SETTING_STARTUP) != 0;
+    const char* supporting = (resolution.flags & IMGUI_SETTING_RESTART) != 0 ? kRestartSupporting
+                                                                             : kShadowPresetSupporting;
+    const md3::Theme& theme = md3::CurrentTheme();
+    const float s = theme.scale;
+    char id[96];
+    std::snprintf(id, sizeof id, "##setting_%s", kShadowQualityKey);
+    ImGui::BeginDisabled(locked);
+    md3::RowBegin(id, "Shadow quality", supporting, restart, kRightWidthComboPx * s,
+                  md3::kDropdownHeightPx * s);
+    ImGui::PushID(kShadowQualityKey);
+    int chosen = shown;
+    if (md3::Combo("##value", &chosen, items, count) && chosen != shown && chosen < preset_count) {
+        const char* name = nullptr;
+        float new_distance = 0.0f;
+        float new_sharp_range = 0.0f;
+        int new_resolution = 0;
+        if (menu_shadow_preset_get(chosen, &name, &new_distance, &new_sharp_range, &new_resolution)) {
+            char distance_text[16];
+            char sharp_range_text[16];
+            char resolution_text[16];
+            std::snprintf(distance_text, sizeof distance_text, "%.6g", static_cast<double>(new_distance));
+            std::snprintf(sharp_range_text, sizeof sharp_range_text, "%.6g", static_cast<double>(new_sharp_range));
+            std::snprintf(resolution_text, sizeof resolution_text, "%d", new_resolution);
+            imgui_settings_set(kShadowDistanceKey, distance_text);
+            imgui_settings_set(kSharpRangeKey, sharp_range_text);
+            imgui_settings_set(kShadowResolutionKey, resolution_text);
+        }
+    }
+    ImGui::PopID();
+    md3::RowEnd();
+    ImGui::EndDisabled();
+}
+
 // The shown flag of each row: the upscaler rows are hidden unless their anti-aliasing and upscaler values apply.
 void ReadSettingsShown(const ImguiSettingRow* rows, int count, int* shown) {
     const ImguiSettingRow* anti_aliasing = nullptr;
@@ -813,6 +882,13 @@ void DrawSettingsCards(const ImguiSettingRow* rows, const int* shown, int count)
         std::snprintf(id, sizeof id, "##page_card_%d", c);
         md3::CardBegin(id);
         if (rows[begin].group != nullptr) md3::SectionTitle(rows[begin].group);
+        if (rows[begin].group != nullptr && std::strcmp(rows[begin].group, kShadowsGroup) == 0) {
+            const ImguiSettingRow* distance = FindSettingRow(rows, count, kShadowDistanceKey);
+            const ImguiSettingRow* sharp_range = FindSettingRow(rows, count, kSharpRangeKey);
+            const ImguiSettingRow* resolution = FindSettingRow(rows, count, kShadowResolutionKey);
+            if (distance != nullptr && sharp_range != nullptr && resolution != nullptr)
+                DrawShadowPresetRow(*distance, *sharp_range, *resolution);
+        }
         for (int i = begin; i < end; ++i)
             if (shown[i]) DrawSettingRow(rows[i]);
         md3::CardEnd();

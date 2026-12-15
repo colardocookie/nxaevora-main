@@ -14,6 +14,24 @@
 namespace {
 
 constexpr int kSliderMaxSteps = 64;
+constexpr float kShadowFloatTolerance = 0.005f;
+
+struct ShadowPreset {
+    const char* name;
+    float distance;
+    float sharp_range;
+    int resolution;
+};
+
+// The shadow quality presets in menu order: name, draw distance, sharp range and resolution choice.
+constexpr ShadowPreset kShadowPresets[] = {
+    {"Original", 1.0f, 1.0f, 0},
+    {"Medium", 2.0f, 1.0f, 1},
+    {"High", 2.0f, 1.0f, 2},
+    {"Ultra", 3.0f, 1.5f, 2},
+    {"Max", 4.0f, 1.5f, 2},
+};
+constexpr int kShadowPresetCount = static_cast<int>(sizeof kShadowPresets / sizeof kShadowPresets[0]);
 
 // The value of the word wanted in a row's words, from its lo and step: true when the row has it.
 bool WordValue(const ImguiSettingRow* row, const char* wanted, int* value) {
@@ -95,6 +113,31 @@ extern "C" int menu_settings_cards(const ImguiSettingRow* rows, const int* shown
         have_card = true;
     }
     return cards;
+}
+
+extern "C" int menu_shadow_preset_count(void) { return kShadowPresetCount; }
+
+extern "C" int menu_shadow_preset_get(int i, const char** name, float* distance, float* sharp_range,
+                                      int* resolution) {
+    if (i < 0 || i >= kShadowPresetCount || name == nullptr || distance == nullptr || sharp_range == nullptr ||
+        resolution == nullptr)
+        return 0;
+    *name = kShadowPresets[i].name;
+    *distance = kShadowPresets[i].distance;
+    *sharp_range = kShadowPresets[i].sharp_range;
+    *resolution = kShadowPresets[i].resolution;
+    return 1;
+}
+
+extern "C" int menu_shadow_preset_index(float distance, float sharp_range, int resolution) {
+    if (!std::isfinite(distance) || !std::isfinite(sharp_range)) return -1;
+    for (int i = 0; i < kShadowPresetCount; ++i) {
+        if (std::fabs(distance - kShadowPresets[i].distance) >= kShadowFloatTolerance) continue;
+        if (std::fabs(sharp_range - kShadowPresets[i].sharp_range) >= kShadowFloatTolerance) continue;
+        if (resolution != kShadowPresets[i].resolution) continue;
+        return i;
+    }
+    return -1;
 }
 
 extern "C" int menu_combo_item_disabled(int index, const int* disabled, int disabled_count) {
