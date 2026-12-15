@@ -14,6 +14,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4334,6 +4335,222 @@ static void cascade_shadow_init(void) {
     LOG("arceus-shadow: cascade distance and near split wrap the writer at main+%x and the getters at +%x/+%x\n",
         CASCADE_WRITER, CASCADE_REACH_GETTER, CASCADE_SPLITS_GETTER);
 }
+/* The shadow map resolution row scales the cascade size through the pool set-up main+2A8C3E8 and the size getter
+   main+29EEBD0. The pool wrapper enlarges the second size before the callee and restores it after; the size wrapper
+   writes the scaled value only at the shadow manager's call and only with enough free range in that pool. */
+#define SHADOW_MAP_POOL_SETUP 0x2a8c3e8u
+#define SHADOW_MAP_POOL_SETUP_SIZE 0x2d8u
+#define SHADOW_MAP_POOL_SETUP_PATCH 0x34u
+#define SHADOW_MAP_POOL_SETUP_MOV 0xaa0103f3u
+#define SHADOW_MAP_POOL_SETUP_ADD 0x91000033u
+#define SHADOW_MAP_GETTER 0x29eebd0u
+#define SHADOW_MAP_CALLER 0x2a079d8u
+#define SHADOW_MAP_RANGE_METHOD 0x2a8d868u
+#define SHADOW_MAP_POOL_LIST 0x6098u
+#define SHADOW_MAP_POOL_SECOND 0x10u
+#define SHADOW_MAP_POOL_TOTAL 0x158u
+#define SHADOW_MAP_MANAGER_LAYERS 0x3f8u
+#define SHADOW_MAP_MANAGER_SIZE 0x3fcu
+#define SHADOW_MAP_RANGE_SLOT 0x40u
+static GuestFn shadow_map_pool_original;
+static GuestFn shadow_map_size_original;
+static GuestFn shadow_map_range_original;
+static u64 shadow_map_range_address;
+static u64 shadow_map_size_caller;
+static unsigned shadow_map_factor;
+static u64 shadow_map_pool;
+static int shadow_map_pool_ready;
+static int shadow_map_settled;
+static void shadow_map_pool_update(CPU* c, u64 entry) {
+    const u64 device = c->x[0], sizes = c->x[1];
+    const unsigned factor = __atomic_load_n(&shadow_map_factor, __ATOMIC_RELAXED);
+    u64 first = 0, old_second = 0, third = 0, new_second = 0;
+    int patched = 0, restore_failed = 0;
+    if (factor > ARCEUS_SHADOW_MAP_FACTOR_MIN && sizes && readable(sizes, 24) && writable(sizes + 8, 8)) {
+        first = gr64(sizes);
+        old_second = gr64(sizes + 8);
+        third = gr64(sizes + 16);
+        if (arceus_shadow_map_pool_sizes_ok(first, old_second, third)) {
+            new_second = old_second + arceus_shadow_map_extra(factor);
+            gw64(sizes + 8, new_second);
+            patched = 1;
+        }
+    }
+    shadow_map_pool_original(c, entry);
+    if (patched) {
+        if (sizes && writable(sizes + 8, 8)) gw64(sizes + 8, old_second);
+        else restore_failed = 1;
+    }
+    u64 list = 0, pool = 0, total = 0;
+    int found = 0;
+    if (device && readable(device + SHADOW_MAP_POOL_LIST, 8)) {
+        list = gr64(device + SHADOW_MAP_POOL_LIST);
+        if (list && readable(list + SHADOW_MAP_POOL_SECOND, 8)) {
+            pool = gr64(list + SHADOW_MAP_POOL_SECOND);
+            if (pool && readable(pool + SHADOW_MAP_POOL_TOTAL, 8)) {
+                total = gr64(pool + SHADOW_MAP_POOL_TOTAL);
+                found = 1;
+            }
+        }
+    }
+    if (patched && !restore_failed && found && total == new_second) {
+        __atomic_store_n(&shadow_map_pool, pool, __ATOMIC_RELEASE);
+        __atomic_store_n(&shadow_map_pool_ready, 1, __ATOMIC_RELEASE);
+        LOG("arceus-shadow: shadow map pool old total %llu, new total %llu\n",
+            (unsigned long long)old_second, (unsigned long long)total);
+    } else {
+        __atomic_store_n(&shadow_map_pool_ready, 0, __ATOMIC_RELEASE);
+        const u64 expected_second = ARCEUS_SHADOW_POOL_SECOND_SIZE + arceus_shadow_map_extra(factor);
+        WARN("arceus-shadow: shadow map pool not ready: sizes %llx %llx %llx, requested %llx, pool %llx total %llx, "
+             "expected %llx\n",
+             (unsigned long long)first, (unsigned long long)old_second, (unsigned long long)third,
+             (unsigned long long)(patched ? new_second : old_second), (unsigned long long)pool,
+             (unsigned long long)total, (unsigned long long)expected_second);
+    }
+}
+/* Slot 8 at pool vtable +0x40 (main+2A8D868) takes x0 = pool, reads the free tree under the pool lock and returns the
+   largest free range in x0; it writes no pool data. Restore only the guest register bytes before tpidr (x, pc, n, z,
+   cf, vf, v, fpcr, fpsr) because another host thread writes poll, and clear excl_on before and after the call
+   instead of restoring the exclusive monitor. */
+static int shadow_map_largest_free(CPU* c, u64 pool, u64* out) {
+    if (!pool || !readable(pool, 8)) return 0;
+    const u64 vtable = gr64(pool);
+    if (!vtable || !readable(vtable + SHADOW_MAP_RANGE_SLOT, 8)) return 0;
+    const u64 method = gr64(vtable + SHADOW_MAP_RANGE_SLOT);
+    if (!shadow_map_range_original || method != shadow_map_range_address) return 0;
+    u8 saved[offsetof(CPU, tpidr)];
+    const u64 return_address = c->x[30];
+    memcpy(saved, c, sizeof saved);
+    c->x[0] = pool;
+    c->excl_on = 0;
+    shadow_map_range_original(c, method);
+    c->excl_on = 0;
+    const u64 returned_pc = c->pc;
+    if (returned_pc != return_address) {
+        memcpy(c, saved, sizeof saved);
+        WARN_LIMIT(32, "arceus-shadow: largest free range returned pc %llx, expected %llx\n",
+                   (unsigned long long)returned_pc, (unsigned long long)return_address);
+        return 0;
+    }
+    *out = c->x[0];
+    memcpy(c, saved, sizeof saved);
+    return 1;
+}
+static void shadow_map_call_log(u32 size, u32 layers, int have_range, u64 largest_free, const char* result, u32 kept) {
+    char range[24];
+    if (have_range) snprintf(range, sizeof range, "%llu", (unsigned long long)largest_free);
+    else snprintf(range, sizeof range, "unknown");
+    LOG_LIMIT(32, "arceus-shadow: shadow map size call: size=%u layers=%u largest free range=%s result=%s kept=%u\n",
+              size, layers, range, result, kept);
+}
+static void shadow_map_size_update(CPU* c, u64 entry) {
+    const u64 size_address = c->x[2], manager = c->x[20], caller = c->x[30];
+    shadow_map_size_original(c, entry);
+    if (!shadow_map_size_caller || caller != shadow_map_size_caller) return;
+    const unsigned factor = __atomic_load_n(&shadow_map_factor, __ATOMIC_RELAXED);
+    if (!manager || size_address != manager + SHADOW_MAP_MANAGER_SIZE ||
+        !readable(manager + SHADOW_MAP_MANAGER_LAYERS, 8) || !writable(size_address, 4)) {
+        shadow_map_call_log(0, 0, 0, 0, "bad manager or size pointer", 0);
+        return;
+    }
+    const u32 size = gr32(size_address);
+    const u32 layers = gr32(manager + SHADOW_MAP_MANAGER_LAYERS);
+    const int pool_ready = __atomic_load_n(&shadow_map_pool_ready, __ATOMIC_ACQUIRE);
+    u64 largest_free = 0;
+    int have_range = 0;
+    if (pool_ready) {
+        const u64 pool = __atomic_load_n(&shadow_map_pool, __ATOMIC_ACQUIRE);
+        have_range = shadow_map_largest_free(c, pool, &largest_free);
+        if (!have_range) {
+            shadow_map_call_log(size, layers, 0, 0, "range method refused", size);
+            WARN_LIMIT(32, "arceus-shadow: shadow map size call: no largest free range for pool %llx, kept %u\n",
+                       (unsigned long long)pool, size);
+            return;
+        }
+    }
+    const ArceusShadowMapDecision decision = arceus_shadow_map_decide(size, layers, factor, pool_ready != 0,
+                                                                      largest_free);
+    if (decision.size != size) gw32(size_address, decision.size);
+    shadow_map_call_log(size, layers, have_range, largest_free, arceus_shadow_map_reason(decision.reason),
+                        decision.size);
+    if (decision.reason == ARCEUS_SHADOW_MAP_RESULT_NO_ROOM) {
+        const uint64_t need = arceus_shadow_map_need(size * factor, layers);
+        WARN_LIMIT(32, "arceus-shadow: shadow map size call: need %llu bytes, largest free range %llu bytes, kept %u\n",
+                   (unsigned long long)need, (unsigned long long)largest_free, decision.size);
+    }
+}
+/* One install for the pool and size wrappers, all or none; a failed pool recompile restores its instruction. */
+static void shadow_map_init(void) {
+    if (shadow_map_settled) return;
+    shadow_map_settled = 1;
+    const unsigned factor = arceus_shadow_map_factor(g_settings.shadow_map_resolution);
+    if (factor <= ARCEUS_SHADOW_MAP_FACTOR_MIN) return;
+    const SnxModInfo* mod = find_arceus_main();
+    if (!mod) {
+        WARN("arceus-shadow: refused the shadow map resolution: no main module\n");
+        return;
+    }
+    const u64 pool = mod->base + SHADOW_MAP_POOL_SETUP, getter = mod->base + SHADOW_MAP_GETTER;
+    const u64 range_method = mod->base + SHADOW_MAP_RANGE_METHOD;
+    if (!g_disp) {
+        WARN("arceus-shadow: refused the shadow map resolution: no dispatch slot\n");
+        return;
+    }
+    if (pool < g_code_lo || pool >= g_code_hi || !readable(pool, 4)) {
+        WARN("arceus-shadow: refused the shadow map resolution: no dispatch slot at main+%x\n", SHADOW_MAP_POOL_SETUP);
+        return;
+    }
+    if (getter < g_code_lo || getter >= g_code_hi || !readable(getter, 4)) {
+        WARN("arceus-shadow: refused the shadow map resolution: no dispatch slot at main+%x\n", SHADOW_MAP_GETTER);
+        return;
+    }
+    if (range_method < g_code_lo || range_method >= g_code_hi || !readable(range_method, 4)) {
+        WARN("arceus-shadow: refused the shadow map resolution: no range method at main+%x\n", SHADOW_MAP_RANGE_METHOD);
+        return;
+    }
+    if (!g_mod || !g_mod->nfns || !g_mod->fn_lo || !g_mod->fn_len || !g_mod->stale || !g_mod->entry_fn) {
+        WARN("arceus-shadow: refused the shadow map resolution: no AOT function table at main+%x\n",
+             SHADOW_MAP_POOL_SETUP);
+        return;
+    }
+    if (!covers_exactly(pool, SHADOW_MAP_POOL_SETUP_SIZE) || !readable(pool, SHADOW_MAP_POOL_SETUP_SIZE) ||
+        gr32(pool + SHADOW_MAP_POOL_SETUP_PATCH) != SHADOW_MAP_POOL_SETUP_MOV) {
+        WARN("arceus-shadow: refused the shadow map resolution: pool guard at main+%x\n", SHADOW_MAP_POOL_SETUP);
+        return;
+    }
+    GuestFn size_original = __atomic_load_n(&g_disp[(getter - g_code_lo) / 4], __ATOMIC_ACQUIRE);
+    if (!size_original) size_original = jit_wait(getter);
+    if (!size_original) {
+        WARN("arceus-shadow: refused the shadow map resolution: compile failed at main+%x\n", SHADOW_MAP_GETTER);
+        return;
+    }
+    GuestFn range_original = __atomic_load_n(&g_disp[(range_method - g_code_lo) / 4], __ATOMIC_ACQUIRE);
+    if (!range_original) range_original = jit_wait(range_method);
+    if (!range_original) {
+        WARN("arceus-shadow: refused the shadow map resolution: compile failed at main+%x\n", SHADOW_MAP_RANGE_METHOD);
+        return;
+    }
+    gw32(pool + SHADOW_MAP_POOL_SETUP_PATCH, SHADOW_MAP_POOL_SETUP_ADD);
+    jit_code_changed(pool, SHADOW_MAP_POOL_SETUP_SIZE);
+    GuestFn pool_original = jit_wait(pool);
+    if (!pool_original) {
+        gw32(pool + SHADOW_MAP_POOL_SETUP_PATCH, SHADOW_MAP_POOL_SETUP_MOV);
+        jit_code_changed(pool, SHADOW_MAP_POOL_SETUP_SIZE);
+        WARN("arceus-shadow: refused the shadow map resolution: recompile failed at main+%x\n", SHADOW_MAP_POOL_SETUP);
+        return;
+    }
+    __atomic_store_n(&shadow_map_factor, factor, __ATOMIC_RELEASE);
+    shadow_map_size_caller = mod->base + SHADOW_MAP_CALLER;
+    shadow_map_range_address = range_method;
+    shadow_map_range_original = range_original;
+    shadow_map_pool_original = pool_original;
+    shadow_map_size_original = size_original;
+    __atomic_store_n(&shadow_map_pool_ready, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_disp[(pool - g_code_lo) / 4], shadow_map_pool_update, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_disp[(getter - g_code_lo) / 4], shadow_map_size_update, __ATOMIC_RELEASE);
+    LOG("arceus-shadow: shadow map resolution %ux wraps the pool set-up at main+%x and the size getter at main+%x\n",
+        factor, SHADOW_MAP_POOL_SETUP, SHADOW_MAP_GETTER);
+}
 static void script_tick_init(void) {
     static const GuestFn wrappers[SCRIPT_TICK_CLASSES][2] = {
         {script_tick_pre_0, script_tick_post_0}, {script_tick_pre_1, script_tick_post_1},
@@ -6499,6 +6716,7 @@ void arceus_clock_post_jit(void) {
     if (!timing_enabled || !clocks_installed) discord_layer_off();
     cloud_shadow_init(1); /* waits for cloud_fix_init when the timing layer installs it */
     cascade_shadow_init(); /* the cascade rows, outside the timing layer */
+    shadow_map_init(); /* the shadow map resolution row, before the game's code starts */
     if (!arceus_switch_enabled("SNX_ARCEUS_TIMING_FIXES", 1)) return;
     event_probe_init(); /* read-only, before the return below so that 30 FPS has it too */
     demo_probe_init(arceus_probe_base());

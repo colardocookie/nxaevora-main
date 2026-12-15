@@ -212,6 +212,14 @@ setting Sharp shadow range
     float 0.25 2.0
     default 1.0
     help Multiplies the distance up to which the shadows near the camera use the sharp shadow map.
+setting Shadow map resolution
+    key shadow_map_resolution
+    group Shadows
+    int 0 2
+    default 0
+    startup
+    words 1.0x|2.0x|4.0x
+    help The size of the sun shadow map: 1.0x is the console's, higher makes the shadows sharper and needs more video memory. A change applies at the next start.
 setting Better lighting
     key better_lighting
     group Lighting
