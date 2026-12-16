@@ -27,11 +27,11 @@ constexpr float kPaneEmptyIconSize = 48.0f;
 constexpr float kPaneButtonGap = 8.0f;
 constexpr float kPanePictureAspectW = 16.0f;
 constexpr float kPanePictureAspectH = 9.0f;
-constexpr int kPaneButtonMax = 3;
+constexpr int kPaneButtonMax = 4;
 
 constexpr const char* kPaneChildId = "##pane";
 constexpr const char* kButtonIds[kPaneButtonMax] = {"##pane_button_0", "##pane_button_1",
-                                                    "##pane_button_2"};
+                                                    "##pane_button_2", "##pane_button_3"};
 constexpr const char* kRangeName = "Range";
 constexpr const char* kDefaultName = "Default";
 constexpr const char* kLineProbe = "A";
@@ -105,7 +105,7 @@ PaneButtonBlock LayoutButtons(const MenuPaneButton* buttons, int count, float in
         const ImVec2 text_size = md3::TextSize(label, theme.label_large, theme.medium_font);
         float width = text_size.x + 2.0f * md3::kButtonPaddingPx * scale;
         if (width < md3::kButtonMinWidthPx * scale) width = md3::kButtonMinWidthPx * scale;
-        if (x > 0.0f && x + width > inner_w) {
+        if (x > 0.0f && (buttons[i].own_line || x + width > inner_w)) {
             x = 0.0f;
             y += height + gap;
         }

@@ -131,11 +131,42 @@ void CheckCaptures() {
           "a reset stops the capture");
 }
 
+// The Keyboard page's action rule (src/nx/gpu/vk/engine_menu_input.cpp): Bind only while the menu is open,
+// None when the keys are not "None", Default when the row is custom; a null or locked binding has no action.
+void CheckKeyPossible() {
+    ImguiKeybind bind{};
+    bind.button = "A";
+    std::snprintf(bind.keys, sizeof bind.keys, "%s", "F");
+    std::snprintf(bind.defaults, sizeof bind.defaults, "%s", "F");
+    Check(EngineMenuKeyPossible(nullptr, true) == 0u, "no binding has no key action");
+    bind.locked = 1;
+    bind.custom = 1;
+    Check(EngineMenuKeyPossible(&bind, true) == 0u, "a locked binding has no key action");
+    bind.locked = 0;
+    bind.custom = 0;
+    Check(EngineMenuKeyPossible(&bind, true) == 384u, "the default keys have Bind and None");
+    bind.custom = 1;
+    Check(EngineMenuKeyPossible(&bind, true) == 896u, "custom keys have Bind, None and Default");
+    std::snprintf(bind.keys, sizeof bind.keys, "%s", "None");
+    Check(EngineMenuKeyPossible(&bind, true) == 640u, "custom None has Bind and Default");
+    std::snprintf(bind.keys, sizeof bind.keys, "%s", "F");
+    Check(EngineMenuKeyPossible(&bind, false) == 768u, "the closed menu keeps None and Default");
+}
+
 void CheckPadRows() {
     SnxPadMap map{};
     for (int control = 0; control < SNX_PAD_CONTROLS; ++control) map.bit[control] = SNX_PAD_NONE;
     map.bit[SNX_PAD_SOUTH] = SNX_PAD_BUTTONS - 1;
     map.bit[SNX_PAD_EAST] = 0;
+    Check(EngineMenuPadPossible(nullptr, 0, true) == 0u, "no map has no button action");
+    Check(EngineMenuPadPossible(&map, -1, true) == 0u, "a bit below range has no button action");
+    Check(EngineMenuPadPossible(&map, 16, true) == 0u, "a bit above range has no button action");
+    Check(EngineMenuPadPossible(&map, 0, true) == 1152u, "a sent button has Bind and Clear while the menu is open");
+    Check(EngineMenuPadPossible(&map, 0, false) == 1024u, "a sent button has Clear only while the menu is closed");
+    Check(EngineMenuPadPossible(&map, 1, true) == 128u,
+          "a button with no control has Bind only while the menu is open");
+    Check(EngineMenuPadPossible(&map, 1, false) == 0u,
+          "a button with no control has no action while the menu is closed");
     Check(std::strcmp(EngineMenuPadChipText(&map, SNX_PAD_BUTTONS - 1), "A") == 0,
           "a chip names the control that sends the button");
     Check(std::strcmp(EngineMenuPadChipText(&map, 0), "B") == 0, "a chip names the other control");
@@ -709,6 +740,7 @@ int main() {
     CheckTrigger(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767, ImGuiKey_GamepadR2, true, "right trigger down");
 
     CheckCaptures();
+    CheckKeyPossible();
     CheckPadRows();
     CheckPadClearLookup();
     CheckDebugPage();

@@ -71,6 +71,13 @@ ImGuiID RowItemId(ImGuiWindow* window, const MenuRow& row, int index) {
     return window->GetID(index);
 }
 
+bool RowWaits(const MenuRow* rows, int count) {
+    if (rows == nullptr) return false;
+    for (int i = 0; i < count; ++i)
+        if (rows[i].waiting) return true;
+    return false;
+}
+
 ImGuiID FieldIdFor(ImGuiID row_id) {
     if (row_id == 0 || ImGui::GetCurrentContext() == nullptr) return 0;
     ImGui::PushOverrideID(row_id);
@@ -806,6 +813,7 @@ MenuEvent MenuListDraw(MenuSelection& selection, const MenuRow* rows, const Menu
         ClearPopupKeys();
         return event;
     }
+    if (RowWaits(rows, count)) ImGui::NavMoveRequestCancel();
 
     if (g_list.dropdown_row != 0) {
         if (g_list.dropdown_popup == 0 ||

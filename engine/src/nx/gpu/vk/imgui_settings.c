@@ -347,6 +347,7 @@ void imgui_keybind_view(ImguiKeybind v[IMGUI_KEYBIND_COUNT]) {
     for (int i = 0; i < IMGUI_KEYBIND_COUNT; ++i) {
         v[i].button = b[i].button;
         memcpy(v[i].keys, b[i].keys, sizeof v[i].keys);
+        memcpy(v[i].defaults, b[i].defaults, sizeof v[i].defaults);
         v[i].custom = b[i].custom;
         v[i].locked = b[i].locked;
     }

@@ -74,9 +74,10 @@ void imgui_settings_set(const char* key, const char* value);
 enum { IMGUI_KEYBIND_COUNT = 24, IMGUI_KEYBIND_KEYS = 64 };
 typedef struct {
     const char* button;
-    char keys[IMGUI_KEYBIND_KEYS]; /* the keys that send it now, "None" for none */
-    int custom;                    /* the .ini names the button: its keys are not the defaults */
-    int locked;                    /* the command line holds keyboard_map: the bindings do not change */
+    char keys[IMGUI_KEYBIND_KEYS];     /* the keys that send it now, "None" for none */
+    char defaults[IMGUI_KEYBIND_KEYS]; /* the default keys of the button */
+    int custom;                        /* the .ini names the button: its keys are not the defaults */
+    int locked;                        /* the command line holds keyboard_map: the bindings do not change */
 } ImguiKeybind;
 void imgui_keybind_view(ImguiKeybind v[IMGUI_KEYBIND_COUNT]);
 /* key: a name with _ for a space, "None" for no key, NULL for the defaults. A NULL button: the defaults of all */

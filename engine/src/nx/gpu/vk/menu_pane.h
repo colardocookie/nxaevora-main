@@ -24,6 +24,7 @@ struct MenuPaneButton {
     const char* label = nullptr;
     md3::ButtonKind kind = md3::ButtonKind::Text;
     bool enabled = true;
+    bool own_line = false; // starts a new line before this button
 };
 
 // The content of the pane. The strings live until the end of the frame. NULL or "" leaves a part out.
@@ -43,7 +44,7 @@ struct MenuPaneContent {
     const char* notice = nullptr;       // a fact on the row that does not disable it
     const char* note = nullptr;         // the last line: when a change applies, or why it cannot change
     const MenuPaneButton* buttons = nullptr;
-    int button_count = 0;               // at most 3
+    int button_count = 0;               // at most 4
 };
 
 // Draws the pane in box (screen pixels) as a child window of the current window.

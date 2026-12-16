@@ -1157,7 +1157,8 @@ bool NumberField(const char* id, int* value, int lo, int hi, int step) {
         const bool cancel = ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
                             ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
         const bool commit = ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
-                            ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
+                            ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
+                            ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false);
         if (cancel) {
             FieldEditEnd(g_field, false);
         } else if (commit || !item.focused) {

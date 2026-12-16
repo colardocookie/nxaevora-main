@@ -275,6 +275,10 @@ int MenuSelectionResolve(MenuSelection& selection, const MenuRow* rows, int coun
 MenuRowActions MenuActionsOf(const MenuRow& row) {
     MenuRowActions result{};
     if (!row.enabled) return result;
+    if (row.waiting && (row.kind == MenuRowKind::kKeyBinding || row.kind == MenuRowKind::kPadBinding)) {
+        result.button[kMenuButtonA] = MakeAction(MenuAction::kCancel, true);
+        return result;
+    }
 
     switch (row.kind) {
     case MenuRowKind::kSwitch:
@@ -344,6 +348,8 @@ const char* MenuActionLabel(MenuAction action) {
     case MenuAction::kUnbind: return "None";
     case MenuAction::kDefault: return "Default";
     case MenuAction::kClear: return "Clear";
+    case MenuAction::kCancel: return "Cancel";
+    case MenuAction::kResetAll: return nullptr;
     }
     return nullptr;
 }
@@ -380,6 +386,9 @@ int MenuBarHints(const MenuRow* row, MenuBarMode mode, MenuHint out[kMenuHintMax
         return count;
     case MenuBarMode::kEdit:
         out[count++] = {MenuHintKey::kA, "Done"};
+        out[count++] = {MenuHintKey::kB, "Cancel"};
+        return count;
+    case MenuBarMode::kCapture:
         out[count++] = {MenuHintKey::kB, "Cancel"};
         return count;
     case MenuBarMode::kPane:

@@ -73,6 +73,8 @@ enum class MenuAction {
     kUnbind,
     kDefault,
     kClear,
+    kCancel,
+    kResetAll,
 };
 
 // One bit for an action; kNone has no bit.
@@ -90,6 +92,7 @@ struct MenuRow {
     const char* label = nullptr;
     MenuRowKind kind = MenuRowKind::kValue;
     bool enabled = true;
+    bool waiting = false; // a binding row that waits for a key or a control
     bool restart = false;
     const char* value = nullptr;
     const ImguiSettingRow* setting = nullptr;
@@ -143,7 +146,7 @@ enum class MenuBackTarget { kPopup, kEdit, kCapture, kPane, kMenu };
 MenuBackTarget MenuBackTargetOf(bool popup, bool edit, bool capture, bool pane);
 
 // The bottom bar of the engine menu: the action labels and the hints of a row.
-enum class MenuBarMode { kNormal, kPopup, kEdit, kPane };
+enum class MenuBarMode { kNormal, kPopup, kEdit, kPane, kCapture };
 enum class MenuHintKey { kA, kX, kY, kAdjust, kActions, kB, kPage };
 struct MenuHint {
     MenuHintKey key = MenuHintKey::kA;

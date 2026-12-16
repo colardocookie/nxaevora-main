@@ -80,14 +80,41 @@ void EngineMenuInputPage(bool keyboard_drawn, bool controllers_drawn);
 const char* EngineMenuPadChipText(const SnxPadMap* map, int bit);
 bool EngineMenuPadClearEnabled(const SnxPadMap* map, int bit);
 
-// The content of the engine menu's Keyboard and Controllers pages.
-// engine_menu.cpp owns the card and the page title; these functions draw the
-// content only.
-void EngineMenuDrawKeyboardPage(bool menu_open);
-void EngineMenuDrawControllersPage(const char* model_page_name, bool menu_open);
+// The actions that a key row can do now: kBind only while the menu is open,
+// kUnbind when the keys are not "None", kDefault when the row is custom.
+unsigned EngineMenuKeyPossible(const ImguiKeybind* bind, bool menu_open);
 
-// The settings page helper of engine_menu.cpp that the pages above need.
-void EngineMenuDrawSettingsPage(const char* model_page_name);
+// The actions that a button map row can do now: kBind only while the menu is open,
+// kClear when a control sends its button. A NULL map or bit outside 0 to 15 gives 0.
+unsigned EngineMenuPadPossible(const SnxPadMap* map, int bit, bool menu_open);
+
+#if defined(__cplusplus) && !defined(ENGINE_MENU_PURE_TEST)
+#include "nx/gpu/vk/menu_list.h"
+#include "nx/gpu/vk/menu_pane.h"
+
+// The rows, pane and actions of the Keyboard page.
+void EngineMenuKeyboardBuildRows(bool menu_open);
+void EngineMenuKeyboardRunAction(const menu::MenuRow& row, menu::MenuAction action);
+void EngineMenuKeyboardPane(const menu::MenuRow& row, menu::MenuPaneContent& content);
+
+// The rows, pane, choices, changes, actions and dialogs of the Controllers page.
+void EngineMenuControllersBuildRows(bool menu_open);
+void EngineMenuControllersRunAction(const menu::MenuRow& row, menu::MenuAction action);
+void EngineMenuControllersPane(const menu::MenuRow& row, menu::MenuPaneContent& content);
+menu::MenuChoices EngineMenuControllersChoices(const menu::MenuRow& row);
+void EngineMenuControllersChoice(const menu::MenuRow& row, int index);
+void EngineMenuControllersInt(const menu::MenuRow& row, int value);
+void EngineMenuControllersDrawDialogs();
+
+// Helpers of engine_menu.cpp for the page files: the model rows of a settings
+// page appended to the list in group, and the pane note of a model row.
+void EngineMenuAddModelRows(const char* page_name, const char* group);
+const char* EngineMenuPaneNoteText(const ImguiSettingRow* setting);
+#endif
+
+// True while a keyboard or gamepad capture waits; cancel stops it.
+bool EngineMenuCaptureActive();
+void EngineMenuCaptureCancel();
 
 // The frame code: a capture that lost its page ends, and its backend capture
 // goes off.

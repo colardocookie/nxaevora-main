@@ -53,8 +53,8 @@ bool IdCases() {
     }
     const menu::MenuRow row{};
     if (!Check(row.key == nullptr && row.group == nullptr && row.label == nullptr &&
-                   row.kind == menu::MenuRowKind::kValue && row.enabled && !row.restart &&
-                   row.value == nullptr && row.setting == nullptr && row.arg == 0 &&
+                   row.kind == menu::MenuRowKind::kValue && row.enabled && !row.waiting &&
+                   !row.restart && row.value == nullptr && row.setting == nullptr && row.arg == 0 &&
                    row.possible == 0 && row.icon == 0,
                "MenuRow defaults")) {
         return false;
@@ -352,6 +352,14 @@ bool ActionCases() {
                         true, MenuAction::kClear, true, MenuAction::kNone, false)) {
         return false;
     }
+    if (!CheckActionSet("pad binding bind and clear", MenuRowKind::kPadBinding, 128u | 1024u,
+                        MenuAction::kBind, true, MenuAction::kClear, true, MenuAction::kNone, false)) {
+        return false;
+    }
+    if (!CheckActionSet("pad binding bind only", MenuRowKind::kPadBinding, 128u, MenuAction::kBind,
+                        true, MenuAction::kClear, false, MenuAction::kNone, false)) {
+        return false;
+    }
 
     const MenuRowKind slots_and_bindings[] = {
         MenuRowKind::kSlotUsed, MenuRowKind::kSlotEmpty, MenuRowKind::kSlotAuto,
@@ -454,6 +462,81 @@ bool ActionCases() {
                "button above range gives none")) {
         return false;
     }
+    return true;
+}
+
+bool WaitingActionCases() {
+    using menu::MenuAction;
+    using menu::MenuRowKind;
+    const MenuRowKind binding_kinds[] = {MenuRowKind::kKeyBinding, MenuRowKind::kPadBinding};
+    const unsigned possible_masks[] = {0u, 0xFFFFFFFFu};
+    for (MenuRowKind kind : binding_kinds) {
+        menu::MenuRow row{};
+        row.kind = kind;
+        row.waiting = true;
+        for (unsigned possible : possible_masks) {
+            row.possible = possible;
+            const menu::MenuRowActions got = menu::MenuActionsOf(row);
+            if (!CheckAction("waiting binding A cancel possible", got.button[menu::kMenuButtonA],
+                             MenuAction::kCancel, true))
+                return false;
+            if (!CheckAction("waiting binding X none", got.button[menu::kMenuButtonX],
+                             MenuAction::kNone, false))
+                return false;
+            if (!CheckAction("waiting binding Y none", got.button[menu::kMenuButtonY],
+                             MenuAction::kNone, false))
+                return false;
+            if (!Check(menu::MenuActionFor(row, menu::kMenuButtonA) == MenuAction::kCancel,
+                       "waiting binding A action"))
+                return false;
+            if (!Check(menu::MenuActionFor(row, menu::kMenuButtonX) == MenuAction::kNone &&
+                           menu::MenuActionFor(row, menu::kMenuButtonY) == MenuAction::kNone,
+                       "waiting binding X and Y actions"))
+                return false;
+        }
+        row.possible = 0;
+        if (!Check(menu::MenuRowCanEnterPane(row), "waiting binding enters the pane")) return false;
+        row.enabled = false;
+        row.possible = 0xFFFFFFFFu;
+        const menu::MenuRowActions got = menu::MenuActionsOf(row);
+        for (int i = 0; i < menu::kMenuButtonCount; ++i) {
+            if (!CheckAction("disabled waiting binding has no action", got.button[i],
+                             MenuAction::kNone, false))
+                return false;
+        }
+    }
+    {
+        menu::MenuRow row{};
+        row.kind = MenuRowKind::kSlotUsed;
+        row.waiting = true;
+        row.possible = 0xFFFFFFFFu;
+        const menu::MenuRowActions got = menu::MenuActionsOf(row);
+        if (!CheckAction("slot used with waiting A load", got.button[menu::kMenuButtonA],
+                         MenuAction::kLoad, true))
+            return false;
+        if (!CheckAction("slot used with waiting X save", got.button[menu::kMenuButtonX],
+                         MenuAction::kSave, true))
+            return false;
+        if (!CheckAction("slot used with waiting Y delete", got.button[menu::kMenuButtonY],
+                         MenuAction::kDelete, true))
+            return false;
+    }
+    return true;
+}
+
+bool ActionLabelCases() {
+    using menu::MenuAction;
+    if (!Check(menu::MenuActionLabel(MenuAction::kCancel) != nullptr &&
+                   std::strcmp(menu::MenuActionLabel(MenuAction::kCancel), "Cancel") == 0,
+               "cancel action label"))
+        return false;
+    if (!Check(menu::MenuActionLabel(MenuAction::kResetAll) == nullptr, "reset all has no label"))
+        return false;
+    if (!Check(menu::MenuActionBit(MenuAction::kToggle) == 1u, "toggle action bit is 1")) return false;
+    if (!Check(menu::MenuActionBit(MenuAction::kClear) == 1024u, "clear action bit is 1024")) return false;
+    if (!Check(menu::MenuActionBit(MenuAction::kCancel) == 2048u, "cancel action bit is 2048")) return false;
+    if (!Check(menu::MenuActionBit(MenuAction::kResetAll) == 4096u, "reset all action bit is 4096"))
+        return false;
     return true;
 }
 
@@ -1022,6 +1105,41 @@ bool BarCases() {
         if (!CheckBar("bar pad binding", &row, MenuBarMode::kNormal, want, 5)) return false;
     }
     {
+        MenuRow row = Row("waiting key binding");
+        row.kind = MenuRowKind::kKeyBinding;
+        row.waiting = true;
+        row.possible = all_actions;
+        const HintCase want[] = {
+            {MenuHintKey::kA, "Cancel"},
+            {MenuHintKey::kActions, "Actions"},
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar waiting key binding", &row, MenuBarMode::kNormal, want, 4)) return false;
+    }
+    {
+        MenuRow row = Row("waiting pad binding");
+        row.kind = MenuRowKind::kPadBinding;
+        row.waiting = true;
+        row.possible = all_actions;
+        const HintCase want[] = {
+            {MenuHintKey::kA, "Cancel"},
+            {MenuHintKey::kActions, "Actions"},
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar waiting pad binding", &row, MenuBarMode::kNormal, want, 4)) return false;
+    }
+    {
+        MenuRow row = Row("capture");
+        row.kind = MenuRowKind::kKeyBinding;
+        const HintCase want[] = {
+            {MenuHintKey::kB, "Cancel"},
+        };
+        if (!CheckBar("bar capture binding", &row, MenuBarMode::kCapture, want, 1)) return false;
+        if (!CheckBar("bar capture null", nullptr, MenuBarMode::kCapture, want, 1)) return false;
+    }
+    {
         MenuRow row = Row("slot save only");
         row.kind = MenuRowKind::kSlotUsed;
         row.possible = menu::MenuActionBit(menu::MenuAction::kSave);
@@ -1189,6 +1307,8 @@ int main() {
     if (!IdCases()) return 1;
     if (!SelectionCases()) return 1;
     if (!ActionCases()) return 1;
+    if (!WaitingActionCases()) return 1;
+    if (!ActionLabelCases()) return 1;
     if (!MinHeightCases()) return 1;
     if (!RowPartsCases()) return 1;
     if (!SlotLayoutCases()) return 1;
