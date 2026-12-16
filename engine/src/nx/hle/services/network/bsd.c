@@ -14,6 +14,7 @@
 #include "nx/hle/services/network/network.h"
 #include "nx/hle/hle.h"
 #include "nx/memory/own.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "hle/services/network/bsd.swipc.inc"
 #include <time.h>
 
@@ -554,15 +555,22 @@ static int64_t do_recv(Bsd* b, IpcBuf message, i32 fd, u32 gflags, IpcBuf addr, 
     SnxSocket* c = fd_get_bcast(b, fd);
     SnxSockAddr from = {0};
     int64_t r;
-    if (n && a) own_acquire(a, n); /* the kernel writes the buffer, and can't wait on memory the GPU holds */
+    int rwt = 0;
+    if (n && a) {
+        own_acquire(a, n); /* the kernel writes the buffer, and can't wait on memory the GPU holds */
+        rwt = readwatch_host_begin(a, n, 1, "bsd-recv");
+    }
     if (!n)
         r = 0; /* Eden: nothing to receive into, and a datagram stays queued */
     else if (!a)
         r = -SNX_EFAULT;
-    else if (c)
+    else if (c) {
         r = recv_either(s, c, GP(a), n, msg_in(gflags), &from);
-    else
+        readwatch_host_end(rwt);
+    } else {
         r = snx_socket_recv(s, GP(a), n, msg_in(gflags), addrlen ? &from : NULL, NULL);
+        readwatch_host_end(rwt);
+    }
     snx_socket_unref(c);
     if (r > 0 && from.family && g_settings.log_level >= 2) {
         char t[64];
@@ -598,7 +606,9 @@ static int64_t do_send(Bsd* b, IpcBuf message, i32 fd, u32 gflags, const SnxSock
             to = &mapped;
         }
         if (a) own_acquire(a, n); /* the kernel reads the buffer, and can't wait on memory the GPU holds */
+        const int rwt = a && n ? readwatch_host_begin(a, n, 0, "bsd-send") : 0;
         r = snx_socket_send(s, a ? GP(a) : NULL, n, msg_in(gflags), to);
+        readwatch_host_end(rwt);
     }
     if (guest_to && g_settings.log_level >= 2) {
         char t[64];

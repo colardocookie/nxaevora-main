@@ -177,6 +177,51 @@ The `perf-xfb-hold:` line is written every 600 presents. It needs `SNX_ARCEUS_XF
 
 The `perf-map-sites:` line also needs `SNX_ARCEUS_PERF_TIMES`. It lists each site of a change of the mapping that had at least one call in the window. For each such site, it gives three numbers for the whole window, not per frame: the calls, the held results that these calls landed, and the milliseconds that the renderer's begin hook of the change took after it took its lock, including the landings. The site names are `map`, `unmap`, `alias_begin`, `alias_end`, `alias_map`, `alias_unmap`, `map_pool`, `unmap_pool`, `heap_set`, `map_physical`, `unmap_physical`, `map_code`, `unmap_code`, `restore_begin`, `gpu` and `save`. The `gpu` site is a change of the GPU address mapping, and the `save` site is the save state. The other names are the callers in `mem.c`.
 
+### Read probe of held results
+
+The read probe finds direct CPU reads of held transform feedback results. With `SNX_ARCEUS_XFB_HOLD=1`, a held result does not reach guest memory, so such a read gets old bytes.
+
+The probe is off by default. Set `SNX_ARCEUS_PERF_READ=1` with `SNX_ARCEUS_XFB_HOLD=1`. It works on Windows only, and it changes no behavior of the held results.
+
+A range is held while its result is held. It is stale after the result was superseded or dropped. A stale range ends when a landing covers it fully, when its mapping changes or when a new hold overlaps it. A write of the game or the runtime to a part of the range does not end it. So the bytes of a stale range can be newer than the result, for example when the game uses the memory again for other data.
+
+The probe puts a one-shot page guard on each guest page that a held or stale range covers. An access of the game inside such a range is counted, and the page then stays open until its next hold. After an access of the game to other bytes of the page, the page is guarded again, up to 16 times between two holds. The known reads of the runtime and the file and socket calls are bracketed, so that they are not taken for accesses of the game.
+
+The probe does not see an access of the game during a runtime bracket, or an access to a page that is open.
+
+The `perf-read:` line comes at the first present after each 10 seconds, and at the exit. Its counts cover the time since the previous line, except `watches`, `pages` and `armed`, which show the state at that line. The fields are these:
+
+- `watches`: the open held ranges, then the stale ones.
+- `pages`: the guest pages that a watch covers.
+- `armed`: the pages whose guard is set.
+- `asked`: the guards requested, one per page of each hold.
+- `arm_failed`: the guards the system refused.
+- `r` and `w`: the game's reads and writes that hit a held range, then a stale range.
+- `rt`: the runtime's own accesses to a guarded page outside a bracket.
+- `shared`: the game's accesses to a guarded page outside the held and stale ranges.
+- `blind`: the times a guarded page was opened without a hit on a held or stale range, by a file or socket call or by a shared access after the 16 steps.
+- `blind_rt`: the times an access of the runtime opened a guarded page. It is the same count as `rt`.
+- `os_r` and `os_w`: the file and socket calls that overlap a watch, reading or writing guest bytes.
+- `stray`: faults on a guarded page with no page record.
+- `unmapped`: held pages with no CPU mapping, so no guard.
+- `lost`: the holds not recorded: invalid, over 8 ranges, or a full table.
+- `sites_lost`: the site entries not stored, because a table is full.
+
+Each site with a count gets a `perf-read-site:` line, with these fields:
+
+- `class`: `guest`, `rt` or `os`.
+- `r` or `w`: a read or a write.
+- `state`: `HELD` or `STALE`, or `-` for `os`.
+- `count`: the hits at the site in the window.
+- `at`: the module and offset of the code address, or the call's site name for `os`.
+- `guest`: the first guest CPU address that the site hit.
+
+How to judge a run:
+
+1. A non-zero `r` on a held range means that the game read the range of a result that had not landed. A non-zero `r` on a stale range does not prove a read of old bytes. Find the code at the site, and find who wrote the bytes last.
+2. Take `(blind + blind_rt) / asked` over the full run. This blind share is the part of the requested guards that was lost. A ratio of 1 percent or more proves nothing about the absence of reads.
+3. Zero reads is strong evidence, but not full proof, because a game read in a runtime bracket is not counted.
+
 ### Coverage, diagnostics and tests
 
 `tools/nvn_coverage.py` writes `docs/records/graphics/nvn-coverage.md`. It reads the `nvn:` and `nvn-used:` lines of a trace log, or the `sdk` module name table and `nvn-calls.md`, and the `native_procs` table. `--check` writes nothing and exits 1 when the file would change.
@@ -215,6 +260,7 @@ These log and profile switches, and the switch for held results, are off unless 
 | `SNX_ARCEUS_PERF_PROBES` | Adds the `perf-p29:` and the other probe lines; it needs `SNX_ARCEUS_PERF_TIMES`. |
 | `SNX_ARCEUS_PERF_DRAW` | `1` adds a `perf-draw:` line to the same 600 present window as `SNX_ARCEUS_PERF_TIMES`. The switch has no effect without `SNX_ARCEUS_PERF_TIMES`. The line times six steps of one draw (`step_kept`, `step_frag`, `step_bufs`, `step_xfb`, `step_pipe` and `step_record`) and the whole draw (`step_draw`). It counts the packets and bytes of `rec_push` (`packets` and `packet_KB`), the hit and miss counts of the texture, view, sampler, prefetch and input caches (`tex`, `view`, `sampler`, `prefetch` and `input`), and the kept and drawn draws (`kept` and `drawn`). With the switch off, each new site tests one int. The value `2` keeps the `perf-draw:` line and adds two lines to the same window. The `perf-draw-sub:` line gives the 25 parts of one draw, between and inside the steps, in milliseconds per frame and microseconds per draw that entered the part. The `perf-write-sub:` line splits `write_changed`, which lands a shader result in guest memory, into `compare`, `rt`, `ptr`, `land` and `mark`. It gives these parts for the release thread (`release`) and for all other threads (`elsewhere`), with the count of results per frame, the results without a change (`same`) per frame and the size in `KB` per frame. The extra clock reads of the value `2` cost time in the code that they time, so a frame rate measured with it is lower. The value `3` keeps the lines of the value `2` and adds the `perf-write-touch:` line to the same window. Its landing touch reads one byte of each 64-byte line of three streams before the landing reads them: the result's own bytes (`res`), the bytes that the shader started from (`org`) and the current guest bytes (`cur`). The touch reads occur in the landing code, so the landing times of the value `3` include them. The line gives, for the results that land on the release thread (`release`) and for those that land on other threads (`elsewhere`), the touched results per frame, the touched results with no host pointer to their guest memory (`nodst`) per frame, and for each of the three streams, the time per frame in milliseconds and the time per touched result in microseconds. |
 | `SNX_ARCEUS_XFB_HOLD` | Off by default. Only the value `1` sets it. A transform feedback result stays in its Vulkan buffer on the GPU when its frame ends, instead of being copied to guest memory then. It stays until a newer result replaces it, its frame is recycled, or an access needs its bytes, as [Held transform feedback results](#held-transform-feedback-results) describes. Its limit is that a direct read of a held range by the guest CPU, with no access that the renderer sees first, can get old bytes. Its counts are in the `perf-xfb-hold:` line, which [Counters of held results](#counters-of-held-results) describes. |
+| `SNX_ARCEUS_PERF_READ` | Off by default, and only the value `1` sets it. It logs the direct CPU reads of held transform feedback results with the `perf-read:` and `perf-read-site:` lines, and it needs `SNX_ARCEUS_XFB_HOLD=1`. [Read probe of held results](#read-probe-of-held-results) describes it. |
 | `SNX_ARCEUS_FRAME_LOG` | Logs the interval between the game's present posts, every 600 presents. |
 | `SNX_ARCEUS_LATENCY_PROBE` | Logs a scripted press from the HID update to the presented frames. |
 | `SNX_ARCEUS_PROFILE` | `1` sets the `profiler` option. |

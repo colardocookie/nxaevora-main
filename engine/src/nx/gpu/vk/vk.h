@@ -845,6 +845,7 @@ int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off); /* no delayed 
 /* a copy of len bytes made now (data that changes within a frame), or of zeros when gva is 0 */
 int vk_buf_copy(u64 gva, u64 len, VkBuffer* buf, u64* off);
 int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off);
+void vk_buf_readwatch_bracket(u64 gva, u64 len, int end); /* the read probe's runtime bracket over a GPU range */
 typedef struct {
     u64 addr;
     u32 size;
