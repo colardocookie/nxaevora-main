@@ -44,6 +44,7 @@ def between(text, first, last):
 HEAD = r'''
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/landing.h"
+#include "nx/gpu/vk/readwatch.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -195,6 +196,68 @@ static u64 gmmu_translate(u64 a) {
     for (int i = 0; i < alias_n; i++)
         if ((a & ~4095ull) == alias_gva[i]) return alias_cpu[i] + (a & 4095);
     return a < GUEST && !unmapped[a >> 12] ? a : 0;
+}
+int g_readwatch_on;
+enum { RWK_HOLD, RWK_STALE, RWK_WRITTEN, RWK_BEGIN, RWK_END, RWK_UNMAPPED };
+static struct {
+    int kind;
+    u64 addr, size;
+    unsigned n;
+} rw_calls[128];
+static unsigned rw_ncalls;
+static void rw_add(int kind, u64 addr, u64 size, unsigned n) {
+    assert(rw_ncalls < sizeof rw_calls / sizeof *rw_calls);
+    rw_calls[rw_ncalls].kind = kind;
+    rw_calls[rw_ncalls].addr = addr;
+    rw_calls[rw_ncalls].size = size;
+    rw_calls[rw_ncalls].n = n;
+    rw_ncalls++;
+}
+void readwatch_hold(const ReadWatchSpan* s, unsigned n) {
+    rw_add(RWK_HOLD, n ? s[0].addr : 0, n ? s[0].size : 0, n);
+}
+void readwatch_stale(const ReadWatchSpan* s, unsigned n) {
+    rw_add(RWK_STALE, n ? s[0].addr : 0, n ? s[0].size : 0, n);
+}
+void readwatch_written(u64 addr, u64 size) { rw_add(RWK_WRITTEN, addr, size, 0); }
+void readwatch_unmapped(unsigned pages) { rw_add(RWK_UNMAPPED, 0, pages, 0); }
+void readwatch_runtime_begin(u64 addr, u64 size) { rw_add(RWK_BEGIN, addr, size, 0); }
+void readwatch_runtime_end(u64 addr, u64 size) { rw_add(RWK_END, addr, size, 0); }
+int readwatch_next_span(const u64* vmap, unsigned npages, u64 addr, u64 size, u64* pos, ReadWatchSpan* out) {
+    if (!vmap || !npages || !pos || !out || !size) return 0;
+    const u64 off0 = addr & (READWATCH_PAGE_SIZE - 1);
+    while (*pos < size) {
+        const u64 at = *pos, rel = off0 + at;
+        const unsigned i = (unsigned)(rel / READWATCH_PAGE_SIZE);
+        if (i >= npages) return 0;
+        const u64 page_off = rel & (READWATCH_PAGE_SIZE - 1);
+        u64 n = READWATCH_PAGE_SIZE - page_off;
+        if (n > size - at) n = size - at;
+        const u64 first = vmap[i];
+        if (first == ~0ull) {
+            *pos = at + n;
+            continue;
+        }
+        ReadWatchSpan span = {(first << 12) + page_off, n};
+        *pos = at + n;
+        u64 last = first;
+        while (*pos < size) {
+            const u64 rel2 = off0 + *pos;
+            if ((rel2 & (READWATCH_PAGE_SIZE - 1)) != 0) break;
+            const unsigned j = (unsigned)(rel2 / READWATCH_PAGE_SIZE);
+            if (j >= npages) break;
+            const u64 next = vmap[j];
+            if (next == ~0ull || next != last + 1) break;
+            u64 m = READWATCH_PAGE_SIZE;
+            if (m > size - *pos) m = size - *pos;
+            span.size += m;
+            *pos += m;
+            last = next;
+        }
+        *out = span;
+        return 1;
+    }
+    return 0;
 }
 static u64 g_vk_drawn, g_vk_dispatches, g_last_submit = 1000;
 static u64 g_walk_seq;
@@ -890,6 +953,51 @@ static void check_xfb_hold_order(void) {
     land_reason(WB_MAP, HELD_LAND_ALL, NULL);
     assert(!g_out && !g_out_tail && !g_gfx_any && !g_held && !g_held_count);
     printf("vulkan_compare: xfb hold, ordinary result lands and held stays\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* T21: the read probe hooks at a held result's commit, supersede and landing */
+static void check_xfb_readwatch(void) {
+    xfb_setup();
+    g_readwatch_on = 1;
+    GfxOut* h = half_result(0x2000, 64, 3);
+    h->held = 1, h->frame_id = 0;
+    rw_ncalls = 0;
+    xfb_commit(h);
+    assert(rw_ncalls == 1 && rw_calls[0].kind == RWK_HOLD && rw_calls[0].addr == 0x2000 &&
+           rw_calls[0].size == 64 && rw_calls[0].n == 1);
+    rw_ncalls = 0;
+    vk_buf_xfb_supersede(0x2000, 64);
+    assert(rw_ncalls == 1 && rw_calls[0].kind == RWK_STALE && rw_calls[0].addr == 0x2000 &&
+           rw_calls[0].size == 64 && rw_calls[0].n == 1);
+    xfb_setup();
+    GfxOut* l = half_result(0x3000, 64, 3);
+    l->held = 1, l->frame_id = 0;
+    rw_ncalls = 0;
+    xfb_commit(l);
+    assert(rw_ncalls == 1 && rw_calls[0].kind == RWK_HOLD);
+    rw_ncalls = 0;
+    land_reason(WB_MAP, HELD_LAND_ALL, NULL);
+    assert(rw_ncalls == 3 && rw_calls[0].kind == RWK_BEGIN && rw_calls[0].addr == 0x3000 &&
+           rw_calls[0].size == 64 && rw_calls[1].kind == RWK_END && rw_calls[1].addr == 0x3000 &&
+           rw_calls[1].size == 64 && rw_calls[2].kind == RWK_WRITTEN && rw_calls[2].addr == 0x3000 &&
+           rw_calls[2].size == 64);
+    g_readwatch_on = 0;
+    xfb_setup();
+    GfxOut* z = half_result(0x4000, 64, 3);
+    z->held = 1, z->frame_id = 0;
+    rw_ncalls = 0;
+    xfb_commit(z);
+    vk_buf_xfb_supersede(0x4000, 64);
+    assert(rw_ncalls == 0);
+    xfb_setup();
+    GfxOut* zl = half_result(0x5000, 64, 3);
+    zl->held = 1, zl->frame_id = 0;
+    rw_ncalls = 0;
+    xfb_commit(zl);
+    land_reason(WB_MAP, HELD_LAND_ALL, NULL);
+    assert(rw_ncalls == 0);
+    printf("vulkan_compare: T21 read probe hooks on held results\n");
     xfb_clear_lists();
     free_owned();
 }
@@ -1938,6 +2046,7 @@ int main(void) {
     check_half_land_head();
     check_half_land_tail();
     check_xfb_hold_order();
+    check_xfb_readwatch();
     check_xfb_hold_shared();
     check_xfb_held_land();
     check_u2_t1();

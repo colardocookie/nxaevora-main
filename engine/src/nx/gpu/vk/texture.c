@@ -440,7 +440,10 @@ static u64 mem_hash(u64 gva, u64 size) {
     for (u64 o = 0; o < size; o += MEM_HASH_PIECE) {
         u64 n = size - o < MEM_HASH_PIECE ? size - o : MEM_HASH_PIECE;
         if (!p) vk_guest_peek(gva + o, piece, n);
-        h = snx_fnv_step(h, vk_hash(p ? p + o : (const u8*)piece, n));
+        if (p) vk_buf_readwatch_bracket(gva + o, n, 0);
+        const u64 ph = vk_hash(p ? p + o : (const u8*)piece, n);
+        if (p) vk_buf_readwatch_bracket(gva + o, n, 1);
+        h = snx_fnv_step(h, ph);
     }
     return h;
 }

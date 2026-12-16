@@ -21,6 +21,7 @@
 #include "nx/runtime/platform/tracy.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/runtime/platform/tracy.h"
 
 /* PERF-DRAW (issue #246): vk_buf_get_input's cache probe and its own miss, the GPU thread's */
@@ -461,6 +462,89 @@ static void xfb_hold_log_memory(VmaAllocation mem) {
         flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ? " HOST_COHERENT" : "",
         flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? " HOST_CACHED" : "");
 }
+/* The read probe's spans of a result: at most READWATCH_SPANS spans, or READWATCH_SPANS + 1 when there are more.
+   vmap is in the result's range order, not sorted by address. */
+static void readwatch_collect(const GfxOut* o, ReadWatchSpan* spans, unsigned* n, unsigned* unmapped) {
+    *n = 0;
+    *unmapped = 0;
+    if (!g_readwatch_on) return;
+    for (u32 i = 0; i < o->npages; i++)
+        if (o->vmap[i] == ~0ull) (*unmapped)++;
+    uint64_t pos = 0;
+    ReadWatchSpan span;
+    while (readwatch_next_span(o->vmap, o->npages, o->addr & 4095, o->size, &pos, &span)) {
+        if (*n == READWATCH_SPANS) {
+            *n = READWATCH_SPANS + 1;
+            return;
+        }
+        spans[(*n)++] = span;
+    }
+}
+static void readwatch_hold_result(const GfxOut* o) {
+    if (!g_readwatch_on) return;
+    ReadWatchSpan spans[READWATCH_SPANS];
+    unsigned n = 0, unmapped = 0;
+    readwatch_collect(o, spans, &n, &unmapped);
+    if (unmapped) readwatch_unmapped(unmapped);
+    if (n) readwatch_hold(spans, n);
+}
+static void readwatch_stale_result(const GfxOut* o) {
+    if (!g_readwatch_on) return;
+    ReadWatchSpan spans[READWATCH_SPANS];
+    unsigned n = 0, unmapped = 0;
+    readwatch_collect(o, spans, &n, &unmapped);
+    if (n && n <= READWATCH_SPANS) readwatch_stale(spans, n);
+}
+static void readwatch_land_begin(const GfxOut* o) {
+    if (!g_readwatch_on) return;
+    uint64_t pos = 0;
+    ReadWatchSpan span;
+    while (readwatch_next_span(o->vmap, o->npages, o->addr & 4095, o->size, &pos, &span))
+        readwatch_runtime_begin(span.addr, span.size);
+}
+static void readwatch_land_end(const GfxOut* o) {
+    if (!g_readwatch_on) return;
+    uint64_t pos = 0;
+    ReadWatchSpan span;
+    while (readwatch_next_span(o->vmap, o->npages, o->addr & 4095, o->size, &pos, &span))
+        readwatch_runtime_end(span.addr, span.size);
+}
+static void readwatch_land_written(const GfxOut* o) {
+    if (!g_readwatch_on) return;
+    uint64_t pos = 0;
+    ReadWatchSpan span;
+    while (readwatch_next_span(o->vmap, o->npages, o->addr & 4095, o->size, &pos, &span))
+        readwatch_written(span.addr, span.size);
+}
+/* A runtime bracket over [gva, gva + len) by its guest CPU pages: pages that follow each other in guest CPU memory
+   join into one bracket call. begin and end walk the same page runs; mapping stays stable under vk_lock. */
+static void readwatch_gpu_bracket(u64 gva, u64 len, int end) {
+    if (!g_readwatch_on) return;
+    for (u64 o = 0; o < len;) {
+        const u64 a = gva + o;
+        const u64 cpu = gmmu_translate(a);
+        u64 n = 4096 - (a & 4095);
+        if (n > len - o) n = len - o;
+        if (!cpu) {
+            o += n;
+            continue;
+        }
+        while (o + n < len) {
+            const u64 next_a = gva + o + n;
+            const u64 next_cpu = gmmu_translate(next_a);
+            if (!next_cpu || next_cpu != cpu + n) break;
+            u64 step = 4096 - (next_a & 4095);
+            if (step > len - o - n) step = len - o - n;
+            n += step;
+        }
+        if (end)
+            readwatch_runtime_end(cpu, n);
+        else
+            readwatch_runtime_begin(cpu, n);
+        o += n;
+    }
+}
+void vk_buf_readwatch_bracket(u64 gva, u64 len, int end) { readwatch_gpu_bracket(gva, len, end); }
 void vk_buf_writable_commit(void) {
     unlocked_note(VKU_COMMIT);
     if (!g_prep) return;
@@ -473,6 +557,7 @@ void vk_buf_writable_commit(void) {
             walk_remove(o); /* a held result is never in g_out's walk index */
             held_pages(o, 1);
             held_index_add(o);
+            readwatch_hold_result(o);
             o->hprev = g_held_tail;
             if (g_held_tail)
                 g_held_tail->next = o;
@@ -1005,6 +1090,7 @@ static void out_land_body(GfxOut* o, int pages_pending) {
         o->initial = NULL;
     }
     if (t) cap_step(&t, ns, PCL_INVALIDATE);
+    readwatch_land_begin(o);
     if (g_perf_compare == 2) { /* 1b: the write's own pass finds the changed runs, unless a landing nested */
         const u32 gen = ++g_chg_gen; /* every filling of g_chg counts, a nested one of this kind too */
         g_nchg = 0;
@@ -1013,6 +1099,8 @@ static void out_land_body(GfxOut* o, int pages_pending) {
             g_chg_for = o;
     } else
         vk_write_changed(o->addr, o->ptr, o->org, o->size);
+    readwatch_land_end(o);
+    readwatch_land_written(o);
     if (t) cap_step(&t, ns, PCL_WRITE);
     if (pages_pending) out_pages(o, -1);
     if (t) cap_step(&t, ns, PCL_PAGES);
@@ -1115,6 +1203,7 @@ void vk_buf_xfb_supersede(u64 gva, u32 size) {
     GfxOut* o;
     while ((o = xfb_supersede_find(gva, size, frame_id))) {
         held_remove(o);
+        readwatch_stale_result(o);
         result_free(o);
         perf_xfb_hold_add(&g_perf_xfb_hold, XH_SUPERSEDED, 1);
     }
@@ -1130,6 +1219,7 @@ void vk_buf_xfb_drop(void) {
     while (g_held && g_held->frame_id + VK_FRAMES <= frame_id) {
         GfxOut* o = g_held;
         held_remove(o);
+        readwatch_stale_result(o);
         result_free(o);
         perf_xfb_hold_add(&g_perf_xfb_hold, XH_DROPPED, 1);
     }
@@ -1749,9 +1839,12 @@ static void read_untracked(u64 gva, u8* dst, u64 len) {
     const u8* contiguous;
 
     if (!len) return;
+    const u64 start = gva, total = len;
+    readwatch_gpu_bracket(start, total, 0);
     contiguous = gmem_ptr_untracked(gva, len);
     if (contiguous) {
         memcpy(dst, contiguous, len);
+        readwatch_gpu_bracket(start, total, 1);
         return;
     }
     while (len) {
@@ -1767,6 +1860,7 @@ static void read_untracked(u64 gva, u8* dst, u64 len) {
         dst += n;
         len -= n;
     }
+    readwatch_gpu_bracket(start, total, 1);
 }
 /* a pending result can be copied over guest memory on the GPU: this frame's staging or the last one's still holds
    it, and the guest hasn't written the bytes it covers in [lo, hi) since it was snapshotted */
@@ -1775,8 +1869,11 @@ static int out_copyable(const GfxOut* o, u64 lo, u64 hi) {
     if (o->frame_id + 1 < vk_frame_id() || !host) return 0;
     if (vk_written_since(host, hi - lo, o->wseen) == 0) return 1;
     if (o->initial) return 0; /* the baseline is still being produced by the GPU */
+    readwatch_gpu_bracket(lo, hi - lo, 0);
     host = gmem_ptr_untracked(lo, hi - lo);
-    return host && !memcmp(host, o->org + (lo - o->addr), hi - lo);
+    const int same = host && !memcmp(host, o->org + (lo - o->addr), hi - lo);
+    readwatch_gpu_bracket(lo, hi - lo, 1);
+    return same;
 }
 /* the same for each run of o's bytes in [gva, gva + len), through whichever GPU address maps them (out_spans) */
 typedef struct {
@@ -1800,8 +1897,10 @@ static void copyable_span(void* user, u64 at, u64 from, u64 n) {
         c->ok = 0;
         return;
     }
+    readwatch_gpu_bracket(c->gva + at, n, 0);
     host = gmem_ptr_untracked(c->gva + at, n);
     if (!host || memcmp(host, c->o->org + from, n)) c->ok = 0;
+    readwatch_gpu_bracket(c->gva + at, n, 1);
 }
 /* A composition takes each byte from the newest pending result over it: that result was made over the ones before it
    (composed, or over guest memory they hadn't touched) and its draw ran after theirs, so its buffer holds the byte as
@@ -2731,7 +2830,9 @@ static const u8* guest_bytes(u64 gva, u64 len) {
         g_tmp = n;
         g_tmp_cap = len;
     }
+    readwatch_gpu_bracket(gva, len, 0);
     gmem_read(gva, g_tmp, len);
+    readwatch_gpu_bracket(gva, len, 1);
     return g_tmp;
 }
 
@@ -2864,7 +2965,9 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
             free(o);
             return 0;
         }
+        readwatch_gpu_bracket(gva, len, 0);
         memcpy(o->org, src, len);
+        readwatch_gpu_bracket(gva, len, 1);
     }
     wr_step(&wr_t, st, PWS_ORIGINAL);
     out_map(o, gva);
@@ -3057,11 +3160,13 @@ static int draw_output_page(const DrawPage* p, u8* ptr, VkBuffer buf, u64 off, V
     /* the original bytes from guest memory, which the atlas page was filled from: staging can be device-local
        memory behind the BAR, where a CPU read crosses PCIe uncached (this copy was most of the GPU thread's memcpy
        time in one game) */
+    readwatch_gpu_bracket(p->gva, 4096, 0);
     page = gmem_ptr_untracked(p->gva, 4096);
     if (page)
         memcpy(o->org, page, 4096);
     else
         memset(o->org, 0, 4096);
+    readwatch_gpu_bracket(p->gva, 4096, 1);
     o->pages[0] = o->vmap[0] = p->key;
     o->composed = composed;
     o->addr = p->gva;
@@ -3132,11 +3237,17 @@ static int atlas_fill(const DrawPage* p, size_t unique, u8* ptr, VkBuffer atlas,
         }
     atlas_land_held(p, unique);
     for (i = 0; i < unique; i++) {
-        const u8* page = p[i].key & (1ull << 63) ? NULL : gmem_ptr_untracked(p[i].gva, 4096);
+        if (p[i].key & (1ull << 63)) {
+            memset(ptr + i * 4096, 0, 4096);
+            continue;
+        }
+        readwatch_gpu_bracket(p[i].gva, 4096, 0);
+        const u8* page = gmem_ptr_untracked(p[i].gva, 4096);
         if (page)
             memcpy(ptr + i * 4096, page, 4096);
         else
             memset(ptr + i * 4096, 0, 4096);
+        readwatch_gpu_bracket(p[i].gva, 4096, 1);
     }
     memset(&c, 0, sizeof c);
     c.dst = atlas;
@@ -3345,7 +3456,9 @@ static int patch_apply(Vb* e, Patch* pt0) {
     if (!pt.n) return 1;
     if (!(p = vk_stage_upload(pt.bytes, vk_stage_align(), &sb, &so))) return 0;
     for (u32 k = 0; k < pt.n; k++) {
+        readwatch_gpu_bracket(e->start + pt.r[k].dstOffset, pt.r[k].size, 0);
         memcpy(p + at, pt.src + pt.r[k].dstOffset, pt.r[k].size);
+        readwatch_gpu_bracket(e->start + pt.r[k].dstOffset, pt.r[k].size, 1);
         pt.r[k].srcOffset = so + at;
         at += pt.r[k].size;
     }
@@ -3768,9 +3881,14 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     if (!e || !e->own) {
         if (e) e->buf = VK_NULL_HANDLE; /* a failed allocation must not leave the old snapshot reusable */
         if (!(staged = vk_stage_upload(len, vk_stage_align(), &sb, &so))) return 0;
+        readwatch_gpu_bracket(gva, len, 0);
         h = vk_hash_copy(staged, src, len);
-    } else
+        readwatch_gpu_bracket(gva, len, 1);
+    } else {
+        readwatch_gpu_bracket(gva, len, 0);
         h = vk_hash(src, len);
+        readwatch_gpu_bracket(gva, len, 1);
+    }
     if (ot) { /* the guest bytes, their hash and copy */
         const u64 now = plat_ns();
         ons[POT_HASH] += now - ot;
@@ -3815,7 +3933,9 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
         const u64 c0 = ot0 ? plat_ns() : 0;
         if (!staged) { /* its own buffer was dropped above: the bytes changed */
             if (!(staged = vk_stage_upload(len, vk_stage_align(), &sb, &so))) return 0;
+            readwatch_gpu_bracket(gva, len, 0);
             memcpy(staged, src, len);
+            readwatch_gpu_bracket(gva, len, 1);
         }
         if (ot) {
             const u64 now = plat_ns();

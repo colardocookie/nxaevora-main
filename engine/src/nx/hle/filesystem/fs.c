@@ -17,6 +17,7 @@
 #include "hle/filesystem/fs.swipc.inc"
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/runtime/platform/backend.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
@@ -1089,7 +1090,10 @@ static int nn_fssrv_sf_IStorage_Read(SvcObj* self, i64 offset, IpcBuf buffer, i6
     if (!data) { /* the RomFS */
         R_UNLESS(sz <= (u64)INT64_MAX - off && romfs_in(off, sz), FS_OUT_OF_RANGE);
         R_UNLESS(buffer_valid(a, sz), FS_OUT_OF_RANGE);
-        return romfs_read(off, GP(a), sz, 0) ? FS_OUT_OF_RANGE : 0;
+        const int rwt = a && sz ? readwatch_host_begin(a, sz, 1, "fs-romfs") : 0;
+        const int rr = romfs_read(off, GP(a), sz, 0);
+        readwatch_host_end(rwt);
+        return rr ? FS_OUT_OF_RANGE : 0;
     }
     R_UNLESS(sz <= (u64)INT64_MAX - off && buffer_valid(a, sz), FS_OUT_OF_RANGE);
     pm_lock(&g_hle.fs.tree.lock);
@@ -1097,8 +1101,13 @@ static int nn_fssrv_sf_IStorage_Read(SvcObj* self, i64 offset, IpcBuf buffer, i6
         rc = FS_OUT_OF_RANGE;
     else if (node_in_memory(data->node)) {
         if (sz) memcpy(GP(a), node_memory(data->node) + off, (size_t)sz);
-    } else if (file_seek(data->f, off) || fread(GP(a), 1, (size_t)sz, data->f) != sz) {
+    } else if (file_seek(data->f, off)) {
         rc = FS_OUT_OF_RANGE;
+    } else {
+        const int rwt = a && sz ? readwatch_host_begin(a, sz, 1, "fs-read") : 0;
+        const size_t got = fread(GP(a), 1, (size_t)sz, data->f);
+        readwatch_host_end(rwt);
+        if (got != sz) rc = FS_OUT_OF_RANGE;
     }
     pm_unlock(&g_hle.fs.tree.lock);
     return rc;
@@ -1187,7 +1196,9 @@ static int nn_fssrv_sf_IFile_Read(SvcObj* self, nn_fs_ReadOption option, i64 off
     } else {
         R_UNLESS(!file_seek(f->f, off), FS_OUT_OF_RANGE);
         clearerr(f->f);
+        const int rwt = a && sz ? readwatch_host_begin(a, sz, 1, "fs-file-read") : 0;
         n = fread(GP(a), 1, (size_t)sz, f->f);
+        readwatch_host_end(rwt);
         R_UNLESS(!ferror(f->f), FS_OUT_OF_RANGE);
     }
     __atomic_add_fetch(&g_fs_bytes_read, n, __ATOMIC_RELAXED);
@@ -1207,7 +1218,9 @@ static int nn_fssrv_sf_IFile_Write(SvcObj* self, nn_fs_WriteOption option, i64 o
     R_UNLESS(!file_seek(f->f, off), FS_OUT_OF_RANGE);
     own_acquire(a, sz); /* write() can't wait on memory the GPU holds: it lands first */
     SNX_ZONE_TV(z, "fs write", sz, "%s", f->node->name);
+    const int rwt = a && sz ? readwatch_host_begin(a, sz, 0, "fs-file-write") : 0;
     size_t n = fwrite(GP(a), 1, (size_t)sz, f->f);
+    readwatch_host_end(rwt);
     __atomic_add_fetch(&g_fs_bytes_written, n, __ATOMIC_RELAXED);
     if (n && off + n > f->node->size) f->node->size = off + n;
     R_UNLESS(n == sz && !fflush(f->f), FS_NO_SPACE);
