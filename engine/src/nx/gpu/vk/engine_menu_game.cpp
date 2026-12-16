@@ -112,6 +112,7 @@ void EngineMenuGameCellUv(int cell, float* u0, float* v0, float* u1, float* v1) 
 #ifndef ENGINE_MENU_PURE_TEST
 
 #include "imgui.h"
+#include "nx/gpu/vk/engine_menu.h"
 #include "nx/gpu/vk/engine_menu_controls.h"
 #include "nx/gpu/vk/engine_menu_debug.h"
 #include "nx/gpu/vk/imgui_glue.h"
@@ -449,6 +450,8 @@ void EngineMenuDrawGamePage(void) {
     DrawSaveStatesCard();
     ImGui::Spacing();
     DrawPauseRow();
+    ImGui::Spacing();
+    if (md3::Button("##close_menu", "Close engine menu", md3::ButtonKind::Outlined)) engine_menu_close();
     ImGui::Spacing();
     DrawExitButton();
     ImGui::Spacing();

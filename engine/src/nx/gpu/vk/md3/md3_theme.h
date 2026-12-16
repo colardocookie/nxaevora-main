@@ -18,10 +18,12 @@ namespace md3 {
 // takes them unscaled, while AddText and CalcTextSizeA take theme.<role> after
 // the scale is applied.
 inline constexpr float kTitleLargePx = 22.0f;
+inline constexpr float kHeadlineMediumPx = 28.0f;
 inline constexpr float kTitleMediumPx = 16.0f;
 inline constexpr float kBodyLargePx = 16.0f;
 inline constexpr float kBodyMediumPx = 14.0f;
 inline constexpr float kLabelLargePx = 14.0f;
+inline constexpr float kLabelMediumPx = 12.0f;
 
 // Shape corners in pixels at 1080p (MD3). A pill uses half of its height.
 inline constexpr float kCornerSmallPx = 8.0f;
@@ -39,10 +41,12 @@ struct Theme {
     float corner_large;
     // Final pixel size: for AddText and CalcTextSizeA, never for PushFont.
     float title_large;
+    float headline_medium;
     float title_medium;
     float body_large;
     float body_medium;
     float label_large;
+    float label_medium;
 };
 
 // The theme of the current frame.

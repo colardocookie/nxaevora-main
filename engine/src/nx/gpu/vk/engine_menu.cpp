@@ -141,6 +141,7 @@ extern "C" EngineMenuPointer engine_menu_pointer(int phase, uint64_t id, float f
 #include "nx/gpu/vk/md3/md3_scale.h"
 #include "nx/gpu/vk/md3/md3_theme.h"
 #include "nx/gpu/vk/md3/md3_widgets.h"
+#include "nx/gpu/vk/menu_layout.h"
 #include "nx/gpu/vk/menu_settings.h"
 // common.h, log.h and arceus_graphics.h hold C functions and have no extern "C" guard: a C++ unit needs the block.
 extern "C" {
@@ -166,15 +167,21 @@ constexpr int kPageOnScreenControls = 8;
 constexpr int kPageDebug = 9;
 constexpr int kPageAbout = 10;
 
-constexpr float kTopBarHeightPx = 64.0f;
-constexpr float kRailWidthPx = 112.0f;
-constexpr float kBottomBarHeightPx = 52.0f;
+constexpr float kBottomBarHeightPx = 48.0f;
 constexpr float kPanelPaddingPx = 24.0f;
 // The panel content slides this far down at the start of the open and at the end of the close.
 constexpr float kPanelSlidePx = 16.0f;
 // The page content fades in and moves up by this distance on a page change.
 constexpr float kPageSlidePx = 16.0f;
-constexpr float kTitleIconGapPx = 8.0f;
+
+// Rail padding, title and collapsed section gap, pixels at 1080p.
+constexpr float kRailPaddingXPx = 12.0f;
+constexpr float kRailPaddingYPx = 20.0f;
+constexpr float kRailTitleInsetPx = 16.0f;
+constexpr float kRailTitleLineHeightPx = 28.0f;
+constexpr float kRailTitleGapPx = 12.0f;
+constexpr float kRailSectionCollapsedPx = 12.0f;
+const char* const kRailTitle = "Engine menu";
 
 // Bottom bar glyphs, pixels at 1080p.
 constexpr float kHintGlyphHeightPx = 24.0f;
@@ -192,8 +199,6 @@ constexpr md3::TweenId kHintFadeOutTweenId = 0x4D440007u;
 
 constexpr uint32_t kSeed = 0xF97316u;
 
-// U+F8CD (Material Symbols Rounded, build) in UTF-8, for the title.
-const char* const kBuildMark = "\xEF\xA3\x8D";
 // U+E5D5 (Material Symbols Rounded, refresh) in UTF-8, for a restart hint.
 const char* const kRestartMark = "\xEE\x97\x95";
 
@@ -274,6 +279,11 @@ const uint32_t kRailIcons[kPageCount] = {
 const char* const kRailLabels[kPageCount] = {
     "Game", "Display", "Visuals", "Graphics", "Performance", "Mouse",
     "Keyboard", "Controllers", "On-screen controls", "Debug", "About",
+};
+
+// The section label that starts at each page, or NULL when it continues a section.
+const char* const kRailSections[kPageCount] = {
+    nullptr, "Picture", nullptr, nullptr, nullptr, "Input", nullptr, nullptr, nullptr, "System", nullptr,
 };
 
 enum { MENU_CLOSED, MENU_OPEN, MENU_CLOSING };
@@ -437,33 +447,6 @@ bool NavItemContentRect(const ImGuiContext& context, ImGuiWindow* page, ImGuiID 
     return true;
 }
 
-void DrawTopBar() {
-    const md3::Theme& theme = md3::CurrentTheme();
-    const float s = theme.scale;
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    ImGui::BeginChild("##top_bar", ImVec2(0.0f, kTopBarHeightPx * s), ImGuiChildFlags_NavFlattened,
-                      ImGuiWindowFlags_NoScrollbar);
-    const ImVec2 origin = ImGui::GetWindowPos();
-    const ImVec2 size = ImGui::GetWindowSize();
-    const float padding = kPanelPaddingPx * s;
-
-    md3::PushFontSize(md3::kTitleLargePx);
-    ImGui::PushStyleColor(ImGuiCol_Text, md3::ToImU32(theme.scheme.on_surface));
-    ImGui::SetCursorScreenPos(ImVec2(origin.x + padding, origin.y + (size.y - ImGui::GetTextLineHeight()) * 0.5f));
-    ImGui::TextUnformatted(kBuildMark);
-    ImGui::SameLine(0.0f, kTitleIconGapPx * s);
-    ImGui::TextUnformatted("Engine menu");
-    ImGui::PopStyleColor();
-    ImGui::PopFont();
-
-    const float button = md3::kButtonHeightPx * s;
-    ImGui::SetCursorScreenPos(
-        ImVec2(origin.x + size.x - padding - button, origin.y + (size.y - button) * 0.5f));
-    if (md3::IconButton("##close_panel", md3::icon::kClose)) StateMove(MENU_OPEN, MENU_CLOSING);
-    ImGui::EndChild();
-    ImGui::PopStyleVar();
-}
-
 void DrawBottomBar() {
     const md3::Theme& theme = md3::CurrentTheme();
     const float s = theme.scale;
@@ -510,18 +493,48 @@ void DrawBottomBar() {
     ImGui::PopStyleVar();
 }
 
-void DrawRail(float body_height) {
+void DrawRail(float body_height, const menu::MenuColumns& columns) {
     const md3::Theme& theme = md3::CurrentTheme();
-    ImGui::BeginChild("##rail", ImVec2(kRailWidthPx * theme.scale, body_height), ImGuiChildFlags_NavFlattened,
+    const float s = theme.scale;
+    const bool collapsed = !columns.wide;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(kRailPaddingXPx * s, kRailPaddingYPx * s));
+    ImGui::BeginChild("##rail", ImVec2(columns.rail * s, body_height),
+                      ImGuiChildFlags_NavFlattened | ImGuiChildFlags_AlwaysUseWindowPadding,
                       ImGuiWindowFlags_NoScrollbar);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+    if (!collapsed) {
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        const float line_height = kRailTitleLineHeightPx * s;
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        ImFont* font = ImGui::GetFont();
+        if (draw != nullptr && font != nullptr) {
+            const ImVec2 text_size = font->CalcTextSizeA(theme.title_large, FLT_MAX, 0.0f, kRailTitle);
+            draw->AddText(font, theme.title_large,
+                          ImVec2(origin.x + kRailTitleInsetPx * s,
+                                 origin.y + (line_height - text_size.y) * 0.5f),
+                          md3::FadeColor(md3::ToImU32(theme.scheme.on_surface)), kRailTitle);
+        }
+        ImGui::Dummy(ImVec2(0.0f, (kRailTitleLineHeightPx + kRailTitleGapPx) * s));
+    }
     ImRect boxes[kPageCount];
     for (int page = 0; page < kPageCount; ++page) {
+        const char* section = kRailSections[page];
+        if (section != nullptr) {
+            if (collapsed)
+                ImGui::Dummy(ImVec2(0.0f, kRailSectionCollapsedPx * s));
+            else
+                md3::SectionLabel(section);
+        }
         char id[32];
         std::snprintf(id, sizeof(id), "##rail_%d", page);
+        const ImVec2 item_min = ImGui::GetCursorScreenPos();
+        const ImVec2 item_size(ImGui::GetContentRegionAvail().x, md3::kRailItemHeightPx * s);
         ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-        const bool pressed = md3::NavItem(id, kRailIcons[page], kRailLabels[page], g_ui.page == page);
+        const bool pressed =
+            md3::NavItem(id, kRailIcons[page], kRailLabels[page], g_ui.page == page, collapsed);
         ImGui::PopItemFlag();
-        boxes[page] = ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        boxes[page] = ImRect(item_min, ImVec2(item_min.x + item_size.x, item_min.y + item_size.y));
         if (pressed && page != g_ui.page) {
             if (md3::TextEditing())
                 g_ui.pending_page = page;
@@ -543,14 +556,18 @@ void DrawRail(float body_height) {
     if (g_ui.page >= 0 && g_ui.page < kPageCount && g_ui.page != g_ui.rail_page) {
         g_ui.rail_page = g_ui.page;
         ImGuiWindow* rail = ImGui::GetCurrentWindow();
-        const float top = boxes[g_ui.page].Min.y - rail->DC.CursorStartPos.y;
-        const float bottom = boxes[g_ui.page].Max.y - rail->DC.CursorStartPos.y;
+        // The scroll counts from the top of the window padding, above the first item.
+        const float content_top = rail->DC.CursorStartPos.y - rail->WindowPadding.y;
+        const float top = boxes[g_ui.page].Min.y - content_top;
+        const float bottom = boxes[g_ui.page].Max.y - content_top;
         const float target = md3::PageScrollTarget(
             {top, bottom, rail->InnerRect.GetHeight(), ImGui::GetScrollY(), PageScrollMax(rail, 0.0f),
              g_ui.page == 0, g_ui.page == kPageCount - 1});
         ImGui::SetScrollY(rail, target);
     }
+    ImGui::PopStyleVar();
     ImGui::EndChild();
+    ImGui::PopStyleVar();
 }
 
 int SettingsPageByName(const char* name) {
@@ -957,6 +974,7 @@ bool DrawPage(int page, bool menu_open, const ImguiFrame* frame) {
 bool DrawPanel(bool menu_open, const ImguiFrame* frame) {
     const md3::Theme& theme = md3::CurrentTheme();
     const float s = theme.scale;
+    const menu::MenuColumns columns = menu::ComputeMenuColumns(frame->window_w, theme.scale);
     ImGuiViewport* viewport = ImGui::GetMainViewport();
 
     ImGui::SetNextWindowPos(viewport->Pos);
@@ -975,13 +993,11 @@ bool DrawPanel(bool menu_open, const ImguiFrame* frame) {
 
     if (g_ui.panel_offset > 0.0f) ImGui::SetCursorPosY(ImGui::GetCursorPosY() + g_ui.panel_offset * s);
 
-    DrawTopBar();
-
     float body_height = ImGui::GetContentRegionAvail().y - kBottomBarHeightPx * s - ImGui::GetStyle().ItemSpacing.y;
     if (body_height < 1.0f) body_height = 1.0f;
 
-    DrawRail(body_height);
-    ImGui::SameLine();
+    DrawRail(body_height, columns);
+    ImGui::SameLine(0.0f, 0.0f);
 
     const bool page_changed = g_ui.page != g_ui.anim_page;
     if (page_changed) {
@@ -1190,7 +1206,7 @@ bool engine_menu_draw(ImguiFrame* f) {
     int state = g_state.load(std::memory_order_acquire);
     if (state == MENU_CLOSED) return false;
 
-    const float scale = md3::UiScale(f->window_h, f->display_scale);
+    const float scale = md3::MenuScale(f->window_w, f->window_h, f->display_scale);
     const md3::Scheme scheme = md3::SchemeFromSeed(kSeed);
     ImGuiStyle saved = ImGui::GetStyle();
     md3::ApplyTheme(scheme, scale);

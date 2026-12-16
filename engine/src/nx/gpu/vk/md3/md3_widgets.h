@@ -59,12 +59,17 @@ inline constexpr float kButtonMinWidthPx = 64.0f;
 inline constexpr float kButtonPaddingPx = 20.0f;
 inline constexpr float kRowHeightPx = 48.0f;
 inline constexpr float kRowHeightTwoLinePx = 64.0f;
-inline constexpr float kRailItemHeightPx = 52.0f;
-inline constexpr float kRailIndicatorWidthPx = 48.0f;
-inline constexpr float kRailIndicatorHeightPx = 28.0f;
-inline constexpr float kRailIndicatorTopPx = 4.0f;
-inline constexpr float kRailLabelPx = 12.0f;
-inline constexpr float kRailLabelGapPx = 2.0f;
+inline constexpr float kRailItemHeightPx = 40.0f;
+inline constexpr float kRailItemCornerPx = 20.0f;
+inline constexpr float kRailItemPaddingPx = 16.0f;
+inline constexpr float kRailIconSizePx = 24.0f;
+inline constexpr float kRailIconGapPx = 12.0f;
+inline constexpr float kRailTooltipPaddingXPx = 8.0f;
+inline constexpr float kRailTooltipPaddingYPx = 4.0f;
+inline constexpr float kSectionLabelLineHeightPx = 16.0f;
+inline constexpr float kSectionLabelInsetPx = 16.0f;
+inline constexpr float kSectionLabelGapAbovePx = 12.0f;
+inline constexpr float kSectionLabelGapBelowPx = 4.0f;
 inline constexpr float kIconSizePx = 20.0f;
 inline constexpr float kSmallIconSizePx = 16.0f;
 inline constexpr float kFocusRingPx = 2.0f;
@@ -153,9 +158,13 @@ bool StateSlotRow(const char* id, const char* name, const char* detail, bool use
 // Draws a switch of 44x26 at 1080p and toggles the value when it is pressed.
 bool Switch(const char* id, bool* value);
 
-// Draws a navigation rail item: the icon over the label, with the active
-// indicator pill behind the icon when selected.
-bool NavItem(const char* id, uint32_t icon_code, const char* label, bool selected);
+// Draws a navigation rail item: an icon and label in a full pill, or only a
+// centered icon with a tooltip of the label when collapsed.
+bool NavItem(const char* id, uint32_t icon_code, const char* label, bool selected, bool collapsed);
+
+// Draws a rail section label: 12 above, a 16 line and 4 below, inset 16 from
+// the content left, in label medium on_surface_variant.
+void SectionLabel(const char* text);
 
 // A card: a rounded surfaceContainerLow child that sizes itself to its content.
 void CardBegin(const char* id);

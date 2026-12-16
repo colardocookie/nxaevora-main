@@ -188,15 +188,17 @@ void ApplyTheme(const Scheme& scheme, float ui_scale) {
     }
 
     g_theme.scheme = scheme;
-    g_theme.scale = std::clamp(ui_scale, kMinUiScale, kMaxUiScale);
+    g_theme.scale = std::clamp(ui_scale, kMinThemeScale, kMaxThemeScale);
     g_theme.corner_small = kCornerSmallPx * g_theme.scale;
     g_theme.corner_medium = kCornerMediumPx * g_theme.scale;
     g_theme.corner_large = kCornerLargePx * g_theme.scale;
     g_theme.title_large = kTitleLargePx * g_theme.scale;
+    g_theme.headline_medium = kHeadlineMediumPx * g_theme.scale;
     g_theme.title_medium = kTitleMediumPx * g_theme.scale;
     g_theme.body_large = kBodyLargePx * g_theme.scale;
     g_theme.body_medium = kBodyMediumPx * g_theme.scale;
     g_theme.label_large = kLabelLargePx * g_theme.scale;
+    g_theme.label_medium = kLabelMediumPx * g_theme.scale;
 
     ImGuiStyle& style = ImGui::GetStyle();
     style = g_base_style;

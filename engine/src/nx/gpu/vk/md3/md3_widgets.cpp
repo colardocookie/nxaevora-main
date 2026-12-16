@@ -256,6 +256,22 @@ ImU32 LayerForState(TweenId id, ImU32 container, ImU32 on_color, const ItemState
 // The visible area of the page window.
 ImRect PageVisibleRect() { return PageWindow()->InnerRect; }
 
+void DrawTooltip(const char* label, const Theme& theme) {
+    const float s = theme.scale;
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, FadeColor(ToImU32(theme.scheme.surface_container_highest)));
+    ImGui::PushStyleColor(ImGuiCol_Text, FadeColor(ToImU32(theme.scheme.on_surface)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(kRailTooltipPaddingXPx * s, kRailTooltipPaddingYPx * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, theme.corner_small);
+    ImGui::BeginTooltip();
+    PushFontSize(kBodyMediumPx);
+    ImGui::TextUnformatted(label);
+    ImGui::PopFont();
+    ImGui::EndTooltip();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+}
+
 } // namespace
 
 bool Button(const char* id, const char* label, ButtonKind kind) {
@@ -522,7 +538,8 @@ bool Switch(const char* id, bool* value) {
     return state.pressed;
 }
 
-bool NavItem(const char* id, uint32_t icon_code, const char* label, bool selected) {
+bool NavItem(const char* id, uint32_t icon_code, const char* label, bool selected, bool collapsed) {
+    if (id == nullptr || label == nullptr) return false;
     const Theme& theme = CurrentTheme();
     const float s = theme.scale;
     const float width = ImGui::GetContentRegionAvail().x;
@@ -534,45 +551,63 @@ bool NavItem(const char* id, uint32_t icon_code, const char* label, bool selecte
 
     const float select_t = Tween(item_id ^ kRailIndicatorSalt, selected ? 1.0f : 0.0f,
                                  kDurationShortLongMs, kCurveStandard);
-    const float indicator_width = kRailIndicatorWidthPx * s;
-    const float indicator_height = kRailIndicatorHeightPx * s;
-    const ImRect indicator(
-        ImVec2(box.Min.x + (width - indicator_width) * 0.5f, box.Min.y + kRailIndicatorTopPx * s),
-        ImVec2(box.Min.x + (width + indicator_width) * 0.5f,
-               box.Min.y + kRailIndicatorTopPx * s + indicator_height));
-
+    const ImU32 secondary_container = ToImU32(theme.scheme.secondary_container);
     const ImU32 on_secondary_container = ToImU32(theme.scheme.on_secondary_container);
+    const ImU32 on_surface_variant = ToImU32(theme.scheme.on_surface_variant);
+    const float rounding = kRailItemCornerPx * s;
     ImDrawList* draw = ImGui::GetWindowDrawList();
     if (select_t > 0.0f) {
-        const float active_width = indicator_width * select_t;
-        const float center_x = (indicator.Min.x + indicator.Max.x) * 0.5f;
-        draw->AddRectFilled(ImVec2(center_x - active_width * 0.5f, indicator.Min.y),
-                            ImVec2(center_x + active_width * 0.5f, indicator.Max.y),
-                            FadeColor(ToImU32(theme.scheme.secondary_container)),
-                            indicator_height * 0.5f);
+        draw->AddRectFilled(box.Min, box.Max, FadeColor(secondary_container, select_t), rounding);
     }
-    if (!selected) {
-        const float alpha = TweenLayerAlpha(item_id, state);
-        if (alpha > 0.0f) {
-            draw->AddRectFilled(indicator.Min, indicator.Max,
-                                FadeColor(StateLayerOver(ToImU32(theme.scheme.on_surface), alpha)),
-                                indicator_height * 0.5f);
-        }
+    const float layer_alpha = TweenLayerAlpha(item_id, state);
+    if (layer_alpha > 0.0f) {
+        const ImU32 layer_color = selected ? on_secondary_container : ToImU32(theme.scheme.on_surface);
+        draw->AddRectFilled(box.Min, box.Max, FadeColor(StateLayerOver(layer_color, layer_alpha)), rounding);
     }
 
-    const ImU32 icon_color =
-        selected ? on_secondary_container : ToImU32(theme.scheme.on_surface_variant);
-    DrawIcon(icon_code, indicator, kIconSizePx * s, icon_color);
-
-    const ImU32 label_color = selected ? ToImU32(theme.scheme.on_surface) : icon_color;
-    const ImRect label_box(ImVec2(box.Min.x, indicator.Max.y + kRailLabelGapPx * s),
-                           ImVec2(box.Max.x, box.Max.y));
-    const ImVec2 label_size = TextSize(label, kRailLabelPx * s);
-    DrawTextAt(label, ImVec2(box.Min.x + (width - label_size.x) * 0.5f,
-                             label_box.Min.y + (label_box.GetHeight() - label_size.y) * 0.5f),
-               kRailLabelPx * s, label_color);
-    DrawFocusRing(box, theme.corner_small, theme, state.focus_visible);
+    const ImU32 content_color = selected ? on_secondary_container : on_surface_variant;
+    const float icon_size = kRailIconSizePx * s;
+    if (collapsed) {
+        const ImRect icon_box(
+            ImVec2(box.Min.x + (width - icon_size) * 0.5f, box.Min.y + (height - icon_size) * 0.5f),
+            ImVec2(box.Min.x + (width + icon_size) * 0.5f, box.Min.y + (height + icon_size) * 0.5f));
+        DrawIcon(icon_code, icon_box, icon_size, content_color);
+    } else {
+        const float icon_x = box.Min.x + kRailItemPaddingPx * s;
+        const ImRect icon_box(ImVec2(icon_x, box.Min.y + (height - icon_size) * 0.5f),
+                              ImVec2(icon_x + icon_size, box.Min.y + (height + icon_size) * 0.5f));
+        DrawIcon(icon_code, icon_box, icon_size, content_color);
+        const float label_x = icon_box.Max.x + kRailIconGapPx * s;
+        const ImVec2 label_size = TextSize(label, theme.label_large);
+        const ImVec2 label_pos(label_x, box.Min.y + (height - label_size.y) * 0.5f);
+        draw->PushClipRect(box.Min, box.Max, true);
+        DrawTextAt(label, label_pos, theme.label_large, content_color);
+        draw->PopClipRect();
+    }
+    DrawFocusRing(box, rounding, theme, state.focus_visible);
+    if (collapsed && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) DrawTooltip(label, theme);
     return state.pressed;
+}
+
+void SectionLabel(const char* text) {
+    if (text == nullptr) return;
+    const Theme& theme = CurrentTheme();
+    const float s = theme.scale;
+    const float total_height =
+        (kSectionLabelGapAbovePx + kSectionLabelLineHeightPx + kSectionLabelGapBelowPx) * s;
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    ImFont* font = ImGui::GetFont();
+    if (draw != nullptr && font != nullptr) {
+        const ImVec2 text_size = font->CalcTextSizeA(theme.label_medium, FLT_MAX, 0.0f, text);
+        const float line_height = kSectionLabelLineHeightPx * s;
+        const ImVec2 pos(origin.x + kSectionLabelInsetPx * s,
+                         origin.y + kSectionLabelGapAbovePx * s +
+                             (line_height - text_size.y) * 0.5f);
+        draw->AddText(font, theme.label_medium, pos,
+                      FadeColor(ToImU32(theme.scheme.on_surface_variant)), text);
+    }
+    ImGui::Dummy(ImVec2(0.0f, total_height));
 }
 
 void CardBegin(const char* id) {
