@@ -33,6 +33,7 @@ typedef struct {
     float fvalue;      /* FLOAT */
     char text[IMGUI_SETTING_TEXT_MAX]; /* TEXT: the value; a TEXT with has_words is a choice of imgui_settings_text_word */
     size_t text_size;                  /* TEXT: the size of the .ini's field; 0 for other types */
+    const char* def;                   /* the .ini's default, NULL for none */
 } ImguiSettingRow;
 
 /* the window that shows pages: the engine menu */
@@ -61,6 +62,9 @@ int imgui_settings_text_word(const char* key, int i, char* value, size_t vn, cha
 /* the full text of a TEXT setting: 1 with the value in out, or 0 for an unknown key, a key that is not TEXT, or
    a value that does not fit in n (out is "") */
 int imgui_settings_text(const char* key, char* out, size_t n);
+/* the default of a setting as the menu shows it: 1, or 0 with out "" for an unknown key, no default, or a NULL or zero
+   size out. A text too long for n is cut and ends in the buffer. */
+int imgui_settings_default_text(const char* key, char* out, size_t n);
 /* key set to value (the .ini's text). The main thread applies it and saves it, so the row shows the old value for a
    moment */
 void imgui_settings_set(const char* key, const char* value);

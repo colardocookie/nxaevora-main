@@ -807,7 +807,7 @@ bool ComboItems(int* index, const char* const* items, int count, const int* disa
                    theme.body_large,
                    item_disabled ? on_surface : (selected ? selected_text : on_surface), text_alpha);
         if (item_state.pressed && !item_disabled) {
-            if (!selected) *index = i;
+            if (i != *index) *index = i;
             picked = true;
             if (closing != nullptr) *closing = true;
         }

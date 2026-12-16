@@ -187,4 +187,13 @@ int MenuModelRows(const ImguiSettingRow* rows, const int* shown, const int* cust
     return written;
 }
 
+MenuPaneNote MenuPaneNoteOf(const ImguiSettingRow* row, bool blocked) {
+    if (row == nullptr) return blocked ? MenuPaneNote::kBlocked : MenuPaneNote::kAtOnce;
+    if ((row->flags & IMGUI_SETTING_LOCKED) != 0) return MenuPaneNote::kHeld;
+    if (blocked) return MenuPaneNote::kBlocked;
+    if ((row->flags & IMGUI_SETTING_RESTART) != 0) return MenuPaneNote::kSavedAfterRestart;
+    if ((row->flags & IMGUI_SETTING_STARTUP) != 0) return MenuPaneNote::kAfterRestart;
+    return MenuPaneNote::kAtOnce;
+}
+
 } // namespace menu

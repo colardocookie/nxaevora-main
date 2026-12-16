@@ -29,6 +29,7 @@ constexpr float kRowCorner = 4.0f;
 constexpr float kListBottomPad = 24.0f;
 constexpr float kSliderHandleCorner = 2.0f;
 constexpr uint32_t kSelectSalt = 0x9E3779B9u;
+constexpr uint32_t kSwitchIdSalt = 0x3C6EF372u;
 
 constexpr const char* kEditFieldId = "##edit";
 constexpr const char* kPopupId = "##menu";
@@ -253,7 +254,8 @@ void DrawRowLabel(const RowView& view, ImU32 color_role, float alpha_mul) {
 void DrawSwitchRow(const RowView& view) {
     if (view.control == nullptr) return;
     const MenuRect control = view.parts.control;
-    md3::DrawSwitch(ToRect(control), view.control->on, view.enabled, view.id, md3::ItemState{});
+    md3::DrawSwitch(ToRect(control), view.control->on, view.enabled, view.id ^ kSwitchIdSalt,
+                    md3::ItemState{});
 }
 
 void DrawEditMark(const RowView& view, ImU32 color_role, float alpha_mul) {
@@ -598,9 +600,15 @@ void DrawEditField(const RowView& view, MenuEvent& event) {
 }
 
 void DrawDropdownPopup(const RowView& view, MenuChoicesFn choices, MenuEvent& event) {
-    if (choices == nullptr || view.theme == nullptr || g_list.dropdown_popup == 0) return;
+    if (choices == nullptr || view.theme == nullptr || g_list.dropdown_popup == 0) {
+        ClosePopupState();
+        return;
+    }
     const MenuChoices items = choices(view.index);
-    if (items.items == nullptr || items.count <= 0) return;
+    if (items.items == nullptr || items.count <= 0) {
+        ClosePopupState();
+        return;
+    }
     const md3::Theme& theme = *view.theme;
     const float scale = view.scale;
     float widest = 0.0f;
@@ -618,7 +626,10 @@ void DrawDropdownPopup(const RowView& view, MenuChoicesFn choices, MenuEvent& ev
     const MenuRect popup = MenuPopupRect(ToMenuRect(view.box), ToMenuRect(visible), content_w, content_h, scale);
     const float popup_w = popup.x1 - popup.x0;
     const float popup_h = popup.y1 - popup.y0;
-    if (!(popup_w > 0.0f) || !(popup_h > 0.0f)) return;
+    if (!(popup_w > 0.0f) || !(popup_h > 0.0f)) {
+        ClosePopupState();
+        return;
+    }
     const ImGuiID popup_id = g_list.dropdown_popup;
     const int current = (items.index >= 0 && items.index < items.count) ? items.index : 0;
     const bool cancel_pressed = ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
@@ -699,6 +710,7 @@ MenuEvent MenuListDraw(MenuSelection& selection, const MenuRow* rows, const Menu
     if (rows == nullptr || count <= 0) {
         MenuSelectionResolve(selection, rows, count, 0, true);
         if (g_list.dropdown_row != 0) ClosePopupState();
+        if (g_list.edit_row != 0) md3::CancelTextEditing();
         g_list.edit_row = 0;
         g_list.edit_pending = false;
         g_list.edit_started = false;
@@ -738,6 +750,7 @@ MenuEvent MenuListDraw(MenuSelection& selection, const MenuRow* rows, const Menu
             }
         }
         if (!alive) {
+            md3::CancelTextEditing();
             g_list.edit_row = 0;
             g_list.edit_pending = false;
             g_list.edit_started = false;
@@ -886,14 +899,6 @@ MenuEvent MenuListDraw(MenuSelection& selection, const MenuRow* rows, const Menu
                     g_list.edit_started = false;
                     g_list.edit_ended = true;
                 }
-            }
-            const float ring = md3::kFocusRingPx * scale;
-            if (ring > 0.0f && geometry.box.GetWidth() > 2.0f * ring &&
-                geometry.box.GetHeight() > 2.0f * ring) {
-                const ImRect ring_box(ImVec2(geometry.box.Min.x + ring, geometry.box.Min.y + ring),
-                                      ImVec2(geometry.box.Max.x - ring, geometry.box.Max.y - ring));
-                const float ring_rounding = std::max(0.0f, std::max(top_radius, bottom_radius) - ring);
-                md3::DrawFocusRing(ring_box, ring_rounding, theme, view.focus_visible);
             }
             if (view.row->kind == MenuRowKind::kDropdown && g_list.dropdown_row == view.id)
                 DrawDropdownPopup(view, choices, event);

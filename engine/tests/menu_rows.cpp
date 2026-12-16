@@ -6,6 +6,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 
 #include "nx/gpu/vk/menu_rows.h"
@@ -615,6 +616,22 @@ bool RowPartsCases() {
     return true;
 }
 
+bool ValueWidthCases() {
+    const menu::MenuRect row{256.3f, 100.0f, 1000.0f, 152.0f};
+    const menu::MenuRowKind kinds[] = {menu::MenuRowKind::kDropdown, menu::MenuRowKind::kValue};
+    const float scales[] = {1.0f, 1.5f};
+    for (menu::MenuRowKind kind : kinds) {
+        for (float scale : scales) {
+            const menu::MenuRowParts got =
+                menu::MenuRowLayout(kind, row, 37.3f, false, scale);
+            const float width = got.value.x1 - got.value.x0;
+            if (!Check(width >= 37.3f, "value part is not narrower than its text")) return false;
+            if (!Near("value part width rounds up to 38", width, 38.0)) return false;
+        }
+    }
+    return true;
+}
+
 bool ScaleCases() {
     const menu::MenuRect row{256.0f, 100.0f, 860.0f, 152.0f};
     const menu::MenuRect scaled_row{384.0f, 150.0f, 1290.0f, 228.0f};
@@ -766,6 +783,166 @@ bool PopupCases() {
     return true;
 }
 
+struct HintCase {
+    menu::MenuHintKey key;
+    const char* label;
+};
+
+bool CheckBar(const char* name, const menu::MenuRow* row, menu::MenuBarMode mode,
+              const HintCase* want, int want_count) {
+    menu::MenuHint got[menu::kMenuHintMax]{};
+    const int count = menu::MenuBarHints(row, mode, got);
+    if (!CheckIndex(name, count, want_count)) return false;
+    for (int i = 0; i < count; ++i) {
+        if (!Check(got[i].key == want[i].key, name)) return false;
+        if (!Check(got[i].label != nullptr && want[i].label != nullptr &&
+                       std::strcmp(got[i].label, want[i].label) == 0,
+                   name)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool BarCases() {
+    using menu::MenuBarMode;
+    using menu::MenuHintKey;
+    using menu::MenuRow;
+    using menu::MenuRowKind;
+
+    const unsigned all_actions =
+        menu::MenuActionBit(menu::MenuAction::kToggle) | menu::MenuActionBit(menu::MenuAction::kOpen) |
+        menu::MenuActionBit(menu::MenuAction::kEdit) | menu::MenuActionBit(menu::MenuAction::kRun) |
+        menu::MenuActionBit(menu::MenuAction::kLoad) | menu::MenuActionBit(menu::MenuAction::kSave) |
+        menu::MenuActionBit(menu::MenuAction::kDelete) | menu::MenuActionBit(menu::MenuAction::kBind) |
+        menu::MenuActionBit(menu::MenuAction::kUnbind) | menu::MenuActionBit(menu::MenuAction::kDefault) |
+        menu::MenuActionBit(menu::MenuAction::kClear);
+
+    {
+        MenuRow row = Row("switch");
+        row.kind = MenuRowKind::kSwitch;
+        const HintCase want[] = {
+            {MenuHintKey::kA, "Change"},
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar switch", &row, MenuBarMode::kNormal, want, 3)) return false;
+    }
+    {
+        MenuRow row = Row("dropdown");
+        row.kind = MenuRowKind::kDropdown;
+        const HintCase want[] = {
+            {MenuHintKey::kA, "Choose"},
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar dropdown", &row, MenuBarMode::kNormal, want, 3)) return false;
+    }
+    {
+        MenuRow row = Row("slider");
+        row.kind = MenuRowKind::kSlider;
+        const HintCase want[] = {
+            {MenuHintKey::kAdjust, "Adjust"},
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar slider", &row, MenuBarMode::kNormal, want, 3)) return false;
+    }
+    {
+        MenuRow row = Row("number");
+        row.kind = MenuRowKind::kNumber;
+        const HintCase want[] = {
+            {MenuHintKey::kA, "Edit"},
+            {MenuHintKey::kAdjust, "Adjust"},
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar number", &row, MenuBarMode::kNormal, want, 4)) return false;
+    }
+    {
+        MenuRow row = Row("value");
+        const HintCase want[] = {
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar value", &row, MenuBarMode::kNormal, want, 2)) return false;
+    }
+    {
+        MenuRow row = Row("disabled number");
+        row.kind = MenuRowKind::kNumber;
+        row.enabled = false;
+        const HintCase want[] = {
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar disabled number", &row, MenuBarMode::kNormal, want, 2)) return false;
+    }
+    {
+        MenuRow row = Row("slot used");
+        row.kind = MenuRowKind::kSlotUsed;
+        row.possible = all_actions;
+        const HintCase want[] = {
+            {MenuHintKey::kA, "Load"},
+            {MenuHintKey::kX, "Save"},
+            {MenuHintKey::kY, "Delete"},
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar slot used", &row, MenuBarMode::kNormal, want, 5)) return false;
+    }
+    {
+        MenuRow row = Row("pad binding");
+        row.kind = MenuRowKind::kPadBinding;
+        row.possible = all_actions;
+        const HintCase want[] = {
+            {MenuHintKey::kA, "Bind"},
+            {MenuHintKey::kX, "Clear"},
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar pad binding", &row, MenuBarMode::kNormal, want, 4)) return false;
+    }
+    {
+        MenuRow row = Row("slot save only");
+        row.kind = MenuRowKind::kSlotUsed;
+        row.possible = menu::MenuActionBit(menu::MenuAction::kSave);
+        const HintCase want[] = {
+            {MenuHintKey::kX, "Save"},
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar slot save only", &row, MenuBarMode::kNormal, want, 3)) return false;
+    }
+    {
+        const HintCase want[] = {
+            {MenuHintKey::kA, "Select"},
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar null row", nullptr, MenuBarMode::kNormal, want, 3)) return false;
+    }
+    {
+        MenuRow row = Row("slider");
+        row.kind = MenuRowKind::kSlider;
+        const HintCase want[] = {
+            {MenuHintKey::kA, "Choose"},
+            {MenuHintKey::kB, "Cancel"},
+        };
+        if (!CheckBar("bar popup slider", &row, MenuBarMode::kPopup, want, 2)) return false;
+        if (!CheckBar("bar popup null", nullptr, MenuBarMode::kPopup, want, 2)) return false;
+    }
+    {
+        MenuRow row = Row("number");
+        row.kind = MenuRowKind::kNumber;
+        const HintCase want[] = {
+            {MenuHintKey::kA, "Done"},
+            {MenuHintKey::kB, "Cancel"},
+        };
+        if (!CheckBar("bar edit number", &row, MenuBarMode::kEdit, want, 2)) return false;
+    }
+    return true;
+}
+
 bool StepCases() {
     if (!CheckIndex("step int 5 up 1", menu::MenuStepInt(5, 0, 10, 1, 1), 6)) return false;
     if (!CheckIndex("step int 5 down 1", menu::MenuStepInt(5, 0, 10, 1, -1), 4)) return false;
@@ -799,10 +976,12 @@ int main() {
     if (!SelectionCases()) return 1;
     if (!ActionCases()) return 1;
     if (!RowPartsCases()) return 1;
+    if (!ValueWidthCases()) return 1;
     if (!ScaleCases()) return 1;
     if (!NarrowCases()) return 1;
     if (!SliderCases()) return 1;
     if (!PopupCases()) return 1;
+    if (!BarCases()) return 1;
     if (!StepCases()) return 1;
 
     std::printf("menu_rows_test: all cases passed\n");

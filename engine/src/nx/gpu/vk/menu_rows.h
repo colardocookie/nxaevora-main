@@ -120,6 +120,21 @@ MenuRowActions MenuActionsOf(const MenuRow& row);
 // The action of a button when it is possible, else kNone.
 MenuAction MenuActionFor(const MenuRow& row, MenuButton button);
 
+// The bottom bar of the engine menu: the action labels and the hints of a row.
+enum class MenuBarMode { kNormal, kPopup, kEdit };
+enum class MenuHintKey { kA, kX, kY, kAdjust, kB, kPage };
+struct MenuHint {
+    MenuHintKey key = MenuHintKey::kA;
+    const char* label = nullptr;
+};
+inline constexpr int kMenuHintMax = 6;
+
+// The label of an action in the bottom bar, NULL for kNone.
+const char* MenuActionLabel(MenuAction action);
+
+// The hints of the bottom bar in their order. A NULL row is a page without a row list.
+int MenuBarHints(const MenuRow* row, MenuBarMode mode, MenuHint out[kMenuHintMax]);
+
 struct MenuRect {
     float x0 = 0.0f;
     float y0 = 0.0f;
@@ -136,7 +151,8 @@ struct MenuRowParts {
 
 // Returns the parts of a row in pixels. A part without a place is empty at the
 // right inner edge and the middle of the row. value_w is the measured value
-// text width. A scale that is not positive or not finite counts as 1; a
+// text width; it is rounded up to a whole pixel so the part is not narrower
+// than the text. A scale that is not positive or not finite counts as 1; a
 // negative or not finite value_w counts as 0.
 MenuRowParts MenuRowLayout(MenuRowKind kind, const MenuRect& row, float value_w, bool restart,
                            float scale);

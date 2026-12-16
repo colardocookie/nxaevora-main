@@ -69,6 +69,9 @@ static const IniOpt DEBUG[] = {
     {"imgui", "1", "the windows", INI_INT, 0, &g_fullscreen, 0, 1, NULL, "Imgui", "Off|On", 0, 0, 0, NULL},
     {"renderdoc", "", "the captures", INI_TEXT, INI_STARTUP, g_renderdoc_text, 0, 0, NULL, "RenderDoc captures",
      NULL, 0, 0, sizeof g_renderdoc_text, NULL},
+    {"nodefault", NULL, "no default", INI_INT, 0, &g_language, 0, 1, NULL, "No default", NULL, 0, 0, 0, NULL},
+    {"mismatch", "none", "mismatch", INI_TEXT, 0, g_renderdoc_text, 0, 0, NULL, "Mismatch", "a=Alpha|b=Beta",
+     0, 0, sizeof g_renderdoc_text, NULL},
     {NULL, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, NULL, 0, 0, 0, NULL}};
 static const IniOpt GRAPHICS[] = {
     {"render_resolution", "1", "the size", INI_INT, INI_STARTUP, &g_resolution, 0, 3, NULL, "Render resolution",
@@ -147,6 +150,8 @@ static const IniOpt VISUALS[] = {
      "The game's sun shadows cut the fog light into shafts. Needs Volumetric light on and the game's Shadows setting on.",
      INI_INT, 0, &g_volumetric_light_shadow, 0, 1, NULL, "Volumetric light shadow", "Off|On", 0, 0, 0,
      "Volumetric fog"},
+    {"anisotropy", "4.0", "a preset default by number", INI_INT, 0, &g_aniso, 0, 16, NULL, "Anisotropy number",
+     "Game's|#x", 0, 0, 0, NULL},
     {NULL, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, NULL, 0, 0, 0, NULL}};
 static const IniOpt PERFORMANCE[] = {
     {"fps_limit", "game", "the limit", INI_TEXT, 0, g_fps_text, 0, 0, NO_SET, "FPS limit", NULL, 0, 0, sizeof g_fps_text, NULL},
@@ -489,6 +494,40 @@ int main(void) {
     check(row_of("Performance", "heap_max_mb", &r) && r.ivalue == 2048 && (r.flags & IMGUI_SETTING_RESTART),
           "a saved number in a text");
     g_saved_key = NULL;
+
+    /* the default of a setting as the menu shows it, and the stored default of the row */
+    {
+        char def[32];
+        check(row_of("Display", "fullscreen", &r) && r.def != NULL && !strcmp(r.def, "1"),
+              "a row with a default");
+        check(row_of("Debug", "nodefault", &r) && r.def == NULL, "a row without a default");
+        check(imgui_settings_default_text("fullscreen", def, sizeof def) && !strcmp(def, "On"),
+              "an int with words shows its word");
+        check(imgui_settings_default_text("jit_opt", def, sizeof def) && !strcmp(def, "O2"),
+              "a text with words shows its label");
+        check(imgui_settings_default_text("fps_limit", def, sizeof def) && !strcmp(def, "Game's pace"),
+              "a preset found by its text through the changed fps_limit row");
+        check(imgui_settings_default_text("anisotropy", def, sizeof def) && !strcmp(def, "4x"),
+              "a preset found by its number");
+        check(imgui_settings_default_text("grade_saturation", def, sizeof def) && !strcmp(def, "1.00"),
+              "a float shows two decimals");
+        check(imgui_settings_default_text("log", def, sizeof def) && !strcmp(def, "1"),
+              "a plain int shows the default text");
+        check(imgui_settings_default_text("mismatch", def, sizeof def) && !strcmp(def, "none"),
+              "a default with no match shows the default text");
+        strcpy(def, "x");
+        check(!imgui_settings_default_text("nodefault", def, sizeof def) && def[0] == 0,
+              "no default gives 0 and an empty text");
+        strcpy(def, "x");
+        check(!imgui_settings_default_text("nothing", def, sizeof def) && def[0] == 0,
+              "an unknown key gives 0 and an empty text");
+        char small[5];
+        check(imgui_settings_default_text("fps_limit", small, sizeof small) && !strcmp(small, "Game") &&
+                  small[sizeof small - 1] == 0,
+              "a buffer that is too small cuts the text and ends it");
+        check(!imgui_settings_default_text("fullscreen", NULL, 16), "a NULL out gives 0");
+        check(!imgui_settings_default_text("fullscreen", def, 0), "a zero size out gives 0");
+    }
 
     puts("imgui_settings: ok");
     return 0;

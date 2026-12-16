@@ -309,6 +309,29 @@ int main() {
         Check(menu::MenuModelRows(rows, all, nullptr, 4, nullptr, 8) == 0, "NULL out gives 0");
     }
 
+    // The pane note: locked, then blocked, then restart, then startup, else at once; a NULL row only follows blocked.
+    {
+        ImguiSettingRow row = Row(IMGUI_SETTING_INT, 0, 1, 1, 0, 0);
+        Check(menu::MenuPaneNoteOf(&row, false) == menu::MenuPaneNote::kAtOnce, "no flag gives at once");
+        Check(menu::MenuPaneNoteOf(&row, true) == menu::MenuPaneNote::kBlocked, "blocked gives blocked");
+        row.flags = IMGUI_SETTING_STARTUP;
+        Check(menu::MenuPaneNoteOf(&row, false) == menu::MenuPaneNote::kAfterRestart,
+              "startup gives after restart");
+        row.flags = IMGUI_SETTING_STARTUP | IMGUI_SETTING_RESTART;
+        Check(menu::MenuPaneNoteOf(&row, false) == menu::MenuPaneNote::kSavedAfterRestart,
+              "startup and restart give saved after restart");
+        row.flags = IMGUI_SETTING_LOCKED | IMGUI_SETTING_STARTUP | IMGUI_SETTING_RESTART;
+        Check(menu::MenuPaneNoteOf(&row, true) == menu::MenuPaneNote::kHeld,
+              "locked gives held before blocked");
+        row.flags = IMGUI_SETTING_RESTART;
+        Check(menu::MenuPaneNoteOf(&row, true) == menu::MenuPaneNote::kBlocked,
+              "blocked gives blocked before restart");
+        Check(menu::MenuPaneNoteOf(nullptr, false) == menu::MenuPaneNote::kAtOnce,
+              "NULL row not blocked gives at once");
+        Check(menu::MenuPaneNoteOf(nullptr, true) == menu::MenuPaneNote::kBlocked,
+              "NULL row blocked gives blocked");
+    }
+
     std::puts("menu_settings: ok");
     return 0;
 }

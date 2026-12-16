@@ -68,5 +68,10 @@ struct MenuModelRow {
 int MenuModelRows(const ImguiSettingRow* rows, const int* shown, const int* custom, int count,
                   MenuModelRow* out, int max);
 
+/* The note line of a supporting pane for a row: locked, then blocked, then restart, then startup, else at once. A NULL row
+   is blocked only when blocked is set. */
+enum class MenuPaneNote { kAtOnce, kAfterRestart, kSavedAfterRestart, kHeld, kBlocked };
+MenuPaneNote MenuPaneNoteOf(const ImguiSettingRow* row, bool blocked);
+
 } // namespace menu
 #endif

@@ -306,6 +306,64 @@ MenuAction MenuActionFor(const MenuRow& row, MenuButton button) {
     return entry.possible ? entry.action : MenuAction::kNone;
 }
 
+const char* MenuActionLabel(MenuAction action) {
+    switch (action) {
+    case MenuAction::kNone: return nullptr;
+    case MenuAction::kToggle: return "Change";
+    case MenuAction::kOpen: return "Choose";
+    case MenuAction::kEdit: return "Edit";
+    case MenuAction::kRun: return "Select";
+    case MenuAction::kLoad: return "Load";
+    case MenuAction::kSave: return "Save";
+    case MenuAction::kDelete: return "Delete";
+    case MenuAction::kBind: return "Bind";
+    case MenuAction::kUnbind: return "None";
+    case MenuAction::kDefault: return "Default";
+    case MenuAction::kClear: return "Clear";
+    }
+    return nullptr;
+}
+
+int MenuBarHints(const MenuRow* row, MenuBarMode mode, MenuHint out[kMenuHintMax]) {
+    if (out == nullptr) return 0;
+    int count = 0;
+    switch (mode) {
+    case MenuBarMode::kPopup:
+        out[count++] = {MenuHintKey::kA, "Choose"};
+        out[count++] = {MenuHintKey::kB, "Cancel"};
+        return count;
+    case MenuBarMode::kEdit:
+        out[count++] = {MenuHintKey::kA, "Done"};
+        out[count++] = {MenuHintKey::kB, "Cancel"};
+        return count;
+    case MenuBarMode::kNormal:
+        if (row == nullptr) {
+            out[count++] = {MenuHintKey::kA, "Select"};
+            out[count++] = {MenuHintKey::kB, "Close"};
+            out[count++] = {MenuHintKey::kPage, "Page"};
+            return count;
+        }
+        {
+            const MenuAction a = MenuActionFor(*row, kMenuButtonA);
+            if (a != MenuAction::kNone) out[count++] = {MenuHintKey::kA, MenuActionLabel(a)};
+        }
+        {
+            const MenuAction x = MenuActionFor(*row, kMenuButtonX);
+            if (x != MenuAction::kNone) out[count++] = {MenuHintKey::kX, MenuActionLabel(x)};
+        }
+        {
+            const MenuAction y = MenuActionFor(*row, kMenuButtonY);
+            if (y != MenuAction::kNone) out[count++] = {MenuHintKey::kY, MenuActionLabel(y)};
+        }
+        if (row->enabled && (row->kind == MenuRowKind::kSlider || row->kind == MenuRowKind::kNumber))
+            out[count++] = {MenuHintKey::kAdjust, "Adjust"};
+        out[count++] = {MenuHintKey::kB, "Close"};
+        out[count++] = {MenuHintKey::kPage, "Page"};
+        return count;
+    }
+    return 0;
+}
+
 MenuRowParts MenuRowLayout(MenuRowKind kind, const MenuRect& row, float value_w, bool restart,
                            float scale) {
     const float s = ValidScale(scale);
@@ -328,7 +386,7 @@ MenuRowParts MenuRowLayout(MenuRowKind kind, const MenuRect& row, float value_w,
     parts.value = EmptyAt(m.right, m.mid_y);
     parts.control = EmptyAt(m.right, m.mid_y);
     parts.icon = EmptyAt(m.right, m.mid_y);
-    LayoutRowParts(parts, row, m, s, kind, ValidWidth(value_w));
+    LayoutRowParts(parts, row, m, s, kind, std::ceil(ValidWidth(value_w)));
     LayoutLabel(parts, row, m, restart);
     return parts;
 }

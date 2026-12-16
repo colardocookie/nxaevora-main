@@ -125,6 +125,7 @@ extern "C" EngineMenuPointer engine_menu_pointer(int phase, uint64_t id, float f
 #include <atomic>
 #include <cfloat>
 #include <cstdio>
+#include <cstdlib>
 
 #include "imgui_internal.h"
 #include "nx/gpu/vk/debug_stats.h"
@@ -144,6 +145,7 @@ extern "C" EngineMenuPointer engine_menu_pointer(int phase, uint64_t id, float f
 #include "nx/gpu/vk/md3/md3_widgets.h"
 #include "nx/gpu/vk/menu_layout.h"
 #include "nx/gpu/vk/menu_list.h"
+#include "nx/gpu/vk/menu_pane.h"
 #include "nx/gpu/vk/menu_settings.h"
 // common.h, log.h and arceus_graphics.h hold C functions and have no extern "C" guard: a C++ unit needs the block.
 extern "C" {
@@ -183,6 +185,8 @@ constexpr float kPageSlidePx = 16.0f;
 constexpr float kListTitleTopPx = 24.0f;
 constexpr float kListTitleGapPx = 16.0f;
 constexpr float kListScrollbarGapPx = 16.0f;
+// The pane starts this far below the top of the body.
+constexpr float kPaneTopPx = 24.0f;
 
 // Rail padding, title and collapsed section gap, pixels at 1080p.
 constexpr float kRailPaddingXPx = 12.0f;
@@ -222,7 +226,15 @@ constexpr const char* kControllersPageName = "Controllers";
 constexpr const char* kRestartSupporting = "Saved. Applies after a restart.";
 constexpr const char* kDlssModuleReason = "needs " SNX_MODULE_DLSS_FILE " beside the program";
 constexpr size_t kUpscalerReasonSize = 160;
+constexpr size_t kPaneRangeMax = 64;
+constexpr size_t kPaneDefaultMax = 128;
 constexpr const char* kTextOnlySupporting = "Edit it in the .ini file";
+constexpr const char* kPaneNoteAtOnce = "Applies at once.";
+constexpr const char* kPaneNoteAfterRestart = "Applies after a restart.";
+constexpr const char* kPaneNoteSavedAfterRestart = "Saved. Applies after a restart.";
+constexpr const char* kPaneNoteHeld =
+    "The command line sets this value. It cannot change in this run.";
+constexpr const char* kReduceMotionHelp = "Turns off the animations";
 constexpr double kPresetEpsilon = 1e-6;
 
 // FSR and XeSS are built on Windows only (engine/src/nx/CMakeLists.txt, upscaler_host.c): elsewhere they have no
@@ -260,6 +272,9 @@ constexpr int kTextFieldLogMax = 1;
 constexpr float kRightWidthComboPx = 240.0f;
 constexpr float kRightWidthNumberPx = 240.0f;
 constexpr float kRightWidthSliderPx = 280.0f;
+
+extern MenuRow g_menu_rows[kMenuRowMax];
+extern int g_menu_count;
 
 // The preset row whose Custom entry was picked: its number field stays below the
 // dropdown, as in the old window, even when the value is one of the presets.
@@ -319,6 +334,7 @@ struct MenuState {
     float page_scroll_target;
     bool page_scroll_animating;
     int rail_page;
+    int selected_row = -1;
     menu::MenuSelection selection;
 };
 
@@ -396,21 +412,58 @@ float DrawHintGroup(ImDrawList* draw, float x, float center_y, const char* glyph
     return x + gap + size.x;
 }
 
-void DrawHintsForDevice(ImDrawList* draw, InputDevice device, float x, float center_y, float alpha,
-                        const md3::Theme& theme) {
-    if (device == InputDevice::Mouse) return;
+float DrawHintsForDevice(ImDrawList* draw, InputDevice device, float x, float center_y, float alpha,
+                         const md3::Theme& theme, const menu::MenuRow* row, menu::MenuBarMode mode) {
+    if (device == InputDevice::Mouse) return x;
+    menu::MenuHint hints[menu::kMenuHintMax];
+    const int count = menu::MenuBarHints(row, mode, hints);
     const float s = theme.scale;
     const float group_gap = kHintGroupGapPx * s;
-    if (device == InputDevice::Gamepad) {
-        x = DrawHintGroup(draw, x, center_y, "A", "Select", HintKind::Round, theme, alpha) + group_gap;
-        x = DrawHintGroup(draw, x, center_y, "B", "Back", HintKind::Round, theme, alpha) + group_gap;
-        x = DrawHintGroup(draw, x, center_y, "LB", nullptr, HintKind::Pill, theme, alpha) + kHintGlyphGapPx * s;
-        DrawHintGroup(draw, x, center_y, "RB", "Page", HintKind::Pill, theme, alpha);
-    } else {
-        x = DrawHintGroup(draw, x, center_y, "Enter", "Select", HintKind::Outline, theme, alpha) + group_gap;
-        x = DrawHintGroup(draw, x, center_y, "Esc", "Back", HintKind::Outline, theme, alpha) + group_gap;
-        DrawHintGroup(draw, x, center_y, "Ctrl+Tab", "Page", HintKind::Outline, theme, alpha);
+    bool drawn = false;
+    for (int i = 0; i < count; ++i) {
+        const menu::MenuHint& hint = hints[i];
+        if (device == InputDevice::Keyboard &&
+            (hint.key == menu::MenuHintKey::kX || hint.key == menu::MenuHintKey::kY))
+            continue;
+        // The edit fields commit on Enter or a focus loss, not on A.
+        if (device == InputDevice::Gamepad && mode == menu::MenuBarMode::kEdit && hint.key == menu::MenuHintKey::kA)
+            continue;
+        if (drawn) x += group_gap;
+        drawn = true;
+        if (device == InputDevice::Gamepad) {
+            if (hint.key == menu::MenuHintKey::kPage) {
+                x = DrawHintGroup(draw, x, center_y, "LB", nullptr, HintKind::Pill, theme, alpha) +
+                    kHintGlyphGapPx * s;
+                x = DrawHintGroup(draw, x, center_y, "RB", hint.label, HintKind::Pill, theme, alpha);
+                continue;
+            }
+            const char* glyph = nullptr;
+            HintKind kind = HintKind::Round;
+            switch (hint.key) {
+            case menu::MenuHintKey::kA: glyph = "A"; break;
+            case menu::MenuHintKey::kX: glyph = "X"; break;
+            case menu::MenuHintKey::kY: glyph = "Y"; break;
+            case menu::MenuHintKey::kB: glyph = "B"; break;
+            case menu::MenuHintKey::kAdjust: glyph = "Left/Right"; kind = HintKind::Pill; break;
+            case menu::MenuHintKey::kPage: break;
+            }
+            if (glyph != nullptr) x = DrawHintGroup(draw, x, center_y, glyph, hint.label, kind, theme, alpha);
+        } else {
+            const char* glyph = nullptr;
+            switch (hint.key) {
+            case menu::MenuHintKey::kA: glyph = "Enter"; break;
+            case menu::MenuHintKey::kB: glyph = "Esc"; break;
+            case menu::MenuHintKey::kPage: glyph = "Ctrl+Tab"; break;
+            case menu::MenuHintKey::kAdjust: glyph = "Left/Right"; break;
+            case menu::MenuHintKey::kX:
+            case menu::MenuHintKey::kY:
+                break;
+            }
+            if (glyph != nullptr)
+                x = DrawHintGroup(draw, x, center_y, glyph, hint.label, HintKind::Outline, theme, alpha);
+        }
     }
+    return x;
 }
 
 void FocusNavAnchor(const md3::NavAnchor& anchor) {
@@ -487,19 +540,34 @@ void DrawBottomBar() {
         hint_out = md3::Tween(kHintFadeOutTweenId, 0.0f, md3::kDurationShortMs, md3::kCurveStandard);
         if (hint_out <= 0.0f) g_ui.hint_fading = false;
     }
+    const menu::MenuRow* selected_row = nullptr;
+    if (g_ui.selected_row >= 0 && g_ui.selected_row < g_menu_count)
+        selected_row = &g_menu_rows[g_ui.selected_row];
+    const menu::MenuBarMode bar_mode = md3::TextEditing() ? menu::MenuBarMode::kEdit
+                                         : md3::AnyPopupOpen() ? menu::MenuBarMode::kPopup
+                                                               : menu::MenuBarMode::kNormal;
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const float hint_x = origin.x + padding;
+    float hints_end = hint_x;
     if (g_ui.hint_fading && hint_out > 0.0f) {
-        DrawHintsForDevice(draw, g_ui.hint_old_device, hint_x, center_y, hint_out, theme);
+        hints_end = std::max(hints_end, DrawHintsForDevice(draw, g_ui.hint_old_device, hint_x, center_y,
+                                                            hint_out, theme, selected_row, bar_mode));
     }
-    if (hint_in > 0.0f) DrawHintsForDevice(draw, g_ui.hint_device, hint_x, center_y, hint_in, theme);
+    if (hint_in > 0.0f) {
+        hints_end = std::max(hints_end, DrawHintsForDevice(draw, g_ui.hint_device, hint_x, center_y, hint_in,
+                                                            theme, selected_row, bar_mode));
+    }
 
     md3::PushMediumFontSize(md3::kLabelLargePx);
     ImGui::PushStyleColor(ImGuiCol_Text, md3::ToImU32(theme.scheme.on_surface_variant));
-    const float restart_width = ImGui::CalcTextSize(kRestartMark).x + ImGui::CalcTextSize(" = applies after a restart").x;
-    const float line_y = (size.y - ImGui::GetTextLineHeight()) * 0.5f;
-    ImGui::SetCursorPos(ImVec2(size.x - padding - restart_width, line_y));
-    ImGui::Text("%s = applies after a restart", kRestartMark);
+    const float restart_width =
+        ImGui::CalcTextSize(kRestartMark).x + ImGui::CalcTextSize(" = applies after a restart").x;
+    const float legend_x = origin.x + size.x - padding - restart_width;
+    if (legend_x - hints_end >= kHintGroupGapPx * s) {
+        const float line_y = (size.y - ImGui::GetTextLineHeight()) * 0.5f;
+        ImGui::SetCursorPos(ImVec2(size.x - padding - restart_width, line_y));
+        ImGui::Text("%s = applies after a restart", kRestartMark);
+    }
     ImGui::PopStyleColor();
     ImGui::PopFont();
     ImGui::EndChild();
@@ -668,6 +736,73 @@ bool UpscalerLibraryBesideProgram(int upscaler) {
 // 1 when the upscaler's library file is missing from beside the program. A value of another platform is not missing.
 static bool UpscalerLibraryMissing(int upscaler) {
     return UpscalerBuilt(upscaler) && !UpscalerLibraryBesideProgram(upscaler);
+}
+
+// The notice of the upscaler row when a library file is missing; NULL for another row or none missing.
+const char* UpscalerMissingNotice(const ImguiSettingRow& row, char* out, size_t size) {
+    if (row.key == nullptr || std::strcmp(row.key, "upscaler") != 0) return nullptr;
+    if (!snx_module_missing_text(UpscalerLibraryMissing(ARCEUS_UPSCALER_DLSS),
+                                 UpscalerLibraryMissing(ARCEUS_UPSCALER_FSR),
+                                 UpscalerLibraryMissing(ARCEUS_UPSCALER_XESS), out, size))
+        return nullptr;
+    return out;
+}
+
+char g_pane_range[kPaneRangeMax];
+char g_pane_default[kPaneDefaultMax];
+char g_pane_notice[kUpscalerReasonSize];
+
+// Fills the pane content of row; the strings point at the row data or the frame buffers above.
+void BuildPaneContent(const MenuRow& row, const MenuControl& control, menu::MenuPaneContent& content) {
+    content = menu::MenuPaneContent{};
+    const ImguiSettingRow* setting = row.setting;
+    content.row_id = menu::MenuRowId(row.key);
+    content.title = row.label;
+    if (setting != nullptr) {
+        content.help = setting->help;
+        content.notice = UpscalerMissingNotice(*setting, g_pane_notice, sizeof g_pane_notice);
+    } else {
+        content.help = kReduceMotionHelp;
+    }
+    if (row.kind == menu::MenuRowKind::kSlider || row.kind == menu::MenuRowKind::kNumber) {
+        if (row.kind == menu::MenuRowKind::kSlider && control.is_float)
+            std::snprintf(g_pane_range, sizeof g_pane_range, "%.2f to %.2f", control.flo, control.fhi);
+        else
+            std::snprintf(g_pane_range, sizeof g_pane_range, "%d to %d", control.lo, control.hi);
+        content.range_text = g_pane_range;
+    }
+    if (setting != nullptr &&
+        imgui_settings_default_text(setting->key, g_pane_default, sizeof g_pane_default) != 0 &&
+        g_pane_default[0] != '\0') {
+        if (row.kind == menu::MenuRowKind::kSwitch) {
+            const long value = setting->def != nullptr ? std::strtol(setting->def, nullptr, 10) : 0;
+            content.default_text = value != 0 ? "On" : "Off";
+        } else {
+            content.default_text = g_pane_default;
+        }
+    }
+    const bool dlss_missing = setting != nullptr && setting->key != nullptr &&
+                              std::strcmp(setting->key, "dlss_preset") == 0 &&
+                              !UpscalerLibraryBesideProgram(ARCEUS_UPSCALER_DLSS);
+    const bool blocked = dlss_missing || row.kind == menu::MenuRowKind::kValue;
+    const menu::MenuPaneNote note = menu::MenuPaneNoteOf(setting, blocked);
+    switch (note) {
+    case menu::MenuPaneNote::kAtOnce:
+        content.note = kPaneNoteAtOnce;
+        break;
+    case menu::MenuPaneNote::kAfterRestart:
+        content.note = kPaneNoteAfterRestart;
+        break;
+    case menu::MenuPaneNote::kSavedAfterRestart:
+        content.note = kPaneNoteSavedAfterRestart;
+        break;
+    case menu::MenuPaneNote::kHeld:
+        content.note = kPaneNoteHeld;
+        break;
+    case menu::MenuPaneNote::kBlocked:
+        content.note = dlss_missing ? kDlssModuleReason : kTextOnlySupporting;
+        break;
+    }
 }
 
 struct RowChoices {
@@ -888,11 +1023,7 @@ void DrawSettingRow(const ImguiSettingRow& row) {
     const char* supporting = row.help;
     if (row.flags & IMGUI_SETTING_RESTART)
         supporting = kRestartSupporting;
-    else if (row.key != nullptr && std::strcmp(row.key, "upscaler") == 0 &&
-             snx_module_missing_text(UpscalerLibraryMissing(ARCEUS_UPSCALER_DLSS),
-                                     UpscalerLibraryMissing(ARCEUS_UPSCALER_FSR),
-                                     UpscalerLibraryMissing(ARCEUS_UPSCALER_XESS), missing_reason,
-                                     sizeof missing_reason))
+    else if (UpscalerMissingNotice(row, missing_reason, sizeof missing_reason) != nullptr)
         supporting = missing_reason;
     else if (dlss_missing)
         supporting = kDlssModuleReason;
@@ -1248,7 +1379,7 @@ void DrawListPage(int page, float width_px, bool focus_selected, bool nav_cursor
                            focus_selected, nav_cursor, &ListChoices, &selected, &focus);
     ApplyListEvent(event);
     if (focus_out != nullptr) *focus_out = focus;
-    (void)selected;
+    g_ui.selected_row = selected;
 }
 
 bool DrawPage(int page, bool menu_open, const ImguiFrame* frame) {
@@ -1396,6 +1527,7 @@ bool DrawPanel(bool menu_open, const ImguiFrame* frame) {
         DrawListPage(g_ui.page, columns.list_w * s, focus_selected, g_ui.last_device != InputDevice::Mouse,
                      &list_focus);
     } else {
+        g_ui.selected_row = -1;
         debug_page = DrawPage(g_ui.page, menu_open, frame);
     }
     g_ui.page_anchor = md3::EndNavAnchorCapture();
@@ -1452,12 +1584,26 @@ bool DrawPanel(bool menu_open, const ImguiFrame* frame) {
         g_ui.page_scroll_target = ImClamp(g_ui.page_scroll_target, 0.0f, max_scroll);
     }
     ImGui::EndChild();
-    ImGui::PopStyleVar(2);
-
-    if (list_page) {
-        const ImVec2 after_child = ImGui::GetCursorScreenPos();
-        ImGui::SetCursorScreenPos(ImVec2(body_origin.x, after_child.y));
+    const ImVec2 after_child = ImGui::GetCursorScreenPos();
+    if (list_page && g_ui.selected_row >= 0 && g_ui.selected_row < g_menu_count) {
+        menu::MenuPaneContent content{};
+        BuildPaneContent(g_menu_rows[g_ui.selected_row], g_menu_controls[g_ui.selected_row], content);
+        const float pane_top = body_origin.y + kPaneTopPx * s;
+        const ImRect pane_box(
+            ImVec2(body_origin.x + columns.pane_x * s, pane_top),
+            ImVec2(body_origin.x + (columns.pane_x + columns.pane_w) * s,
+                   body_origin.y + body_height));
+        menu::MenuPaneDraw(content, pane_box);
+        const ImGuiWindowFlags pane_flags = ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus;
+        if (context != nullptr && g_ui.page_window != nullptr && context->NavWindow != nullptr &&
+            context->NavWindow != g_ui.page_window &&
+            context->NavWindow->ParentWindow == ImGui::GetCurrentWindow() &&
+            (context->NavWindow->Flags & pane_flags) == pane_flags && !md3::AnyPopupOpen() &&
+            !md3::TextEditing())
+            ImGui::FocusWindow(g_ui.page_window);
     }
+    ImGui::PopStyleVar(2);
+    if (list_page) ImGui::SetCursorScreenPos(ImVec2(body_origin.x, after_child.y));
     DrawBottomBar();
     ImGui::End();
     ImGui::PopStyleColor();
@@ -1508,6 +1654,7 @@ void ResetUiState() {
     g_ui.page_scroll_target = 0.0f;
     g_ui.page_scroll_animating = false;
     g_ui.rail_page = -1;
+    g_ui.selected_row = -1;
     menu::MenuSelectionReset(g_ui.selection);
     menu::MenuListReset();
     g_custom_key = nullptr;
@@ -1589,7 +1736,7 @@ bool engine_menu_draw(ImguiFrame* f) {
         HandlePageKeys();
         const bool close_pressed = ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
                                    ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
-        if (close_pressed && !md3::AnyPopupOpen() && !md3::TextEditing()) {
+        if (close_pressed && !md3::AnyPopupOpen() && !md3::TextEditing() && !menu::MenuListBusy()) {
             if (StateMove(MENU_OPEN, MENU_CLOSING)) state = MENU_CLOSING;
         }
     } else {

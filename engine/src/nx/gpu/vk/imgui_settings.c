@@ -15,6 +15,7 @@
 #include "nx/runtime/platform/backend.h"
 
 enum { SAVED_VALUE_MAX = 64 };
+enum { DEFAULT_TEXT_MAX = 128 };
 #define SAVED_FLOAT_EPSILON 1e-6 /* a saved float this close to the running one is the same */
 #define FPS_LIMIT_KEY "fps_limit"
 enum { FPS_RANGE_MIN = 10, FPS_RANGE_MAX = 1000 }; /* the range options_fps_set takes for a frame rate */
@@ -213,12 +214,73 @@ static void make_row(const IniOpt* o, ImguiSettingRow* r) {
                            .words = o->words,
                            .group = o->group,
                            .presets = preset_count(o->key),
-                           .text_size = o->type == INI_TEXT ? o->size : 0};
+                           .text_size = o->type == INI_TEXT ? o->size : 0,
+                           .def = o->def};
     if (!strcmp(o->key, FPS_LIMIT_KEY)) fps_limit_row(r);
     if (o->type == INI_INT) r->ivalue = __atomic_load_n((const int*)o->var, __ATOMIC_RELAXED);
     if (o->type == INI_FLOAT) r->fvalue = *(const float*)o->var;
     saved_value(o, r);
     text_row(o, r);
+}
+
+int imgui_settings_default_text(const char* key, char* out, size_t n) {
+    if (out == NULL || n == 0) return 0;
+    out[0] = 0;
+    if (key == NULL) return 0;
+    const IniOpt* o = find(key);
+    if (o == NULL || o->def == NULL) return 0;
+    ImguiSettingRow row;
+    make_row(o, &row);
+    if (row.type == IMGUI_SETTING_INT && row.has_words && row.words != NULL) {
+        char* end = NULL;
+        const long value = strtol(row.def, &end, 10);
+        if (end != row.def && *end == '\0') {
+            imgui_settings_word(key, (int)value, out, n);
+            return 1;
+        }
+    } else if (row.type == IMGUI_SETTING_TEXT && row.has_words && row.words != NULL) {
+        char value[DEFAULT_TEXT_MAX];
+        char label[DEFAULT_TEXT_MAX];
+        for (int i = 0;; ++i) {
+            if (!imgui_settings_text_word(key, i, value, sizeof value, label, sizeof label)) break;
+            if (strcmp(value, row.def) == 0) {
+                snprintf(out, n, "%s", label);
+                return 1;
+            }
+        }
+    }
+    if (row.presets > 0) {
+        char value[DEFAULT_TEXT_MAX];
+        char label[DEFAULT_TEXT_MAX];
+        double number = 0;
+        for (int i = 0; i < row.presets; ++i) {
+            if (!imgui_settings_preset(key, i, value, sizeof value, label, sizeof label, &number)) break;
+            if (strcmp(value, row.def) == 0) {
+                snprintf(out, n, "%s", label);
+                return 1;
+            }
+        }
+        char* end = NULL;
+        const double wanted = strtod(row.def, &end);
+        if (end != row.def && *end == '\0' && isfinite(wanted)) {
+            for (int i = 0; i < row.presets; ++i) {
+                if (!imgui_settings_preset(key, i, value, sizeof value, label, sizeof label, &number)) break;
+                if (number == wanted) {
+                    snprintf(out, n, "%s", label);
+                    return 1;
+                }
+            }
+        }
+    } else if (row.type == IMGUI_SETTING_FLOAT) {
+        char* end = NULL;
+        const double value = strtod(row.def, &end);
+        if (end != row.def && *end == '\0' && isfinite(value)) {
+            snprintf(out, n, "%.2f", value);
+            return 1;
+        }
+    }
+    snprintf(out, n, "%s", row.def);
+    return 1;
 }
 
 int imgui_settings_row(int page, int i, ImguiSettingRow* r) {
