@@ -111,25 +111,26 @@ int SnapToStep(int value, int min, int max, int step) {
     return std::clamp(snapped, min, max);
 }
 
-ImVec2 TextSize(const char* text, float size) {
-    ImFont* font = ImGui::GetFont();
+ImVec2 TextSize(const char* text, float size, ImFont* font = nullptr) {
+    if (font == nullptr) font = ImGui::GetFont();
     if (font == nullptr || text == nullptr) return ImVec2(0.0f, size);
     return font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
 }
 
-void DrawTextAt(const char* text, ImVec2 pos, float size, ImU32 color, float alpha_mul = 1.0f) {
+void DrawTextAt(const char* text, ImVec2 pos, float size, ImU32 color, float alpha_mul = 1.0f,
+                ImFont* font = nullptr) {
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    ImFont* font = ImGui::GetFont();
+    if (font == nullptr) font = ImGui::GetFont();
     if (draw == nullptr || font == nullptr || text == nullptr) return;
     draw->AddText(font, size, pos, FadeColor(color, alpha_mul), text);
 }
 
 void DrawTextCentered(const char* text, const ImRect& box, float size, ImU32 color,
-                      float alpha_mul = 1.0f) {
-    const ImVec2 text_size = TextSize(text, size);
+                      float alpha_mul = 1.0f, ImFont* font = nullptr) {
+    const ImVec2 text_size = TextSize(text, size, font);
     DrawTextAt(text, ImVec2(box.Min.x + (box.GetWidth() - text_size.x) * 0.5f,
                             box.Min.y + (box.GetHeight() - text_size.y) * 0.5f),
-               size, color, alpha_mul);
+               size, color, alpha_mul, font);
 }
 
 // The size of a text wrapped at wrap_width. A wrap width of 0 does not wrap.
@@ -278,7 +279,7 @@ bool Button(const char* id, const char* label, ButtonKind kind) {
     const Theme& theme = CurrentTheme();
     const float s = theme.scale;
     const float height = kButtonHeightPx * s;
-    const ImVec2 text_size = TextSize(label, theme.label_large);
+    const ImVec2 text_size = TextSize(label, theme.label_large, theme.medium_font);
     const float width = std::max(kButtonMinWidthPx * s, text_size.x + 2.0f * kButtonPaddingPx * s);
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const ImRect box(origin, ImVec2(origin.x + width, origin.y + height));
@@ -320,7 +321,7 @@ bool Button(const char* id, const char* label, ButtonKind kind) {
         text_color = accent;
     }
 
-    DrawTextCentered(label, box, theme.label_large, text_color);
+    DrawTextCentered(label, box, theme.label_large, text_color, 1.0f, theme.medium_font);
     DrawFocusRing(box, rounding, theme, state.focus_visible);
     return state.pressed;
 }
@@ -389,7 +390,7 @@ bool KeyButton(const char* id, const char* label, float width, ButtonKind kind) 
         }
         text_color = accent;
     }
-    DrawTextCentered(label, box, theme.label_large, text_color);
+    DrawTextCentered(label, box, theme.label_large, text_color, 1.0f, theme.medium_font);
     DrawFocusRing(box, rounding, theme, state.focus_visible);
     return state.pressed;
 }
@@ -578,10 +579,10 @@ bool NavItem(const char* id, uint32_t icon_code, const char* label, bool selecte
                               ImVec2(icon_x + icon_size, box.Min.y + (height + icon_size) * 0.5f));
         DrawIcon(icon_code, icon_box, icon_size, content_color);
         const float label_x = icon_box.Max.x + kRailIconGapPx * s;
-        const ImVec2 label_size = TextSize(label, theme.label_large);
+        const ImVec2 label_size = TextSize(label, theme.label_large, theme.medium_font);
         const ImVec2 label_pos(label_x, box.Min.y + (height - label_size.y) * 0.5f);
         draw->PushClipRect(box.Min, box.Max, true);
-        DrawTextAt(label, label_pos, theme.label_large, content_color);
+        DrawTextAt(label, label_pos, theme.label_large, content_color, 1.0f, theme.medium_font);
         draw->PopClipRect();
     }
     DrawFocusRing(box, rounding, theme, state.focus_visible);
@@ -597,7 +598,7 @@ void SectionLabel(const char* text) {
         (kSectionLabelGapAbovePx + kSectionLabelLineHeightPx + kSectionLabelGapBelowPx) * s;
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    ImFont* font = ImGui::GetFont();
+    ImFont* font = theme.medium_font;
     if (draw != nullptr && font != nullptr) {
         const ImVec2 text_size = font->CalcTextSizeA(theme.label_medium, FLT_MAX, 0.0f, text);
         const float line_height = kSectionLabelLineHeightPx * s;
@@ -641,7 +642,7 @@ float LastCardGrowth() { return g_card_growth; }
 
 void SectionTitle(const char* text) {
     const Theme& theme = CurrentTheme();
-    PushFontSize(kTitleMediumPx);
+    PushMediumFontSize(kTitleMediumPx);
     ImGui::PushStyleColor(ImGuiCol_Text, ToImU32(theme.scheme.on_surface));
     ImGui::TextUnformatted(text);
     ImGui::PopStyleColor();
@@ -1005,8 +1006,8 @@ bool SliderInt(const char* id, int* value, int min, int max, int step, const cha
     char text_max[32];
     std::snprintf(text_min, sizeof(text_min), fmt, min);
     std::snprintf(text_max, sizeof(text_max), fmt, max);
-    const float value_width = std::max(TextSize(text_min, theme.label_large).x,
-                                       TextSize(text_max, theme.label_large).x);
+    const float value_width = std::max(TextSize(text_min, theme.label_large, theme.medium_font).x,
+                                       TextSize(text_max, theme.label_large, theme.medium_font).x);
     const float value_area = value_width + kSliderTextGapPx * s;
     ImRect track_box(box.Min, ImVec2(box.Max.x - value_area, box.Max.y));
     const float handle_radius = kSliderHandleRadiusPx * s;
@@ -1073,10 +1074,12 @@ bool SliderInt(const char* id, int* value, int min, int max, int step, const cha
 
     char value_text[32];
     std::snprintf(value_text, sizeof(value_text), fmt, *value);
-    const ImVec2 value_size = TextSize(value_text, theme.label_large);
+    const ImVec2 value_size = TextSize(value_text, theme.label_large, theme.medium_font);
     DrawTextAt(value_text,
                ImVec2(box.Max.x - value_size.x, box.Min.y + (height - value_size.y) * 0.5f),
-               theme.label_large, ToImU32(disabled ? theme.scheme.on_surface : theme.scheme.on_surface_variant));
+               theme.label_large,
+               ToImU32(disabled ? theme.scheme.on_surface : theme.scheme.on_surface_variant), 1.0f,
+               theme.medium_font);
 
     const bool value_shown =
         mouse_dragging || (state.focus_visible && (left_down || right_down));
@@ -1096,7 +1099,8 @@ bool SliderInt(const char* id, int* value, int min, int max, int step, const cha
                             FadeColor(StateLayerOver(ToImU32(theme.scheme.primary), label_alpha)),
                             pill_height * 0.5f);
         DrawTextCentered(value_text, pill, theme.label_large,
-                         StateLayerOver(ToImU32(theme.scheme.on_primary), label_alpha));
+                         StateLayerOver(ToImU32(theme.scheme.on_primary), label_alpha), 1.0f,
+                         theme.medium_font);
     }
     return changed;
 }
@@ -1604,7 +1608,7 @@ bool DialogBegin(const char* id, const char* header, float content_width_px,
                           ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))) {
             if (fade != nullptr) fade->closing = true;
         }
-        PushFontSize(kTitleMediumPx);
+        PushMediumFontSize(kTitleMediumPx);
         if (header != nullptr && header[0] != '\0') ImGui::TextUnformatted(header);
         ImGui::PopFont();
         if (header != nullptr && header[0] != '\0') ImGui::Spacing();

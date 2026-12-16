@@ -22,7 +22,7 @@ namespace md3 {
 // The Material Symbols Rounded code points of the icons that the mockup uses.
 // Source: google/material-design-icons, variablefont/
 // MaterialSymbolsRounded[FILL,GRAD,opsz,wght].codepoints (Apache-2.0), read on
-// 2026-11-25.
+// 2026-12-16.
 namespace icon {
 inline constexpr uint32_t kGame = 0xEA28;             // sports_esports
 inline constexpr uint32_t kDisplay = 0xE30C;          // desktop_windows
@@ -45,6 +45,16 @@ inline constexpr uint32_t kVisibilityOff = 0xE8F5;    // visibility_off
 inline constexpr uint32_t kBackspace = 0xE14A;        // backspace
 inline constexpr uint32_t kChevronLeft = 0xE5CB;      // chevron_left
 inline constexpr uint32_t kChevronRight = 0xE5CC;     // chevron_right
+inline constexpr uint32_t kEdit = 0xF097;             // edit
+inline constexpr uint32_t kLogout = 0xE9BA;           // logout
+inline constexpr uint32_t kContentCopy = 0xE14D;      // content_copy
+inline constexpr uint32_t kFolderOpen = 0xE2C8;       // folder_open
+inline constexpr uint32_t kOpenWith = 0xE89F;         // open_with
+inline constexpr uint32_t kRestartAlt = 0xF053;       // restart_alt
+inline constexpr uint32_t kImage = 0xE3F4;            // image
+inline constexpr uint32_t kImageNotSupported = 0xF116; // image_not_supported
+inline constexpr uint32_t kAdd = 0xE145;              // add
+inline constexpr uint32_t kCheck = 0xE668;            // check
 } // namespace icon
 
 // Sizes in pixels at 1080p. Each one is multiplied by the theme scale.

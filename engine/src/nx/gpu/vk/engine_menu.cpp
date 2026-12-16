@@ -319,14 +319,15 @@ float g_panel_alpha; /* the compositor's alpha of the last frame, on the GPU thr
 bool g_debug_page_shown; /* the Debug page drew in the last frame: the hardware poll needs it */
 MenuState g_ui{};
 
+// The hint texts use the label large role, so they draw and measure with its medium weight.
 ImVec2 HintTextSize(const char* text, float px) {
-    ImFont* font = ImGui::GetFont();
+    ImFont* font = md3::CurrentTheme().medium_font;
     if (font == nullptr || text == nullptr) return ImVec2(0.0f, px);
     return font->CalcTextSizeA(px, FLT_MAX, 0.0f, text);
 }
 
 void DrawHintText(ImDrawList* draw, const char* text, ImVec2 pos, float px, ImU32 color, float alpha) {
-    ImFont* font = ImGui::GetFont();
+    ImFont* font = md3::CurrentTheme().medium_font;
     if (draw == nullptr || font == nullptr || text == nullptr) return;
     draw->AddText(font, px, pos, md3::FadeColor(color, alpha), text);
 }
@@ -481,7 +482,7 @@ void DrawBottomBar() {
     }
     if (hint_in > 0.0f) DrawHintsForDevice(draw, g_ui.hint_device, hint_x, center_y, hint_in, theme);
 
-    md3::PushFontSize(md3::kLabelLargePx);
+    md3::PushMediumFontSize(md3::kLabelLargePx);
     ImGui::PushStyleColor(ImGuiCol_Text, md3::ToImU32(theme.scheme.on_surface_variant));
     const float restart_width = ImGui::CalcTextSize(kRestartMark).x + ImGui::CalcTextSize(" = applies after a restart").x;
     const float line_y = (size.y - ImGui::GetTextLineHeight()) * 0.5f;

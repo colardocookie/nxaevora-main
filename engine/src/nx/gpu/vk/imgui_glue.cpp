@@ -3,6 +3,7 @@
 /* The ImGui context, its fonts and its Vulkan backend (imgui_glue.h) */
 #define IMGUI_IMPL_VULKAN_USE_VOLK
 #include <climits>
+#include <cstdio>
 #include "nx/gpu/vk/imgui_glue.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
@@ -12,6 +13,10 @@
 #include "nx/gpu/vk/imgui_style.h"
 #include "nx/gpu/vk/imgui_ui.h"
 #include "nx/gpu/vk/md3/md3_motion.h"
+#include "nx/gpu/vk/md3/md3_theme.h"
+extern "C" {
+#include "nx/runtime/platform/log.h"
+}
 
 namespace {
 constexpr uint32_t TEXTURE_SLOTS = 16; /* sampler descriptors: the font atlas and a few more images */
@@ -72,10 +77,8 @@ bool add_font(const ImguiGlueFont& font, float px, const ImFontConfig* base) {
                                           &config) != nullptr;
 }
 
-bool add_fonts(const ImguiGlueInit* in) {
+bool add_merges(const ImguiGlueInit* in) {
     ImFontConfig merge;
-    if (!has_font(in->latin_font)) return true;
-    if (!add_font(in->latin_font, in->font_px, nullptr)) return false;
     merge.MergeMode = true;
     if (has_font(in->japanese_font) && !add_font(in->japanese_font, in->font_px, &merge)) return false;
     if (has_font(in->icon_font)) {
@@ -85,6 +88,20 @@ bool add_fonts(const ImguiGlueInit* in) {
         if (!add_font(in->icon_font, in->font_px, &icons)) return false;
     }
     return true;
+}
+
+bool add_fonts(const ImguiGlueInit* in) {
+    if (!has_font(in->latin_font)) return true;
+    if (!add_font(in->latin_font, in->font_px, nullptr)) return false;
+    if (!add_merges(in)) return false;
+    if (!has_font(in->latin_medium_font)) return true;
+    ImFontConfig medium;
+    std::snprintf(medium.Name, sizeof medium.Name, "%s", md3::kMediumFontName);
+    if (!add_font(in->latin_medium_font, in->font_px, &medium)) {
+        LOG("imgui: no medium Latin font, the regular weight is used\n");
+        return true;
+    }
+    return add_merges(in);
 }
 } // namespace
 

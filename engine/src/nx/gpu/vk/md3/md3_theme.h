@@ -14,6 +14,9 @@
 
 namespace md3 {
 
+// The name of the medium Latin font in the font atlas of the current ImGui context.
+inline constexpr const char* kMediumFontName = "Roboto-Medium";
+
 // Type scale in pixels at 1080p (MD3). The values are unscaled: PushFontSize
 // takes them unscaled, while AddText and CalcTextSizeA take theme.<role> after
 // the scale is applied.
@@ -47,6 +50,8 @@ struct Theme {
     float body_medium;
     float label_large;
     float label_medium;
+    // The weight 500 font of the current context, never NULL after ApplyTheme.
+    ImFont* medium_font;
 };
 
 // The theme of the current frame.
@@ -56,8 +61,12 @@ const Theme& CurrentTheme();
 // before NewFrame and again after a window resize.
 void ApplyTheme(const Scheme& scheme, float ui_scale);
 
-// Pushes an unscaled MD3 size. ImGui applies style.FontScaleMain over it.
+// Pushes an unscaled MD3 size with the regular weight. ImGui applies
+// style.FontScaleMain over it.
 void PushFontSize(float unscaled_px);
+
+// The same with the medium weight of the current context.
+void PushMediumFontSize(float unscaled_px);
 
 // 0xAARRGGBB to the packed RGBA that ImGui expects.
 ImU32 ToImU32(uint32_t argb);

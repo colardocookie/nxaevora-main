@@ -29,6 +29,7 @@ typedef struct {
     ImguiGlueFont latin_font;    /* a TTF file, or its compiled-in copy; none for ImGui's own font */
     ImguiGlueFont japanese_font; /* merged into the first, none for none */
     ImguiGlueFont icon_font;     /* merged into the first, none for none */
+    ImguiGlueFont latin_medium_font; /* the weight 500 Latin font after the first, none for the regular weight */
     float font_px;
 } ImguiGlueInit;
 

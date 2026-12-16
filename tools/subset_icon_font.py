@@ -56,6 +56,16 @@ ICONS = {
     "kBackspace": 0xE14A,         # backspace
     "kChevronLeft": 0xE5CB,       # chevron_left
     "kChevronRight": 0xE5CC,      # chevron_right
+    "kEdit": 0xF097,              # edit
+    "kLogout": 0xE9BA,            # logout
+    "kContentCopy": 0xE14D,       # content_copy
+    "kFolderOpen": 0xE2C8,        # folder_open
+    "kOpenWith": 0xE89F,          # open_with
+    "kRestartAlt": 0xF053,        # restart_alt
+    "kImage": 0xE3F4,             # image
+    "kImageNotSupported": 0xF116, # image_not_supported
+    "kAdd": 0xE145,               # add
+    "kCheck": 0xE668,             # check
 }
 
 
@@ -65,7 +75,7 @@ def fetch_source(cache_dir):
     source = cache_dir / SOURCE_NAME
     if source.is_file():
         return source
-    request = urllib.request.Request(SOURCE_URL, headers={"User-Agent": "nxaevora-subset-icon-font"})
+    request = urllib.request.Request(SOURCE_URL, headers={"User-Agent": "subset-icon-font"})
     print(f"download {SOURCE_URL}")
     with urllib.request.urlopen(request) as response, source.open("wb") as out:
         shutil.copyfileobj(response, out)
