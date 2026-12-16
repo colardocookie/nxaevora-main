@@ -608,6 +608,20 @@ set_target_properties(snx-test-md3-layout PROPERTIES CXX_STANDARD 17 CXX_STANDAR
 snx_test_target(snx-test-md3-layout 11)
 add_test(NAME md3_layout COMMAND snx-test-md3-layout)
 
+# The engine menu's column rules (src/nx/gpu/vk/menu_layout.cpp), with no ImGui. It also links the menu scale for the
+# width-class check of the 1280 x 800 window rule.
+add_executable(snx-test-menu-layout menu_layout.cpp "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_layout.cpp"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/md3/md3_scale.cpp")
+set_target_properties(snx-test-menu-layout PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+snx_test_target(snx-test-menu-layout 11)
+add_test(NAME menu_layout COMMAND snx-test-menu-layout)
+
+# The engine menu's row model (src/nx/gpu/vk/menu_rows.cpp), with no ImGui.
+add_executable(snx-test-menu-rows menu_rows.cpp "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_rows.cpp")
+set_target_properties(snx-test-menu-rows PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+snx_test_target(snx-test-menu-rows 11)
+add_test(NAME menu_rows COMMAND snx-test-menu-rows)
+
 # The debug overlays' pure rules (src/nx/gpu/vk/debug_overlays_layout.cpp): the
 # place of each overlay, the rows of each performance level and the HUD line.
 add_executable(snx-test-debug-overlays-layout debug_overlays_layout.cpp
@@ -648,7 +662,7 @@ snx_test_target(snx-test-engine-keyboard 11)
 add_test(NAME engine_keyboard COMMAND snx-test-engine-keyboard)
 
 add_executable(snx-test-imgui-settings imgui_settings.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/imgui_settings.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c" "${snx_settings_out}/settings_menu.c")
 snx_test_target(snx-test-imgui-settings 11)
 target_link_libraries(snx-test-imgui-settings PRIVATE scarletnx-common m)
 target_include_directories(snx-test-imgui-settings PRIVATE "${PROJECT_BINARY_DIR}/generated")

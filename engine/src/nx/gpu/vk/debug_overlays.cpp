@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "nx/gpu/vk/debug_overlays_layout.h"
+#include "nx/gpu/vk/debug_stats.h"
 #include "nx/gpu/vk/aa_label.h"
 #include "nx/gpu/vk/engine_menu.h"
 #include "nx/gpu/vk/imgui_text.h"
@@ -716,49 +717,6 @@ void DashedTenths(char* out, size_t size, float value) {
         std::snprintf(out, size, "%s", kUnknownValue);
     else
         std::snprintf(out, size, "%.1f", static_cast<double>(value));
-}
-
-void GpuLine(const DebugStats& stats, char* line, size_t size) {
-    char load[kValueTextMax], temp[kValueTextMax], power[kValueTextMax];
-    DashedInt(load, sizeof load, stats.gpu_load, "%d %%");
-    DashedInt(temp, sizeof temp, stats.gpu_temp, "%d \xC2\xB0" "C");
-    DashedInt(power, sizeof power, stats.gpu_power, "%d W");
-    std::snprintf(line, size, "GPU  %s, %s, %s", load, temp, power);
-}
-
-void VramLine(const DebugStats& stats, char* line, size_t size) {
-    if (stats.vram_used_mb < 0 || stats.vram_total_mb < 0) {
-        std::snprintf(line, size, "VRAM  %s / %s", kUnknownValue, kUnknownValue);
-        return;
-    }
-    std::snprintf(line, size, "VRAM  %.1f / %.1f GB", static_cast<double>(stats.vram_used_mb) / kMiBPerGiB,
-                  static_cast<double>(stats.vram_total_mb) / kMiBPerGiB);
-}
-
-void CpuLine(const DebugStats& stats, char* line, size_t size) {
-    char load[kValueTextMax], temp[kValueTextMax], power[kValueTextMax];
-    DashedInt(load, sizeof load, stats.cpu_load, "%d %%");
-    DashedInt(temp, sizeof temp, stats.cpu_temp, "%d \xC2\xB0" "C");
-    DashedInt(power, sizeof power, stats.cpu_power, "%d W");
-    std::snprintf(line, size, "CPU  %s, %s, %s", load, temp, power);
-}
-
-void RamLine(const DebugStats& stats, char* line, size_t size) {
-    if (stats.ram_used_mb < 0 || stats.ram_total_mb < 0 || stats.game_ram_mb < 0) {
-        std::snprintf(line, size, "RAM  %s / %s, game %s", kUnknownValue, kUnknownValue, kUnknownValue);
-        return;
-    }
-    std::snprintf(line, size, "RAM  %.1f / %.1f GB, game %.1f GB", static_cast<double>(stats.ram_used_mb) / kMiBPerGiB,
-                  static_cast<double>(stats.ram_total_mb) / kMiBPerGiB,
-                  static_cast<double>(stats.game_ram_mb) / kMiBPerGiB);
-}
-
-void FrameLine(const DebugStats& stats, char* line, size_t size) {
-    char fps[kValueTextMax], last[kValueTextMax], max[kValueTextMax];
-    DashedTenths(fps, sizeof fps, stats.fps);
-    DashedTenths(last, sizeof last, stats.frame_last_ms);
-    DashedTenths(max, sizeof max, stats.frame_max_ms);
-    std::snprintf(line, size, "%s FPS, last frame %s ms, max %s ms", fps, last, max);
 }
 
 float FrameTargetMs(const char* fps_limit) {

@@ -126,7 +126,7 @@ foreach(line IN LISTS snx_settings_tables)
     endif()
 endforeach()
 list(TRANSFORM snx_settings_runtime_files PREPEND "${snx_settings_out}/")
-set(snx_settings_files snx_settings.h settings.c settings_launch.c settings_llvm.c)
+set(snx_settings_files snx_settings.h settings.c settings_launch.c settings_llvm.c settings_menu.c)
 list(TRANSFORM snx_settings_files PREPEND "${snx_settings_out}/" OUTPUT_VARIABLE snx_settings_outputs)
 list(APPEND snx_settings_outputs ${snx_settings_runtime_files})
 add_custom_command(OUTPUT ${snx_settings_outputs}

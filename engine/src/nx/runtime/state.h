@@ -10,7 +10,7 @@
 /* The slots that the Game page lists: the auto slot and the save_state_slots setting's most (32). A slot's text fields
    and its thumbnail are as the state file has them */
 #define STATE_SLOTS_MAX 33
-#define STATE_SLOT_WHEN 32
+#define STATE_SLOT_WHEN 48
 #define STATE_SLOT_WHY  96
 #define STATE_THUMB_W   320
 #define STATE_THUMB_H   180

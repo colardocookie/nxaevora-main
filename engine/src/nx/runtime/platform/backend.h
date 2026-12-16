@@ -31,6 +31,7 @@ enum { BACKEND_KEYBIND_COUNT = 24 };
 typedef struct {
     const char* button;
     char keys[64];
+    char defaults[64];
     int custom, locked;
 } BackendKeybind;
 void backend_keybind_view(BackendKeybind v[BACKEND_KEYBIND_COUNT]);

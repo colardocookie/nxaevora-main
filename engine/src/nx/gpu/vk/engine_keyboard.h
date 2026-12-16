@@ -76,7 +76,8 @@ void EngineKeyboardMoveEnd(EngineKeyboardState& state);
 bool EngineKeyboardMinMet(const EngineKeyboardState& state, unsigned min);
 
 // The dialog of the box in k: reads and writes its state, answers through k.
-void EngineKeyboardDraw(ImguiKeyboard& k);
+// Draws with the menu's colors at ui_scale (UiScale, not the menu's scale), and restores the caller's style.
+void EngineKeyboardDraw(ImguiKeyboard& k, float ui_scale);
 // The ImGui context is made again: the dialog state starts fresh.
 void EngineKeyboardResetUi(void);
 

@@ -47,3 +47,31 @@ int menu_combo_item_disabled(int index, const int* disabled, int disabled_count)
 #ifdef __cplusplus
 }
 #endif
+
+#ifdef __cplusplus
+#include "nx/gpu/vk/menu_rows.h"
+
+namespace menu {
+
+/* The row kind of a settings row, from its widget; false for an unsupported or NULL row. */
+bool MenuRowKindOfSetting(const ImguiSettingRow* row, MenuRowKind* kind);
+
+/* One entry of the models' row order: a row of the model, or its custom row after it. */
+struct MenuModelRow {
+    int index;
+    bool custom;
+    const char* group;
+};
+
+/* The shown and supported rows in their order, each followed by its custom entry when its custom flag
+   is set; group is set only on the first entry of a group. Returns the written count (at most max). */
+int MenuModelRows(const ImguiSettingRow* rows, const int* shown, const int* custom, int count,
+                  MenuModelRow* out, int max);
+
+/* The note line of a supporting pane for a row: locked, then blocked, then restart, then startup, else at once. A NULL row
+   is blocked only when blocked is set. */
+enum class MenuPaneNote { kAtOnce, kAfterRestart, kSavedAfterRestart, kHeld, kBlocked };
+MenuPaneNote MenuPaneNoteOf(const ImguiSettingRow* row, bool blocked);
+
+} // namespace menu
+#endif

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
-// The pure layout rules of the settings rows and page scroll (md3_layout.h).
+// The pure page scroll, field edit and fade rules of the engine menu (md3_layout.h).
 
 #include "nx/gpu/vk/md3/md3_layout.h"
 
@@ -19,27 +19,6 @@ float NonNegative(float value) {
 }
 
 } // namespace
-
-float TextColumnWidth(const TextColumnInput& in) {
-    const float row_width = NonNegative(in.row_width);
-    const float padding = NonNegative(in.row_padding);
-    const float icon_slot = NonNegative(in.icon_slot);
-    const float right_width = NonNegative(in.right_width);
-    const float gap = NonNegative(in.gap);
-    const float width = row_width - 2.0f * padding - icon_slot - right_width - gap;
-    return width > 0.0f ? width : 0.0f;
-}
-
-float SettingsRowHeight(const RowHeightInput& in) {
-    const float text_height = NonNegative(in.text_height);
-    const float padding = NonNegative(in.vertical_padding);
-    const float min_height = NonNegative(in.min_height);
-    const float right_height = NonNegative(in.right_height);
-    float height = 2.0f * padding + text_height;
-    if (min_height > height) height = min_height;
-    if (right_height > height) height = right_height;
-    return height;
-}
 
 float PageScrollTarget(const PageScrollInput& in) {
     const float max_scroll = NonNegative(in.max_scroll);
@@ -137,6 +116,11 @@ ProgressSpan IndeterminateSpan(float seconds) {
     phase /= period;
     const float start = phase * (1.0f - kProgressSpan);
     return {start, start + kProgressSpan};
+}
+
+bool IsFrameTimeSpike(float sample, float target_ms, float factor) {
+    if (!(target_ms > 0.0f) || !(factor > 0.0f)) return false;
+    return sample > target_ms * factor;
 }
 
 float PrepareFadeAlpha(int elapsed_ms, bool reduce_motion) {

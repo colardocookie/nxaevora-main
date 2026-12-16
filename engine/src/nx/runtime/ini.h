@@ -48,6 +48,23 @@ typedef struct {
     const char* page[3];
 } IniSection;
 
+/* One choice of a dropdown's text for the engine menu: its saved value as the .ini writes it, and its text */
+typedef struct {
+    const char* value;
+    const char* text;
+} IniMenuChoice;
+
+/* One setting's short texts for the engine menu (settings_menu.c, generated from settings.txt): the menu text,
+   NULL for none, and its choices and how many, for a setting with choice texts */
+typedef struct {
+    const char* key;
+    const char* menu;
+    const IniMenuChoice* choices;
+    int choice_count;
+} IniMenuText;
+extern const IniMenuText g_ini_menu_texts[];
+extern const int g_ini_menu_texts_count;
+
 const IniOpt* ini_find(const IniOpt* table, const char* key); /* key's entry in table, or NULL */
 void ini_read(const IniOpt* o, const char* v); /* v into o's variable; a value that isn't a number leaves it */
 /* whether o takes v as it is, for a value given where a wrong one must stop (the recompile's command line): 0, else -1

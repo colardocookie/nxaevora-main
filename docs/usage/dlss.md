@@ -33,7 +33,7 @@ On the Graphics page of the engine menu, set these rows.
 2. Set Upscaler to DLSS.
 3. Set DLSS Model Presets to DLSS 4 Preset K, which is the default, DLSS 4.5 Preset M, or DLSS 4.5 Preset L. This row appears only when the Upscaler row is DLSS.
 
-The Upscaling quality row does not scale the scene with DLSS. It scales the scene only for FSR, XeSS and Spatial. The [engine menu design](../dev/engine/engine-menu.md#display-visuals-graphics-and-performance-pages) describes these rows.
+The Upscaling quality row scales the scene with DLSS as it does with FSR, XeSS and Spatial. The [engine menu design](../dev/engine/engine-menu.md#display-visuals-graphics-and-performance-pages) describes these rows.
 
 A change to any of these rows applies at the next start of the game. Each row shows a restart mark.
 

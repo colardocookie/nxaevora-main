@@ -508,11 +508,14 @@ static const char* keybind_text(void) { return g_keybind_pending ? g_keybind_nex
 void backend_keybind_view(BackendKeybind v[BACKEND_KEYBIND_COUNT]) {
     char text[sizeof g_keybind_next];
     u64 map[SDL_SCANCODE_COUNT];
+    u64 defaults[SDL_SCANCODE_COUNT];
     ui_lock();
     snprintf(text, sizeof text, "%s", keybind_text());
     ui_unlock();
     /* only a text that compiles is in use or waits, so this fails never; no keys is the safe line if it does */
     if (keybind_compile(text, map, 0)) memset(map, 0, sizeof map);
+    /* an empty keyboard_map text compiles to the defaults, the same data a reset uses */
+    if (keybind_compile("", defaults, 0)) memset(defaults, 0, sizeof defaults);
     u64 named = keybind_named(text);
     int locked = options_overridden("keyboard_map");
     for (int i = 0; i < BACKEND_KEYBIND_COUNT; ++i) {
@@ -521,6 +524,7 @@ void backend_keybind_view(BackendKeybind v[BACKEND_KEYBIND_COUNT]) {
         v[i].custom = (named & bit) != 0;
         v[i].locked = locked;
         keybind_keys(map, bit, v[i].keys, sizeof v[i].keys);
+        keybind_keys(defaults, bit, v[i].defaults, sizeof v[i].defaults);
     }
 }
 

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 // The Game page of the engine menu (engine_menu_game.h). The card's labels, the play time, the title ID formats and
-// the save states' texts are pure; the card reads its values one time, at the first draw of the page, and the Pause
-// switch, the Exit request and the save states' requests ask the frontend's thread, where the game's pause, g_quit and
-// the slots belong.
+// the save states' texts are pure; the page builds its rows, pane, dialogs and requests on the thread that draws the
+// menu.
 
 #include "nx/gpu/vk/engine_menu_game.h"
 
 #include <cstdio>
+#include <cstring>
 
 namespace {
 
@@ -21,10 +21,16 @@ constexpr uint64_t kSecondsPerMinute = 60ull;
 constexpr uint64_t kMinutesPerHour = 60ull;
 constexpr uint64_t kSecondsPerHour = kSecondsPerMinute * kMinutesPerHour;
 
-// The texts of the save states' dialogs, as the mockup has them.
+// The texts of the save states and their dialogs, as the mockup has them.
 const char* const kSlotAutoName = "Auto";
 const char* const kLoadBodyFirst = "The game goes back to that point.";
 const char* const kLoadBodyBackup = "The Auto slot first keeps the current game.";
+const char* const kSlotEmptyValue = "Empty";
+const char* const kSlotCannotLoadValue = "Cannot be loaded";
+// The Material Symbols codepoints of the slot row icons (md3_widgets.h icon::kImage, kAdd and kImageNotSupported).
+constexpr uint32_t kSlotIconImage = 0xE3F4u;
+constexpr uint32_t kSlotIconAdd = 0xE145u;
+constexpr uint32_t kSlotIconImageNotSupported = 0xF116u;
 
 } // namespace
 
@@ -66,6 +72,46 @@ int EngineMenuGameSlotActions(int slot, const StateSlot* copy, bool load_support
     return actions;
 }
 
+unsigned EngineMenuGameSlotPossible(int actions) {
+    unsigned possible = 0;
+    if ((actions & ENGINE_MENU_SLOT_SAVE) != 0)
+        possible |= menu::MenuActionBit(menu::MenuAction::kSave);
+    if ((actions & ENGINE_MENU_SLOT_LOAD) != 0)
+        possible |= menu::MenuActionBit(menu::MenuAction::kLoad);
+    if ((actions & ENGINE_MENU_SLOT_DELETE) != 0)
+        possible |= menu::MenuActionBit(menu::MenuAction::kDelete);
+    return possible;
+}
+
+menu::MenuRowKind EngineMenuGameSlotKind(int slot, const StateSlot* copy) {
+    if (slot == 0) return menu::MenuRowKind::kSlotAuto;
+    return copy != nullptr && copy->used != 0 ? menu::MenuRowKind::kSlotUsed : menu::MenuRowKind::kSlotEmpty;
+}
+
+void EngineMenuGameSlotValue(int slot, const StateSlot* copy, char* out, size_t size) {
+    (void)slot;
+    if (out == nullptr || size == 0) return;
+    if (copy == nullptr || copy->used == 0) {
+        std::snprintf(out, size, "%s", kSlotEmptyValue);
+        return;
+    }
+    if (copy->why[0] != '\0') {
+        std::snprintf(out, size, "%s", kSlotCannotLoadValue);
+        return;
+    }
+    std::snprintf(out, size, "%s", copy->when);
+}
+
+uint32_t EngineMenuGameSlotIcon(int slot, const StateSlot* copy) {
+    if (copy != nullptr && copy->used != 0) return kSlotIconImage;
+    if (slot == 0) return kSlotIconImageNotSupported;
+    return kSlotIconAdd;
+}
+
+bool EngineMenuGameSaveNeedsConfirm(const StateSlot* copy) {
+    return copy != nullptr && copy->used != 0;
+}
+
 bool EngineMenuGameSlotHasPicture(const StateSlot* slot) {
     return slot != nullptr && slot->used != 0 && slot->thumb != nullptr;
 }
@@ -82,6 +128,13 @@ void EngineMenuGameDeleteTitle(int slot, char* out, size_t size) {
     if (out == nullptr || size == 0) return;
     EngineMenuGameSlotName(slot, name, sizeof name);
     std::snprintf(out, size, "Delete %s?", name);
+}
+
+void EngineMenuGameOverwriteTitle(int slot, char* out, size_t size) {
+    char name[16];
+    if (out == nullptr || size == 0) return;
+    EngineMenuGameSlotName(slot, name, sizeof name);
+    std::snprintf(out, size, "Overwrite %s?", name);
 }
 
 void EngineMenuGameLoadBody(int slot, int auto_backup, char* out, size_t size) {
@@ -112,12 +165,12 @@ void EngineMenuGameCellUv(int cell, float* u0, float* v0, float* u1, float* v1) 
 #ifndef ENGINE_MENU_PURE_TEST
 
 #include "imgui.h"
-#include "nx/gpu/vk/engine_menu_controls.h"
-#include "nx/gpu/vk/engine_menu_debug.h"
+#include "nx/gpu/vk/engine_menu.h"
 #include "nx/gpu/vk/imgui_glue.h"
 #include "nx/gpu/vk/imgui_settings.h"
 #include "nx/gpu/vk/md3/md3_theme.h"
 #include "nx/gpu/vk/md3/md3_widgets.h"
+#include "nx/gpu/vk/menu_pane.h"
 // The runtime's headers hold C functions and have no extern "C" guard: a C++ unit needs the block. The other runtime
 // headers cannot be included here, because cpu.h is C only: engine_menu_game.h declares the calls instead.
 extern "C" {
@@ -133,33 +186,51 @@ constexpr int kVersionMax = 16;
 constexpr int kBuildMax = 192;
 // 16 hex digits and the 0 after them.
 constexpr int kTitleIdMax = 17;
-constexpr int kLineMax = kTextMax + kTitleIdMax;
 // A play time of many hours still has room, with the colons and the two-digit minutes and seconds.
 constexpr int kPlayTimeMax = 32;
+constexpr int kSlotKeyMax = 16;
+constexpr int kSlotNameMax = 16;
+constexpr int kSlotValueMax = 64;
 
 const char* const kUnknown = "Unknown";
 const char* const kBaseGame = "Base game";
-const char* const kGameCardId = "##game_card";
 const char* const kExitDialogId = "exit_dialog";
-const char* const kPauseLabel = "Pause";
-const char* const kPauseHelp = "Freezes the game behind the panel";
-const char* const kExitLabel = "Exit game";
 const char* const kExitHeader = "Exit the game?";
 const char* const kExitBody = "The game closes. Unsaved progress is lost.";
 constexpr float kDialogWidthPx = 300.0f;
 
-// The save states' card and its dialogs, in the mockup's texts.
-const char* const kSaveStatesCardId = "##save_states_card";
-const char* const kSaveStatesTitle = "Save states";
+// The texts and keys of the Game page rows.
+const char* const kSessionGroup = "Session";
+const char* const kSaveStatesGroup = "Save states";
+const char* const kSaveStateOptionsGroup = "Save state options";
+const char* const kPauseKey = "pause";
+const char* const kPauseLabel = "Pause";
+const char* const kPauseHelp = "Freezes the game behind the panel";
+const char* const kCloseKey = "close_menu";
+const char* const kCloseLabel = "Close engine menu";
+const char* const kCloseHelp = "Closes this menu. The game goes on.";
+const char* const kExitKey = "exit_game";
+const char* const kExitLabel = "Exit game";
+const char* const kExitHelp = "Closes the game. Unsaved progress is lost.";
+const char* const kGameDetailsKey = "game_details";
+const char* const kGameDetailsLabel = "Game details";
+const char* const kSlotPrefix = "slot-";
+constexpr size_t kSlotPrefixLen = 5;
+const char* const kSlotEmptyHelp = "This slot is empty.";
+const char* const kAutoNotice = "Before a load, this slot keeps the current game.";
 const char* const kHotkeyHint = "F7 saves, F8 loads and F9 selects the next slot.";
-const char* const kSlotEmpty = "Empty";
-const char* const kSlotSaveLabel = "Save";
+const char* const kLoadUnsupportedNote = "Loading save states isn't available on Windows yet";
+
+// The save states' dialogs, in the mockup's texts.
 const char* const kSlotLoadLabel = "Load";
 const char* const kSlotDeleteLabel = "Delete";
+const char* const kSlotOverwriteLabel = "Overwrite";
 const char* const kSlotCancelLabel = "Cancel";
 const char* const kSlotDeleteBody = "This cannot be undone.";
+const char* const kSlotSaveBody = "The saved state in this slot is replaced. This cannot be undone.";
 const char* const kSlotLoadDialogId = "slot_load_dialog";
 const char* const kSlotDeleteDialogId = "slot_delete_dialog";
+const char* const kSlotSaveDialogId = "slot_save_dialog";
 const char* const kStateSlotsKey = "state_slots";
 const char* const kStateSlotsLabel = "Slots";
 const char* const kStateSlotsHelp = "The number of save state slots";
@@ -169,11 +240,8 @@ const char* const kAutoBackupHelp = "Before a load, the Auto slot keeps the curr
 constexpr float kSlotDialogWidthPx = 340.0f;
 
 // The Input card: the input_mode setting row (settings.txt: g_game_ini).
-const char* const kInputCardId = "##game_input_card";
-const char* const kInputTitle = "Input";
 const char* const kInputModeKey = "input_mode";
 
-constexpr int kSlotNameMax = 16;
 constexpr int kSlotTitleMax = 32;
 constexpr int kSlotBodyMax = 160;
 constexpr int kSlotsLogMax = 1;
@@ -194,12 +262,47 @@ GameInfo g_info;
 const StateSlots* g_held = nullptr;
 unsigned g_slots_generation;
 int g_slot_count;
-int g_selected_slot;
 int g_slots_setting = -1; // the state_slots value of the last copy: -1 asks the first one
 
-// The dialog that a button of the selected slot asks for.
-enum class SlotDialog { None, Load, Delete };
+// The dialog that the page asked for and the slot it was opened for.
+enum class SlotDialog { None, Load, Delete, Save };
 SlotDialog g_slot_dialog = SlotDialog::None;
+int g_dialog_slot = -1;
+bool g_dialog_open_request = false;
+bool g_exit_open_request = false;
+
+struct SlotDialogSpec {
+    const char* dialog_id;
+    const char* cancel_id;
+    const char* confirm_id;
+    const char* confirm_label;
+    int needed;
+    int request;
+};
+
+SlotDialogSpec DialogSpec(SlotDialog dialog) {
+    switch (dialog) {
+    case SlotDialog::Load:
+        return {kSlotLoadDialogId, "##slot_load_cancel", "##slot_load_confirm", kSlotLoadLabel,
+                ENGINE_MENU_SLOT_LOAD, STATE_LOAD};
+    case SlotDialog::Delete:
+        return {kSlotDeleteDialogId, "##slot_delete_cancel", "##slot_delete_confirm",
+                kSlotDeleteLabel, ENGINE_MENU_SLOT_DELETE, STATE_DELETE};
+    case SlotDialog::Save:
+        return {kSlotSaveDialogId, "##slot_save_cancel", "##slot_save_confirm", kSlotOverwriteLabel,
+                ENGINE_MENU_SLOT_SAVE, STATE_SAVE};
+    case SlotDialog::None:
+        return {nullptr, nullptr, nullptr, nullptr, 0, 0};
+    }
+    return {nullptr, nullptr, nullptr, nullptr, 0, 0};
+}
+
+// The strings of the row list and the pane, alive until the end of the frame.
+char g_slot_keys[STATE_SLOTS_MAX][kSlotKeyMax];
+char g_slot_names[STATE_SLOTS_MAX][kSlotNameMax];
+char g_slot_values[STATE_SLOTS_MAX][kSlotValueMax];
+char g_play_time[kPlayTimeMax];
+menu::MenuPaneFact g_game_facts[ENGINE_MENU_GAME_ROW_COUNT];
 
 const char* TextOrUnknown(const char* text) {
     return text != nullptr && text[0] != '\0' ? text : kUnknown;
@@ -224,57 +327,6 @@ const GameInfo& GameInfoNow() {
     return g_info;
 }
 
-// A line of the read-only card: the label and the value, as the mockup's InfoRow and the Debug page's cards show.
-void DrawInfoRow(int row, const char* value) {
-    char line[kLineMax];
-    std::snprintf(line, sizeof line, "%-12s %s", EngineMenuGameRowLabel(row),
-                  value != nullptr ? value : kUnknown);
-    md3::BodyText(line);
-}
-
-void DrawGameCard() {
-    const GameInfo& info = GameInfoNow();
-    char play_time[kPlayTimeMax];
-    EngineMenuGamePlayTime(EngineMenuGameElapsedNs(), play_time, sizeof play_time);
-    md3::CardBegin(kGameCardId);
-    md3::SectionTitle("Game");
-    DrawInfoRow(ENGINE_MENU_GAME_TITLE, info.title);
-    DrawInfoRow(ENGINE_MENU_GAME_VERSION, info.version);
-    DrawInfoRow(ENGINE_MENU_GAME_TITLE_ID, info.title_id);
-    DrawInfoRow(ENGINE_MENU_GAME_CONTENT, info.content);
-    DrawInfoRow(ENGINE_MENU_GAME_PLAY_TIME, play_time);
-    DrawInfoRow(ENGINE_MENU_GAME_BUILD, info.build);
-    md3::CardEnd();
-}
-
-void DrawPauseRow() {
-    const md3::Theme& theme = md3::CurrentTheme();
-    bool paused = EngineMenuGamePlayerPaused() != 0;
-    md3::RowBegin("##pause", kPauseLabel, kPauseHelp, false, md3::kSwitchWidthPx * theme.scale,
-                  md3::kSwitchHeightPx * theme.scale);
-    if (md3::Switch("##pause", &paused)) EngineMenuGameAction(ENGINE_MENU_GAME_PAUSE);
-    md3::RowEnd();
-}
-
-void DrawExitButton() {
-    if (md3::Button("##exit_game", kExitLabel, md3::ButtonKind::ErrorOutlined)) md3::DialogOpen(kExitDialogId);
-    const bool open = md3::DialogBegin(kExitDialogId, kExitHeader,
-                                       kDialogWidthPx * md3::CurrentTheme().scale);
-    if (open) {
-        md3::BodyText(kExitBody);
-        ImGui::Spacing();
-        if (md3::Button("##exit_cancel", "Cancel", md3::ButtonKind::Text)) md3::DialogClose();
-        // The dialog opens with the focus on Cancel, so a stray press does not exit.
-        ImGui::SetItemDefaultFocus();
-        ImGui::SameLine();
-        if (md3::Button("##exit_confirm", "Exit", md3::ButtonKind::Filled)) {
-            EngineMenuGameAction(ENGINE_MENU_GAME_EXIT);
-            md3::DialogClose();
-        }
-    }
-    md3::DialogEnd(open);
-}
-
 // The runtime's slots taken by reference when it publishes a newer list: no bytes are copied. Its cells are marked
 // before the old block is released, so none points into a freed block. A NULL acquire is no new block.
 void CopySlots() {
@@ -287,172 +339,279 @@ void CopySlots() {
     g_held = next;
     g_slots_generation = next->gen;
     g_slot_count = next->n;
-    if (g_selected_slot >= g_slot_count) g_selected_slot = g_slot_count - 1;
-    if (g_selected_slot < 0) g_selected_slot = 0;
 }
 
-// The second line of a slot's row: its date and play time, why it cannot load, or that it is empty.
-const char* SlotDetail(const StateSlot& slot) {
-    if (!slot.used) return kSlotEmpty;
-    return slot.why[0] != '\0' ? slot.why : slot.when;
-}
-
-void DrawSlotList() {
-    const unsigned long long texture = imgui_state_thumbs_texture();
-    const ImTextureRef thumbnail(static_cast<ImTextureID>(texture));
-    char name[kSlotNameMax];
-    char id[32];
-    for (int i = 0; i < g_slot_count; ++i) {
+void AddSlotRows(bool* first) {
+    if (g_held == nullptr || g_slot_count <= 0) return;
+    int count = g_slot_count;
+    if (count > STATE_SLOTS_MAX) count = STATE_SLOTS_MAX;
+    const bool load_supported = EngineMenuStateLoadSupported() != 0;
+    for (int i = 0; i < count; ++i) {
         const StateSlot& slot = g_held->slot[i];
-        float u0, v0, u1, v1;
-        EngineMenuGameSlotName(i, name, sizeof name);
-        EngineMenuGameCellUv(i, &u0, &v0, &u1, &v1);
-        std::snprintf(id, sizeof id, "##save_slot_%d", i);
-        const ImTextureRef picture = EngineMenuGameSlotHasPicture(&slot) ? thumbnail : ImTextureRef();
-        if (md3::StateSlotRow(id, name, SlotDetail(slot), slot.used != 0, slot.why[0] != '\0',
-                              g_selected_slot == i, picture, ImVec2(u0, v0), ImVec2(u1, v1)))
-            g_selected_slot = i;
-    }
-}
-
-// The buttons of the selected slot. The Auto slot has no Save: the runtime writes that slot before a load, never by hand.
-void DrawSlotActions() {
-    const int slot = g_selected_slot;
-    const int actions = EngineMenuGameSlotActions(slot, &g_held->slot[slot], EngineMenuStateLoadSupported() != 0);
-    if ((actions & ENGINE_MENU_SLOT_SAVE) != 0) {
-        if (md3::Button("##slot_save", kSlotSaveLabel, md3::ButtonKind::Filled))
-            EngineMenuStateRequest(STATE_SAVE, slot);
-        ImGui::SameLine();
-    }
-    ImGui::BeginDisabled((actions & ENGINE_MENU_SLOT_LOAD) == 0);
-    if (md3::Button("##slot_load", kSlotLoadLabel, md3::ButtonKind::Tonal)) g_slot_dialog = SlotDialog::Load;
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    ImGui::BeginDisabled((actions & ENGINE_MENU_SLOT_DELETE) == 0);
-    if (md3::Button("##slot_delete", kSlotDeleteLabel, md3::ButtonKind::ErrorOutlined))
-        g_slot_dialog = SlotDialog::Delete;
-    ImGui::EndDisabled();
-}
-
-void DrawLoadDialog() {
-    char title[kSlotTitleMax];
-    char body[kSlotBodyMax];
-    EngineMenuGameLoadTitle(g_selected_slot, title, sizeof title);
-    EngineMenuGameLoadBody(g_selected_slot, EngineMenuStateAutoBackup(), body, sizeof body);
-    const bool open = md3::DialogBegin(kSlotLoadDialogId, title,
-                                       kSlotDialogWidthPx * md3::CurrentTheme().scale);
-    if (open) {
-        md3::BodyText(body);
-        ImGui::Spacing();
-        if (md3::Button("##slot_load_cancel", kSlotCancelLabel, md3::ButtonKind::Text)) md3::DialogClose();
-        // The dialog opens with the focus on Cancel, so a stray press does not load.
-        ImGui::SetItemDefaultFocus();
-        ImGui::SameLine();
-        if (md3::Button("##slot_load_confirm", kSlotLoadLabel, md3::ButtonKind::Filled)) {
-            EngineMenuStateRequest(STATE_LOAD, g_selected_slot);
-            md3::DialogClose();
+        menu::MenuRow row{};
+        std::snprintf(g_slot_keys[i], sizeof g_slot_keys[i], "%s%d", kSlotPrefix, i);
+        EngineMenuGameSlotName(i, g_slot_names[i], sizeof g_slot_names[i]);
+        EngineMenuGameSlotValue(i, &slot, g_slot_values[i], sizeof g_slot_values[i]);
+        row.key = g_slot_keys[i];
+        row.label = g_slot_names[i];
+        row.kind = EngineMenuGameSlotKind(i, &slot);
+        row.arg = i;
+        row.value = g_slot_values[i];
+        row.icon = EngineMenuGameSlotIcon(i, &slot);
+        row.possible = EngineMenuGameSlotPossible(
+            EngineMenuGameSlotActions(i, &slot, load_supported));
+        if (*first) {
+            row.group = kSaveStatesGroup;
+            *first = false;
         }
+        EngineMenuAddRow(row, menu::MenuControl{});
     }
-    md3::DialogEnd(open);
 }
 
-void DrawDeleteDialog() {
-    char title[kSlotTitleMax];
-    EngineMenuGameDeleteTitle(g_selected_slot, title, sizeof title);
-    const bool open = md3::DialogBegin(kSlotDeleteDialogId, title,
-                                       kSlotDialogWidthPx * md3::CurrentTheme().scale);
-    if (open) {
-        md3::BodyText(kSlotDeleteBody);
-        ImGui::Spacing();
-        if (md3::Button("##slot_delete_cancel", kSlotCancelLabel, md3::ButtonKind::Text)) md3::DialogClose();
-        ImGui::SetItemDefaultFocus();
-        ImGui::SameLine();
-        if (md3::Button("##slot_delete_confirm", kSlotDeleteLabel, md3::ButtonKind::Filled)) {
-            EngineMenuStateRequest(STATE_DELETE, g_selected_slot);
-            md3::DialogClose();
-        }
-    }
-    md3::DialogEnd(open);
-}
-
-// The confirm dialogs drawn at the page's level, as the mockup does.
-void DrawSlotDialogs() {
-    if (g_slot_dialog == SlotDialog::Load)
-        md3::DialogOpen(kSlotLoadDialogId);
-    else if (g_slot_dialog == SlotDialog::Delete)
-        md3::DialogOpen(kSlotDeleteDialogId);
-    g_slot_dialog = SlotDialog::None;
-    DrawLoadDialog();
-    DrawDeleteDialog();
-}
-
-// The "Slots" row. A new value of the setting asks the runtime a new slot list.
-void DrawStateSlotsRow() {
+void AddSettingByKey(const char* key, const char* name, const char* help, const char* group,
+                     bool* first, bool refresh_slots) {
     ImguiSettingRow row{};
-    if (!imgui_settings_row_key(kStateSlotsKey, &row)) {
-        LOG_LIMIT(kSlotsLogMax, "engine menu: the settings have no %s row\n", kStateSlotsKey);
+    if (!imgui_settings_row_key(key, &row)) {
+        LOG_LIMIT(kSlotsLogMax, "engine menu: the settings have no %s row\n", key);
         return;
     }
-    if (row.ivalue != g_slots_setting) {
+    if (refresh_slots && row.ivalue != g_slots_setting) {
         g_slots_setting = row.ivalue;
         EngineMenuStateRefresh();
     }
-    row.name = kStateSlotsLabel;
-    row.help = kStateSlotsHelp;
-    EngineMenuDrawDebugSettingRow(row);
-}
-
-void DrawAutoBackupRow() {
-    ImguiSettingRow row{};
-    if (!imgui_settings_row_key(kAutoBackupKey, &row)) {
-        LOG_LIMIT(kSlotsLogMax, "engine menu: the settings have no %s row\n", kAutoBackupKey);
-        return;
-    }
-    row.name = kAutoBackupLabel;
-    row.help = kAutoBackupHelp;
-    EngineMenuDrawDebugSettingRow(row);
-}
-
-void DrawSaveStatesCard() {
-    md3::CardBegin(kSaveStatesCardId);
-    md3::SectionTitle(kSaveStatesTitle);
-    EngineMenuStateSlotsWant();
-    CopySlots();
-    if (g_held != nullptr && g_slot_count > 0) {
-        DrawSlotList();
-        ImGui::Spacing();
-        DrawSlotActions();
-        ImGui::Spacing();
-    }
-    md3::BodyText(kHotkeyHint);
-    ImGui::Spacing();
-    DrawStateSlotsRow();
-    DrawAutoBackupRow();
-    md3::CardEnd();
-    if (g_held != nullptr && g_slot_count > 0) DrawSlotDialogs();
-}
-
-// The Input card: the input_mode setting row, drawn with the settings model's own rule.
-void DrawInputCard() {
-    md3::CardBegin(kInputCardId);
-    md3::SectionTitle(kInputTitle);
-    ImguiSettingRow row{};
-    if (imgui_settings_row_key(kInputModeKey, &row)) EngineMenuDrawSettingsRow(row);
-    md3::CardEnd();
+    if (name != nullptr) row.name = name;
+    if (help != nullptr) row.help = help;
+    EngineMenuAddSettingRow(row, *first ? group : nullptr);
+    *first = false;
 }
 
 } // namespace
 
-void EngineMenuDrawGamePage(void) {
-    DrawGameCard();
-    ImGui::Spacing();
-    DrawSaveStatesCard();
-    ImGui::Spacing();
-    DrawPauseRow();
-    ImGui::Spacing();
-    DrawExitButton();
-    ImGui::Spacing();
-    DrawInputCard();
+const menu::MenuPaneFact* EngineMenuGameDetailsFacts(int* count) {
+    const GameInfo& info = GameInfoNow();
+    EngineMenuGamePlayTime(EngineMenuGameElapsedNs(), g_play_time, sizeof g_play_time);
+    const char* values[ENGINE_MENU_GAME_ROW_COUNT] = {info.title,     info.version, info.title_id,
+                                                      info.content, g_play_time,  info.build};
+    for (int i = 0; i < ENGINE_MENU_GAME_ROW_COUNT; ++i) {
+        g_game_facts[i].name = EngineMenuGameRowLabel(i);
+        g_game_facts[i].value = values[i];
+    }
+    if (count != nullptr) *count = ENGINE_MENU_GAME_ROW_COUNT;
+    return g_game_facts;
+}
+
+void EngineMenuGameBuildRows(void) {
+    bool session_first = true;
+    AddSettingByKey(kInputModeKey, nullptr, nullptr, kSessionGroup, &session_first, false);
+    {
+        menu::MenuRow row{};
+        menu::MenuControl control{};
+        row.key = kPauseKey;
+        row.label = kPauseLabel;
+        row.kind = menu::MenuRowKind::kSwitch;
+        if (session_first) {
+            row.group = kSessionGroup;
+            session_first = false;
+        }
+        control.on = EngineMenuGamePlayerPaused() != 0;
+        EngineMenuAddRow(row, control);
+    }
+    {
+        menu::MenuRow row{};
+        row.key = kCloseKey;
+        row.label = kCloseLabel;
+        row.kind = menu::MenuRowKind::kAction;
+        row.icon = md3::icon::kLogout;
+        EngineMenuAddRow(row, menu::MenuControl{});
+    }
+    {
+        menu::MenuRow row{};
+        row.key = kExitKey;
+        row.label = kExitLabel;
+        row.kind = menu::MenuRowKind::kAction;
+        row.icon = md3::icon::kLogout;
+        EngineMenuAddRow(row, menu::MenuControl{});
+    }
+    {
+        menu::MenuRow row{};
+        row.key = kGameDetailsKey;
+        row.label = kGameDetailsLabel;
+        row.kind = menu::MenuRowKind::kValue;
+        row.value = GameInfoNow().title;
+        EngineMenuAddRow(row, menu::MenuControl{});
+    }
+
+    EngineMenuStateSlotsWant();
+    CopySlots();
+    bool slots_first = true;
+    AddSlotRows(&slots_first);
+
+    bool options_first = true;
+    AddSettingByKey(kStateSlotsKey, kStateSlotsLabel, kStateSlotsHelp, kSaveStateOptionsGroup, &options_first,
+                    true);
+    AddSettingByKey(kAutoBackupKey, kAutoBackupLabel, kAutoBackupHelp, kSaveStateOptionsGroup, &options_first,
+                    false);
+}
+
+void EngineMenuGameRunAction(const menu::MenuRow& row, menu::MenuAction action) {
+    if (row.key == nullptr || action == menu::MenuAction::kNone) return;
+    if (action == menu::MenuAction::kToggle && std::strcmp(row.key, kPauseKey) == 0) {
+        EngineMenuGameAction(ENGINE_MENU_GAME_PAUSE);
+        return;
+    }
+    if (action == menu::MenuAction::kRun) {
+        if (std::strcmp(row.key, kCloseKey) == 0)
+            engine_menu_close();
+        else if (std::strcmp(row.key, kExitKey) == 0)
+            g_exit_open_request = true;
+        return;
+    }
+    if (row.kind != menu::MenuRowKind::kSlotUsed && row.kind != menu::MenuRowKind::kSlotEmpty &&
+        row.kind != menu::MenuRowKind::kSlotAuto)
+        return;
+    const int slot = row.arg;
+    if (slot < 0 || slot >= STATE_SLOTS_MAX || g_held == nullptr || slot >= g_slot_count) return;
+    if (action == menu::MenuAction::kSave) {
+        if (EngineMenuGameSaveNeedsConfirm(&g_held->slot[slot])) {
+            g_slot_dialog = SlotDialog::Save;
+            g_dialog_slot = slot;
+            g_dialog_open_request = true;
+        } else {
+            EngineMenuStateRequest(STATE_SAVE, slot);
+        }
+    } else if (action == menu::MenuAction::kLoad) {
+        g_slot_dialog = SlotDialog::Load;
+        g_dialog_slot = slot;
+        g_dialog_open_request = true;
+    } else if (action == menu::MenuAction::kDelete) {
+        g_slot_dialog = SlotDialog::Delete;
+        g_dialog_slot = slot;
+        g_dialog_open_request = true;
+    }
+}
+
+void EngineMenuGamePane(const menu::MenuRow& row, menu::MenuPaneContent& content) {
+    if (row.setting != nullptr || row.key == nullptr) return;
+    if (std::strcmp(row.key, kPauseKey) == 0) {
+        content.help = kPauseHelp;
+        return;
+    }
+    if (std::strcmp(row.key, kCloseKey) == 0) {
+        content.help = kCloseHelp;
+        return;
+    }
+    if (std::strcmp(row.key, kExitKey) == 0) {
+        content.help = kExitHelp;
+        return;
+    }
+    if (std::strcmp(row.key, kGameDetailsKey) == 0) {
+        int count = 0;
+        content.facts = EngineMenuGameDetailsFacts(&count);
+        content.fact_count = count;
+        content.note = nullptr;
+        return;
+    }
+    if (std::strncmp(row.key, kSlotPrefix, kSlotPrefixLen) != 0) return;
+    const int slot = row.arg;
+    if (slot < 0 || slot >= STATE_SLOTS_MAX || g_held == nullptr || slot >= g_slot_count) return;
+    const StateSlot& copy = g_held->slot[slot];
+    const bool has_picture = EngineMenuGameSlotHasPicture(&copy);
+    content.picture = true;
+    content.picture_empty = !has_picture;
+    if (has_picture) {
+        const unsigned long long texture = imgui_state_thumbs_texture();
+        content.texture = ImTextureRef(static_cast<ImTextureID>(texture));
+        float u0, v0, u1, v1;
+        EngineMenuGameCellUv(slot, &u0, &v0, &u1, &v1);
+        content.uv0 = ImVec2(u0, v0);
+        content.uv1 = ImVec2(u1, v1);
+    }
+    content.help = copy.used != 0 ? copy.when : kSlotEmptyHelp;
+    if (slot == 0) content.notice = kAutoNotice;
+    if (copy.why[0] != '\0')
+        content.note = copy.why;
+    else if (copy.used != 0 && EngineMenuStateLoadSupported() == 0)
+        content.note = kLoadUnsupportedNote;
+    else
+        content.note = kHotkeyHint;
+}
+
+// Clears the dialog that the page asked for and the open request.
+void EngineMenuGameResetDialogs(void) {
+    g_slot_dialog = SlotDialog::None;
+    g_dialog_slot = -1;
+    g_dialog_open_request = false;
+    g_exit_open_request = false;
+}
+
+void EngineMenuGameDrawDialogs(void) {
+    const float scale = md3::CurrentTheme().scale;
+    if (g_exit_open_request) {
+        md3::DialogOpen(kExitDialogId);
+        g_exit_open_request = false;
+    }
+    const bool exit_open = md3::DialogBegin(kExitDialogId, kExitHeader, kDialogWidthPx * scale);
+    if (exit_open) {
+        md3::BodyText(kExitBody);
+        ImGui::Spacing();
+        if (md3::Button("##exit_cancel", "Cancel", md3::ButtonKind::Text)) md3::DialogClose();
+        // The dialog opens with the focus on Cancel, so a stray press does not exit.
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        if (md3::Button("##exit_confirm", "Exit", md3::ButtonKind::Filled)) {
+            EngineMenuGameAction(ENGINE_MENU_GAME_EXIT);
+            md3::DialogClose();
+        }
+    }
+    md3::DialogEnd(exit_open);
+
+    if (g_slot_dialog == SlotDialog::None) return;
+    const SlotDialogSpec spec = DialogSpec(g_slot_dialog);
+    if (g_dialog_open_request) {
+        md3::DialogOpen(spec.dialog_id);
+        g_dialog_open_request = false;
+    }
+    const int slot = g_dialog_slot;
+    bool possible = g_held != nullptr && slot >= 0 && slot < STATE_SLOTS_MAX && slot < g_slot_count &&
+                    (EngineMenuGameSlotActions(slot, &g_held->slot[slot],
+                                               EngineMenuStateLoadSupported() != 0) &
+                     spec.needed) != 0;
+    char title[kSlotTitleMax];
+    char body[kSlotBodyMax];
+    const char* body_text = kSlotDeleteBody;
+    if (g_slot_dialog == SlotDialog::Load) {
+        EngineMenuGameLoadTitle(slot, title, sizeof title);
+        EngineMenuGameLoadBody(slot, EngineMenuStateAutoBackup(), body, sizeof body);
+        body_text = body;
+    } else if (g_slot_dialog == SlotDialog::Delete) {
+        EngineMenuGameDeleteTitle(slot, title, sizeof title);
+    } else {
+        EngineMenuGameOverwriteTitle(slot, title, sizeof title);
+        body_text = kSlotSaveBody;
+    }
+    const bool open = md3::DialogBegin(spec.dialog_id, title, kSlotDialogWidthPx * scale);
+    if (open) {
+        md3::BodyText(body_text);
+        ImGui::Spacing();
+        if (md3::Button(spec.cancel_id, kSlotCancelLabel, md3::ButtonKind::Text))
+            md3::DialogClose();
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        if (md3::Button(spec.confirm_id, spec.confirm_label, md3::ButtonKind::Filled)) {
+            if (possible) {
+                EngineMenuStateRequest(spec.request, slot);
+                md3::DialogClose();
+            } else {
+                md3::DialogClose();
+            }
+        }
+        if (!possible) md3::DialogClose();
+    }
+    md3::DialogEnd(open);
+    if (!ImGui::IsPopupOpen(spec.dialog_id, ImGuiPopupFlags_None)) {
+        g_slot_dialog = SlotDialog::None;
+        g_dialog_slot = -1;
+    }
 }
 
 #endif // ENGINE_MENU_PURE_TEST

@@ -45,6 +45,7 @@ LLVM_C_ABI void LLVMSetTargetMachineFastISel(LLVMTargetMachineRef T,
 file(WRITE "${WORK}/pipelines.txt"
      "0 function(ee-instrument<>),always-inline,verify\n2 function<eager-inv>(sroa<modify-cfg>,instcombine<max-iterations=1;no-verify-fixpoint>),require<globals-aa>,verify\n")
 file(WRITE "${WORK}/settings.txt" "
+list pads alpha=Alpha beta=Beta
 table g_test_ini
 setting Plain
     key plain
@@ -66,6 +67,35 @@ setting ${long_name}
     key long
     text 4
     help ${long_name}
+setting Pad choice
+    key pad_<ID>
+    int 0 1
+    default 0
+    words Off|On
+    each pads
+    menu Shows one pad.
+    choice 0 Pad hidden
+    choice 1 Pad shown
+setting Named
+    key named
+    int 0 2
+    default 1
+    words Zero|One|Two
+    menu A named menu.
+    choice 1 The second choice
+    choice 2 The third choice
+setting Menu only
+    key menu_only
+    int 0 1
+    default 0
+    words Off|On
+    menu A menu-only text.
+setting Choice only
+    key choice_only
+    text 8
+    default a
+    words a=A|b=B
+    choice b The b choice
 table g_test_llvm_ini llvm
 setting @instcombine
     name Instruction combining
@@ -209,3 +239,74 @@ endforeach()
 if(header MATCHES "no_such_option|not_in_this_llvm")
     message(FATAL_ERROR "snx_settings.h has a member for @NoSuchOption, which this LLVM lacks:\n${header}")
 endif()
+# the engine menu's short texts: a menu and choice line reach settings_menu.c, an each setting has an entry for
+# each instance with its own key, and a setting with neither line has no entry
+file(READ "${WORK}/out/settings_menu.c" menu)
+foreach(line "{\"pad_alpha\", \"Shows one pad.\", g_menu_choices_4, 2}"
+             "{\"pad_beta\", \"Shows one pad.\", g_menu_choices_4, 2}"
+             "{\"named\", \"A named menu.\", g_menu_choices_5, 2}"
+             "{\"menu_only\", \"A menu-only text.\", NULL, 0}"
+             "{\"choice_only\", NULL, g_menu_choices_7, 1}"
+             "const int g_ini_menu_texts_count = 5;")
+    string(FIND "${menu}" "${line}" at)
+    if(at LESS 0)
+        message(FATAL_ERROR "settings_menu.c lacks \"${line}\":\n${menu}")
+    endif()
+endforeach()
+foreach(line "{\"plain\"" "{\"long\"" "{\"both\"")
+    string(FIND "${menu}" "${line}" at)
+    if(at GREATER -1)
+        message(FATAL_ERROR "settings_menu.c has an entry for a setting without menu or choice lines: ${line}")
+    endif()
+endforeach()
+
+# one error case for each bad menu or choice line, with its line number in the message
+function(settingsgen_error name line content)
+    set(spec "${WORK}/bad_${name}.txt")
+    file(WRITE "${spec}" "${content}")
+    set(out "${WORK}/bad_out_${name}")
+    file(MAKE_DIRECTORY "${out}")
+    execute_process(COMMAND "${SETTINGSGEN}" --out "${out}" "${spec}"
+                    RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+    if(result EQUAL 0)
+        message(FATAL_ERROR "settingsgen took bad_${name}.txt:\n${content}")
+    endif()
+    string(FIND "${errors}" "bad_${name}.txt:${line}: " at)
+    if(at LESS 0)
+        message(FATAL_ERROR "settingsgen's error for bad_${name}.txt lacks line ${line}:\n${errors}")
+    endif()
+endfunction()
+settingsgen_error(second_menu 8
+    "table g_bad_ini\nsetting Bad\n    key bad\n    int 0 2\n    default 0\n    words Off|On|Two\n    menu first\n    menu second\n")
+settingsgen_error(empty_menu 7
+    "table g_bad_ini\nsetting Bad\n    key bad\n    int 0 1\n    default 0\n    words Off|On\n    menu\n")
+settingsgen_error(empty_choice 7
+    "table g_bad_ini\nsetting Bad\n    key bad\n    int 0 1\n    default 0\n    words Off|On\n    choice 0\n")
+settingsgen_error(duplicate_choice 8
+    "table g_bad_ini\nsetting Bad\n    key bad\n    int 0 1\n    default 0\n    words Off|On\n    choice 0 A\n    choice 0 B\n")
+settingsgen_error(choice_no_words 6
+    "table g_bad_ini\nsetting Bad\n    key bad\n    int 0 1\n    default 0\n    choice 0 A\n")
+settingsgen_error(choice_not_int 7
+    "table g_bad_ini\nsetting Bad\n    key bad\n    int 0 2\n    default 0\n    words Off|On|Two\n    choice x A\n")
+settingsgen_error(choice_out_of_range 7
+    "table g_bad_ini\nsetting Bad\n    key bad\n    int 0 2\n    default 0\n    words Off|On|Two\n    choice 3 A\n")
+settingsgen_error(choice_below_range 7
+    "table g_bad_ini\nsetting Bad\n    key bad\n    int 1 3\n    default 1\n    words One|Two|Three\n    choice 0 A\n")
+settingsgen_error(choice_before_words 6
+    "table g_bad_ini\nsetting Bad\n    key bad\n    int 0 1\n    default 0\n    choice 5 A\n    words Off|On\n")
+settingsgen_error(choice_float 7
+    "table g_bad_ini\nsetting Bad\n    key bad\n    float 0.0 1.0\n    default 0\n    words Off|On\n    choice 0 A\n")
+settingsgen_error(text_choice_not_in_words 7
+    "table g_bad_ini\nsetting Bad\n    key bad\n    text 8\n    default a\n    words a=A|b=B\n    choice c C\n")
+settingsgen_error(repeat_menu 8
+    "table g_bad_ini\nrepeat 2\nsetting Bad\n    key bad_<N>\n    int 0 1\n    default 0\n    words Off|On\n    menu A menu.\nend\n")
+settingsgen_error(repeat_choice 8
+    "table g_bad_ini\nrepeat 2\nsetting Bad\n    key bad_<N>\n    int 0 1\n    default 0\n    words Off|On\n    choice 0 A\nend\n")
+settingsgen_error(llvm_menu 7
+    "table g_bad_ini llvm\nsetting Bad\n    key bad\n    int 0 1\n    default 0\n    words Off|On\n    menu A menu.\n")
+settingsgen_error(llvm_choice 7
+    "table g_bad_ini llvm\nsetting Bad\n    key bad\n    int 0 1\n    default 0\n    words Off|On\n    choice 0 A\n")
+settingsgen_error(launcher_menu 7
+    "table g_bad_ini launcher\nsetting Bad\n    key bad\n    int 0 1\n    default 0\n    words Off|On\n    menu A menu.\n")
+settingsgen_error(launcher_choice 7
+    "table g_bad_ini launcher\nsetting Bad\n    key bad\n    int 0 1\n    default 0\n    words Off|On\n    choice 0 A\n")

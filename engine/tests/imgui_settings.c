@@ -69,6 +69,11 @@ static const IniOpt DEBUG[] = {
     {"imgui", "1", "the windows", INI_INT, 0, &g_fullscreen, 0, 1, NULL, "Imgui", "Off|On", 0, 0, 0, NULL},
     {"renderdoc", "", "the captures", INI_TEXT, INI_STARTUP, g_renderdoc_text, 0, 0, NULL, "RenderDoc captures",
      NULL, 0, 0, sizeof g_renderdoc_text, NULL},
+    {"nodefault", NULL, "no default", INI_INT, 0, &g_language, 0, 1, NULL, "No default", NULL, 0, 0, 0, NULL},
+    {"mismatch", "none", "mismatch", INI_TEXT, 0, g_renderdoc_text, 0, 0, NULL, "Mismatch", "a=Alpha|b=Beta",
+     0, 0, sizeof g_renderdoc_text, NULL},
+    {"inherit_base", "0", "Base help", INI_INT, 0, &g_language, 0, 1, NULL, "Inherit base", NULL, 0, 0, 0, NULL},
+    {"inherit_more", "0", NULL, INI_INT, 0, &g_language, 0, 1, NULL, "Inherit more", NULL, 0, 0, 0, NULL},
     {NULL, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, NULL, 0, 0, 0, NULL}};
 static const IniOpt GRAPHICS[] = {
     {"render_resolution", "1", "the size", INI_INT, INI_STARTUP, &g_resolution, 0, 3, NULL, "Render resolution",
@@ -147,6 +152,8 @@ static const IniOpt VISUALS[] = {
      "The game's sun shadows cut the fog light into shafts. Needs Volumetric light on and the game's Shadows setting on.",
      INI_INT, 0, &g_volumetric_light_shadow, 0, 1, NULL, "Volumetric light shadow", "Off|On", 0, 0, 0,
      "Volumetric fog"},
+    {"anisotropy", "4.0", "a preset default by number", INI_INT, 0, &g_aniso, 0, 16, NULL, "Anisotropy number",
+     "Game's|#x", 0, 0, 0, NULL},
     {NULL, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, NULL, 0, 0, 0, NULL}};
 static const IniOpt PERFORMANCE[] = {
     {"fps_limit", "game", "the limit", INI_TEXT, 0, g_fps_text, 0, 0, NO_SET, "FPS limit", NULL, 0, 0, sizeof g_fps_text, NULL},
@@ -182,6 +189,19 @@ static int row_of(const char* page, const char* key, ImguiSettingRow* r) {
     int p = page_of(page);
     for (int i = 0; p >= 0 && imgui_settings_row(p, i, r); ++i)
         if (!strcmp(r->key, key)) return 1;
+    return 0;
+}
+
+/* the engine menu's entry of a key in the generated table, NULL for none */
+static const IniMenuText* menu_entry_of(const char* key) {
+    for (int i = 0; i < g_ini_menu_texts_count; ++i)
+        if (!strcmp(g_ini_menu_texts[i].key, key)) return &g_ini_menu_texts[i];
+    return NULL;
+}
+
+static int has_tracy_menu(void) {
+    for (int i = 0; i < g_ini_menu_texts_count; ++i)
+        if (!strncmp(g_ini_menu_texts[i].key, "tracy_", 6)) return 1;
     return 0;
 }
 
@@ -233,6 +253,60 @@ int main(void) {
     check(!imgui_settings_row_key("nothing", &r) && !imgui_settings_row_key(NULL, &r) &&
               !imgui_settings_row_key("imgui_test", &r),
           "an unknown key has no row");
+
+    /* the pane's help: a menu text, else the row's own help, else the table's inherited help */
+    check(row_of("Display", "fullscreen", &r) &&
+              !strcmp(r.help, "Starts in fullscreen. F11 or Alt+Enter switches while the game runs."),
+          "the menu text of a row");
+    check(row_of("Debug", "mismatch", &r) && !strcmp(r.help, "mismatch"),
+          "a row without a menu text has its own help");
+    check(row_of("Debug", "inherit_more", &r) && !strcmp(r.help, "Base help"),
+          "a row with an inherited help has that help");
+
+    /* a choice's menu text, by its key and saved value */
+    {
+        const char* text = imgui_settings_choice_text("input_mode", "0");
+        check(text != NULL && !strcmp(text, "Controller when one is connected"), "a known int choice");
+        check(imgui_settings_choice_text("input_mode", "9") == NULL, "an unknown value has no text");
+        text = imgui_settings_choice_text("jit_opt", "s");
+        check(text != NULL && !strcmp(text, "Smaller code"), "a text setting's choice");
+        check(imgui_settings_choice_text("nothing", "0") == NULL, "an unknown key has no text");
+        check(imgui_settings_choice_text("fullscreen", "0") == NULL, "a setting with no choices has no text");
+    }
+
+    /* every row the engine menu shows on the six settings pages has a menu text */
+    {
+        static const char* const shown_keys[] = {
+            "fullscreen", "language",
+            "grade_saturation", "grade_contrast", "grade_brightness", "grade_temperature", "ambient_occlusion",
+            "ao_quality", "ao_resolution", "ao_strength", "ao_radius", "ao_debug_view", "foliage_light",
+            "foliage_light_strength", "foliage_debug_view", "volumetric_fog", "volumetric_fog_debug_view",
+            "volumetric_fog_density", "volumetric_fog_height_falloff", "volumetric_fog_saturation",
+            "volumetric_fog_temperature", "volumetric_fog_brightness", "volumetric_light_strength",
+            "volumetric_light_haze", "volumetric_light_shaft_density", "volumetric_light_shaft_saturation",
+            "volumetric_light_shafts", "volumetric_light_shaft_strength", "volumetric_light",
+            "volumetric_light_anisotropy", "volumetric_light_debug_view", "volumetric_light_shadow",
+            "render_resolution", "shadows", "scaling_filter", "anisotropy", "anti_aliasing", "upscaler",
+            "upscaling_quality", "dlss_preset", "vsync", "vulkan_video",
+            "fps_limit", "memory_gb", "memory_fit", "heap_max_mb", "map_limit_mb", "map_limit_files",
+            "thread_stack_mb", "pipeline_threads", "async_pipelines", "prepare_shaders", "jit_threads", "jit_opt",
+            "mouse_look", "mouse_sensitivity", "mouse_sensitivity_y", "mouse_invert_y", "mouse_invert_x",
+            "mouse_deadzone", "mouse_curve", "mouse_overdrive", "mouse_native_yaw", "mouse_native_pitch",
+            "log", "log_max", "auto_stub_ipc", "diag", "vk_validation", "native_astc", "native_bc", "native_etc2",
+            "slp_vectorizer", "fpsr_flags", "volatile_memory", "gdb_jit", "alias_pool", "profile", "nvn_trace",
+            "nvn_legacy", "nvn_drawrec", "nvn_measure", "nvn_native_missing", "nvn_selftest",
+            "nvn_selftest_mutate", "nvn_exectest", "shader_corpus", "gpu_trace_target", "vk_gpu_profile",
+            "vk_buffer_stats", "vk_record", "compute", "vk_max_allocation_mb", "vk_budget_mb", "mme_hle",
+            "mme_jit", "mme_verify", "renderdoc", "renderdoc_frames", "tracy_profiler", "tracy_sampling",
+            "tracy_port", "tracy_capture_tool", "tracy_open_trace"};
+        const int tracy = has_tracy_menu();
+        for (size_t i = 0; i < sizeof shown_keys / sizeof *shown_keys; ++i) {
+            const char* key = shown_keys[i];
+            if (!tracy && !strncmp(key, "tracy_", 6)) continue;
+            const IniMenuText* entry = menu_entry_of(key);
+            check(entry != NULL && entry->menu != NULL && entry->menu[0] != '\0', "a shown row has a menu text");
+        }
+    }
 
     /* an int with words, an int with presets */
     check(row_of("Display", "fullscreen", &r) && r.type == IMGUI_SETTING_INT && r.has_words && r.ivalue == 1 &&
@@ -489,6 +563,40 @@ int main(void) {
     check(row_of("Performance", "heap_max_mb", &r) && r.ivalue == 2048 && (r.flags & IMGUI_SETTING_RESTART),
           "a saved number in a text");
     g_saved_key = NULL;
+
+    /* the default of a setting as the menu shows it, and the stored default of the row */
+    {
+        char def[32];
+        check(row_of("Display", "fullscreen", &r) && r.def != NULL && !strcmp(r.def, "1"),
+              "a row with a default");
+        check(row_of("Debug", "nodefault", &r) && r.def == NULL, "a row without a default");
+        check(imgui_settings_default_text("fullscreen", def, sizeof def) && !strcmp(def, "On"),
+              "an int with words shows its word");
+        check(imgui_settings_default_text("jit_opt", def, sizeof def) && !strcmp(def, "O2"),
+              "a text with words shows its label");
+        check(imgui_settings_default_text("fps_limit", def, sizeof def) && !strcmp(def, "Game's pace"),
+              "a preset found by its text through the changed fps_limit row");
+        check(imgui_settings_default_text("anisotropy", def, sizeof def) && !strcmp(def, "4x"),
+              "a preset found by its number");
+        check(imgui_settings_default_text("grade_saturation", def, sizeof def) && !strcmp(def, "1.00"),
+              "a float shows two decimals");
+        check(imgui_settings_default_text("log", def, sizeof def) && !strcmp(def, "1"),
+              "a plain int shows the default text");
+        check(imgui_settings_default_text("mismatch", def, sizeof def) && !strcmp(def, "none"),
+              "a default with no match shows the default text");
+        strcpy(def, "x");
+        check(!imgui_settings_default_text("nodefault", def, sizeof def) && def[0] == 0,
+              "no default gives 0 and an empty text");
+        strcpy(def, "x");
+        check(!imgui_settings_default_text("nothing", def, sizeof def) && def[0] == 0,
+              "an unknown key gives 0 and an empty text");
+        char small[5];
+        check(imgui_settings_default_text("fps_limit", small, sizeof small) && !strcmp(small, "Game") &&
+                  small[sizeof small - 1] == 0,
+              "a buffer that is too small cuts the text and ends it");
+        check(!imgui_settings_default_text("fullscreen", NULL, 16), "a NULL out gives 0");
+        check(!imgui_settings_default_text("fullscreen", def, 0), "a zero size out gives 0");
+    }
 
     puts("imgui_settings: ok");
     return 0;

@@ -25,6 +25,7 @@
 #include "nx/gpu/vk/engine_menu_debug.h"
 #include "nx/gpu/vk/engine_menu_game.h"
 #include "nx/gpu/vk/engine_menu_input.h"
+#include "nx/gpu/vk/menu_rows.h"
 
 namespace {
 
@@ -130,11 +131,42 @@ void CheckCaptures() {
           "a reset stops the capture");
 }
 
+// The Keyboard page's action rule (src/nx/gpu/vk/engine_menu_input.cpp): Bind only while the menu is open,
+// None when the keys are not "None", Default when the row is custom; a null or locked binding has no action.
+void CheckKeyPossible() {
+    ImguiKeybind bind{};
+    bind.button = "A";
+    std::snprintf(bind.keys, sizeof bind.keys, "%s", "F");
+    std::snprintf(bind.defaults, sizeof bind.defaults, "%s", "F");
+    Check(EngineMenuKeyPossible(nullptr, true) == 0u, "no binding has no key action");
+    bind.locked = 1;
+    bind.custom = 1;
+    Check(EngineMenuKeyPossible(&bind, true) == 0u, "a locked binding has no key action");
+    bind.locked = 0;
+    bind.custom = 0;
+    Check(EngineMenuKeyPossible(&bind, true) == 384u, "the default keys have Bind and None");
+    bind.custom = 1;
+    Check(EngineMenuKeyPossible(&bind, true) == 896u, "custom keys have Bind, None and Default");
+    std::snprintf(bind.keys, sizeof bind.keys, "%s", "None");
+    Check(EngineMenuKeyPossible(&bind, true) == 640u, "custom None has Bind and Default");
+    std::snprintf(bind.keys, sizeof bind.keys, "%s", "F");
+    Check(EngineMenuKeyPossible(&bind, false) == 768u, "the closed menu keeps None and Default");
+}
+
 void CheckPadRows() {
     SnxPadMap map{};
     for (int control = 0; control < SNX_PAD_CONTROLS; ++control) map.bit[control] = SNX_PAD_NONE;
     map.bit[SNX_PAD_SOUTH] = SNX_PAD_BUTTONS - 1;
     map.bit[SNX_PAD_EAST] = 0;
+    Check(EngineMenuPadPossible(nullptr, 0, true) == 0u, "no map has no button action");
+    Check(EngineMenuPadPossible(&map, -1, true) == 0u, "a bit below range has no button action");
+    Check(EngineMenuPadPossible(&map, 16, true) == 0u, "a bit above range has no button action");
+    Check(EngineMenuPadPossible(&map, 0, true) == 1152u, "a sent button has Bind and Clear while the menu is open");
+    Check(EngineMenuPadPossible(&map, 0, false) == 1024u, "a sent button has Clear only while the menu is closed");
+    Check(EngineMenuPadPossible(&map, 1, true) == 128u,
+          "a button with no control has Bind only while the menu is open");
+    Check(EngineMenuPadPossible(&map, 1, false) == 0u,
+          "a button with no control has no action while the menu is closed");
     Check(std::strcmp(EngineMenuPadChipText(&map, SNX_PAD_BUTTONS - 1), "A") == 0,
           "a chip names the control that sends the button");
     Check(std::strcmp(EngineMenuPadChipText(&map, 0), "B") == 0, "a chip names the other control");
@@ -265,6 +297,30 @@ void CheckDebugPage() {
     Check(stats != nullptr && std::strcmp(stats->label, "Performance overlay") == 0, "the stats label");
 }
 
+void CheckDebugValues() {
+    char out[64];
+    EngineMenuDebugFrameValue(30.0f, out, sizeof out);
+    Check(std::strcmp(out, "30.0 FPS") == 0, "the frame value of 30.0");
+    EngineMenuDebugFrameValue(59.94f, out, sizeof out);
+    Check(std::strcmp(out, "59.9 FPS") == 0, "the frame value of 59.94");
+    EngineMenuDebugFrameValue(-1.0f, out, sizeof out);
+    Check(std::strcmp(out, "\xE2\x80\x94") == 0, "an unknown frame value is the em dash");
+
+    EngineMenuDebugHardwareValue(41, out, sizeof out);
+    Check(std::strcmp(out, "GPU 41%") == 0, "the hardware value of 41");
+    EngineMenuDebugHardwareValue(0, out, sizeof out);
+    Check(std::strcmp(out, "GPU 0%") == 0, "the hardware value of 0");
+    EngineMenuDebugHardwareValue(-1, out, sizeof out);
+    Check(std::strcmp(out, "GPU \xE2\x80\x94") == 0, "an unknown hardware value is GPU and the em dash");
+
+    EngineMenuDebugSizeValue(2560, 1440, out, sizeof out);
+    Check(std::strcmp(out, "2560 x 1440") == 0, "the size value of 2560 and 1440");
+    EngineMenuDebugSizeValue(0, 1440, out, sizeof out);
+    Check(std::strcmp(out, "\xE2\x80\x94") == 0, "a width below 1 is the em dash");
+    EngineMenuDebugSizeValue(2560, 0, out, sizeof out);
+    Check(std::strcmp(out, "\xE2\x80\x94") == 0, "a height below 1 is the em dash");
+}
+
 // The Game page's pure text rules (src/nx/gpu/vk/engine_menu_game.cpp): the play time as H:MM:SS with no limit on the
 // hours, the title ID as 16 upper-case hex digits, and its six row labels in the page's order.
 void CheckGamePage() {
@@ -390,6 +446,97 @@ void CheckSaveStates() {
     EngineMenuGameCellUv(0, nullptr, nullptr, nullptr, nullptr);
 }
 
+// The Game page's row rules (src/nx/gpu/vk/engine_menu_game.cpp): the mask of a slot's actions to the MenuAction
+// bits, the row kind of a slot and its value text.
+void CheckGameSlotRows() {
+    // MenuAction::kSave is bit 32, kLoad bit 16 and kDelete bit 64; the mask has Save 1, Load 2 and Delete 4.
+    Check(EngineMenuGameSlotPossible(0) == 0u, "no slot action has no bit");
+    Check(EngineMenuGameSlotPossible(1) == 32u, "Save maps to the Save bit");
+    Check(EngineMenuGameSlotPossible(2) == 16u, "Load maps to the Load bit");
+    Check(EngineMenuGameSlotPossible(4) == 64u, "Delete maps to the Delete bit");
+    Check(EngineMenuGameSlotPossible(7) == 112u, "all three slot actions map to all three bits");
+
+    StateSlot copy{};
+    Check(EngineMenuGameSlotKind(0, &copy) == menu::MenuRowKind::kSlotAuto, "slot 0 is the Auto slot");
+    Check(EngineMenuGameSlotKind(0, nullptr) == menu::MenuRowKind::kSlotAuto, "slot 0 is Auto with no copy");
+    copy.used = 1;
+    Check(EngineMenuGameSlotKind(0, &copy) == menu::MenuRowKind::kSlotAuto, "a used Auto slot is still Auto");
+    Check(EngineMenuGameSlotKind(4, &copy) == menu::MenuRowKind::kSlotUsed, "a used slot is the used kind");
+    copy.used = 0;
+    Check(EngineMenuGameSlotKind(4, &copy) == menu::MenuRowKind::kSlotEmpty, "an empty slot is the empty kind");
+    Check(EngineMenuGameSlotKind(4, nullptr) == menu::MenuRowKind::kSlotEmpty, "no copy is the empty kind");
+
+    char value[96];
+    EngineMenuGameSlotValue(4, &copy, value, sizeof value);
+    Check(std::strcmp(value, "Empty") == 0, "an empty slot shows Empty");
+    EngineMenuGameSlotValue(4, nullptr, value, sizeof value);
+    Check(std::strcmp(value, "Empty") == 0, "no copy shows Empty");
+    copy.used = 1;
+    std::snprintf(copy.when, sizeof copy.when, "%s", "Today, 12:00, 1:00:00");
+    EngineMenuGameSlotValue(4, &copy, value, sizeof value);
+    Check(std::strcmp(value, "Today, 12:00, 1:00:00") == 0, "a used slot shows when");
+    std::snprintf(copy.why, sizeof copy.why, "%s", "It can't load: another update.");
+    EngineMenuGameSlotValue(4, &copy, value, sizeof value);
+    Check(std::strcmp(value, "Cannot be loaded") == 0, "a slot with why shows Cannot be loaded");
+}
+
+// The save state slot's date and play time text (src/nx/runtime/state_slots.h), the slot icons and the overwrite
+// dialog's rules (src/nx/gpu/vk/engine_menu_game.cpp).
+void CheckSlotWhenText() {
+    struct tm when{};
+    when.tm_year = 2026 - 1900;
+    when.tm_mon = 11;
+    when.tm_mday = 16;
+    when.tm_hour = 13;
+    when.tm_min = 2;
+    char out[STATE_SLOT_WHEN];
+    state_slot_when_text(out, sizeof out, &when, 15128ull);
+    Check(std::strcmp(out, "Dec 16, 13:02 \xC2\xB7 4:12:08 played") == 0,
+          "a save state's date and play time");
+    state_slot_when_text(out, sizeof out, &when, 43200ull);
+    Check(std::strcmp(out, "Dec 16, 13:02 \xC2\xB7 12:00:00 played") == 0,
+          "a save state's date and 12 hours");
+    Check(std::strlen(out) + 1 <= STATE_SLOT_WHEN, "the 12 hour text fits STATE_SLOT_WHEN bytes");
+    state_slot_when_text(out, sizeof out, &when, 360000ull);
+    Check(std::strcmp(out, "Dec 16, 13:02 \xC2\xB7 100:00:00 played") == 0,
+          "a play time of 100 hours");
+    when.tm_mon = 0;
+    when.tm_mday = 5;
+    when.tm_hour = 9;
+    when.tm_min = 7;
+    state_slot_when_text(out, sizeof out, &when, 59ull);
+    Check(std::strcmp(out, "Jan 5, 09:07 \xC2\xB7 0:00:59 played") == 0,
+          "January 5 with a play time of 59 seconds");
+    when.tm_mon = 12;
+    state_slot_when_text(out, sizeof out, &when, 0ull);
+    Check(std::strcmp(out, "???") == 0, "month 12 gives ???");
+    when.tm_mon = 11;
+    char small[9];
+    std::memset(small, 'x', sizeof small);
+    state_slot_when_text(small, 8, &when, 15128ull);
+    Check(small[7] == '\0' && small[8] == 'x', "a small buffer ends with NUL and is not overrun");
+}
+
+void CheckSlotIconsAndOverwrite() {
+    StateSlot empty{};
+    Check(EngineMenuGameSlotIcon(0, &empty) == 0xF116u, "slot 0 empty has image_not_supported");
+    Check(EngineMenuGameSlotIcon(0, nullptr) == 0xF116u, "slot 0 with no copy has image_not_supported");
+    Check(EngineMenuGameSlotIcon(1, &empty) == 0xE145u, "slot 1 empty has add");
+    Check(EngineMenuGameSlotIcon(1, nullptr) == 0xE145u, "slot 1 with no copy has add");
+    StateSlot used{};
+    used.used = 1;
+    Check(EngineMenuGameSlotIcon(0, &used) == 0xE3F4u, "slot 0 used has image");
+    Check(EngineMenuGameSlotIcon(1, &used) == 0xE3F4u, "slot 1 used has image");
+    Check(!EngineMenuGameSaveNeedsConfirm(nullptr), "no copy does not need a save confirm");
+    Check(!EngineMenuGameSaveNeedsConfirm(&empty), "an empty slot does not need a save confirm");
+    Check(EngineMenuGameSaveNeedsConfirm(&used), "a used slot needs a save confirm");
+    std::snprintf(used.why, sizeof used.why, "%s", "It can't load: another update.");
+    Check(EngineMenuGameSaveNeedsConfirm(&used), "a used slot with why needs a save confirm");
+    char title[40];
+    EngineMenuGameOverwriteTitle(1, title, sizeof title);
+    Check(std::strcmp(title, "Overwrite Slot 1?") == 0, "the overwrite dialog's title");
+}
+
 // The On-screen controls page's "All" row (src/nx/gpu/vk/engine_menu_controls.cpp): the 17 controls of settings.txt's
 // list controls, in vpad.h's VPAD_CONTROLS order. The values come from that list, not from the code under test.
 void CheckOnScreenControls() {
@@ -425,6 +572,12 @@ void CheckOnScreenControls() {
 
     Check(!EngineMenuControlsAllShown(nullptr), "a null list is not all on");
     EngineMenuControlsSetAll(nullptr, true);
+
+    Check(EngineMenuOnScreenControlsTakesAction("controls_l_shown"), "a shown switch row takes its action");
+    Check(EngineMenuOnScreenControlsTakesAction("controls_y_shown"), "the last shown switch row takes its action");
+    Check(!EngineMenuOnScreenControlsTakesAction("controls_snap"), "the controls_snap row takes no shown action");
+    Check(!EngineMenuOnScreenControlsTakesAction("controls-all"), "the All row takes no shown action");
+    Check(!EngineMenuOnScreenControlsTakesAction(nullptr), "a null key takes no shown action");
 }
 
 // The Controllers page's pure rules (src/nx/gpu/vk/engine_menu_input.cpp): the player selector's items, the swap and
@@ -617,11 +770,16 @@ int main() {
     CheckTrigger(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767, ImGuiKey_GamepadR2, true, "right trigger down");
 
     CheckCaptures();
+    CheckKeyPossible();
     CheckPadRows();
     CheckPadClearLookup();
     CheckDebugPage();
+    CheckDebugValues();
     CheckGamePage();
     CheckSaveStates();
+    CheckGameSlotRows();
+    CheckSlotWhenText();
+    CheckSlotIconsAndOverwrite();
     CheckOnScreenControls();
     CheckControllersPage();
     CheckAboutBuildInfo();

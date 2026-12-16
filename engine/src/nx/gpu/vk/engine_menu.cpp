@@ -8,6 +8,7 @@
 #include "nx/gpu/vk/engine_menu.h"
 
 #include <SDL3/SDL_gamepad.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -124,6 +125,7 @@ extern "C" EngineMenuPointer engine_menu_pointer(int phase, uint64_t id, float f
 #include <atomic>
 #include <cfloat>
 #include <cstdio>
+#include <cstdlib>
 
 #include "imgui_internal.h"
 #include "nx/gpu/vk/debug_stats.h"
@@ -141,6 +143,9 @@ extern "C" EngineMenuPointer engine_menu_pointer(int phase, uint64_t id, float f
 #include "nx/gpu/vk/md3/md3_scale.h"
 #include "nx/gpu/vk/md3/md3_theme.h"
 #include "nx/gpu/vk/md3/md3_widgets.h"
+#include "nx/gpu/vk/menu_layout.h"
+#include "nx/gpu/vk/menu_list.h"
+#include "nx/gpu/vk/menu_pane.h"
 #include "nx/gpu/vk/menu_settings.h"
 // common.h, log.h and arceus_graphics.h hold C functions and have no extern "C" guard: a C++ unit needs the block.
 extern "C" {
@@ -152,6 +157,10 @@ extern "C" {
 #include "nx/gpu/vk/upscaler_module.h"
 
 namespace {
+
+using menu::MenuControl;
+using menu::MenuEvent;
+using menu::MenuRow;
 
 constexpr int kPageCount = 11;
 constexpr int kPageGame = 0;
@@ -166,15 +175,27 @@ constexpr int kPageOnScreenControls = 8;
 constexpr int kPageDebug = 9;
 constexpr int kPageAbout = 10;
 
-constexpr float kTopBarHeightPx = 64.0f;
-constexpr float kRailWidthPx = 112.0f;
-constexpr float kBottomBarHeightPx = 52.0f;
+constexpr float kBottomBarHeightPx = 48.0f;
 constexpr float kPanelPaddingPx = 24.0f;
 // The panel content slides this far down at the start of the open and at the end of the close.
 constexpr float kPanelSlidePx = 16.0f;
 // The page content fades in and moves up by this distance on a page change.
 constexpr float kPageSlidePx = 16.0f;
-constexpr float kTitleIconGapPx = 8.0f;
+// The list page frame: the title top, the gap below it, and the scrollbar gap of the child width.
+constexpr float kListTitleTopPx = 24.0f;
+constexpr float kListTitleGapPx = 16.0f;
+constexpr float kListScrollbarGapPx = 16.0f;
+// The pane starts this far below the top of the body.
+constexpr float kPaneTopPx = 24.0f;
+
+// Rail padding, title and collapsed section gap, pixels at 1080p.
+constexpr float kRailPaddingXPx = 12.0f;
+constexpr float kRailPaddingYPx = 20.0f;
+constexpr float kRailTitleInsetPx = 16.0f;
+constexpr float kRailTitleLineHeightPx = 28.0f;
+constexpr float kRailTitleGapPx = 12.0f;
+constexpr float kRailSectionCollapsedPx = 12.0f;
+const char* const kRailTitle = "Engine menu";
 
 // Bottom bar glyphs, pixels at 1080p.
 constexpr float kHintGlyphHeightPx = 24.0f;
@@ -191,9 +212,15 @@ constexpr md3::TweenId kHintFadeInTweenId = 0x4D440006u;
 constexpr md3::TweenId kHintFadeOutTweenId = 0x4D440007u;
 
 constexpr uint32_t kSeed = 0xF97316u;
+constexpr ImGuiID kMenuKeyOwner = 0x454D4B31u;
+// The software keyboard's dialog uses the md3 dialogs in the same ImGui context.
+// The engine menu must leave it open when the menu closes.
+constexpr const char* kKeyboardDialogId = "software_keyboard_dialog";
+constexpr ImGuiKey kCaptureNavKeys[] = {
+    ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadDpadDown,
+    ImGuiKey_LeftArrow,      ImGuiKey_RightArrow,      ImGuiKey_UpArrow,      ImGuiKey_DownArrow,
+};
 
-// U+F8CD (Material Symbols Rounded, build) in UTF-8, for the title.
-const char* const kBuildMark = "\xEF\xA3\x8D";
 // U+E5D5 (Material Symbols Rounded, refresh) in UTF-8, for a restart hint.
 const char* const kRestartMark = "\xEE\x97\x95";
 
@@ -203,11 +230,18 @@ constexpr const char* kVisualsPageName = "Visuals";
 constexpr const char* kGraphicsPageName = "Graphics";
 constexpr const char* kPerformancePageName = "Performance";
 constexpr const char* kMousePageName = "Mouse";
-constexpr const char* kControllersPageName = "Controllers";
-constexpr const char* kRestartSupporting = "Saved. Applies after a restart.";
 constexpr const char* kDlssModuleReason = "needs " SNX_MODULE_DLSS_FILE " beside the program";
 constexpr size_t kUpscalerReasonSize = 160;
+constexpr size_t kPaneRangeMax = 64;
+constexpr size_t kPaneDefaultMax = 128;
 constexpr const char* kTextOnlySupporting = "Edit it in the .ini file";
+constexpr const char* kPaneNoteAtOnce = "Applies at once.";
+constexpr const char* kPaneNoteAfterRestart = "Applies after a restart.";
+constexpr const char* kPaneNoteSavedAfterRestart = "Saved. Applies after a restart.";
+constexpr const char* kPaneNoteHeld =
+    "The command line sets this value. It cannot change in this run.";
+constexpr const char* kReduceMotionKey = "reduce_motion";
+constexpr const char* kReduceMotionHelp = "Turns off the animations";
 constexpr double kPresetEpsilon = 1e-6;
 
 // FSR and XeSS are built on Windows only (engine/src/nx/CMakeLists.txt, upscaler_host.c): elsewhere they have no
@@ -238,12 +272,14 @@ constexpr int kUpscalerLibraryCount =
 // the mockup's, the row count is above every page of the model, and a combo
 // holds at most 40 values.
 constexpr int kMenuRowMax = 64;
+constexpr int kPaneButtonMax = 4;
 constexpr int kMenuComboMax = 40;
 constexpr int kMenuValueMax = 96;
+constexpr int kMenuKeyMax = 128;
 constexpr int kTextFieldLogMax = 1;
-constexpr float kRightWidthComboPx = 240.0f;
-constexpr float kRightWidthNumberPx = 240.0f;
-constexpr float kRightWidthSliderPx = 280.0f;
+
+extern MenuRow g_menu_rows[kMenuRowMax];
+extern int g_menu_count;
 
 // The preset row whose Custom entry was picked: its number field stays below the
 // dropdown, as in the old window, even when the value is one of the presets.
@@ -276,6 +312,11 @@ const char* const kRailLabels[kPageCount] = {
     "Keyboard", "Controllers", "On-screen controls", "Debug", "About",
 };
 
+// The section label that starts at each page, or NULL when it continues a section.
+const char* const kRailSections[kPageCount] = {
+    nullptr, "Picture", nullptr, nullptr, nullptr, "Input", nullptr, nullptr, nullptr, "System", nullptr,
+};
+
 enum { MENU_CLOSED, MENU_OPEN, MENU_CLOSING };
 
 struct MenuState {
@@ -298,6 +339,9 @@ struct MenuState {
     float page_scroll_target;
     bool page_scroll_animating;
     int rail_page;
+    int selected_row = -1;
+    bool pane_focused_prev = false;
+    menu::MenuSelection selection;
 };
 
 std::atomic<int> g_state{MENU_CLOSED};
@@ -309,14 +353,15 @@ float g_panel_alpha; /* the compositor's alpha of the last frame, on the GPU thr
 bool g_debug_page_shown; /* the Debug page drew in the last frame: the hardware poll needs it */
 MenuState g_ui{};
 
+// The hint texts use the label large role, so they draw and measure with its medium weight.
 ImVec2 HintTextSize(const char* text, float px) {
-    ImFont* font = ImGui::GetFont();
+    ImFont* font = md3::CurrentTheme().medium_font;
     if (font == nullptr || text == nullptr) return ImVec2(0.0f, px);
     return font->CalcTextSizeA(px, FLT_MAX, 0.0f, text);
 }
 
 void DrawHintText(ImDrawList* draw, const char* text, ImVec2 pos, float px, ImU32 color, float alpha) {
-    ImFont* font = ImGui::GetFont();
+    ImFont* font = md3::CurrentTheme().medium_font;
     if (draw == nullptr || font == nullptr || text == nullptr) return;
     draw->AddText(font, px, pos, md3::FadeColor(color, alpha), text);
 }
@@ -373,21 +418,61 @@ float DrawHintGroup(ImDrawList* draw, float x, float center_y, const char* glyph
     return x + gap + size.x;
 }
 
-void DrawHintsForDevice(ImDrawList* draw, InputDevice device, float x, float center_y, float alpha,
-                        const md3::Theme& theme) {
-    if (device == InputDevice::Mouse) return;
+float DrawHintsForDevice(ImDrawList* draw, InputDevice device, float x, float center_y, float alpha,
+                         const md3::Theme& theme, const menu::MenuRow* row, menu::MenuBarMode mode) {
+    if (device == InputDevice::Mouse) return x;
+    menu::MenuHint hints[menu::kMenuHintMax];
+    const int count = menu::MenuBarHints(row, mode, hints);
     const float s = theme.scale;
     const float group_gap = kHintGroupGapPx * s;
-    if (device == InputDevice::Gamepad) {
-        x = DrawHintGroup(draw, x, center_y, "A", "Select", HintKind::Round, theme, alpha) + group_gap;
-        x = DrawHintGroup(draw, x, center_y, "B", "Back", HintKind::Round, theme, alpha) + group_gap;
-        x = DrawHintGroup(draw, x, center_y, "LB", nullptr, HintKind::Pill, theme, alpha) + kHintGlyphGapPx * s;
-        DrawHintGroup(draw, x, center_y, "RB", "Page", HintKind::Pill, theme, alpha);
-    } else {
-        x = DrawHintGroup(draw, x, center_y, "Enter", "Select", HintKind::Outline, theme, alpha) + group_gap;
-        x = DrawHintGroup(draw, x, center_y, "Esc", "Back", HintKind::Outline, theme, alpha) + group_gap;
-        DrawHintGroup(draw, x, center_y, "Ctrl+Tab", "Page", HintKind::Outline, theme, alpha);
+    bool drawn = false;
+    for (int i = 0; i < count; ++i) {
+        const menu::MenuHint& hint = hints[i];
+        if (device == InputDevice::Keyboard &&
+            (hint.key == menu::MenuHintKey::kX || hint.key == menu::MenuHintKey::kY))
+            continue;
+        if (device == InputDevice::Gamepad && hint.key == menu::MenuHintKey::kActions) continue;
+        // The edit fields commit on Enter or a focus loss, not on A.
+        if (device == InputDevice::Gamepad && mode == menu::MenuBarMode::kEdit && hint.key == menu::MenuHintKey::kA)
+            continue;
+        if (drawn) x += group_gap;
+        drawn = true;
+        if (device == InputDevice::Gamepad) {
+            if (hint.key == menu::MenuHintKey::kPage) {
+                x = DrawHintGroup(draw, x, center_y, "LB", nullptr, HintKind::Pill, theme, alpha) +
+                    kHintGlyphGapPx * s;
+                x = DrawHintGroup(draw, x, center_y, "RB", hint.label, HintKind::Pill, theme, alpha);
+                continue;
+            }
+            const char* glyph = nullptr;
+            HintKind kind = HintKind::Round;
+            switch (hint.key) {
+            case menu::MenuHintKey::kA: glyph = "A"; break;
+            case menu::MenuHintKey::kX: glyph = "X"; break;
+            case menu::MenuHintKey::kY: glyph = "Y"; break;
+            case menu::MenuHintKey::kB: glyph = "B"; break;
+            case menu::MenuHintKey::kAdjust: glyph = "Left/Right"; kind = HintKind::Pill; break;
+            case menu::MenuHintKey::kActions: break;
+            case menu::MenuHintKey::kPage: break;
+            }
+            if (glyph != nullptr) x = DrawHintGroup(draw, x, center_y, glyph, hint.label, kind, theme, alpha);
+        } else {
+            const char* glyph = nullptr;
+            switch (hint.key) {
+            case menu::MenuHintKey::kA: glyph = "Enter"; break;
+            case menu::MenuHintKey::kB: glyph = "Esc"; break;
+            case menu::MenuHintKey::kPage: glyph = "Ctrl+Tab"; break;
+            case menu::MenuHintKey::kAdjust: glyph = "Left/Right"; break;
+            case menu::MenuHintKey::kActions: glyph = "Right"; break;
+            case menu::MenuHintKey::kX:
+            case menu::MenuHintKey::kY:
+                break;
+            }
+            if (glyph != nullptr)
+                x = DrawHintGroup(draw, x, center_y, glyph, hint.label, HintKind::Outline, theme, alpha);
+        }
     }
+    return x;
 }
 
 void FocusNavAnchor(const md3::NavAnchor& anchor) {
@@ -402,13 +487,12 @@ void FocusNavAnchor(const md3::NavAnchor& anchor) {
 
 // The largest scroll of the window's content as it is this frame. ImGui writes
 // ScrollMax at the next Begin from the last frame's content, so the engine
-// computes the current maximum itself (decision 6, fault C3). content_growth is
-// the part that a card added above its last frame's size.
-float PageScrollMax(ImGuiWindow* window, float content_growth) {
+// computes the current maximum itself (decision 6, fault C3).
+float PageScrollMax(ImGuiWindow* window) {
     if (window == nullptr) return 0.0f;
     const float content_height = window->DC.CursorMaxPos.y - window->DC.CursorStartPos.y;
     const float max_scroll =
-        content_height + content_growth + window->WindowPadding.y * 2.0f - window->InnerRect.GetHeight();
+        content_height + window->WindowPadding.y * 2.0f - window->InnerRect.GetHeight();
     return max_scroll > 0.0f ? max_scroll : 0.0f;
 }
 
@@ -435,33 +519,6 @@ bool NavItemContentRect(const ImGuiContext& context, ImGuiWindow* page, ImGuiID 
     *out = md3::ScreenRectToContent(
         {nav_abs.Min.y, nav_abs.Max.y, page->DC.CursorStartPos.y + scroll, scroll});
     return true;
-}
-
-void DrawTopBar() {
-    const md3::Theme& theme = md3::CurrentTheme();
-    const float s = theme.scale;
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    ImGui::BeginChild("##top_bar", ImVec2(0.0f, kTopBarHeightPx * s), ImGuiChildFlags_NavFlattened,
-                      ImGuiWindowFlags_NoScrollbar);
-    const ImVec2 origin = ImGui::GetWindowPos();
-    const ImVec2 size = ImGui::GetWindowSize();
-    const float padding = kPanelPaddingPx * s;
-
-    md3::PushFontSize(md3::kTitleLargePx);
-    ImGui::PushStyleColor(ImGuiCol_Text, md3::ToImU32(theme.scheme.on_surface));
-    ImGui::SetCursorScreenPos(ImVec2(origin.x + padding, origin.y + (size.y - ImGui::GetTextLineHeight()) * 0.5f));
-    ImGui::TextUnformatted(kBuildMark);
-    ImGui::SameLine(0.0f, kTitleIconGapPx * s);
-    ImGui::TextUnformatted("Engine menu");
-    ImGui::PopStyleColor();
-    ImGui::PopFont();
-
-    const float button = md3::kButtonHeightPx * s;
-    ImGui::SetCursorScreenPos(
-        ImVec2(origin.x + size.x - padding - button, origin.y + (size.y - button) * 0.5f));
-    if (md3::IconButton("##close_panel", md3::icon::kClose)) StateMove(MENU_OPEN, MENU_CLOSING);
-    ImGui::EndChild();
-    ImGui::PopStyleVar();
 }
 
 void DrawBottomBar() {
@@ -491,37 +548,84 @@ void DrawBottomBar() {
         hint_out = md3::Tween(kHintFadeOutTweenId, 0.0f, md3::kDurationShortMs, md3::kCurveStandard);
         if (hint_out <= 0.0f) g_ui.hint_fading = false;
     }
+    const menu::MenuRow* selected_row = nullptr;
+    if (g_ui.selected_row >= 0 && g_ui.selected_row < g_menu_count)
+        selected_row = &g_menu_rows[g_ui.selected_row];
+    const menu::MenuBarMode bar_mode = md3::TextEditing()                ? menu::MenuBarMode::kEdit
+                                       : md3::AnyPopupOpen()             ? menu::MenuBarMode::kPopup
+                                       : EngineMenuCaptureActive()       ? menu::MenuBarMode::kCapture
+                                       : menu::MenuPaneFocused()         ? menu::MenuBarMode::kPane
+                                                                         : menu::MenuBarMode::kNormal;
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const float hint_x = origin.x + padding;
+    float hints_end = hint_x;
     if (g_ui.hint_fading && hint_out > 0.0f) {
-        DrawHintsForDevice(draw, g_ui.hint_old_device, hint_x, center_y, hint_out, theme);
+        hints_end = std::max(hints_end, DrawHintsForDevice(draw, g_ui.hint_old_device, hint_x, center_y,
+                                                            hint_out, theme, selected_row, bar_mode));
     }
-    if (hint_in > 0.0f) DrawHintsForDevice(draw, g_ui.hint_device, hint_x, center_y, hint_in, theme);
+    if (hint_in > 0.0f) {
+        hints_end = std::max(hints_end, DrawHintsForDevice(draw, g_ui.hint_device, hint_x, center_y, hint_in,
+                                                            theme, selected_row, bar_mode));
+    }
 
-    md3::PushFontSize(md3::kLabelLargePx);
+    md3::PushMediumFontSize(md3::kLabelLargePx);
     ImGui::PushStyleColor(ImGuiCol_Text, md3::ToImU32(theme.scheme.on_surface_variant));
-    const float restart_width = ImGui::CalcTextSize(kRestartMark).x + ImGui::CalcTextSize(" = applies after a restart").x;
-    const float line_y = (size.y - ImGui::GetTextLineHeight()) * 0.5f;
-    ImGui::SetCursorPos(ImVec2(size.x - padding - restart_width, line_y));
-    ImGui::Text("%s = applies after a restart", kRestartMark);
+    const float restart_width =
+        ImGui::CalcTextSize(kRestartMark).x + ImGui::CalcTextSize(" = applies after a restart").x;
+    const float legend_x = origin.x + size.x - padding - restart_width;
+    if (legend_x - hints_end >= kHintGroupGapPx * s) {
+        const float line_y = (size.y - ImGui::GetTextLineHeight()) * 0.5f;
+        ImGui::SetCursorPos(ImVec2(size.x - padding - restart_width, line_y));
+        ImGui::Text("%s = applies after a restart", kRestartMark);
+    }
     ImGui::PopStyleColor();
     ImGui::PopFont();
     ImGui::EndChild();
     ImGui::PopStyleVar();
 }
 
-void DrawRail(float body_height) {
+void DrawRail(float body_height, const menu::MenuColumns& columns) {
     const md3::Theme& theme = md3::CurrentTheme();
-    ImGui::BeginChild("##rail", ImVec2(kRailWidthPx * theme.scale, body_height), ImGuiChildFlags_NavFlattened,
+    const float s = theme.scale;
+    const bool collapsed = !columns.wide;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(kRailPaddingXPx * s, kRailPaddingYPx * s));
+    ImGui::BeginChild("##rail", ImVec2(columns.rail * s, body_height),
+                      ImGuiChildFlags_NavFlattened | ImGuiChildFlags_AlwaysUseWindowPadding,
                       ImGuiWindowFlags_NoScrollbar);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+    if (!collapsed) {
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        const float line_height = kRailTitleLineHeightPx * s;
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        ImFont* font = ImGui::GetFont();
+        if (draw != nullptr && font != nullptr) {
+            const ImVec2 text_size = font->CalcTextSizeA(theme.title_large, FLT_MAX, 0.0f, kRailTitle);
+            draw->AddText(font, theme.title_large,
+                          ImVec2(origin.x + kRailTitleInsetPx * s,
+                                 origin.y + (line_height - text_size.y) * 0.5f),
+                          md3::FadeColor(md3::ToImU32(theme.scheme.on_surface)), kRailTitle);
+        }
+        ImGui::Dummy(ImVec2(0.0f, (kRailTitleLineHeightPx + kRailTitleGapPx) * s));
+    }
     ImRect boxes[kPageCount];
     for (int page = 0; page < kPageCount; ++page) {
+        const char* section = kRailSections[page];
+        if (section != nullptr) {
+            if (collapsed)
+                ImGui::Dummy(ImVec2(0.0f, kRailSectionCollapsedPx * s));
+            else
+                md3::SectionLabel(section);
+        }
         char id[32];
         std::snprintf(id, sizeof(id), "##rail_%d", page);
+        const ImVec2 item_min = ImGui::GetCursorScreenPos();
+        const ImVec2 item_size(ImGui::GetContentRegionAvail().x, md3::kRailItemHeightPx * s);
         ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-        const bool pressed = md3::NavItem(id, kRailIcons[page], kRailLabels[page], g_ui.page == page);
+        const bool pressed =
+            md3::NavItem(id, kRailIcons[page], kRailLabels[page], g_ui.page == page, collapsed);
         ImGui::PopItemFlag();
-        boxes[page] = ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        boxes[page] = ImRect(item_min, ImVec2(item_min.x + item_size.x, item_min.y + item_size.y));
         if (pressed && page != g_ui.page) {
             if (md3::TextEditing())
                 g_ui.pending_page = page;
@@ -543,14 +647,18 @@ void DrawRail(float body_height) {
     if (g_ui.page >= 0 && g_ui.page < kPageCount && g_ui.page != g_ui.rail_page) {
         g_ui.rail_page = g_ui.page;
         ImGuiWindow* rail = ImGui::GetCurrentWindow();
-        const float top = boxes[g_ui.page].Min.y - rail->DC.CursorStartPos.y;
-        const float bottom = boxes[g_ui.page].Max.y - rail->DC.CursorStartPos.y;
+        // The scroll counts from the top of the window padding, above the first item.
+        const float content_top = rail->DC.CursorStartPos.y - rail->WindowPadding.y;
+        const float top = boxes[g_ui.page].Min.y - content_top;
+        const float bottom = boxes[g_ui.page].Max.y - content_top;
         const float target = md3::PageScrollTarget(
-            {top, bottom, rail->InnerRect.GetHeight(), ImGui::GetScrollY(), PageScrollMax(rail, 0.0f),
+            {top, bottom, rail->InnerRect.GetHeight(), ImGui::GetScrollY(), PageScrollMax(rail),
              g_ui.page == 0, g_ui.page == kPageCount - 1});
         ImGui::SetScrollY(rail, target);
     }
+    ImGui::PopStyleVar();
     ImGui::EndChild();
+    ImGui::PopStyleVar();
 }
 
 int SettingsPageByName(const char* name) {
@@ -569,50 +677,6 @@ void SetSettingInt(const ImguiSettingRow& row, int value) {
     char text[16];
     std::snprintf(text, sizeof text, "%d", value);
     imgui_settings_set(row.key, text);
-}
-
-void DrawSwitchRow(const ImguiSettingRow& row) {
-    bool on = row.ivalue != 0;
-    if (md3::Switch("##value", &on)) imgui_settings_set(row.key, on ? "1" : "0");
-}
-
-void DrawSliderRow(const ImguiSettingRow& row) {
-    int value = row.ivalue;
-    const int lo = static_cast<int>(row.lo);
-    const int hi = static_cast<int>(row.hi);
-    if (md3::SliderInt("##value", &value, lo, hi, row.step, "%d") && value != row.ivalue) SetSettingInt(row, value);
-}
-
-// The float row's slider: its own range, two decimals, the same setter and clamp as the int slider.
-void DrawFloatSliderRow(const ImguiSettingRow& row, float width) {
-    float value = row.fvalue;
-    const float lo = static_cast<float>(row.lo);
-    const float hi = static_cast<float>(row.hi);
-    ImGui::SetNextItemWidth(width);
-    const bool changed = ImGui::SliderFloat("##value", &value, lo, hi, "%.2f");
-    const bool focused = ImGui::IsItemFocused();
-    const ImGuiID slider_id = ImGui::GetID("##value");
-    md3::CaptureNavAnchor(slider_id, ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
-    md3::MarkFocusedItemRow(slider_id, focused);
-    if (!changed) return;
-    if (value < lo) value = lo;
-    if (value > hi) value = hi;
-    if (value == row.fvalue) return;
-    char text[16];
-    std::snprintf(text, sizeof text, "%.6g", static_cast<double>(value));
-    imgui_settings_set(row.key, text);
-}
-
-void DrawNumberRow(const ImguiSettingRow& row) {
-    int value = row.ivalue;
-    const int step = row.step > 0 ? row.step : 1;
-    if (md3::NumberField("##value", &value, static_cast<int>(row.lo), static_cast<int>(row.hi), step) &&
-        value != row.ivalue)
-        SetSettingInt(row, value);
-}
-
-void DrawTextFieldRow(const ImguiSettingRow& row, char* text) {
-    if (md3::TextField("##value", text, row.text_size)) imgui_settings_set(row.key, text);
 }
 
 // 1 when the upscaler's library file is beside the program. Each answer is tested once for the session, and the
@@ -640,22 +704,171 @@ static bool UpscalerLibraryMissing(int upscaler) {
     return UpscalerBuilt(upscaler) && !UpscalerLibraryBesideProgram(upscaler);
 }
 
-void DrawIntWordsRow(const ImguiSettingRow& row) {
+// The notice of the upscaler row when a library file is missing; NULL for another row or none missing.
+const char* UpscalerMissingNotice(const ImguiSettingRow& row, char* out, size_t size) {
+    if (row.key == nullptr || std::strcmp(row.key, "upscaler") != 0) return nullptr;
+    if (!snx_module_missing_text(UpscalerLibraryMissing(ARCEUS_UPSCALER_DLSS),
+                                 UpscalerLibraryMissing(ARCEUS_UPSCALER_FSR),
+                                 UpscalerLibraryMissing(ARCEUS_UPSCALER_XESS), out, size))
+        return nullptr;
+    return out;
+}
+
+char g_pane_range[kPaneRangeMax];
+char g_pane_default[kPaneDefaultMax];
+char g_pane_notice[kUpscalerReasonSize];
+menu::MenuPaneButton g_pane_buttons[kPaneButtonMax];
+
+bool IsGameSettingsRow(const MenuRow& row) {
+    return row.setting != nullptr || (row.key != nullptr && std::strcmp(row.key, kReduceMotionKey) == 0);
+}
+
+// Builds the pane buttons of a slot or binding row from its three actions, in the order A, X, Y,
+// then the buttons that the page gave in content.
+void BuildPaneButtons(const MenuRow& row, menu::MenuPaneContent& content) {
+    const menu::MenuPaneButton* page_buttons = content.buttons;
+    const int page_count = content.button_count > 0 ? content.button_count : 0;
+    content.buttons = nullptr;
+    content.button_count = 0;
+    if (!menu::MenuRowHasPaneButtons(row.kind)) return;
+    const menu::MenuRowActions actions = menu::MenuActionsOf(row);
+    int count = 0;
+    for (int b = 0; b < menu::kMenuButtonCount && count < kPaneButtonMax; ++b) {
+        const menu::MenuButton button = static_cast<menu::MenuButton>(b);
+        const menu::MenuRowAction& entry = actions.button[button];
+        if (entry.action == menu::MenuAction::kNone) continue;
+        const char* label = menu::MenuActionLabel(entry.action);
+        if (label == nullptr) continue;
+        menu::MenuPaneButton& out = g_pane_buttons[count];
+        out = {};
+        out.action = entry.action;
+        out.label = label;
+        out.enabled = entry.possible;
+        if (entry.action == menu::MenuAction::kDelete)
+            out.kind = md3::ButtonKind::ErrorOutlined;
+        else if (button == menu::kMenuButtonA)
+            out.kind = md3::ButtonKind::Filled;
+        else if (button == menu::kMenuButtonX)
+            out.kind = md3::ButtonKind::Tonal;
+        else
+            out.kind = md3::ButtonKind::Text;
+        ++count;
+    }
+    for (int i = 0; i < page_count && page_buttons != nullptr && count < kPaneButtonMax; ++i)
+        g_pane_buttons[count++] = page_buttons[i];
+    content.buttons = count > 0 ? g_pane_buttons : nullptr;
+    content.button_count = count;
+}
+
+const char* PaneNoteText(menu::MenuPaneNote note, bool dlss_missing) {
+    switch (note) {
+    case menu::MenuPaneNote::kAtOnce:
+        return kPaneNoteAtOnce;
+    case menu::MenuPaneNote::kAfterRestart:
+        return kPaneNoteAfterRestart;
+    case menu::MenuPaneNote::kSavedAfterRestart:
+        return kPaneNoteSavedAfterRestart;
+    case menu::MenuPaneNote::kHeld:
+        return kPaneNoteHeld;
+    case menu::MenuPaneNote::kBlocked:
+        return dlss_missing ? kDlssModuleReason : kTextOnlySupporting;
+    }
+    return nullptr;
+}
+
+void BuildPaneChoices(const ImguiSettingRow& setting, menu::MenuPaneContent& content);
+
+// The range of a setting whose shown number has a unit or an offset, such as 50% to 150% for the saved 0 to 100.
+void BuildWordRange(const ImguiSettingRow& setting, int lo, int hi) {
+    char low[kMenuValueMax];
+    char high[kMenuValueMax];
+    imgui_settings_word(setting.key, lo, low, sizeof low);
+    imgui_settings_word(setting.key, hi, high, sizeof high);
+    std::snprintf(g_pane_range, sizeof g_pane_range, "%s to %s", low, high);
+}
+
+// Fills the pane content of row; the strings point at the row data or the frame buffers above.
+void BuildPaneContent(const MenuRow& row, const MenuControl& control, menu::MenuPaneContent& content) {
+    content = menu::MenuPaneContent{};
+    const ImguiSettingRow* setting = row.setting;
+    content.row_id = menu::MenuRowId(row.key);
+    content.title = row.label;
+    if (setting != nullptr) {
+        content.help = setting->help;
+        content.notice = UpscalerMissingNotice(*setting, g_pane_notice, sizeof g_pane_notice);
+        if (row.kind == menu::MenuRowKind::kDropdown) BuildPaneChoices(*setting, content);
+        if (row.kind == menu::MenuRowKind::kSlider || row.kind == menu::MenuRowKind::kNumber) {
+            if (row.kind == menu::MenuRowKind::kSlider && control.is_float)
+                std::snprintf(g_pane_range, sizeof g_pane_range, "%.2f to %.2f", control.flo, control.fhi);
+            else if (row.kind == menu::MenuRowKind::kSlider && setting->words != nullptr && setting->words[0] == '#')
+                BuildWordRange(*setting, control.lo, control.hi);
+            else
+                std::snprintf(g_pane_range, sizeof g_pane_range, "%d to %d", control.lo, control.hi);
+            content.range_text = g_pane_range;
+        }
+        if (imgui_settings_default_text(setting->key, g_pane_default, sizeof g_pane_default) != 0 &&
+            g_pane_default[0] != '\0') {
+            if (row.kind == menu::MenuRowKind::kSwitch) {
+                const long value = setting->def != nullptr ? std::strtol(setting->def, nullptr, 10) : 0;
+                content.default_text = value != 0 ? "On" : "Off";
+            } else {
+                content.default_text = g_pane_default;
+            }
+        }
+    } else if (row.key != nullptr && std::strcmp(row.key, kReduceMotionKey) == 0) {
+        content.help = kReduceMotionHelp;
+    }
+    if (IsGameSettingsRow(row) || g_ui.page != kPageGame) {
+        const bool dlss_missing = setting != nullptr && setting->key != nullptr &&
+                                  std::strcmp(setting->key, "dlss_preset") == 0 &&
+                                  !UpscalerLibraryBesideProgram(ARCEUS_UPSCALER_DLSS);
+        const bool blocked = dlss_missing || row.kind == menu::MenuRowKind::kValue;
+        content.note = PaneNoteText(menu::MenuPaneNoteOf(setting, blocked), dlss_missing);
+    }
+    if (g_ui.page == kPageGame)
+        EngineMenuGamePane(row, content);
+    else if (g_ui.page == kPageKeyboard)
+        EngineMenuKeyboardPane(row, content);
+    else if (g_ui.page == kPageControllers)
+        EngineMenuControllersPane(row, content);
+    else if (g_ui.page == kPageOnScreenControls)
+        EngineMenuOnScreenControlsPane(row, content);
+    else if (g_ui.page == kPageDebug)
+        EngineMenuDebugPane(row, content);
+    else if (g_ui.page == kPageAbout)
+        EngineMenuAboutPane(row, content);
+    BuildPaneButtons(row, content);
+}
+
+struct RowChoices {
+    char values[kMenuComboMax][kMenuValueMax];
+    char labels[kMenuComboMax][kMenuValueMax];
+    const char* items[kMenuComboMax];
+    int disabled[kMenuComboMax];
+    int count = 0;
+    int index = 0;
+    int disabled_count = 0;
+    int word_count = 0;
+    int custom_index = 0;
+    bool custom_on = false;
+};
+
+// The item list of an int whose values are words, with the disabled items of the upscaler and quality rows.
+void BuildIntWordsChoices(const ImguiSettingRow& row, RowChoices& out) {
+    out = RowChoices{};
     const int step = row.step > 0 ? row.step : 1;
     const int lo = static_cast<int>(row.lo);
     int count = static_cast<int>((row.hi - row.lo) / step) + 1;
     if (count < 1) count = 1;
     if (count > kMenuComboMax) count = kMenuComboMax;
-    char labels[kMenuComboMax][kMenuValueMax];
-    const char* items[kMenuComboMax];
     int index = 0;
     for (int i = 0; i < count; ++i) {
         const int value = lo + i * step;
-        imgui_settings_word(row.key, value, labels[i], kMenuValueMax);
-        items[i] = labels[i];
+        std::snprintf(out.values[i], kMenuValueMax, "%d", value);
+        imgui_settings_word(row.key, value, out.labels[i], kMenuValueMax);
+        out.items[i] = out.labels[i];
         if (value == row.ivalue) index = i;
     }
-    int disabled[kMenuComboMax];
     int disabled_count = 0;
     const bool quality_row = row.key != nullptr && std::strcmp(row.key, "upscaling_quality") == 0;
     int render_choice = 1; /* 1080p, the row's default */
@@ -668,37 +881,38 @@ void DrawIntWordsRow(const ImguiSettingRow& row) {
         const bool library_missing = row.key != nullptr && std::strcmp(row.key, "upscaler") == 0 &&
                                      !UpscalerLibraryBesideProgram(value);
         const bool quality = quality_row && !arceus_graphics_quality_usable(value, render_choice);
-        if (library_missing || quality) disabled[disabled_count++] = i;
+        if (library_missing || quality) out.disabled[disabled_count++] = i;
     }
-    int chosen = index;
-    if (!md3::Combo("##value", &chosen, items, count, disabled, disabled_count) || chosen == index) return;
-    SetSettingInt(row, lo + chosen * step);
+    out.count = count;
+    out.index = index;
+    out.disabled_count = disabled_count;
+    out.word_count = count;
 }
 
-void DrawTextWordsRow(const ImguiSettingRow& row) {
-    char values[kMenuComboMax][kMenuValueMax];
-    char labels[kMenuComboMax][kMenuValueMax];
-    const char* items[kMenuComboMax];
+// The item list of a text whose values are words; an unknown value gets its "(custom)" item.
+void BuildTextWordsChoices(const ImguiSettingRow& row, RowChoices& out) {
+    out = RowChoices{};
     int count = 0;
     int index = -1;
     while (count < kMenuComboMax &&
-           imgui_settings_text_word(row.key, count, values[count], kMenuValueMax, labels[count], kMenuValueMax)) {
-        items[count] = labels[count];
-        if (std::strcmp(values[count], row.text) == 0) index = count;
+           imgui_settings_text_word(row.key, count, out.values[count], kMenuValueMax, out.labels[count],
+                                    kMenuValueMax)) {
+        out.items[count] = out.labels[count];
+        if (std::strcmp(out.values[count], row.text) == 0) index = count;
         ++count;
     }
-    if (count == 0) return;
     const int word_count = count;
+    if (count == 0) return;
     if (index < 0 && count < kMenuComboMax) {
-        std::snprintf(labels[count], kMenuValueMax, "%s (custom)", row.text);
-        items[count] = labels[count];
+        std::snprintf(out.labels[count], kMenuValueMax, "%s (custom)", row.text);
+        out.items[count] = out.labels[count];
         index = count;
         ++count;
     }
     if (index < 0) index = 0;
-    int chosen = index;
-    if (!md3::Combo("##value", &chosen, items, count) || chosen == index) return;
-    if (chosen < word_count) imgui_settings_set(row.key, values[chosen]);
+    out.count = count;
+    out.index = index;
+    out.word_count = word_count;
 }
 
 bool PresetShowsCustom(const ImguiSettingRow& row) {
@@ -715,10 +929,9 @@ bool PresetShowsCustom(const ImguiSettingRow& row) {
     return true;
 }
 
-void DrawPresetRow(const ImguiSettingRow& row) {
-    char values[kMenuComboMax][kMenuValueMax];
-    char labels[kMenuComboMax][kMenuValueMax];
-    const char* items[kMenuComboMax];
+// The item list of a setting chosen from presets, with its Custom item.
+void BuildPresetChoices(const ImguiSettingRow& row, RowChoices& out) {
+    out = RowChoices{};
     int count = row.presets;
     if (count < 0) count = 0;
     if (count > kMenuComboMax - 1) count = kMenuComboMax - 1;
@@ -726,131 +939,34 @@ void DrawPresetRow(const ImguiSettingRow& row) {
     int at = -1;
     for (int i = 0; i < count; ++i) {
         double number = 0.0;
-        if (!imgui_settings_preset(row.key, i, values[i], kMenuValueMax, labels[i], kMenuValueMax, &number)) {
+        if (!imgui_settings_preset(row.key, i, out.values[i], kMenuValueMax, out.labels[i], kMenuValueMax, &number)) {
             count = i;
             break;
         }
-        items[i] = labels[i];
+        out.items[i] = out.labels[i];
         if (std::fabs(number - now) < kPresetEpsilon) at = i;
     }
     const bool custom_row = (row.flags & IMGUI_SETTING_CUSTOM) != 0;
     const int custom_index = count;
     if (custom_row && count < kMenuComboMax) {
-        items[count] = "Custom";
+        out.items[count] = "Custom";
         ++count;
     }
     const bool custom_on = custom_row && PresetShowsCustom(row);
-    const int index = custom_on ? custom_index : (at >= 0 ? at : 0);
-    int chosen = index;
-    if (md3::Combo("##value", &chosen, items, count) && chosen != index) {
-        if (custom_row && chosen == custom_index) {
-            g_custom_key = row.key;
-        } else if (chosen < custom_index) {
-            g_custom_key = nullptr;
-            imgui_settings_set(row.key, values[chosen]);
-        }
-    }
-    if (!custom_on) return;
-    int value = row.ivalue;
-    if (value < static_cast<int>(row.lo)) value = static_cast<int>(row.lo);
-    if (value > static_cast<int>(row.hi)) value = static_cast<int>(row.hi);
-    const int step = row.step > 0 ? row.step : 1;
-    if (md3::NumberField("##custom", &value, static_cast<int>(row.lo), static_cast<int>(row.hi), step) &&
-        value != row.ivalue)
-        SetSettingInt(row, value);
+    out.count = count;
+    out.index = custom_on ? custom_index : (at >= 0 ? at : 0);
+    out.custom_index = custom_index;
+    out.custom_on = custom_on;
+    out.word_count = count;
 }
 
-void DrawSettingRow(const ImguiSettingRow& row) {
-    int widget = menu_settings_widget(&row);
-    if (widget == MENU_WIDGET_UNSUPPORTED) return; // no widget of these pages draws the row
-    char field_text[md3::kTextFieldMax] = {};
-    if (widget == MENU_WIDGET_TEXT_FIELD &&
-        (row.text_size == 0 || row.text_size > md3::kTextFieldMax ||
-         !imgui_settings_text(row.key, field_text, sizeof field_text))) {
-        LOG_LIMIT(kTextFieldLogMax, "engine menu: %s has no text field of size %zu\n", row.key, row.text_size);
-        widget = MENU_WIDGET_TEXT_ONLY;
-    }
-    const md3::Theme& theme = md3::CurrentTheme();
-    const float s = theme.scale;
-    const bool locked = (row.flags & IMGUI_SETTING_LOCKED) != 0;
-    const bool restart = (row.flags & IMGUI_SETTING_STARTUP) != 0;
-    const bool dlss_preset = row.key != nullptr && std::strcmp(row.key, "dlss_preset") == 0;
-    const bool dlss_missing = dlss_preset && !UpscalerLibraryBesideProgram(ARCEUS_UPSCALER_DLSS);
-    const bool custom_field = widget == MENU_WIDGET_COMBO && PresetShowsCustom(row);
-    float right_width = 0.0f;
-    float right_height = 0.0f;
-    switch (widget) {
-        case MENU_WIDGET_COMBO:
-            right_width = kRightWidthComboPx * s;
-            right_height = md3::kDropdownHeightPx * s;
-            break;
-        case MENU_WIDGET_NUMBER:
-        case MENU_WIDGET_TEXT_FIELD:
-            right_width = kRightWidthNumberPx * s;
-            right_height = md3::kDropdownHeightPx * s;
-            break;
-        case MENU_WIDGET_SLIDER:
-        case MENU_WIDGET_SLIDER_FLOAT:
-            right_width = kRightWidthSliderPx * s;
-            right_height = md3::kSliderItemHeightPx * s;
-            break;
-        case MENU_WIDGET_SWITCH:
-            right_width = md3::kSwitchWidthPx * s;
-            right_height = md3::kSwitchHeightPx * s;
-            break;
-        default:
-            break;
-    }
-    if (custom_field) right_height = right_height * 2.0f + ImGui::GetStyle().ItemSpacing.y;
-    char missing_reason[kUpscalerReasonSize];
-    const char* supporting = row.help;
-    if (row.flags & IMGUI_SETTING_RESTART)
-        supporting = kRestartSupporting;
-    else if (row.key != nullptr && std::strcmp(row.key, "upscaler") == 0 &&
-             snx_module_missing_text(UpscalerLibraryMissing(ARCEUS_UPSCALER_DLSS),
-                                     UpscalerLibraryMissing(ARCEUS_UPSCALER_FSR),
-                                     UpscalerLibraryMissing(ARCEUS_UPSCALER_XESS), missing_reason,
-                                     sizeof missing_reason))
-        supporting = missing_reason;
-    else if (dlss_missing)
-        supporting = kDlssModuleReason;
-    else if (widget == MENU_WIDGET_TEXT_ONLY)
-        supporting = kTextOnlySupporting;
-    char id[96];
-    std::snprintf(id, sizeof id, "##setting_%s", row.key);
-    ImGui::BeginDisabled(locked || dlss_missing);
-    md3::RowBegin(id, row.name != nullptr ? row.name : row.key, supporting, restart, right_width, right_height);
-    ImGui::PushID(row.key);
-    switch (widget) {
-        case MENU_WIDGET_COMBO:
-            if (row.presets > 0)
-                DrawPresetRow(row);
-            else if (row.type == IMGUI_SETTING_TEXT)
-                DrawTextWordsRow(row);
-            else
-                DrawIntWordsRow(row);
-            break;
-        case MENU_WIDGET_NUMBER:
-            DrawNumberRow(row);
-            break;
-        case MENU_WIDGET_TEXT_FIELD:
-            DrawTextFieldRow(row, field_text);
-            break;
-        case MENU_WIDGET_SLIDER:
-            DrawSliderRow(row);
-            break;
-        case MENU_WIDGET_SLIDER_FLOAT:
-            DrawFloatSliderRow(row, right_width);
-            break;
-        case MENU_WIDGET_SWITCH:
-            DrawSwitchRow(row);
-            break;
-        default:
-            break;
-    }
-    ImGui::PopID();
-    md3::RowEnd();
-    ImGui::EndDisabled();
+void BuildChoices(const ImguiSettingRow& row, RowChoices& out) {
+    if (row.presets > 0)
+        BuildPresetChoices(row, out);
+    else if (row.type == IMGUI_SETTING_TEXT)
+        BuildTextWordsChoices(row, out);
+    else
+        BuildIntWordsChoices(row, out);
 }
 
 // The shown flag of each row: the upscaler rows are hidden unless their anti-aliasing and upscaler values apply.
@@ -865,98 +981,428 @@ void ReadSettingsShown(const ImguiSettingRow* rows, int count, int* shown) {
     for (int i = 0; i < count; ++i) shown[i] = menu_settings_row_shown(&rows[i], anti_aliasing, upscaler);
 }
 
-// One card for each run of shown rows with the same group title; the card shows the title at its top. A row that
-// menu_settings_row_shown hides starts and ends no card, so it is not drawn.
-void DrawSettingsCards(const ImguiSettingRow* rows, const int* shown, int count) {
-    int starts[kMenuRowMax];
-    const int cards = menu_settings_cards(rows, shown, count, starts, kMenuRowMax);
-    for (int c = 0; c < cards; ++c) {
-        const int begin = starts[c];
-        const int end = c + 1 < cards ? starts[c + 1] : count;
-        char id[32];
-        std::snprintf(id, sizeof id, "##page_card_%d", c);
-        md3::CardBegin(id);
-        if (rows[begin].group != nullptr) md3::SectionTitle(rows[begin].group);
-        for (int i = begin; i < end; ++i)
-            if (shown[i]) DrawSettingRow(rows[i]);
-        md3::CardEnd();
+const char* const kWindowGroup = "Window";
+const char* const kLanguageMotionGroup = "Language and motion";
+const char* const kReduceMotionLabel = "Reduce motion";
+const char* const kCustomFpsLabel = "Custom FPS limit";
+const char* const kCustomValueLabel = "Custom value";
+
+// The pane's choice list of a dropdown: built by BuildChoices and live until the end of the frame.
+constexpr int kPaneChoiceMax = kMenuComboMax;
+RowChoices g_pane_choices;
+menu::MenuPaneChoice g_pane_choice_list[kPaneChoiceMax];
+
+// The static storage of the lists of the five pages.
+MenuRow g_menu_rows[kMenuRowMax];
+MenuControl g_menu_controls[kMenuRowMax];
+ImguiSettingRow g_menu_settings[kMenuRowMax];
+int g_menu_shown[kMenuRowMax];
+int g_menu_custom[kMenuRowMax];
+menu::MenuModelRow g_menu_model[kMenuRowMax];
+char g_menu_values[kMenuRowMax][md3::kTextFieldMax];
+char g_menu_keys[kMenuRowMax][kMenuKeyMax];
+RowChoices g_dropdown_choices;
+int g_menu_count = 0;
+
+// The pane's choice list of a dropdown whose setting has choice texts, in the dropdown's order and with the same
+// labels, saved values and active choice; no list for a dropdown that has none.
+void BuildPaneChoices(const ImguiSettingRow& setting, menu::MenuPaneContent& content) {
+    if (setting.key == nullptr) return;
+    BuildChoices(setting, g_pane_choices);
+    if (g_pane_choices.count <= 0 || g_pane_choices.count > kPaneChoiceMax) return;
+    int texts = 0;
+    for (int i = 0; i < g_pane_choices.count; ++i) {
+        const char* value = g_pane_choices.values[i];
+        menu::MenuPaneChoice& out = g_pane_choice_list[i];
+        out = {};
+        out.label = g_pane_choices.items[i];
+        out.text = value[0] != '\0' ? imgui_settings_choice_text(setting.key, value) : nullptr;
+        out.active = i == g_pane_choices.index;
+        if (out.text != nullptr) ++texts;
     }
+    if (texts == 0) return;
+    content.choices = g_pane_choice_list;
+    content.choice_count = g_pane_choices.count;
 }
 
-// The rows of a settings model page, in model order, with no card: the input pages draw them in a card of their own.
-void DrawSettingsPage(const char* page_name) {
-    const int page = SettingsPageByName(page_name);
-    if (page < 0) return;
-    ImguiSettingRow rows[kMenuRowMax];
-    int shown[kMenuRowMax];
-    const int count = ReadSettingsRows(page, rows, kMenuRowMax);
-    ReadSettingsShown(rows, count, shown);
-    for (int i = 0; i < count; ++i)
-        if (shown[i]) DrawSettingRow(rows[i]);
-}
-
-// A settings model page as one card for each group of rows.
-void DrawSettingsPageCards(const char* page_name) {
-    const int page = SettingsPageByName(page_name);
-    if (page < 0) return;
-    ImguiSettingRow rows[kMenuRowMax];
-    int shown[kMenuRowMax];
-    const int count = ReadSettingsRows(page, rows, kMenuRowMax);
-    ReadSettingsShown(rows, count, shown);
-    DrawSettingsCards(rows, shown, count);
-}
-
-bool DrawPage(int page, bool menu_open, const ImguiFrame* frame) {
-    EngineMenuInputPage(page == kPageKeyboard, page == kPageControllers);
-    if (page == kPageDebug) {
-        EngineMenuDrawDebugPage(frame);
-        return true;
+void BuildSettingMenuItem(int slot, const ImguiSettingRow& setting, bool custom, const char* group) {
+    MenuRow row{};
+    MenuControl control{};
+    const bool locked = (setting.flags & IMGUI_SETTING_LOCKED) != 0;
+    const bool dlss_preset = setting.key != nullptr && std::strcmp(setting.key, "dlss_preset") == 0;
+    const bool dlss_missing = dlss_preset && !UpscalerLibraryBesideProgram(ARCEUS_UPSCALER_DLSS);
+    row.enabled = !(locked || dlss_missing);
+    row.restart = (setting.flags & IMGUI_SETTING_STARTUP) != 0;
+    row.setting = &setting;
+    row.group = group;
+    if (custom) {
+        if (setting.key != nullptr)
+            std::snprintf(g_menu_keys[slot], sizeof g_menu_keys[slot], "%s.custom", setting.key);
+        else
+            std::snprintf(g_menu_keys[slot], sizeof g_menu_keys[slot], "custom");
+        row.key = g_menu_keys[slot];
+        row.label = setting.key != nullptr && std::strcmp(setting.key, "fps_limit") == 0 ? kCustomFpsLabel
+                                                                                         : kCustomValueLabel;
+        row.kind = menu::MenuRowKind::kNumber;
+        control.lo = static_cast<int>(setting.lo);
+        control.hi = static_cast<int>(setting.hi);
+        control.ivalue = setting.ivalue;
+        if (control.ivalue < control.lo) control.ivalue = control.lo;
+        if (control.ivalue > control.hi) control.ivalue = control.hi;
+        control.step = setting.step > 0 ? setting.step : 1;
+        std::snprintf(g_menu_values[slot], sizeof g_menu_values[slot], "%d", control.ivalue);
+        row.value = g_menu_values[slot];
+        g_menu_rows[slot] = row;
+        g_menu_controls[slot] = control;
+        return;
     }
+    row.key = setting.key;
+    row.label = setting.name != nullptr ? setting.name : setting.key;
+    menu::MenuRowKind kind = menu::MenuRowKind::kValue;
+    if (!menu::MenuRowKindOfSetting(&setting, &kind)) {
+        row.kind = menu::MenuRowKind::kValue;
+        g_menu_rows[slot] = row;
+        g_menu_controls[slot] = control;
+        return;
+    }
+    if (kind == menu::MenuRowKind::kText) {
+        if (setting.key == nullptr || setting.text_size == 0 || setting.text_size > md3::kTextFieldMax ||
+            !imgui_settings_text(setting.key, g_menu_values[slot], sizeof g_menu_values[slot])) {
+            LOG_LIMIT(kTextFieldLogMax, "engine menu: %s has no text field of size %zu\n",
+                      setting.key != nullptr ? setting.key : "", setting.text_size);
+            kind = menu::MenuRowKind::kValue;
+        } else {
+            control.text = g_menu_values[slot];
+            control.text_size = setting.text_size;
+        }
+    }
+    if (kind == menu::MenuRowKind::kValue) {
+        if (setting.key == nullptr || !imgui_settings_text(setting.key, g_menu_values[slot], sizeof g_menu_values[slot]))
+            std::snprintf(g_menu_values[slot], sizeof g_menu_values[slot], "%s", setting.text);
+    }
+    row.kind = kind;
+    switch (kind) {
+    case menu::MenuRowKind::kSwitch:
+        control.on = setting.ivalue != 0;
+        break;
+    case menu::MenuRowKind::kDropdown: {
+        RowChoices choices;
+        BuildChoices(setting, choices);
+        if (choices.count > 0 && choices.index >= 0 && choices.index < choices.count &&
+            choices.items[choices.index] != nullptr)
+            std::snprintf(g_menu_values[slot], sizeof g_menu_values[slot], "%s", choices.items[choices.index]);
+        row.value = g_menu_values[slot];
+        break;
+    }
+    case menu::MenuRowKind::kSlider:
+        if (menu_settings_widget(&setting) == MENU_WIDGET_SLIDER_FLOAT) {
+            control.is_float = true;
+            control.fvalue = setting.fvalue;
+            control.flo = static_cast<float>(setting.lo);
+            control.fhi = static_cast<float>(setting.hi);
+            std::snprintf(g_menu_values[slot], sizeof g_menu_values[slot], "%.2f", control.fvalue);
+        } else {
+            control.ivalue = setting.ivalue;
+            control.lo = static_cast<int>(setting.lo);
+            control.hi = static_cast<int>(setting.hi);
+            control.step = setting.step > 0 ? setting.step : 1;
+            if (setting.words != nullptr)
+                imgui_settings_word(setting.key, control.ivalue, g_menu_values[slot], sizeof g_menu_values[slot]);
+            else
+                std::snprintf(g_menu_values[slot], sizeof g_menu_values[slot], "%d", control.ivalue);
+        }
+        row.value = g_menu_values[slot];
+        break;
+    case menu::MenuRowKind::kNumber:
+        control.ivalue = setting.ivalue;
+        control.lo = static_cast<int>(setting.lo);
+        control.hi = static_cast<int>(setting.hi);
+        control.step = setting.step > 0 ? setting.step : 1;
+        std::snprintf(g_menu_values[slot], sizeof g_menu_values[slot], "%d", control.ivalue);
+        row.value = g_menu_values[slot];
+        break;
+    case menu::MenuRowKind::kText:
+    case menu::MenuRowKind::kValue:
+        row.value = g_menu_values[slot];
+        break;
+    case menu::MenuRowKind::kAction:
+    case menu::MenuRowKind::kSlotUsed:
+    case menu::MenuRowKind::kSlotEmpty:
+    case menu::MenuRowKind::kSlotAuto:
+    case menu::MenuRowKind::kKeyBinding:
+    case menu::MenuRowKind::kPadBinding:
+        break;
+    }
+    g_menu_rows[slot] = row;
+    g_menu_controls[slot] = control;
+}
+
+int BuildModelRowsListAt(const char* page_name, bool display_groups, const char* fixed_group, int base) {
+    const int page = SettingsPageByName(page_name);
+    if (page < 0 || base < 0 || base >= kMenuRowMax) return 0;
+    const int count = ReadSettingsRows(page, g_menu_settings + base, kMenuRowMax - base);
+    ReadSettingsShown(g_menu_settings + base, count, g_menu_shown);
+    for (int i = 0; i < count; ++i) {
+        const ImguiSettingRow& setting = g_menu_settings[base + i];
+        g_menu_custom[i] = (g_menu_shown[i] && setting.key != nullptr &&
+                            menu_settings_widget(&setting) == MENU_WIDGET_COMBO && PresetShowsCustom(setting))
+                               ? 1
+                               : 0;
+    }
+    const int model_count = menu::MenuModelRows(g_menu_settings + base, g_menu_shown, g_menu_custom, count,
+                                                g_menu_model, kMenuRowMax);
+    int out = 0;
+    bool language_started = false;
+    for (int m = 0; m < model_count && base + out < kMenuRowMax; ++m) {
+        const menu::MenuModelRow& entry = g_menu_model[m];
+        const ImguiSettingRow& setting = g_menu_settings[base + entry.index];
+        const char* group = entry.group;
+        if (fixed_group != nullptr) {
+            group = out == 0 ? fixed_group : nullptr;
+        } else if (display_groups) {
+            if (entry.custom) {
+                group = nullptr;
+            } else if (setting.key != nullptr && std::strcmp(setting.key, "fullscreen") == 0) {
+                group = kWindowGroup;
+            } else if (!language_started) {
+                group = kLanguageMotionGroup;
+                language_started = true;
+            } else {
+                group = nullptr;
+            }
+        }
+        BuildSettingMenuItem(base + out, setting, entry.custom, group);
+        ++out;
+    }
+    if (display_groups && fixed_group == nullptr && base + out < kMenuRowMax) {
+        const int slot = base + out;
+        MenuRow row{};
+        MenuControl control{};
+        row.key = kReduceMotionKey;
+        row.label = kReduceMotionLabel;
+        row.kind = menu::MenuRowKind::kSwitch;
+        row.enabled = true;
+        row.restart = false;
+        row.value = nullptr;
+        row.setting = nullptr;
+        row.group = nullptr;
+        control.on = g_ui.reduce_motion;
+        g_menu_rows[slot] = row;
+        g_menu_controls[slot] = control;
+        ++out;
+    }
+    return out;
+}
+
+int BuildModelRowsList(const char* page_name, bool display_groups) {
+    return BuildModelRowsListAt(page_name, display_groups, nullptr, 0);
+}
+
+void BuildListPageRows(int page, bool menu_open, const ImguiFrame* frame) {
+    g_menu_count = 0;
     if (page == kPageGame) {
-        EngineMenuDrawGamePage();
-        return false;
+        EngineMenuGameBuildRows();
+        return;
     }
-    if (page == kPageOnScreenControls) {
-        EngineMenuDrawOnScreenControlsPage();
-        return false;
+    if (page == kPageKeyboard) {
+        EngineMenuKeyboardBuildRows(menu_open);
+        return;
     }
     if (page == kPageControllers) {
-        EngineMenuDrawControllersPage(kControllersPageName, menu_open);
-        return false;
+        EngineMenuControllersBuildRows(menu_open);
+        return;
+    }
+    if (page == kPageOnScreenControls) {
+        EngineMenuOnScreenControlsBuildRows();
+        return;
+    }
+    if (page == kPageDebug) {
+        EngineMenuDebugBuildRows(frame);
+        return;
     }
     if (page == kPageAbout) {
-        EngineMenuDrawAboutPage();
-        return false;
+        EngineMenuAboutBuildRows();
+        return;
     }
-    md3::SectionTitle(kRailLabels[page]);
-    if (page == kPageVisuals) {
-        DrawSettingsPageCards(kVisualsPageName);
-    } else if (page == kPageGraphics) {
-        DrawSettingsPageCards(kGraphicsPageName);
-    } else if (page == kPagePerformance) {
-        DrawSettingsPageCards(kPerformancePageName);
-    } else if (page == kPageMouse) {
-        DrawSettingsPageCards(kMousePageName);
-    } else {
-        md3::CardBegin("##page_card");
-        if (page == kPageDisplay) {
-            DrawSettingsPage(kDisplayPageName);
-            md3::RowBegin("##reduce_motion", "Reduce motion", "Turns off the animations", false,
-                          md3::kSwitchWidthPx * md3::CurrentTheme().scale,
-                          md3::kSwitchHeightPx * md3::CurrentTheme().scale);
-            md3::Switch("##reduce_motion", &g_ui.reduce_motion);
-            md3::RowEnd();
-        } else if (page == kPageKeyboard) {
-            EngineMenuDrawKeyboardPage(menu_open);
+    int count = 0;
+    if (page == kPageDisplay)
+        count = BuildModelRowsList(kDisplayPageName, true);
+    else if (page == kPageVisuals)
+        count = BuildModelRowsList(kVisualsPageName, false);
+    else if (page == kPageGraphics)
+        count = BuildModelRowsList(kGraphicsPageName, false);
+    else if (page == kPagePerformance)
+        count = BuildModelRowsList(kPerformancePageName, false);
+    else if (page == kPageMouse)
+        count = BuildModelRowsList(kMousePageName, false);
+    g_menu_count = count;
+}
+
+menu::MenuChoices ListChoices(int row) {
+    menu::MenuChoices result{};
+    if (row < 0 || row >= g_menu_count) return result;
+    const MenuRow& item = g_menu_rows[row];
+    if (item.setting == nullptr) {
+        if (g_ui.page == kPageControllers) return EngineMenuControllersChoices(item);
+        return result;
+    }
+    BuildChoices(*item.setting, g_dropdown_choices);
+    result.items = g_dropdown_choices.items;
+    result.count = g_dropdown_choices.count;
+    result.index = g_dropdown_choices.index;
+    result.disabled = g_dropdown_choices.disabled;
+    result.disabled_count = g_dropdown_choices.disabled_count;
+    return result;
+}
+
+void RunSettingAction(const MenuRow& row, menu::MenuAction action) {
+    if (action != menu::MenuAction::kToggle) return;
+    if (row.setting != nullptr) {
+        imgui_settings_set(row.setting->key, row.setting->ivalue != 0 ? "0" : "1");
+        return;
+    }
+    if (row.key != nullptr && std::strcmp(row.key, kReduceMotionKey) == 0)
+        g_ui.reduce_motion = !g_ui.reduce_motion;
+}
+
+// The one path that runs an action of a row, from the row, X/Y or a pane button.
+void RunRowAction(const MenuRow& row, menu::MenuAction action) {
+    if (action == menu::MenuAction::kNone) return;
+    if (g_ui.page == kPageOnScreenControls && EngineMenuOnScreenControlsTakesAction(row.key)) {
+        EngineMenuOnScreenControlsRunAction(row, action);
+        return;
+    }
+    if (row.setting != nullptr || (row.key != nullptr && std::strcmp(row.key, kReduceMotionKey) == 0)) {
+        RunSettingAction(row, action);
+        return;
+    }
+    if (g_ui.page == kPageGame)
+        EngineMenuGameRunAction(row, action);
+    else if (g_ui.page == kPageKeyboard)
+        EngineMenuKeyboardRunAction(row, action);
+    else if (g_ui.page == kPageControllers)
+        EngineMenuControllersRunAction(row, action);
+    else if (g_ui.page == kPageOnScreenControls)
+        EngineMenuOnScreenControlsRunAction(row, action);
+    else if (g_ui.page == kPageDebug)
+        EngineMenuDebugRunAction(row, action);
+    else if (g_ui.page == kPageAbout)
+        EngineMenuAboutRunAction(row, action);
+}
+
+void HandleRowXY(const MenuRow& row) {
+    const bool popup = md3::AnyPopupOpen();
+    const bool edit = md3::TextEditing() || menu::MenuListBusy();
+    if (menu::MenuBackTargetOf(popup, edit, EngineMenuCaptureActive(), menu::MenuPaneFocused()) !=
+        menu::MenuBackTarget::kMenu)
+        return;
+    if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceLeft, false)) {
+        const menu::MenuAction action = menu::MenuActionFor(row, menu::kMenuButtonX);
+        if (action != menu::MenuAction::kNone) RunRowAction(row, action);
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false)) {
+        const menu::MenuAction action = menu::MenuActionFor(row, menu::kMenuButtonY);
+        if (action != menu::MenuAction::kNone) RunRowAction(row, action);
+    }
+}
+
+void ApplyListEvent(const MenuEvent& event) {
+    if (event.type == menu::MenuEventType::kNone) return;
+    if (event.row < 0 || event.row >= g_menu_count) return;
+    const MenuRow& row = g_menu_rows[event.row];
+    const MenuControl& control = g_menu_controls[event.row];
+    const ImguiSettingRow* setting = row.setting;
+    switch (event.type) {
+    case menu::MenuEventType::kNone:
+        return;
+    case menu::MenuEventType::kAction:
+        RunRowAction(row, event.action);
+        return;
+    case menu::MenuEventType::kEnterPane:
+        if (menu::MenuRowCanEnterPane(row)) menu::MenuPaneEnter();
+        return;
+    case menu::MenuEventType::kChoice: {
+        if (setting == nullptr) {
+            if (g_ui.page == kPageControllers) EngineMenuControllersChoice(row, event.ivalue);
+            return;
         }
-        md3::CardEnd();
+        RowChoices choices;
+        BuildChoices(*setting, choices);
+        if (event.ivalue < 0 || event.ivalue >= choices.count) return;
+        if (setting->presets > 0) {
+            if (event.ivalue == choices.custom_index) {
+                g_custom_key = setting->key;
+            } else if (event.ivalue < choices.custom_index) {
+                g_custom_key = nullptr;
+                imgui_settings_set(setting->key, choices.values[event.ivalue]);
+            }
+        } else if (setting->type == IMGUI_SETTING_TEXT) {
+            if (event.ivalue < choices.word_count)
+                imgui_settings_set(setting->key, choices.values[event.ivalue]);
+        } else {
+            const int step = setting->step > 0 ? setting->step : 1;
+            const int value = static_cast<int>(setting->lo) + event.ivalue * step;
+            if (value != setting->ivalue) SetSettingInt(*setting, value);
+        }
+        return;
     }
-    return false;
+    case menu::MenuEventType::kInt:
+        if (setting != nullptr) {
+            if (event.ivalue != setting->ivalue) SetSettingInt(*setting, event.ivalue);
+        } else if (g_ui.page == kPageControllers) {
+            EngineMenuControllersInt(row, event.ivalue);
+        }
+        return;
+    case menu::MenuEventType::kFloat:
+        if (setting != nullptr) {
+            float value = event.fvalue;
+            const float lo = static_cast<float>(setting->lo);
+            const float hi = static_cast<float>(setting->hi);
+            if (value < lo) value = lo;
+            if (value > hi) value = hi;
+            if (value == setting->fvalue) return;
+            char text[16];
+            std::snprintf(text, sizeof text, "%.6g", static_cast<double>(value));
+            imgui_settings_set(setting->key, text);
+        }
+        return;
+    case menu::MenuEventType::kText:
+        if (setting != nullptr && control.text != nullptr) imgui_settings_set(setting->key, control.text);
+        return;
+    }
+}
+
+// The waiting capture takes the D-pad from the pane's own focus move.
+void HoldCaptureNavKeys() {
+    if (!EngineMenuCaptureActive()) return;
+    for (ImGuiKey key : kCaptureNavKeys)
+        ImGui::SetKeyOwner(key, kMenuKeyOwner, ImGuiInputFlags_LockThisFrame);
+}
+
+bool DrawListPage(int page, bool menu_open, const ImguiFrame* frame, float width_px, bool focus_selected,
+                  bool nav_cursor, menu::MenuListFocus* focus_out) {
+    EngineMenuInputPage(page == kPageKeyboard, page == kPageControllers);
+    BuildListPageRows(page, menu_open, frame);
+    HoldCaptureNavKeys();
+    const bool frozen = !menu_open || md3::AnyPopupOpen() || md3::TextEditing() || menu::MenuListBusy() ||
+                        menu::MenuPaneFocused() || EngineMenuCaptureActive();
+    int selected = -1;
+    menu::MenuListFocus focus{};
+    const menu::MenuEvent event =
+        menu::MenuListDraw(g_ui.selection, g_menu_rows, g_menu_controls, g_menu_count, width_px, frozen,
+                           focus_selected, nav_cursor, &ListChoices, &selected, &focus);
+    if (menu_open) ApplyListEvent(event);
+    // The panel still draws while it closes: no action may start then.
+    if (menu_open && selected >= 0 && selected < g_menu_count) HandleRowXY(g_menu_rows[selected]);
+    if (focus_out != nullptr) *focus_out = focus;
+    g_ui.selected_row = selected;
+    return page == kPageDebug;
 }
 
 bool DrawPanel(bool menu_open, const ImguiFrame* frame) {
     const md3::Theme& theme = md3::CurrentTheme();
     const float s = theme.scale;
+    const menu::MenuColumns columns = menu::ComputeMenuColumns(frame->window_w, theme.scale);
     ImGuiViewport* viewport = ImGui::GetMainViewport();
 
     ImGui::SetNextWindowPos(viewport->Pos);
@@ -975,20 +1421,24 @@ bool DrawPanel(bool menu_open, const ImguiFrame* frame) {
 
     if (g_ui.panel_offset > 0.0f) ImGui::SetCursorPosY(ImGui::GetCursorPosY() + g_ui.panel_offset * s);
 
-    DrawTopBar();
-
     float body_height = ImGui::GetContentRegionAvail().y - kBottomBarHeightPx * s - ImGui::GetStyle().ItemSpacing.y;
     if (body_height < 1.0f) body_height = 1.0f;
 
-    DrawRail(body_height);
-    ImGui::SameLine();
+    const ImVec2 body_origin = ImGui::GetCursorScreenPos();
+    DrawRail(body_height, columns);
+    ImGui::SameLine(0.0f, 0.0f);
 
     const bool page_changed = g_ui.page != g_ui.anim_page;
     if (page_changed) {
         g_ui.anim_page = g_ui.page;
         md3::ResetTween(kPageFadeTweenId, 0.0f);
         md3::ResetTween(kPageOffsetTweenId, kPageSlidePx);
+        menu::MenuSelectionReset(g_ui.selection);
+        menu::MenuListReset();
+        menu::MenuPaneLeave();
     }
+    const bool pane_focus_start = menu::MenuPaneFocused();
+    const bool pane_left = g_ui.pane_focused_prev && !pane_focus_start;
     const float page_fade =
         md3::Tween(kPageFadeTweenId, 1.0f, md3::kDurationMediumMs, md3::kCurveEmphasizedDecelerate);
     const float page_offset =
@@ -1023,13 +1473,32 @@ bool DrawPanel(bool menu_open, const ImguiFrame* frame) {
     }
 
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, page_fade);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(kPanelPaddingPx * s, kPanelPaddingPx * s));
-    ImGui::BeginChild("##page", ImVec2(0.0f, body_height),
-                      ImGuiChildFlags_NavFlattened | ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_None);
-    if (page_offset > 0.0f) ImGui::SetCursorPosY(ImGui::GetCursorPosY() + page_offset * s);
+    menu::MenuListFocus list_focus{};
+    {
+        const char* title = kRailLabels[g_ui.page];
+        const ImVec2 title_size = md3::TextSize(title, theme.headline_medium);
+        md3::DrawTextAt(title,
+                        ImVec2(body_origin.x + columns.list_x * s,
+                               body_origin.y + (kListTitleTopPx + page_offset) * s),
+                        theme.headline_medium, md3::ToImU32(theme.scheme.on_surface));
+        const float child_x = body_origin.x + columns.list_x * s;
+        const float child_y = body_origin.y + kListTitleTopPx * s + title_size.y + kListTitleGapPx * s;
+        const float child_w = (columns.list_w + kListScrollbarGapPx) * s;
+        const float child_h = std::max(1.0f, body_origin.y + body_height - child_y);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::SetCursorScreenPos(ImVec2(child_x, child_y));
+        ImGui::BeginChild("##page", ImVec2(child_w, child_h),
+                          ImGuiChildFlags_NavFlattened | ImGuiChildFlags_AlwaysUseWindowPadding,
+                          ImGuiWindowFlags_None);
+        ImGui::SetCursorPos(ImVec2(0.0f, page_offset * s));
+    }
     ImGuiWindow* page_window = ImGui::GetCurrentWindow();
     g_ui.page_window = page_window;
     g_ui.page_window_frame = ImGui::GetFrameCount();
+    if (menu::MenuPaneFocused() && !md3::AnyPopupOpen() && !md3::TextEditing() &&
+        ImGui::IsMouseClicked(ImGuiMouseButton_Left) && page_window != nullptr &&
+        page_window->Rect().Contains(ImGui::GetIO().MousePos))
+        menu::MenuPaneLeave();
     if (!page_known) {
         md3::ResetTween(kPageScrollTweenId, ImGui::GetScrollY());
         g_ui.page_scroll_target = ImGui::GetScrollY();
@@ -1040,7 +1509,10 @@ bool DrawPanel(bool menu_open, const ImguiFrame* frame) {
         g_ui.page_scroll_animating = false;
     }
     md3::BeginNavAnchorCapture();
-    const bool debug_page = DrawPage(g_ui.page, menu_open, frame);
+    const bool focus_selected =
+        (g_ui.focus_page != g_ui.page || pane_left) && !md3::AnyPopupOpen();
+    const bool debug_page = DrawListPage(g_ui.page, menu_open, frame, columns.list_w * s, focus_selected,
+                                         g_ui.last_device != InputDevice::Mouse, &list_focus);
     g_ui.page_anchor = md3::EndNavAnchorCapture();
     if (g_ui.focus_page != g_ui.page && !md3::AnyPopupOpen()) {
         FocusNavAnchor(g_ui.page_anchor);
@@ -1049,8 +1521,7 @@ bool DrawPanel(bool menu_open, const ImguiFrame* frame) {
 
     // Decision 5: a nav move scrolls the page by the whole focused row box.
     // Decision 6: the clamp uses this frame's content maximum.
-    const float max_scroll = PageScrollMax(page_window, md3::LastCardGrowth());
-    const md3::FocusedRow focused = md3::LastFocusedRow();
+    const float max_scroll = PageScrollMax(page_window);
     ImGuiContext* context = ImGui::GetCurrentContext();
     const ImGuiID nav_moved = context != nullptr ? context->NavJustMovedToId : 0;
     float row_top = 0.0f;
@@ -1058,13 +1529,14 @@ bool DrawPanel(bool menu_open, const ImguiFrame* frame) {
     bool first_row = false;
     bool last_row = false;
     bool have_row = false;
-    if (focused.valid && focused.count > 0 && nav_moved != 0 && nav_moved == focused.nav_id) {
-        row_top = focused.top;
-        row_bottom = focused.bottom;
-        first_row = focused.index == 0;
-        last_row = focused.index == focused.count - 1;
+    if (list_focus.id != 0 && nav_moved != 0 && nav_moved == list_focus.id) {
+        row_top = list_focus.box.Min.y - page_window->DC.CursorStartPos.y;
+        row_bottom = list_focus.box.Max.y - page_window->DC.CursorStartPos.y;
+        first_row = list_focus.first;
+        last_row = list_focus.last;
         have_row = true;
-    } else if (nav_moved != 0 && context != nullptr) {
+    }
+    if (!have_row && nav_moved != 0 && context != nullptr) {
         // A nav item that no md3 row tracks (a Selectable, a header) still scrolls
         // the page by its own rect, so the focus never leaves the visible area.
         md3::ContentRect nav_row{};
@@ -1084,8 +1556,37 @@ bool DrawPanel(bool menu_open, const ImguiFrame* frame) {
         g_ui.page_scroll_target = ImClamp(g_ui.page_scroll_target, 0.0f, max_scroll);
     }
     ImGui::EndChild();
+    if (g_ui.selected_row < 0 && menu::MenuPaneFocused()) menu::MenuPaneLeave();
+    const bool pane_focus_before_pane = menu::MenuPaneFocused();
+    const ImVec2 after_child = ImGui::GetCursorScreenPos();
+    if (g_ui.selected_row >= 0 && g_ui.selected_row < g_menu_count) {
+        const int selected = g_ui.selected_row;
+        menu::MenuPaneContent content{};
+        BuildPaneContent(g_menu_rows[selected], g_menu_controls[selected], content);
+        const float pane_top = body_origin.y + kPaneTopPx * s;
+        const ImRect pane_box(
+            ImVec2(body_origin.x + columns.pane_x * s, pane_top),
+            ImVec2(body_origin.x + (columns.pane_x + columns.pane_w) * s,
+                   body_origin.y + body_height));
+        const menu::MenuAction pane_action = menu::MenuPaneDraw(content, pane_box);
+        if (menu_open && pane_action != menu::MenuAction::kNone) RunRowAction(g_menu_rows[selected], pane_action);
+        const ImGuiWindowFlags pane_flags = ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus;
+        if (context != nullptr && g_ui.page_window != nullptr && context->NavWindow != nullptr &&
+            context->NavWindow != g_ui.page_window &&
+            context->NavWindow->ParentWindow == ImGui::GetCurrentWindow() &&
+            (context->NavWindow->Flags & pane_flags) == pane_flags && !md3::AnyPopupOpen() &&
+            !md3::TextEditing() && !menu::MenuPaneFocused())
+            ImGui::FocusWindow(g_ui.page_window);
+    }
+    g_ui.pane_focused_prev = pane_focus_before_pane;
+    if (g_ui.page == kPageGame)
+        EngineMenuGameDrawDialogs();
+    else if (g_ui.page == kPageControllers)
+        EngineMenuControllersDrawDialogs();
+    else if (g_ui.page == kPageOnScreenControls)
+        EngineMenuOnScreenControlsDrawDialogs();
     ImGui::PopStyleVar(2);
-
+    ImGui::SetCursorScreenPos(ImVec2(body_origin.x, after_child.y));
     DrawBottomBar();
     ImGui::End();
     ImGui::PopStyleColor();
@@ -1118,6 +1619,11 @@ bool HandlePageKeys() {
 
 void ResetUiState() {
     md3::CancelTextEditing();
+    md3::CancelDialogs(kKeyboardDialogId);
+    EngineMenuGameResetDialogs();
+    EngineMenuControllersResetDialogs();
+    EngineMenuOnScreenControlsResetDialogs();
+    EngineMenuDebugReset();
     g_ui.panel_alpha = 0.0f;
     g_ui.panel_offset = 0.0f;
     g_ui.page = kPageGame;
@@ -1136,6 +1642,11 @@ void ResetUiState() {
     g_ui.page_scroll_target = 0.0f;
     g_ui.page_scroll_animating = false;
     g_ui.rail_page = -1;
+    g_ui.selected_row = -1;
+    g_ui.pane_focused_prev = false;
+    menu::MenuSelectionReset(g_ui.selection);
+    menu::MenuListReset();
+    menu::MenuPaneLeave();
     g_custom_key = nullptr;
     EngineMenuAboutReset();
 }
@@ -1190,7 +1701,7 @@ bool engine_menu_draw(ImguiFrame* f) {
     int state = g_state.load(std::memory_order_acquire);
     if (state == MENU_CLOSED) return false;
 
-    const float scale = md3::UiScale(f->window_h, f->display_scale);
+    const float scale = md3::MenuScale(f->window_w, f->window_h, f->display_scale);
     const md3::Scheme scheme = md3::SchemeFromSeed(kSeed);
     ImGuiStyle saved = ImGui::GetStyle();
     md3::ApplyTheme(scheme, scale);
@@ -1206,6 +1717,10 @@ bool engine_menu_draw(ImguiFrame* f) {
         md3::ResetTween(kPanelOffsetTweenId, kPanelSlidePx);
     }
 
+    // The gamepad's X and Y belong to the rows of the menu, not to ImGui's navigation.
+    ImGui::SetKeyOwner(ImGuiKey_GamepadFaceLeft, kMenuKeyOwner);
+    ImGui::SetKeyOwner(ImGuiKey_GamepadFaceUp, kMenuKeyOwner);
+
     const bool open = state == MENU_OPEN;
     if (open) {
         if (g_ui.pending_page >= 0) {
@@ -1213,13 +1728,37 @@ bool engine_menu_draw(ImguiFrame* f) {
             g_ui.pending_page = -1;
         }
         HandlePageKeys();
-        const bool close_pressed = ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
-                                   ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
-        if (close_pressed && !md3::AnyPopupOpen() && !md3::TextEditing()) {
-            if (StateMove(MENU_OPEN, MENU_CLOSING)) state = MENU_CLOSING;
+        const bool back_pressed = ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                                  ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
+        if (back_pressed) {
+            const bool edit = md3::TextEditing() || menu::MenuListBusy();
+            switch (menu::MenuBackTargetOf(md3::AnyPopupOpen(), edit, EngineMenuCaptureActive(),
+                                           menu::MenuPaneFocused())) {
+            case menu::MenuBackTarget::kMenu:
+                if (StateMove(MENU_OPEN, MENU_CLOSING)) state = MENU_CLOSING;
+                break;
+            case menu::MenuBackTarget::kCapture:
+                EngineMenuCaptureCancel();
+                break;
+            case menu::MenuBackTarget::kPane:
+                menu::MenuPaneLeave();
+                break;
+            case menu::MenuBackTarget::kPopup:
+            case menu::MenuBackTarget::kEdit:
+                break;
+            }
         }
     } else {
+        // A closing panel runs nothing: drop its dialogs, page requests and capture now,
+        // even when the fade ends and DrawPanel no longer runs.
         md3::CancelTextEditing();
+        menu::MenuListReset();
+        menu::MenuPaneLeave();
+        md3::CancelDialogs(kKeyboardDialogId);
+        EngineMenuGameResetDialogs();
+        EngineMenuControllersResetDialogs();
+        EngineMenuOnScreenControlsResetDialogs();
+        EngineMenuCaptureCancel();
         g_ui.pending_page = -1;
     }
 
@@ -1240,13 +1779,32 @@ bool engine_menu_draw(ImguiFrame* f) {
     return show_panel;
 }
 
-// The input pages of engine_menu_input.cpp draw the rows of a settings model
-// page with this menu's widget code, so the helper keeps one copy here.
+// The row list helpers of the page files: the row and the settings row
+// are appended to the list, up to kMenuRowMax.
 
-void EngineMenuDrawSettingsPage(const char* model_page_name) { DrawSettingsPage(model_page_name); }
+void EngineMenuAddRow(const menu::MenuRow& row, const menu::MenuControl& control) {
+    if (g_menu_count < 0 || g_menu_count >= kMenuRowMax) return;
+    g_menu_rows[g_menu_count] = row;
+    g_menu_controls[g_menu_count] = control;
+    ++g_menu_count;
+}
 
-void EngineMenuDrawSettingsRow(const ImguiSettingRow& row) { DrawSettingRow(row); }
+void EngineMenuAddSettingRow(const ImguiSettingRow& setting, const char* group) {
+    if (g_menu_count < 0 || g_menu_count >= kMenuRowMax) return;
+    const int slot = g_menu_count;
+    g_menu_settings[slot] = setting;
+    BuildSettingMenuItem(slot, g_menu_settings[slot], false, group);
+    ++g_menu_count;
+}
 
-void EngineMenuDrawDebugSettingRow(const ImguiSettingRow& row) { DrawSettingRow(row); }
+void EngineMenuAddModelRows(const char* page_name, const char* group) {
+    if (page_name == nullptr || g_menu_count < 0 || g_menu_count >= kMenuRowMax) return;
+    const int added = BuildModelRowsListAt(page_name, false, group, g_menu_count);
+    g_menu_count += added;
+}
+
+const char* EngineMenuPaneNoteText(const ImguiSettingRow* setting) {
+    return PaneNoteText(menu::MenuPaneNoteOf(setting, false), false);
+}
 
 #endif // ENGINE_MENU_PURE_TEST

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 // The About page of the engine menu (engine_menu_about.cpp): the clipboard text of "Copy build info", the folder URI
-// of "Open log folder" and the third-party notices' table. These rules have no ImGui, so the pure test reads them.
-// imgui.c owns the page's logo texture.
+// of "Open log folder", the third-party notices' table and the page's rows, pane and actions. The clipboard text, the
+// log folder URI and the notices' table have no ImGui, so the pure test reads them. imgui.c owns the page's logo
+// texture.
 
 #pragma once
 
@@ -35,9 +36,13 @@ int imgui_about_log_path(char* out, size_t size);
 #endif
 
 #if defined(__cplusplus) && !defined(ENGINE_MENU_PURE_TEST)
-// The content of the About page. engine_menu.cpp owns the page window and its scroll; this function draws the header
-// band, the two cards, the notices' card and the two buttons.
-void EngineMenuDrawAboutPage(void);
-// The notices' card is closed at the start: the engine menu calls it when its context is made again.
+#include "nx/gpu/vk/menu_list.h"
+#include "nx/gpu/vk/menu_pane.h"
+
+// The rows, pane and actions of the About page. The notices' fold is closed at the start, and EngineMenuAboutReset
+// closes it when the engine menu's context is made again.
+void EngineMenuAboutBuildRows(void);
+void EngineMenuAboutRunAction(const menu::MenuRow& row, menu::MenuAction action);
+void EngineMenuAboutPane(const menu::MenuRow& row, menu::MenuPaneContent& content);
 void EngineMenuAboutReset(void);
 #endif

@@ -6,6 +6,7 @@
 #include "nx/gpu/vk/debug_stats.h"
 #include "nx/gpu/vk/engine_menu.h"
 #include "nx/gpu/vk/engine_menu_input.h"
+#include "nx/gpu/vk/md3/md3_scale.h"
 #include "nx/gpu/vk/prepare_view.h"
 #include "nx/gpu/vk/toast_view.h"
 #include "nx/gpu/vk/vpad_view.h"
@@ -38,7 +39,7 @@ ImguiUiDraw imgui_ui_draw(ImguiFrame* f) {
     if (panel_visible) {
         engine_menu_draw(f);
     } else {
-        EngineKeyboardDraw(f->kb);
+        EngineKeyboardDraw(f->kb, md3::UiScale(f->window_h, f->display_scale));
     }
     /* The overlays are in the same ImGui frame as the panel, after it and the keyboard dialog. They draw only while the
        panel is closed and the debug windows are on; the fade target is 0 otherwise. */
