@@ -33,7 +33,7 @@ The game's code is compiled using <a href="https://github.com/scarletnx/ScarletN
   <img src="https://i.imgur.com/nwgCKi1.png" alt="Screenshot of NXAevora" width="35%">
   <img src="https://i.imgur.com/vwGCRse.png" alt="Screenshot of NXAevora" width="35%">
 </p>
-<p align="center"><sub>Screenshots taken in NXAevora. The game is © Nintendo and © The Pokemon Company ,© GameFreak; you need your own copy to run it.</sub></p>
+<p align="center"><sub>Screenshots taken in NXAevora. The game is © Nintendo and © The Pokémon Company, © GAME FREAK; you need your own copy to run it.</sub></p>
 
 > [!IMPORTANT]
 > While AI is used as the primary means of development, human maintainers are responsible for determining the project's development direction, verifying functionality, reviewing and approving changes, and managing the project.
