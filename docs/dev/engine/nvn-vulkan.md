@@ -183,7 +183,7 @@ The read probe finds direct CPU reads of held transform feedback results. With `
 
 The probe is off by default. Set `SNX_ARCEUS_PERF_READ=1` with `SNX_ARCEUS_XFB_HOLD=1`. It works on Windows only, and it changes no behavior of the held results.
 
-A range is held while its result is held. It is stale after the result was superseded or dropped, until the probe sees a write to its guest bytes. In both states the guest bytes are old.
+A range is held while its result is held. It is stale after the result was superseded or dropped. A stale range ends when a landing covers it fully, when its mapping changes or when a new hold overlaps it. A write of the game or the runtime to a part of the range does not end it. So the bytes of a stale range can be newer than the result, for example when the game uses the memory again for other data.
 
 The probe puts a one-shot page guard on each guest page that a held or stale range covers. An access of the game inside such a range is counted, and the page then stays open until its next hold. After an access of the game to other bytes of the page, the page is guarded again, up to 16 times between two holds. The known reads of the runtime and the file and socket calls are bracketed, so that they are not taken for accesses of the game.
 
@@ -218,7 +218,7 @@ Each site with a count gets a `perf-read-site:` line, with these fields:
 
 How to judge a run:
 
-1. A non-zero `r` means that the game read old bytes directly. A non-zero `w` means that the game wrote to such a range.
+1. A non-zero `r` on a held range means that the game read the range of a result that had not landed. A non-zero `r` on a stale range does not prove a read of old bytes. Find the code at the site, and find who wrote the bytes last.
 2. Take `(blind + blind_rt) / asked` over the full run. This blind share is the part of the requested guards that was lost. A ratio of 1 percent or more proves nothing about the absence of reads.
 3. Zero reads is strong evidence, but not full proof, because a game read in a runtime bracket is not counted.
 
