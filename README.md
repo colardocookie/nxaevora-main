@@ -39,8 +39,12 @@ The game's code is compiled using <a href="https://github.com/scarletnx/ScarletN
 > While AI is used as the primary means of development, human maintainers are responsible for determining the project's development direction, verifying functionality, reviewing and approving changes, and managing the project.
 
 > [!NOTE]
-> Users will be required to provide the game files and update data in an already decrypted format (**RomFS and ExeFS**), rather than as NSP files.<br>
+> Users will be required to provide the game files and update data in an already decrypted format (**RomFS and ExeFS, control.nacp**), rather than as NSP files.<br>
 > <strong>We do not condone the use of illegally distributed copies with this project under any circumstances.</strong> You must use copies obtained and prepared from your own legally acquired game.
+
+> [!CAUTION]
+> NXAevora (including NXAevora Engine and the launchers to be developed going forward) is currently in alpha. You may encounter crash bugs, issues, and minor differences from the actual game. Please keep in mind that this is still an experimental stage.<br>
+> At this time, there is no stable release, and only nightly builds are available. If you play a nightly build and find any bugs, issues, or discrepancies, please open an issue. Reports are always welcome.
 
 ## Reporting Issues and Contributing
 
