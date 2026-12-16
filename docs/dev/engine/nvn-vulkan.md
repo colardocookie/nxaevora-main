@@ -133,6 +133,50 @@ The start line names the pass. It reads `perf-landing: on (level 3), storage res
 
 The AVX2 run pass compares 32 bytes at a time. It builds a 32-bit mask of the bytes that land, and it finds the runs from that mask with bit scans. It writes the same bytes in the same sequence as the word compares. A 32-byte block with no changed byte closes any open run at its start, and the pass does not read the current guest bytes of that block. The bytes after the last whole 32-byte block go to the word compares.
 
+### Held transform feedback results
+
+With `SNX_ARCEUS_XFB_HOLD=1`, a transform feedback result stays in its Vulkan buffer on the GPU. Without the switch, the result is copied to guest memory when its frame ends. A held result is kept in a list of its own, and it has a page index of its own. Each held result is entered in that index under each guest CPU page that it covers. The index does not depend on `SNX_ARCEUS_PERF_COMPARE`. A held result is never in the index of the ordinary results, and an ordinary result is never in the index of the held results.
+
+A held result ends in one of three ways. Each way removes it from its list and its index at once:
+
+1. It is superseded when a result of a later frame takes exactly the same guest range, with the same address and the same size. The old result is discarded without a landing.
+2. It is dropped when the frame slot that holds it is recycled. It is discarded without a landing.
+3. It lands when an access or a change needs its bytes. The landing copies its bytes to guest memory.
+
+A superseded or dropped result never writes its own bytes to guest memory.
+
+A held result lands for these accesses and changes:
+
+- A guest CPU read of a guest range that the result covers, or a guest CPU write to such a range.
+- A draw whose source range the held buffer cannot serve on the GPU.
+- A change of the GPU address mapping. The held results in the changed GPU range land.
+- A change of the guest CPU mapping. The held results on the changed pages land, as the next paragraph describes.
+- A change of guest memory with no known range, such as a save state. All held results land.
+
+A sync wait and a fence signal land no held result.
+
+Before any result lands, each held result that was committed earlier and shares bytes with it lands first. This keeps the bytes in the order of their commit.
+
+A change of the guest CPU mapping lands only the held results that have a page in a changed or copied CPU range. Each caller of the change in `engine/src/nx/memory/mem.c` gives the CPU ranges that it changes, rounded out to 4 KiB pages. A map or an unmap gives its own range. An alias gives its source range and its destination range. A change that no range describes lands all held results. This covers the map and unmap of the alias pool, the map and unmap of code, and the restore of a save state. The save state itself gives no range either. While the alias pool is on, every CPU mapping change gives no range.
+
+### Counters of held results
+
+The `perf-xfb-hold:` line is written every 600 presents. It needs `SNX_ARCEUS_XFB_HOLD=1` and `SNX_ARCEUS_PERF_TIMES`. Its first field, `frames`, gives the number of presents in the window. The counts are per frame, with two decimal places, except the fields `held_len`, `max_ms` and `land_us`, which the list below describes. The fields are these:
+
+- `held`: the held results committed in the window, per frame.
+- `KB`: the bytes of those held results, per frame, in units of 1024 bytes.
+- `superseded` and `dropped`: the held results that ended in that way, per frame.
+- `landed_need`: the held results that landed because an access or a change needed their bytes, per frame.
+- `landed_order`: the held results that landed first to keep the bytes in order, per frame.
+- `draw`, `read`, `write`, `map_range`, `map_cpu`, `map_full`, `syncwait` and `signal`: one pair for each reason. The first number of the pair is the calls per frame, and the second is the held results that these calls landed per frame. A `draw`, `read` or `write` call counts when it finds a held result to land. `map_range` is a change of the GPU address mapping, `map_cpu` a change of the guest CPU mapping with CPU ranges, and `map_full` a change with no range. For `syncwait` and `signal`, the calls count while a held result exists.
+- `held_len`: the mean and the largest number of results in the list of held results.
+- `lookups`, `visited` and `long_walks`: the lookups in the held index, the held results that the lookups visit, and the lookups of a range of more than 64 pages. Such a lookup walks the whole list of held results, not the index.
+- `ms`: the time of the held landings, per frame, in milliseconds.
+- `max_ms`: the time of the longest single held landing in the window, in milliseconds.
+- `land_us`: the mean time of one held landing, in microseconds.
+
+The `perf-map-sites:` line also needs `SNX_ARCEUS_PERF_TIMES`. It lists each site of a change of the mapping that had at least one call in the window. For each such site, it gives three numbers for the whole window, not per frame: the calls, the held results that these calls landed, and the milliseconds that the renderer's begin hook of the change took after it took its lock, including the landings. The site names are `map`, `unmap`, `alias_begin`, `alias_end`, `alias_map`, `alias_unmap`, `map_pool`, `unmap_pool`, `heap_set`, `map_physical`, `unmap_physical`, `map_code`, `unmap_code`, `restore_begin`, `gpu` and `save`. The `gpu` site is a change of the GPU address mapping, and the `save` site is the save state. The other names are the callers in `mem.c`.
+
 ### Coverage, diagnostics and tests
 
 `tools/nvn_coverage.py` writes `docs/records/graphics/nvn-coverage.md`. It reads the `nvn:` and `nvn-used:` lines of a trace log, or the `sdk` module name table and `nvn-calls.md`, and the `native_procs` table. `--check` writes nothing and exits 1 when the file would change.
@@ -163,13 +207,14 @@ The eight `SNX_ARCEUS_PERF_*` switches of the FPS play set are on by default. Un
 | `SNX_ARCEUS_PERF_STORAGE` | 1 | The release queue walks translate the range they look for once. The only level is 1. |
 | `SNX_ARCEUS_PERF_INPLACE` | 4 | Reads bind pending results in place (1), a vertex stream is looked up at its exact length (2), a read skips the reuse barrier (3), and a writable composition skips `gfx_overlay` (4). Each level adds to those below, and the levels are 1 to 4. |
 
-These log and profile switches are off unless set:
+These log and profile switches, and the switch for held results, are off unless set:
 
 | Switch | What it does |
 | --- | --- |
 | `SNX_ARCEUS_PERF_TIMES` | `1` logs a `perf-times:` line every 600 presents; `2` also records every byte as it is written. |
 | `SNX_ARCEUS_PERF_PROBES` | Adds the `perf-p29:` and the other probe lines; it needs `SNX_ARCEUS_PERF_TIMES`. |
-| `SNX_ARCEUS_PERF_DRAW` | `1` adds a `perf-draw:` line to the same 600 present window as `SNX_ARCEUS_PERF_TIMES`. The switch has no effect without `SNX_ARCEUS_PERF_TIMES`. The line times six steps of one draw (`step_kept`, `step_frag`, `step_bufs`, `step_xfb`, `step_pipe` and `step_record`) and the whole draw (`step_draw`). It counts the packets and bytes of `rec_push` (`packets` and `packet_KB`), the hit and miss counts of the texture, view, sampler, prefetch and input caches (`tex`, `view`, `sampler`, `prefetch` and `input`), and the kept and drawn draws (`kept` and `drawn`). With the switch off, each new site tests one int. The value `2` keeps the `perf-draw:` line and adds two lines to the same window. The `perf-draw-sub:` line gives the 25 parts of one draw, between and inside the steps, in milliseconds per frame and microseconds per draw that entered the part. The `perf-write-sub:` line splits `write_changed`, which lands a shader result in guest memory, into `compare`, `rt`, `ptr`, `land` and `mark`. It gives these parts for the release thread (`release`) and for all other threads (`elsewhere`), with the count of results per frame, the results without a change (`same`) per frame and the size in `KB` per frame. The extra clock reads of the value `2` cost time in the code that they time, so a frame rate measured with it is lower. |
+| `SNX_ARCEUS_PERF_DRAW` | `1` adds a `perf-draw:` line to the same 600 present window as `SNX_ARCEUS_PERF_TIMES`. The switch has no effect without `SNX_ARCEUS_PERF_TIMES`. The line times six steps of one draw (`step_kept`, `step_frag`, `step_bufs`, `step_xfb`, `step_pipe` and `step_record`) and the whole draw (`step_draw`). It counts the packets and bytes of `rec_push` (`packets` and `packet_KB`), the hit and miss counts of the texture, view, sampler, prefetch and input caches (`tex`, `view`, `sampler`, `prefetch` and `input`), and the kept and drawn draws (`kept` and `drawn`). With the switch off, each new site tests one int. The value `2` keeps the `perf-draw:` line and adds two lines to the same window. The `perf-draw-sub:` line gives the 25 parts of one draw, between and inside the steps, in milliseconds per frame and microseconds per draw that entered the part. The `perf-write-sub:` line splits `write_changed`, which lands a shader result in guest memory, into `compare`, `rt`, `ptr`, `land` and `mark`. It gives these parts for the release thread (`release`) and for all other threads (`elsewhere`), with the count of results per frame, the results without a change (`same`) per frame and the size in `KB` per frame. The extra clock reads of the value `2` cost time in the code that they time, so a frame rate measured with it is lower. The value `3` keeps the lines of the value `2` and adds the `perf-write-touch:` line to the same window. Its landing touch reads one byte of each 64-byte line of three streams before the landing reads them: the result's own bytes (`res`), the bytes that the shader started from (`org`) and the current guest bytes (`cur`). The touch reads occur in the landing code, so the landing times of the value `3` include them. The line gives, for the results that land on the release thread (`release`) and for those that land on other threads (`elsewhere`), the touched results per frame, the touched results with no host pointer to their guest memory (`nodst`) per frame, and for each of the three streams, the time per frame in milliseconds and the time per touched result in microseconds. |
+| `SNX_ARCEUS_XFB_HOLD` | Off by default. Only the value `1` sets it. A transform feedback result stays in its Vulkan buffer on the GPU when its frame ends, instead of being copied to guest memory then. It stays until a newer result replaces it, its frame is recycled, or an access needs its bytes, as [Held transform feedback results](#held-transform-feedback-results) describes. Its limit is that a direct read of a held range by the guest CPU, with no access that the renderer sees first, can get old bytes. Its counts are in the `perf-xfb-hold:` line, which [Counters of held results](#counters-of-held-results) describes. |
 | `SNX_ARCEUS_FRAME_LOG` | Logs the interval between the game's present posts, every 600 presents. |
 | `SNX_ARCEUS_LATENCY_PROBE` | Logs a scripted press from the HID update to the presented frames. |
 | `SNX_ARCEUS_PROFILE` | `1` sets the `profiler` option. |
