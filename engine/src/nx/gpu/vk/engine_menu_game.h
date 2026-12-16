@@ -86,10 +86,15 @@ void EngineMenuGameBuildRows(void);
 void EngineMenuGameRunAction(const menu::MenuRow& row, menu::MenuAction action);
 void EngineMenuGamePane(const menu::MenuRow& row, menu::MenuPaneContent& content);
 void EngineMenuGameDrawDialogs(void);
+// Clears the open requests and the slot dialog state of the Game page.
+void EngineMenuGameResetDialogs(void);
 
 // The row list helpers of engine_menu.cpp that the page files call. Both stop at kMenuRowMax.
 void EngineMenuAddSettingRow(const ImguiSettingRow& setting, const char* group);
 void EngineMenuAddRow(const menu::MenuRow& row, const menu::MenuControl& control);
+
+// The facts of the "Game details" row and the About page's Game row: the static buffers of the page file.
+const menu::MenuPaneFact* EngineMenuGameDetailsFacts(int* count);
 #endif
 
 // The Game page's C surface. A C++ unit cannot include main.h, clock.h, pause.h or overlay.h, whose cpu.h is C only

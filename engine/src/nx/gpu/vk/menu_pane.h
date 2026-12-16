@@ -36,6 +36,10 @@ struct MenuPaneContent {
     const char* default_text = nullptr;
     const MenuPaneFact* facts = nullptr;
     int fact_count = 0;
+    ImTextureRef logo;                  // square 96, corner 24, above the title; no texture keeps no space
+    const float* frame_ms = nullptr;    // frame graph samples
+    int frame_count = 0;
+    float frame_target_ms = 0.0f;
     bool picture = false;
     ImTextureRef texture;
     ImVec2 uv0 = ImVec2(0.0f, 0.0f);

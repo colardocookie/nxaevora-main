@@ -23,6 +23,8 @@ constexpr float kPaneFollowGap = 24.0f;
 constexpr float kPaneValueGap = 16.0f;
 constexpr float kPanePictureCorner = 12.0f;
 constexpr float kPanePictureGap = 16.0f;
+constexpr float kPaneLogoSize = 96.0f;
+constexpr float kPaneLogoCorner = 24.0f;
 constexpr float kPaneEmptyIconSize = 48.0f;
 constexpr float kPaneButtonGap = 8.0f;
 constexpr float kPanePictureAspectW = 16.0f;
@@ -30,6 +32,7 @@ constexpr float kPanePictureAspectH = 9.0f;
 constexpr int kPaneButtonMax = 4;
 
 constexpr const char* kPaneChildId = "##pane";
+constexpr const char* kPaneGraphId = "##pane_frame_graph";
 constexpr const char* kButtonIds[kPaneButtonMax] = {"##pane_button_0", "##pane_button_1",
                                                     "##pane_button_2", "##pane_button_3"};
 constexpr const char* kRangeName = "Range";
@@ -223,6 +226,8 @@ MenuAction MenuPaneDraw(const MenuPaneContent& content, const ImRect& box) {
         const ImU32 divider_color = md3::FadeColor(md3::ToImU32(theme.scheme.outline_variant));
         const bool title = HasText(content.title);
         const bool help = HasText(content.help);
+        const bool logo = content.logo.GetTexID() != ImTextureID_Invalid;
+        const bool graph = content.frame_ms != nullptr && content.frame_count >= 1;
         const bool range = HasText(content.range_text);
         const bool default_text = HasText(content.default_text);
         const bool notice = HasText(content.notice);
@@ -244,6 +249,13 @@ MenuAction MenuPaneDraw(const MenuPaneContent& content, const ImRect& box) {
             }
             y += picture_h + kPanePictureGap * s;
         }
+        if (logo) {
+            const float logo_size = kPaneLogoSize * s;
+            const ImRect logo_box(ImVec2(base.x, y), ImVec2(base.x + logo_size, y + logo_size));
+            draw->AddImageRounded(content.logo, logo_box.Min, logo_box.Max, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
+                                  IM_COL32_WHITE, kPaneLogoCorner * s);
+            y += logo_size + kPaneTitleGap * s;
+        }
         if (title) {
             const float height = WrappedHeight(font, theme.title_large, content.title, inner_w);
             DrawWrapped(draw, font, content.title, ImVec2(base.x, y), theme.title_large, title_color, inner_w);
@@ -255,8 +267,14 @@ MenuAction MenuPaneDraw(const MenuPaneContent& content, const ImRect& box) {
             DrawWrapped(draw, font, content.help, ImVec2(base.x, y), theme.body_large, body_color, inner_w);
             y += height;
         }
+        float graph_y = y;
+        if (graph) {
+            if (title || help || logo || content.picture) y += kPaneTitleGap * s;
+            graph_y = y;
+            y += md3::kFrameGraphHeightPx * s;
+        }
         if (range || default_text || valid_facts > 0) {
-            if (title || help || content.picture) y += kPaneDividerGap * s;
+            if (title || help || logo || graph || content.picture) y += kPaneDividerGap * s;
             draw->AddRectFilled(ImVec2(base.x, y), ImVec2(base.x + inner_w, y + kPaneDividerHeight * s),
                                 divider_color);
             y += kPaneDividerHeight * s + kPaneDividerGap * s;
@@ -302,6 +320,12 @@ MenuAction MenuPaneDraw(const MenuPaneContent& content, const ImRect& box) {
         }
         const float total_h = fits ? inner_h : top_h + gap + bottom_h;
         ImGui::Dummy(ImVec2(inner_w, total_h));
+        // The graph is the last item here: ImGui stops when a child ends on a moved cursor with no item after it.
+        if (graph) {
+            ImGui::SetCursorScreenPos(ImVec2(base.x, graph_y));
+            md3::FrameTimeGraph(kPaneGraphId, content.frame_ms, content.frame_count, content.frame_target_ms,
+                                ImVec2(inner_w, md3::kFrameGraphHeightPx * s));
+        }
 
         const ImVec2 button_origin(base.x, base.y + bottom_y);
         ImGuiID ids[kPaneButtonMax] = {};

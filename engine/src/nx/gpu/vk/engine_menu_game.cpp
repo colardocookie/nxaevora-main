@@ -387,6 +387,19 @@ void AddSettingByKey(const char* key, const char* name, const char* help, const 
 
 } // namespace
 
+const menu::MenuPaneFact* EngineMenuGameDetailsFacts(int* count) {
+    const GameInfo& info = GameInfoNow();
+    EngineMenuGamePlayTime(EngineMenuGameElapsedNs(), g_play_time, sizeof g_play_time);
+    const char* values[ENGINE_MENU_GAME_ROW_COUNT] = {info.title,     info.version, info.title_id,
+                                                      info.content, g_play_time,  info.build};
+    for (int i = 0; i < ENGINE_MENU_GAME_ROW_COUNT; ++i) {
+        g_game_facts[i].name = EngineMenuGameRowLabel(i);
+        g_game_facts[i].value = values[i];
+    }
+    if (count != nullptr) *count = ENGINE_MENU_GAME_ROW_COUNT;
+    return g_game_facts;
+}
+
 void EngineMenuGameBuildRows(void) {
     bool session_first = true;
     AddSettingByKey(kInputModeKey, nullptr, nullptr, kSessionGroup, &session_first, false);
@@ -492,16 +505,9 @@ void EngineMenuGamePane(const menu::MenuRow& row, menu::MenuPaneContent& content
         return;
     }
     if (std::strcmp(row.key, kGameDetailsKey) == 0) {
-        const GameInfo& info = GameInfoNow();
-        EngineMenuGamePlayTime(EngineMenuGameElapsedNs(), g_play_time, sizeof g_play_time);
-        const char* values[ENGINE_MENU_GAME_ROW_COUNT] = {info.title,     info.version, info.title_id,
-                                                          info.content, g_play_time,  info.build};
-        for (int i = 0; i < ENGINE_MENU_GAME_ROW_COUNT; ++i) {
-            g_game_facts[i].name = EngineMenuGameRowLabel(i);
-            g_game_facts[i].value = values[i];
-        }
-        content.facts = g_game_facts;
-        content.fact_count = ENGINE_MENU_GAME_ROW_COUNT;
+        int count = 0;
+        content.facts = EngineMenuGameDetailsFacts(&count);
+        content.fact_count = count;
         content.note = nullptr;
         return;
     }
@@ -528,6 +534,14 @@ void EngineMenuGamePane(const menu::MenuRow& row, menu::MenuPaneContent& content
         content.note = kLoadUnsupportedNote;
     else
         content.note = kHotkeyHint;
+}
+
+// Clears the dialog that the page asked for and the open request.
+void EngineMenuGameResetDialogs(void) {
+    g_slot_dialog = SlotDialog::None;
+    g_dialog_slot = -1;
+    g_dialog_open_request = false;
+    g_exit_open_request = false;
 }
 
 void EngineMenuGameDrawDialogs(void) {

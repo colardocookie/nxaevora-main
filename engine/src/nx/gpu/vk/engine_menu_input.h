@@ -105,6 +105,8 @@ menu::MenuChoices EngineMenuControllersChoices(const menu::MenuRow& row);
 void EngineMenuControllersChoice(const menu::MenuRow& row, int index);
 void EngineMenuControllersInt(const menu::MenuRow& row, int value);
 void EngineMenuControllersDrawDialogs();
+// Clears the open request and the player of the Controllers page dialog.
+void EngineMenuControllersResetDialogs();
 
 // Helpers of engine_menu.cpp for the page files: the model rows of a settings
 // page appended to the list in group, and the pane note of a model row.

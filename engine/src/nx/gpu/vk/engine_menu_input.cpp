@@ -727,6 +727,12 @@ void EngineMenuControllersPane(const menu::MenuRow& row, menu::MenuPaneContent& 
 
 void EngineMenuControllersDrawDialogs() { DrawUseAllDialog(); }
 
+// Clears the open request and the player of the All-map dialog.
+void EngineMenuControllersResetDialogs() {
+    g_use_all_requested = false;
+    g_use_all_player = 0;
+}
+
 bool EngineMenuCaptureActive() { return g_capture.row != kEngineMenuCaptureNone; }
 
 void EngineMenuCaptureCancel() { CaptureStop(); }

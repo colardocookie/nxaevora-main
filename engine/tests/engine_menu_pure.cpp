@@ -297,6 +297,30 @@ void CheckDebugPage() {
     Check(stats != nullptr && std::strcmp(stats->label, "Performance overlay") == 0, "the stats label");
 }
 
+void CheckDebugValues() {
+    char out[64];
+    EngineMenuDebugFrameValue(30.0f, out, sizeof out);
+    Check(std::strcmp(out, "30.0 FPS") == 0, "the frame value of 30.0");
+    EngineMenuDebugFrameValue(59.94f, out, sizeof out);
+    Check(std::strcmp(out, "59.9 FPS") == 0, "the frame value of 59.94");
+    EngineMenuDebugFrameValue(-1.0f, out, sizeof out);
+    Check(std::strcmp(out, "\xE2\x80\x94") == 0, "an unknown frame value is the em dash");
+
+    EngineMenuDebugHardwareValue(41, out, sizeof out);
+    Check(std::strcmp(out, "GPU 41%") == 0, "the hardware value of 41");
+    EngineMenuDebugHardwareValue(0, out, sizeof out);
+    Check(std::strcmp(out, "GPU 0%") == 0, "the hardware value of 0");
+    EngineMenuDebugHardwareValue(-1, out, sizeof out);
+    Check(std::strcmp(out, "GPU \xE2\x80\x94") == 0, "an unknown hardware value is GPU and the em dash");
+
+    EngineMenuDebugSizeValue(2560, 1440, out, sizeof out);
+    Check(std::strcmp(out, "2560 x 1440") == 0, "the size value of 2560 and 1440");
+    EngineMenuDebugSizeValue(0, 1440, out, sizeof out);
+    Check(std::strcmp(out, "\xE2\x80\x94") == 0, "a width below 1 is the em dash");
+    EngineMenuDebugSizeValue(2560, 0, out, sizeof out);
+    Check(std::strcmp(out, "\xE2\x80\x94") == 0, "a height below 1 is the em dash");
+}
+
 // The Game page's pure text rules (src/nx/gpu/vk/engine_menu_game.cpp): the play time as H:MM:SS with no limit on the
 // hours, the title ID as 16 upper-case hex digits, and its six row labels in the page's order.
 void CheckGamePage() {
@@ -548,6 +572,12 @@ void CheckOnScreenControls() {
 
     Check(!EngineMenuControlsAllShown(nullptr), "a null list is not all on");
     EngineMenuControlsSetAll(nullptr, true);
+
+    Check(EngineMenuOnScreenControlsTakesAction("controls_l_shown"), "a shown switch row takes its action");
+    Check(EngineMenuOnScreenControlsTakesAction("controls_y_shown"), "the last shown switch row takes its action");
+    Check(!EngineMenuOnScreenControlsTakesAction("controls_snap"), "the controls_snap row takes no shown action");
+    Check(!EngineMenuOnScreenControlsTakesAction("controls-all"), "the All row takes no shown action");
+    Check(!EngineMenuOnScreenControlsTakesAction(nullptr), "a null key takes no shown action");
 }
 
 // The Controllers page's pure rules (src/nx/gpu/vk/engine_menu_input.cpp): the player selector's items, the swap and
@@ -744,6 +774,7 @@ int main() {
     CheckPadRows();
     CheckPadClearLookup();
     CheckDebugPage();
+    CheckDebugValues();
     CheckGamePage();
     CheckSaveStates();
     CheckGameSlotRows();

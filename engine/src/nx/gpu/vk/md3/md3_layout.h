@@ -1,39 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
-// The pure layout and field edit rules of the engine menu. No ImGui, so the
-// layout test links this file alone.
+// The pure page scroll, field edit and fade rules of the engine menu. No ImGui, so the layout test links this file
+// alone.
 
 #pragma once
 
 #include <stddef.h>
 
 namespace md3 {
-
-// Decision 2 of the display layout brief: the width that a row's label and
-// supporting text may use. Each size is in pixels at the current theme scale.
-struct TextColumnInput {
-    float row_width;
-    float row_padding; // on each side
-    float icon_slot;   // leading restart icon slot, 0 when there is none
-    float right_width; // the right part
-    float gap;         // between the text and the right part
-};
-
-// The row width minus the two row paddings, the icon slot, the right part and
-// the gap, never below 0. A negative or not finite size counts as 0.
-float TextColumnWidth(const TextColumnInput& in);
-
-// Decision 1: the row height from the measured text block.
-struct RowHeightInput {
-    float text_height;      // label + gap + wrapped supporting text
-    float vertical_padding; // above and below the text
-    float min_height;       // the one-line or two-line row metric
-    float right_height;     // the right part
-};
-
-// The larger of min_height, right_height and the text block with its two
-// paddings. A negative or not finite size counts as 0.
-float SettingsRowHeight(const RowHeightInput& in);
 
 // Decision 5: the page scroll that shows the row of the focused nav item.
 struct PageScrollInput {
@@ -140,6 +114,10 @@ struct ProgressSpan {
     float end;
 };
 ProgressSpan IndeterminateSpan(float seconds);
+
+// True when the sample is above target_ms * factor. A target of 0 or less, a
+// factor of 0 or less, or a sample at the limit is not a spike.
+bool IsFrameTimeSpike(float sample, float target_ms, float factor);
 
 // The prepare screen's fade: 1 at the start, 0 at and after kPrepareFadeMs.
 // With reduce motion on, 0 at once.

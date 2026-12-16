@@ -16,7 +16,7 @@ static instance made from `Roboto-Variable.ttf`.
 | `Roboto-OFL.txt` | License of Roboto | same commit as the font | `061402327a96aadb0bfb694a960ed289ecd38d383e396243831ab81feb109c41` |
 | `NotoSansJP-OFL.txt` | License of Noto Sans JP | `Sans/LICENSE`, same commit as the font | `6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2` |
 | `MaterialSymbols-LICENSE.txt` | License of Material Symbols (Apache License 2.0) | `LICENSE`, same commit as the icon font | `58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd` |
-| `MaterialSymbolsRounded-Subset.ttf` | Material Symbols Rounded, the static instance FILL 0, GRAD 0, opsz 24, wght 400, with the 31 icons of the engine menu | `variablefont/MaterialSymbolsRounded[FILL,GRAD,opsz,wght].ttf` in `google/material-design-icons` at commit `10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7` | `7e4b153a0d892338b60825d06e92f2761fabe0a61bdb0f051d7f41a020365640` |
+| `MaterialSymbolsRounded-Subset.ttf` | Material Symbols Rounded, the static instance FILL 0, GRAD 0, opsz 24, wght 400, with the 32 icons of the engine menu | `variablefont/MaterialSymbolsRounded[FILL,GRAD,opsz,wght].ttf` in `google/material-design-icons` at commit `10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7` | `4faaec06d2736a5bcdba833f5997ae2cb037998fbefa3fcf589bc910767d080a` |
 
 Roboto is a variable font. The text renderer of Dear ImGui (stb_truetype) draws its default instance, which is the
 Regular weight. `Roboto-Medium.ttf` is the static instance of `Roboto-Variable.ttf` at `wght` 500 and `wdth` 100. Make
@@ -28,7 +28,7 @@ Material Symbols Rounded is the icon font of the engine menu (`docs/dev/engine/e
 `MaterialSymbols-LICENSE.txt`. Make `MaterialSymbolsRounded-Subset.ttf` again
 with `python tools/subset_icon_font.py assets/fonts/MaterialSymbolsRounded-Subset.ttf --cache <folder>`: the tool
 downloads the pinned commit, fixes the axes to FILL 0, GRAD 0, opsz 24 and wght 400, and keeps only the code points
-of the 31 icons of the menu.
+of the 32 icons of the menu.
 
 The runtime reads each font from its file in `<data folder>/fonts/`, the folder beside the program that holds the
 game's files, when that file is there. When a file is not there, the runtime uses the copy that is compiled into the

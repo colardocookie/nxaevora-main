@@ -51,6 +51,7 @@ ICONS = {
     "kArrowDropDown": 0xE5C5,     # arrow_drop_down
     "kArrowDropUp": 0xE5C7,       # arrow_drop_up
     "kExpandMore": 0xE5CF,        # expand_more
+    "kExpandLess": 0xE5CE,        # expand_less
     "kVisibility": 0xE8F4,        # visibility
     "kVisibilityOff": 0xE8F5,     # visibility_off
     "kBackspace": 0xE14A,         # backspace
