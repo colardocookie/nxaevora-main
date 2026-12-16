@@ -28,6 +28,7 @@
 #define MAX_SECTIONS 32
 #define MAX_INCLUDES 16
 #define DEF_IFS      4 /* a setting's default-if lines */
+#define MAX_CHOICES  64 /* a setting's choice lines */
 #define LEVELS       "0123sz"
 
 enum { T_INT, T_FLOAT, T_TEXT };
@@ -36,9 +37,17 @@ enum { S_RUNTIME, S_LAUNCHER, S_RECOMPILE, S_LLVM };
 enum { L_NONE, L_PASS, L_BUILDER, L_MACHINE };
 
 typedef struct {
+    char *value, *text; /* the saved value and the engine menu's text of a choice */
+    int line;
+} Choice;
+
+typedef struct {
     char *name, *member, *key, *label, *help, *words, *group, *set, *lo, *hi, *def;
     char *def_if[DEF_IFS], *def_if_value[DEF_IFS]; /* default-if's, the first that holds taken */
     int def_ifs;
+    char* menu; /* the engine menu's short text, NULL for none */
+    Choice choices[MAX_CHOICES];
+    int nchoices, menu_line;
     int type, size, once, startup, in_game, recompile, step, shift, list, repeat, block, table, line;
     /* LLVM's: its kind, its ID (a pass's name, a setter's suffix), the pipelines' levels a pass is in (bit per LEVELS
        character), the setter's argument type (LLVMBool, int or unsigned) */
@@ -380,10 +389,64 @@ static void add_help(char** help, const char* text) {
     *help = joined;
 }
 
+/* an integer bound expression (digits, INT_MIN, INT_MAX, joined by + or -): 0 for another expression */
+static int bound_value(const char* text, long long* out) {
+    const char* p = text;
+    long long total = 0;
+    int have = 0;
+    if (!p || !*p) return 0;
+    for (;;) {
+        int sign = 1;
+        long long term;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '+' || *p == '-') {
+            if (*p == '-') sign = -1;
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+        }
+        if (!strncmp(p, "INT_MAX", 7) && !isalnum((unsigned char)p[7]) && p[7] != '_') {
+            term = 2147483647LL;
+            p += 7;
+        } else if (!strncmp(p, "INT_MIN", 7) && !isalnum((unsigned char)p[7]) && p[7] != '_') {
+            term = -2147483648LL;
+            p += 7;
+        } else {
+            char* end;
+            term = strtoll(p, &end, 10);
+            if (end == p) return 0;
+            p = end;
+        }
+        total += sign * term;
+        have = 1;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        if (*p != '+' && *p != '-') return 0;
+    }
+    if (!have) return 0;
+    *out = total;
+    return 1;
+}
+
+/* whether value is the value before '=' of one of a text setting's words */
+static int word_has_value(const char* words, const char* value) {
+    const char* p = words;
+    size_t n = strlen(value);
+    while (p && *p) {
+        const char* end = strchr(p, '|');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        const char* eq = memchr(p, '=', len);
+        size_t vlen = eq ? (size_t)(eq - p) : len;
+        if (vlen == n && !memcmp(p, value, n)) return 1;
+        if (!end) break;
+        p = end + 1;
+    }
+    return 0;
+}
+
 static void read_spec(const char* path) {
     char* text = read_file(path, 1);
     char *line, *next, *rest, *word;
-    int number = 0, table = -1, repeat = 0, in_repeat = 0, blocks = 0, i;
+    int number = 0, table = -1, repeat = 0, in_repeat = 0, blocks = 0, i, k;
     Setting* s = NULL;
     Override* o = NULL;
     for (line = text; line && *line; line = next) {
@@ -451,6 +514,9 @@ static void read_spec(const char* path) {
             s->list = -1;
             s->type = -1;
             s->line = number;
+            s->menu = NULL;
+            s->nchoices = 0;
+            s->menu_line = 0;
             o = NULL;
         } else if (o) {
             if (!strcmp(word, "name"))
@@ -511,6 +577,23 @@ static void read_spec(const char* path) {
             if (s->repeat) fail(number, "each inside a repeat");
         } else if (!strcmp(word, "help")) {
             add_help(&s->help, rest);
+        } else if (!strcmp(word, "menu")) {
+            if (s->menu) fail(number, "%s has a second menu line", s->name);
+            if (!*rest) fail(number, "%s has an empty menu text", s->name);
+            s->menu = dup(rest);
+            s->menu_line = number;
+        } else if (!strcmp(word, "choice")) {
+            char* value = split(rest, &rest);
+            Choice* c;
+            if (!*value || !*rest) fail(number, "%s has a choice without a value or text", s->name);
+            if (s->nchoices == MAX_CHOICES) fail(number, "%s has too many choice lines", s->name);
+            for (k = 0; k < s->nchoices; k++)
+                if (!strcmp(s->choices[k].value, value))
+                    fail(number, "%s has a second choice for %s", s->name, value);
+            c = &s->choices[s->nchoices++];
+            c->value = dup(value);
+            c->text = dup(rest);
+            c->line = number;
         } else
             fail(number, "unknown line %s", word);
     }
@@ -526,6 +609,35 @@ static void read_spec(const char* path) {
         if (s->list >= 0 && !strstr(s->key, "<ID>")) fail(s->line, "an each setting's key has <ID>");
         if (s->recompile && (tables[s->table].scope != S_RUNTIME || s->repeat || s->list >= 0 || s->def_ifs || s->set))
             fail(s->line, "%s: recompile takes a game's setting of one value, without default-if or set", s->name);
+        if (s->menu || s->nchoices) {
+            int at = s->menu ? s->menu_line : s->choices[0].line;
+            if (s->repeat)
+                fail(at, "%s: a menu or choice line is not allowed in a repeat", s->name);
+            if (tables[s->table].scope == S_LLVM)
+                fail(at, "%s: a menu or choice line is not allowed in an llvm table", s->name);
+            if (tables[s->table].scope != S_RUNTIME)
+                fail(at, "%s: a menu or choice line is allowed only in a runtime table", s->name);
+        }
+        for (k = 0; k < s->nchoices; k++) {
+            const Choice* c = &s->choices[k];
+            long long value, lo, hi;
+            char* end = NULL;
+            if (!s->words) fail(c->line, "%s: a choice is for a setting with words", s->name);
+            if (s->type == T_INT) {
+                value = strtoll(c->value, &end, 10);
+                if (end == c->value || *end != '\0')
+                    fail(c->line, "%s: choice %s is not an integer", s->name, c->value);
+                if (bound_value(s->lo, &lo) && value < lo)
+                    fail(c->line, "%s: choice %s is outside %s to %s", s->name, c->value, s->lo, s->hi);
+                if (bound_value(s->hi, &hi) && value > hi)
+                    fail(c->line, "%s: choice %s is outside %s to %s", s->name, c->value, s->lo, s->hi);
+            } else if (s->type == T_TEXT) {
+                if (!word_has_value(s->words, c->value))
+                    fail(c->line, "%s: choice %s is not in its words", s->name, c->value);
+            } else {
+                fail(c->line, "%s: a choice is for an int or a text", s->name);
+            }
+        }
     }
 }
 
@@ -1057,6 +1169,61 @@ static void write_tables(const char* dir, int runtime) {
     flush(dir, "settings_launch.c");
 }
 
+/* the engine menu's short texts: g_ini_menu_texts with an entry for each setting that has a menu or choice line,
+   and the choices of its dropdown; an each setting gives each instance its own key and the same texts */
+static void write_menu(const char* dir) {
+    int i, k, n = 0;
+    header();
+    outs("#include \"nx/runtime/ini.h\"\n\n");
+    for (i = 0; i < nsettings; i++) {
+        const Setting* s = &settings[i];
+        if (!s->nchoices) continue;
+        out("static const IniMenuChoice g_menu_choices_%d[] = {\n", i);
+        for (k = 0; k < s->nchoices; k++) {
+            outs("    {");
+            out_string(s->choices[k].value);
+            outs(", ");
+            out_string(s->choices[k].text);
+            outs(k + 1 < s->nchoices ? "},\n" : "}\n");
+        }
+        outs("};\n");
+    }
+    outs("const IniMenuText g_ini_menu_texts[] = {\n");
+    for (i = 0; i < nsettings; i++) {
+        const Setting* s = &settings[i];
+        if (!s->menu && !s->nchoices) continue;
+        if (s->list >= 0) {
+            const List* l = &lists[s->list];
+            for (k = 0; k < l->n; k++) {
+                char* key = key_of(s, "<ID>", l->id[k]);
+                outs("    {");
+                out_string(key);
+                outs(", ");
+                out_string(s->menu);
+                outs(", ");
+                if (s->nchoices) out("g_menu_choices_%d, %d", i, s->nchoices);
+                else outs("NULL, 0");
+                outs("},\n");
+                free(key);
+                n++;
+            }
+        } else {
+            outs("    {");
+            out_string(s->key);
+            outs(", ");
+            out_string(s->menu);
+            outs(", ");
+            if (s->nchoices) out("g_menu_choices_%d, %d", i, s->nchoices);
+            else outs("NULL, 0");
+            outs("},\n");
+            n++;
+        }
+    }
+    outs("    {NULL, NULL, NULL, 0}\n};\n");
+    out("const int g_ini_menu_texts_count = %d;\n", n);
+    flush(dir, "settings_menu.c");
+}
+
 static void write_llvm(const char* dir) {
     int i, l, n = 0;
     header();
@@ -1127,6 +1294,7 @@ int main(int argc, char** argv) {
     write_c(dir);
     write_tables(dir, 1);
     write_tables(dir, 0);
+    write_menu(dir);
     write_llvm(dir);
     return 0;
 }

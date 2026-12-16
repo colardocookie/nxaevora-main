@@ -776,6 +776,17 @@ const char* PaneNoteText(menu::MenuPaneNote note, bool dlss_missing) {
     return nullptr;
 }
 
+void BuildPaneChoices(const ImguiSettingRow& setting, menu::MenuPaneContent& content);
+
+// The range of a setting whose shown number has a unit or an offset, such as 50% to 150% for the saved 0 to 100.
+void BuildWordRange(const ImguiSettingRow& setting, int lo, int hi) {
+    char low[kMenuValueMax];
+    char high[kMenuValueMax];
+    imgui_settings_word(setting.key, lo, low, sizeof low);
+    imgui_settings_word(setting.key, hi, high, sizeof high);
+    std::snprintf(g_pane_range, sizeof g_pane_range, "%s to %s", low, high);
+}
+
 // Fills the pane content of row; the strings point at the row data or the frame buffers above.
 void BuildPaneContent(const MenuRow& row, const MenuControl& control, menu::MenuPaneContent& content) {
     content = menu::MenuPaneContent{};
@@ -785,9 +796,12 @@ void BuildPaneContent(const MenuRow& row, const MenuControl& control, menu::Menu
     if (setting != nullptr) {
         content.help = setting->help;
         content.notice = UpscalerMissingNotice(*setting, g_pane_notice, sizeof g_pane_notice);
+        if (row.kind == menu::MenuRowKind::kDropdown) BuildPaneChoices(*setting, content);
         if (row.kind == menu::MenuRowKind::kSlider || row.kind == menu::MenuRowKind::kNumber) {
             if (row.kind == menu::MenuRowKind::kSlider && control.is_float)
                 std::snprintf(g_pane_range, sizeof g_pane_range, "%.2f to %.2f", control.flo, control.fhi);
+            else if (row.kind == menu::MenuRowKind::kSlider && setting->words != nullptr && setting->words[0] == '#')
+                BuildWordRange(*setting, control.lo, control.hi);
             else
                 std::snprintf(g_pane_range, sizeof g_pane_range, "%d to %d", control.lo, control.hi);
             content.range_text = g_pane_range;
@@ -850,6 +864,7 @@ void BuildIntWordsChoices(const ImguiSettingRow& row, RowChoices& out) {
     int index = 0;
     for (int i = 0; i < count; ++i) {
         const int value = lo + i * step;
+        std::snprintf(out.values[i], kMenuValueMax, "%d", value);
         imgui_settings_word(row.key, value, out.labels[i], kMenuValueMax);
         out.items[i] = out.labels[i];
         if (value == row.ivalue) index = i;
@@ -972,6 +987,11 @@ const char* const kReduceMotionLabel = "Reduce motion";
 const char* const kCustomFpsLabel = "Custom FPS limit";
 const char* const kCustomValueLabel = "Custom value";
 
+// The pane's choice list of a dropdown: built by BuildChoices and live until the end of the frame.
+constexpr int kPaneChoiceMax = kMenuComboMax;
+RowChoices g_pane_choices;
+menu::MenuPaneChoice g_pane_choice_list[kPaneChoiceMax];
+
 // The static storage of the lists of the five pages.
 MenuRow g_menu_rows[kMenuRowMax];
 MenuControl g_menu_controls[kMenuRowMax];
@@ -983,6 +1003,27 @@ char g_menu_values[kMenuRowMax][md3::kTextFieldMax];
 char g_menu_keys[kMenuRowMax][kMenuKeyMax];
 RowChoices g_dropdown_choices;
 int g_menu_count = 0;
+
+// The pane's choice list of a dropdown whose setting has choice texts, in the dropdown's order and with the same
+// labels, saved values and active choice; no list for a dropdown that has none.
+void BuildPaneChoices(const ImguiSettingRow& setting, menu::MenuPaneContent& content) {
+    if (setting.key == nullptr) return;
+    BuildChoices(setting, g_pane_choices);
+    if (g_pane_choices.count <= 0 || g_pane_choices.count > kPaneChoiceMax) return;
+    int texts = 0;
+    for (int i = 0; i < g_pane_choices.count; ++i) {
+        const char* value = g_pane_choices.values[i];
+        menu::MenuPaneChoice& out = g_pane_choice_list[i];
+        out = {};
+        out.label = g_pane_choices.items[i];
+        out.text = value[0] != '\0' ? imgui_settings_choice_text(setting.key, value) : nullptr;
+        out.active = i == g_pane_choices.index;
+        if (out.text != nullptr) ++texts;
+    }
+    if (texts == 0) return;
+    content.choices = g_pane_choice_list;
+    content.choice_count = g_pane_choices.count;
+}
 
 void BuildSettingMenuItem(int slot, const ImguiSettingRow& setting, bool custom, const char* group) {
     MenuRow row{};
@@ -1065,7 +1106,10 @@ void BuildSettingMenuItem(int slot, const ImguiSettingRow& setting, bool custom,
             control.lo = static_cast<int>(setting.lo);
             control.hi = static_cast<int>(setting.hi);
             control.step = setting.step > 0 ? setting.step : 1;
-            std::snprintf(g_menu_values[slot], sizeof g_menu_values[slot], "%d", control.ivalue);
+            if (setting.words != nullptr)
+                imgui_settings_word(setting.key, control.ivalue, g_menu_values[slot], sizeof g_menu_values[slot]);
+            else
+                std::snprintf(g_menu_values[slot], sizeof g_menu_values[slot], "%d", control.ivalue);
         }
         row.value = g_menu_values[slot];
         break;

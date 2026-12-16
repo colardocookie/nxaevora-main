@@ -40,6 +40,9 @@
 #     set FUNCTION        called after each read (ini.h's set), declared by settings.h
 #     each LIST           one setting for each instance of LIST, in its order: the member an array
 #     help TEXT           its help, a line each
+#     menu TEXT           the engine menu's short text, one line (a runtime table, not a repeat)
+#     choice VALUE TEXT   the engine menu's text of one choice, one per saved value (an int's, or a text's before
+#                         = in its words); a setting with choices has words
 #   section NAME: TABLE[/PAGE], ...   [backend] [launcher]
 #                         an .ini section (a launcher one: its Settings' group) and its tables, a page's after /.
 #                         backend: applied under the controls' lock (backend_ini), not by options.c
@@ -101,6 +104,7 @@ setting Save state slots
     key state_slots
     int 1 32
     default 10
+    menu How many slots this page lists and F9 steps through.
     help The save state slots the Game page's Save states card lists and F9 steps through. A state is the whole game
     help at one moment, kept in states/ in the game's folder. The game's own save files are never part of one
 setting Save state backup
@@ -108,12 +112,17 @@ setting Save state backup
     int 0 1
     default 1
     words Off|On
+    menu Saves the game to the Auto slot before a state is loaded, so a load can be undone.
     help 1 = the game is saved to the auto slot before each save state is loaded over it, so a load can be undone
 setting Input mode
     key input_mode
     int 0 2
     default 0
     words Auto|Keyboard and mouse|Controller
+    menu Which input the game and the menu take.
+    choice 0 Controller when one is connected
+    choice 1 The keyboard and the mouse
+    choice 2 A connected controller
     help Which input the game and the menu take. Auto picks Controller when a controller is connected.
 
 table g_display_ini
@@ -123,6 +132,7 @@ setting Fullscreen
     default 0
     startup
     words Off|On
+    menu Starts in fullscreen. F11 or Alt+Enter switches while the game runs.
     help 1 = starts fullscreen, except in timed test runs. -f or --fullscreen=0 sets it for one run, and F11 or
     help Alt+Enter switches while the game runs without changing it
 setting Language
@@ -132,6 +142,7 @@ setting Language
     startup
     set options_language_set
     words Japanese|English (US)|French|German|Italian|Spanish|Chinese|Korean|Dutch|Portuguese|Russian|Taiwanese|English (UK)|French (Canada)|Spanish (Latin America)|Chinese (simplified)|Chinese (traditional)|Portuguese (Brazil)
+    menu The game's language.
     help The game's language: 0 Japanese, 1 English (US), 2 French, 3 German, 4 Italian, 5 Spanish, 6 Chinese, 7 Korean,
     help 8 Dutch, 9 Portuguese, 10 Russian, 11 Taiwanese, 12 English (UK), 13 French (Canada), 14 Spanish (Latin
     help America), 15 Chinese (simplified), 16 Chinese (traditional), 17 Portuguese (Brazil)
@@ -140,6 +151,7 @@ setting Showcase
     int 0 1
     default 0
     words Off|On
+    menu Shows player 1's buttons and sticks over the game. F6 turns it on and off.
     help 1 = player 1's buttons and sticks, as the game gets them, drawn in a corner of the window for a video. F6
     help turns it on and off
     help The performance overlay, the input display and the debug line draw only with imgui at 1
@@ -149,6 +161,7 @@ setting Showcase corner
     default br
     set vpad_showcase_corner_set
     words tl=Top left|tr=Top right|bl=Bottom left|br=Bottom right
+    menu Where the input display is.
     help The corner the input display draws in: tl top left, tr top right, bl bottom left, br bottom right. In the
     help performance overlay's corner it goes above or below it
 setting Stats
@@ -156,6 +169,10 @@ setting Stats
     int 0 3
     default 0
     words Off|Minimal|Standard|Detailed
+    menu Shows performance over the game. F12 steps through the levels.
+    choice 1 Frame rate and frame time
+    choice 2 Also load, memory and a graph
+    choice 3 Also frame costs and display settings
     help The performance overlay's level: 0 off, 1 the frames a second and the last frame's time, 2 also the load, the
     help memory and a graph of the last 120 frames, 3 also the frame costs and the display settings. F12 or the game's
     help menu steps it
@@ -166,6 +183,7 @@ setting Stats corner
     default tl
     set stats_corner_set
     words tl=Top left|tr=Top right|bl=Bottom left|br=Bottom right
+    menu Where the performance overlay is.
     help The corner the performance overlay draws in: tl top left, tr top right, bl bottom left, br bottom right. In
     help the input display's corner it goes above or below it, and a top corner overlay moves down under the HUD
 
@@ -175,24 +193,28 @@ setting Saturation
     group Colour grading
     float 0.0 2.0
     default 1.2
+    menu How strong the colours are. 0 is no colour and 1 is the game's own.
     help How strong the colours are: 0 no colour, 1 the game's own, 2 the strongest. The default is 1.2. It covers the whole picture, after the game's own colour grade.
 setting Contrast
     key grade_contrast
     group Colour grading
     float 0.5 1.5
     default 1.25
+    menu How far apart the light and dark parts are. 1 is the game's own.
     help How far apart the light and the dark parts are: 0.5 flat, 1 the game's own, 1.5 the strongest. The default is 1.25. It covers the whole picture, after the game's own colour grade.
 setting Brightness
     key grade_brightness
     group Colour grading
     float 0.5 2.0
     default 0.9
+    menu How bright the picture is. 1 is the game's own.
     help How bright the picture is: 0.5 darker, 1 the game's own, 2 brighter. The default is 0.9. It covers the whole picture, after the game's own colour grade.
 setting Color temperature
     key grade_temperature
     group Colour grading
     float -1.0 1.0
     default 0.3
+    menu Lower is cooler and higher is warmer. 0 is the game's own.
     help The colour balance: -1 cooler with more blue, 0 the game's own, 1 warmer with more red. The default is 0.3. It covers the whole picture, after the game's own colour grade.
 setting Ambient occlusion
     key ambient_occlusion
@@ -200,6 +222,7 @@ setting Ambient occlusion
     int 0 1
     default 0
     words Off|XeGTAO
+    menu Darkens corners, creases and places where two surfaces meet.
     help XeGTAO darkens the corners, the creases and the places where two surfaces meet, before the effects, the
     help water and the menus are drawn. It reads the scene depth and adds one pass.
 setting AO quality
@@ -208,6 +231,7 @@ setting AO quality
     int 0 3
     default 2
     words Low|Medium|High|Ultra
+    menu How many rays each pixel takes. Low is the fastest and Ultra the most exact.
     help How many rays each pixel takes. Low is the fastest and Ultra the most exact. A blur that stops at depth
     help edges removes most of the noise of the lower levels.
 setting AO resolution
@@ -216,6 +240,7 @@ setting AO resolution
     int 0 1
     default 0
     words Full|Half
+    menu Half is faster, but less exact at thin objects such as grass.
     help The size of the AO image. Half costs about a quarter of the work and is faster, but it is less exact at
     help thin objects such as grass.
 setting AO strength
@@ -223,12 +248,14 @@ setting AO strength
     group Ambient occlusion
     float 0.0 1.0
     default 0.40
+    menu How dark the occlusion is.
     help How dark the occlusion is. 0 = no AO, 1 = the full amount that XeGTAO gives.
 setting AO radius
     key ao_radius
     group Ambient occlusion
     float 0.1 10.0
     default 5.0
+    menu How far the occlusion reaches. Larger values darken more of the open space.
     help The distance, in the game's world units, over which the occlusion reaches. Larger values darken more of
     help the open space.
 setting AO debug view
@@ -237,6 +264,7 @@ setting AO debug view
     int 0 1
     default 0
     words Off|AO mask
+    menu Shows the occlusion in grey in place of the scene.
     help AO mask shows the AO value as grey in place of the scene (white = no occlusion), the effects, the water and
     help the menus are still drawn over it, and the strength still applies.
 setting Foliage light
@@ -245,6 +273,7 @@ setting Foliage light
     int 0 1
     default 0
     words Off|On
+    menu Adds a small back light to thin leaves and grass when the sun is behind them.
     help Adds a small back light to thin leaves and grass when the sun is behind them, before the effects, the water
     help and the menus are drawn. It reads the scene colour inputs and adds one fullscreen pass.
 setting Foliage light strength
@@ -252,6 +281,7 @@ setting Foliage light strength
     group Subsurface scattering
     float 0.0 2.0
     default 0.80
+    menu How strong the back light is.
     help How strong the back light is. 0 = no light, 2 = the strongest.
 setting Foliage debug view
     key foliage_debug_view
@@ -259,6 +289,11 @@ setting Foliage debug view
     int 0 4
     default 0
     words Off|Mask|Back light|Shadow|Light
+    menu Shows one part of the foliage light in grey, for testing.
+    choice 1 The pixels that are leaves or grass
+    choice 2 The light that comes through
+    choice 3 Where the sun reaches
+    choice 4 The final light
     help Shows a grey value in place of the scene colour: Mask marks a leaf or grass pixel, Back light shows the
     help view lobe and the transmission, Shadow shows the sun visibility that the lit shader reads, and Light shows
     help the final light. The effects, the water and the menus are still drawn over it.
@@ -268,6 +303,7 @@ setting Volumetric fog
     int 0 1
     default 0
     words Off|On
+    menu Replaces the game's fog on the ground with fog that has depth.
     help On replaces the game's fog on the lit ground with the fog volume. With the debug view Off the new fog is
     help drawn. Replica rebuilds the game fog, Flat colour writes the fog colour, Density shows the volume as grey
     help and Fog only shows the fog over black. The effects, the water and the menus keep the game's fog because they
@@ -278,6 +314,12 @@ setting Volumetric fog debug view
     int 0 4
     default 0
     words Off|Replica|Flat colour|Density|Fog only
+    menu Shows one part of the fog, for testing.
+    choice 0 The new fog
+    choice 1 The game's fog, rebuilt
+    choice 2 The fog colour alone
+    choice 3 The fog volume in grey
+    choice 4 The fog over black
     help Off draws the new fog. Replica rebuilds the game fog from the captured constants. Flat colour writes the fog
     help colour and Density shows the fog volume as grey. Fog only shows the fog over black. The effects, the water and
     help the menus are still drawn over it.
@@ -286,6 +328,7 @@ setting Volumetric fog density
     group Volumetric fog
     float 0.0 2.0
     default 1.35
+    menu How thick the fog is. 1 is the game's amount.
     help 1 gives the same amount of fog as the game. 2 gives twice as much fog and 0 gives no fog. The default is
     help 1.35.
 setting Volumetric fog height falloff
@@ -293,12 +336,14 @@ setting Volumetric fog height falloff
     group Volumetric fog
     float 0.0 1.0
     default 0.0
+    menu Thins the fog above the camera, so that it lies low. 0 is no extra thinning.
     help Thins the fog above the camera, so that it lies low. 0 = no extra thinning. The default is 0.
 setting Volumetric fog saturation
     key volumetric_fog_saturation
     group Volumetric fog
     float 0.0 2.0
     default 1.0
+    menu How strong the fog colours are. 0 is grey and 1 is the game's own.
     help How strong the fog colours are: 0 grey, 1 the game's own, 2 the strongest. The default is 1. It covers the
     help fog only, not the picture.
 setting Volumetric fog color temperature
@@ -306,6 +351,7 @@ setting Volumetric fog color temperature
     group Volumetric fog
     float -1.0 1.0
     default 0.0
+    menu Lower makes the fog cooler and higher makes it warmer. 0 is the game's own.
     help The fog colour balance: -1 cooler with more blue, 0 the game's own, 1 warmer with more red. The default is
     help 0. It covers the fog only, not the picture.
 setting Volumetric fog brightness
@@ -313,6 +359,7 @@ setting Volumetric fog brightness
     group Volumetric fog
     float 0.5 2.0
     default 1.0
+    menu How bright the fog is. 1 is the game's own.
     help How bright the fog is: 0.5 darker, 1 the game's own, 2 brighter. The default is 1. It covers the fog only,
     help not the picture.
 setting Volumetric light strength
@@ -320,6 +367,7 @@ setting Volumetric light strength
     group Volumetric fog
     float 0.0 2.0
     default 1.0
+    menu How strongly the sun lights the fog. It needs Volumetric light on.
     help How strongly the sun lights the fog: 0 no light, 1 the sun as the game gives it, 2 twice as strong. It
     help needs Volumetric light on.
 setting Volumetric light haze
@@ -327,6 +375,7 @@ setting Volumetric light haze
     group Volumetric fog
     float 0.0 0.5
     default 0.1
+    menu Adds haze, so that sun shafts show near the camera. It needs Volumetric light on.
     help The haze lets the sun shafts show near the camera. It also hazes the scene a little. 0 turns it off. It
     help needs Volumetric light on.
 setting Volumetric light shaft density
@@ -334,12 +383,14 @@ setting Volumetric light shaft density
     group Volumetric fog
     float 0.0 0.03
     default 0
+    menu How much the air scatters the sunlight into shafts. It needs Volumetric light on.
     help The shaft medium scatters the sun light and shows the shafts. 0 turns it off. It needs Volumetric light on.
 setting Volumetric light shaft saturation
     key volumetric_light_shaft_saturation
     group Volumetric fog
     float 0.0 2.0
     default 1.0
+    menu How strong the colour of the shafts is. It needs Volumetric light on.
     help How saturated the shaft light is: 0 grey, 1 the sun's own colour, 2 twice as saturated. It needs Volumetric
     help light on.
 setting Volumetric light shafts
@@ -348,12 +399,14 @@ setting Volumetric light shafts
     int 0 1
     default 1
     words Off|On
+    menu Draws sun shafts over the finished scene. It needs Volumetric light on.
     help The screen-space sun shafts over the lit scene. It needs Volumetric light on.
 setting Volumetric light shaft strength
     key volumetric_light_shaft_strength
     group Volumetric fog
     float 0.0 4.0
     default 1.0
+    menu How bright the sun shafts over the scene are. It needs Volumetric light on.
     help The brightness of the screen-space sun shafts. It needs Volumetric light on.
 setting Volumetric light
     key volumetric_light
@@ -361,12 +414,14 @@ setting Volumetric light
     int 0 1
     default 0
     words Off|On
+    menu Adds the sun's light to the fog. It needs Volumetric fog on.
     help On adds the sun's light to the fog. It needs Volumetric fog on: with the fog off there is no light.
 setting Volumetric light anisotropy
     key volumetric_light_anisotropy
     group Volumetric fog
     float 0.0 0.95
     default 0.6
+    menu How much of the light gathers around the sun. 0 spreads it evenly in all directions.
     help How much of the light goes forward toward the camera when the camera looks at the sun: 0 the light is even in
     help all directions, 0.95 the most forward. The default is 0.6.
 setting Volumetric light debug view
@@ -375,6 +430,10 @@ setting Volumetric light debug view
     int 0 3
     default 0
     words Off|Sun only|Sun shadow|Shafts
+    menu Shows one part of the light, for testing. It needs Volumetric light on.
+    choice 1 The sun's light over black
+    choice 2 The sun's shadow in the fog
+    choice 3 The sun shafts over black
     help Sun only shows the sun's light over black. Sun shadow shows each froxel's sun shadow in red and its HG phase
     help in green. Shafts shows the screen-space sun shafts over black. They need Volumetric light on. Sun only and Sun
     help shadow win over the volumetric fog debug view.
@@ -384,6 +443,7 @@ setting Volumetric light shadow
     int 0 1
     default 1
     words Off|On
+    menu Lets the game's shadows cut the light into shafts. It needs Volumetric light and Shadows on.
     help The game's sun shadows cut the fog light into shafts. Needs Volumetric light on and the game's Shadows
     help setting on.
 
@@ -395,6 +455,11 @@ setting Render resolution
     default 1
     startup
     words 720p|1080p|1440p|2160p
+    menu The size the game's 3D renders at.
+    choice 0 1280 x 720
+    choice 1 1920 x 1080, the console's
+    choice 2 2560 x 1440
+    choice 3 3840 x 2160
     help The size the game's 3D renders at: 720p (1280 x 720), 1080p (1920 x 1080, the console's), 1440p (2560 x 1440), 2160p (3840 x 2160)
 setting Shadows
     key shadows
@@ -402,6 +467,7 @@ setting Shadows
     int 0 1
     default 1
     words Off|On
+    menu Draws shadow maps. Turn it off to skip them.
     help 0 = skips shadow maps
 setting Scaling filter
     key scaling_filter
@@ -409,6 +475,9 @@ setting Scaling filter
     int 0 1
     default 0
     words Bilinear|Bicubic
+    menu How the frame is stretched to the window.
+    choice 0 The graphics card's own filter, and the lightest
+    choice 1 Keeps edges sharper
     help How the frame is stretched to the window. Bilinear is the graphics card's own filter and the lightest.
     help Bicubic (Catmull-Rom) keeps edges sharper, and it holds more detail when the frame is larger than the window
 setting Anisotropic filtering
@@ -418,6 +487,7 @@ setting Anisotropic filtering
     default 0
     startup
     words Game's|#x
+    menu Sharpens surfaces seen at an angle.
     help 0 = textures filtered as the game asks, 2 to 16 = sharper surfaces seen at an angle
 setting Anti-aliasing
     key anti_aliasing
@@ -426,6 +496,10 @@ setting Anti-aliasing
     default 0
     startup
     words Off|FXAA|SMAA|TAA
+    menu Smooths jagged edges.
+    choice 1 One pass over the finished frame
+    choice 2 Finds edges and their shapes, in three passes
+    choice 3 Uses earlier frames, as upscalers do
     help FXAA smooths the frame along its edges after the game has drawn it, before the on-screen controls and the
     help menus, in one pass. SMAA finds the edges and their shapes, in three passes. TAA is the engine's temporal
     help anti-aliasing: it moves the scene camera and resolves the scene with a history, and it runs when the scene is
@@ -439,6 +513,11 @@ setting Upscaler
     default 0
     startup
     words Off|DLSS|FSR|XeSS|Spatial
+    menu Scales the scene up to the render resolution. An upscaler turns TAA on.
+    choice 1 For NVIDIA graphics cards. It needs its own module
+    choice 2 AMD's upscaler
+    choice 3 Intel's upscaler
+    choice 4 The engine's own scaler
     help An upscaler scales the scene up to the render resolution. It uses TAA, so TAA is on with it. DLSS needs
     help NVIDIA's DLSS module, snx_upscaler_dlss.dll, beside the program, built by the user, and the item is grey
     help without it. A change applies at the next start. Spatial is this engine's own scaler.
@@ -449,6 +528,12 @@ setting Upscaling quality
     default 0
     startup
     words Native|Quality|Balanced|Performance|Ultra Performance
+    menu How much the upscaler scales the scene.
+    choice 0 No scale
+    choice 1 2/3 of the render size
+    choice 2 3/5 of the render size
+    choice 3 1/2 of the render size
+    choice 4 Not available in this build
     help How much the active upscaler scales the scene: Native no scale, Quality 2/3, Balanced 3/5, Performance 1/2.
     help Ultra Performance is not available in this build. Native gives no scene scale. A change applies at the next
     help start. A value that the upscaler cannot take at the render resolution is greyed out and counts as Native.
@@ -459,6 +544,7 @@ setting DLSS Model Presets
     default 0
     startup
     words DLSS 4 - Preset K|DLSS 4.5 - Preset M|DLSS 4.5 - Preset L
+    menu The model that DLSS uses. A model that the driver does not have falls back to the default.
     help The preset for NVIDIA's DLSS module only. K is DLSS 4, and M and L are DLSS 4.5. A preset that the
     help driver or the module does not have falls back to the module's default. A change applies at the next start.
 setting Vsync
@@ -468,6 +554,10 @@ setting Vsync
     int 0 2
     default 1
     words Off|On (FIFO)|On (Mailbox)
+    menu How frames wait for the display.
+    choice 0 Shown at once. Can tear
+    choice 1 Waits for each refresh in order. No tearing
+    choice 2 Shows the newest frame. No tearing, shorter delay
     help 1 = images wait for the display's refresh in order, so nothing tears (FIFO). 2 = the newest image is shown at
     help each refresh and the game does not wait, so nothing tears and the delay is shorter (Mailbox); a display
     help without it uses FIFO. 0 = images show at once and can tear, else Mailbox, else FIFO
@@ -479,6 +569,7 @@ setting Vulkan Video decode
     default 0
     startup
     words Off|On
+    menu Experimental. Decodes the game's H.264 movies on the GPU, where the GPU can.
     help 1 = H.264 movies decode on the GPU with Vulkan Video (FFmpeg's Vulkan decoder), where the GPU and its driver
     help have an H.264 decode queue. Experimental and untested. 0 = FFmpeg decodes them on the CPU. VP9 movies always
     help decode on the CPU
@@ -490,6 +581,7 @@ setting FPS limit
     text 16
     default game
     set options_fps_set
+    menu The most frames a second. F4 turns the limit off and on.
     help game = the pace the game asks for, as on the console (60 FPS, or 30 for a game made for 30); 0 = no limit;
     help 10 to 1000 = that many frames a second. F4 turns the limit off and on
 setting Memory (GB)
@@ -498,6 +590,7 @@ setting Memory (GB)
     int 0 8
     default 0
     startup
+    menu The memory the game sees. Below 6 is the console's amount.
     help The memory the game sees: below 6 the console's 3.2 GB, 6 = 4.8 GB, 8 = 6.8 GB. A game that runs out on
     help the console's amount needs 6
 setting Memory fit
@@ -507,6 +600,7 @@ setting Memory fit
     default 0
     startup
     words Off|On
+    menu Gives the game no more memory than this device can spare.
     help On = the game sees no more of Memory (GB) than the device can still give it, measured as it starts, less what
     help the rest of ScarletNX takes: a device with less than the console's is not run out of memory. Off = all of it
 setting Heap limit (MB)
@@ -516,6 +610,7 @@ setting Heap limit (MB)
     default 0
     startup
     set options_heap_max_set
+    menu The most heap the game can use. 0 is as much as its memory allows.
     help The most heap the game can allocate, in MB; 0 = as much as its memory allows
 setting Map limit (MB)
     key map_limit_mb
@@ -524,6 +619,7 @@ setting Map limit (MB)
     default 0
     startup
     words No limit|#
+    menu The most of the game's files mapped into memory. Files past the limit are read from disk, which is slower.
     help The most of the game's files mapped into memory, in MB, as the game first reads them; 0 = no limit. A file past
     help it is read from disk when the game asks, slower, which leaves address space for threads and graphics where a
     help device has little
@@ -534,6 +630,7 @@ setting Map limit (files)
     default 0
     startup
     words No limit|#
+    menu The most files mapped into memory at once. Files past the limit are read from disk, which is slower.
     help The most of the game's files mapped, as the game first reads them; 0 = no limit. A file past it is read from
     help disk when the game asks: each mapped file holds a descriptor, of which a device may give the whole app a few
     help thousand
@@ -543,6 +640,7 @@ setting Thread stack (MB)
     int 1 256
     default 32
     startup
+    menu The stack of each of the game's threads. The game can stop if it is too small.
     help The host stack of each of the game's threads, in MB: a game's deep calls take it. Less leaves address space
     help for more threads where a device has little, and a game that calls very deep may then stop
 setting Pipeline threads
@@ -552,6 +650,7 @@ setting Pipeline threads
     default 0
     startup
     words Auto|#
+    menu Threads that make new pipelines while you play. More threads leave less of the processor for the game.
     help The threads that make the GPU's new pipelines while the game goes on: 0 = all the computer's threads but
     help two, two to twelve; 1 to 32 = that many. More make a first run's new pipelines sooner, with less CPU left
     help for the game
@@ -561,6 +660,7 @@ setting Async pipelines
     int 0 1
     default 0
     words Off|On
+    menu Skips what a new shader draws until it is ready, so the game does not pause. Some things then show up a few frames late.
     help 1 = what a new shader draws is skipped while its pipeline is made, instead of the game waiting for it: no
     help pause where a new shader first appears, and the things it draws show up a few frames late
 setting Prepare shaders
@@ -570,6 +670,10 @@ setting Prepare shaders
     default 2
     startup
     words Off|While playing|Before starting
+    menu Prepares the game's shaders ahead of time, so it stutters less.
+    choice 0 Only when the game first needs them
+    choice 1 In the background
+    choice 2 On a loading screen that you can skip
     help Prepares the game's shaders ahead of time so it stutters less, and again after ScarletNX, the GPU or its driver
     help is updated. Off = shaders are made only when the game first draws with them. While playing = prepared in the
     help background, used once all are ready. Before starting = a loading screen waits for them and for the shader cache
@@ -582,6 +686,7 @@ setting JIT threads
     default 0
     startup
     words Auto|#
+    menu Threads that compile code the recompiler missed.
     help Threads compiling the code the recompiler missed: 0 = every CPU the game may use but two (at most 4).
     help They yield to the game
 # The JIT's level is the recompile's Optimization level by default (g_recompile_ini's opt, 2)
@@ -592,6 +697,13 @@ setting JIT optimization
     default 2
     startup
     words 0=O0|1=O1|2=O2|3=O3|s=Os|z=Oz
+    menu How much the compiled code is optimized.
+    choice 0 None
+    choice 1 A little
+    choice 2 The usual amount
+    choice 3 The most
+    choice s Smaller code
+    choice z The smallest code
     help LLVM's optimization of the code the runtime JIT compiles when the game reaches code the recompiler missed:
     help 0 none, 3 the most, s or z the smallest. It is the recompile's Optimization level by default (2), which an AOT
     help pack built from the cache needs to match. It applies to the next run, which compiles its JIT code again
@@ -605,12 +717,14 @@ setting Show controls
     default 0
     set vpad_on_set
     words Off|On
+    menu Shows the controls over the game.
     help The on-screen controls: 1 = shown, 0 = hidden. The game's menu (Back, Home or F2) sets them
 setting Snap to grid
     key controls_snap
     int 0 1
     default 0
     words Off|On
+    menu A control that you drag lands on a grid.
     help 1 = a control dragged in edit mode lands on a grid
 setting Controls scale
     key controls_scale
@@ -620,6 +734,7 @@ setting Controls scale
     words #%
     step 10
     shift 50
+    menu The size of the controls. 100% is the normal size.
     help Their size: 0 to 100, for 50% to 150%
 setting Controls opacity
     key controls_opacity
@@ -628,24 +743,28 @@ setting Controls opacity
     label Opacity
     words #%
     step 10
+    menu How solid the controls look.
     help Their opacity, in percent
 setting Relative stick center
     key controls_rel_center
     int 0 1
     default 1
     words Off|On
+    menu A stick's middle is where your finger lands.
     help 1 = a stick's middle is where its finger lands
 setting D-pad slide
     key controls_dpad_slide
     int 0 1
     default 1
     words Off|On
+    menu A finger that slides on the D-pad changes its direction.
     help 1 = a finger sliding on the D-pad changes its direction
 setting Haptics
     key controls_haptics
     int 0 1
     default 1
     words Off|On
+    menu A short buzz on each press and release.
     help 1 = a short buzz on each press and release
 setting Control place
     key controls_<ID>
@@ -664,6 +783,9 @@ setting Touch screen
     default 2
     set backend_touch_mode_set
     words Off|Fingers|Fingers and mouse
+    menu What works as the game's touch screen.
+    choice 1 Touches on the screen
+    choice 2 Touches and the left mouse button
     help The game's touch screen: 1 = fingers, 2 = fingers and the mouse's left button, 0 = off
 
 # the mouse look (platform/backend/sdl3.c): the mouse drives the camera as the right stick, while it is the input in use
@@ -674,6 +796,7 @@ setting Mouse look
     int 0 1
     default 1
     words Off|On
+    menu The mouse moves the camera. The left button is ZR and the right button is ZL.
     help 1 = the mouse is captured and drives the right stick, its left button is ZR and its right button ZL; the
     help last input in use (mouse or controller) decides. Hold Alt to free the cursor
 setting Mouse sensitivity
@@ -681,6 +804,7 @@ setting Mouse sensitivity
     group Mouse look
     int 1 100
     default 10
+    menu How far the camera turns for a mouse speed.
     help The right stick's deflection for a mouse speed: 10 = full at 1000 pixels a second
 setting Mouse vertical sensitivity
     key mouse_sensitivity_y
@@ -688,6 +812,7 @@ setting Mouse vertical sensitivity
     int 10 300
     default 100
     step 10
+    menu The vertical sensitivity, in percent of the horizontal one.
     help The vertical sensitivity in percent of the horizontal one
 setting Mouse invert Y
     key mouse_invert_y
@@ -695,6 +820,7 @@ setting Mouse invert Y
     int 0 1
     default 0
     words Off|On
+    menu The camera looks up when the mouse moves down.
     help 1 = the camera looks up when the mouse moves down
 setting Mouse invert X
     key mouse_invert_x
@@ -702,12 +828,14 @@ setting Mouse invert X
     int 0 1
     default 0
     words Off|On
+    menu The camera turns left when the mouse moves right. It works with the native camera only.
     help 1 = the camera turns left when the mouse moves right (the native mouse look only)
 setting Mouse dead zone offset
     key mouse_deadzone
     group Response
     int 0 90
     default 20
+    menu The part of the stick travel that the game ignores, in percent. Mouse look starts past it.
     help The part of the stick's travel the game ignores, in percent. The mouse look starts past it, so that a slow
     help motion still moves the camera
 setting Mouse curve
@@ -716,6 +844,7 @@ setting Mouse curve
     int 50 300
     default 100
     step 10
+    menu 100 is linear. Higher is finer at slow speeds.
     help The response in percent: 100 = linear, above 100 = finer at slow speeds
 
 setting Mouse overdrive
@@ -724,6 +853,7 @@ setting Mouse overdrive
     int 100 1000
     default 100
     step 50
+    menu The most the mouse may push the stick, in percent of its travel.
     help The most the mouse look may deflect the right stick, in percent of its full travel. Above 100 the game gets a
     help stick value past its range, which turns the camera faster than a full stick if the game does not limit it
 setting Mouse native address
@@ -739,6 +869,7 @@ setting Mouse native yaw
     int 100 20000
     default 1400
     step 100
+    menu How far the camera turns sideways for each step of the mouse. It works with the native camera only.
     help The yaw for each count of the mouse's motion, in millionths of a radian (1400 is 0.08 degrees)
 setting Mouse native pitch
     key mouse_native_pitch
@@ -746,6 +877,7 @@ setting Mouse native pitch
     int 100 20000
     default 500
     step 100
+    menu How far the camera tilts for each step of the mouse. It works with the native camera only.
     help The pitch for each count of the mouse's motion, in millionths of the camera's pitch arc (Mouse invert Y turns it)
 
 # the keyboard (platform/backend/sdl3.c): which key sends which button of the console
@@ -767,6 +899,7 @@ setting Control shown
     default 1
     once
     words Hidden|Shown
+    menu Shows this control with the other on-screen controls.
     help 1 = a control is drawn, 0 = hidden; written once it is shown or hidden
 
 # the controllers' (platform/backend/gamepad.c)
@@ -776,6 +909,7 @@ setting Swap A/B
     int 0 1
     default 0
     words Off|On
+    menu Swaps A and B. Off keeps them where the console has them.
     help 1 = a controller's A and B swapped: 0 = where the console's are (A right, B bottom)
 setting Stick dead zone
     key gamepad_deadzone
@@ -783,6 +917,7 @@ setting Stick dead zone
     default 20
     words #%
     step 5
+    menu The part of the stick travel that does nothing.
     help The sticks' dead zone, in percent of their travel
 setting Vibration
     key gamepad_rumble
@@ -790,6 +925,7 @@ setting Vibration
     default 100
     words Off|#%
     step 10
+    menu How strongly the controllers vibrate.
     help How strongly the controllers vibrate when the game asks, in percent: 0 = never
 setting Background input
     key gamepad_background
@@ -797,6 +933,7 @@ setting Background input
     default 0
     set gamepad_background_set
     words Off|On
+    menu Controllers still play the game while its window is not focused.
     help 1 = the controllers still play the game while its window is not focused
 setting Pair Joy-Cons
     key gamepad_joycon_pair
@@ -804,6 +941,7 @@ setting Pair Joy-Cons
     default 1
     set gamepad_joycon_pair_set
     words Separate|Together
+    menu Whether a left and a right Joy-Con play as one controller. Restart the game after a change.
     help 1 = a left and right Joy-Con play together; restart the game after changing this
 
 table g_gamepad_map_ini
@@ -912,11 +1050,13 @@ setting Log level
     key log
     int 0 2
     default 1
+    menu How much the log holds, from 0 to 2. 2 logs everything, which slows the game down.
     help The log's detail, 0 to 2: 2 logs everything, which slows the game down
 setting Log size limit
     key log_max
     int 1 1024
     default 16
+    menu The most the log can hold, in MiB. The oldest lines after the start go first.
     help The game log's size in MiB, 1 to 1024: past it the run's start stays and the oldest lines after it go, said in
     help the log and once over the game, so the log always ends with the last lines. The 5 last runs' logs are kept,
     help the ones before this run's in logs/ beside it, named by when each was last written
@@ -925,6 +1065,7 @@ setting Answer unknown commands
     int 0 1
     default 1
     words Off|On
+    menu Answers success to a service command that the engine does not know.
     help 1 = a service command the runtime doesn't know answers success (logged as [undeclared]); 0 = it answers
     help the console's UnknownCommandId, which shows the gap where the game makes the call
 setting Shader captures
@@ -932,6 +1073,7 @@ setting Shader captures
     int 0 1
     default 0
     words Off|On
+    menu Saves each new shader and the data of each new compute shader to the captures folder.
     help 1 = saves each new compute shader's data to captures/compute, and each new shader to captures/shaders
     help (snx-shaderc's corpus)
 setting Vulkan validation layer
@@ -940,6 +1082,7 @@ setting Vulkan validation layer
     default 0
     startup
     words Off|On
+    menu Checks every Vulkan call and logs what it finds. It slows the game down a lot.
     help 1 = the Vulkan validation layer (VK_LAYER_KHRONOS_validation, the Vulkan SDK's) checks every Vulkan call and
     help logs what it finds. It slows the game down a lot, and a missing layer is only a warning
 setting Native ASTC
@@ -948,6 +1091,7 @@ setting Native ASTC
     default 1
     startup
     words Off|On
+    menu Uses ASTC textures as they are, where the GPU can.
     help 1 = ASTC textures are sampled as the game's blocks where the GPU samples ASTC (most phone and tablet GPUs),
     help in a quarter to a 36th of the memory. 0 = they are decoded to RGBA8 on the GPU, as they are on GPUs without
     help ASTC (most desktop ones), to compare the two. On such a GPU 1 is a warning at start
@@ -958,6 +1102,7 @@ setting Native BC
     default 1
     startup
     words Off|On
+    menu Uses BC1 to BC7 textures as they are, where the GPU can.
     help 1 = BC1 to BC7 textures, which most games use, are sampled as the game's blocks where the GPU samples BCn
     help (desktop GPUs and some phone ones). 0 = they are decoded on the GPU, as they are on GPUs without BCn (most
     help phone ones, Mali among them), to compare the two on a desktop GPU
@@ -967,6 +1112,7 @@ setting Native ETC2
     default 1
     startup
     words Off|On
+    menu Uses ETC2 and EAC textures as they are, where the GPU can.
     help 1 = ETC2 and EAC textures are sampled as the game's blocks where the GPU samples ETC2 (most phone and tablet
     help GPUs), in a quarter to an eighth of the memory. 0 = they are decoded on the GPU, as they are on GPUs without
     help ETC2 (most desktop ones), to compare the two. On such a GPU 1 is a warning at start
@@ -977,6 +1123,7 @@ setting SLP vectorizer
     startup
     words Off|On
     recompile
+    menu Packs several small operations into one. It can stop a recompile with LLVM 23.
     help LLVM's SLP vectorizer, which packs scalar instructions into SIMD ones, in the recompile and the JIT. Off
     help while LLVM 23 can break a module with it and stop the recompile (llvm-project issue 231525). It applies to
     help the next recompile, and to the JIT's next run
@@ -987,6 +1134,7 @@ setting FPSR flags
     startup
     words Off|On
     recompile
+    menu Keeps the processor's floating-point flags as the console does. Off is faster, and few games read them.
     help 1 = the game's code keeps FPSR's flags (floating point's inexact, underflow, overflow, division by zero and
     help invalid, and the saturation flag QC) as the console raises them, which costs every such operation a test of
     help its result. 0 = only the results are the console's: a game that never reads FPSR (few do) runs its floating
@@ -998,6 +1146,7 @@ setting Volatile load/stores
     startup
     words Off|On
     recompile
+    menu Runs every memory access exactly where the game has it. It is slower, and only for finding bugs.
     help 1 = every load and store of the game's code happens exactly where the game has it. 0 = LLVM may merge two
     help loads of one address, or a store and a load, between the game's barriers, as the console's memory model
     help allows, which makes its code faster. 1 is for finding whether a bug is one of those. It applies to the
@@ -1008,6 +1157,7 @@ setting GDB JIT symbols
     default 0
     startup
     words Off|On
+    menu Names the JIT's code in the GDB debugger. It works on Linux only.
     help 1 = with the GDB stub (-S or -s, Linux only), hands the code the JIT compiles at run time to GDB, which
     help names it. While GDB is attached it stops the whole game to read each compile, which slows a 32-bit game (its
     help blocks compile one at a time) to a crawl. Each compile's object is also kept in memory for the whole run
@@ -1017,6 +1167,7 @@ setting Alias pool
     default 1
     startup
     words Off|On
+    menu Shares memory between two views of it, as the console does. It works on Linux only.
     help 1 = a view of guest memory (MapMemory, MapProcessMemory, code memory's owner and slave) shares its source's
     help host pages, as the console's do, where the host's pages are 4 KiB (Linux). 0 = every view is a
     help copy: a write through it reaches the source at its unmap, or at a flushed line (IC IVAU, DC CVAC) after the
@@ -1027,6 +1178,7 @@ setting Profiler
     default 0
     startup
     words Off|On
+    menu Writes the processor time of each thread to profile.txt every 10 seconds. It works on Windows only.
     help 1 = writes profile.txt every 10 s, per thread for the last 10 s (the CPU profiler is Windows only)
 setting NVN trace
     key nvn_trace
@@ -1034,6 +1186,7 @@ setting NVN trace
     default 0
     startup
     words Off|On
+    menu Logs the NVN functions that the game uses.
     help 1 = logs each NVN function the game resolves, the GPFIFO submissions during each queue call, and at exit
     help the calls of every function used (gpu/nvn/diag/nvn_trace.c). Calls by direct branch are counted only in a game
     help recompiled with --hook-direct-calls. The game runs slower
@@ -1043,6 +1196,7 @@ setting NVN legacy
     default 0
     startup
     words Off|On
+    menu Runs the game's own NVN library in place of the engine's. It is for comparison only.
     help 1 = the game's own NVN library runs (the old path), as before phase 6 of NXAevora. A comparison target for the
     help diagnosis of the native path. 0 = the host answers the NVN functions of the game (gpu/nvn/nvn_native.c) and the
     help library is not run. A function the host does not have stops the game (nvn_native_missing)
@@ -1052,6 +1206,7 @@ setting NVN draw record
     default 0
     startup
     words Off|On
+    menu Records the draw calls of each frame and writes them to files.
     help 1 = the runtime records the draw, clear, dispatch, copy and present calls of the renderer (gpu/nvn/diag/draw_record.c)
     help and writes per frame counts and a signature table to <game>.drawrec<N>.frames.txt and
     help <game>.drawrec<N>.sigs.txt, N being 1 for the native path and 0 for nvn_legacy=1. 0 = no record
@@ -1061,6 +1216,7 @@ setting NVN measure
     default 0
     startup
     words Off|On
+    menu Logs the processor time of the graphics work every 600 frames.
     help 1 = logs the CPU time of the guest and GPU sides of both NVN paths each 600 presents (gpu/nvn/diag/nvn_measure.c),
     help with the frame time median, 99th percentile, maximum and the draw counts. 0 = no measure and no clock read
 setting NVN native missing
@@ -1069,6 +1225,9 @@ setting NVN native missing
     default 1
     startup
     words Log|Stop
+    menu What happens when the game calls an NVN function that the engine does not have.
+    choice 0 Logs the call and goes on
+    choice 1 Stops the game with the function's name
     help 1 = a call of an NVN function that the host does not have, or a lookup of a name that the NVN library does not
     help have, stops the game with the function name. 0 = it returns 0 and is logged (each missing function at its first
     help call, the first 16 missing names). Only on the native path (nvn_legacy=0)
@@ -1078,6 +1237,7 @@ setting NVN selftest
     default 0
     startup
     words Off|On
+    menu Compares the engine's NVN functions with the game's library at start. It needs NVN trace and NVN legacy on.
     help 1 = at the first nvnQueueInitialize, the same scripted calls go to the game's NVN library and to the host
     help handlers, and the results are compared (gpu/nvn/test/nvn_selftest.c). The result is in the log. It needs nvn_trace=1
     help and nvn_legacy=1. A diagnostic: it draws nothing and writes no object of the game
@@ -1086,6 +1246,7 @@ setting NVN selftest mutation
     text 64
     default ""
     startup
+    menu The NVN function or the test case that the self test breaks on purpose. Empty breaks none.
     help The name of one NVN function whose host call gets a changed argument in the selftest command buffer cases, or
     help one execution test case (exec_fence_order, exec_gpu_to_cpu, exec_cpu_to_gpu, exec_timeout, exec_event_report,
     help exec_two_queues, exec_cb_fence_flush, exec_queue_reinit). A test of the comparison. Empty: none
@@ -1096,6 +1257,7 @@ setting NVN exectest
     default 0
     startup
     words Off|On
+    menu Runs a test of the NVN functions at start. It needs NVN trace on and NVN legacy off.
     help 1 = at the first nvnQueueInitialize, the execution test runs real work through the host handlers on its own
     help queues and checks the result in memory (gpu/nvn/test/nvn_exectest.c). The result is in the log. It needs nvn_trace=1 and
     help nvn_legacy=0. A diagnostic: it draws nothing and writes no object of the game
@@ -1104,6 +1266,7 @@ setting Shader corpus
     text 1024
     default ""
     startup
+    menu A folder that keeps each translated shader. Empty keeps none.
     help A folder that keeps each translated shader for snx-shaderc (gpu/shader/corpus.c). With it every shader is
     help translated, and none is kept for the next run. Empty: none, or captures/shaders with Shader captures
 setting GPU trace target
@@ -1111,6 +1274,7 @@ setting GPU trace target
     text 64
     default ""
     startup
+    menu Logs what draws to the render target at this GPU address. Empty logs none.
     help address[:bytes]: logs the clears and draws that write a render target starting in that GPU address range
     help (0x for hex, one byte without a size), to find what produced a wrong target. Empty: none
 setting GPU profile
@@ -1119,6 +1283,7 @@ setting GPU profile
     default 0
     startup
     words Off|On
+    menu Logs the GPU time of each rendering pass every 10 seconds.
     help 1 = the GPU's time per rendering pass, summed per target and logged every 10 seconds (Vulkan timestamps)
 setting Buffer copy stats
     key vk_buffer_stats
@@ -1126,6 +1291,7 @@ setting Buffer copy stats
     default 0
     startup
     words Off|On
+    menu Logs what the renderer copies between the game's memory and its buffers.
     help 1 = logs what the renderer copies between guest memory and its buffers, and why it waits for their results
 setting Vulkan recording thread
     key vk_record
@@ -1133,6 +1299,7 @@ setting Vulkan recording thread
     default 1
     startup
     words Off|On
+    menu Records Vulkan commands on a thread of their own.
     help 1 = Vulkan commands are recorded on a thread of their own; 0 = on the GPU thread, as they are made
 setting Compute dispatches
     key compute
@@ -1140,12 +1307,14 @@ setting Compute dispatches
     default 1
     startup
     words Off|On
+    menu Runs the game's compute shaders. Turn it off to see whether a bug is in one.
     help 0 = skips every compute shader dispatch, to see whether a bug is in one
 setting Vulkan allocation cap
     key vk_max_allocation_mb
     int 0 INT_MAX
     default 0
     startup
+    menu The largest Vulkan allocation, in MiB. 0 is the device's own limit.
     help The largest Vulkan allocation in MiB, below the device's own (larger images in pieces with sparse binding),
     help to test the pieces on a driver that takes anything (lavapipe). 0 = the default
 setting Vulkan memory budget
@@ -1153,6 +1322,7 @@ setting Vulkan memory budget
     int 0 INT_MAX
     default 0
     startup
+    menu The most GPU memory that the caches use, in MiB. 0 is the driver's budget.
     help The caches keep within this many MiB of the GPU's heap, below the driver's budget, for testing. 0 = the
     help driver's budget alone
 setting Native macros
@@ -1161,6 +1331,7 @@ setting Native macros
     default 1
     startup
     words Off|On
+    menu Runs the GPU macros that the engine knows as native code.
     help 1 = the GPU macros the runtime knows run natively (gpu/maxwell/mme_hle.c); 0 = every macro is interpreted
 setting Compiled macros
     key mme_jit
@@ -1168,6 +1339,7 @@ setting Compiled macros
     default 1
     startup
     words Off|On
+    menu Compiles the other GPU macros. Off runs them in the interpreter, which is slower.
     help 1 = GPU macros without a native version are compiled with LLVM; 0 = they are interpreted
 setting Verify macros
     key mme_verify
@@ -1175,6 +1347,7 @@ setting Verify macros
     default 0
     startup
     words Off|On
+    menu Checks each macro against the interpreter and logs the differences. It slows the game down.
     help 1 = runs each native and compiled macro against the interpreter too, and logs where they differ
 setting Imgui
     key imgui
@@ -1188,6 +1361,7 @@ setting RenderDoc captures
     text 1024
     default ""
     startup
+    menu Where RenderDoc captures go. Empty does not load RenderDoc.
     help The path's stem of RenderDoc captures (RenderDoc's library is loaded before the Vulkan instance), of the
     help presents RenderDoc frames names. Empty: RenderDoc isn't loaded
 setting RenderDoc frames
@@ -1195,6 +1369,7 @@ setting RenderDoc frames
     text 512
     default ""
     startup
+    menu The frames that RenderDoc captures, with a comma between them. 5s means the first frame after 5 seconds.
     help The presents RenderDoc captures takes, a comma between: N is the Nth present, Ns the first after N seconds of
     help the scripted input's clock. Empty: none
 # SNX_TRACY_DEBUG_BEGIN
@@ -1204,6 +1379,7 @@ setting Tracy profiler
     default 0
     startup
     words Off|On
+    menu Starts the game with the Tracy profiler ready for a connection.
     help 1 = starts the run with the Tracy client up; connect the GUI to 127.0.0.1:8086 (discovery is off, so its
     help "connect to the next instrumented process" does not find it). A capture and the GUI cannot both
     help have the run: the capture takes its one connection
@@ -1213,6 +1389,7 @@ setting Tracy sampling
     default 0
     startup
     words Off|On
+    menu Takes samples of the running code for Tracy's flame graphs.
     help 1 = starts the sampler at the first connection, for the trace's flame graphs. With JIT'd guest code and the
     help drivers' own threads, the sample stacks read as [unknown] over the instrumented zones
 setting Tracy port
@@ -1220,6 +1397,7 @@ setting Tracy port
     text 6
     default ""
     startup
+    menu The port that Tracy connects to. Empty picks one.
     help The port the client listens on and the capture connects to, a number of 1 to 65535. Empty: one of the
     help run's own, so an earlier capture or GUI on 8086 is not in the way
 setting Tracy capture tool
@@ -1227,6 +1405,7 @@ setting Tracy capture tool
     text 1024
     default ""
     startup
+    menu The tracy-capture program to start. Empty looks beside the game, then on PATH.
     help The tracy-capture to start: a path, or a name on PATH. Empty: beside the runtime, then on PATH
 setting Tracy open trace
     key tracy_open_trace
@@ -1234,6 +1413,7 @@ setting Tracy open trace
     default 1
     startup
     words Off|On
+    menu Opens the trace in Tracy when the game ends.
     help 1 = opens the trace in tracy-profiler when the run ends
 # SNX_TRACY_DEBUG_END
 

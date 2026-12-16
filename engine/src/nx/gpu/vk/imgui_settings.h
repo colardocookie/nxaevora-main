@@ -48,6 +48,8 @@ int imgui_settings_rows(int page);
 int imgui_settings_row(int page, int i, ImguiSettingRow* r);
 /* the row of a key in any section, even a hidden one: 1, or 0 for a key that no table has */
 int imgui_settings_row_key(const char* key, ImguiSettingRow* r);
+/* the engine menu's text of a choice of a setting: key and its saved value as text, NULL for none */
+const char* imgui_settings_choice_text(const char* key, const char* value);
 /* the word of an int choice's value v (the number when it has none) */
 void imgui_settings_word(const char* key, int v, char* out, size_t n);
 /* preset i of a setting that is chosen from a list (the resolution, the anisotropic filtering, the FPS limit): its

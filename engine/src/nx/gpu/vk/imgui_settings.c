@@ -90,21 +90,38 @@ static int shown(const IniOpt* o) {
     return 1;
 }
 
-/* the i-th shown row of a section's tables, NULL past the last */
-static const IniOpt* row_of(const IniSection* sec, int i) {
+/* the i-th shown row of a section's tables and its table, NULL past the last */
+static const IniOpt* row_of(const IniSection* sec, int i, const IniOpt** table) {
     for (int t = 0; t < 3 && sec->table[t]; t++)
         for (const IniOpt* o = sec->table[t]; o->key; o++)
-            if (shown(o) && !i--) return o;
+            if (shown(o) && !i--) {
+                if (table != NULL) *table = sec->table[t];
+                return o;
+            }
     return NULL;
 }
 
 /* the row of a key in any section, even a hidden one: the Debug page shows the overlay rows, whose words and presets
    are read by the same key */
-static const IniOpt* find(const char* key) {
+static const IniOpt* find_table(const char* key, const IniOpt** table) {
     for (int s = 0; s < g_ini_sections_count; s++)
         for (int t = 0; t < 3 && g_ini_sections[s].table[t]; t++)
             for (const IniOpt* o = g_ini_sections[s].table[t]; o->key; o++)
-                if (!strcmp(o->key, key)) return o;
+                if (!strcmp(o->key, key)) {
+                    if (table != NULL) *table = g_ini_sections[s].table[t];
+                    return o;
+                }
+    return NULL;
+}
+
+static const IniOpt* find(const char* key) { return find_table(key, NULL); }
+
+/* the engine menu's short texts of a key, NULL for a setting without menu or choice lines */
+static const IniMenuText* menu_entry(const char* key) {
+    if (key == NULL) return NULL;
+    for (int i = 0; i < g_ini_menu_texts_count; i++)
+        if (g_ini_menu_texts[i].key != NULL && !strcmp(g_ini_menu_texts[i].key, key))
+            return &g_ini_menu_texts[i];
     return NULL;
 }
 
@@ -143,7 +160,7 @@ int imgui_settings_page_window(int page) { return page >= 0 && page < PAGE_COUNT
 int imgui_settings_rows(int page) {
     const IniSection* sec = section_of(page);
     int n = 0;
-    while (sec && row_of(sec, n)) n++;
+    while (sec && row_of(sec, n, NULL)) n++;
     return n;
 }
 
@@ -200,10 +217,12 @@ static void fps_limit_row(ImguiSettingRow* r) {
     r->ivalue = __atomic_load_n(&g_opt_fps, __ATOMIC_RELAXED);
 }
 
-static void make_row(const IniOpt* o, ImguiSettingRow* r) {
+static void make_row(const IniOpt* table, const IniOpt* o, ImguiSettingRow* r) {
+    const IniMenuText* texts = menu_entry(o->key);
+    const char* help = texts != NULL && texts->menu != NULL ? texts->menu : ini_help(table, o);
     *r = (ImguiSettingRow){.key = o->key,
                            .name = o->name ? o->name : o->key,
-                           .help = o->help ? o->help : "",
+                           .help = help ? help : "",
                            .type = o->type == INI_INT ? IMGUI_SETTING_INT : o->type == INI_FLOAT ? IMGUI_SETTING_FLOAT : IMGUI_SETTING_TEXT,
                            .flags = (o->flags & INI_STARTUP ? IMGUI_SETTING_STARTUP : 0) |
                                     (options_overridden(o->key) ? IMGUI_SETTING_LOCKED : 0),
@@ -227,10 +246,11 @@ int imgui_settings_default_text(const char* key, char* out, size_t n) {
     if (out == NULL || n == 0) return 0;
     out[0] = 0;
     if (key == NULL) return 0;
-    const IniOpt* o = find(key);
-    if (o == NULL || o->def == NULL) return 0;
+    const IniOpt* table = NULL;
+    const IniOpt* o = find_table(key, &table);
+    if (o == NULL || table == NULL || o->def == NULL) return 0;
     ImguiSettingRow row;
-    make_row(o, &row);
+    make_row(table, o, &row);
     if (row.type == IMGUI_SETTING_INT && row.has_words && row.words != NULL) {
         char* end = NULL;
         const long value = strtol(row.def, &end, 10);
@@ -285,18 +305,30 @@ int imgui_settings_default_text(const char* key, char* out, size_t n) {
 
 int imgui_settings_row(int page, int i, ImguiSettingRow* r) {
     const IniSection* sec = section_of(page);
-    const IniOpt* o = sec ? row_of(sec, i) : NULL;
-    if (!o) return 0;
-    make_row(o, r);
+    const IniOpt* table = NULL;
+    const IniOpt* o = sec ? row_of(sec, i, &table) : NULL;
+    if (!o || table == NULL) return 0;
+    make_row(table, o, r);
     return 1;
 }
 
 int imgui_settings_row_key(const char* key, ImguiSettingRow* r) {
+    const IniOpt* table = NULL;
     if (key == NULL || r == NULL) return 0;
-    const IniOpt* o = find(key);
-    if (!o) return 0;
-    make_row(o, r);
+    const IniOpt* o = find_table(key, &table);
+    if (!o || table == NULL) return 0;
+    make_row(table, o, r);
     return 1;
+}
+
+const char* imgui_settings_choice_text(const char* key, const char* value) {
+    if (key == NULL || value == NULL) return NULL;
+    const IniMenuText* entry = menu_entry(key);
+    if (entry == NULL || entry->choices == NULL) return NULL;
+    for (int i = 0; i < entry->choice_count; i++)
+        if (entry->choices[i].value != NULL && !strcmp(entry->choices[i].value, value))
+            return entry->choices[i].text;
+    return NULL;
 }
 
 int imgui_settings_text(const char* key, char* out, size_t n) {

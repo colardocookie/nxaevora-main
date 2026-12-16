@@ -72,6 +72,8 @@ static const IniOpt DEBUG[] = {
     {"nodefault", NULL, "no default", INI_INT, 0, &g_language, 0, 1, NULL, "No default", NULL, 0, 0, 0, NULL},
     {"mismatch", "none", "mismatch", INI_TEXT, 0, g_renderdoc_text, 0, 0, NULL, "Mismatch", "a=Alpha|b=Beta",
      0, 0, sizeof g_renderdoc_text, NULL},
+    {"inherit_base", "0", "Base help", INI_INT, 0, &g_language, 0, 1, NULL, "Inherit base", NULL, 0, 0, 0, NULL},
+    {"inherit_more", "0", NULL, INI_INT, 0, &g_language, 0, 1, NULL, "Inherit more", NULL, 0, 0, 0, NULL},
     {NULL, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, NULL, 0, 0, 0, NULL}};
 static const IniOpt GRAPHICS[] = {
     {"render_resolution", "1", "the size", INI_INT, INI_STARTUP, &g_resolution, 0, 3, NULL, "Render resolution",
@@ -190,6 +192,19 @@ static int row_of(const char* page, const char* key, ImguiSettingRow* r) {
     return 0;
 }
 
+/* the engine menu's entry of a key in the generated table, NULL for none */
+static const IniMenuText* menu_entry_of(const char* key) {
+    for (int i = 0; i < g_ini_menu_texts_count; ++i)
+        if (!strcmp(g_ini_menu_texts[i].key, key)) return &g_ini_menu_texts[i];
+    return NULL;
+}
+
+static int has_tracy_menu(void) {
+    for (int i = 0; i < g_ini_menu_texts_count; ++i)
+        if (!strncmp(g_ini_menu_texts[i].key, "tracy_", 6)) return 1;
+    return 0;
+}
+
 int main(void) {
     ImguiSettingRow r;
     char value[32], label[96];
@@ -238,6 +253,60 @@ int main(void) {
     check(!imgui_settings_row_key("nothing", &r) && !imgui_settings_row_key(NULL, &r) &&
               !imgui_settings_row_key("imgui_test", &r),
           "an unknown key has no row");
+
+    /* the pane's help: a menu text, else the row's own help, else the table's inherited help */
+    check(row_of("Display", "fullscreen", &r) &&
+              !strcmp(r.help, "Starts in fullscreen. F11 or Alt+Enter switches while the game runs."),
+          "the menu text of a row");
+    check(row_of("Debug", "mismatch", &r) && !strcmp(r.help, "mismatch"),
+          "a row without a menu text has its own help");
+    check(row_of("Debug", "inherit_more", &r) && !strcmp(r.help, "Base help"),
+          "a row with an inherited help has that help");
+
+    /* a choice's menu text, by its key and saved value */
+    {
+        const char* text = imgui_settings_choice_text("input_mode", "0");
+        check(text != NULL && !strcmp(text, "Controller when one is connected"), "a known int choice");
+        check(imgui_settings_choice_text("input_mode", "9") == NULL, "an unknown value has no text");
+        text = imgui_settings_choice_text("jit_opt", "s");
+        check(text != NULL && !strcmp(text, "Smaller code"), "a text setting's choice");
+        check(imgui_settings_choice_text("nothing", "0") == NULL, "an unknown key has no text");
+        check(imgui_settings_choice_text("fullscreen", "0") == NULL, "a setting with no choices has no text");
+    }
+
+    /* every row the engine menu shows on the six settings pages has a menu text */
+    {
+        static const char* const shown_keys[] = {
+            "fullscreen", "language",
+            "grade_saturation", "grade_contrast", "grade_brightness", "grade_temperature", "ambient_occlusion",
+            "ao_quality", "ao_resolution", "ao_strength", "ao_radius", "ao_debug_view", "foliage_light",
+            "foliage_light_strength", "foliage_debug_view", "volumetric_fog", "volumetric_fog_debug_view",
+            "volumetric_fog_density", "volumetric_fog_height_falloff", "volumetric_fog_saturation",
+            "volumetric_fog_temperature", "volumetric_fog_brightness", "volumetric_light_strength",
+            "volumetric_light_haze", "volumetric_light_shaft_density", "volumetric_light_shaft_saturation",
+            "volumetric_light_shafts", "volumetric_light_shaft_strength", "volumetric_light",
+            "volumetric_light_anisotropy", "volumetric_light_debug_view", "volumetric_light_shadow",
+            "render_resolution", "shadows", "scaling_filter", "anisotropy", "anti_aliasing", "upscaler",
+            "upscaling_quality", "dlss_preset", "vsync", "vulkan_video",
+            "fps_limit", "memory_gb", "memory_fit", "heap_max_mb", "map_limit_mb", "map_limit_files",
+            "thread_stack_mb", "pipeline_threads", "async_pipelines", "prepare_shaders", "jit_threads", "jit_opt",
+            "mouse_look", "mouse_sensitivity", "mouse_sensitivity_y", "mouse_invert_y", "mouse_invert_x",
+            "mouse_deadzone", "mouse_curve", "mouse_overdrive", "mouse_native_yaw", "mouse_native_pitch",
+            "log", "log_max", "auto_stub_ipc", "diag", "vk_validation", "native_astc", "native_bc", "native_etc2",
+            "slp_vectorizer", "fpsr_flags", "volatile_memory", "gdb_jit", "alias_pool", "profile", "nvn_trace",
+            "nvn_legacy", "nvn_drawrec", "nvn_measure", "nvn_native_missing", "nvn_selftest",
+            "nvn_selftest_mutate", "nvn_exectest", "shader_corpus", "gpu_trace_target", "vk_gpu_profile",
+            "vk_buffer_stats", "vk_record", "compute", "vk_max_allocation_mb", "vk_budget_mb", "mme_hle",
+            "mme_jit", "mme_verify", "renderdoc", "renderdoc_frames", "tracy_profiler", "tracy_sampling",
+            "tracy_port", "tracy_capture_tool", "tracy_open_trace"};
+        const int tracy = has_tracy_menu();
+        for (size_t i = 0; i < sizeof shown_keys / sizeof *shown_keys; ++i) {
+            const char* key = shown_keys[i];
+            if (!tracy && !strncmp(key, "tracy_", 6)) continue;
+            const IniMenuText* entry = menu_entry_of(key);
+            check(entry != NULL && entry->menu != NULL && entry->menu[0] != '\0', "a shown row has a menu text");
+        }
+    }
 
     /* an int with words, an int with presets */
     check(row_of("Display", "fullscreen", &r) && r.type == IMGUI_SETTING_INT && r.has_words && r.ivalue == 1 &&

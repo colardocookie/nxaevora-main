@@ -19,6 +19,14 @@ struct MenuPaneFact {
     const char* value = nullptr;
 };
 
+// One choice of a dropdown that has choice texts: its label as the dropdown shows it, its text (NULL for none),
+// and whether it is the active choice.
+struct MenuPaneChoice {
+    const char* label = nullptr;
+    const char* text = nullptr;
+    bool active = false;
+};
+
 struct MenuPaneButton {
     MenuAction action = MenuAction::kNone;
     const char* label = nullptr;
@@ -36,6 +44,8 @@ struct MenuPaneContent {
     const char* default_text = nullptr;
     const MenuPaneFact* facts = nullptr;
     int fact_count = 0;
+    const MenuPaneChoice* choices = nullptr; // a dropdown's choices, after the divider when it has any choice text
+    int choice_count = 0;
     ImTextureRef logo;                  // square 96, corner 24, above the title; no texture keeps no space
     const float* frame_ms = nullptr;    // frame graph samples
     int frame_count = 0;

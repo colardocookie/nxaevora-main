@@ -27,6 +27,10 @@ constexpr float kPaneLogoSize = 96.0f;
 constexpr float kPaneLogoCorner = 24.0f;
 constexpr float kPaneEmptyIconSize = 48.0f;
 constexpr float kPaneButtonGap = 8.0f;
+constexpr float kPaneChoiceLabelWidth = 120.0f;
+constexpr float kPaneChoiceTextMin = 96.0f; // a narrower text column goes below its label
+constexpr float kPaneChoiceGap = 8.0f;
+constexpr float kPaneChoiceRowGap = 8.0f;
 constexpr float kPanePictureAspectW = 16.0f;
 constexpr float kPanePictureAspectH = 9.0f;
 constexpr int kPaneButtonMax = 4;
@@ -65,6 +69,36 @@ void DrawWrapped(ImDrawList* draw, ImFont* font, const char* text, ImVec2 pos, f
                  float width) {
     if (draw == nullptr || font == nullptr || !HasText(text) || !(width > 0.0f)) return;
     draw->AddText(font, px, pos, color, text, nullptr, width);
+}
+
+// Draws the choices of a dropdown in two columns (label and text), the active label in primary; returns the height.
+// A narrow pane has the text below the label, both in the full width.
+float DrawChoices(ImDrawList* draw, ImFont* font, const MenuPaneChoice* choices, int count, float left, float y,
+                  float width, const md3::Theme& theme) {
+    const float s = SafeScale(theme);
+    const float px = theme.body_medium;
+    const float row_gap = kPaneChoiceRowGap * s;
+    const float text_offset = (kPaneChoiceLabelWidth + kPaneChoiceGap) * s;
+    const bool stacked = width - text_offset < kPaneChoiceTextMin * s;
+    const float label_width = stacked ? width : kPaneChoiceLabelWidth * s;
+    const float text_width = stacked ? width : width - text_offset;
+    const ImU32 label_color = md3::FadeColor(md3::ToImU32(theme.scheme.on_surface));
+    const ImU32 active_color = md3::FadeColor(md3::ToImU32(theme.scheme.primary));
+    const ImU32 text_color = md3::FadeColor(md3::ToImU32(theme.scheme.on_surface_variant));
+    const float start_y = y;
+    for (int i = 0; i < count; ++i) {
+        const char* label = choices[i].label != nullptr ? choices[i].label : "";
+        const char* text = choices[i].text;
+        if (i > 0) y += row_gap;
+        const float label_height = WrappedHeight(font, px, label, label_width);
+        const float text_height = WrappedHeight(font, px, text, text_width);
+        const ImVec2 text_pos = stacked ? ImVec2(left, y + label_height) : ImVec2(left + text_offset, y);
+        draw->AddText(font, px, ImVec2(left, y), choices[i].active ? active_color : label_color, label, nullptr,
+                      label_width);
+        if (HasText(text)) draw->AddText(font, px, text_pos, text_color, text, nullptr, text_width);
+        y += stacked ? label_height + text_height : std::max(label_height, text_height);
+    }
+    return y - start_y;
 }
 
 float DrawPair(ImDrawList* draw, ImFont* font, const char* name, const char* value, float left, float y,
@@ -232,6 +266,7 @@ MenuAction MenuPaneDraw(const MenuPaneContent& content, const ImRect& box) {
         const bool default_text = HasText(content.default_text);
         const bool notice = HasText(content.notice);
         const bool note = HasText(content.note);
+        const bool choices = content.choices != nullptr && content.choice_count > 0;
         int fact_count = content.facts != nullptr && content.fact_count > 0 ? content.fact_count : 0;
         int valid_facts = 0;
         for (int i = 0; i < fact_count; ++i) {
@@ -273,7 +308,7 @@ MenuAction MenuPaneDraw(const MenuPaneContent& content, const ImRect& box) {
             graph_y = y;
             y += md3::kFrameGraphHeightPx * s;
         }
-        if (range || default_text || valid_facts > 0) {
+        if (range || default_text || valid_facts > 0 || choices) {
             if (title || help || logo || graph || content.picture) y += kPaneDividerGap * s;
             draw->AddRectFilled(ImVec2(base.x, y), ImVec2(base.x + inner_w, y + kPaneDividerHeight * s),
                                 divider_color);
@@ -285,6 +320,10 @@ MenuAction MenuPaneDraw(const MenuPaneContent& content, const ImRect& box) {
                 if (!HasText(content.facts[i].value)) continue;
                 const char* name = content.facts[i].name != nullptr ? content.facts[i].name : "";
                 y += DrawPair(draw, font, name, content.facts[i].value, base.x, y, inner_w, theme);
+            }
+            if (choices) {
+                if (range || default_text || valid_facts > 0) y += kPaneChoiceRowGap * s;
+                y += DrawChoices(draw, font, content.choices, content.choice_count, base.x, y, inner_w, theme);
             }
         }
         const PaneButtonBlock button_block = LayoutButtons(buttons, button_count, inner_w, theme, s);

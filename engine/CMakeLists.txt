@@ -160,7 +160,8 @@ if(NOT SNX_BUILD_NX)
 endif()
 add_subdirectory(src/nx)
 # the engine menu's compiled-in fonts (cmake/menu_fonts.cmake) and the rule that picks each font's source
-target_sources(snx_vk PRIVATE "${SNX_MENU_FONTS_SOURCE}" "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_fonts.c")
+target_sources(snx_vk PRIVATE "${SNX_MENU_FONTS_SOURCE}" "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_fonts.c"
+                             "${snx_settings_out}/settings_menu.c")
 add_subdirectory(tools)
 
 # `cmake --install` puts the runtime, the desktop entry and the licenses under CMAKE_INSTALL_PREFIX, which is
