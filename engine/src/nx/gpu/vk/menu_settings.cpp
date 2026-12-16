@@ -128,3 +128,63 @@ extern "C" int menu_parse_number(const char* text, int lo, int hi, int* out) {
     *out = static_cast<int>(value);
     return 1;
 }
+
+namespace menu {
+
+bool MenuRowKindOfSetting(const ImguiSettingRow* row, MenuRowKind* kind) {
+    if (row == nullptr || kind == nullptr) return false;
+    switch (menu_settings_widget(row)) {
+        case MENU_WIDGET_SWITCH: *kind = MenuRowKind::kSwitch; return true;
+        case MENU_WIDGET_COMBO: *kind = MenuRowKind::kDropdown; return true;
+        case MENU_WIDGET_SLIDER:
+        case MENU_WIDGET_SLIDER_FLOAT: *kind = MenuRowKind::kSlider; return true;
+        case MENU_WIDGET_NUMBER: *kind = MenuRowKind::kNumber; return true;
+        case MENU_WIDGET_TEXT_FIELD: *kind = MenuRowKind::kText; return true;
+        case MENU_WIDGET_TEXT_ONLY: *kind = MenuRowKind::kValue; return true;
+        case MENU_WIDGET_UNSUPPORTED: return false;
+    }
+    return false;
+}
+
+int MenuModelRows(const ImguiSettingRow* rows, const int* shown, const int* custom, int count,
+                  MenuModelRow* out, int max) {
+    if (rows == nullptr || shown == nullptr || out == nullptr || count <= 0 || max <= 0) return 0;
+    int written = 0;
+    const char* group = nullptr;
+    for (int i = 0; i < count && written < max; ++i) {
+        if (!shown[i]) continue;
+        MenuRowKind kind = MenuRowKind::kValue;
+        if (!MenuRowKindOfSetting(&rows[i], &kind)) continue;
+        const char* title = rows[i].group;
+        if (title != nullptr) {
+            if (group == nullptr || std::strcmp(title, group) != 0) {
+                out[written].index = i;
+                out[written].custom = false;
+                out[written].group = title;
+                ++written;
+                group = title;
+                if (written >= max) break;
+            } else {
+                out[written].index = i;
+                out[written].custom = false;
+                out[written].group = nullptr;
+                ++written;
+            }
+        } else {
+            out[written].index = i;
+            out[written].custom = false;
+            out[written].group = nullptr;
+            ++written;
+        }
+        if (written >= max) break;
+        if (custom != nullptr && custom[i]) {
+            out[written].index = i;
+            out[written].custom = true;
+            out[written].group = nullptr;
+            ++written;
+        }
+    }
+    return written;
+}
+
+} // namespace menu

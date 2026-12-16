@@ -153,6 +153,17 @@ int MenuSliderInt(float fraction, int lo, int hi, int step);
 // Returns the float at fraction, clamped to lo..hi; fraction 1 gives hi.
 float MenuSliderFloat(float fraction, float lo, float hi);
 
+// Returns one step of value up (direction 1) or down (-1), clamped to lo..hi.
+// A step below 1 counts as 1; the result cannot overflow.
+int MenuStepInt(int value, int lo, int hi, int step, int direction);
+
+// Returns value rounded to 0.01 and clamped to lo..hi.
+float MenuRoundFloat(float value, float lo, float hi);
+
+// Returns one step of value up (direction 1) or down (-1). The step is
+// (hi - lo) / 100, at least 0.01; the result is rounded to 0.01 and clamped.
+float MenuStepFloat(float value, float lo, float hi, int direction);
+
 // Returns the popup rectangle inside the window, below or above the row.
 MenuRect MenuPopupRect(const MenuRect& row, const MenuRect& window, float content_w,
                        float content_h, float scale);

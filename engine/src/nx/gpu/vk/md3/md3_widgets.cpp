@@ -111,20 +111,6 @@ int SnapToStep(int value, int min, int max, int step) {
     return std::clamp(snapped, min, max);
 }
 
-ImVec2 TextSize(const char* text, float size, ImFont* font = nullptr) {
-    if (font == nullptr) font = ImGui::GetFont();
-    if (font == nullptr || text == nullptr) return ImVec2(0.0f, size);
-    return font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
-}
-
-void DrawTextAt(const char* text, ImVec2 pos, float size, ImU32 color, float alpha_mul = 1.0f,
-                ImFont* font = nullptr) {
-    ImDrawList* draw = ImGui::GetWindowDrawList();
-    if (font == nullptr) font = ImGui::GetFont();
-    if (draw == nullptr || font == nullptr || text == nullptr) return;
-    draw->AddText(font, size, pos, FadeColor(color, alpha_mul), text);
-}
-
 void DrawTextCentered(const char* text, const ImRect& box, float size, ImU32 color,
                       float alpha_mul = 1.0f, ImFont* font = nullptr) {
     const ImVec2 text_size = TextSize(text, size, font);
@@ -147,19 +133,6 @@ void DrawTextWrappedAt(const char* text, ImVec2 pos, float size, ImU32 color, fl
     ImFont* font = ImGui::GetFont();
     if (draw == nullptr || font == nullptr || text == nullptr) return;
     draw->AddText(font, size, pos, FadeColor(color, alpha_mul), text, nullptr, wrap_width);
-}
-
-void DrawIcon(uint32_t codepoint, const ImRect& box, float size, ImU32 color,
-              float alpha_mul = 1.0f) {
-    char utf8[5];
-    imgui_text_utf8_encode(codepoint, utf8);
-    DrawTextCentered(utf8, box, size, color, alpha_mul);
-}
-
-void DrawFocusRing(const ImRect& box, float rounding, const Theme& theme, bool focus_visible) {
-    if (!focus_visible) return;
-    ImGui::GetWindowDrawList()->AddRect(box.Min, box.Max, FadeColor(ToImU32(theme.scheme.secondary)),
-                                        rounding, kFocusRingPx * theme.scale, 0);
 }
 
 // The page window: the outermost child window above the widget, so the page
@@ -196,14 +169,6 @@ FocusedRowCapture g_focused_row{};
 
 // The last card's content above the size ImGui gave it from the last frame.
 float g_card_growth = 0.0f;
-
-struct ItemState {
-    bool hovered;
-    bool held;
-    bool pressed;
-    bool focused;
-    bool focus_visible;
-};
 
 // Marks the row that the page's nav scroll follows: its whole box, its id and its ordinal among the rows with a
 // right part (-1 without one).
@@ -242,20 +207,9 @@ ItemState RunItem(const ImRect& box, ImGuiID id) {
     return state;
 }
 
-float TweenLayerAlpha(TweenId id, const ItemState& state) {
-    const float target = state.held            ? kStatePress
-                         : state.focus_visible ? kStateFocus
-                         : state.hovered       ? kStateHover
-                                               : 0.0f;
-    return Tween(id ^ kStateLayerSalt, target, kDurationShortMs, kCurveStandard);
-}
-
 ImU32 LayerForState(TweenId id, ImU32 container, ImU32 on_color, const ItemState& state) {
     return StateLayer(container, on_color, TweenLayerAlpha(id, state));
 }
-
-// The visible area of the page window.
-ImRect PageVisibleRect() { return PageWindow()->InnerRect; }
 
 void DrawTooltip(const char* label, const Theme& theme) {
     const float s = theme.scale;
@@ -274,6 +228,41 @@ void DrawTooltip(const char* label, const Theme& theme) {
 }
 
 } // namespace
+
+ImVec2 TextSize(const char* text, float size, ImFont* font) {
+    if (font == nullptr) font = ImGui::GetFont();
+    if (font == nullptr || text == nullptr) return ImVec2(0.0f, size);
+    return font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+}
+
+void DrawTextAt(const char* text, ImVec2 pos, float size, ImU32 color, float alpha_mul, ImFont* font) {
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    if (font == nullptr) font = ImGui::GetFont();
+    if (draw == nullptr || font == nullptr || text == nullptr) return;
+    draw->AddText(font, size, pos, FadeColor(color, alpha_mul), text);
+}
+
+void DrawIcon(uint32_t codepoint, const ImRect& box, float size, ImU32 color, float alpha_mul) {
+    char utf8[5];
+    imgui_text_utf8_encode(codepoint, utf8);
+    DrawTextCentered(utf8, box, size, color, alpha_mul);
+}
+
+void DrawFocusRing(const ImRect& box, float rounding, const Theme& theme, bool focus_visible) {
+    if (!focus_visible) return;
+    ImGui::GetWindowDrawList()->AddRect(box.Min, box.Max, FadeColor(ToImU32(theme.scheme.secondary)),
+                                        rounding, kFocusRingPx * theme.scale, 0);
+}
+
+float TweenLayerAlpha(TweenId id, const ItemState& state) {
+    const float target = state.held            ? kStatePress
+                         : state.focus_visible ? kStateFocus
+                         : state.hovered       ? kStateHover
+                                               : 0.0f;
+    return Tween(id ^ kStateLayerSalt, target, kDurationShortMs, kCurveStandard);
+}
+
+ImRect PageVisibleRect() { return PageWindow()->InnerRect; }
 
 bool Button(const char* id, const char* label, ButtonKind kind) {
     const Theme& theme = CurrentTheme();
@@ -494,37 +483,31 @@ bool StateSlotRow(const char* id, const char* name, const char* detail, bool use
     return state.pressed;
 }
 
-bool Switch(const char* id, bool* value) {
-    if (value == nullptr) return false;
+void DrawSwitch(const ImRect& box, bool value, bool enabled, ImGuiID tween_id, const ItemState& state) {
     const Theme& theme = CurrentTheme();
     const float s = theme.scale;
-    const float width = kSwitchWidthPx * s;
-    const float height = kSwitchHeightPx * s;
-    const float handle_on = kSwitchHandlePx * s;
-    const float handle_off = kSwitchHandleUnselectedPx * s;
-    const float margin = kSwitchHandleMarginPx * s;
-    const ImVec2 origin = ImGui::GetCursorScreenPos();
-    const ImRect box(origin, ImVec2(origin.x + width, origin.y + height));
-    const ImGuiID item_id = ImGui::GetID(id);
-    const ItemState state = RunItem(box, item_id);
-    if (state.pressed) {
-        *value = !*value;
-    }
+    const float height = box.GetHeight();
+    const float base_height = kSwitchHeightPx * s;
+    const float ratio = base_height > 0.0f ? height / base_height : 1.0f;
+    const float handle_on = kSwitchHandlePx * s * ratio;
+    const float handle_off = kSwitchHandleUnselectedPx * s * ratio;
+    const float margin = kSwitchHandleMarginPx * s * ratio;
+    const float alpha = enabled ? 1.0f : kDisabledAlpha;
 
-    const float on_t = Tween(item_id ^ kSwitchSalt, *value ? 1.0f : 0.0f, kDurationShortLongMs,
+    const float on_t = Tween(tween_id ^ kSwitchSalt, value ? 1.0f : 0.0f, kDurationShortLongMs,
                              kCurveStandard);
     const ImU32 outline = ToImU32(theme.scheme.outline);
     const ImU32 on_primary = ToImU32(theme.scheme.on_primary);
     ImU32 track = StateLayer(ToImU32(theme.scheme.surface_container_highest),
                              ToImU32(theme.scheme.primary), on_t);
-    track = LayerForState(item_id, track, *value ? on_primary : ToImU32(theme.scheme.on_surface),
+    track = LayerForState(tween_id, track, value ? on_primary : ToImU32(theme.scheme.on_surface),
                           state);
 
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const float rounding = height * 0.5f;
-    draw->AddRectFilled(box.Min, box.Max, FadeColor(track), rounding);
+    draw->AddRectFilled(box.Min, box.Max, FadeColor(track, alpha), rounding);
     if (on_t < 1.0f) {
-        draw->AddRect(box.Min, box.Max, FadeColor(StateLayerOver(outline, 1.0f - on_t)), rounding,
+        draw->AddRect(box.Min, box.Max, FadeColor(StateLayerOver(outline, 1.0f - on_t), alpha), rounding,
                       2.0f * s);
     }
 
@@ -534,8 +517,25 @@ bool Switch(const char* id, bool* value) {
     const float on_center = box.Max.x - margin - handle_on * 0.5f;
     const float handle_x = off_center + (on_center - off_center) * on_t;
     draw->AddCircleFilled(ImVec2(handle_x, box.Min.y + height * 0.5f), handle_radius,
-                          FadeColor(StateLayer(outline, on_primary, on_t)), 0);
+                          FadeColor(StateLayer(outline, on_primary, on_t), alpha), 0);
     DrawFocusRing(box, rounding, theme, state.focus_visible);
+}
+
+bool Switch(const char* id, bool* value) {
+    if (value == nullptr) return false;
+    const Theme& theme = CurrentTheme();
+    const float s = theme.scale;
+    const float width = kSwitchWidthPx * s;
+    const float height = kSwitchHeightPx * s;
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const ImRect box(origin, ImVec2(origin.x + width, origin.y + height));
+    const ImGuiID item_id = ImGui::GetID(id);
+    const ItemState state = RunItem(box, item_id);
+    if (state.pressed) {
+        *value = !*value;
+    }
+    // BeginDisabled of the caller already fades the style alpha: no second fade here.
+    DrawSwitch(box, *value, true, item_id, state);
     return state.pressed;
 }
 
@@ -763,6 +763,60 @@ void RowEnd() {
     ImGui::Dummy(ImVec2(0.0f, 0.0f));
 }
 
+bool ComboItems(int* index, const char* const* items, int count, const int* disabled, int disabled_count,
+                bool* closing, float menu_alpha) {
+    if (index == nullptr || items == nullptr || count <= 0) return false;
+    const Theme& theme = CurrentTheme();
+    const float s = theme.scale;
+    const float item_height = kMenuItemHeightPx * s;
+    const float item_width = ImGui::GetContentRegionAvail().x;
+    const ImU32 on_surface = ToImU32(theme.scheme.on_surface);
+    const ImU32 selected_bg = ToImU32(theme.scheme.secondary_container);
+    const ImU32 selected_text = ToImU32(theme.scheme.on_secondary_container);
+    const int current = (*index >= 0 && *index < count) ? *index : 0;
+    bool picked = false;
+    for (int i = 0; i < count; ++i) {
+        ImGui::PushID(i);
+        const ImVec2 item_origin = ImGui::GetCursorScreenPos();
+        const ImRect item_box(item_origin,
+                              ImVec2(item_origin.x + item_width, item_origin.y + item_height));
+        const ImGuiID item_id = ImGui::GetID("##item");
+        const bool item_disabled = menu_combo_item_disabled(i, disabled, disabled_count) != 0;
+        if (item_disabled) ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
+        ItemState item_state = RunItem(item_box, item_id);
+        if (item_disabled) ImGui::PopItemFlag();
+        const bool item_closing = closing != nullptr && *closing;
+        if (item_closing) item_state = ItemState{};
+        const bool selected = i == current;
+        const float layer = item_disabled ? 0.0f : TweenLayerAlpha(item_id, item_state);
+        ImDrawList* menu_draw = ImGui::GetWindowDrawList();
+        if (selected) {
+            menu_draw->AddRectFilled(item_box.Min, item_box.Max,
+                                     FadeColor(layer > 0.0f ? StateLayer(selected_bg, on_surface, layer)
+                                                            : selected_bg,
+                                               menu_alpha));
+        } else if (layer > 0.0f) {
+            menu_draw->AddRectFilled(item_box.Min, item_box.Max,
+                                     FadeColor(StateLayerOver(on_surface, layer), menu_alpha));
+        }
+        const ImVec2 item_text_size = TextSize(items[i], theme.body_large);
+        const float text_alpha = menu_alpha * (item_disabled ? kDisabledAlpha : 1.0f);
+        DrawTextAt(items[i],
+                   ImVec2(item_box.Min.x + kMenuItemPaddingPx * s,
+                          item_box.Min.y + (item_height - item_text_size.y) * 0.5f),
+                   theme.body_large,
+                   item_disabled ? on_surface : (selected ? selected_text : on_surface), text_alpha);
+        if (item_state.pressed && !item_disabled) {
+            if (!selected) *index = i;
+            picked = true;
+            if (closing != nullptr) *closing = true;
+        }
+        if (selected && !(closing != nullptr && *closing)) ImGui::SetItemDefaultFocus();
+        ImGui::PopID();
+    }
+    return picked;
+}
+
 bool Combo(const char* id, int* index, const char* const* items, int count, const int* disabled,
            int disabled_count) {
     if (id == nullptr || index == nullptr || items == nullptr || count <= 0) return false;
@@ -923,52 +977,14 @@ bool Combo(const char* id, int* index, const char* const* items, int count, cons
                 FadeColor(ToImU32(theme.scheme.surface_container), menu_alpha), kMenuCornerPx * s);
             popup_draw->PushClipRect(ImVec2(window_pos.x, reveal_top),
                                      ImVec2(window_pos.x + width, reveal_top + shown_height), true);
-            const float item_width = ImGui::GetContentRegionAvail().x;
-            const ImU32 selected_bg = ToImU32(theme.scheme.secondary_container);
-            const ImU32 selected_text = ToImU32(theme.scheme.on_secondary_container);
-            for (int i = 0; i < count; ++i) {
-                ImGui::PushID(i);
-                const ImVec2 item_origin = ImGui::GetCursorScreenPos();
-                const ImRect item_box(
-                    item_origin, ImVec2(item_origin.x + item_width, item_origin.y + item_height));
-                const ImGuiID item_id = ImGui::GetID("##item");
-                const bool item_disabled = menu_combo_item_disabled(i, disabled, disabled_count) != 0;
-                if (item_disabled) ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
-                ItemState item_state = RunItem(item_box, item_id);
-                if (item_disabled) ImGui::PopItemFlag();
-                if (closing) item_state = ItemState{};
-                const bool selected = i == current;
-                const float layer = item_disabled ? 0.0f : TweenLayerAlpha(item_id, item_state);
-                ImDrawList* menu_draw = ImGui::GetWindowDrawList();
-                if (selected) {
-                    menu_draw->AddRectFilled(
-                        item_box.Min, item_box.Max,
-                        FadeColor(layer > 0.0f ? StateLayer(selected_bg, on_surface, layer)
-                                               : selected_bg,
-                                  menu_alpha));
-                } else if (layer > 0.0f) {
-                    menu_draw->AddRectFilled(item_box.Min, item_box.Max,
-                                             FadeColor(StateLayerOver(on_surface, layer), menu_alpha));
-                }
-                const ImVec2 item_text_size = TextSize(items[i], theme.body_large);
-                const float text_alpha = menu_alpha * (item_disabled ? kDisabledAlpha : 1.0f);
-                DrawTextAt(items[i],
-                           ImVec2(item_box.Min.x + kMenuItemPaddingPx * s,
-                                  item_box.Min.y + (item_height - item_text_size.y) * 0.5f),
-                           theme.body_large,
-                           item_disabled ? on_surface : (selected ? selected_text : on_surface),
-                           text_alpha);
-                if (item_state.pressed && !item_disabled) {
-                    if (!selected) {
-                        *index = i;
-                        changed = true;
-                    }
-                    closing = true;
-                    g_combo_closing_id = field_id;
-                    ResetTween(field_id ^ kComboAlphaSalt, menu_alpha);
-                }
-                if (selected && !closing) ImGui::SetItemDefaultFocus();
-                ImGui::PopID();
+            const bool index_valid = *index >= 0 && *index < count;
+            const int before_index = *index;
+            if (ComboItems(index, items, count, disabled, disabled_count, &closing, menu_alpha)) {
+                if (index_valid ? (*index != current)
+                                : (*index != before_index && *index >= 0 && *index < count))
+                    changed = true;
+                g_combo_closing_id = field_id;
+                ResetTween(field_id ^ kComboAlphaSalt, menu_alpha);
             }
             popup_draw->PopClipRect();
         }

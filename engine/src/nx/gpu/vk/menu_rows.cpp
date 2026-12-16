@@ -375,6 +375,42 @@ float MenuSliderFloat(float fraction, float lo, float hi) {
     return lo + fraction * (hi - lo);
 }
 
+int MenuStepInt(int value, int lo, int hi, int step, int direction) {
+    if (hi <= lo) return lo;
+    const int64_t step64 = step < 1 ? 1 : static_cast<int64_t>(step);
+    const int64_t lo64 = static_cast<int64_t>(lo);
+    const int64_t hi64 = static_cast<int64_t>(hi);
+    int64_t next = static_cast<int64_t>(value);
+    if (direction > 0)
+        next += step64;
+    else if (direction < 0)
+        next -= step64;
+    if (next > hi64) next = hi64;
+    if (next < lo64) next = lo64;
+    return static_cast<int>(next);
+}
+
+float MenuRoundFloat(float value, float lo, float hi) {
+    if (!(hi >= lo)) return lo;
+    if (std::isnan(value)) return lo;
+    const float rounded = static_cast<float>(std::round(static_cast<double>(value) * 100.0) / 100.0);
+    if (rounded < lo) return lo;
+    if (rounded > hi) return hi;
+    return rounded;
+}
+
+float MenuStepFloat(float value, float lo, float hi, int direction) {
+    if (!(hi >= lo)) return lo;
+    double step = (static_cast<double>(hi) - static_cast<double>(lo)) / 100.0;
+    if (step < 0.01) step = 0.01;
+    double next = static_cast<double>(value);
+    if (direction > 0)
+        next += step;
+    else if (direction < 0)
+        next -= step;
+    return MenuRoundFloat(static_cast<float>(next), lo, hi);
+}
+
 MenuRect MenuPopupRect(const MenuRect& row, const MenuRect& window, float content_w,
                        float content_h, float scale) {
     const float s = ValidScale(scale);

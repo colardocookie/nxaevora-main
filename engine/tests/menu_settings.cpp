@@ -54,6 +54,17 @@ void CheckDisabled(int index, const int* disabled, int count, bool expected, con
     Check((menu_combo_item_disabled(index, disabled, count) != 0) == expected, what);
 }
 
+void CheckKind(const ImguiSettingRow& row, bool ok, menu::MenuRowKind expected, const char* what) {
+    menu::MenuRowKind kind = menu::MenuRowKind::kValue;
+    Check(menu::MenuRowKindOfSetting(&row, &kind) == ok, what);
+    if (ok) Check(kind == expected, what);
+}
+
+bool GroupIs(const menu::MenuModelRow& row, const char* expected) {
+    if (expected == nullptr) return row.group == nullptr;
+    return row.group != nullptr && std::strcmp(row.group, expected) == 0;
+}
+
 } // namespace
 
 int main() {
@@ -194,6 +205,108 @@ int main() {
         Check(menu_settings_cards(all_hidden, shown_all, 3, small, 2) == 3,
               "a max below the card count gives the full count");
         Check(small[0] == 0 && small[1] == 1 && small[2] == -1, "only max starts are written");
+    }
+
+    // Row kinds of the settings widgets.
+    {
+        CheckKind(Row(IMGUI_SETTING_INT, 10, 1000, 1, 0, 7), true, menu::MenuRowKind::kDropdown,
+                  "presets row is a dropdown");
+        CheckKind(Row(IMGUI_SETTING_INT, 0, 3, 1, 1, 0), true, menu::MenuRowKind::kDropdown,
+                  "int words row is a dropdown");
+        CheckKind(Row(IMGUI_SETTING_INT, 0, 1, 1, 0, 0), true, menu::MenuRowKind::kSwitch,
+                  "int 0..1 row is a switch");
+        CheckKind(Row(IMGUI_SETTING_INT, 0, 10, 1, 0, 0), true, menu::MenuRowKind::kSlider,
+                  "short int row is a slider");
+        CheckKind(Row(IMGUI_SETTING_FLOAT, 0, 2, 1, 0, 0), true, menu::MenuRowKind::kSlider,
+                  "float range row is a slider");
+        CheckKind(Row(IMGUI_SETTING_INT, 0, 100, 1, 0, 0), true, menu::MenuRowKind::kNumber,
+                  "long int row is a number");
+        CheckKind(Row(IMGUI_SETTING_TEXT, 0, 0, 1, 0, 0), true, menu::MenuRowKind::kText,
+                  "text row is a text row");
+        CheckKind(Row(IMGUI_SETTING_FLOAT, 1, 1, 1, 0, 0), false, menu::MenuRowKind::kValue,
+                  "unsupported row has no kind");
+        menu::MenuRowKind kind = menu::MenuRowKind::kValue;
+        Check(!menu::MenuRowKindOfSetting(nullptr, &kind), "NULL row has no kind");
+    }
+
+    // Model row order, groups and custom rows.
+    {
+        const char* a = "A";
+        const char* b = "B";
+        const char* groups[4] = {a, a, nullptr, b};
+        ImguiSettingRow rows[4];
+        for (int i = 0; i < 4; ++i) {
+            rows[i] = Row(IMGUI_SETTING_INT, 0, 10, 1, 0, 0);
+            rows[i].group = groups[i];
+        }
+        const int all[4] = {1, 1, 1, 1};
+        menu::MenuModelRow out[8] = {};
+        Check(menu::MenuModelRows(rows, all, nullptr, 4, out, 8) == 4, "four shown rows give four entries");
+        Check(out[0].index == 0 && !out[0].custom && GroupIs(out[0], "A"), "first group title is A");
+        Check(out[1].index == 1 && !out[1].custom && GroupIs(out[1], nullptr), "same title has no title");
+        Check(out[2].index == 2 && !out[2].custom && GroupIs(out[2], nullptr), "no group joins previous");
+        Check(out[3].index == 3 && !out[3].custom && GroupIs(out[3], "B"), "group B starts with B");
+
+        const int hidden_first[4] = {0, 1, 1, 1};
+        Check(menu::MenuModelRows(rows, hidden_first, nullptr, 4, out, 8) == 3,
+              "a hidden first row gives three entries");
+        Check(out[0].index == 1 && GroupIs(out[0], "A"), "hidden first row: second row has title A");
+        Check(out[1].index == 2 && GroupIs(out[1], nullptr), "hidden first row: no group row has no title");
+        Check(out[2].index == 3 && GroupIs(out[2], "B"), "hidden first row: B keeps its title");
+
+        ImguiSettingRow first_plain[2] = {rows[0], rows[0]};
+        first_plain[0].group = nullptr;
+        first_plain[1].group = a;
+        const int two[2] = {1, 1};
+        Check(menu::MenuModelRows(first_plain, two, nullptr, 2, out, 8) == 2,
+              "no group then A gives two entries");
+        Check(GroupIs(out[0], nullptr) && GroupIs(out[1], "A"), "no group then A has titles NULL, A");
+
+        const int second_custom[4] = {0, 1, 0, 0};
+        Check(menu::MenuModelRows(rows, all, second_custom, 4, out, 8) == 5,
+              "custom on the second row adds one entry");
+        Check(out[1].index == 1 && !out[1].custom, "second row entry stays before its custom entry");
+        Check(out[2].index == 1 && out[2].custom && GroupIs(out[2], nullptr),
+              "custom entry follows with same index and no group");
+        Check(out[3].index == 2 && GroupIs(out[3], nullptr), "entries after custom row keep their order");
+
+        const int last_custom[2] = {0, 1};
+        menu::MenuModelRow last_out[4] = {};
+        Check(menu::MenuModelRows(first_plain, two, last_custom, 2, last_out, 4) == 3,
+              "custom on the last row is still there");
+        Check(last_out[2].index == 1 && last_out[2].custom && GroupIs(last_out[2], nullptr),
+              "last custom entry has its row index");
+
+        const int hidden_second[2] = {1, 0};
+        const int hidden_custom[2] = {0, 1};
+        Check(menu::MenuModelRows(first_plain, hidden_second, hidden_custom, 2, out, 8) == 1,
+              "hidden row with a custom flag gives no entry");
+        Check(out[0].index == 0 && !out[0].custom, "only the shown row is written");
+
+        ImguiSettingRow with_unsupported[3] = {
+            Row(IMGUI_SETTING_INT, 0, 10, 1, 0, 0),
+            Row(IMGUI_SETTING_FLOAT, 1, 1, 1, 0, 0),
+            Row(IMGUI_SETTING_INT, 0, 10, 1, 0, 0),
+        };
+        for (int i = 0; i < 3; ++i) with_unsupported[i].group = a;
+        const int three[3] = {1, 1, 1};
+        Check(menu::MenuModelRows(with_unsupported, three, nullptr, 3, out, 8) == 2,
+              "unsupported row between two rows of A gives two entries");
+        Check(out[0].index == 0 && GroupIs(out[0], "A"), "first A row has title A");
+        Check(out[1].index == 2 && GroupIs(out[1], nullptr), "second A row has no second title A");
+
+        for (int i = 0; i < 4; ++i) {
+            out[i].index = -99;
+            out[i].custom = true;
+            out[i].group = b;
+        }
+        Check(menu::MenuModelRows(rows, all, nullptr, 4, out, 2) == 2, "max 2 gives two entries");
+        Check(out[0].index == 0 && out[1].index == 1, "max 2 writes the first two entries");
+        Check(out[2].index == -99 && out[2].custom && out[2].group == b,
+              "max 2 writes nothing behind the entries");
+        Check(menu::MenuModelRows(nullptr, all, nullptr, 4, out, 8) == 0, "NULL rows give 0");
+        Check(menu::MenuModelRows(rows, nullptr, nullptr, 4, out, 8) == 0, "NULL shown gives 0");
+        Check(menu::MenuModelRows(rows, all, nullptr, 4, nullptr, 8) == 0, "NULL out gives 0");
     }
 
     std::puts("menu_settings: ok");

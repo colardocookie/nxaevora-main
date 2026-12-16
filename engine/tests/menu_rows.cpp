@@ -766,6 +766,32 @@ bool PopupCases() {
     return true;
 }
 
+bool StepCases() {
+    if (!CheckIndex("step int 5 up 1", menu::MenuStepInt(5, 0, 10, 1, 1), 6)) return false;
+    if (!CheckIndex("step int 5 down 1", menu::MenuStepInt(5, 0, 10, 1, -1), 4)) return false;
+    if (!CheckIndex("step int 10 up clamps", menu::MenuStepInt(10, 0, 10, 1, 1), 10)) return false;
+    if (!CheckIndex("step int 0 down clamps", menu::MenuStepInt(0, 0, 10, 1, -1), 0)) return false;
+    if (!CheckIndex("step int 9 step 4 clamps", menu::MenuStepInt(9, 0, 10, 4, 1), 10)) return false;
+    if (!CheckIndex("step int step 0 counts as 1", menu::MenuStepInt(5, 0, 10, 0, 1), 6)) return false;
+    if (!CheckIndex("step int 20 down clamps", menu::MenuStepInt(20, 0, 10, 1, -1), 10)) return false;
+    if (!CheckIndex("step int INT_MAX up", menu::MenuStepInt(INT_MAX, INT_MIN, INT_MAX, 1, 1), INT_MAX))
+        return false;
+    if (!CheckIndex("step int INT_MIN down", menu::MenuStepInt(INT_MIN, INT_MIN, INT_MAX, 1, -1), INT_MIN))
+        return false;
+
+    if (!Near("step float 1.0 up", menu::MenuStepFloat(1.0f, 0.5f, 2.5f, 1), 1.02)) return false;
+    if (!Near("step float 1.0 down", menu::MenuStepFloat(1.0f, 0.5f, 2.5f, -1), 0.98)) return false;
+    if (!Near("step float 2.5 up clamps", menu::MenuStepFloat(2.5f, 0.5f, 2.5f, 1), 2.5)) return false;
+    if (!Near("step float 0.5 down clamps", menu::MenuStepFloat(0.5f, 0.5f, 2.5f, -1), 0.5)) return false;
+    if (!Near("step float minimum step 0.01", menu::MenuStepFloat(0.1f, 0.0f, 0.2f, 1), 0.11)) return false;
+
+    if (!Near("round float 1.234", menu::MenuRoundFloat(1.234f, 0.0f, 2.0f), 1.23)) return false;
+    if (!Near("round float 1.236", menu::MenuRoundFloat(1.236f, 0.0f, 2.0f), 1.24)) return false;
+    if (!Near("round float clamps high", menu::MenuRoundFloat(3.0f, 0.0f, 2.0f), 2.0)) return false;
+    if (!Near("round float clamps low", menu::MenuRoundFloat(-1.0f, 0.0f, 2.0f), 0.0)) return false;
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -777,6 +803,7 @@ int main() {
     if (!NarrowCases()) return 1;
     if (!SliderCases()) return 1;
     if (!PopupCases()) return 1;
+    if (!StepCases()) return 1;
 
     std::printf("menu_rows_test: all cases passed\n");
     return 0;

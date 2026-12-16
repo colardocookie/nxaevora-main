@@ -13,11 +13,23 @@
 
 #include "imgui.h"
 #include "nx/gpu/vk/md3/md3_layout.h"
+#include "nx/gpu/vk/md3/md3_motion.h"
 
 struct ImGuiWindow;
 struct ImRect;
 
 namespace md3 {
+
+struct Theme;
+
+// The state of one item in the frame, from RunItem's ButtonBehavior.
+struct ItemState {
+    bool hovered = false;
+    bool held = false;
+    bool pressed = false;
+    bool focused = false;
+    bool focus_visible = false;
+};
 
 // The Material Symbols Rounded code points of the icons that the mockup uses.
 // Source: google/material-design-icons, variablefont/
@@ -168,6 +180,29 @@ bool StateSlotRow(const char* id, const char* name, const char* detail, bool use
 // Draws a switch of 44x26 at 1080p and toggles the value when it is pressed.
 bool Switch(const char* id, bool* value);
 
+// The text size of the regular font unless font is given; a NULL font or text gives (0, size).
+ImVec2 TextSize(const char* text, float size, ImFont* font = nullptr);
+
+// Draws text at pos with the current window draw list.
+void DrawTextAt(const char* text, ImVec2 pos, float size, ImU32 color, float alpha_mul = 1.0f,
+                ImFont* font = nullptr);
+
+// Draws a centered Material Symbols icon glyph in box.
+void DrawIcon(uint32_t codepoint, const ImRect& box, float size, ImU32 color, float alpha_mul = 1.0f);
+
+// Draws the focus ring of a widget box.
+void DrawFocusRing(const ImRect& box, float rounding, const Theme& theme, bool focus_visible);
+
+// The state layer alpha of an item for hover, focus and press.
+float TweenLayerAlpha(TweenId id, const ItemState& state);
+
+// The visible area of the page window.
+ImRect PageVisibleRect();
+
+// Draws the switch in box with the given value and enabled state. The handle
+// sizes follow the height of box; the state layer and the ring use tween_id and state.
+void DrawSwitch(const ImRect& box, bool value, bool enabled, ImGuiID tween_id, const ItemState& state);
+
 // Draws a navigation rail item: an icon and label in a full pill, or only a
 // centered icon with a tooltip of the label when collapsed.
 bool NavItem(const char* id, uint32_t icon_code, const char* label, bool selected, bool collapsed);
@@ -210,6 +245,12 @@ void RowEnd();
 // Returns true on a change.
 bool Combo(const char* id, int* index, const char* const* items, int count, const int* disabled = nullptr,
            int disabled_count = 0);
+
+// Draws the items of an open dropdown popup in the current window. closing
+// disables the items and is set on a pick; menu_alpha fades the items. Returns
+// true when an item was picked.
+bool ComboItems(int* index, const char* const* items, int count, const int* disabled, int disabled_count,
+                bool* closing, float menu_alpha);
 
 // A slider with an optional step. Returns true on a change.
 bool SliderInt(const char* id, int* value, int min, int max, int step, const char* format);
