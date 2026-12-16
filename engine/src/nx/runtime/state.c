@@ -1201,7 +1201,10 @@ int state_save(const char* path, char* why, size_t whysize) {
     }
     /* what the GPU holds of guest memory lands, and stays landed while the state is written: the GPU is held */
     if (g_renderer->flush_targets) g_renderer->flush_targets();
-    if (g_gpu_mapping_begin) g_gpu_mapping_begin(0, 0, 1);
+    if (g_gpu_mapping_begin) {
+        GpuMapChange ch = {.gva = 0, .size = 0, .full = 1, .cpu = NULL, .ncpu = 0, .site = MAP_SITE_SAVE};
+        g_gpu_mapping_begin(&ch);
+    }
     own_land_all();
     t_land = plat_ns();
     header_make(&h);

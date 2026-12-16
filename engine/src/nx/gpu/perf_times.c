@@ -7,6 +7,7 @@
 #include <string.h>
 
 int g_perf_times;
+int g_xfb_hold;
 int g_perf_probes;
 int g_perf_draw;
 int g_perf_draw_active;
@@ -20,6 +21,9 @@ int g_perf_compare;
 int g_patch_hash;
 PerfCaps g_perf_caps;
 PerfWriteSub g_perf_write_sub;
+PerfWriteTouch g_perf_write_touch;
+PerfXfbHold g_perf_xfb_hold;
+PerfMapSite g_perf_map_site;
 PerfP29 g_perf_p29;
 PerfMem g_perf_mem;
 PerfWaits g_perf_waits;
@@ -1695,5 +1699,94 @@ size_t perf_write_sub_line(PerfWriteSub* c, uint32_t frames, char* out, size_t s
                       n ? (double)ns[i] / n / 1e3 : 0.0);
         }
     }
+    return at < size ? at : size - 1;
+}
+uint64_t perf_touch_lines(const void* p, uint64_t size) {
+    if (!p || !size) return 0;
+    const volatile unsigned char* b = p;
+    uint64_t sum = 0;
+    for (uint64_t at = 0; at < size; at += PERF_TOUCH_LINE) sum += b[at];
+    return sum + b[size - 1];
+}
+void perf_write_touch_add(PerfWriteTouch* c, int release, const uint64_t ns[PWT_PARTS], uint64_t results,
+                          uint64_t nodst) {
+    const int k = release ? 0 : 1;
+    for (int i = 0; i < PWT_PARTS; i++) __atomic_fetch_add(&c->ns[k][i], ns[i], __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c->results[k], results, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c->nodst[k], nodst, __ATOMIC_RELAXED);
+}
+size_t perf_write_touch_line(PerfWriteTouch* c, uint32_t frames, char* out, size_t size) {
+    static const char* const where[2] = {"release", "elsewhere"};
+    static const char* const parts[PWT_PARTS] = {"res", "org", "cur"};
+    if (!size) return 0;
+    const double f = frames ? frames : 1;
+    size_t at = putf(out, size, 0, "perf-write-touch: frames=%u", frames ? frames : 1);
+    for (int k = 0; k < 2; k++) {
+        uint64_t ns[PWT_PARTS];
+        for (int i = 0; i < PWT_PARTS; i++) ns[i] = take64(&c->ns[k][i]);
+        const uint64_t results = take64(&c->results[k]), nodst = take64(&c->nodst[k]);
+        at = putf(out, size, at, " %s=%.1f nodst=%.1f", where[k], results / f, nodst / f);
+        for (int i = 0; i < PWT_PARTS; i++)
+            at = putf(out, size, at, " %s=%.3f/%.2f", parts[i], (double)ns[i] / f / 1e6,
+                      results ? (double)ns[i] / results / 1e3 : 0.0);
+    }
+    return at < size ? at : size - 1;
+}
+void perf_xfb_hold_add(PerfXfbHold* c, int which, uint64_t n) {
+    __atomic_fetch_add(&c->v[which], n, __ATOMIC_RELAXED);
+}
+void perf_xfb_hold_max(PerfXfbHold* c, int which, uint64_t n) {
+    uint64_t old = __atomic_load_n(&c->v[which], __ATOMIC_RELAXED);
+    while (n > old && !__atomic_compare_exchange_n(&c->v[which], &old, n, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+size_t perf_xfb_hold_line(PerfXfbHold* c, uint32_t frames, char* out, size_t size) {
+    if (!size) return 0;
+    const double f = frames ? frames : 1;
+    uint64_t v[XH_N];
+    for (int i = 0; i < XH_N; i++) v[i] = take64(&c->v[i]);
+    const uint64_t landed = v[XH_LANDED_NEED] + v[XH_LANDED_ORDER];
+    const double land_us = landed ? (double)v[XH_LAND_NS] / (double)landed / 1e3 : 0.0;
+    size_t at = putf(out, size, 0,
+                     "perf-xfb-hold: frames=%u held=%.2f KB=%.2f superseded=%.2f dropped=%.2f landed_need=%.2f "
+                     "landed_order=%.2f draw=%.2f/%.2f read=%.2f/%.2f write=%.2f/%.2f map_range=%.2f/%.2f "
+                     "map_cpu=%.2f/%.2f map_full=%.2f/%.2f syncwait=%.2f/%.2f signal=%.2f/%.2f held_len=%.2f/%llu "
+                     "lookups=%.2f visited=%.2f long_walks=%.2f ms=%.2f max_ms=%.3f land_us=%.2f",
+                     frames ? frames : 1, v[XH_HELD] / f, v[XH_BYTES] / f / 1024, v[XH_SUPERSEDED] / f,
+                     v[XH_DROPPED] / f, v[XH_LANDED_NEED] / f, v[XH_LANDED_ORDER] / f, v[XH_CALLS_DRAW] / f,
+                     v[XH_LANDED_DRAW] / f, v[XH_CALLS_READ] / f, v[XH_LANDED_READ] / f, v[XH_CALLS_WRITE] / f,
+                     v[XH_LANDED_WRITE] / f, v[XH_CALLS_MAP_RANGE] / f, v[XH_LANDED_MAP_RANGE] / f,
+                     v[XH_CALLS_MAP_CPU] / f, v[XH_LANDED_MAP_CPU] / f, v[XH_CALLS_MAP_FULL] / f,
+                     v[XH_LANDED_MAP_FULL] / f, v[XH_CALLS_SYNCWAIT] / f, v[XH_LANDED_SYNCWAIT] / f,
+                     v[XH_CALLS_SIGNAL] / f, v[XH_LANDED_SIGNAL] / f, v[XH_HELD_LEN_SUM] / f,
+                     (unsigned long long)v[XH_HELD_LEN_MAX], v[XH_LOOKUPS] / f, v[XH_VISITED] / f,
+                     v[XH_LONG_WALKS] / f, v[XH_LAND_NS] / f / 1e6, (double)v[XH_LAND_MAX_NS] / 1e6, land_us);
+    return at < size ? at : size - 1;
+}
+void perf_map_site_add(PerfMapSite* c, int site, uint64_t calls, uint64_t landed, uint64_t ns) {
+    if (site < 0 || site >= (int)PERF_MAP_SITE_N) return;
+    __atomic_fetch_add(&c->calls[site], calls, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c->landed[site], landed, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c->ns[site], ns, __ATOMIC_RELAXED);
+}
+size_t perf_map_site_line(PerfMapSite* c, uint32_t frames, char* out, size_t size) {
+    static const char* const names[PERF_MAP_SITE_N] = {
+        "map", "unmap", "alias_begin", "alias_end", "alias_map", "alias_unmap", "map_pool", "unmap_pool",
+        "heap_set", "map_physical", "unmap_physical", "map_code", "unmap_code", "restore_begin", "gpu", "save"};
+    if (!size) return 0;
+    uint64_t calls[PERF_MAP_SITE_N], landed[PERF_MAP_SITE_N], ns[PERF_MAP_SITE_N];
+    int any = 0;
+    for (int i = 0; i < (int)PERF_MAP_SITE_N; i++) {
+        calls[i] = take64(&c->calls[i]);
+        landed[i] = take64(&c->landed[i]);
+        ns[i] = take64(&c->ns[i]);
+        if (calls[i]) any = 1;
+    }
+    if (!any) return 0;
+    size_t at = putf(out, size, 0, "perf-map-sites: frames=%u", frames ? frames : 1);
+    for (int i = 0; i < (int)PERF_MAP_SITE_N; i++)
+        if (calls[i])
+            at = putf(out, size, at, " %s=%llu/%llu/%.2f", names[i], (unsigned long long)calls[i],
+                      (unsigned long long)landed[i], (double)ns[i] / 1e6);
     return at < size ? at : size - 1;
 }

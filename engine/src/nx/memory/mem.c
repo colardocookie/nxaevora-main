@@ -330,11 +330,15 @@ static int page_range(u64* a, u64* size) {
     *size = end - lo;
     return 1;
 }
-static void mapping_begin(void) {
-    if (g_gpu_mapping_begin) g_gpu_mapping_begin(0, 0, 1);
-}
-static void mapping_end(void) {
-    if (g_gpu_mapping_end) g_gpu_mapping_end();
+/* [addr, addr + size) rounded out to 4 KiB pages; 0 when size is 0 or an end overflows 64 bits */
+static int guest_span(u64 addr, u64 size, GuestSpan* s) {
+    u64 end;
+    if (!size || size > ~0ull - addr) return 0;
+    end = addr + size;
+    if (end > ~0ull - (PAGE - 1)) return 0;
+    s->addr = addr & ~(PAGE - 1);
+    s->size = ((end + (PAGE - 1)) & ~(PAGE - 1)) - s->addr;
+    return 1;
 }
 /* the lowest address from lo, aligned, where size bytes fit below hi with guard free bytes on either side */
 static u64 find_free_nl(u64 lo, u64 hi, u64 size, u64 align, u64 guard) {
@@ -364,6 +368,15 @@ typedef struct {
 static PoolRun* g_run;
 static u32 g_nrun, g_caprun;
 static int g_pool_on; /* plat_alias_init worked; set by mem_init, before other threads */
+/* Pool pages show one host page at more than one CPU address, and index knows CPU pages only: all land when on */
+static void mapping_begin(MapSite site, const GuestSpan* cpu, int ncpu) {
+    if (!g_gpu_mapping_begin) return;
+    GpuMapChange ch = {.gva = 0, .size = 0, .full = 1, .cpu = cpu, .ncpu = g_pool_on ? 0 : ncpu, .site = site};
+    g_gpu_mapping_begin(&ch);
+}
+static void mapping_end(void) {
+    if (g_gpu_mapping_end) g_gpu_mapping_end();
+}
 
 static void run_insert_nl(u32 i, u64 off, u64 size) {
     if (g_nrun == g_caprun) {
@@ -667,7 +680,9 @@ void mem_init(void) {
 int mem_map(u64 addr, u64 size, u32 state, u32 perm) {
     int r = 0;
     if (!page_range(&addr, &size)) return -1;
-    mapping_begin();
+    GuestSpan span;
+    int ncpu = guest_span(addr, size, &span) ? 1 : 0;
+    mapping_begin(MAP_SITE_MAP, &span, ncpu);
     mem_lock();
     if (!range_is_nl(addr, size, MS_FREE, ANY, ANY))
         r = -1;
@@ -684,7 +699,9 @@ int mem_map(u64 addr, u64 size, u32 state, u32 perm) {
 /* whatever is mapped in the range goes, and reads as zero when mapped again */
 int mem_unmap(u64 addr, u64 size) {
     if (!page_range(&addr, &size)) return -1;
-    mapping_begin();
+    GuestSpan span;
+    int ncpu = guest_span(addr, size, &span) ? 1 : 0;
+    mapping_begin(MAP_SITE_UNMAP, &span, ncpu);
     mem_lock();
     unmap_nl(addr, size);
     ev_remove(addr, size);
@@ -822,7 +839,9 @@ int mem_pool_active(void) { return g_pool_on; }
 int mem_alias_begin(u64 src, u64 size) {
     int r;
     if (!page_range(&src, &size)) return MEM_BADSTATE;
-    mapping_begin();
+    GuestSpan span;
+    int ncpu = guest_span(src, size, &span) ? 1 : 0;
+    mapping_begin(MAP_SITE_ALIAS_BEGIN, &span, ncpu);
     own_acquire(src, size); /* owned memory has one mapping: what the GPU holds of src lands before views come */
     mem_lock();
     r = promote_nl(src, size);
@@ -833,7 +852,9 @@ int mem_alias_begin(u64 src, u64 size) {
 }
 void mem_alias_end(u64 src, u64 size) {
     if (!page_range(&src, &size)) return;
-    mapping_begin();
+    GuestSpan span;
+    int ncpu = guest_span(src, size, &span) ? 1 : 0;
+    mapping_begin(MAP_SITE_ALIAS_END, &span, ncpu);
     mem_lock();
     demote_nl(src, size);
     mem_unlock();
@@ -844,7 +865,10 @@ int mem_alias_map(u64 dst, u64 src, u64 size, u32 state, u32 perm) {
     int r;
     u64 n = size;
     if (!page_range(&dst, &size) || !page_range(&src, &n) || n != size) return MEM_BADSTATE;
-    mapping_begin();
+    GuestSpan span[2];
+    int ncpu = 0;
+    if (guest_span(dst, size, &span[0]) && guest_span(src, size, &span[1])) ncpu = 2;
+    mapping_begin(MAP_SITE_ALIAS_MAP, span, ncpu);
     mem_lock();
     r = alias_map_nl(dst, src, size, state, perm);
     mem_unlock();
@@ -854,7 +878,15 @@ int mem_alias_map(u64 dst, u64 src, u64 size, u32 state, u32 perm) {
 }
 int mem_alias_unmap(u64 dst, u64 size, u64 back) {
     if (!page_range(&dst, &size) || (back && (back >= AS_END || size > AS_END - back))) return MEM_BADSTATE;
-    mapping_begin();
+    GuestSpan span[2];
+    int ncpu = 0;
+    if (guest_span(dst, size, &span[0])) {
+        if (!back)
+            ncpu = 1;
+        else if (guest_span(back, size, &span[1]))
+            ncpu = 2;
+    }
+    mapping_begin(MAP_SITE_ALIAS_UNMAP, span, ncpu);
     /* what the GPU holds of back lands before the copy writes it (an alias that is a copy leaves back mapped alone,
        so an engine may own it), with the producer's lock held but not mem.c's */
     if (back) own_acquire(back, size);
@@ -1014,10 +1046,12 @@ void mem_pool_host_free(u8* p, u64 off, u64 size) {
 int mem_map_pool(u64 addr, u64 off, u64 size, u32 state, u32 perm) {
     int r = 0;
     if (!page_range(&addr, &size)) return MEM_BADSTATE;
-    mapping_begin();
+    mapping_begin(MAP_SITE_MAP_POOL, NULL, 0);
     mem_lock();
     if (!range_is_nl(addr, size, MS_FREE, ANY, ANY))
         r = MEM_BADSTATE;
+    else if (!g_pool_on)
+        r = MEM_NOMEM;
     else if (plat_alias_map(GP(addr), off, size)) {
         unpool_nl(addr, size, NULL);
         r = MEM_NOMEM;
@@ -1040,7 +1074,7 @@ int mem_map_pool(u64 addr, u64 off, u64 size, u32 state, u32 perm) {
 int mem_unmap_pool(u64 addr, u64 off, u64 size, u32 state) {
     int r = MEM_BADSTATE;
     if (!page_range(&addr, &size)) return r;
-    mapping_begin();
+    mapping_begin(MAP_SITE_UNMAP_POOL, NULL, 0);
     mem_lock();
     if (range_is_nl(addr, size, state, ANY, ANY) && pool_run_nl(addr, size) == off + 1) {
         unmap_nl(addr, size);
@@ -1065,7 +1099,12 @@ int mem_heap_set(u64 size, u64 budget) {
     int r = 0;
     if (size == __atomic_load_n(&g_heap_size, __ATOMIC_ACQUIRE)) return 0;
     if (size > HEAP_SIZE) return MEM_NOMEM;
-    mapping_begin();
+    GuestSpan span;
+    const u64 old = __atomic_load_n(&g_heap_size, __ATOMIC_ACQUIRE);
+    const u64 from = HEAP_BASE + (size < old ? size : old);
+    const u64 end = HEAP_BASE + HEAP_SIZE;
+    const int ncpu = guest_span(from, end - from, &span) ? 1 : 0;
+    mapping_begin(MAP_SITE_HEAP_SET, &span, ncpu);
     mem_lock();
     cur = g_heap_size;
     if (size > cur) {
@@ -1103,7 +1142,9 @@ int mem_map_physical(u64 addr, u64 size, u64 budget) {
     u32 i;
     int r = 0;
     if (!size || addr >= AS_END || size > AS_END - addr) return MEM_BADSTATE;
-    mapping_begin();
+    GuestSpan span;
+    int ncpu = guest_span(addr, size, &span) ? 1 : 0;
+    mapping_begin(MAP_SITE_MAP_PHYSICAL, &span, ncpu);
     mem_lock();
     for (i = blk_index_nl(addr); i < g_nblk && g_blk[i].addr < end; i++) {
         const MemBlock* b = &g_blk[i];
@@ -1153,7 +1194,9 @@ int mem_unmap_physical(u64 addr, u64 size) {
     u32 i;
     int r = 0;
     if (!size || addr >= AS_END || size > AS_END - addr) return MEM_BADSTATE;
-    mapping_begin();
+    GuestSpan span;
+    int ncpu = guest_span(addr, size, &span) ? 1 : 0;
+    mapping_begin(MAP_SITE_UNMAP_PHYSICAL, &span, ncpu);
     mem_lock();
     for (i = blk_index_nl(addr); i < g_nblk && g_blk[i].addr < end; i++) {
         const MemBlock* b = &g_blk[i];
@@ -1256,7 +1299,7 @@ int mem_map_code(MemCodeMap* m) {
         m->bss > AS_END - m->bss_size || m->bss_size > ~m->size || (m->source & (PAGE - 1)) ||
         (m->bss_size && (m->bss & (PAGE - 1))))
         return MEM_BADSTATE;
-    mapping_begin();
+    mapping_begin(MAP_SITE_MAP_CODE, NULL, 0);
     mem_lock();
     if (!code_source_nl(m->source, m->size) ||
         (m->bss_size && (!code_source_nl(m->bss, m->bss_size) ||
@@ -1288,7 +1331,7 @@ int mem_unmap_code(const MemCodeMap* m) {
     u32 i;
     int r = 0;
     if (!m->base || m->base >= AS_END || total > AS_END - m->base) return MEM_BADSTATE;
-    mapping_begin();
+    mapping_begin(MAP_SITE_UNMAP_CODE, NULL, 0);
     mem_lock();
     for (i = blk_index_nl(m->base); i < g_nblk && g_blk[i].addr < end; i++)
         if (g_blk[i].state != MS_ALIASCODE && g_blk[i].state != MS_ALIASCODEDATA) r = MEM_BADSTATE;
@@ -1370,7 +1413,7 @@ int mem_restore_begin(void) {
     u32 i, n;
     MemSpan* s;
     OwnRange own[64];
-    mapping_begin();
+    mapping_begin(MAP_SITE_RESTORE_BEGIN, NULL, 0);
     /* without landing: the state's bytes replace it all. Range by range: own_drop over the whole address space would
        let go of the traps on all of it, page by page */
     while ((n = own_lookup(AS_BASE, AS_END - AS_BASE, own, 64)) != 0)

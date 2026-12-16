@@ -889,7 +889,12 @@ int snx_main(int argc, char** argv) {
         const char* probes = getenv("SNX_ARCEUS_PERF_PROBES"); /* PERF-29's line, only with the timing line */
         g_perf_probes = g_perf_times && probes && !strcmp(probes, "1");
         const char* draw = getenv("SNX_ARCEUS_PERF_DRAW"); /* PERF-DRAW's line, only with the timing line */
-        g_perf_draw = !g_perf_times || !draw ? 0 : !strcmp(draw, "1") ? 1 : !strcmp(draw, "2") ? PERF_DRAW_SUBS : 0;
+        g_perf_draw = !g_perf_times || !draw ? 0
+                      : !strcmp(draw, "1") ? 1
+                      : !strcmp(draw, "2") ? PERF_DRAW_SUBS
+                      : !strcmp(draw, "3") ? PERF_DRAW_TOUCH : 0;
+        const char* hold = getenv("SNX_ARCEUS_XFB_HOLD"); /* issue #246: transform feedback results stay on the GPU */
+        g_xfb_hold = hold && !strcmp(hold, "1");
         if (g_perf_probes) {
             static const PmWaitHook hook = {perf_hook_now, perf_wait_note}; /* PERF-32 */
             g_perf_waits.base = g_perf_vklock.base = (uint64_t)(uintptr_t)&pm_wait_note;

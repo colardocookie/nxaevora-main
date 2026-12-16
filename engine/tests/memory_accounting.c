@@ -108,8 +108,8 @@ void gpu_mem_changed(u64 a, u64 size) {
     (void)a;
     (void)size;
 }
-static void mapping_begin(u64 a, u64 size, int full) {
-    CHECK(a == 0 && size == 0 && full == 1);
+static void mapping_begin(const GpuMapChange* ch) {
+    CHECK(ch != NULL && ch->gva == 0 && ch->size == 0 && ch->full == 1);
     CHECK(mapping_depth == 0);
     mapping_depth++;
     mapping_begins++;
@@ -122,7 +122,7 @@ static void mapping_end(void) {
     mapping_depth--;
     mapping_ends++;
 }
-void (*g_gpu_mapping_begin)(u64, u64, int);
+void (*g_gpu_mapping_begin)(const GpuMapChange*);
 void (*g_gpu_mapping_end)(void);
 void logf_(int level, const char* fmt, ...) {
     (void)level;

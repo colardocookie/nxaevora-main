@@ -179,6 +179,8 @@ u8* vk_stage_upload(u64 size, u64 align, VkBuffer* buf, u64* off);
 /* GPU-written storage, device-local when host-visible memory and its budget allow;
    includes the allocation for invalidation after its frame fence. */
 u8* vk_stage_output(u64 size, u64 align, VkBuffer* buf, u64* off, VmaAllocation* mem);
+/* the Vulkan memory property flags of an allocation */
+VkMemoryPropertyFlags vk_mem_flags(VmaAllocation mem);
 /* Host-cached memory for the current frame's GPU -> host copies, read after its fence once invalidated. */
 u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem);
 /* ends and submits the commands recorded since the last submit, waiting for wait (at wait_stage) and signaling signal.
@@ -870,7 +872,12 @@ int vk_buf_pending(u64 gva, u64 len); /* a pending graphics result overlaps the 
 int vk_buf_owned(u64 gva, u64 len);   /* GPU-owned bytes are on the range's pages: guest memory is stale there */
 u64 vk_buf_adds(void);                /* graphics results committed so far: as vk_compute_adds */
 int vk_buf_pending_any(void);         /* any graphics result is pending */
+int vk_buf_pending_landing(void);     /* a pending graphics result is not held */
 int vk_buf_pending_unsubmitted(void); /* one is in the commands recorded since the last submit */
+/* SNX_ARCEUS_XFB_HOLD: mark the result in g_prep (gva, size, buf) as held, or take out older exact held results */
+void vk_buf_xfb_hold(u64 gva, u32 size, VkBuffer buf);
+void vk_buf_xfb_supersede(u64 gva, u32 size);
+void vk_buf_xfb_drop(void); /* drop held results outside the frame window, without landing */
 /* renderdoc.c: with renderdoc set, RenderDoc loaded before the instance exists (load) and the frames
    renderdoc_frames names captured (present, at each present under vk_lock) */
 void vk_renderdoc_load(void);
@@ -932,6 +939,8 @@ void vk_buf_mem_need_map(u64 gva, u64 len);
 void vk_buf_before_write(u64 gva, u64 len);
 void vk_buf_land_syncwait(void);
 void vk_buf_land_map(void);
+void vk_buf_land_map_cpu(const GuestSpan* cpu, int ncpu);
+u64 vk_buf_held_landed(void); /* held results landed so far, never reset: vkr_mapping_begin takes its difference */
 int vk_buf_frame_land_one(u64 frame); /* one result of frame into guest memory: 1 landed, 0 none left (vk_lock) */
 void vk_buf_frame_done(u64 frame);    /* every result of frame in one hold (vk_lock); only the test harness uses it */
 void vk_buf_host_barrier(VkCommandBuffer cb, u64 frame);

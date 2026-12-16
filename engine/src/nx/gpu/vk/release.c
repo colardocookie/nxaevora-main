@@ -298,7 +298,7 @@ static void release(Release* r) {
        Submitting at each release made Pokemon Legends Z-A submit about 150 times a frame, with storage results
        pending through most of its releases */
     u64 recording = vk_submit_number();
-    if (!r->samples && !vk_buf_pending_any() && !vk_gfx_image_in_flight(0) && !r->cgate)
+    if (!r->samples && !vk_buf_pending_landing() && !vk_gfx_image_in_flight(0) && !r->cgate)
         r->gate = 0;
     else
         r->gate =

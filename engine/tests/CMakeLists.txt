@@ -1847,6 +1847,13 @@ snx_test_target(snx-test-process-memory 11)
 target_link_libraries(snx-test-process-memory PRIVATE scarletnx-common)
 add_test(NAME process_memory COMMAND snx-test-process-memory)
 
+# the hook of a guest CPU mapping change: the ranges each caller gives, and the landing before the copy (memory_map_spans.c)
+add_executable(snx-test-memory-map-spans memory_map_spans.c
+    "${PROJECT_SOURCE_DIR}/src/nx/memory/mem.c" "${PROJECT_SOURCE_DIR}/src/nx/hle/svc/svc_mem.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/hle/hle.c")
+snx_test_target(snx-test-memory-map-spans 11)
+add_test(NAME memory_map_spans COMMAND snx-test-memory-map-spans)
+
 # EAC worked examples and edenprobe's blocks from rEden's decode_eac test (eac_blocks.c)
 add_executable(snx-test-eac-blocks eac_blocks.c support/etc2.c)
 snx_test_target(snx-test-eac-blocks 23)

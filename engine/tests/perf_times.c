@@ -3,6 +3,7 @@
 /* SNX_ARCEUS_PERF_TIMES's counting (gpu/perf_times.c): sums, largest values, the named waits, the counts and the
    line, which starts the next window empty. */
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/gpu.h" /* MapSite, for perf-map-sites: */
 #include "common/filesystem/host.h" /* PERF-32's PMW_* kinds */
 #include <pthread.h>
 #include <stdio.h>
@@ -1524,6 +1525,136 @@ static void test_write_sub_line(void) {
     CHECK(perf_write_sub_line(&c, 1, line, 0) == 0);
 }
 
+/* PERF-DRAW level 3: write_changed's three touch parts by thread, ms a frame and us a touched result, then reset */
+static void test_write_touch_line(void) {
+    static PerfWriteTouch c;
+    char line[1024];
+    memset(&c, 0, sizeof c);
+    const uint64_t release_ns[PWT_PARTS] = {2000000, 5000000, 8000000};
+    const uint64_t elsewhere_ns[PWT_PARTS] = {600000, 1200000, 1800000};
+    perf_write_touch_add(&c, 1, release_ns, 10, 3);
+    perf_write_touch_add(&c, 0, elsewhere_ns, 8, 2);
+    perf_write_touch_line(&c, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-write-touch: frames=2 release=5.0 nodst=1.5 res=1.000/200.00"
+                       " org=2.500/500.00 cur=4.000/800.00 elsewhere=4.0 nodst=1.0 res=0.300/75.00"
+                       " org=0.600/150.00 cur=0.900/225.00") == 0);
+    perf_write_touch_line(&c, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-write-touch: frames=2 release=0.0 nodst=0.0 res=0.000/0.00 org=0.000/0.00"
+                       " cur=0.000/0.00 elsewhere=0.0 nodst=0.0 res=0.000/0.00 org=0.000/0.00"
+                       " cur=0.000/0.00") == 0);
+    CHECK(perf_write_touch_line(&c, 1, line, 0) == 0);
+    perf_write_touch_line(&c, 0, line, sizeof line);
+    CHECK(strstr(line, "perf-write-touch: frames=1 ") != NULL);
+}
+
+/* perf_touch_lines reads each line's first byte and the last byte, twice at size 1, and nothing for no p or size */
+static void test_touch_lines(void) {
+    unsigned char buf[130];
+    memset(buf, 0, sizeof buf);
+    buf[0] = 1;
+    buf[PERF_TOUCH_LINE] = 2;
+    buf[2 * PERF_TOUCH_LINE] = 4;
+    buf[129] = 8;
+    CHECK(perf_touch_lines(buf, sizeof buf) == 1 + 2 + 4 + 8);
+    buf[PERF_TOUCH_LINE - 1] = 16;
+    CHECK(perf_touch_lines(buf, PERF_TOUCH_LINE) == 1 + 16);
+    CHECK(perf_touch_lines(buf, 1) == 1 + 1);
+    CHECK(perf_touch_lines(buf, 0) == 0);
+    CHECK(perf_touch_lines(NULL, sizeof buf) == 0);
+}
+
+/* SNX_ARCEUS_XFB_HOLD: each count a frame with 2 decimals, the maxima as they are, land_us of one landing, then the
+   next window starts empty */
+static void test_xfb_hold_line(void) {
+    static PerfXfbHold c;
+    char line[1024];
+    memset(&c, 0, sizeof c);
+    perf_xfb_hold_add(&c, XH_HELD, 10);
+    perf_xfb_hold_add(&c, XH_BYTES, 20480);
+    perf_xfb_hold_add(&c, XH_SUPERSEDED, 4);
+    perf_xfb_hold_add(&c, XH_DROPPED, 8);
+    perf_xfb_hold_add(&c, XH_LANDED_NEED, 12);
+    perf_xfb_hold_add(&c, XH_LANDED_ORDER, 14);
+    perf_xfb_hold_add(&c, XH_CALLS_DRAW, 16);
+    perf_xfb_hold_add(&c, XH_LANDED_DRAW, 18);
+    perf_xfb_hold_add(&c, XH_CALLS_READ, 20);
+    perf_xfb_hold_add(&c, XH_LANDED_READ, 22);
+    perf_xfb_hold_add(&c, XH_CALLS_WRITE, 24);
+    perf_xfb_hold_add(&c, XH_LANDED_WRITE, 26);
+    perf_xfb_hold_add(&c, XH_CALLS_MAP_RANGE, 28);
+    perf_xfb_hold_add(&c, XH_LANDED_MAP_RANGE, 30);
+    perf_xfb_hold_add(&c, XH_CALLS_MAP_CPU, 29);
+    perf_xfb_hold_add(&c, XH_LANDED_MAP_CPU, 31);
+    perf_xfb_hold_add(&c, XH_CALLS_MAP_FULL, 32);
+    perf_xfb_hold_add(&c, XH_LANDED_MAP_FULL, 34);
+    perf_xfb_hold_add(&c, XH_CALLS_SYNCWAIT, 36);
+    perf_xfb_hold_add(&c, XH_LANDED_SYNCWAIT, 38);
+    perf_xfb_hold_add(&c, XH_CALLS_SIGNAL, 40);
+    perf_xfb_hold_add(&c, XH_LANDED_SIGNAL, 42);
+    perf_xfb_hold_add(&c, XH_HELD_LEN_SUM, 44);
+    perf_xfb_hold_max(&c, XH_HELD_LEN_MAX, 45);
+    perf_xfb_hold_add(&c, XH_LOOKUPS, 46);
+    perf_xfb_hold_add(&c, XH_VISITED, 48);
+    perf_xfb_hold_add(&c, XH_LONG_WALKS, 50);
+    perf_xfb_hold_add(&c, XH_LAND_NS, 5200000);
+    perf_xfb_hold_max(&c, XH_LAND_MAX_NS, 3400000);
+    perf_xfb_hold_max(&c, XH_LAND_MAX_NS, 1200000); /* a smaller maximum does not change it */
+    perf_xfb_hold_line(&c, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-xfb-hold: frames=2 held=5.00 KB=10.00 superseded=2.00 dropped=4.00 landed_need=6.00"
+                       " landed_order=7.00 draw=8.00/9.00 read=10.00/11.00 write=12.00/13.00"
+                       " map_range=14.00/15.00 map_cpu=14.50/15.50 map_full=16.00/17.00 syncwait=18.00/19.00"
+                       " signal=20.00/21.00 held_len=22.00/45 lookups=23.00 visited=24.00 long_walks=25.00"
+                       " ms=2.60 max_ms=3.400 land_us=200.00") == 0);
+    perf_xfb_hold_line(&c, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-xfb-hold: frames=2 held=0.00 KB=0.00 superseded=0.00 dropped=0.00 landed_need=0.00"
+                       " landed_order=0.00 draw=0.00/0.00 read=0.00/0.00 write=0.00/0.00 map_range=0.00/0.00"
+                       " map_cpu=0.00/0.00 map_full=0.00/0.00 syncwait=0.00/0.00 signal=0.00/0.00 held_len=0.00/0"
+                       " lookups=0.00 visited=0.00 long_walks=0.00 ms=0.00 max_ms=0.000 land_us=0.00") == 0);
+    perf_xfb_hold_add(&c, XH_LAND_NS, 5200000); /* time without a landing: land_us is 0 */
+    perf_xfb_hold_line(&c, 2, line, sizeof line);
+    CHECK(strstr(line, " ms=2.60 max_ms=0.000 land_us=0.00") != NULL);
+    CHECK(perf_xfb_hold_line(&c, 1, line, 0) == 0);
+    char small[32];
+    memset(small, 0x7f, sizeof small);
+    CHECK(perf_xfb_hold_line(&c, 1, small + 1, 8) == 7);
+    CHECK(small[0] == 0x7f && small[8] == '\0' && small[9] == 0x7f);
+    CHECK(strncmp(small + 1, "perf-xf", 7) == 0);
+}
+
+/* PERF-DRAW: map changes by MapSite: calls/landed/ms totals of the window, sites with calls only, then the next window
+   starts empty; the longest line, all sites at their largest values, is 1147 bytes */
+static void test_map_site_line(void) {
+    static PerfMapSite c;
+    char line[1024];
+    memset(&c, 0, sizeof c);
+    perf_map_site_add(&c, MAP_SITE_ALIAS_MAP, 2, 3, 4500000);
+    perf_map_site_add(&c, MAP_SITE_GPU, 1, 2, 1000000);
+    perf_map_site_add(&c, -1, 5, 5, 5000000);            /* out of range: not counted */
+    perf_map_site_add(&c, PERF_MAP_SITE_N, 5, 5, 5000000); /* out of range: not counted */
+    CHECK(perf_map_site_line(&c, 2, line, sizeof line) > 0);
+    CHECK(strcmp(line, "perf-map-sites: frames=2 alias_map=2/3/4.50 gpu=1/2/1.00") == 0);
+    CHECK(perf_map_site_line(&c, 2, line, sizeof line) == 0); /* the line started the next window */
+    perf_map_site_add(&c, MAP_SITE_MAP, 4, 5, 1250000);
+    CHECK(perf_map_site_line(&c, 1, line, 0) == 0);
+    CHECK(perf_map_site_line(&c, 0, line, sizeof line) > 0);
+    CHECK(strcmp(line, "perf-map-sites: frames=1 map=4/5/1.25") == 0);
+    memset(line, 0x7f, sizeof line);
+    CHECK(perf_map_site_line(&c, 2, line, sizeof line) == 0); /* no calls: no line, the output stays as it was */
+    CHECK((unsigned char)line[0] == 0x7f);
+    perf_map_site_add(&c, MAP_SITE_UNMAP, 1, 1, 500000);
+    char small[32];
+    memset(small, 0x7f, sizeof small);
+    CHECK(perf_map_site_line(&c, 1, small + 1, 8) == 7);
+    CHECK(small[0] == 0x7f && small[8] == '\0' && small[9] == 0x7f);
+    CHECK(strncmp(small + 1, "perf-ma", 7) == 0);
+    memset(&c, 0, sizeof c);
+    for (int i = 0; i < (int)PERF_MAP_SITE_N; i++)
+        perf_map_site_add(&c, i, UINT64_MAX, UINT64_MAX, UINT64_MAX); /* the longest line */
+    char big[2048];
+    CHECK(perf_map_site_line(&c, UINT32_MAX, big, sizeof big) == 1147);
+    CHECK(big[1147] == '\0');
+}
+
 /* PC_END_XFB is the count of PE_XFB: perf_times_line prints it at its own place, the other end counts unchanged */
 static void test_end_xfb(void) {
     static PerfTimes p;
@@ -1557,6 +1688,10 @@ int main(void) {
     test_draw_sub_line();
     test_draw_sub_line_zero();
     test_write_sub_line();
+    test_write_touch_line();
+    test_touch_lines();
+    test_xfb_hold_line();
+    test_map_site_line();
     test_end_xfb();
     test_copies();
     test_copies_full();

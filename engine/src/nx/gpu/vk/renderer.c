@@ -38,6 +38,8 @@
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/renderer.h"
 
+_Static_assert(MAP_SITE_N == PERF_MAP_SITE_N, "MapSite and PerfMapSite site counts differ");
+
 static VkSemaphore g_acquired[VK_FRAMES];
 /* the CPU fallback's image, and the last presented frame for screenshots */
 static Surf* g_cpu_img;
@@ -88,22 +90,29 @@ static void vkr_gfx_mem_need(u64 gva, u64 size) {
 }
 /* the GPU range a mapping change is changing, from its begin to its end (size 0 for a change of guest memory) */
 static u64 g_mapping_gva, g_mapping_size;
-static void vkr_mapping_begin(u64 gva, u64 size, int full) {
+static void vkr_mapping_begin(const GpuMapChange* ch) {
     vk_lock();
-    g_mapping_gva = gva;
-    g_mapping_size = full ? 0 : size;
+    const u64 t0 = g_perf_times ? plat_ns() : 0;
+    const u64 landed0 = g_perf_times ? vk_buf_held_landed() : 0;
+    g_mapping_gva = ch->gva;
+    g_mapping_size = ch->full ? 0 : ch->size;
     vk_release_drain();
-    if (full) {
-        vk_buf_land_map();
+    if (ch->full) {
+        if (ch->ncpu > 0)
+            vk_buf_land_map_cpu(ch->cpu, ch->ncpu);
+        else
+            vk_buf_land_map();
         vk_gfx_image_land();
         vk_compute_land();
     } else {
-        vk_buf_mem_need_map(gva, size);
-        vk_gfx_image_mem_need(gva, size);
-        vk_compute_mem_need_map(gva, size);
+        vk_buf_mem_need_map(ch->gva, ch->size);
+        vk_gfx_image_mem_need(ch->gva, ch->size);
+        vk_compute_mem_need_map(ch->gva, ch->size);
         /* Images still describe the old backing until the page table changes. */
-        vk_rt_before_write(gva, size);
+        vk_rt_before_write(ch->gva, ch->size);
     }
+    if (g_perf_times)
+        perf_map_site_add(&g_perf_map_site, ch->site, 1, vk_buf_held_landed() - landed0, plat_ns() - t0);
 }
 /* the pages changed count what is pending at the guest pages they show now. A change of guest memory (full) leaves
    the GMMU as it was: pending pages are compared by address, and freed memory is landed first */

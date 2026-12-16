@@ -1553,7 +1553,7 @@ static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf,
     /* Pending compute results there land first. A pending graphics result is newer than the guest memory the checks
        below see: the buffer then comes from vk_buf_get_strict, which reads it on the GPU, and isn't cached */
     if (g_cs_any && a) vk_compute_mem_need(a, sz);
-    pending = g_gfx_any && a && vk_buf_pending(a, sz);
+    pending = (g_gfx_any || g_gfx_held_any) && a && vk_buf_pending(a, sz);
     if (!pending && a && c[stage][i].a == a && c[stage][i].epoch == g_vk_epoch &&
         c[stage][i].frame == vk_submit_number() && c[stage][i].sz >= sz &&
         !gpu_mem_dirty_since(c[stage][i].gw, a, sz)) {
@@ -3809,7 +3809,9 @@ retry:
             perf_xfb(gs || tes, (ch->xfb_started & ~ch->xfb_reload) >> i & 1, topology, indexed && r[0x591], count,
                      instances, r[0x1C2 + 4 * i], (u64)size);
         perf_bind(PBK_XFB, 0);
+        if (g_xfb_hold) vk_buf_xfb_supersede(a, (u32)size);
         const int got = vk_buf_copy_writable(a, (u32)size, &xbuf[i], &xoff[i]);
+        if (got && g_xfb_hold) vk_buf_xfb_hold(a, (u32)size, xbuf[i]);
         perf_bind(PBK_OTHER, 0);
         if (!got) {
             draw_images_discard(&images);
