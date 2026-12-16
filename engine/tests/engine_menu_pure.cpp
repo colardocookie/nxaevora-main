@@ -25,6 +25,7 @@
 #include "nx/gpu/vk/engine_menu_debug.h"
 #include "nx/gpu/vk/engine_menu_game.h"
 #include "nx/gpu/vk/engine_menu_input.h"
+#include "nx/gpu/vk/menu_rows.h"
 
 namespace {
 
@@ -390,6 +391,40 @@ void CheckSaveStates() {
     EngineMenuGameCellUv(0, nullptr, nullptr, nullptr, nullptr);
 }
 
+// The Game page's row rules (src/nx/gpu/vk/engine_menu_game.cpp): the mask of a slot's actions to the MenuAction
+// bits, the row kind of a slot and its value text.
+void CheckGameSlotRows() {
+    // MenuAction::kSave is bit 32, kLoad bit 16 and kDelete bit 64; the mask has Save 1, Load 2 and Delete 4.
+    Check(EngineMenuGameSlotPossible(0) == 0u, "no slot action has no bit");
+    Check(EngineMenuGameSlotPossible(1) == 32u, "Save maps to the Save bit");
+    Check(EngineMenuGameSlotPossible(2) == 16u, "Load maps to the Load bit");
+    Check(EngineMenuGameSlotPossible(4) == 64u, "Delete maps to the Delete bit");
+    Check(EngineMenuGameSlotPossible(7) == 112u, "all three slot actions map to all three bits");
+
+    StateSlot copy{};
+    Check(EngineMenuGameSlotKind(0, &copy) == menu::MenuRowKind::kSlotAuto, "slot 0 is the Auto slot");
+    Check(EngineMenuGameSlotKind(0, nullptr) == menu::MenuRowKind::kSlotAuto, "slot 0 is Auto with no copy");
+    copy.used = 1;
+    Check(EngineMenuGameSlotKind(0, &copy) == menu::MenuRowKind::kSlotAuto, "a used Auto slot is still Auto");
+    Check(EngineMenuGameSlotKind(4, &copy) == menu::MenuRowKind::kSlotUsed, "a used slot is the used kind");
+    copy.used = 0;
+    Check(EngineMenuGameSlotKind(4, &copy) == menu::MenuRowKind::kSlotEmpty, "an empty slot is the empty kind");
+    Check(EngineMenuGameSlotKind(4, nullptr) == menu::MenuRowKind::kSlotEmpty, "no copy is the empty kind");
+
+    char value[96];
+    EngineMenuGameSlotValue(4, &copy, value, sizeof value);
+    Check(std::strcmp(value, "Empty") == 0, "an empty slot shows Empty");
+    EngineMenuGameSlotValue(4, nullptr, value, sizeof value);
+    Check(std::strcmp(value, "Empty") == 0, "no copy shows Empty");
+    copy.used = 1;
+    std::snprintf(copy.when, sizeof copy.when, "%s", "Today, 12:00, 1:00:00");
+    EngineMenuGameSlotValue(4, &copy, value, sizeof value);
+    Check(std::strcmp(value, "Today, 12:00, 1:00:00") == 0, "a used slot shows when");
+    std::snprintf(copy.why, sizeof copy.why, "%s", "It can't load: another update.");
+    EngineMenuGameSlotValue(4, &copy, value, sizeof value);
+    Check(std::strcmp(value, "Cannot be loaded") == 0, "a slot with why shows Cannot be loaded");
+}
+
 // The On-screen controls page's "All" row (src/nx/gpu/vk/engine_menu_controls.cpp): the 17 controls of settings.txt's
 // list controls, in vpad.h's VPAD_CONTROLS order. The values come from that list, not from the code under test.
 void CheckOnScreenControls() {
@@ -622,6 +657,7 @@ int main() {
     CheckDebugPage();
     CheckGamePage();
     CheckSaveStates();
+    CheckGameSlotRows();
     CheckOnScreenControls();
     CheckControllersPage();
     CheckAboutBuildInfo();

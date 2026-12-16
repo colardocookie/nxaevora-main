@@ -9,8 +9,22 @@
 
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "nx/gpu/vk/md3/md3_widgets.h"
+#include "nx/gpu/vk/menu_rows.h"
 
 namespace menu {
+
+struct MenuPaneFact {
+    const char* name = nullptr;
+    const char* value = nullptr;
+};
+
+struct MenuPaneButton {
+    MenuAction action = MenuAction::kNone;
+    const char* label = nullptr;
+    md3::ButtonKind kind = md3::ButtonKind::Text;
+    bool enabled = true;
+};
 
 // The content of the pane. The strings live until the end of the frame. NULL or "" leaves a part out.
 struct MenuPaneContent {
@@ -19,11 +33,26 @@ struct MenuPaneContent {
     const char* help = nullptr;
     const char* range_text = nullptr;   // "0 to 100"
     const char* default_text = nullptr;
+    const MenuPaneFact* facts = nullptr;
+    int fact_count = 0;
+    bool picture = false;
+    ImTextureRef texture;
+    ImVec2 uv0 = ImVec2(0.0f, 0.0f);
+    ImVec2 uv1 = ImVec2(1.0f, 1.0f);
+    bool picture_empty = false;
     const char* notice = nullptr;       // a fact on the row that does not disable it
     const char* note = nullptr;         // the last line: when a change applies, or why it cannot change
+    const MenuPaneButton* buttons = nullptr;
+    int button_count = 0;               // at most 3
 };
 
 // Draws the pane in box (screen pixels) as a child window of the current window.
-void MenuPaneDraw(const MenuPaneContent& content, const ImRect& box);
+// Returns the action of the pressed button, else kNone.
+MenuAction MenuPaneDraw(const MenuPaneContent& content, const ImRect& box);
+
+// The focus of the pane buttons, set only by Right on a slot or binding row.
+bool MenuPaneFocused();
+void MenuPaneEnter();
+void MenuPaneLeave();
 
 } // namespace menu

@@ -115,6 +115,11 @@ void ClosePopupState() {
     ClearPopupKeys();
 }
 
+bool RightKeyPressed() {
+    return ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, true) ||
+           ImGui::IsKeyPressed(ImGuiKey_RightArrow, true);
+}
+
 void SetEvent(MenuEvent& event, MenuEventType type, int row, MenuAction action = MenuAction::kNone,
               int ivalue = 0, float fvalue = 0.0f) {
     if (event.type != MenuEventType::kNone) return;
@@ -192,6 +197,7 @@ struct RowView {
     bool hovered = false;
     bool held = false;
     bool pressed = false;
+    bool activated = false; // pressed by the keyboard or gamepad, not by a click
     bool frozen = false;
     bool editing = false;
     bool first_in_group = false;
@@ -467,8 +473,7 @@ void InputSlider(const RowView& view, MenuEvent& event) {
 
     const bool left = ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, true) ||
                       ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true);
-    const bool right = ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, true) ||
-                       ImGui::IsKeyPressed(ImGuiKey_RightArrow, true);
+    const bool right = RightKeyPressed();
     if (view.focus_visible && (left || right)) {
         const int direction = right ? 1 : -1;
         if (control.is_float) {
@@ -520,15 +525,29 @@ void InputText(const RowView& view, MenuEvent& event) {
 }
 
 void InputSlot(const RowView& view, MenuEvent& event) {
-    if (!view.enabled || view.frozen || !view.pressed) return;
-    const MenuAction action = MenuActionFor(*view.row, kMenuButtonA);
-    if (action != MenuAction::kNone) SetEvent(event, MenuEventType::kAction, view.index, action);
+    if (!view.enabled || view.frozen) return;
+    if (view.activated) {
+        const MenuAction action = MenuActionFor(*view.row, kMenuButtonA);
+        if (action != MenuAction::kNone) SetEvent(event, MenuEventType::kAction, view.index, action);
+        return;
+    }
+    if (view.focused && RightKeyPressed()) {
+        ImGui::NavMoveRequestCancel();
+        SetEvent(event, MenuEventType::kEnterPane, view.index);
+    }
 }
 
 void InputBinding(const RowView& view, MenuEvent& event) {
-    if (!view.enabled || view.frozen || !view.pressed) return;
-    const MenuAction action = MenuActionFor(*view.row, kMenuButtonA);
-    if (action != MenuAction::kNone) SetEvent(event, MenuEventType::kAction, view.index, action);
+    if (!view.enabled || view.frozen) return;
+    if (view.activated) {
+        const MenuAction action = MenuActionFor(*view.row, kMenuButtonA);
+        if (action != MenuAction::kNone) SetEvent(event, MenuEventType::kAction, view.index, action);
+        return;
+    }
+    if (view.focused && RightKeyPressed()) {
+        ImGui::NavMoveRequestCancel();
+        SetEvent(event, MenuEventType::kEnterPane, view.index);
+    }
 }
 
 void InputValue(const RowView& view, MenuEvent& event) {
@@ -840,6 +859,8 @@ MenuEvent MenuListDraw(MenuSelection& selection, const MenuRow* rows, const Menu
             view.hovered = hovered;
             view.held = held;
             view.pressed = pressed;
+            view.activated = pressed && (context->ActiveIdSource == ImGuiInputSource_Keyboard ||
+                                         context->ActiveIdSource == ImGuiInputSource_Gamepad);
             view.focused = focused;
             view.focus_visible = focused && context->NavCursorVisible;
             md3::ItemState state{};

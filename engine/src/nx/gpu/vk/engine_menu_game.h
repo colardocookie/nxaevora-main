@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
-// The Game page of the engine menu (engine_menu_game.cpp): the labels and text
-// formats of its read-only card, and the card, the Pause switch and the Exit
-// button with its dialog. The text formats have no ImGui, so the pure test reads
-// them.
+// The Game page of the engine menu (engine_menu_game.cpp): its labels, the text
+// formats of its facts, the save state slots' rules and the page's rows, pane,
+// actions and dialogs. The pure rules have no ImGui, so the pure test reads them.
 
 #pragma once
 
-#include "nx/runtime/state_slots.h" /* StateSlot, StateSlots and the STATE_* limits, which the save states' card reads */
+#include "nx/runtime/state_slots.h" /* StateSlot, StateSlots and the STATE_* limits, which the save state rows read */
 #include <stddef.h>
 #include <stdint.h>
+
+#ifdef __cplusplus
+#include "nx/gpu/vk/menu_rows.h"
+#endif
 
 // The rows of the read-only card, in the order of the page.
 enum {
@@ -59,11 +62,29 @@ void EngineMenuGameLoadBody(int slot, int auto_backup, char* out, size_t size);
 // The UVs of the atlas cell of a slot, its two corners. Outside the grid all four are 0. A NULL pointer writes
 // nothing.
 void EngineMenuGameCellUv(int cell, float* u0, float* v0, float* u1, float* v1);
+// The bits of MenuAction that a slot's ENGINE_MENU_SLOT_* mask allows.
+unsigned EngineMenuGameSlotPossible(int actions);
+#ifdef __cplusplus
+// The row kind of a slot: kSlotAuto for the auto slot, else kSlotUsed or kSlotEmpty from its copy.
+menu::MenuRowKind EngineMenuGameSlotKind(int slot, const StateSlot* copy);
+#endif
+// The slot's value text: "Empty" for an empty slot, "Cannot be loaded" when why is not empty, else when.
+void EngineMenuGameSlotValue(int slot, const StateSlot* copy, char* out, size_t size);
 
 #if defined(__cplusplus) && !defined(ENGINE_MENU_PURE_TEST)
-// The content of the Game page. engine_menu.cpp owns the page window and its
-// scroll; this function draws the cards, the Pause switch and the Exit button.
-void EngineMenuDrawGamePage(void);
+#include "nx/gpu/vk/menu_list.h"
+#include "nx/gpu/vk/menu_pane.h"
+
+// The content of the Game page: its rows, pane, action and dialogs. The strings live in static buffers of the page
+// file until the end of the frame.
+void EngineMenuGameBuildRows(void);
+void EngineMenuGameRunAction(const menu::MenuRow& row, menu::MenuAction action);
+void EngineMenuGamePane(const menu::MenuRow& row, menu::MenuPaneContent& content);
+void EngineMenuGameDrawDialogs(void);
+
+// The row list helpers of engine_menu.cpp that the page files call. Both stop at kMenuRowMax.
+void EngineMenuAddSettingRow(const ImguiSettingRow& setting, const char* group);
+void EngineMenuAddRow(const menu::MenuRow& row, const menu::MenuControl& control);
 #endif
 
 // The Game page's C surface. A C++ unit cannot include main.h, clock.h, pause.h or overlay.h, whose cpu.h is C only

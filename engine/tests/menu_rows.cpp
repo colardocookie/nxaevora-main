@@ -804,6 +804,28 @@ bool CheckBar(const char* name, const menu::MenuRow* row, menu::MenuBarMode mode
     return true;
 }
 
+bool BackTargetCases() {
+    using menu::MenuBackTarget;
+    // Bit 0 popup, bit 1 edit, bit 2 capture, bit 3 pane; the first true one wins in that order.
+    const MenuBackTarget want[16] = {
+        MenuBackTarget::kMenu,  MenuBackTarget::kPopup, MenuBackTarget::kEdit,  MenuBackTarget::kPopup,
+        MenuBackTarget::kCapture, MenuBackTarget::kPopup, MenuBackTarget::kEdit,  MenuBackTarget::kPopup,
+        MenuBackTarget::kPane,  MenuBackTarget::kPopup, MenuBackTarget::kEdit,  MenuBackTarget::kPopup,
+        MenuBackTarget::kCapture, MenuBackTarget::kPopup, MenuBackTarget::kEdit,  MenuBackTarget::kPopup,
+    };
+    for (int mask = 0; mask < 16; ++mask) {
+        const bool popup = (mask & 1) != 0;
+        const bool edit = (mask & 2) != 0;
+        const bool capture = (mask & 4) != 0;
+        const bool pane = (mask & 8) != 0;
+        if (!Check(menu::MenuBackTargetOf(popup, edit, capture, pane) == want[mask],
+                   "MenuBackTargetOf first true in order popup, edit, capture, pane, menu")) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool BarCases() {
     using menu::MenuBarMode;
     using menu::MenuHintKey;
@@ -885,10 +907,11 @@ bool BarCases() {
             {MenuHintKey::kA, "Load"},
             {MenuHintKey::kX, "Save"},
             {MenuHintKey::kY, "Delete"},
+            {MenuHintKey::kActions, "Actions"},
             {MenuHintKey::kB, "Close"},
             {MenuHintKey::kPage, "Page"},
         };
-        if (!CheckBar("bar slot used", &row, MenuBarMode::kNormal, want, 5)) return false;
+        if (!CheckBar("bar slot used", &row, MenuBarMode::kNormal, want, 6)) return false;
     }
     {
         MenuRow row = Row("pad binding");
@@ -897,10 +920,11 @@ bool BarCases() {
         const HintCase want[] = {
             {MenuHintKey::kA, "Bind"},
             {MenuHintKey::kX, "Clear"},
+            {MenuHintKey::kActions, "Actions"},
             {MenuHintKey::kB, "Close"},
             {MenuHintKey::kPage, "Page"},
         };
-        if (!CheckBar("bar pad binding", &row, MenuBarMode::kNormal, want, 4)) return false;
+        if (!CheckBar("bar pad binding", &row, MenuBarMode::kNormal, want, 5)) return false;
     }
     {
         MenuRow row = Row("slot save only");
@@ -908,10 +932,76 @@ bool BarCases() {
         row.possible = menu::MenuActionBit(menu::MenuAction::kSave);
         const HintCase want[] = {
             {MenuHintKey::kX, "Save"},
+            {MenuHintKey::kActions, "Actions"},
             {MenuHintKey::kB, "Close"},
             {MenuHintKey::kPage, "Page"},
         };
-        if (!CheckBar("bar slot save only", &row, MenuBarMode::kNormal, want, 3)) return false;
+        if (!CheckBar("bar slot save only", &row, MenuBarMode::kNormal, want, 4)) return false;
+    }
+    {
+        MenuRow row = Row("slot empty save");
+        row.kind = MenuRowKind::kSlotEmpty;
+        row.possible = menu::MenuActionBit(menu::MenuAction::kSave);
+        const HintCase want[] = {
+            {MenuHintKey::kA, "Save"},
+            {MenuHintKey::kActions, "Actions"},
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar slot empty save", &row, MenuBarMode::kNormal, want, 4)) return false;
+    }
+    {
+        MenuRow row = Row("slot nothing");
+        row.kind = MenuRowKind::kSlotUsed;
+        row.possible = 0;
+        const HintCase want[] = {
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar slot nothing", &row, MenuBarMode::kNormal, want, 2)) return false;
+    }
+    {
+        MenuRow row = Row("pad nothing");
+        row.kind = MenuRowKind::kPadBinding;
+        row.possible = 0;
+        const HintCase want[] = {
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar pad nothing", &row, MenuBarMode::kNormal, want, 2)) return false;
+    }
+    {
+        MenuRow row = Row("slot disabled");
+        row.kind = MenuRowKind::kSlotUsed;
+        row.enabled = false;
+        row.possible = all_actions;
+        const HintCase want[] = {
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar slot disabled", &row, MenuBarMode::kNormal, want, 2)) return false;
+    }
+    {
+        MenuRow row = Row("pad disabled");
+        row.kind = MenuRowKind::kPadBinding;
+        row.enabled = false;
+        row.possible = all_actions;
+        const HintCase want[] = {
+            {MenuHintKey::kB, "Close"},
+            {MenuHintKey::kPage, "Page"},
+        };
+        if (!CheckBar("bar pad disabled", &row, MenuBarMode::kNormal, want, 2)) return false;
+    }
+    {
+        MenuRow row = Row("slot pane");
+        row.kind = MenuRowKind::kSlotUsed;
+        row.possible = all_actions;
+        const HintCase want[] = {
+            {MenuHintKey::kA, "Select"},
+            {MenuHintKey::kB, "Back"},
+        };
+        if (!CheckBar("bar pane slot", &row, MenuBarMode::kPane, want, 2)) return false;
+        if (!CheckBar("bar pane null", nullptr, MenuBarMode::kPane, want, 2)) return false;
     }
     {
         const HintCase want[] = {
@@ -971,7 +1061,36 @@ bool StepCases() {
 
 } // namespace
 
+static bool PaneButtonCases() {
+    struct Case {
+        menu::MenuRowKind kind;
+        bool buttons;
+    };
+    const Case cases[] = {
+        {menu::MenuRowKind::kSwitch, false},     {menu::MenuRowKind::kDropdown, false},
+        {menu::MenuRowKind::kSlider, false},     {menu::MenuRowKind::kNumber, false},
+        {menu::MenuRowKind::kText, false},       {menu::MenuRowKind::kAction, false},
+        {menu::MenuRowKind::kSlotUsed, true},    {menu::MenuRowKind::kSlotEmpty, true},
+        {menu::MenuRowKind::kSlotAuto, true},    {menu::MenuRowKind::kKeyBinding, true},
+        {menu::MenuRowKind::kPadBinding, true},  {menu::MenuRowKind::kValue, false},
+    };
+    for (const Case& c : cases) {
+        menu::MenuRow row{};
+        row.kind = c.kind;
+        row.possible = ~0u;
+        if (!Check(menu::MenuRowHasPaneButtons(c.kind) == c.buttons, "the kinds with pane buttons")) return false;
+        if (!Check(menu::MenuRowCanEnterPane(row) == c.buttons, "a possible action lets the focus in")) return false;
+        row.possible = 0;
+        if (!Check(!menu::MenuRowCanEnterPane(row), "no possible action keeps the focus out")) return false;
+        row.possible = ~0u;
+        row.enabled = false;
+        if (!Check(!menu::MenuRowCanEnterPane(row), "a disabled row keeps the focus out")) return false;
+    }
+    return true;
+}
+
 int main() {
+    if (!PaneButtonCases()) return 1;
     if (!IdCases()) return 1;
     if (!SelectionCases()) return 1;
     if (!ActionCases()) return 1;
@@ -981,6 +1100,7 @@ int main() {
     if (!NarrowCases()) return 1;
     if (!SliderCases()) return 1;
     if (!PopupCases()) return 1;
+    if (!BackTargetCases()) return 1;
     if (!BarCases()) return 1;
     if (!StepCases()) return 1;
 

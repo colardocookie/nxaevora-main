@@ -35,7 +35,7 @@ struct MenuChoices {
 // Gives the choices of row; the list calls it only for the row whose dropdown is open.
 using MenuChoicesFn = MenuChoices (*)(int row);
 
-enum class MenuEventType { kNone, kAction, kChoice, kInt, kFloat, kText };
+enum class MenuEventType { kNone, kAction, kChoice, kInt, kFloat, kText, kEnterPane };
 
 struct MenuEvent {
     MenuEventType type = MenuEventType::kNone;

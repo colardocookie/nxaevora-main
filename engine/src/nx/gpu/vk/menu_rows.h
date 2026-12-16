@@ -120,9 +120,20 @@ MenuRowActions MenuActionsOf(const MenuRow& row);
 // The action of a button when it is possible, else kNone.
 MenuAction MenuActionFor(const MenuRow& row, MenuButton button);
 
+// True for the slot and binding kinds: their actions are buttons in the pane.
+// The other kinds run their one action in the row itself.
+bool MenuRowHasPaneButtons(MenuRowKind kind);
+
+// True when the pane of row has a button that can be pressed now.
+bool MenuRowCanEnterPane(const MenuRow& row);
+
+// The one thing that a back press does: close or cancel the first owner in this order.
+enum class MenuBackTarget { kPopup, kEdit, kCapture, kPane, kMenu };
+MenuBackTarget MenuBackTargetOf(bool popup, bool edit, bool capture, bool pane);
+
 // The bottom bar of the engine menu: the action labels and the hints of a row.
-enum class MenuBarMode { kNormal, kPopup, kEdit };
-enum class MenuHintKey { kA, kX, kY, kAdjust, kB, kPage };
+enum class MenuBarMode { kNormal, kPopup, kEdit, kPane };
+enum class MenuHintKey { kA, kX, kY, kAdjust, kActions, kB, kPage };
 struct MenuHint {
     MenuHintKey key = MenuHintKey::kA;
     const char* label = nullptr;

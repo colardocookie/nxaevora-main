@@ -324,6 +324,28 @@ const char* MenuActionLabel(MenuAction action) {
     return nullptr;
 }
 
+MenuBackTarget MenuBackTargetOf(bool popup, bool edit, bool capture, bool pane) {
+    if (popup) return MenuBackTarget::kPopup;
+    if (edit) return MenuBackTarget::kEdit;
+    if (capture) return MenuBackTarget::kCapture;
+    if (pane) return MenuBackTarget::kPane;
+    return MenuBackTarget::kMenu;
+}
+
+bool MenuRowHasPaneButtons(MenuRowKind kind) {
+    return kind == MenuRowKind::kSlotUsed || kind == MenuRowKind::kSlotEmpty ||
+           kind == MenuRowKind::kSlotAuto || kind == MenuRowKind::kKeyBinding ||
+           kind == MenuRowKind::kPadBinding;
+}
+
+bool MenuRowCanEnterPane(const MenuRow& row) {
+    if (!MenuRowHasPaneButtons(row.kind)) return false;
+    const MenuRowActions actions = MenuActionsOf(row);
+    for (int i = 0; i < kMenuButtonCount; ++i)
+        if (actions.button[i].action != MenuAction::kNone && actions.button[i].possible) return true;
+    return false;
+}
+
 int MenuBarHints(const MenuRow* row, MenuBarMode mode, MenuHint out[kMenuHintMax]) {
     if (out == nullptr) return 0;
     int count = 0;
@@ -335,6 +357,10 @@ int MenuBarHints(const MenuRow* row, MenuBarMode mode, MenuHint out[kMenuHintMax
     case MenuBarMode::kEdit:
         out[count++] = {MenuHintKey::kA, "Done"};
         out[count++] = {MenuHintKey::kB, "Cancel"};
+        return count;
+    case MenuBarMode::kPane:
+        out[count++] = {MenuHintKey::kA, "Select"};
+        out[count++] = {MenuHintKey::kB, "Back"};
         return count;
     case MenuBarMode::kNormal:
         if (row == nullptr) {
@@ -355,6 +381,8 @@ int MenuBarHints(const MenuRow* row, MenuBarMode mode, MenuHint out[kMenuHintMax
             const MenuAction y = MenuActionFor(*row, kMenuButtonY);
             if (y != MenuAction::kNone) out[count++] = {MenuHintKey::kY, MenuActionLabel(y)};
         }
+        if (MenuRowCanEnterPane(*row))
+            out[count++] = {MenuHintKey::kActions, "Actions"};
         if (row->enabled && (row->kind == MenuRowKind::kSlider || row->kind == MenuRowKind::kNumber))
             out[count++] = {MenuHintKey::kAdjust, "Adjust"};
         out[count++] = {MenuHintKey::kB, "Close"};
