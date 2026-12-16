@@ -9,6 +9,7 @@
 <p align="center">
 <a href="https://github.com/nxaevora/NXAevora/actions/workflows/ci.yml"><img src="https://github.com/nxaevora/NXAevora/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build NXAevora (Windows)"></a>
 <a href="https://github.com/nxaevora/NXAevora/actions/workflows/repo-checks.yml"><img src="https://github.com/nxaevora/NXAevora/actions/workflows/repo-checks.yml/badge.svg?branch=main" alt="Repository checks"></a>
+<a href="https://github.com/nxaevora/NXAevora/actions/workflows/publish.yml"><img src="https://github.com/nxaevora/NXAevora/actions/workflows/publish.yml/badge.svg" alt="Publish nightly"></a>
 <br>
 <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux(Plan)%20%7C%20MacOS(Plan)-blue?style=flat" alt="Badge">
 <img src="https://img.shields.io/badge/Upscaler-DLSS%20%7C%20FSR3.1%20%7C%20XeSS-green?style=flat" alt="Badge">
@@ -17,16 +18,22 @@
 </p>
 
 <p align="center">
-<strong>NXAevora is a project aimed at running Pokémon Legends: Arceus fully natively.<br>
+<a href="https://github.com/nxaevora/NXAevora/releases">Stable Release</a> · <a href="https://github.com/nxaevora/NXAevora-Nightly/releases">Nightly Release</a>
+<br><a href="ROADMAP.md">ROADMAP</a> · <a href="docs/dev/engine/overview.md">Engine Specifications</a> · <a href="#recompile-and-run">How to Recompile</a> · <a href="docs/usage/README.md">Player Guides</a>
+</p>
+
+<p align="center">
+<strong><em>NXAevora is a project aimed at running Pokémon Legends: Arceus fully natively.</em><br>
 The game's code is compiled using <a href="https://github.com/scarletnx/ScarletNX">ScarletNX</a>, a static compiler, while NXAevora provides a wide range of modifications, including the framework for native execution, runtime modifications, patches to the game's code, and a dedicated launcher.</strong>
 </p>
 
 <p align="center">
-<a href="https://github.com/nxaevora/NXAevora/releases"><strong>Stable Release</strong></a> | <a href="https://github.com/nxaevora/NXAevora-Nightly/releases"><strong>Nightly Release</strong></a>
-<br><a href="ROADMAP.md"><strong>ROADMAP</strong></a> | <a href="docs/dev/engine/overview.md"><strong>Engine Specifications</strong></a> | <a href="#recompile-and-run"><strong>How to Recompile</strong></a> | <a href="docs/usage/README.md"><strong>Player Guides</strong></a>
+  <img src="https://i.imgur.com/BgYYrvV.png" alt="Screenshot of NXAevora" width="35%">
+  <img src="https://i.imgur.com/GSoVji9.png" alt="Screenshot of NXAevora" width="35%">
+  <img src="https://i.imgur.com/nwgCKi1.png" alt="Screenshot of NXAevora" width="35%">
+  <img src="https://i.imgur.com/vwGCRse.png" alt="Screenshot of NXAevora" width="35%">
 </p>
-
-## 
+<p align="center"><sub>Screenshots taken in NXAevora. The game is © Nintendo and © The Pokemon Company ,© GameFreak; you need your own copy to run it.</sub></p>
 
 > [!IMPORTANT]
 > While AI is used as the primary means of development, human maintainers are responsible for determining the project's development direction, verifying functionality, reviewing and approving changes, and managing the project.
