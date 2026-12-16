@@ -386,12 +386,16 @@ static ShA g_sha[4096];
 static int code_hash(u64 gva, u32 len, u64* hash) {
     u8* p = gmem_ptr(gva, len);
     if (p) {
+        vk_buf_readwatch_bracket(gva, len, 0);
         *hash = vk_hash(p, len);
+        vk_buf_readwatch_bracket(gva, len, 1);
         return 1;
     }
     u8* t = malloc(len ? len : 1);
     if (!t) return 0;
+    vk_buf_readwatch_bracket(gva, len, 0);
     gmem_read(gva, t, len);
+    vk_buf_readwatch_bracket(gva, len, 1);
     *hash = vk_hash(t, len);
     free(t);
     return 1;

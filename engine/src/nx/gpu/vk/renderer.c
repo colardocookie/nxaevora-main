@@ -36,6 +36,7 @@
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
 #include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/renderer.h"
 
 _Static_assert(MAP_SITE_N == PERF_MAP_SITE_N, "MapSite and PerfMapSite site counts differ");
@@ -98,6 +99,15 @@ static void vkr_mapping_begin(const GpuMapChange* ch) {
     g_mapping_size = ch->full ? 0 : ch->size;
     vk_release_drain();
     if (ch->full) {
+        if (ch->ncpu > 0 && ch->ncpu <= (int)READWATCH_SPANS) {
+            ReadWatchSpan spans[READWATCH_SPANS];
+            for (int i = 0; i < ch->ncpu; i++) {
+                spans[i].addr = ch->cpu[i].addr;
+                spans[i].size = ch->cpu[i].size;
+            }
+            readwatch_unmap(spans, (unsigned)ch->ncpu);
+        } else
+            readwatch_unmap(NULL, 0);
         if (ch->ncpu > 0)
             vk_buf_land_map_cpu(ch->cpu, ch->ncpu);
         else

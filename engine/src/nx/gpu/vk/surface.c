@@ -20,6 +20,7 @@
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/texture/blocklinear.h"
 #include "nx/memory/own.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/runtime/platform/tracy.h"
 #include "nx/runtime/state_io.h"
 
@@ -1372,8 +1373,14 @@ static u64 rt_mem_hash(const Surf* s) {
         while (cpu && o + n < size && gmmu_translate(a + n) == cpu + n) /* the next page follows in host memory */
             n += size - o - n < 0x1000 ? size - o - n : 0x1000;
         /* an unmapped page counts as its length, pages the GPU holds as their owners (they are trapped) */
-        if (!cpu || !own_hash(cpu, n, &h))
-            h = snx_fnv_step(h, cpu ? vk_hash(GP(cpu), n) : n);
+        if (!cpu || !own_hash(cpu, n, &h)) {
+            if (cpu) {
+                readwatch_runtime_begin(cpu, n);
+                h = snx_fnv_step(h, vk_hash(GP(cpu), n));
+                readwatch_runtime_end(cpu, n);
+            } else
+                h = snx_fnv_step(h, n);
+        }
         o += n;
     }
     return h;

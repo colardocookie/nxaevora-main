@@ -10,6 +10,7 @@
 #include <string.h>
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
@@ -305,14 +306,18 @@ void vk_guest_peek(u64 gva, void* dst, u64 size) {
             n = 0x1000 - ((gva + o) & 0xFFF);
             if (n > size - o) n = size - o;
             memset(d + o, 0, (size_t)n);
-        } else if (!__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE))
+        } else if (!__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) {
+            readwatch_runtime_begin(cpu, n);
             memcpy(d + o, GP(cpu), (size_t)n);
-        else {
+            readwatch_runtime_end(cpu, n);
+        } else {
             OwnRange r[16];
             u32 k = own_stage(cpu, n, d + o, r, sizeof r / sizeof *r), i;
             if (k > sizeof r / sizeof *r) {
                 own_acquire(cpu, n);
+                readwatch_runtime_begin(cpu, n);
                 memcpy(d + o, GP(cpu), (size_t)n);
+                readwatch_runtime_end(cpu, n);
             } else
                 for (i = 0; i < k; i++) { /* the owner's identity in place of its stale bytes */
                     u64 tag = ((u64)(uintptr_t)r[i].res * 0x9E3779B97F4A7C15ull) ^ (r[i].res_off - (r[i].addr - cpu));

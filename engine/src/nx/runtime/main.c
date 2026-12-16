@@ -18,6 +18,7 @@
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/landing.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/nvn/diag/nvn_trace.h"
 #include "nx/gpu/renderer.h"
@@ -611,6 +612,7 @@ static void frontend_loop(void) {
     }
     ini_poll(1); /* the settings the game's menu changed, even over an edit of the file */
     snx_save_before_exit();
+    readwatch_exit();
     LOG("Exit.\n");
     snx_tracy_shutdown();
     snx_progress_done(SNX_PROGRESS_STAGE_RUN);
@@ -895,6 +897,13 @@ int snx_main(int argc, char** argv) {
                       : !strcmp(draw, "3") ? PERF_DRAW_TOUCH : 0;
         const char* hold = getenv("SNX_ARCEUS_XFB_HOLD"); /* issue #246: transform feedback results stay on the GPU */
         g_xfb_hold = hold && !strcmp(hold, "1");
+        const char* read = getenv("SNX_ARCEUS_PERF_READ");
+        if (read && !strcmp(read, "1")) {
+            if (g_xfb_hold)
+                readwatch_start(1);
+            else
+                LOG("perf-read: needs SNX_ARCEUS_XFB_HOLD=1, the probe stays off\n");
+        }
         if (g_perf_probes) {
             static const PmWaitHook hook = {perf_hook_now, perf_wait_note}; /* PERF-32 */
             g_perf_waits.base = g_perf_vklock.base = (uint64_t)(uintptr_t)&pm_wait_note;

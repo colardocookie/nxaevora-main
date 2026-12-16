@@ -125,6 +125,7 @@ int vk_bl_move(VkCommandBuffer cb, const VkBlMove* m, int to_bl, VkBuffer bl, u6
 void vk_bl_range(const VkBlMove* m, u64* lo, u64* hi) { (void)m, *lo = *hi = 0; }
 VkBuffer vk_bl_scratch(u64 size, u64* cap) { return (void)size, *cap = 0, VK_NULL_HANDLE; }
 void vk_guest_peek(u64 gva, void* dst, u64 size) { (void)gva, memset(dst, 0, size); }
+void vk_buf_readwatch_bracket(u64 gva, u64 len, int end) { (void)gva, (void)len, (void)end; }
 void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
     (void)gva, (void)buf, (void)at, memset(host, 0, size);
 }

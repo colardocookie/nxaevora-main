@@ -43,6 +43,11 @@ void pm_unlock(PMutex* m) { pthread_mutex_unlock(&m->l); }
 #endif
 /* memory/own.c: nothing is GPU-owned here */
 void own_acquire(u64 addr, u64 size) { (void)addr, (void)size; }
+int readwatch_host_begin(uint64_t addr, uint64_t size, int is_write, const char* site) {
+    (void)addr, (void)size, (void)is_write, (void)site;
+    return 0;
+}
+void readwatch_host_end(int token) { (void)token; }
 void logf_(int level, const char* format, ...) {
     (void)level;
     (void)format;

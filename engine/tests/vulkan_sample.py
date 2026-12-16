@@ -177,6 +177,7 @@ static u64 fnv(const u8* p, u64 n) {
 }
 static u64 vk_hash(const void* p, u64 n) { return g_hashes++, fnv(p, n); }
 static u64 vk_hash_copy(void* d, const void* s, u64 n) { return memcpy(d, s, n), vk_hash(s, n); }
+static void readwatch_gpu_bracket(u64 gva, u64 len, int end) { (void)gva, (void)len, (void)end; }
 /* 64 pieces of the range, as cmd.c samples it */
 static u64 vk_sample_hash(u64 gva, u64 len) {
     const u8* p = g_guest + (gva - GVA);

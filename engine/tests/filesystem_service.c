@@ -167,6 +167,11 @@ static int test_left_said; /* the warnings that a folder was left by an older ve
 static char test_left_text[1024];
 /* memory/own.c: nothing is GPU-owned here */
 void own_acquire(u64 addr, u64 size) { (void)addr, (void)size; }
+int readwatch_host_begin(uint64_t addr, uint64_t size, int is_write, const char* site) {
+    (void)addr, (void)size, (void)is_write, (void)site;
+    return 0;
+}
+void readwatch_host_end(int token) { (void)token; }
 static char test_fs_text[1024]; /* the last warning of fs.c's own, "fs: ..." */
 static char test_log_text[4096]; /* every line of fs.c's own at info level, "fs: ..." */
 void logf_(int level, const char* format, ...) {

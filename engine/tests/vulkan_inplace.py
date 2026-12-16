@@ -39,6 +39,7 @@ def between(text, first, last):
 
 HEAD = r'''
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/readwatch.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -184,6 +185,18 @@ static int gfx_overlay(u64 a, u64 n, VkBuffer b, u64 off, int site) {
 }
 static u64 g_clock;
 static u64 plat_ns(void) { return ++g_clock; }
+int g_readwatch_on;
+static u64 gmmu_translate(u64 a) { return a; }
+void readwatch_hold(const ReadWatchSpan* s, unsigned n) { (void)s, (void)n; }
+void readwatch_stale(const ReadWatchSpan* s, unsigned n) { (void)s, (void)n; }
+void readwatch_written(u64 addr, u64 size) { (void)addr, (void)size; }
+void readwatch_unmapped(unsigned pages) { (void)pages; }
+void readwatch_runtime_begin(u64 addr, u64 size) { (void)addr, (void)size; }
+void readwatch_runtime_end(u64 addr, u64 size) { (void)addr, (void)size; }
+int readwatch_next_span(const u64* vmap, unsigned npages, u64 addr, u64 size, u64* pos, ReadWatchSpan* out) {
+    (void)vmap, (void)npages, (void)addr, (void)size, (void)pos, (void)out;
+    return 0;
+}
 static void copy_note(u64 a, u64 n) { (void)a, (void)n; }
 static u64 cap_notes, cap_last; /* PERF-27: the captures recorded, and the last one's address */
 static void cap_note(u64 a, u32 n) { (void)n, cap_notes++, cap_last = a; }
