@@ -88,6 +88,22 @@ static int write_changed(u64 addr, const u8* res, const u8* org, u32 size, Landi
         ns[PWC_PTR] = now - t0;
         t0 = now;
     }
+    if (g_perf_draw >= PERF_DRAW_TOUCH) { /* level 3: warm the landing's three streams before it reads them */
+        uint64_t touch[PWT_PARTS], now;
+        (void)perf_touch_lines(res, size);
+        now = plat_ns();
+        touch[PWT_RES] = now - t0;
+        t0 = now;
+        (void)perf_touch_lines(org, size);
+        now = plat_ns();
+        touch[PWT_ORG] = now - t0;
+        t0 = now;
+        (void)perf_touch_lines(cur, size);
+        now = plat_ns();
+        touch[PWT_CUR] = now - t0;
+        t0 = now;
+        perf_write_touch_add(&g_perf_write_touch, g_perf_release_thread, touch, 1, dst == NULL);
+    }
     if (g_perf_landing) { /* SNX_ARCEUS_PERF_LANDING=3: the same bytes, a 64-byte masked store a step */
         LandingDst d = {addr, res, dst};
         if (g_landing_masked && dst && chg) {

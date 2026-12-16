@@ -53,14 +53,28 @@ HEAD = r'''
 typedef uint64_t u64;
 typedef uint32_t u32;
 typedef uint8_t u8;
+typedef struct {
+    u64 addr, size;
+} GuestSpan;
 typedef int VkBuffer;
 typedef void* VmaAllocation;
 typedef struct {
     u32 from, to;
 } ChgRun;
+typedef struct {
+    u64 key, gva;
+    int writable, bind;
+} DrawPage;
 #define VK_NULL_HANDLE NULL
 #define VK_WHOLE_SIZE 0
+#define VK_FRAMES 2
 #define VK_OK(x) ((x) == 0)
+#define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT 0x00000001u
+#define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT 0x00000002u
+#define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT 0x00000004u
+#define VK_MEMORY_PROPERTY_HOST_CACHED_BIT 0x00000008u
+static u32 vk_mem_flags(VmaAllocation mem) { (void)mem; return 0; }
+#define LOG(...) ((void)0)
 typedef pthread_mutex_t PMutex;
 #define PMUTEX_INIT PTHREAD_MUTEX_INITIALIZER
 static void pm_lock(PMutex* m) { pthread_mutex_lock(m); }
@@ -85,7 +99,9 @@ static void vk_unlock(void) {
     if (!--t_depth) pthread_mutex_unlock(&g_vkl);
 }
 
-#define GUEST (1u << 18)
+#define GUEST (1u << 19)
+#define TEST_FRAMES 32u
+#define HELD_LOOKUP_PAGES 64u
 static u8 guest[GUEST];
 static u8* const g_mem = guest;
 #define AS_SIZE GUEST
@@ -93,6 +109,13 @@ static int direct = 1; /* guest memory through gmem_ptr, else gmem_read and gmem
 static u8* gmem_ptr(u64 a, u64 n) { return direct && a + n <= GUEST ? guest + a : NULL; }
 static void gmem_read(u64 a, void* p, u64 n) { memcpy(p, guest + a, n); }
 static void gmem_write(u64 a, const void* p, u64 n) { memcpy(guest + a, p, n); }
+static const u8* gmem_host(u64 a, u64 n) { return a + n <= GUEST ? guest + a : NULL; }
+static const u8* gmem_ptr_untracked(u64 a, u64 n) { return a + n <= GUEST ? guest + a : NULL; }
+static int g_guest_written;
+static int vk_written_since(const u8* host, u64 len, u32 since) {
+    (void)host, (void)len, (void)since;
+    return g_guest_written;
+}
 /* the write record and render-target calls, in order */
 static u64 calls[1 << 16][3];
 static u32 ncalls;
@@ -102,8 +125,10 @@ static void note(u64 kind, u64 a, u64 n) {
 }
 /* a landing nested in a write's render target flush, as out_changed_runs for another result (level 2's guard) */
 static void (*nested)(void);
+static void (*landing_before_write)(u64 a, u64 n);
 static void vk_rt_before_write(u64 a, u64 n) {
     note(1, a, n);
+    if (landing_before_write) landing_before_write(a, n);
     if (nested) nested();
 }
 static void gpu_mem_written_shader(u64 a, u64 n) { note(2, a, n); }
@@ -138,15 +163,67 @@ static int written_since_gva(u64 gva, u64 len, u32 since) {
     (void)gva, (void)len, (void)since;
     return 0;
 }
-static u64 vk_frame_id(void) { return 1; }
+static u64 g_frame_id = 1;
+static u64 vk_frame_id(void) { return g_frame_id; }
 static u64 vk_submit_number(void) { return 1; }
 static u64 gpu_mem_generation(void) { return 1; }
 static u32 vk_ww_now(void) { return 1; }
-static void out_pages(void* o, int d) { (void)o, (void)d; }
+static void* out_page_recs[256];
+static int n_out_page_recs;
+static void* held_page_recs[256];
+static int n_held_page_recs;
+static void page_rec_change(void** recs, int* n, void* o, int d) {
+    if (d > 0) {
+        assert(*n < 256);
+        recs[(*n)++] = o;
+        return;
+    }
+    for (int i = 0; i < *n; i++)
+        if (recs[i] == o) {
+            recs[i] = recs[--*n];
+            return;
+        }
+}
+static void out_pages(void* o, int d) { page_rec_change(out_page_recs, &n_out_page_recs, o, d); }
+static void held_pages(void* o, int d) { page_rec_change(held_page_recs, &n_held_page_recs, o, d); }
 /* GPU addresses are guest addresses, but for the pages check_src unmaps */
 static u8 unmapped[GUEST >> 12];
-static u64 gmmu_translate(u64 a) { return a < GUEST && !unmapped[a >> 12] ? a : 0; }
-static int g_out_landing, g_gfx_any;
+#define ALIAS_PAGES 4u
+static u64 alias_gva[ALIAS_PAGES], alias_cpu[ALIAS_PAGES];
+static int alias_n;
+static u64 gmmu_translate(u64 a) {
+    for (int i = 0; i < alias_n; i++)
+        if ((a & ~4095ull) == alias_gva[i]) return alias_cpu[i] + (a & 4095);
+    return a < GUEST && !unmapped[a >> 12] ? a : 0;
+}
+static u64 g_vk_drawn, g_vk_dispatches, g_last_submit = 1000;
+static u64 g_walk_seq;
+static int g_out_pages, g_held_pages;
+static unsigned finishes, land_through_calls;
+static int g_out_landing, g_gfx_any, g_gfx_held_any;
+/* wait events recorded by the stubs, for T19: kind 1 is vk_wait_submit, 2 is wait_finish */
+enum { WAIT_EV_SUBMIT = 1, WAIT_EV_FINISH = 2 };
+static u64 wait_events[16][2];
+static unsigned n_wait_events;
+static void (*wait_submit_hook)(u64 value);
+static void (*wait_finish_hook)(void);
+static void unlocked_note(int k) { (void)k; }
+static void vk_release_result(u64 sub, int kind) { (void)sub, (void)kind; }
+static void vk_land_through(u64 value);
+static void vk_wait_submit(u64 value) {
+    if (n_wait_events < 16) wait_events[n_wait_events][0] = WAIT_EV_SUBMIT, wait_events[n_wait_events][1] = value, n_wait_events++;
+    if (wait_submit_hook) wait_submit_hook(value);
+}
+static u64 vk_last_submit(void) { return g_last_submit; }
+static int pend_hit(const void* t, u64 a, u64 len) { (void)t, (void)a, (void)len; return 1; }
+static void wait_finish(int reason) {
+    (void)reason, finishes++;
+    if (n_wait_events < 16) wait_events[n_wait_events][0] = WAIT_EV_FINISH, wait_events[n_wait_events][1] = 0, n_wait_events++;
+    if (wait_finish_hook) wait_finish_hook();
+    vk_land_through(TEST_FRAMES);
+}
+enum { WB_DRAW, WB_READ, WB_WRITE, WB_SIGNAL, WB_SYNCWAIT, WB_MAP, WB_REASON_N };
+enum { HELD_LAND_NONE, HELD_LAND_RANGE, HELD_LAND_ALL, HELD_LAND_CPU };
 '''
 
 TESTS = r'''
@@ -183,6 +260,7 @@ static GfxOut* make(u32* s, u64 frame) {
     o->mem = (VmaAllocation)(uintptr_t)(1 + frame);
     o->ptr = own(malloc(size));
     memcpy(o->org, guest + addr, size);
+    o->seq = 0;
     if (rnd(s) % 4 == 0) /* the guest changed some bytes since it was bound */
         for (u32 k = rnd(s) % 6; k--;) guest[addr + rnd(s) % size] ^= 1 + rnd(s) % 255;
     memcpy(o->ptr, o->org, size);
@@ -210,6 +288,7 @@ static void build(u32 seed, int n) {
     for (int i = 0; i < n; i++) {
         GfxOut* o = make(&s, 1 + (u64)i * FRAMES / n);
         walk_add(o); /* level 2's index, as at the append to g_prep */
+        o->seq = ++g_walk_seq; /* at its commit */
         o->in_out = 1; /* and its commit */
         if (g_out_tail)
             g_out_tail->next = o;
@@ -619,11 +698,12 @@ static void half_setup(void) {
     build(0x2a, 0);
     memset(guest, 0, GUEST);
     g_out = g_out_tail = g_prep = g_prep_tail = NULL;
-    g_gfx_any = g_out_landing = g_walk_depth = 0, g_walk_lost = 0;
+    g_gfx_any = g_gfx_held_any = g_out_landing = g_walk_depth = 0, g_walk_lost = 0;
     g_chg_for = NULL;
 }
 static GfxOut* half_commit(GfxOut* o) {
     walk_add(o);
+    o->seq = ++g_walk_seq;
     o->in_out = 1;
     if (g_out_tail)
         g_out_tail->next = o;
@@ -703,6 +783,1149 @@ static void check_half_land_tail(void) {
     printf("vulkan_compare: half-landed frame, tail removed\n");
     free_owned();
 }
+/* SNX_ARCEUS_XFB_HOLD: held results in g_held, their counters, index and page records */
+static void vk_land_through(u64 value) {
+    land_through_calls++;
+    if (value > TEST_FRAMES) value = TEST_FRAMES;
+    for (u64 f = 1; f <= value; f++)
+        while (vk_buf_frame_land_one(f)) continue;
+}
+static int held_index_empty(void) {
+    for (u32 i = 0; i < HELD_BUCKETS; i++)
+        if (g_held_walk[i]) return 0;
+    return 1;
+}
+static void xfb_clear_lists(void) {
+    while (g_prep) vk_buf_writable_abort();
+    while (g_out) {
+        GfxOut* o = g_out;
+        g_out = o->next;
+        walk_remove(o);
+        out_pages(o, -1);
+        free(o);
+    }
+    g_out_tail = NULL;
+    while (g_held) {
+        GfxOut* o = g_held;
+        held_remove(o);
+        free(o);
+    }
+    g_held_tail = NULL;
+    g_held_count = 0;
+    g_out_landing = 0;
+    g_gfx_any = 0;
+    g_gfx_held_any = 0;
+}
+static void xfb_setup(void) {
+    xfb_clear_lists();
+    half_setup();
+    g_out = g_out_tail = g_prep = g_prep_tail = NULL;
+    g_held = g_held_tail = NULL;
+    g_held_count = 0;
+    n_out_page_recs = n_held_page_recs = 0;
+    alias_n = 0;
+    g_frame_id = 1;
+    g_last_submit = 1000;
+    g_vk_drawn = g_vk_dispatches = 0;
+    g_perf_inplace = 0;
+    finishes = land_through_calls = 0;
+    g_walk_lost = 0;
+    g_held_walk_lost = 0;
+    memset(&g_perf_xfb_hold, 0, sizeof g_perf_xfb_hold);
+    alloc_fails = 0;
+    wait_submit_hook = NULL;
+    wait_finish_hook = NULL;
+    landing_before_write = NULL;
+    n_wait_events = 0;
+}
+static void xfb_prep(GfxOut* o) {
+    if (g_prep_tail)
+        g_prep_tail->next = o;
+    else
+        g_prep = o;
+    g_prep_tail = o;
+    walk_add(o);
+}
+static GfxOut* xfb_commit(GfxOut* o) {
+    xfb_prep(o);
+    vk_buf_writable_commit();
+    return o;
+}
+static int list_has(GfxOut* o) {
+    for (GfxOut* p = g_out; p; p = p->next)
+        if (p == o) return 1;
+    for (GfxOut* p = g_held; p; p = p->next)
+        if (p == o) return 1;
+    return 0;
+}
+static int recs_match_list(GfxOut* head, void** recs, int nrecs) {
+    u32 n = 0;
+    for (GfxOut* o = head; o; o = o->next) {
+        int found = 0;
+        for (int i = 0; i < nrecs; i++)
+            if (recs[i] == o) found = 1;
+        if (!found) return 0;
+        n++;
+    }
+    return n == (u32)nrecs;
+}
+static int page_recs_match(void) {
+    return recs_match_list(g_out, out_page_recs, n_out_page_recs) &&
+           recs_match_list(g_held, held_page_recs, n_held_page_recs);
+}
+/* U1 T1 (unit 2 rule): an ordinary result lands and the held result stays in g_held; a map landing then takes it */
+static void check_xfb_hold_order(void) {
+    xfb_setup();
+    GfxOut* h = half_result(0x3000, 64, 3);
+    h->held = 1, h->frame_id = 1, h->ptr[0] = 0x77;
+    GfxOut* o = half_result(0x4000, 64, 3);
+    o->frame_id = 1, o->ptr[0] = 0x44;
+    xfb_commit(h);
+    xfb_commit(o);
+    assert(vk_buf_frame_land_one(3) == 1);
+    assert(!g_out && !g_out_tail && !g_gfx_any && g_held == h && g_held_tail == h && !h->next);
+    assert(guest[0x4000] == 0x44 && guest[0x3000] == 0);
+    assert(vk_buf_frame_land_one(3) == 0);
+    assert(guest[0x3000] == 0 && g_held == h && !g_out);
+    land_reason(WB_MAP, HELD_LAND_ALL, NULL);
+    assert(!g_out && !g_out_tail && !g_gfx_any && !g_held && !g_held_count);
+    printf("vulkan_compare: xfb hold, ordinary result lands and held stays\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* U1 T2: an older held result and a later ordinary one share bytes: the held lands first, the later bytes end in guest */
+static void check_xfb_hold_shared(void) {
+    xfb_setup();
+    const u64 addr = 0x2000;
+    GfxOut* h = half_result(addr, 64, 3);
+    h->held = 1, h->frame_id = 1;
+    memset(h->ptr, 0x11, h->size);
+    GfxOut* o = half_result(addr + 32, 64, 4);
+    o->frame_id = 1, o->composed = 1;
+    memset(o->ptr, 0x22, o->size);
+    xfb_commit(h);
+    xfb_commit(o);
+    assert(vk_buf_frame_land_one(4) == 1); /* h is nearer the head and shares bytes with o */
+    assert(g_out == o && g_out_tail == o && g_gfx_any);
+    for (u32 i = 0; i < 32; i++) assert(guest[addr + i] == 0x11);
+    for (u32 i = 32; i < 64; i++) assert(guest[addr + i] == 0x11);
+    for (u32 i = 0; i < 32; i++) assert(o->org[i] == 0x11);
+    assert(vk_buf_frame_land_one(4) == 1);
+    for (u32 i = 0; i < 32; i++) assert(guest[addr + i] == 0x11);
+    for (u32 i = 32; i < 96; i++) assert(guest[addr + i] == 0x22);
+    assert(!g_out && !g_out_tail && !g_gfx_any && !g_held && !g_held_count);
+    printf("vulkan_compare: xfb hold, shared bytes land the held result first\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* U1 T3: a range need lands its held result only; the other held result stays in g_held */
+static void check_xfb_held_land(void) {
+    xfb_setup();
+    GfxOut* a = half_result(0x3000, 64, 3);
+    a->held = 1;
+    memset(a->ptr, 0x33, a->size);
+    GfxOut* b = half_result(0x5000, 64, 5);
+    b->held = 1;
+    memset(b->ptr, 0x55, b->size);
+    xfb_commit(a);
+    xfb_commit(b);
+    assert(vk_buf_frame_land_one(3) == 0); /* only held results of frame 3: passed over */
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = a->addr, .len = a->size});
+    assert(!g_out && !g_out_tail && !g_gfx_any && g_held == b && g_held_tail == b && !b->next);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x3000 + i] == 0x33);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x5000 + i] == 0);
+    assert(g_perf_xfb_hold.v[XH_LANDED_NEED] == 1);
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = b->addr, .len = b->size});
+    assert(!g_out && !g_out_tail && !g_gfx_any && !g_held && !g_held_count);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x5000 + i] == 0x55);
+    assert(g_perf_xfb_hold.v[XH_LANDED_NEED] == 2);
+    printf("vulkan_compare: xfb hold, a range need lands through its result only\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* T1: H1, H2 (held, over H1), O3 (ordinary, over H2): landing O3 lands H1, H2, O3 in that order; guest[0x1000] is 0 */
+static void check_u2_t1(void) {
+    xfb_setup();
+    GfxOut* h1 = half_result(0x1000, 0x40, 5);
+    h1->held = 1, h1->frame_id = 1;
+    memset(h1->ptr, 0x11, h1->size);
+    GfxOut* h2 = half_result(0x1000, 0x80, 6);
+    h2->held = 1, h2->frame_id = 1, h2->composed = 1;
+    memset(h2->ptr, 0x00, h2->size);
+    GfxOut* o3 = half_result(0x1040, 0x40, 6);
+    o3->frame_id = 1, o3->composed = 1;
+    memset(o3->ptr, 0x33, o3->size);
+    xfb_commit(h1);
+    xfb_commit(h2);
+    xfb_commit(o3);
+    assert(g_held == h1 && h1->hprev == NULL && h2->hprev == h1 && g_held_tail == h2 && !h2->next);
+    assert(g_out == o3 && g_out_tail == o3 && o3->seq > h2->seq && h2->seq > h1->seq);
+    assert(vk_buf_frame_land_one(6) == 1);
+    assert(!list_has(h1) && list_has(h2) && guest[0x1000] == 0x11);
+    assert(g_perf_xfb_hold.v[XH_LANDED_ORDER] == 1);
+    assert(vk_buf_frame_land_one(6) == 1);
+    assert(!list_has(h2) && !g_held && g_held_count == 0 && guest[0x1000] == 0x00);
+    assert(g_perf_xfb_hold.v[XH_LANDED_ORDER] == 2);
+    assert(g_out == o3);
+    assert(vk_buf_frame_land_one(6) == 1);
+    assert(!g_out && !g_gfx_any && guest[0x1000] == 0x00 && guest[0x1040] == 0x33);
+    for (u32 i = 0; i < 0x40; i++) assert(guest[0x1040 + i] == 0x33);
+    assert(g_perf_xfb_hold.v[XH_LANDED_ORDER] == 2);
+    printf("vulkan_compare: T1 chain H1, H2, O3 lands in order\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* T2: a need on one range lands only the held results that meet it, not a neighbour on the same page without shared bytes */
+static void check_u2_t2(void) {
+    xfb_setup();
+    GfxOut* hm = half_result(0x1000, 0x10, 3);
+    hm->held = 1, hm->frame_id = 1;
+    memset(hm->ptr, 0x11, hm->size);
+    GfxOut* hn = half_result(0x1020, 0x10, 3);
+    hn->held = 1, hn->frame_id = 1;
+    memset(hn->ptr, 0x22, hn->size);
+    xfb_commit(hm);
+    xfb_commit(hn);
+    mem_need_reason(0x1000, 0x10, WB_READ);
+    assert(!list_has(hm) && guest[0x1000] == 0x11);
+    assert(list_has(hn) && g_held == hn && g_held_count == 1 && guest[0x1020] == 0);
+    assert(g_perf_xfb_hold.v[XH_LANDED_NEED] == 1 && g_perf_xfb_hold.v[XH_CALLS_READ] == 1);
+    xfb_clear_lists();
+    free_owned();
+    xfb_setup();
+    GfxOut* hm2 = half_result(0x1000, 0x10, 3);
+    hm2->held = 1, hm2->frame_id = 1;
+    memset(hm2->ptr, 0x33, hm2->size);
+    GfxOut* hn2 = half_result(0x1020, 0x10, 3);
+    hn2->held = 1, hn2->frame_id = 1;
+    memset(hn2->ptr, 0x44, hn2->size);
+    xfb_commit(hm2);
+    xfb_commit(hn2);
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = 0x1000, .len = 0x10});
+    assert(!list_has(hm2) && guest[0x1000] == 0x33);
+    assert(list_has(hn2) && g_held == hn2 && g_held_count == 1 && guest[0x1020] == 0);
+    printf("vulkan_compare: T2 a need lands the held range only\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* T3 case: composition of ordinary A, held B, ordinary C on shared bytes: each byte is from the newest by seq */
+static void t3_case(const char* order) {
+    xfb_setup();
+    GfxOut* A = half_result(0x2000, 0x40, 3);
+    memset(A->ptr, 0xAA, A->size);
+    GfxOut* B = half_result(0x2010, 0x40, 3);
+    B->held = 1;
+    memset(B->ptr, 0xBB, B->size);
+    GfxOut* C = half_result(0x2020, 0x40, 3);
+    memset(C->ptr, 0xCC, C->size);
+    GfxOut* R[3] = {A, B, C};
+    for (int i = 0; i < 3; i++) {
+        GfxOut* o = order[i] == 'A' ? A : order[i] == 'B' ? B : C;
+        xfb_commit(o);
+    }
+    HeldSet hs;
+    assert(held_meeting(0x2000, 0x60, &hs) == 1 && hs.n == 1 && hs.v[0].o == B);
+    GfxOut* local[8];
+    GfxOut** newest;
+    u32 n = 0;
+    newest = out_newest_first(local, 8, &n, &hs);
+    assert(newest && n == 3);
+    for (int i = 0; i < 3; i++) {
+        GfxOut* exp = order[2 - i] == 'A' ? A : order[2 - i] == 'B' ? B : C;
+        assert(newest[i] == exp);
+    }
+    u8 out[0x60];
+    u8 covered[0x60] = {0};
+    for (int i = 0; i < 3; i++) {
+        const GfxOut* o = newest[i];
+        for (u32 off = 0; off < 0x60; off++) {
+            u64 a = 0x2000 + off;
+            if (a >= o->addr && a < o->addr + o->size && !covered[off]) {
+                covered[off] = 1;
+                out[off] = o->ptr[a - o->addr];
+            }
+        }
+    }
+    for (u32 off = 0; off < 0x60; off++) {
+        const GfxOut* win = NULL;
+        for (int k = 0; k < 3; k++) {
+            const GfxOut* o = R[k];
+            u64 a = 0x2000 + off;
+            if (a >= o->addr && a < o->addr + o->size && (!win || o->seq > win->seq)) win = o;
+        }
+        u8 exp = win->ptr[(0x2000 + off) - win->addr];
+        assert(out[off] == exp);
+    }
+    assert(out[0] == 0xAA); /* only A */
+    assert(out[0x50] == 0xCC); /* only C */
+    u8 val = order[2] == 'A' ? 0xAA : order[2] == 'B' ? 0xBB : 0xCC;
+    assert(out[0x30] == val); /* all three cover 0x2030 */
+    u8 vab = order[2] != 'C' ? val : (order[1] == 'B' ? 0xBB : 0xAA);
+    assert(out[0x10] == vab); /* A and B cover 0x2010 */
+    u8 vbc = order[2] != 'A' ? val : (order[1] == 'C' ? 0xCC : 0xBB);
+    assert(out[0x48] == vbc); /* B and C cover 0x2048 */
+    held_set_free(&hs);
+    if (newest != local) free(newest);
+    xfb_clear_lists();
+    free_owned();
+}
+/* T3: composition with held B oldest, middle and newest */
+static void check_u2_t3(void) {
+    t3_case("ABC"); /* B middle */
+    t3_case("BAC"); /* B oldest */
+    t3_case("ACB"); /* B newest */
+    printf("vulkan_compare: T3 composition by seq with held B oldest, middle and newest\n");
+}
+/* T4: syncwait and signal land no held result; a full map change lands all; then lists, index and page records are empty */
+static void check_u2_t4(void) {
+    xfb_setup();
+    GfxOut* h1 = half_result(0x2000, 0x40, 3);
+    h1->held = 1, h1->frame_id = 1;
+    memset(h1->ptr, 0x11, h1->size);
+    GfxOut* h2 = half_result(0x3000, 0x40, 4);
+    h2->held = 1, h2->frame_id = 1;
+    memset(h2->ptr, 0x22, h2->size);
+    xfb_commit(h1);
+    xfb_commit(h2);
+    vk_buf_land_syncwait();
+    assert(g_held == h1 && g_held_count == 2 && guest[0x2000] == 0 && guest[0x3000] == 0);
+    assert(finishes == 0 && land_through_calls == 0);
+    vk_buf_before_write(0, 0);
+    assert(g_held == h1 && g_held_count == 2 && guest[0x2000] == 0 && finishes == 0 && land_through_calls == 0);
+    vk_buf_land_map();
+    assert(!g_held && !g_held_tail && g_held_count == 0 && held_index_empty());
+    assert(!n_held_page_recs && !n_out_page_recs);
+    assert(guest[0x2000] == 0x11 && guest[0x3000] == 0x22);
+    assert(g_perf_xfb_hold.v[XH_LANDED_NEED] == 2);
+    printf("vulkan_compare: T4 syncwait and signal land no held result; full map lands all\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* T5: supersede takes only the exact range of an older frame_id; same frame, other size and ordinary stay */
+static void check_xfb_supersede(void) {
+    xfb_setup();
+    GfxOut* old = half_result(0x3000, 64, 3);
+    old->held = 1, old->frame_id = 0, old->ptr[0] = 0x77;
+    GfxOut* same = half_result(0x3000, 64, 3);
+    same->held = 1, same->frame_id = 1, same->ptr[0] = 0x11;
+    GfxOut* other = half_result(0x3000, 32, 3);
+    other->held = 1, other->frame_id = 0, other->ptr[0] = 0x22;
+    GfxOut* ord = half_result(0x3000, 64, 3);
+    ord->frame_id = 0, ord->ptr[0] = 0x33;
+    xfb_commit(old);
+    xfb_commit(same);
+    xfb_commit(other);
+    xfb_commit(ord);
+    vk_buf_xfb_supersede(0x3000, 64);
+    assert(!list_has(old) && list_has(same) && list_has(other) && list_has(ord));
+    assert(g_out == ord && g_out_tail == ord && !ord->next && g_gfx_any);
+    assert(g_held == same && same->next == other && g_held_tail == other && !other->next && g_held_count == 2);
+    assert(vk_buf_pending_landing());
+    assert(g_perf_xfb_hold.v[XH_SUPERSEDED] == 1);
+    assert(guest[0x3000] == 0);
+    assert(half_candidate(0x3000, 64) == ord);
+    assert(held_index_empty() == 0);
+    printf("vulkan_compare: xfb hold, supersede takes the exact older range only\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* T6: drop stops at the first young result, and the page records are clear for the dropped ones */
+static void check_xfb_drop(void) {
+    xfb_setup();
+    g_frame_id = 5;
+    const u64 addr = 0x2000;
+    memset(guest + addr, 0x55, 96);
+    GfxOut* a = half_result(addr, 64, 5);
+    a->held = 1, a->frame_id = 3;
+    memset(a->ptr, 0x11, a->size);
+    GfxOut* b = half_result(0x4000, 64, 5);
+    b->held = 1, b->frame_id = 4;
+    GfxOut* c = half_result(0x5000, 64, 5);
+    c->frame_id = 3;
+    GfxOut* e = half_result(addr + 32, 64, 5);
+    e->frame_id = 4, e->composed = 1;
+    u8 org0[64];
+    memcpy(org0, e->org, sizeof org0);
+    GfxOut* d = half_result(0x6000, 64, 5);
+    d->held = 1, d->frame_id = 2;
+    xfb_commit(a);
+    xfb_commit(b);
+    xfb_commit(c);
+    xfb_commit(e);
+    xfb_commit(d);
+    u8 guest0[128];
+    memcpy(guest0, guest + addr, sizeof guest0);
+    vk_buf_xfb_drop();
+    assert(!memcmp(guest + addr, guest0, sizeof guest0));
+    assert(!memcmp(e->org, org0, sizeof org0));
+    assert(g_perf_xfb_hold.v[XH_DROPPED] == 1);
+    assert(!list_has(a) && list_has(b) && list_has(c) && list_has(e) && list_has(d));
+    assert(g_out == c && g_out_tail == e && !e->next && g_gfx_any);
+    assert(g_held == b && b->next == d && d->hprev == b && g_held_tail == d && !d->next && g_held_count == 2);
+    assert(page_recs_match());
+    while (vk_buf_frame_land_one(5)) continue;
+    land_reason(WB_MAP, HELD_LAND_ALL, NULL);
+    xfb_setup();
+    g_frame_id = 5;
+    GfxOut* f = half_result(0x7000, 64, 5);
+    f->held = 1, f->frame_id = 3;
+    xfb_commit(f);
+    vk_buf_xfb_drop();
+    assert(!g_out && !g_out_tail && !g_gfx_any && !g_held && !g_held_tail && g_held_count == 0);
+    assert(page_recs_match() && held_index_empty() && !vk_buf_pending_landing());
+    assert(g_perf_xfb_hold.v[XH_DROPPED] == 1);
+    printf("vulkan_compare: xfb hold, drop stops at the first young result\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* U1 T6: after supersede and landings g_gfx_any, tails, counts, index and page records agree with the lists */
+static void check_xfb_consistency(void) {
+    xfb_setup();
+    GfxOut* a = half_result(0x3000, 64, 3);
+    a->held = 1, a->frame_id = 0;
+    GfxOut* b = half_result(0x4000, 64, 3);
+    b->frame_id = 1, b->ptr[0] = 0x22;
+    GfxOut* c = half_result(0x5000, 64, 4);
+    c->held = 1, c->frame_id = 1, c->ptr[0] = 0x33;
+    xfb_commit(a);
+    xfb_commit(b);
+    xfb_commit(c);
+    vk_buf_xfb_supersede(0x3000, 64); /* head held out */
+    assert(!list_has(a) && g_out == b && g_out_tail == b && !b->next && g_held == c && g_held_tail == c && !c->next);
+    assert(g_gfx_any && page_recs_match() && g_held_count == 1 && vk_buf_pending_landing());
+    held_land_one(c, 1, XH_R_DRAW); /* tail held out */
+    assert(g_out == b && g_out_tail == b && !b->next && g_gfx_any && page_recs_match());
+    assert(!g_held && g_held_count == 0 && vk_buf_pending_landing() && held_index_empty());
+    assert(vk_buf_frame_land_one(3) == 1); /* last ordinary out */
+    assert(!g_out && !g_out_tail && !g_gfx_any && page_recs_match());
+    assert(g_held_count == 0 && !vk_buf_pending_landing());
+    xfb_setup();
+    GfxOut* d = half_result(0x6000, 64, 1);
+    d->frame_id = 1;
+    GfxOut* e = half_result(0x7000, 64, 2);
+    e->held = 1, e->frame_id = 0;
+    xfb_commit(d);
+    xfb_commit(e);
+    vk_buf_xfb_supersede(0x7000, 64); /* tail held out */
+    assert(g_out == d && g_out_tail == d && !d->next && g_gfx_any && page_recs_match());
+    assert(g_held_count == 0 && !g_held && vk_buf_pending_landing());
+    assert(vk_buf_frame_land_one(1) == 1);
+    assert(!g_out && !g_out_tail && !g_gfx_any && page_recs_match());
+    xfb_setup();
+    GfxOut* f = half_result(0x8000, 64, 2);
+    f->held = 1, f->frame_id = 0;
+    xfb_commit(f);
+    vk_buf_xfb_supersede(0x8000, 64); /* last held out by supersede */
+    assert(!g_out && !g_out_tail && !g_gfx_any && page_recs_match());
+    assert(g_held_count == 0 && !g_held && held_index_empty() && !vk_buf_pending_landing());
+    printf("vulkan_compare: xfb hold, lists, tails and page records agree after each way out\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* T7: two GPU addresses on the same guest page: the lookup by the second address finds the held result */
+static void check_u2_t7(void) {
+    xfb_setup();
+    GfxOut* h = half_result(0x10000, 64, 3);
+    h->held = 1, h->frame_id = 1;
+    memset(h->ptr, 0x77, h->size);
+    xfb_commit(h);
+    alias_n = 1;
+    alias_gva[0] = 0x20000;
+    alias_cpu[0] = 0x10000;
+    HeldSet hs;
+    assert(held_meeting(0x20000, 64, &hs) == 1);
+    assert(hs.n == 1 && hs.v[0].o == h);
+    held_set_free(&hs);
+    mem_need_reason(0x20000, 64, WB_READ);
+    assert(!list_has(h) && g_held_count == 0 && guest[0x10000] == 0x77);
+    alias_n = 0;
+    printf("vulkan_compare: T7 alias lookup by the second GPU address finds the held result\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* T8: a range of more than 64 pages gives the same set as the bucket lookup */
+static void check_u2_t8(void) {
+    xfb_setup();
+    GfxOut* a = half_result(0x2000, 64, 3);
+    a->held = 1, a->frame_id = 1;
+    GfxOut* b = half_result(0x40000, 64, 3);
+    b->held = 1, b->frame_id = 1;
+    GfxOut* c = half_result(0x70000, 64, 3);
+    c->held = 1, c->frame_id = 1;
+    xfb_commit(a);
+    xfb_commit(b);
+    xfb_commit(c);
+    const u64 len = 66ull * 4096ull; /* 66 pages: walks g_held */
+    HeldSet hs;
+    assert(held_meeting(0x1000, len, &hs) == 1);
+    assert(hs.n == 2 && hs.v[0].o == a && hs.v[1].o == b);
+    held_set_free(&hs);
+    HeldSet small;
+    assert(held_meeting(0x1000, 16ull * 4096ull, &small) == 1); /* bucket lookup */
+    assert(small.n == 1 && small.v[0].o == a);
+    held_set_free(&small);
+    printf("vulkan_compare: T8 a range of 66 pages gives the same held set\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* T9: switch off: g_held stays empty, seq is set, and the old tests pass without a changed assertion */
+static void check_u2_t9(void) {
+    xfb_setup();
+    g_perf_compare = 0;
+    GfxOut* o = half_result(0x2000, 64, 3);
+    o->frame_id = 1;
+    memset(o->ptr, 0x44, o->size);
+    xfb_commit(o);
+    assert(!g_held && !g_held_tail && g_held_count == 0 && g_out == o && o->seq != 0 && g_gfx_any);
+    assert(g_perf_xfb_hold.v[XH_HELD] == 0 && g_perf_xfb_hold.v[XH_BYTES] == 0);
+    assert(n_held_page_recs == 0 && n_out_page_recs == 1);
+    while (vk_buf_frame_land_one(3)) continue;
+    assert(!g_out && !g_gfx_any && guest[0x2000] == 0x44 && !g_held && g_held_count == 0);
+    printf("vulkan_compare: T9 switch off leaves g_held empty and sets seq\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* T11: a closure has each held result once when lookups mark too; a need lands each once in seq order */
+static void t11_case(int count) {
+    xfb_setup();
+    GfxOut* h[3];
+    for (int i = 0; i < count; i++) {
+        h[i] = half_result(0x2000 + (u64)i * 0x20, 0x40, 3);
+        h[i]->held = 1, h[i]->frame_id = 1;
+        if (i) h[i]->composed = 1;
+        memset(h[i]->ptr, 0x11 * (i + 1), h[i]->size);
+        xfb_commit(h[i]);
+    }
+    const u64 end = 0x2000 + (u64)count * 0x20 + 0x20;
+    HeldSet s;
+    assert(held_range_closure(&s, 0x2000, end - 0x2000) == 1);
+    assert(s.n == (u32)count);
+    for (int i = 0; i < count; i++) assert(s.v[i].o == h[i]);
+    held_set_free(&s);
+    mem_need_reason(0x2000, end - 0x2000, WB_READ);
+    assert(!g_held && !g_held_tail && g_held_count == 0 && !g_gfx_held_any);
+    assert(g_perf_xfb_hold.v[XH_LANDED_NEED] == (u64)count && g_perf_xfb_hold.v[XH_LANDED_ORDER] == 0);
+    for (u64 a = 0x2000; a < end; a++) {
+        int win = -1;
+        for (int i = 0; i < count; i++)
+            if (a >= h[i]->addr && a < h[i]->addr + h[i]->size) win = i;
+        assert(win >= 0 && guest[a] == (u8)(0x11 * (win + 1)));
+    }
+    printf("vulkan_compare: T11 closure of %d held results lands each once in seq order\n", count);
+    xfb_clear_lists();
+    free_owned();
+}
+static void check_u2_t11(void) {
+    t11_case(3);
+    t11_case(2);
+}
+/* T13: g_gfx_held_any is 1 from the first held commit until the last held result leaves; ordinary results keep it 0 */
+static void check_u2_t13(void) {
+    xfb_setup();
+    GfxOut* h1 = half_result(0x2000, 64, 3);
+    h1->held = 1, h1->frame_id = 1;
+    GfxOut* h2 = half_result(0x2100, 64, 3);
+    h2->held = 1, h2->frame_id = 1;
+    assert(!g_gfx_held_any);
+    xfb_commit(h1);
+    assert(g_gfx_held_any);
+    xfb_commit(h2);
+    assert(g_gfx_held_any);
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = h1->addr, .len = h1->size});
+    assert(g_gfx_held_any && g_held == h2);
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = h2->addr, .len = h2->size});
+    assert(!g_gfx_held_any && !g_held && g_held_count == 0);
+    xfb_setup();
+    GfxOut* s1 = half_result(0x2000, 64, 3);
+    s1->held = 1, s1->frame_id = 0;
+    GfxOut* s2 = half_result(0x2100, 64, 3);
+    s2->held = 1, s2->frame_id = 0;
+    xfb_commit(s1);
+    assert(g_gfx_held_any);
+    xfb_commit(s2);
+    assert(g_gfx_held_any);
+    vk_buf_xfb_supersede(s1->addr, s1->size);
+    assert(g_gfx_held_any && g_held == s2);
+    vk_buf_xfb_supersede(s2->addr, s2->size);
+    assert(!g_gfx_held_any && !g_held && g_held_count == 0);
+    xfb_setup();
+    g_frame_id = 5;
+    GfxOut* d1 = half_result(0x2000, 64, 3);
+    d1->held = 1, d1->frame_id = 3;
+    GfxOut* d2 = half_result(0x2100, 64, 3);
+    d2->held = 1, d2->frame_id = 4;
+    xfb_commit(d1);
+    assert(g_gfx_held_any);
+    xfb_commit(d2);
+    assert(g_gfx_held_any);
+    vk_buf_xfb_drop();
+    assert(g_gfx_held_any && g_held == d2 && g_held_count == 1);
+    g_frame_id = 6;
+    vk_buf_xfb_drop();
+    assert(!g_gfx_held_any && !g_held && g_held_count == 0);
+    xfb_setup();
+    GfxOut* o = half_result(0x2000, 64, 3);
+    o->frame_id = 1;
+    xfb_commit(o);
+    assert(!g_gfx_held_any && g_out == o && g_gfx_any);
+    assert(vk_buf_frame_land_one(3) == 1);
+    assert(!g_gfx_held_any && !g_out && !g_gfx_any);
+    printf("vulkan_compare: T13 g_gfx_held_any follows held results through landing, supersede and drop\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* T14: the new atlas helper lands held results over changed atlas pages; none stays for composition (no atlas_fill here) */
+static void check_u2_t14(void) {
+    xfb_setup();
+    GfxOut* h1 = half_result(0x2000, 64, 3);
+    h1->held = 1, h1->frame_id = 1;
+    memset(h1->ptr, 0x11, h1->size);
+    GfxOut* h2 = half_result(0x3000, 64, 3);
+    h2->held = 1, h2->frame_id = 1;
+    memset(h2->ptr, 0x22, h2->size);
+    xfb_commit(h1);
+    xfb_commit(h2);
+    for (u32 i = 0; i < 64; i++) guest[0x2000 + i] = 0xAA, guest[0x3000 + i] = 0xBB;
+    g_guest_written = 1;
+    DrawPage pages[2] = {{2, 0x2000, 0, 0}, {3, 0x3000, 0, 0}};
+    HeldSet left;
+    atlas_land_held(pages, 2);
+    assert(!g_held && !g_held_tail && g_held_count == 0 && !g_gfx_held_any);
+    assert(held_atlas_pages(pages, 2, &left) == 1 && left.n == 0);
+    held_set_free(&left);
+    assert(g_perf_xfb_hold.v[XH_LANDED_NEED] == 2);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x2000 + i] == 0xAA && guest[0x3000 + i] == 0xBB);
+    g_guest_written = 0;
+    printf("vulkan_compare: T14 held results over changed atlas bytes land before composition\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* T10: vk_buf_xfb_hold is called by a test; an abandoned draw counts nothing, a committed one counts at commit */
+static void check_u2_t10(void) {
+    xfb_setup();
+    GfxOut* o = half_result(0x2000, 64, 3);
+    o->frame_id = 1, o->buf = 5;
+    memset(o->ptr, 0x11, o->size);
+    xfb_prep(o);
+    vk_buf_xfb_hold(0x2000, 64, 5);
+    assert(o->held && o->wrefs == NULL && index_empty());
+    assert(g_perf_xfb_hold.v[XH_HELD] == 0 && g_perf_xfb_hold.v[XH_BYTES] == 0);
+    assert(g_held_count == 0 && !g_held);
+    vk_buf_writable_abort();
+    assert(!g_prep && !g_held && g_held_count == 0);
+    assert(g_perf_xfb_hold.v[XH_HELD] == 0 && g_perf_xfb_hold.v[XH_BYTES] == 0);
+    assert(index_empty());
+    GfxOut* p = half_result(0x3000, 64, 3);
+    p->frame_id = 1, p->buf = 6;
+    xfb_prep(p);
+    vk_buf_xfb_hold(0x3000, 64, 6);
+    assert(p->held && g_perf_xfb_hold.v[XH_HELD] == 0);
+    vk_buf_writable_commit();
+    assert(g_held == p && g_held_tail == p && g_held_count == 1 && p->seq != 0);
+    assert(g_perf_xfb_hold.v[XH_HELD] == 1 && g_perf_xfb_hold.v[XH_BYTES] == 64);
+    assert(!g_out && !g_gfx_any && n_held_page_recs == 1 && !held_index_empty());
+    printf("vulkan_compare: T10 hold marks a prep result; abandoned counts nothing\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* T15 helpers: two held results, only one reason counted, and cleanup */
+static u64 xfb_calls(int r) { return g_perf_xfb_hold.v[XH_CALLS_DRAW + r]; }
+static u64 xfb_landed(int r) { return g_perf_xfb_hold.v[XH_LANDED_DRAW + r]; }
+static void xfb_reason_counts(int r, u64 calls, u64 landed, u64 order) {
+    for (int k = 0; k < XH_R_N; k++) {
+        assert(xfb_calls(k) == (k == r ? calls : 0));
+        assert(xfb_landed(k) == (k == r ? landed : 0));
+    }
+    assert(g_perf_xfb_hold.v[XH_LANDED_NEED] == landed);
+    assert(g_perf_xfb_hold.v[XH_LANDED_ORDER] == order);
+}
+static void xfb_two_held(GfxOut** a, GfxOut** b) {
+    xfb_setup();
+    *a = half_result(0x2000, 0x40, 3);
+    (*a)->held = 1, (*a)->frame_id = 1;
+    memset((*a)->ptr, 0x11, (*a)->size);
+    *b = half_result(0x5000, 0x40, 3);
+    (*b)->held = 1, (*b)->frame_id = 1;
+    memset((*b)->ptr, 0x22, (*b)->size);
+    xfb_commit(*a);
+    xfb_commit(*b);
+}
+static void xfb_case_end(void) {
+    alloc_fails = 0;
+    wait_submit_hook = NULL;
+    wait_finish_hook = NULL;
+    landing_before_write = NULL;
+    xfb_clear_lists();
+    free_owned();
+}
+/* T15: one call for each reason; map full lands both, syncwait and signal land none, R5 is landed_order */
+static void check_u2_t15(void) {
+    GfxOut *a, *b;
+    xfb_two_held(&a, &b);
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = a->addr, .len = a->size});
+    xfb_reason_counts(XH_R_DRAW, 1, 1, 0);
+    assert(!list_has(a) && list_has(b) && guest[0x2000] == 0x11 && guest[0x5000] == 0);
+    xfb_case_end();
+    xfb_two_held(&a, &b);
+    mem_need_reason(a->addr, a->size, WB_READ);
+    xfb_reason_counts(XH_R_READ, 1, 1, 0);
+    assert(!list_has(a) && list_has(b));
+    xfb_case_end();
+    xfb_two_held(&a, &b);
+    mem_need_reason(a->addr, a->size, WB_WRITE);
+    xfb_reason_counts(XH_R_WRITE, 1, 1, 0);
+    assert(!list_has(a) && list_has(b));
+    xfb_case_end();
+    xfb_two_held(&a, &b);
+    mem_need_reason(a->addr, a->size, WB_MAP);
+    xfb_reason_counts(XH_R_MAP_RANGE, 1, 1, 0);
+    assert(!list_has(a) && list_has(b));
+    xfb_case_end();
+    xfb_two_held(&a, &b);
+    land_reason(WB_MAP, HELD_LAND_ALL, NULL);
+    xfb_reason_counts(XH_R_MAP_FULL, 1, 2, 0);
+    assert(!g_held && !g_held_count && guest[0x2000] == 0x11 && guest[0x5000] == 0x22);
+    xfb_case_end();
+    xfb_two_held(&a, &b);
+    land_reason(WB_SYNCWAIT, HELD_LAND_NONE, NULL);
+    xfb_reason_counts(XH_R_SYNCWAIT, 1, 0, 0);
+    assert(g_held == a && g_held_count == 2 && guest[0x2000] == 0 && guest[0x5000] == 0);
+    xfb_case_end();
+    xfb_two_held(&a, &b);
+    land_reason(WB_SIGNAL, HELD_LAND_NONE, NULL);
+    xfb_reason_counts(XH_R_SIGNAL, 1, 0, 0);
+    assert(g_held == a && g_held_count == 2 && guest[0x2000] == 0 && guest[0x5000] == 0);
+    xfb_case_end();
+    xfb_setup();
+    GfxOut* h1 = half_result(0x2000, 0x20, 3);
+    h1->held = 1, h1->frame_id = 1;
+    memset(h1->ptr, 0x11, h1->size);
+    GfxOut* h2 = half_result(0x2010, 0x40, 4);
+    h2->held = 1, h2->frame_id = 1, h2->composed = 1;
+    memset(h2->ptr, 0x22, h2->size);
+    xfb_commit(h1);
+    xfb_commit(h2);
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = 0x2030, .len = 0x10}); /* meets h2 only; h1 blocks h2 by R5 */
+    xfb_reason_counts(XH_R_DRAW, 1, 1, 1);
+    assert(!g_held && !g_held_count && guest[0x2000] == 0x11 && guest[0x2010] == 0x22);
+    xfb_case_end();
+    printf("vulkan_compare: T15 each held reason counts its calls and landings, R5 is landed_order\n");
+}
+/* T16: held length, lookup, visited and full-walk counts for a small list and a range of more than 64 pages */
+static void check_u2_t16(void) {
+    xfb_setup();
+    g_xfb_hold = 1;
+    GfxOut* a = half_result(0x2000, 64, 3);
+    a->held = 1, a->frame_id = 1;
+    memset(a->ptr, 0x11, a->size);
+    xfb_commit(a);
+    vk_buf_xfb_drop(); /* before the drop: g_held has 1 */
+    assert(g_perf_xfb_hold.v[XH_HELD_LEN_SUM] == 1 && g_perf_xfb_hold.v[XH_HELD_LEN_MAX] == 1);
+    GfxOut* b = half_result(0x4000, 64, 3);
+    b->held = 1, b->frame_id = 1;
+    GfxOut* c = half_result(0x6000, 64, 3);
+    c->held = 1, c->frame_id = 1;
+    xfb_commit(b);
+    xfb_commit(c);
+    vk_buf_xfb_drop(); /* 3 held: sum 4, max 3, none dropped */
+    assert(g_perf_xfb_hold.v[XH_HELD_LEN_SUM] == 4 && g_perf_xfb_hold.v[XH_HELD_LEN_MAX] == 3);
+    assert(g_held_count == 3 && g_perf_xfb_hold.v[XH_DROPPED] == 0);
+    g_perf_xfb_hold.v[XH_LOOKUPS] = g_perf_xfb_hold.v[XH_VISITED] = g_perf_xfb_hold.v[XH_LONG_WALKS] = 0;
+    HeldSet hs;
+    assert(held_meeting(0x2000, 0x10, &hs) == 1 && hs.n == 1 && hs.v[0].o == a);
+    assert(g_perf_xfb_hold.v[XH_LOOKUPS] == 1 && g_perf_xfb_hold.v[XH_VISITED] == 1);
+    assert(g_perf_xfb_hold.v[XH_LONG_WALKS] == 0);
+    held_set_free(&hs);
+    assert(held_meeting(0x2000, 0x2040, &hs) == 1 && hs.n == 2 && hs.v[0].o == a && hs.v[1].o == b);
+    assert(g_perf_xfb_hold.v[XH_LOOKUPS] == 2 && g_perf_xfb_hold.v[XH_VISITED] == 3);
+    assert(g_perf_xfb_hold.v[XH_LONG_WALKS] == 0);
+    held_set_free(&hs);
+    g_perf_xfb_hold.v[XH_LOOKUPS] = g_perf_xfb_hold.v[XH_VISITED] = g_perf_xfb_hold.v[XH_LONG_WALKS] = 0;
+    RangePages q;
+    range_pages(0x2000, 0x10, &q);
+    assert(held_pending(0x2000, 0x10, &q) == 1);
+    assert(g_perf_xfb_hold.v[XH_LOOKUPS] == 1 && g_perf_xfb_hold.v[XH_VISITED] == 1);
+    assert(g_perf_xfb_hold.v[XH_LONG_WALKS] == 0);
+    g_perf_xfb_hold.v[XH_LOOKUPS] = g_perf_xfb_hold.v[XH_VISITED] = g_perf_xfb_hold.v[XH_LONG_WALKS] = 0;
+    const u64 len = 66ull * 4096ull;
+    assert(held_meeting(0x1000, len, &hs) == 1 && hs.n == 3);
+    assert(hs.v[0].o == a && hs.v[1].o == b && hs.v[2].o == c);
+    assert(g_perf_xfb_hold.v[XH_LOOKUPS] == 1 && g_perf_xfb_hold.v[XH_VISITED] == 3);
+    assert(g_perf_xfb_hold.v[XH_LONG_WALKS] == 1);
+    held_set_free(&hs);
+    g_perf_xfb_hold.v[XH_LOOKUPS] = g_perf_xfb_hold.v[XH_VISITED] = g_perf_xfb_hold.v[XH_LONG_WALKS] = 0;
+    range_pages(0x1000, len, &q);
+    assert(held_pending(0x1000, len, &q) == 1);
+    assert(g_perf_xfb_hold.v[XH_LOOKUPS] == 1 && g_perf_xfb_hold.v[XH_VISITED] == 1);
+    assert(g_perf_xfb_hold.v[XH_LONG_WALKS] == 1);
+    g_held_walk_lost = 1; /* lost index: a small range walks all of g_held too */
+    g_perf_xfb_hold.v[XH_LOOKUPS] = g_perf_xfb_hold.v[XH_VISITED] = g_perf_xfb_hold.v[XH_LONG_WALKS] = 0;
+    assert(held_meeting(0x2000, 0x10, &hs) == 1 && hs.n == 1 && hs.v[0].o == a);
+    assert(g_perf_xfb_hold.v[XH_LOOKUPS] == 1 && g_perf_xfb_hold.v[XH_VISITED] == 3);
+    assert(g_perf_xfb_hold.v[XH_LONG_WALKS] == 1);
+    held_set_free(&hs);
+    g_held_walk_lost = 0;
+    g_frame_id = 3; /* every held result is outside the window now: sampled before the drop */
+    vk_buf_xfb_drop();
+    assert(g_perf_xfb_hold.v[XH_HELD_LEN_SUM] == 7 && g_perf_xfb_hold.v[XH_HELD_LEN_MAX] == 3);
+    assert(g_perf_xfb_hold.v[XH_DROPPED] == 3 && !g_held && g_held_count == 0);
+    xfb_clear_lists();
+    free_owned();
+    g_xfb_hold = 0;
+    printf("vulkan_compare: T16 held length, lookup, visited and full-walk counts\n");
+}
+/* T17: one land_reason with an ordinary and a held result, and with held results only, calls the finish once */
+static void check_u2_t17(void) {
+    xfb_setup();
+    GfxOut* h = half_result(0x3000, 0x40, 3);
+    h->held = 1, h->frame_id = 1;
+    memset(h->ptr, 0x11, h->size);
+    GfxOut* o = half_result(0x4000, 0x40, 3);
+    o->frame_id = 1;
+    memset(o->ptr, 0x22, o->size);
+    xfb_commit(h);
+    xfb_commit(o);
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = h->addr, .len = h->size});
+    assert(finishes == 1 && !list_has(o) && !list_has(h));
+    assert(guest[0x3000] == 0x11 && guest[0x4000] == 0x22);
+    xfb_case_end();
+    xfb_setup();
+    GfxOut* h2 = half_result(0x3000, 0x40, 3);
+    h2->held = 1, h2->frame_id = 1;
+    memset(h2->ptr, 0x11, h2->size);
+    xfb_commit(h2);
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = h2->addr, .len = h2->size});
+    assert(finishes == 1 && !list_has(h2) && guest[0x3000] == 0x11);
+    xfb_case_end();
+    printf("vulkan_compare: T17 land_reason calls wait_finish once with ordinary and held results\n");
+}
+/* T18: wait_finish drops a held result of the range: no landing, no guest change, one drop and one counted call */
+static void t18_drop_head(void) {
+    g_frame_id = 1 + VK_FRAMES; /* H1 (frame_id 1) is outside the window; H2 (frame_id 2) stays */
+    vk_buf_xfb_drop();
+}
+static void check_u2_t18(void) {
+    xfb_setup();
+    GfxOut* h = half_result(0x3000, 0x40, 3);
+    h->held = 1, h->frame_id = 1;
+    memset(h->ptr, 0x77, h->size);
+    xfb_commit(h);
+    u8 before[0x40];
+    memcpy(before, guest + 0x3000, sizeof before);
+    wait_finish_hook = t18_drop_head;
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = h->addr, .len = h->size});
+    assert(!g_held && !g_held_tail && g_held_count == 0 && !g_gfx_held_any);
+    assert(g_perf_xfb_hold.v[XH_LANDED_NEED] == 0);
+    assert(g_perf_xfb_hold.v[XH_LANDED_DRAW + XH_R_DRAW] == 0);
+    assert(g_perf_xfb_hold.v[XH_DROPPED] == 1);
+    assert(g_perf_xfb_hold.v[XH_CALLS_DRAW + XH_R_DRAW] == 1);
+    assert(!memcmp(guest + 0x3000, before, sizeof before));
+    assert(finishes == 1);
+    xfb_case_end();
+    xfb_setup();
+    GfxOut* h1 = half_result(0x2000, 0x40, 3);
+    h1->held = 1, h1->frame_id = 1;
+    memset(h1->ptr, 0x11, h1->size);
+    GfxOut* h2 = half_result(0x2040, 0x40, 3);
+    h2->held = 1, h2->frame_id = 2;
+    memset(h2->ptr, 0x22, h2->size);
+    xfb_commit(h1);
+    xfb_commit(h2);
+    memcpy(before, guest + 0x2000, sizeof before);
+    wait_finish_hook = t18_drop_head;
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = 0x2000, .len = 0x80});
+    assert(!g_held && !g_held_tail && g_held_count == 0);
+    assert(g_perf_xfb_hold.v[XH_DROPPED] == 1);
+    assert(g_perf_xfb_hold.v[XH_LANDED_NEED] == 1);
+    assert(g_perf_xfb_hold.v[XH_LANDED_DRAW + XH_R_DRAW] == 1);
+    assert(g_perf_xfb_hold.v[XH_CALLS_DRAW + XH_R_DRAW] == 1);
+    assert(!memcmp(guest + 0x2000, before, sizeof before));
+    for (u32 i = 0; i < 0x40; i++) assert(guest[0x2040 + i] == 0x22);
+    assert(finishes == 1);
+    xfb_case_end();
+    printf("vulkan_compare: T18 wait_finish drop leaves no landing and one counted call\n");
+}
+/* T19: mem_need_reason waits for a newer held result before its fallback landing; waits recorded at each landing */
+static u64 t19_landed[4];
+static u64 t19_waits[4][8][2];
+static unsigned t19_nwaits[4], t19_nlanded;
+static void t19_wait_submit_hook(u64 value) { (void)value, alloc_fails = 1; }
+static void t19_landing_hook(u64 a, u64 n) {
+    (void)n;
+    assert(t19_nlanded < 4 && n_wait_events <= 8);
+    t19_landed[t19_nlanded] = a;
+    t19_nwaits[t19_nlanded] = n_wait_events;
+    for (unsigned i = 0; i < n_wait_events; i++)
+        t19_waits[t19_nlanded][i][0] = wait_events[i][0], t19_waits[t19_nlanded][i][1] = wait_events[i][1];
+    t19_nlanded++;
+}
+static void t19_case(u64 last_submit, int expect_finish) {
+    xfb_setup();
+    g_last_submit = last_submit;
+    t19_nlanded = 0;
+    wait_submit_hook = t19_wait_submit_hook;
+    landing_before_write = t19_landing_hook;
+    GfxOut* h1 = half_result(0x2000, 0x40, 1);
+    h1->held = 1, h1->frame_id = 1;
+    memset(h1->ptr, 0x11, h1->size);
+    GfxOut* h2 = half_result(0x5000, 0x40, 2);
+    h2->held = 1, h2->frame_id = 2;
+    memset(h2->ptr, 0x22, h2->size);
+    xfb_commit(h1);
+    xfb_commit(h2);
+    mem_need_reason(0x2000, 0x40, WB_READ);
+    assert(t19_nlanded == 2 && t19_landed[0] == 0x2000 && t19_landed[1] == 0x5000);
+    assert(n_wait_events == 2);
+    assert(wait_events[0][0] == WAIT_EV_SUBMIT && wait_events[0][1] == 1);
+    if (expect_finish) {
+        assert(wait_events[1][0] == WAIT_EV_FINISH && wait_events[1][1] == 0 && finishes == 1);
+    } else {
+        assert(wait_events[1][0] == WAIT_EV_SUBMIT && wait_events[1][1] == 2 && finishes == 0);
+    }
+    for (unsigned i = 0; i < t19_nlanded; i++) {
+        assert(t19_nwaits[i] == 2);
+        for (unsigned j = 0; j < 2; j++)
+            assert(t19_waits[i][j][0] == wait_events[j][0] && t19_waits[i][j][1] == wait_events[j][1]);
+    }
+    assert(!g_held && !g_held_tail && g_held_count == 0);
+    for (u32 i = 0; i < 0x40; i++) assert(guest[0x2000 + i] == 0x11 && guest[0x5000 + i] == 0x22);
+    assert(g_perf_xfb_hold.v[XH_CALLS_DRAW + XH_R_READ] == 1);
+    assert(g_perf_xfb_hold.v[XH_LANDED_NEED] == 2);
+    assert(g_perf_xfb_hold.v[XH_LANDED_DRAW + XH_R_READ] == 2);
+    xfb_case_end();
+}
+static void check_u2_t19(void) {
+    t19_case(2, 0); /* H2 submitted: wait for submit 2 before H2 lands */
+    t19_case(1, 1); /* H2 recording: wait_finish before H2 lands */
+    printf("vulkan_compare: T19 mem_need_reason waits for newer held results before the fallback landing\n");
+}
+/* U3 T1: two held results on different pages, a CPU change on one page lands only that one */
+static void check_u3_t1(void) {
+    xfb_setup();
+    GfxOut* h1 = half_result(0x2000, 0x40, 3);
+    h1->held = 1, h1->frame_id = 1;
+    memset(h1->ptr, 0x11, h1->size);
+    GfxOut* h2 = half_result(0x5000, 0x40, 3);
+    h2->held = 1, h2->frame_id = 1;
+    memset(h2->ptr, 0x22, h2->size);
+    xfb_commit(h1);
+    xfb_commit(h2);
+    GuestSpan span = {0x2000, 0x1000};
+    vk_buf_land_map_cpu(&span, 1);
+    assert(!list_has(h1) && guest[0x2000] == 0x11);
+    assert(g_held == h2 && g_held_tail == h2 && !h2->next && h2->hrefs != NULL && g_held_count == 1);
+    for (u32 i = 0; i < 0x40; i++) assert(guest[0x2000 + i] == 0x11 && guest[0x5000 + i] == 0);
+    assert(page_recs_match());
+    xfb_reason_counts(XH_R_MAP_CPU, 1, 1, 0);
+    printf("vulkan_compare: U3 T1 only the held result on the changed CPU page lands\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* U3 T2: the change covers no held page: zero landings, g_held is the same */
+static void check_u3_t2(void) {
+    xfb_setup();
+    GfxOut* h1 = half_result(0x2000, 0x40, 3);
+    h1->held = 1, h1->frame_id = 1;
+    GfxOut* h2 = half_result(0x5000, 0x40, 3);
+    h2->held = 1, h2->frame_id = 1;
+    xfb_commit(h1);
+    xfb_commit(h2);
+    GuestSpan span = {0x7000, 0x1000};
+    vk_buf_land_map_cpu(&span, 1);
+    assert(g_held == h1 && g_held_tail == h2 && h1->next == h2 && h2->hprev == h1 && g_held_count == 2);
+    assert(h1->hrefs != NULL && h2->hrefs != NULL && page_recs_match());
+    assert(!guest[0x2000] && !guest[0x5000]);
+    xfb_reason_counts(XH_R_MAP_CPU, 0, 0, 0);
+    printf("vulkan_compare: U3 T2 a CPU change over no held page lands nothing\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* U3 T5: closure: H1 (older) shares bytes with H2, only H2 has a page in the span: both land, H1 first */
+static void check_u3_t5(void) {
+    xfb_setup();
+    GfxOut* h1 = half_result(0x2000, 0x40, 3);
+    h1->held = 1, h1->frame_id = 1;
+    memset(h1->ptr, 0x11, h1->size);
+    GfxOut* h2 = half_result(0x2010, 0x1000, 3);
+    h2->held = 1, h2->frame_id = 1, h2->composed = 1;
+    memset(h2->ptr, 0x22, h2->size);
+    xfb_commit(h1);
+    xfb_commit(h2);
+    GuestSpan span = {0x3000, 0x1000};
+    const u64 landed0 = vk_buf_held_landed();
+    vk_buf_land_map_cpu(&span, 1);
+    assert(vk_buf_held_landed() - landed0 == 2); /* H2's need and H1's R5 landing */
+    assert(!g_held && !g_held_tail && g_held_count == 0);
+    for (u32 i = 0; i < 0x10; i++) assert(guest[0x2000 + i] == 0x11);
+    for (u32 i = 0; i < 0x1000; i++) assert(guest[0x2010 + i] == 0x22);
+    assert(g_perf_xfb_hold.v[XH_LANDED_NEED] == 1);
+    assert(g_perf_xfb_hold.v[XH_LANDED_ORDER] == 1);
+    printf("vulkan_compare: U3 T5 closure lands the older sharing result first\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* U3 T6: a result on 2 pages with only its last page in the span lands; the first page after the span does not */
+static void check_u3_t6(void) {
+    xfb_setup();
+    GfxOut* h = half_result(0x2ff0, 0x20, 3);
+    h->held = 1, h->frame_id = 1;
+    memset(h->ptr, 0x33, h->size);
+    GfxOut* after = half_result(0x4000, 0x40, 3);
+    after->held = 1, after->frame_id = 1;
+    memset(after->ptr, 0x44, after->size);
+    xfb_commit(h);
+    xfb_commit(after);
+    GuestSpan span = {0x3000, 0x1000};
+    vk_buf_land_map_cpu(&span, 1);
+    assert(!list_has(h) && g_held == after && g_held_tail == after && g_held_count == 1);
+    for (u32 i = 0; i < 0x20; i++) assert(guest[0x2ff0 + i] == 0x33);
+    for (u32 i = 0; i < 0x40; i++) assert(guest[0x4000 + i] == 0);
+    assert(page_recs_match());
+    printf("vulkan_compare: U3 T6 a result lands by its last page in the span, not the page after\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* U3 T7: more than 64 pages gives the same set as the buckets, and after a lost index */
+static void check_u3_t7(void) {
+    xfb_setup();
+    GfxOut* a = half_result(0x2000, 64, 3);
+    a->held = 1, a->frame_id = 1;
+    GfxOut* b = half_result(0x40000, 64, 3);
+    b->held = 1, b->frame_id = 1;
+    GfxOut* c = half_result(0x70000, 64, 3);
+    c->held = 1, c->frame_id = 1;
+    xfb_commit(a);
+    xfb_commit(b);
+    xfb_commit(c);
+    GuestSpan span = {0x1000, 66ull * 4096ull};
+    HeldSet hs;
+    assert(held_on_cpu(&span, 1, &hs) == 1);
+    assert(hs.n == 2 && hs.v[0].o == a && hs.v[1].o == b);
+    held_set_free(&hs);
+    assert(g_perf_xfb_hold.v[XH_LOOKUPS] == 1 && g_perf_xfb_hold.v[XH_LONG_WALKS] == 1 &&
+           g_perf_xfb_hold.v[XH_VISITED] == 3);
+    g_perf_xfb_hold.v[XH_LOOKUPS] = g_perf_xfb_hold.v[XH_VISITED] = g_perf_xfb_hold.v[XH_LONG_WALKS] = 0;
+    GuestSpan small[2] = {{0x2000, 0x1000}, {0x40000, 0x1000}};
+    assert(held_on_cpu(small, 2, &hs) == 1);
+    assert(hs.n == 2 && hs.v[0].o == a && hs.v[1].o == b);
+    held_set_free(&hs);
+    assert(g_perf_xfb_hold.v[XH_LOOKUPS] == 1 && g_perf_xfb_hold.v[XH_LONG_WALKS] == 0);
+    g_held_walk_lost = 1;
+    g_perf_xfb_hold.v[XH_LOOKUPS] = g_perf_xfb_hold.v[XH_VISITED] = g_perf_xfb_hold.v[XH_LONG_WALKS] = 0;
+    assert(held_on_cpu(small, 1, &hs) == 1);
+    assert(hs.n == 1 && hs.v[0].o == a);
+    held_set_free(&hs);
+    assert(g_perf_xfb_hold.v[XH_LONG_WALKS] == 1 && g_perf_xfb_hold.v[XH_VISITED] == 3);
+    g_held_walk_lost = 0;
+    g_perf_xfb_hold.v[XH_LOOKUPS] = g_perf_xfb_hold.v[XH_VISITED] = g_perf_xfb_hold.v[XH_LONG_WALKS] = 0;
+    /* the last page of a range: c at 0x70 is in {0x1000, 0x70000}, not in the one that ends before it */
+    GuestSpan last = {0x1000, 0x70000};
+    assert(held_on_cpu(&last, 1, &hs) == 1);
+    assert(hs.n == 3 && hs.v[0].o == a && hs.v[1].o == b && hs.v[2].o == c);
+    held_set_free(&hs);
+    assert(g_perf_xfb_hold.v[XH_LOOKUPS] == 1 && g_perf_xfb_hold.v[XH_LONG_WALKS] == 1 &&
+           g_perf_xfb_hold.v[XH_VISITED] == 3);
+    g_perf_xfb_hold.v[XH_LOOKUPS] = g_perf_xfb_hold.v[XH_VISITED] = g_perf_xfb_hold.v[XH_LONG_WALKS] = 0;
+    GuestSpan before = {0x1000, 0x6f000};
+    assert(held_on_cpu(&before, 1, &hs) == 1);
+    assert(hs.n == 2 && hs.v[0].o == a && hs.v[1].o == b);
+    held_set_free(&hs);
+    assert(g_perf_xfb_hold.v[XH_LOOKUPS] == 1 && g_perf_xfb_hold.v[XH_LONG_WALKS] == 1 &&
+           g_perf_xfb_hold.v[XH_VISITED] == 3);
+    g_perf_xfb_hold.v[XH_LOOKUPS] = g_perf_xfb_hold.v[XH_VISITED] = g_perf_xfb_hold.v[XH_LONG_WALKS] = 0;
+    /* a result on 2 pages with only its second page in the span: d at 0x9ff0 is on 0x9 and 0xa */
+    GfxOut* d = half_result(0x9ff0, 0x20, 3);
+    d->held = 1, d->frame_id = 1;
+    xfb_commit(d);
+    GuestSpan second = {0xa000, 66ull * 4096ull};
+    assert(held_on_cpu(&second, 1, &hs) == 1);
+    assert(hs.n == 2 && hs.v[0].o == b && hs.v[1].o == d);
+    held_set_free(&hs);
+    assert(g_perf_xfb_hold.v[XH_LOOKUPS] == 1 && g_perf_xfb_hold.v[XH_LONG_WALKS] == 1 &&
+           g_perf_xfb_hold.v[XH_VISITED] == 4);
+    printf("vulkan_compare: U3 T7 more than 64 pages and a lost index give the bucket set\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* U3 T8: the landing for a heap span: a result in the span lands, one below the new size stays held */
+static void check_u3_t8(void) {
+    xfb_setup();
+    GfxOut* above = half_result(0x4000, 64, 3);
+    above->held = 1, above->frame_id = 1;
+    memset(above->ptr, 0x11, above->size);
+    GfxOut* below = half_result(0x2000, 64, 3);
+    below->held = 1, below->frame_id = 1;
+    memset(below->ptr, 0x22, below->size);
+    xfb_commit(above);
+    xfb_commit(below);
+    /* shrink to 0x3000: [0x3000, HEAP_END) lands above, below stays held */
+    GuestSpan shrink = {0x3000, 0x80000 - 0x3000};
+    vk_buf_land_map_cpu(&shrink, 1);
+    assert(!list_has(above) && guest[0x4000] == 0x11);
+    assert(list_has(below) && g_held == below && g_held_count == 1 && guest[0x2000] == 0);
+    xfb_clear_lists();
+    free_owned();
+    xfb_setup();
+    GfxOut* low = half_result(0x2000, 64, 3);
+    low->held = 1, low->frame_id = 1;
+    memset(low->ptr, 0x22, low->size);
+    GfxOut* high = half_result(0x4000, 64, 3);
+    high->held = 1, high->frame_id = 1;
+    memset(high->ptr, 0x11, high->size);
+    xfb_commit(low);
+    xfb_commit(high);
+    /* grow from 0x3000: the span starts at the old size; nothing below the old size lands */
+    GuestSpan grow = {0x3000, 0x80000 - 0x3000};
+    vk_buf_land_map_cpu(&grow, 1);
+    assert(list_has(low) && g_held == low && g_held_count == 1 && guest[0x2000] == 0);
+    assert(!list_has(high) && guest[0x4000] == 0x11);
+    printf("vulkan_compare: U3 T8 a heap span lands only its held results\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* U3 T11: switch off: a CPU map landing does no held lookup or allocation; the ordinary part lands */
+static void check_u3_t11(void) {
+    xfb_setup();
+    g_perf_compare = 0;
+    GfxOut* o = half_result(0x2000, 64, 3);
+    o->frame_id = 1;
+    memset(o->ptr, 0x44, o->size);
+    xfb_commit(o);
+    GuestSpan span = {0x2000, 0x1000};
+    g_perf_xfb_hold.v[XH_LOOKUPS] = g_perf_xfb_hold.v[XH_VISITED] = g_perf_xfb_hold.v[XH_LONG_WALKS] = 0;
+    alloc_fails = 1;
+    vk_buf_land_map_cpu(&span, 1);
+    alloc_fails = 0;
+    assert(!g_held && g_held_count == 0 && !g_out && !g_gfx_any);
+    assert(guest[0x2000] == 0x44 && finishes == 1);
+    assert(g_perf_xfb_hold.v[XH_LOOKUPS] == 0 && g_perf_xfb_hold.v[XH_VISITED] == 0 &&
+           g_perf_xfb_hold.v[XH_LONG_WALKS] == 0);
+    printf("vulkan_compare: U3 T11 switch off does no held lookup or allocation\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* U3 T12: an unmapped (~0) held result stays at a CPU change, and lands at the GPU mapping change of its page */
+static void check_u3_t12(void) {
+    xfb_setup();
+    const u64 pg = 0x4000;
+    unmapped[pg >> 12] = 1;
+    GfxOut* h = half_result(pg, 0x40, 3);
+    h->pages[0] = h->vmap[0] = ~0ull;
+    h->held = 1, h->frame_id = 1;
+    memset(h->ptr, 0x77, h->size);
+    xfb_commit(h);
+    assert(h->pages[0] == ~0ull && g_held == h && g_held_count == 1);
+    GuestSpan span = {pg, 0x1000};
+    vk_buf_land_map_cpu(&span, 1);
+    assert(g_held == h && g_held_count == 1 && guest[pg] == 0);
+    mem_need_reason(pg, 0x40, WB_MAP);
+    unmapped[pg >> 12] = 0;
+    assert(!g_held && g_held_count == 0);
+    for (u32 i = 0; i < 0x40; i++) assert(guest[pg + i] == 0x77);
+    printf("vulkan_compare: U3 T12 an unmapped held result stays at a CPU change and lands at its GPU mapping change\n");
+    xfb_clear_lists();
+    free_owned();
+}
 int main(void) {
     check_level2();
     check_found();
@@ -714,6 +1937,36 @@ int main(void) {
     check_abort();
     check_half_land_head();
     check_half_land_tail();
+    check_xfb_hold_order();
+    check_xfb_hold_shared();
+    check_xfb_held_land();
+    check_u2_t1();
+    check_u2_t2();
+    check_u2_t3();
+    check_u2_t4();
+    check_xfb_supersede();
+    check_xfb_drop();
+    check_xfb_consistency();
+    check_u2_t7();
+    check_u2_t8();
+    check_u2_t9();
+    check_u2_t10();
+    check_u2_t11();
+    check_u2_t13();
+    check_u2_t14();
+    check_u2_t15();
+    check_u2_t16();
+    check_u2_t17();
+    check_u2_t18();
+    check_u2_t19();
+    check_u3_t1();
+    check_u3_t2();
+    check_u3_t5();
+    check_u3_t6();
+    check_u3_t7();
+    check_u3_t8();
+    check_u3_t11();
+    check_u3_t12();
     printf("vulkan_compare: all checks passed\n");
     return 0;
 }
@@ -725,11 +1978,17 @@ def main():
     writeback = (SRC / "nx/gpu/vk/writeback.c").read_text()
     body = HEAD + "#define malloc test_malloc\n#define realloc test_realloc\n"
     body += between(buffer, "typedef struct GfxOut {", "} GfxOut;") + "} GfxOut;\n"
-    body += "static GfxOut *g_prep, *g_prep_tail, *g_out, *g_out_tail;\n"
+    body += "typedef struct { GfxOut* o; u8 need; } HeldPick;\n"
+    body += "typedef struct { HeldPick* v; u32 n, cap, direct; u64 mark; u8 closure; } HeldSet;\n"
+    body += "typedef struct { u64 gva, len; const GuestSpan* cpu; int ncpu; } HeldStart;\n"
+    body += "static GfxOut *g_prep, *g_prep_tail, *g_out, *g_out_tail, *g_held, *g_held_tail;\n"
+    body += "static u64 g_held_count;\nstatic u64 g_held_landed_total;\n"
     body += function(buffer, "static u64 out_block(")
     body += between(buffer, "/* SNX_ARCEUS_PERF_COMPARE=2 (PERF-28 3): the results not landed yet",
                     "/* e has landed")
     body += function(buffer, "void vk_buf_writable_abort(void) {")
+    body += between(buffer, "static u64 g_out_write_work;", "void vk_buf_writable_commit(void) {")
+    body += function(buffer, "void vk_buf_writable_commit(")
     body += between(buffer, "static ChgRun g_chg_first[64];", "/* whether e's w bytes")
     body += between(buffer, "typedef void (*SpanFn)", "/* the run of R's page")
     body += function(buffer, "static int page_cmp(const void* a, const void* b) {")
@@ -752,6 +2011,14 @@ def main():
     for sig in ("static void range_pages(", "static int backing_overlap(", "static void any_span(",
                 "static int out_meets(const GfxOut* o,", "static int out_meets_range("):
         body += function(buffer, sig)
+    for sig in ("static int held_meeting(u64 gva, u64 len, HeldSet* s) {",
+                "static int held_pages_hit(const GfxOut* o, const GuestSpan* cpu, int ncpu) {",
+                "static int held_on_cpu(const GuestSpan* cpu, int ncpu, HeldSet* s) {",
+                "static int held_start_seeds(const HeldStart* st, HeldSet* seeds) {",
+                "static int held_closure(HeldSet* s, const HeldStart* st) {",
+                "static int held_range_closure(HeldSet* s, u64 gva, u64 len) {",
+                "static int held_blockers_closure(HeldSet* s, const GfxOut* target) {"):
+        body += function(buffer, sig)
     body += between(buffer, "static GfxOut** g_scand;", "/* kind: the caller")
     for sig in ("static void out_rebase_later(", "static void cap_step("):
         body += function(buffer, sig)
@@ -760,8 +2027,33 @@ def main():
     body += "static void land_count_frame(u64 frame) { (void)frame; }\nstatic void land_copy(void) {}\n"
     body += "static void frame_probe_begin(u64 frame) { (void)frame; }\n"
     body += "static void frame_probe_end(u64 frame) { (void)frame; }\n"
+    for sig in ("static void out_unlink(", "static void held_remove(", "static void result_free(",
+                "static void out_land_body(", "static void out_land_result(", "static void held_land_one(",
+                "static void held_land_all(int reason, int xr) {", "static GfxOut* xfb_bucket_find(",
+                "static GfxOut* xfb_supersede_find(", "void vk_buf_xfb_supersede(", "void vk_buf_xfb_drop(",
+                "void vk_buf_xfb_hold(", "static GfxOut* held_blocker(GfxOut* target) {",
+                "static int held_land_closure_start(const HeldStart* st, int reason) {",
+                "static int held_land_closure(u64 gva, u64 len, int reason) {",
+                "int vk_buf_pending_landing("):
+        body += function(buffer, sig)
+    body += function(buffer, "static int held_pending(")
+    body += function(buffer, "static int xfb_hold_reason(")
+    body += function(buffer, "static void land_reason(")
+    body += function(buffer, "void vk_buf_land_syncwait(")
+    body += function(buffer, "void vk_buf_land_map(")
+    body += function(buffer, "void vk_buf_land_map_cpu(")
+    body += function(buffer, "u64 vk_buf_held_landed(void)")
+    body += function(buffer, "static u64 draw_page_key(")
+    body += function(buffer, "static u32 draw_page_index(")
+    body += function(buffer, "static int out_copyable(")
+    body += function(buffer, "static int held_atlas_pages(")
+    body += function(buffer, "static void atlas_land_held(")
+    body += function(buffer, "static void mem_need_reason(")
+    body += function(buffer, "void vk_buf_before_write(")
     body += function(buffer, "int vk_buf_frame_land_one(")
     body += function(buffer, "void vk_buf_frame_done(")
+    body += function(buffer, "static int seq_desc_cmp(")
+    body += function(buffer, "static GfxOut** out_newest_first(")
     body += "#undef malloc\n#undef realloc\n" + TESTS
     cc = sys.argv[1:] or ["cc", "-std=gnu11", "-O2"]
     with tempfile.TemporaryDirectory() as d:

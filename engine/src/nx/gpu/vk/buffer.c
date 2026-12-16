@@ -255,13 +255,40 @@ typedef struct GfxOut {
     /* SNX_ARCEUS_PERF_COMPARE=2 (PERF-28 3): a composed result's places in the walk's index (walk_add), its order
        among the results and the stamp of the last landing that found it there */
     struct WalkRef* wrefs; /* its first, the rest through each one's own */
+    struct WalkRef* hrefs; /* its entries in the held index */
     u32 wdepth; /* the depth of the vk_buf_frame_done whose list holds it, 0 in g_out or g_prep */
     u64 seq, wstamp;
     u64 gw0; /* PERF-35 (PERF_PROBES): the write generation before org was read */
-    u8 in_out; /* in g_out (from its commit until a landing takes it out): what gfx_gpu_src's walks go over */
-    struct GfxOut* next;
+    u64 hmark;         /* the lookup HeldSet that last marked this held result */
+    u64 hmark_closure; /* the closure HeldSet that last marked this held result */
+    u8 in_out; /* ordinary result in g_out (from its commit until a landing takes it out): gfx_gpu_src walks it */
+    u8 held;   /* SNX_ARCEUS_XFB_HOLD: an XFB result that stays on the GPU until an access or its end needs it */
+    struct GfxOut *next, *hprev; /* next in its list; hprev in g_held */
 } GfxOut;
 static GfxOut *g_prep, *g_prep_tail, *g_out, *g_out_tail;
+/* SNX_ARCEUS_XFB_HOLD: held results in commit order, in their own list, with a count */
+static GfxOut *g_held, *g_held_tail;
+static u64 g_held_count;
+static u64 g_held_landed_total; /* all held landings, never reset: vkr_mapping_begin takes its difference */
+/* SNX_ARCEUS_XFB_HOLD: one held lookup or landing closure: held results marked once and their order by seq */
+typedef struct {
+    GfxOut* o;
+    u8 need; /* a direct target of a need, not only an R5 blocker */
+} HeldPick;
+/* One held landing closure. No HeldSet stays in use across wait_finish, vk_finish,
+   vk_wait_submit or vk_land_through: each can drop held results and free them. */
+typedef struct {
+    HeldPick* v;
+    u32 n, cap, direct;
+    u64 mark;
+    u8 closure; /* 1: marks GfxOut.hmark_closure; 0: marks GfxOut.hmark */
+} HeldSet;
+/* The start set of a held lookup: CPU spans, or the GPU range when cpu is NULL */
+typedef struct {
+    u64 gva, len;
+    const GuestSpan* cpu;
+    int ncpu;
+} HeldStart;
 /* SNX_ARCEUS_PERF_TIMES (PERF-11): the draw that last bound a result for writing, by result in a fixed table, to
    count gfx_gpu_src's barriers that no write since the barrier before needed. A slot another result took: unknown */
 #define WMARK_N 1024u
@@ -283,12 +310,16 @@ static void wmark_set(const GfxOut* o) {
    result only at the same GPU address through an unmapped page skips it too: nothing is read or written there. A GMMU
    change (WB_MAP) still checks every result, so one over a page about to be mapped lands first */
 static PendPages g_out_pages = {.also = &g_pend_any};
-static void out_pages(const GfxOut* o, int delta) {
+/* SNX_ARCEUS_XFB_HOLD: held results' page records, chained to g_pend_any as g_out_pages is */
+static PendPages g_held_pages = {.also = &g_pend_any};
+static void pages_update(PendPages* t, const GfxOut* o, int delta) {
     for (u32 i = 0, j; i < o->npages && o->pages[i] != ~0ull; i = j) { /* in runs of consecutive pages, sorted */
         for (j = i + 1; j < o->npages && o->pages[j] == o->pages[j - 1] + 1; j++) continue;
-        pend_add_pages(&g_out_pages, o->pages[i], o->pages[j - 1], delta);
+        pend_add_pages(t, o->pages[i], o->pages[j - 1], delta);
     }
 }
+static void out_pages(const GfxOut* o, int delta) { pages_update(&g_out_pages, o, delta); }
+static void held_pages(const GfxOut* o, int delta) { pages_update(&g_held_pages, o, delta); }
 /* where and how pending results were written: shader stores, copies, and transform feedback's captures when the device
    has it (its flags are invalid without the extension) */
 static VkPipelineStageFlags2 out_stages(void) {
@@ -382,6 +413,18 @@ static u64* range_map(u64 gva, u64 len, u64 local[16]) {
 static _Thread_local int g_out_landing;
 
 static void walk_remove(GfxOut* o);
+static void held_index_add(GfxOut* o);
+static void held_index_remove(GfxOut* o);
+static GfxOut* held_blocker(GfxOut* target);
+static int held_range_closure(HeldSet* s, u64 gva, u64 len);
+static int held_closure(HeldSet* s, const HeldStart* st);
+static int held_land_closure_start(const HeldStart* st, int reason);
+static int held_land_closure(u64 gva, u64 len, int reason);
+static void held_land_all(int reason, int xr);
+static void wait_finish(int reason);
+static int held_meeting(u64 gva, u64 len, HeldSet* s);
+static int held_on_cpu(const GuestSpan* cpu, int ncpu, HeldSet* s);
+static int held_blockers_closure(HeldSet* s, const GfxOut* target);
 void vk_buf_writable_abort(void) {
     while (g_prep) {
         GfxOut* o = g_prep;
@@ -400,22 +443,61 @@ static void out_wrote(void) {
     const u64 work = g_vk_drawn + g_vk_dispatches;
     if (g_perf_inplace >= 3 && work > g_out_write_work) g_out_write_work = work;
 }
+/* g_gfx_held_any goes 0 <-> 1, on its own cache line, only when the held count changes that value */
+static void held_any_update(void) {
+    const int any = g_held_count != 0;
+    if (g_gfx_held_any != any) g_gfx_held_any = any;
+}
+static u64 g_walk_seq;
+/* one log line a run, when the first held result commits: the output ring memory's property flags */
+static void xfb_hold_log_memory(VmaAllocation mem) {
+    static int logged;
+    if (logged) return;
+    logged = 1;
+    const u32 flags = vk_mem_flags(mem);
+    LOG("xfb-hold: output ring memory flags=0x%x%s%s%s%s\n", (unsigned)flags,
+        flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? " DEVICE_LOCAL" : "",
+        flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ? " HOST_VISIBLE" : "",
+        flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ? " HOST_COHERENT" : "",
+        flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? " HOST_CACHED" : "");
+}
 void vk_buf_writable_commit(void) {
     unlocked_note(VKU_COMMIT);
     if (!g_prep) return;
     out_wrote(); /* every output a draw or dispatch prepared: copies of writable ranges, the atlas's pages */
-    for (GfxOut* o = g_prep; o; o = o->next) {
-        out_pages(o, 1);
-        if (g_perf_compare == 2) o->in_out = 1; /* gfx_gpu_src's walks through the index */
+    for (GfxOut* o = g_prep; o;) {
+        GfxOut* next = o->next;
+        o->next = NULL;
+        o->seq = ++g_walk_seq; /* every result's order, ordinary or held, and also without PERF_COMPARE */
+        if (o->held) {
+            walk_remove(o); /* a held result is never in g_out's walk index */
+            held_pages(o, 1);
+            held_index_add(o);
+            o->hprev = g_held_tail;
+            if (g_held_tail)
+                g_held_tail->next = o;
+            else
+                g_held = o;
+            g_held_tail = o;
+            g_held_count++;
+            held_any_update();
+            xfb_hold_log_memory(o->mem);
+            perf_xfb_hold_add(&g_perf_xfb_hold, XH_HELD, 1);
+            perf_xfb_hold_add(&g_perf_xfb_hold, XH_BYTES, o->size);
+        } else {
+            out_pages(o, 1);
+            if (g_perf_compare == 2) o->in_out = 1; /* gfx_gpu_src's walks through the index */
+            if (g_out_tail)
+                g_out_tail->next = o;
+            else
+                g_out = o;
+            g_out_tail = o;
+        }
         if (g_perf_probes) vk_release_result(o->frame, PCY_OUT); /* the release thread lands it (PERF-33) */
+        o = next;
     }
-    if (g_out_tail)
-        g_out_tail->next = g_prep;
-    else
-        g_out = g_prep;
-    g_out_tail = g_prep_tail;
     g_prep = g_prep_tail = NULL;
-    g_gfx_any = 1;
+    g_gfx_any = g_out != NULL;
 }
 /* whether two sorted page lists share a page */
 static int pages_meet(const GfxOut* a, const GfxOut* b) {
@@ -459,7 +541,7 @@ static WalkRef* walk_node(void) {
 }
 static int g_walk_lost;
 static u32 g_walk_depth; /* vk_buf_frame_done calls in progress, nested in a write's flush, under vk_lock */
-static u64 g_walk_seq, g_walk_stamp;
+static u64 g_walk_stamp;
 static WalkRef** walk_bucket(u64 page) {
     return &g_walk[(u32)(page * 0x9E3779B97F4A7C15ull >> 52) & (WALK_BUCKETS - 1)];
 }
@@ -479,10 +561,9 @@ static void walk_lost(void) {
     g_walk_lost = 1;
     LOG_LIMIT(1, "perf-compare: no memory for the page index, the walks go over every pending result from now on\n");
 }
-/* at o's append to g_prep, when its pages are final (sorted, unmapped ones last): its order, and it into the index */
+/* at o's append to g_prep, when its pages are final (sorted, unmapped ones last): it into the index */
 static void walk_add(GfxOut* o) {
     if (g_perf_compare != 2) return;
-    o->seq = ++g_walk_seq;
     if (g_walk_lost) return;
     u32 i = 0;
     for (; i < o->npages && o->pages[i] != ~0ull; i++) /* the entries made stay o's until it leaves the lists */
@@ -492,17 +573,51 @@ static void walk_add(GfxOut* o) {
         }
     if (i < o->npages && !walk_ref(o, ~0ull)) walk_lost(); /* an unmapped page */
 }
-/* o out of the index, as it leaves the lists */
-static void walk_remove(GfxOut* o) {
-    for (WalkRef *r = o->wrefs, *own; r; r = own) {
+/* o out of a walk index, as it leaves the lists */
+static void walk_unref(GfxOut* o, WalkRef** refs) {
+    for (WalkRef *r = *refs, *own; r; r = own) {
         own = r->own;
         *r->pprev = r->next;
         if (r->next) r->next->pprev = r->pprev;
         r->own = g_walk_free;
         g_walk_free = r;
     }
-    o->wrefs = NULL;
+    *refs = NULL;
 }
+static void walk_remove(GfxOut* o) { walk_unref(o, &o->wrefs); }
+/* SNX_ARCEUS_XFB_HOLD: the held results' own page index, independent of SNX_ARCEUS_PERF_COMPARE=2 */
+#define HELD_BUCKETS 4096u
+static WalkRef* g_held_walk[HELD_BUCKETS];
+static int g_held_walk_lost; /* no memory: held lookups walk g_held from now on, said once */
+static WalkRef** held_bucket(u64 page) {
+    return &g_held_walk[(u32)(page * 0x9E3779B97F4A7C15ull >> 52) & (HELD_BUCKETS - 1)];
+}
+static void held_walk_lost(void) {
+    g_held_walk_lost = 1;
+    LOG_LIMIT(1, "xfb-hold: no memory for the held page index, held lookups walk g_held from now on\n");
+}
+/* o under page in the held index, one entry more in its own chain: 0 without memory */
+static int held_ref(GfxOut* o, u64 page) {
+    WalkRef *r = walk_node(), **b = held_bucket(page);
+    if (!r) return 0;
+    r->o = o, r->page = page, r->next = *b, r->pprev = b, r->own = o->hrefs;
+    if (*b) (*b)->pprev = &r->next;
+    *b = r;
+    o->hrefs = r;
+    return 1;
+}
+/* at the commit of a held result, when its pages are final (sorted, unmapped ones last): into the held index */
+static void held_index_add(GfxOut* o) {
+    if (g_held_walk_lost) return;
+    u32 i = 0;
+    for (; i < o->npages && o->pages[i] != ~0ull; i++)
+        if ((!i || o->pages[i] != o->pages[i - 1]) && !held_ref(o, o->pages[i])) {
+            held_walk_lost();
+            return;
+        }
+    if (i < o->npages && !held_ref(o, ~0ull)) held_walk_lost();
+}
+static void held_index_remove(GfxOut* o) { walk_unref(o, &o->hrefs); }
 /* e has landed: a later composed result o read e's result where they share guest memory, not the bytes org holds
    there, so the bytes e changed become o's original bytes. Then o lands only what its own draw changed, and doesn't
    take e's landing for a guest write and drop its own writes over it (vk_write_changed). Either GPU range may map
@@ -638,30 +753,88 @@ static int seq_cmp(const void* a, const void* b) {
     const u64 x = (*(GfxOut* const*)a)->seq, y = (*(GfxOut* const*)b)->seq;
     return (x > y) - (x < y);
 }
+/* SNX_ARCEUS_XFB_HOLD: one held lookup or landing closure, each result marked once in this set. A lookup set marks
+   in GfxOut.hmark and a closure set in GfxOut.hmark_closure. At most one closure set is in use for additions at a
+   time: each caller finishes adding to one closure set before it lands a result or builds another. */
+#define HELD_SET_MIN 16u
+static u64 g_held_mark;
+static u64* held_set_mark(GfxOut* o, const HeldSet* s) {
+    return s->closure ? &o->hmark_closure : &o->hmark;
+}
+static void held_set_init(HeldSet* s, int closure) {
+    s->v = NULL;
+    s->n = s->cap = s->direct = 0;
+    s->closure = closure != 0;
+    s->mark = ++g_held_mark;
+    if (!s->mark) s->mark = g_held_mark = 1;
+}
+static void held_set_free(HeldSet* s) {
+    free(s->v);
+    s->v = NULL;
+    s->n = s->cap = s->direct = 0;
+}
+static int held_pick_cmp(const void* a, const void* b) {
+    const u64 x = ((const HeldPick*)a)->o->seq, y = ((const HeldPick*)b)->o->seq;
+    return (x > y) - (x < y);
+}
+static void held_set_sort(HeldSet* s) {
+    if (s->n > 1) qsort(s->v, s->n, sizeof *s->v, held_pick_cmp);
+}
+/* adds o once, with need, to s: 0 without memory */
+static int held_set_add(HeldSet* s, GfxOut* o, int need) {
+    if (!o || *held_set_mark(o, s) == s->mark) return 1;
+    if (s->n == s->cap) {
+        const u32 cap = s->cap ? s->cap * 2 : HELD_SET_MIN;
+        HeldPick* v = realloc(s->v, (size_t)cap * sizeof *v);
+        if (!v) return 0;
+        s->v = v;
+        s->cap = cap;
+    }
+    s->v[s->n++] = (HeldPick){o, need ? 1 : 0};
+    if (need) s->direct++;
+    *held_set_mark(o, s) = s->mark;
+    return 1;
+}
+/* adds o to walk_index's candidates once, in the stamp; 0 at the bound or without memory */
+static int walk_cand(GfxOut* o, u64 stamp, u32* n) {
+    if (o->wstamp == stamp || !o->composed) return 1;
+    if (o->wdepth && o->wdepth != g_walk_depth) return 1;
+    if (*n == WALK_BOUND) {
+        walk_noted(1, 1, *n + 1);
+        return 0;
+    }
+    if (*n == g_capwcand) {
+        const u32 cap = g_capwcand ? g_capwcand * 2 : 64;
+        GfxOut** b = realloc(g_wcand, (size_t)cap * sizeof *b);
+        if (!b) return 0;
+        g_wcand = b;
+        g_capwcand = cap;
+    }
+    o->wstamp = stamp;
+    g_wcand[(*n)++] = o;
+    return 1;
+}
 /* SNX_ARCEUS_PERF_COMPARE=2 (PERF-28 3): out_rebase_later's walk through the index: each composed result on e's
-   mapped pages once, in the order they were made. The ones the whole walk meets: e left the lists and the index
-   together, and a result in an outer landing's list (wdepth below this one's) is in none of the walk's lists. 0,
-   with nothing rebased, without memory for the list */
+   mapped pages once, in the order they were made. Held results are reached through their own index (R7). The ones
+   the whole walk meets: e left the lists and the index together, and a result in an outer landing's list (wdepth below
+   this one's) is in none of the walk's lists. 0, with nothing rebased, without memory for the list */
 static int walk_index(const GfxOut* e, u64* walk) {
+    if (g_held_walk_lost) return 0; /* R7: the fallback lists include g_held */
     const u64 stamp = ++g_walk_stamp;
     u32 n = 0;
     for (u32 i = 0; i < e->npages && e->pages[i] != ~0ull; i++)
         for (WalkRef* r = *walk_bucket(e->pages[i]); r; r = r->next) {
-            if (r->page != e->pages[i] || r->o->wstamp == stamp || !r->o->composed) continue;
-            if (r->o->wdepth && r->o->wdepth != g_walk_depth) continue;
-            if (n == WALK_BOUND) {
-                walk_noted(1, 1, n + 1);
-                return 0;
+            if (r->page != e->pages[i]) continue;
+            if (!walk_cand(r->o, stamp, &n)) return 0;
+        }
+    if (g_held_count)
+        for (u32 i = 0; i < e->npages; i++) {
+            const u64 page = e->pages[i];
+            if (i && page == e->pages[i - 1]) continue;
+            for (WalkRef* r = *held_bucket(page); r; r = r->next) {
+                if (r->page != page || r->o->wstamp == stamp) continue;
+                if (!walk_cand(r->o, stamp, &n)) return 0;
             }
-            if (n == g_capwcand) {
-                const u32 cap = g_capwcand ? g_capwcand * 2 : 64;
-                GfxOut** b = realloc(g_wcand, (size_t)cap * sizeof *b);
-                if (!b) return 0;
-                g_wcand = b;
-                g_capwcand = cap;
-            }
-            r->o->wstamp = stamp;
-            g_wcand[n++] = r->o;
         }
     walk_noted(1, 0, n);
     if (n > 1) qsort(g_wcand, n, sizeof *g_wcand, seq_cmp);
@@ -675,13 +848,13 @@ static int walk_index(const GfxOut* e, u64* walk) {
 /* SNX_ARCEUS_PERF_TIMES (PERF-27): with walk set, *runs_ns gets the clock after the changed runs and walk the counts
    (PCW_*) */
 static void out_rebase_later(const GfxOut* e, GfxOut* rest, u64* runs_ns, u64* walk) {
-    GfxOut* lists[3] = {rest, g_out, g_prep};
+    GfxOut* lists[4] = {rest, g_out, g_prep, g_held};
     const int found = g_chg_for == e;
     const u32 runs = out_changed_runs(e);
     if (walk) *runs_ns = plat_ns(), walk[PCW_RUNS] += runs, walk[PCW_FOUND] += found;
     if (!runs) return; /* it changed nothing: memory has what every later one took as original */
     if (g_perf_compare == 2 && !g_walk_lost && walk_index(e, walk)) return;
-    for (int l = 0; l < 3; l++)
+    for (int l = 0; l < 4; l++)
         for (GfxOut* o = lists[l]; o; o = o->next) {
             if (walk) walk[PCW_VISITED]++, walk[PCW_COMPOSED] += o->composed;
             if (o->composed && pages_meet(e, o)) {
@@ -783,38 +956,47 @@ static void frame_probe_end(u64 frame) {
 }
 static VmaAllocation g_inv_mem; /* the allocation of the last invalidation, and the frame it served */
 static u64 g_inv_frame;
-/* Lands one result of frame: 1 when one did, 0 when none is left. Under vk_lock; every list is
-   consistent at the end, and g_gfx_any says whether g_out still holds a result. */
-int vk_buf_frame_land_one(u64 frame) {
-    GfxOut* prev = NULL;
-    GfxOut* o = g_out;
-    while (o && o->frame != frame) {
-        prev = o;
-        o = o->next;
-    }
-    if (!o) {
-        frame_probe_end(frame);
-        return 0;
-    }
-    frame_probe_begin(frame); /* before the result leaves g_out: the probe counts all of them */
+/* Takes an ordinary result out of g_out; its page records and walk entries stay for the landing. */
+static void out_unlink(GfxOut* o, GfxOut* prev) {
     if (prev)
         prev->next = o->next;
     else
         g_out = o->next;
     if (o == g_out_tail) g_out_tail = prev;
     o->next = NULL;
-    if (g_perf_compare == 2) o->wdepth = g_walk_depth + 1, o->in_out = 0; /* out of g_out, in this landing */
+}
+/* Removes one held result from g_held, the held index and the held page records (R2, R3, R5). Under vk_lock. */
+static void held_remove(GfxOut* o) {
+    if (o->hprev)
+        o->hprev->next = o->next;
+    else
+        g_held = o->next;
+    if (o->next) o->next->hprev = o->hprev;
+    if (o == g_held_tail) g_held_tail = o->hprev;
+    o->hprev = o->next = NULL;
+    held_index_remove(o);
+    held_pages(o, -1);
+    g_held_count--;
+    held_any_update();
+}
+/* Frees a result that ends without a landing (supersede or drop). Under vk_lock. */
+static void result_free(GfxOut* o) {
+    if (g_perf_probes) perf_mem_free(&g_perf_mem, g_perf_release_thread, out_block(o->npages, o->size));
+    free(o);
+}
+/* The body of one landing: o has left its list and index; its bytes land, later composed results rebase, and it
+   frees. pages_pending: its page records still count and leave after the write. Under vk_lock. */
+static void out_land_body(GfxOut* o, int pages_pending) {
     g_out_landing++;
     if (g_perf_compare == 2) g_walk_depth++;
     const int land_probe = g_perf_probes && g_out_landing == 1; /* PERF-35, the outermost landing only */
     const u64 loop0 = land_probe ? plat_ns() : 0;
-    walk_remove(o); /* it leaves the lists: no walk meets it now, a nested landing's neither */
     u64 t = g_perf_times ? plat_ns() : 0, ns[PCL_STEPS] = {0}, walk[PCW_N] = {0}, runs_t = 0; /* PERF-27 */
-    if (o->mem && (g_inv_mem != o->mem || g_inv_frame != frame)) { /* one call for each allocation and frame */
+    if (o->mem && (g_inv_mem != o->mem || g_inv_frame != o->frame)) { /* one call for each allocation and frame */
         if (!VK_OK(vmaInvalidateAllocation(g_vk.vma, o->mem, 0, VK_WHOLE_SIZE)))
             fatal("Could not invalidate a graphics storage buffer after its frame completed");
         g_inv_mem = o->mem;
-        g_inv_frame = frame;
+        g_inv_frame = o->frame;
     }
     if (o->initial) {
         if (!VK_OK(vmaInvalidateAllocation(g_vk.vma, o->initial_mem, 0, VK_WHOLE_SIZE)))
@@ -832,7 +1014,7 @@ int vk_buf_frame_land_one(u64 frame) {
     } else
         vk_write_changed(o->addr, o->ptr, o->org, o->size);
     if (t) cap_step(&t, ns, PCL_WRITE);
-    out_pages(o, -1);
+    if (pages_pending) out_pages(o, -1);
     if (t) cap_step(&t, ns, PCL_PAGES);
     out_rebase_later(o, NULL, &runs_t, t ? walk : NULL); /* the frame's later results are still in g_out */
     if (t) {
@@ -863,6 +1045,138 @@ int vk_buf_frame_land_one(u64 frame) {
     g_out_landing--;
     if (g_perf_compare == 2) g_walk_depth--;
     g_gfx_any = g_out != NULL;
+}
+/* The body of one ordinary landing: o leaves g_out first, then its bytes land, later composed results rebase. */
+static void out_land_result(GfxOut* o, GfxOut* prev) {
+    out_unlink(o, prev);
+    if (g_perf_compare == 2) o->wdepth = g_walk_depth + 1, o->in_out = 0; /* out of g_out, in this landing */
+    walk_remove(o); /* it leaves the lists: no walk meets it now, a nested landing's neither */
+    out_land_body(o, 1);
+}
+/* Lands one held result, with its listed ends already removed (R5, R6). Under vk_lock. */
+static void held_land_one(GfxOut* o, int need, int reason) {
+    const int timed = g_perf_times;
+    const u64 t0 = timed ? plat_ns() : 0;
+    g_held_landed_total++;
+    held_remove(o);
+    if (g_perf_compare == 2) o->wdepth = g_walk_depth + 1;
+    out_land_body(o, 0);
+    if (need) {
+        perf_xfb_hold_add(&g_perf_xfb_hold, XH_LANDED_NEED, 1);
+        if (reason >= 0 && reason < XH_R_N) perf_xfb_hold_add(&g_perf_xfb_hold, XH_LANDED_DRAW + reason, 1);
+    } else
+        perf_xfb_hold_add(&g_perf_xfb_hold, XH_LANDED_ORDER, 1);
+    if (timed) {
+        const u64 ns = plat_ns() - t0;
+        perf_xfb_hold_add(&g_perf_xfb_hold, XH_LAND_NS, ns);
+        perf_xfb_hold_max(&g_perf_xfb_hold, XH_LAND_MAX_NS, ns);
+    }
+}
+/* Lands all held results in seq order (g_held is in commit order): R6 for WB_MAP full, and the no-memory fallback.
+   Waits for every held result first: finishes when one is still recording, else waits for its submit. */
+static void held_land_all(int reason, int xr) {
+    u64 newest = 0;
+    int recording = 0;
+    for (GfxOut* o = g_held; o; o = o->next) {
+        if (o->frame > vk_last_submit()) recording = 1;
+        if (o->frame > newest) newest = o->frame;
+    }
+    if (recording)
+        wait_finish(reason);
+    else if (newest) {
+        vk_wait_submit(newest);
+        vk_land_through(newest);
+    }
+    while (g_held) held_land_one(g_held, 1, xr);
+}
+/* Finds the held result in page's bucket with exactly gva, size and a frame_id older than frame_id (R2). */
+static GfxOut* xfb_bucket_find(u64 page, u64 gva, u32 size, u64 frame_id) {
+    if (g_held_walk_lost) {
+        for (GfxOut* o = g_held; o; o = o->next)
+            if (o->addr == gva && o->size == size && o->frame_id < frame_id) return o;
+        return NULL;
+    }
+    for (WalkRef* r = *held_bucket(page); r; r = r->next) {
+        if (r->page != page) continue;
+        GfxOut* o = r->o;
+        if (o->addr == gva && o->size == size && o->frame_id < frame_id) return o;
+    }
+    return NULL;
+}
+/* One held result with exactly [gva, gva + size) and an older frame_id; R2 looks in the first page's bucket only. */
+static GfxOut* xfb_supersede_find(u64 gva, u32 size, u64 frame_id) {
+    const u64 cpu = gmmu_translate(gva & ~4095ull);
+    return xfb_bucket_find(cpu ? cpu >> 12 : ~0ull, gva, size, frame_id);
+}
+/* Takes out each held result with exactly this range and an older frame_id: no landing, no out_rebase_later. */
+void vk_buf_xfb_supersede(u64 gva, u32 size) {
+    if (!g_held_count || !size) return;
+    const u64 frame_id = vk_frame_id();
+    GfxOut* o;
+    while ((o = xfb_supersede_find(gva, size, frame_id))) {
+        held_remove(o);
+        result_free(o);
+        perf_xfb_hold_add(&g_perf_xfb_hold, XH_SUPERSEDED, 1);
+    }
+}
+/* Drops held results from the head of g_held while they are outside the frame window (R3). Under vk_lock. */
+void vk_buf_xfb_drop(void) {
+    if (g_xfb_hold) {
+        perf_xfb_hold_add(&g_perf_xfb_hold, XH_HELD_LEN_SUM, g_held_count);
+        perf_xfb_hold_max(&g_perf_xfb_hold, XH_HELD_LEN_MAX, g_held_count);
+    }
+    if (!g_held_count) return;
+    const u64 frame_id = vk_frame_id();
+    while (g_held && g_held->frame_id + VK_FRAMES <= frame_id) {
+        GfxOut* o = g_held;
+        held_remove(o);
+        result_free(o);
+        perf_xfb_hold_add(&g_perf_xfb_hold, XH_DROPPED, 1);
+    }
+}
+/* Marks the result in g_prep with gva, size and buf as held; none when the capture reuses an older result. */
+void vk_buf_xfb_hold(u64 gva, u32 size, VkBuffer buf) {
+    for (GfxOut* o = g_prep; o; o = o->next)
+        if (o->addr == gva && o->size == size && o->buf == buf) {
+            if (!o->held) {
+                o->held = 1;
+                walk_remove(o); /* a held result is never in g_out's walk index */
+            }
+            return;
+        }
+}
+/* The first held result that must land before target by R5, or NULL. Without memory for the closure, all held
+   results with a smaller seq land in seq order: this is correct, only slower. */
+static GfxOut* held_blocker(GfxOut* target) {
+    HeldSet s;
+    GfxOut* pick = NULL;
+    if (held_blockers_closure(&s, target)) {
+        if (s.n) pick = s.v[0].o;
+        held_set_free(&s);
+    } else if (g_held && g_held->seq < target->seq) {
+        pick = g_held;
+    }
+    return pick;
+}
+/* Lands one result of frame: 1 when one did, 0 when none is left. Under vk_lock; R5 lands held blockers first. */
+int vk_buf_frame_land_one(u64 frame) {
+    GfxOut* prev = NULL;
+    GfxOut* o = g_out;
+    while (o && o->frame != frame) {
+        prev = o;
+        o = o->next;
+    }
+    if (!o) {
+        frame_probe_end(frame);
+        return 0;
+    }
+    frame_probe_begin(frame); /* before the result leaves g_out: the probe counts all of them */
+    GfxOut* h = g_held_count ? held_blocker(o) : NULL;
+    if (h) {
+        held_land_one(h, 0, -1);
+        return 1;
+    }
+    out_land_result(o, prev);
     return 1;
 }
 /* the single-hold path: every result of a frame in one hold. Only the test harness uses it; the engine lands
@@ -923,14 +1237,78 @@ static void wait_finish(int reason) {
         g_wb_reason_ns[reason] += ns;
     }
 }
-static void land_reason(int reason) {
-    if (!g_gfx_any || g_out_landing) return;
+/* which held results a landing need takes: none, the range gva..gva+len, all, or the CPU spans */
+enum { HELD_LAND_NONE, HELD_LAND_RANGE, HELD_LAND_ALL, HELD_LAND_CPU };
+/* the XH_R_* reason of a land_reason or mem_need_reason call */
+static int xfb_hold_reason(int reason, int held_part) {
+    switch (reason) {
+    case WB_DRAW: return XH_R_DRAW;
+    case WB_READ: return XH_R_READ;
+    case WB_WRITE: return XH_R_WRITE;
+    case WB_MAP:
+        return held_part == HELD_LAND_ALL    ? XH_R_MAP_FULL
+               : held_part == HELD_LAND_CPU ? XH_R_MAP_CPU
+                                            : XH_R_MAP_RANGE;
+    case WB_SYNCWAIT: return XH_R_SYNCWAIT;
+    case WB_SIGNAL: return XH_R_SIGNAL;
+    default: return XH_R_DRAW;
+    }
+}
+static void land_reason(int reason, int held_part, const HeldStart* st) {
+    const int xr = xfb_hold_reason(reason, held_part);
+    if (held_part == HELD_LAND_NONE && g_gfx_held_any)
+        perf_xfb_hold_add(&g_perf_xfb_hold, XH_CALLS_DRAW + xr, 1);
+    if (g_out_landing) return;
+    if (!g_gfx_any && !(held_part != HELD_LAND_NONE && g_gfx_held_any)) return;
     vk_lock();
-    if (g_gfx_any && !g_out_landing) wait_finish(reason);
+    const int held_here = held_part != HELD_LAND_NONE && g_held_count;
+    if ((g_gfx_any || held_here) && !g_out_landing) {
+        int waited = 0;
+        if (g_gfx_any) {
+            wait_finish(reason); /* the ordinary part does not change */
+            waited = 1;
+        }
+        if (held_part == HELD_LAND_ALL) {
+            if (g_held_count) {
+                if (!waited) {
+                    wait_finish(reason);
+                    waited = 1;
+                }
+                perf_xfb_hold_add(&g_perf_xfb_hold, XH_CALLS_DRAW + xr, 1);
+                held_land_all(reason, xr);
+            }
+        } else if (held_part != HELD_LAND_NONE && g_held_count) {
+            HeldSet s;
+            if (!held_closure(&s, st)) {
+                held_set_free(&s);
+                if (!waited) {
+                    wait_finish(reason);
+                    waited = 1;
+                }
+                perf_xfb_hold_add(&g_perf_xfb_hold, XH_CALLS_DRAW + xr, 1);
+                held_land_all(reason, xr);
+            } else {
+                const int found = s.n != 0;
+                held_set_free(&s);
+                if (found) {
+                    if (!waited) {
+                        wait_finish(reason);
+                        waited = 1;
+                    }
+                    perf_xfb_hold_add(&g_perf_xfb_hold, XH_CALLS_DRAW + xr, 1);
+                    if (!held_land_closure_start(st, xr)) held_land_all(reason, xr);
+                }
+            }
+        }
+    }
     vk_unlock();
 }
-void vk_buf_land_syncwait(void) { land_reason(WB_SYNCWAIT); }
-void vk_buf_land_map(void) { land_reason(WB_MAP); }
+void vk_buf_land_syncwait(void) { land_reason(WB_SYNCWAIT, HELD_LAND_NONE, NULL); }
+void vk_buf_land_map(void) { land_reason(WB_MAP, HELD_LAND_ALL, NULL); }
+/* SNX_ARCEUS_XFB_HOLD: a change of the guest CPU mapping lands only the held results with a page in the CPU spans.
+   The ordinary part is as vk_buf_land_map. Under vk_lock, which the hook holds until g_gpu_mapping_end */
+void vk_buf_land_map_cpu(const GuestSpan* cpu, int ncpu) { land_reason(WB_MAP, HELD_LAND_CPU, &(HeldStart){.cpu = cpu, .ncpu = ncpu}); }
+u64 vk_buf_held_landed(void) { return g_held_landed_total; }
 /* Two GPU virtual ranges can name the same guest pages. Mapping changes land pending output while holding vk_lock,
    so the translations remain stable until this check and any following landing have completed. */
 static int page_cmp(const void* a, const void* b) {
@@ -1002,60 +1380,310 @@ static int out_meets(const GfxOut* o, u64 gva, u64 len, const RangePages* q, u64
     out_spans(o, gva, len, *rmap, any_span, &hit);
     return hit;
 }
+/* SNX_ARCEUS_XFB_HOLD: the lookup range in pages past which held lookups walk g_held instead of the index */
+#define HELD_LOOKUP_PAGES 64u
+/* Held results that share bytes with [gva, gva + len), each one time, sorted by seq (design Lookup). Returns 0
+   without memory; s is empty and can be freed then. */
+static int held_meeting(u64 gva, u64 len, HeldSet* s) {
+    held_set_init(s, 0);
+    if (!g_held_count || !len) return 1;
+    perf_xfb_hold_add(&g_perf_xfb_hold, XH_LOOKUPS, 1);
+    RangePages q;
+    u64 local[16], *rmap = NULL;
+    range_pages(gva, len, &q);
+    const u64 first = gva & ~4095ull;
+    const u64 pages = ((gva + len - 1) >> 12) - (first >> 12) + 1;
+    int ok = 1;
+    if (g_held_walk_lost || pages > HELD_LOOKUP_PAGES) {
+        perf_xfb_hold_add(&g_perf_xfb_hold, XH_LONG_WALKS, 1);
+        for (GfxOut* o = g_held; o && ok; o = o->next) {
+            perf_xfb_hold_add(&g_perf_xfb_hold, XH_VISITED, 1);
+            if (out_meets(o, gva, len, &q, &rmap, local) && !held_set_add(s, o, 0)) ok = 0;
+        }
+    } else {
+        for (u64 p = first; p < gva + len && ok; p += 4096) {
+            const u64 cpu = gmmu_translate(p);
+            const u64 key = cpu ? cpu >> 12 : ~0ull;
+            for (WalkRef* r = *held_bucket(key); r && ok; r = r->next) {
+                perf_xfb_hold_add(&g_perf_xfb_hold, XH_VISITED, 1);
+                if (r->page != key || !out_meets(r->o, gva, len, &q, &rmap, local)) continue;
+                if (!held_set_add(s, r->o, 0)) ok = 0;
+            }
+        }
+    }
+    if (rmap && rmap != local) free(rmap);
+    if (!ok) {
+        held_set_free(s);
+        return 0;
+    }
+    held_set_sort(s);
+    return 1;
+}
+/* 1 when o's sorted page list has a page in a CPU span; its unmapped ~0 pages never match */
+static int held_pages_hit(const GfxOut* o, const GuestSpan* cpu, int ncpu) {
+    for (int i = 0; i < ncpu; i++) {
+        if (!cpu[i].size) continue;
+        const u64 first = cpu[i].addr >> 12;
+        const u64 last = (cpu[i].addr + cpu[i].size - 1) >> 12;
+        u32 lo = 0, hi = o->npages;
+        while (lo < hi) {
+            u32 mid = lo + (hi - lo) / 2;
+            if (o->pages[mid] < first)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        if (lo < o->npages && o->pages[lo] != ~0ull && o->pages[lo] <= last) return 1;
+    }
+    return 0;
+}
+/* Held results with a page in the CPU spans, each one time, sorted by seq (design Lookup). Returns 0
+   without memory; s is empty and can be freed then. */
+static int held_on_cpu(const GuestSpan* cpu, int ncpu, HeldSet* s) {
+    held_set_init(s, 0);
+    if (!g_held_count || ncpu <= 0) return 1;
+    u64 pages = 0;
+    for (int i = 0; i < ncpu && pages <= HELD_LOOKUP_PAGES; i++) {
+        if (!cpu[i].size) continue;
+        const u64 first = cpu[i].addr >> 12;
+        const u64 last = (cpu[i].addr + cpu[i].size - 1) >> 12;
+        const u64 n = last - first + 1;
+        pages = n > HELD_LOOKUP_PAGES - pages ? HELD_LOOKUP_PAGES + 1 : pages + n;
+    }
+    if (!pages) return 1;
+    perf_xfb_hold_add(&g_perf_xfb_hold, XH_LOOKUPS, 1);
+    int ok = 1;
+    if (g_held_walk_lost || pages > HELD_LOOKUP_PAGES) {
+        perf_xfb_hold_add(&g_perf_xfb_hold, XH_LONG_WALKS, 1);
+        for (GfxOut* o = g_held; o && ok; o = o->next) {
+            perf_xfb_hold_add(&g_perf_xfb_hold, XH_VISITED, 1);
+            if (held_pages_hit(o, cpu, ncpu) && !held_set_add(s, o, 0)) ok = 0;
+        }
+    } else {
+        for (int i = 0; i < ncpu && ok; i++) {
+            if (!cpu[i].size) continue;
+            const u64 first = cpu[i].addr >> 12;
+            const u64 last = (cpu[i].addr + cpu[i].size - 1) >> 12;
+            for (u64 pg = first; pg <= last && ok; pg++) {
+                for (WalkRef* r = *held_bucket(pg); r && ok; r = r->next) {
+                    perf_xfb_hold_add(&g_perf_xfb_hold, XH_VISITED, 1);
+                    if (r->page != pg) continue;
+                    if (!held_set_add(s, r->o, 0)) ok = 0;
+                }
+            }
+        }
+    }
+    if (!ok) {
+        held_set_free(s);
+        return 0;
+    }
+    held_set_sort(s);
+    return 1;
+}
+static int held_start_seeds(const HeldStart* st, HeldSet* seeds) {
+    if (st->cpu) return held_on_cpu(st->cpu, st->ncpu, seeds);
+    return held_meeting(st->gva, st->len, seeds);
+}
+/* R6: the closure of a start set by R5; entries meeting the start have need set. 0 without memory. */
+static int held_closure(HeldSet* s, const HeldStart* st) {
+    held_set_init(s, 1);
+    if (!g_held_count) return 1;
+    HeldSet seeds;
+    if (!held_start_seeds(st, &seeds)) {
+        held_set_free(&seeds);
+        return 0;
+    }
+    int ok = 1;
+    for (u32 i = 0; i < seeds.n && ok; i++) ok = held_set_add(s, seeds.v[i].o, 1);
+    held_set_free(&seeds);
+    for (u32 qi = 0; qi < s->n && ok; qi++) {
+        GfxOut* h = s->v[qi].o;
+        HeldSet m;
+        if (!held_meeting(h->addr, h->size, &m)) {
+            held_set_free(&m);
+            ok = 0;
+            break;
+        }
+        for (u32 i = 0; i < m.n && ok; i++) {
+            GfxOut* b = m.v[i].o;
+            if (b->seq < h->seq) ok = held_set_add(s, b, 0);
+        }
+        held_set_free(&m);
+    }
+    if (ok) held_set_sort(s);
+    if (!ok) {
+        held_set_free(s);
+        return 0;
+    }
+    return 1;
+}
+/* R6: the closure of held_meeting([gva, gva + len)) by R5. */
+static int held_range_closure(HeldSet* s, u64 gva, u64 len) {
+    HeldStart st = {.gva = gva, .len = len};
+    return held_closure(s, &st);
+}
+/* R5: held results sharing bytes with target and with a smaller seq, then their blockers, to the closure. */
+static int held_blockers_closure(HeldSet* s, const GfxOut* target) {
+    held_set_init(s, 1);
+    if (!g_held_count) return 1;
+    HeldSet m;
+    if (!held_meeting(target->addr, target->size, &m)) {
+        held_set_free(&m);
+        return 0;
+    }
+    int ok = 1;
+    for (u32 i = 0; i < m.n && ok; i++) {
+        GfxOut* h = m.v[i].o;
+        if (h != target && h->seq < target->seq) ok = held_set_add(s, h, 0);
+    }
+    held_set_free(&m);
+    for (u32 qi = 0; qi < s->n && ok; qi++) {
+        GfxOut* h = s->v[qi].o;
+        HeldSet b;
+        if (!held_meeting(h->addr, h->size, &b)) {
+            held_set_free(&b);
+            ok = 0;
+            break;
+        }
+        for (u32 i = 0; i < b.n && ok; i++) {
+            GfxOut* x = b.v[i].o;
+            if (x->seq < h->seq) ok = held_set_add(s, x, 0);
+        }
+        held_set_free(&b);
+    }
+    if (ok) held_set_sort(s);
+    if (!ok) {
+        held_set_free(s);
+        return 0;
+    }
+    return 1;
+}
+/* R6: look up the start again (R5 may land some) and land its results in seq order. The caller waited and landed
+   through the newest frame before. 0 without memory: the caller lands all held results. */
+static int held_land_closure_start(const HeldStart* st, int reason) {
+    HeldSet s;
+    if (!held_closure(&s, st)) {
+        held_set_free(&s);
+        return 0;
+    }
+    for (u32 i = 0; i < s.n; i++) {
+        GfxOut* o = s.v[i].o;
+        held_land_one(o, s.v[i].need, reason);
+    }
+    held_set_free(&s);
+    return 1;
+}
+static int held_land_closure(u64 gva, u64 len, int reason) {
+    HeldStart st = {.gva = gva, .len = len};
+    return held_land_closure_start(&st, reason);
+}
 static void mem_need_reason(u64 gva, u64 len, int reason) {
     RangePages q;
     u64 local[16], *rmap = NULL;
-    if (!g_gfx_any || g_out_landing || !len) return;
+    if ((!g_gfx_any && !g_gfx_held_any) || g_out_landing || !len) return;
     vk_lock();
-    if (reason != WB_MAP && !pend_hit(&g_out_pages, gva, len)) {
+    if (reason != WB_MAP && !pend_hit(&g_out_pages, gva, len) && !pend_hit(&g_held_pages, gva, len)) {
         vk_unlock();
         return;
     }
     range_pages(gva, len, &q);
-    /* the results over the range land: those of submits already made by waiting for the newest of them, the GPU
-       going on with what came after, and only one in the commands being recorded by finishing them all */
+    /* the ordinary results over the range land: those of submits already made by waiting for the newest of them, the
+       GPU going on with what came after, and only one in the commands being recorded by finishing them all */
     u64 newest = 0;
-    int recording = 0;
+    int recording = 0, held_found = 0;
+    const int xr = xfb_hold_reason(reason, HELD_LAND_RANGE);
     for (GfxOut* o = g_out; o; o = o->next)
         if (reason == WB_MAP ? (gva < o->addr + o->size && o->addr < gva + len) || backing_overlap(&q, o)
                              : out_meets(o, gva, len, &q, &rmap, local)) {
             if (o->frame > vk_last_submit()) recording = 1;
             if (o->frame > newest) newest = o->frame;
         }
+    HeldSet hs;
+    int h_has = 0;
+    if (g_held_count) {
+        const int h_ok = held_range_closure(&hs, gva, len);
+        if (!h_ok) {
+            held_set_free(&hs);
+            for (GfxOut* o = g_held; o; o = o->next) {
+                if (o->frame > vk_last_submit()) recording = 1;
+                if (o->frame > newest) newest = o->frame;
+            }
+            held_found = 1;
+        } else {
+            held_found = hs.direct != 0;
+            h_has = hs.n != 0;
+            for (u32 i = 0; i < hs.n; i++) {
+                GfxOut* o = hs.v[i].o;
+                if (o->frame > vk_last_submit()) recording = 1;
+                if (o->frame > newest) newest = o->frame;
+            }
+            held_set_free(&hs);
+        }
+    }
     if (recording)
         wait_finish(reason);
     else if (newest) {
         vk_wait_submit(newest);
         vk_land_through(newest);
     }
+    if (held_found || h_has) {
+        perf_xfb_hold_add(&g_perf_xfb_hold, XH_CALLS_DRAW + xr, 1);
+        if (!held_land_closure(gva, len, xr)) held_land_all(reason, xr);
+    }
     if (rmap && rmap != local) free(rmap);
     vk_unlock();
 }
 void vk_buf_mem_need(u64 gva, u64 len) { mem_need_reason(gva, len, WB_READ); }
-int vk_buf_pending_any(void) { return g_gfx_any; }
-u64 vk_buf_adds(void) { return g_out_pages.adds; }
+int vk_buf_pending_any(void) { return g_gfx_any || g_gfx_held_any; }
+int vk_buf_pending_landing(void) { return g_out != NULL; }
+u64 vk_buf_adds(void) { return g_out_pages.adds + g_held_pages.adds; }
 int vk_buf_pages_hit(u64 gva, u64 len) { return len && pend_hit(&g_out_pages, gva, len); } /* PERF-37 */
 int vk_buf_pending_unsubmitted(void) {
     unlocked_note(VKU_UNSUBMITTED);
-    for (GfxOut* o = g_out; o; o = o->next)
-        if (o->frame == vk_submit_number()) return 1;
+    /* every result appends to the tail with its submit number, so the tail is the newest */
+    return g_out_tail && g_out_tail->frame == vk_submit_number();
+}
+/* a held result shares the range by the same page/address test as an ordinary one (as vk_buf_pending did) */
+static int held_pending(u64 gva, u64 len, const RangePages* q) {
+    perf_xfb_hold_add(&g_perf_xfb_hold, XH_LOOKUPS, 1);
+    const u64 first = gva & ~4095ull;
+    const u64 pages = ((gva + len - 1) >> 12) - (first >> 12) + 1;
+    if (g_held_walk_lost || pages > HELD_LOOKUP_PAGES) {
+        perf_xfb_hold_add(&g_perf_xfb_hold, XH_LONG_WALKS, 1);
+        for (GfxOut* o = g_held; o; o = o->next) {
+            perf_xfb_hold_add(&g_perf_xfb_hold, XH_VISITED, 1);
+            if ((gva < o->addr + o->size && o->addr < gva + len) || backing_overlap(q, o)) return 1;
+        }
+        return 0;
+    }
+    for (u64 p = first; p < gva + len; p += 4096) {
+        const u64 cpu = gmmu_translate(p);
+        const u64 key = cpu ? cpu >> 12 : ~0ull;
+        for (WalkRef* r = *held_bucket(key); r; r = r->next) {
+            perf_xfb_hold_add(&g_perf_xfb_hold, XH_VISITED, 1);
+            if (r->page != key) continue;
+            GfxOut* o = r->o;
+            if ((gva < o->addr + o->size && o->addr < gva + len) || backing_overlap(q, o)) return 1;
+        }
+    }
     return 0;
 }
 int vk_buf_pending(u64 gva, u64 len) {
     unlocked_note(VKU_PENDING);
     RangePages q;
-    if (!g_gfx_any || !len || !pend_hit(&g_out_pages, gva, len)) return 0;
+    if ((!g_gfx_any && !g_held_count) || !len) return 0;
+    if (!pend_hit(&g_out_pages, gva, len) && !pend_hit(&g_held_pages, gva, len)) return 0;
     range_pages(gva, len, &q);
     for (GfxOut* o = g_out; o; o = o->next)
         if ((gva < o->addr + o->size && o->addr < gva + len) || backing_overlap(&q, o)) return 1;
-    return 0;
+    return g_held_count && held_pending(gva, len, &q);
 }
 void vk_buf_mem_need_map(u64 gva, u64 len) { mem_need_reason(gva, len, WB_MAP); }
 void vk_buf_before_write(u64 gva, u64 len) {
     if (len)
         mem_need_reason(gva, len, WB_WRITE);
     else
-        land_reason(WB_SIGNAL);
+        land_reason(WB_SIGNAL, HELD_LAND_NONE, NULL);
 }
 /* GPU copies of pending results into staging, in the order the results were recorded, after the shaders and copies
    that wrote them: copies over bytes an earlier copy wrote wait for it behind a barrier (one copy command mustn't
@@ -1237,14 +1865,23 @@ static int cover_take(Covered* c, u64 a, u64 b, void (*fn)(void* user, u64 a, u6
     c->v[i] = (CoverRun){na, nb};
     return 1;
 }
-/* the pending results, newest first: their count, into *list (out when it is local and too small: allocated) */
-static GfxOut** out_newest_first(GfxOut** local, u32 nlocal, u32* count) {
+static int seq_desc_cmp(const void* a, const void* b) {
+    const u64 x = (*(GfxOut* const*)a)->seq, y = (*(GfxOut* const*)b)->seq;
+    return (x < y) - (x > y);
+}
+/* the pending ordinary and held candidates, newest by seq first: their count, into *list (local when it fits) */
+static GfxOut** out_newest_first(GfxOut** local, u32 nlocal, u32* count, const HeldSet* held) {
     u32 n = 0, i = 0;
+    const u32 hn = held ? held->n : 0;
     for (GfxOut* o = g_out; o; o = o->next) n++;
-    GfxOut** v = n <= nlocal ? local : malloc((size_t)n * sizeof *v);
+    GfxOut** v = n + hn <= nlocal ? local : malloc((size_t)(n + hn) * sizeof *v);
     if (!v) return NULL;
     for (GfxOut* o = g_out; o; o = o->next) v[n - 1 - i++] = o;
-    *count = n;
+    if (hn) {
+        for (u32 k = 0; k < hn; k++) v[n + k] = held->v[hn - 1 - k].o;
+        qsort(v, n + hn, sizeof *v, seq_desc_cmp);
+    }
+    *count = n + hn;
     return v;
 }
 typedef struct {
@@ -1270,9 +1907,11 @@ static int gfx_overlay(u64 gva, u64 len, VkBuffer dst, u64 dst_off, int site) {
     CopyBatch c;
     Covered cov;
     GfxOut *nlocal[64], **newest;
+    HeldSet held = {0};
     u32 n = 0;
     u64 local[16], *rmap = range_map(gva, len, local);
-    if (!rmap || !(newest = out_newest_first(nlocal, 64, &n))) fatal("Out of memory composing a draw's storage buffer");
+    if (g_held_count && !held_meeting(gva, len, &held)) fatal("Out of memory composing a draw's storage buffer");
+    if (!rmap || !(newest = out_newest_first(nlocal, 64, &n, &held))) fatal("Out of memory composing a draw's storage buffer");
     memset(&c, 0, sizeof c);
     c.dst = dst;
     c.site = site;
@@ -1286,6 +1925,7 @@ static int gfx_overlay(u64 gva, u64 len, VkBuffer dst, u64 dst_off, int site) {
     cover_free(&cov);
     if (newest != nlocal) free(newest);
     if (rmap != local) free(rmap);
+    held_set_free(&held);
     return c.started; /* a byte was copied */
 }
 
@@ -1325,7 +1965,7 @@ static u64* range_map_local(u64 gva, u64 len, u64 local[16]) {
     return ((gva + len - (gva & ~4095ull) + 4095) >> 12) <= 16 ? range_map(gva, len, local) : NULL;
 }
 /* the class (PI_*) of a composed input range by the pending results sharing a byte with it, exact 0 or the vertex
-   stream's exact length. Reads only: no landing, hold, barrier or allocation */
+   stream's exact length. Reads only: no landing, hold or barrier; ordinary and held by seq */
 static int input_class(u64 gva, u64 len, u64 exact) {
     PerfResult r[PERF_RESULTS];
     u32 n = 0;
@@ -1340,14 +1980,62 @@ static int input_class(u64 gva, u64 len, u64 exact) {
         range_pages(gva, exact, &qe);
         emap = range_map_local(gva, exact, elocal);
     }
-    for (GfxOut* o = g_out; o; o = o->next) {
-        int same, esame;
-        if (!out_meets_noalloc(o, gva, len, &q, map, &same)) continue;
+    HeldSet hs;
+    int h_list = 0;
+    if (g_held_count) {
+        if (!held_meeting(gva, len, &hs)) {
+            held_set_init(&hs, 0);
+            h_list = 1; /* no memory: walk g_held conservatively, as the no-map test does */
+        }
+    } else
+        held_set_init(&hs, 0);
+    GfxOut* po = g_out;
+    GfxOut* ho = NULL;
+    u32 hpos = 0;
+    if (!h_list) {
+        if (hs.n) ho = hs.v[0].o;
+    } else {
+        for (GfxOut* o = g_held; o; o = o->next) {
+            int same;
+            if (out_meets_noalloc(o, gva, len, &q, map, &same)) {
+                ho = o;
+                break;
+            }
+        }
+    }
+    for (;;) {
+        int same = 0;
+        while (po && !out_meets_noalloc(po, gva, len, &q, map, &same)) po = po->next;
+        if (!po && !ho) break;
+        GfxOut* o;
+        if (po && (!ho || po->seq <= ho->seq)) {
+            o = po;
+            po = po->next;
+        } else {
+            o = ho;
+            if (!h_list) {
+                hpos++;
+                ho = hpos < hs.n ? hs.v[hpos].o : NULL;
+            } else {
+                GfxOut* p = ho->next;
+                ho = NULL;
+                for (; p; p = p->next) {
+                    int s;
+                    if (out_meets_noalloc(p, gva, len, &q, map, &s)) {
+                        ho = p;
+                        break;
+                    }
+                }
+            }
+        }
+        int esame = 0;
+        (void)out_meets_noalloc(o, gva, len, &q, map, &same);
         if (n < PERF_RESULTS)
             r[n] = (PerfResult){o->addr, o->size, (u64)(uintptr_t)o->buf, o->off, same,
                                 exact && out_meets_noalloc(o, gva, exact, &qe, emap, &esame)};
         n++;
     }
+    held_set_free(&hs);
     return perf_inplace_class(r, n, gva, len, exact);
 }
 /* SNX_ARCEUS_PERF_TIMES (PERF-18): gfx_gpu_src's walks over n results took the time since *t0, once (*t0 cleared) */
@@ -1404,23 +2092,95 @@ static GfxOut* src_first(u32* at) {
 static GfxOut* src_next(const GfxOut* o, u32* at) {
     return !g_src_indexed ? o->next : ++*at < g_nscand ? g_scand[*at] : NULL;
 }
+/* R4: the merged candidate order by seq of g_out's ordinary results and the held results sharing bytes with the
+   range. With no memory for held_meeting, h_all walks g_held with the byte test (complete, only slower). */
+typedef struct {
+    u64 gva, len;
+    RangePages* q;
+    const HeldPick* hv;
+    u32 hn, hi;
+    int h_all;
+    GfxOut *hlist, *ord, *held;
+    u32 oat;
+    u64 local[16], *rmap;
+} SrcMerge;
+static GfxOut* src_held_take(SrcMerge* m) {
+    if (!m->h_all) {
+        if (m->hi >= m->hn) return NULL;
+        return m->hv[m->hi++].o;
+    }
+    while (m->hlist) {
+        GfxOut* o = m->hlist;
+        m->hlist = o->next;
+        if (out_meets(o, m->gva, m->len, m->q, &m->rmap, m->local)) return o;
+    }
+    return NULL;
+}
+static void src_merge_begin(SrcMerge* m) {
+    m->ord = src_first(&m->oat);
+    m->hi = 0;
+    m->hlist = g_held;
+    m->held = src_held_take(m);
+}
+static void src_merge_init(SrcMerge* m, u64 gva, u64 len, RangePages* q, const HeldSet* held, int h_all) {
+    m->gva = gva;
+    m->len = len;
+    m->q = q;
+    m->hv = held ? held->v : NULL;
+    m->hn = held ? held->n : 0;
+    m->h_all = h_all;
+    m->rmap = NULL;
+    src_merge_begin(m);
+}
+static GfxOut* src_merge_next(SrcMerge* m) {
+    if (!m->ord && !m->held) return NULL;
+    if (!m->ord) {
+        GfxOut* o = m->held;
+        m->held = src_held_take(m);
+        return o;
+    }
+    if (!m->held || m->ord->seq <= m->held->seq) {
+        GfxOut* o = m->ord;
+        m->ord = src_next(o, &m->oat);
+        return o;
+    }
+    GfxOut* o = m->held;
+    m->held = src_held_take(m);
+    return o;
+}
+static void src_merge_end(SrcMerge* m) {
+    if (m->rmap && m->rmap != m->local) free(m->rmap);
+    m->rmap = NULL;
+}
 /* kind: the caller, a PB_* for SNX_ARCEUS_PERF_TIMES */
 static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, u64 align, int kind) {
     GfxOut *match = NULL, *newest = NULL;
     int count = 0, before = 0;
     RangePages q;
     u64 local[16], *rmap = NULL;
-    if (!g_gfx_any || g_out_landing || !gva || !len) return 0;
+    if ((!g_gfx_any && !g_held_count) || g_out_landing || !gva || !len) return 0;
     if (g_cs_any) vk_compute_mem_need(gva, len);
-    if (!pend_hit(&g_out_pages, gva, len)) return 0;
+    if (!pend_hit(&g_out_pages, gva, len) && !pend_hit(&g_held_pages, gva, len)) return 0;
     u64 walk_t0 = g_perf_times ? plat_ns() : 0, walked = 0;
-    u32 at;
     range_pages(gva, len, &q);
     src_index(&q);
-    for (GfxOut* o = src_first(&at); o; o = src_next(o, &at), walked++)
+    HeldSet hs;
+    int h_all = 0;
+    if (g_held_count) {
+        if (!held_meeting(gva, len, &hs)) {
+            held_set_init(&hs, 0);
+            h_all = 1;
+        }
+    } else
+        held_set_init(&hs, 0);
+    SrcMerge m;
+    src_merge_init(&m, gva, len, &q, &hs, h_all);
+    for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m), walked++)
         if (out_meets_range(o, gva, len, &q)) newest = o;
     if (!newest) {
         src_walked(&walk_t0, walked);
+        src_merge_end(&m);
+        held_set_free(&hs);
         return 0;
     }
     /* SNX_ARCEUS_PERF_INPLACE >= 1, a read (research 02:42): the newest result sharing a BYTE with the range, when it
@@ -1428,7 +2188,8 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
        as on the newest one. Otherwise the code below runs on the newest by page, as without the switch */
     if (g_perf_inplace >= 1 && !writable && !(gva >= newest->addr && gva + len <= newest->addr + newest->size)) {
         GfxOut* nb = NULL;
-        for (GfxOut* o = src_first(&at); o; o = src_next(o, &at))
+        src_merge_begin(&m);
+        for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m))
             if (out_meets(o, gva, len, &q, &rmap, local)) nb = o; /* conservative by page without a map */
         if (nb && gva >= nb->addr && gva + len <= nb->addr + nb->size) newest = nb;
     }
@@ -1443,28 +2204,36 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
             if (copy_stats_on()) g_wb_draw_miss[newest->frame_id != vk_frame_id() ? 0 : 2]++;
             if (g_perf_times) vk_perf_src(kind, newest->frame_id != vk_frame_id() ? PS_OLD : PS_CHANGED);
             if (rmap && rmap != local) free(rmap);
-            land_reason(WB_DRAW);
+            src_merge_end(&m);
+            held_set_free(&hs);
+            land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = gva, .len = len});
             return 0;
         }
         match = newest;
         count = 1;
         before = newest->frame_id != vk_frame_id();
-    } else
-        for (GfxOut* o = src_first(&at); o; o = src_next(o, &at)) {
+    } else {
+        src_merge_begin(&m);
+        for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m)) {
             if (!out_meets_range(o, gva, len, &q)) continue;
             if (!out_still_copyable(o, gva, len, &rmap, local)) {
                 src_walked(&walk_t0, walked);
                 if (copy_stats_on()) g_wb_draw_miss[o->frame_id != vk_frame_id() ? 0 : 2]++;
                 if (g_perf_times) vk_perf_src(kind, o->frame_id != vk_frame_id() ? PS_OLD : PS_CHANGED);
                 if (rmap && rmap != local) free(rmap);
-                land_reason(WB_DRAW);
+                src_merge_end(&m);
+                held_set_free(&hs);
+                land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = gva, .len = len});
                 return 0;
             }
             match = o;
             count++;
             before |= o->frame_id != vk_frame_id();
         }
+    }
     if (rmap && rmap != local) free(rmap);
+    src_merge_end(&m);
+    held_set_free(&hs);
     src_walked(&walk_t0, walked);
     if (!count) return 0;
     if (before) vk_frame_hold(vk_frame_id() - 1);
@@ -2016,6 +2785,15 @@ static int out_any_meets(u64 gva, u64 len) {
     range_pages(gva, len, &q);
     for (GfxOut* o = g_out; o && !any; o = o->next) any = out_meets(o, gva, len, &q, &rmap, local);
     if (rmap && rmap != local) free(rmap);
+    if (!any && g_held_count) {
+        HeldSet hs;
+        if (!held_meeting(gva, len, &hs))
+            any = 1; /* no memory: conservative, as out_meets without a page map */
+        else {
+            any = hs.n != 0;
+            held_set_free(&hs);
+        }
+    }
     return any;
 }
 /* PERF-36G: a composed capture, and whether it meets a result of a frame already submitted (PERF-36 could have that
@@ -2242,6 +3020,34 @@ static u32 draw_page_index(const DrawPage* p, size_t n, u64 key) {
     }
     return (u32)lo;
 }
+/* SNX_ARCEUS_XFB_HOLD: held results on any of the unique atlas pages, each one time, in seq order (R4) */
+static int held_atlas_pages(const DrawPage* p, size_t unique, HeldSet* s) {
+    held_set_init(s, 0);
+    if (!g_held_count) return 1;
+    int ok = 1;
+    if (g_held_walk_lost) {
+        for (GfxOut* o = g_held; o && ok; o = o->next)
+            for (u64 g = o->addr & ~4095ull, e = o->addr + o->size; g < e && ok; g += 4096) {
+                const u64 key = draw_page_key(g);
+                const u32 at = draw_page_index(p, unique, key);
+                if (at < unique && p[at].key == key) ok = held_set_add(s, o, 0);
+            }
+    } else {
+        for (size_t i = 0; i < unique && ok; i++) {
+            const u64 key = p[i].key & (1ull << 63) ? ~0ull : p[i].key;
+            for (WalkRef* r = *held_bucket(key); r && ok; r = r->next) {
+                if (r->page != key) continue;
+                if (!held_set_add(s, r->o, 0)) ok = 0;
+            }
+        }
+    }
+    if (!ok) {
+        held_set_free(s);
+        return 0;
+    }
+    held_set_sort(s);
+    return 1;
+}
 static int draw_output_page(const DrawPage* p, u8* ptr, VkBuffer buf, u64 off, VmaAllocation mem, int composed) {
     GfxOut* o;
     const u8* page;
@@ -2276,6 +3082,30 @@ static int draw_output_page(const DrawPage* p, u8* ptr, VkBuffer buf, u64 off, V
     if (g_perf_times) vk_perf_made(PR_ATLAS);
     return 1;
 }
+/* Lands each held result over the atlas pages whose original bytes the guest wrote, looking up again after each (R4,
+   R6). A turn that removes no held result cannot change the next lookup, so it stops with fatal. */
+static void atlas_land_held(const DrawPage* p, size_t unique) {
+    while (!g_out_landing && g_held_count) {
+        HeldSet check;
+        if (!held_atlas_pages(p, unique, &check)) fatal("Out of memory composing a draw's atlas");
+        const GfxOut* hit = NULL;
+        u64 lo = 0, hi = 0;
+        for (u32 k = 0; k < check.n && !hit; k++) {
+            const GfxOut* o = check.v[k].o;
+            for (u64 g = o->addr & ~4095ull, e = o->addr + o->size; g < e && !hit; g += 4096) {
+                u64 key = draw_page_key(g), a = g > o->addr ? g : o->addr, b = g + 4096 < e ? g + 4096 : e;
+                u32 at = draw_page_index(p, unique, key);
+                if (at < unique && p[at].key == key && !out_copyable(o, a, b)) hit = o, lo = a, hi = b;
+            }
+        }
+        held_set_free(&check);
+        if (!hit) return;
+        const u64 before = g_held_count;
+        land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = lo, .len = hi - lo});
+        if (g_held_count >= before)
+            fatal("Held result over a draw's atlas stayed: the landing removed no held result");
+    }
+}
 /* An atlas page starts from guest memory, and the pending results over it are copied in on the GPU in the order they
    were recorded, after the shaders that wrote them: an aliased draw doesn't wait for earlier results to land in guest
    memory (one game drew about four a frame, each landing everything with a vk_finish). Its outputs keep guest memory as
@@ -2289,17 +3119,18 @@ static int atlas_fill(const DrawPage* p, size_t unique, u8* ptr, VkBuffer atlas,
     if (g_cs_any)
         for (i = 0; i < unique; i++)
             if (!(p[i].key & (1ull << 63))) vk_compute_mem_need(p[i].gva, 4096);
-    /* first, so a landing comes before memory is read; it frees the list, and leaves nothing to copy (nor o's next
-       to read) */
+    /* First, so a landing comes before memory is read: a landing can free list entries, so the walk stops after one.
+       Held results over the pages are then landed until each one left can be copied (atlas_land_held). */
     for (GfxOut* o = g_out; o && !landed && !g_out_landing; o = landed ? NULL : o->next)
         for (u64 g = o->addr & ~4095ull, e = o->addr + o->size; g < e && !landed; g += 4096) {
             u64 key = draw_page_key(g), lo = g > o->addr ? g : o->addr, hi = g + 4096 < e ? g + 4096 : e;
             u32 at = draw_page_index(p, unique, key);
             if (at < unique && p[at].key == key && !out_copyable(o, lo, hi)) {
-                land_reason(WB_DRAW);
+                land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = lo, .len = hi - lo});
                 landed = 1;
             }
         }
+    atlas_land_held(p, unique);
     for (i = 0; i < unique; i++) {
         const u8* page = p[i].key & (1ull << 63) ? NULL : gmem_ptr_untracked(p[i].gva, 4096);
         if (page)
@@ -2310,11 +3141,16 @@ static int atlas_fill(const DrawPage* p, size_t unique, u8* ptr, VkBuffer atlas,
     memset(&c, 0, sizeof c);
     c.dst = atlas;
     c.site = PK_ATLAS;
-    /* each byte from the newest result over it, as gfx_overlay takes them */
+    /* each byte from the newest ordinary or held result over it, as gfx_overlay takes them */
     Covered cov;
+    HeldSet held;
+    held_set_init(&held, 0);
     GfxOut *nlocal[64], **newest = NULL;
     u32 n = 0;
-    if (!g_out_landing && !(newest = out_newest_first(nlocal, 64, &n))) fatal("Out of memory composing a draw's atlas");
+    if (!g_out_landing) {
+        if (g_held_count && !held_atlas_pages(p, unique, &held)) fatal("Out of memory composing a draw's atlas");
+        if (!(newest = out_newest_first(nlocal, 64, &n, &held))) fatal("Out of memory composing a draw's atlas");
+    }
     cover_init(&cov, (u64)unique * 4096);
     for (u32 k = 0; k < n && !cover_full(&cov); k++) {
         const GfxOut* o = newest[k];
@@ -2333,6 +3169,7 @@ static int atlas_fill(const DrawPage* p, size_t unique, u8* ptr, VkBuffer atlas,
     copy_end(&c);
     cover_free(&cov);
     if (newest && newest != nlocal) free(newest);
+    held_set_free(&held);
     return composed;
 }
 

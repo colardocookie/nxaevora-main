@@ -9,6 +9,7 @@
    and go read every owner's bytes. Skips (77) where the host has no traps */
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
+#include "nx/gpu/gpu.h"
 #include "nx/runtime/platform/plat.h"
 #include <errno.h>
 #include <pthread.h>
@@ -63,7 +64,7 @@ void crash_report(void* host_pc, void* fault, int sig) {
     (void)sig;
 }
 /* the renderer's side of host memory changes: nothing to land here */
-void (*g_gpu_mapping_begin)(u64, u64, int);
+void (*g_gpu_mapping_begin)(const GpuMapChange*);
 void (*g_gpu_mapping_end)(void);
 void gpu_mem_changed(u64 a, u64 size) {
     (void)a;

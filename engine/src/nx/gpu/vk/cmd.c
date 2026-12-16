@@ -325,6 +325,7 @@ static void frame_recycle(Frame* f) {
         f->last = 0;
         f->hold = 0;
     }
+    vk_buf_xfb_drop();
     vk_gpuprof_frame_done((u32)(f - g_fr)); /* its timestamps, read before the slot records again */
     vk_temporal_gputime_poll();
     vk_temporal_upscaler_poll(); /* it only notes: nothing may be queued from a recycle */
@@ -478,6 +479,15 @@ static u8* stage_alloc(u64 size, u64 align, VkBuffer* buf, u64* off, VmaAllocati
 u8* vk_stage_output(u64 size, u64 align, VkBuffer* buf, u64* off, VmaAllocation* mem)
 {
 	return stage_alloc(size, align, buf, off, mem, 1);
+}
+VkMemoryPropertyFlags vk_mem_flags(VmaAllocation mem)
+{
+	if (!mem) return 0;
+	VmaAllocationInfo ai;
+	const VkPhysicalDeviceMemoryProperties* mp;
+	vmaGetAllocationInfo(g_vk.vma, mem, &ai);
+	vmaGetMemoryProperties(g_vk.vma, &mp);
+	return mp->memoryTypes[ai.memoryType].propertyFlags;
 }
 
 u8* vk_stage(u64 size, u64 align, VkBuffer* buf, u64* off)

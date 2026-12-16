@@ -19,7 +19,7 @@
 
 u8* g_mem;
 u64 g_as_size = AS_MAX; /* the reservation's size, mem.c's, which this test does not link */
-void (*g_gpu_mapping_begin)(u64, u64, int);
+void (*g_gpu_mapping_begin)(const GpuMapChange*);
 void (*g_gpu_mapping_end)(void);
 static unsigned test_checks, test_kobjs;
 static u32 test_next_handle = 0x100;
