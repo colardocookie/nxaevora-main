@@ -5,6 +5,10 @@
    acquires and releases it. A block and its thumbnails are immutable once published. */
 #ifndef SNX_STATE_SLOTS_H
 #define SNX_STATE_SLOTS_H
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
 #include "nx/runtime/state.h" /* STATE_SLOTS_MAX, STATE_SLOT_WHEN, STATE_SLOT_WHY, STATE_THUMB_W, STATE_THUMB_H */
 
 /* a slot as a holder reads it: the state file's fields, and a thumbnail that the block owns */
@@ -27,6 +31,22 @@ typedef struct {
 /* whether state_poll reads the slot files this pass: a new setting (refresh), or the list is stale and the Game page
    drew it since the last read */
 static inline int slots_should_read(int wanted, int stale, int refresh) { return refresh || (wanted && stale); }
+
+/* the date and the play time of a slot as one line: "Dec 16, 13:02 \xC2\xB7 4:12:08 played". A month outside 0 to 11
+   gives "???"; NULL or a size of 0 writes nothing */
+static inline void state_slot_when_text(char* out, size_t size, const struct tm* tm, uint64_t guest_seconds) {
+    static const char* const kMonths[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    if (!out || size == 0) return;
+    if (!tm || tm->tm_mon < 0 || tm->tm_mon > 11) {
+        snprintf(out, size, "???");
+        return;
+    }
+    snprintf(out, size, "%s %d, %02d:%02d " "\xC2\xB7" " %llu:%02u:%02u played",
+             kMonths[tm->tm_mon], tm->tm_mday, tm->tm_hour, tm->tm_min,
+             (unsigned long long)(guest_seconds / 3600u),
+             (unsigned)(guest_seconds / 60u % 60u), (unsigned)(guest_seconds % 60u));
+}
 
 #ifdef __cplusplus
 extern "C" {

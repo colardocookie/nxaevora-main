@@ -53,9 +53,10 @@ void EngineMenuGameSlotName(int slot, char* out, size_t size);
 int EngineMenuGameSlotActions(int slot, const StateSlot* copy, bool load_supported);
 // Whether a slot's row shows a picture: true only for a used slot with a thumbnail.
 bool EngineMenuGameSlotHasPicture(const StateSlot* slot);
-// "Load Slot N?" and "Delete Slot N?", with the auto slot's name.
+// "Load Slot N?", "Delete Slot N?" and "Overwrite Slot N?", with the auto slot's name.
 void EngineMenuGameLoadTitle(int slot, char* out, size_t size);
 void EngineMenuGameDeleteTitle(int slot, char* out, size_t size);
+void EngineMenuGameOverwriteTitle(int slot, char* out, size_t size);
 // The load dialog's body. The auto backup sentence comes only when auto_backup is set and the slot is not the auto
 // slot, because a load of the auto slot keeps it.
 void EngineMenuGameLoadBody(int slot, int auto_backup, char* out, size_t size);
@@ -70,6 +71,10 @@ menu::MenuRowKind EngineMenuGameSlotKind(int slot, const StateSlot* copy);
 #endif
 // The slot's value text: "Empty" for an empty slot, "Cannot be loaded" when why is not empty, else when.
 void EngineMenuGameSlotValue(int slot, const StateSlot* copy, char* out, size_t size);
+// The row icon of a slot: an image when used, else add, or image_not_supported for slot 0.
+uint32_t EngineMenuGameSlotIcon(int slot, const StateSlot* copy);
+// True when Save on the copy replaces a used slot and needs the overwrite dialog.
+bool EngineMenuGameSaveNeedsConfirm(const StateSlot* copy);
 
 #if defined(__cplusplus) && !defined(ENGINE_MENU_PURE_TEST)
 #include "nx/gpu/vk/menu_list.h"

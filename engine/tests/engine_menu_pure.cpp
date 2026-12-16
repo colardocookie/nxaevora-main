@@ -425,6 +425,63 @@ void CheckGameSlotRows() {
     Check(std::strcmp(value, "Cannot be loaded") == 0, "a slot with why shows Cannot be loaded");
 }
 
+// The save state slot's date and play time text (src/nx/runtime/state_slots.h), the slot icons and the overwrite
+// dialog's rules (src/nx/gpu/vk/engine_menu_game.cpp).
+void CheckSlotWhenText() {
+    struct tm when{};
+    when.tm_year = 2026 - 1900;
+    when.tm_mon = 11;
+    when.tm_mday = 16;
+    when.tm_hour = 13;
+    when.tm_min = 2;
+    char out[STATE_SLOT_WHEN];
+    state_slot_when_text(out, sizeof out, &when, 15128ull);
+    Check(std::strcmp(out, "Dec 16, 13:02 \xC2\xB7 4:12:08 played") == 0,
+          "a save state's date and play time");
+    state_slot_when_text(out, sizeof out, &when, 43200ull);
+    Check(std::strcmp(out, "Dec 16, 13:02 \xC2\xB7 12:00:00 played") == 0,
+          "a save state's date and 12 hours");
+    Check(std::strlen(out) + 1 <= STATE_SLOT_WHEN, "the 12 hour text fits STATE_SLOT_WHEN bytes");
+    state_slot_when_text(out, sizeof out, &when, 360000ull);
+    Check(std::strcmp(out, "Dec 16, 13:02 \xC2\xB7 100:00:00 played") == 0,
+          "a play time of 100 hours");
+    when.tm_mon = 0;
+    when.tm_mday = 5;
+    when.tm_hour = 9;
+    when.tm_min = 7;
+    state_slot_when_text(out, sizeof out, &when, 59ull);
+    Check(std::strcmp(out, "Jan 5, 09:07 \xC2\xB7 0:00:59 played") == 0,
+          "January 5 with a play time of 59 seconds");
+    when.tm_mon = 12;
+    state_slot_when_text(out, sizeof out, &when, 0ull);
+    Check(std::strcmp(out, "???") == 0, "month 12 gives ???");
+    when.tm_mon = 11;
+    char small[9];
+    std::memset(small, 'x', sizeof small);
+    state_slot_when_text(small, 8, &when, 15128ull);
+    Check(small[7] == '\0' && small[8] == 'x', "a small buffer ends with NUL and is not overrun");
+}
+
+void CheckSlotIconsAndOverwrite() {
+    StateSlot empty{};
+    Check(EngineMenuGameSlotIcon(0, &empty) == 0xF116u, "slot 0 empty has image_not_supported");
+    Check(EngineMenuGameSlotIcon(0, nullptr) == 0xF116u, "slot 0 with no copy has image_not_supported");
+    Check(EngineMenuGameSlotIcon(1, &empty) == 0xE145u, "slot 1 empty has add");
+    Check(EngineMenuGameSlotIcon(1, nullptr) == 0xE145u, "slot 1 with no copy has add");
+    StateSlot used{};
+    used.used = 1;
+    Check(EngineMenuGameSlotIcon(0, &used) == 0xE3F4u, "slot 0 used has image");
+    Check(EngineMenuGameSlotIcon(1, &used) == 0xE3F4u, "slot 1 used has image");
+    Check(!EngineMenuGameSaveNeedsConfirm(nullptr), "no copy does not need a save confirm");
+    Check(!EngineMenuGameSaveNeedsConfirm(&empty), "an empty slot does not need a save confirm");
+    Check(EngineMenuGameSaveNeedsConfirm(&used), "a used slot needs a save confirm");
+    std::snprintf(used.why, sizeof used.why, "%s", "It can't load: another update.");
+    Check(EngineMenuGameSaveNeedsConfirm(&used), "a used slot with why needs a save confirm");
+    char title[40];
+    EngineMenuGameOverwriteTitle(1, title, sizeof title);
+    Check(std::strcmp(title, "Overwrite Slot 1?") == 0, "the overwrite dialog's title");
+}
+
 // The On-screen controls page's "All" row (src/nx/gpu/vk/engine_menu_controls.cpp): the 17 controls of settings.txt's
 // list controls, in vpad.h's VPAD_CONTROLS order. The values come from that list, not from the code under test.
 void CheckOnScreenControls() {
@@ -658,6 +715,8 @@ int main() {
     CheckGamePage();
     CheckSaveStates();
     CheckGameSlotRows();
+    CheckSlotWhenText();
+    CheckSlotIconsAndOverwrite();
     CheckOnScreenControls();
     CheckControllersPage();
     CheckAboutBuildInfo();

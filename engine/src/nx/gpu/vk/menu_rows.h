@@ -34,6 +34,16 @@ inline constexpr float kMenuChipPad = 12.0f;
 inline constexpr float kMenuPopupW = 220.0f;
 inline constexpr float kMenuPopupGap = 4.0f;
 inline constexpr float kMenuRightShare = 0.6f;
+// The slot row: its box, thumbnail, gap and two text lines.
+inline constexpr float kMenuSlotThumbW = 80.0f;
+inline constexpr float kMenuSlotThumbH = 45.0f;
+inline constexpr float kMenuSlotThumbInset = 8.0f;
+inline constexpr float kMenuSlotThumbCorner = 8.0f;
+inline constexpr float kMenuSlotTextGap = 12.0f;
+inline constexpr float kMenuSlotLabelH = 24.0f;
+inline constexpr float kMenuSlotValueH = 20.0f;
+inline constexpr float kMenuRowMinHeight = 52.0f;
+inline constexpr float kMenuSlotRowMinHeight = 61.0f;
 
 enum class MenuRowKind {
     kSwitch,
@@ -85,6 +95,7 @@ struct MenuRow {
     const ImguiSettingRow* setting = nullptr;
     int arg = 0;
     unsigned possible = 0;
+    uint32_t icon = 0;
 };
 
 // A stable 32-bit FNV-1a hash of key; NULL or "" gives 0, and 0 becomes 1.
@@ -158,7 +169,11 @@ struct MenuRowParts {
     MenuRect value;
     MenuRect control;
     MenuRect icon;
+    MenuRect thumb;
 };
+
+// The least height of a row of kind: 61 for the slot kinds, else 52.
+float MenuRowMinHeight(MenuRowKind kind);
 
 // Returns the parts of a row in pixels. A part without a place is empty at the
 // right inner edge and the middle of the row. value_w is the measured value

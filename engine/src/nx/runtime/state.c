@@ -1519,8 +1519,7 @@ static void slot_when(char* out, size_t size, const SnxStateHeader* h) {
 #else
     localtime_r(&t, &tm);
 #endif
-    snprintf(out, size, "%04d-%02d-%02d %02d:%02d  %llu:%02u:%02u", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-             tm.tm_hour, tm.tm_min, (unsigned long long)(s / 3600), (unsigned)(s / 60 % 60), (unsigned)(s % 60));
+    state_slot_when_text(out, size, &tm, s);
 }
 #define SLOTS_LOG_LIMIT 8u /* a failed slot list read is tried again at each state_poll pass while the page shows */
 /* the slots the Game page lists, read from their files' headers and thumbnails into a new block, off ui_lock */
@@ -1561,7 +1560,7 @@ void state_slots_refresh(void) { __atomic_store_n(&g_refresh, 1, __ATOMIC_RELEAS
 void state_slots_want(void) { __atomic_store_n(&g_slots_want, 1, __ATOMIC_RELEASE); }
 void state_ask(int op, int slot) { state_request(op, slot); }
 void state_slot_next(void) {
-    char name[16], path[sizeof g_exedir + sizeof g_exename + 64], why[256], when[32];
+    char name[16], path[sizeof g_exedir + sizeof g_exename + 64], why[256], when[STATE_SLOT_WHEN];
     SnxStateHeader h;
     g_slot = g_slot % g_settings.save_state_slots + 1;
     slot_name(name, sizeof name, g_slot);

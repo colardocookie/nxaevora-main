@@ -18,7 +18,6 @@ namespace menu {
 namespace {
 
 // Sizes in units at the current menu scale.
-constexpr float kRowMinHeight = 52.0f;
 constexpr float kRowTextPadY = 14.0f;
 constexpr float kRowGap = 2.0f;
 constexpr float kGroupGap = 24.0f;
@@ -59,6 +58,11 @@ ImRect ToRect(const MenuRect& rect) {
 
 MenuRect ToMenuRect(const ImRect& rect) {
     return {rect.Min.x, rect.Min.y, rect.Max.x, rect.Max.y};
+}
+
+bool IsSlotKind(MenuRowKind kind) {
+    return kind == MenuRowKind::kSlotUsed || kind == MenuRowKind::kSlotEmpty ||
+           kind == MenuRowKind::kSlotAuto;
 }
 
 ImGuiID RowItemId(ImGuiWindow* window, const MenuRow& row, int index) {
@@ -215,7 +219,7 @@ RowGeometry LayoutRow(const MenuRow& row, float x0, float y0, float width, float
                       const md3::Theme& theme) {
     RowGeometry geometry{};
     const float value_w = row.value != nullptr ? md3::TextSize(row.value, theme.body_large).x : 0.0f;
-    const float min_height = kRowMinHeight * scale;
+    const float min_height = MenuRowMinHeight(row.kind) * scale;
     const MenuRect provisional{x0, y0, x0 + width, y0 + min_height};
     const MenuRowParts first = MenuRowLayout(row.kind, provisional, value_w, row.restart, scale);
     const float wrap = std::max(0.0f, first.label.x1 - first.label.x0);
@@ -223,7 +227,9 @@ RowGeometry LayoutRow(const MenuRow& row, float x0, float y0, float width, float
     float label_height = 0.0f;
     if (font != nullptr && row.label != nullptr && wrap > 0.0f)
         label_height = font->CalcTextSizeA(theme.body_large, FLT_MAX, wrap, row.label).y;
-    const float height = std::max(min_height, label_height + 2.0f * kRowTextPadY * scale);
+    const float height = IsSlotKind(row.kind)
+                             ? min_height
+                             : std::max(min_height, label_height + 2.0f * kRowTextPadY * scale);
     const MenuRect row_rect{x0, y0, x0 + width, y0 + height};
     geometry.box = ImRect(ImVec2(x0, y0), ImVec2(x0 + width, y0 + height));
     geometry.parts = MenuRowLayout(row.kind, row_rect, value_w, row.restart, scale);
@@ -237,23 +243,39 @@ void DrawRowLabel(const RowView& view, ImU32 color_role, float alpha_mul) {
     const md3::Theme& theme = *view.theme;
     ImFont* font = ImGui::GetFont();
     if (font == nullptr) return;
+    const bool slot = IsSlotKind(view.row->kind);
     const ImRect label_box = ToRect(view.parts.label);
     const float wrap = label_box.GetWidth();
     if (!(wrap > 0.0f)) return;
-    const float height = view.label_height > 0.0f ? view.label_height : theme.body_large;
-    const ImVec2 pos(label_box.Min.x, view.box.Min.y + (view.box.GetHeight() - height) * 0.5f);
+    const float height = slot ? theme.body_large
+                              : (view.label_height > 0.0f ? view.label_height : theme.body_large);
+    const float box_y = slot ? label_box.Min.y : view.box.Min.y;
+    const float box_h = slot ? label_box.GetHeight() : view.box.GetHeight();
+    const ImVec2 pos(label_box.Min.x, box_y + (box_h - height) * 0.5f);
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    if (draw != nullptr)
-        draw->AddText(font, theme.body_large, pos, md3::FadeColor(color_role, alpha_mul), view.row->label,
-                      nullptr, wrap);
+    if (draw != nullptr) {
+        if (slot) {
+            ImVec4 fade = ImGui::ColorConvertU32ToFloat4(color_role);
+            fade.w *= alpha_mul;
+            ImGui::PushStyleColor(ImGuiCol_Text, fade);
+            md3::PushFontSize(md3::kBodyLargePx);
+            ImGui::RenderTextEllipsis(draw, pos, ImVec2(label_box.Max.x, pos.y + height),
+                                      label_box.Max.x, view.row->label, nullptr, nullptr);
+            ImGui::PopFont();
+            ImGui::PopStyleColor();
+        } else {
+            draw->AddText(font, theme.body_large, pos, md3::FadeColor(color_role, alpha_mul),
+                          view.row->label, nullptr, wrap);
+        }
+    }
     if (!view.row->restart) return;
     const ImVec2 text_size = md3::TextSize(view.row->label, theme.body_large);
     const float text_w = std::min(text_size.x, wrap);
     const float mark = kMenuMarkSize * view.scale;
-    const ImRect mark_box(ImVec2(pos.x + text_w + kMenuInnerGap * view.scale,
-                                 view.box.Min.y + (view.box.GetHeight() - mark) * 0.5f),
-                          ImVec2(pos.x + text_w + kMenuInnerGap * view.scale + mark,
-                                 view.box.Min.y + (view.box.GetHeight() + mark) * 0.5f));
+    const float mid_y = slot ? 0.5f * (label_box.Min.y + label_box.Max.y)
+                             : view.box.Min.y + 0.5f * view.box.GetHeight();
+    const ImRect mark_box(ImVec2(pos.x + text_w + kMenuInnerGap * view.scale, mid_y - 0.5f * mark),
+                          ImVec2(pos.x + text_w + kMenuInnerGap * view.scale + mark, mid_y + 0.5f * mark));
     md3::DrawIcon(md3::icon::kRestart, mark_box, mark, color_role, alpha_mul);
 }
 
@@ -344,10 +366,55 @@ void DrawTextRow(const RowView& view, ImU32 color_role, float alpha_mul) {
 
 void DrawActionRow(const RowView& view, ImU32 color_role, float alpha_mul) {
     DrawValueText(ToRect(view.parts.value), view.row->value, color_role, alpha_mul, false);
+    if (view.row->icon == 0) return;
+    const ImRect icon_box = ToRect(view.parts.icon);
+    const float size = std::min(icon_box.GetWidth(), icon_box.GetHeight());
+    if (size > 0.0f) md3::DrawIcon(view.row->icon, icon_box, size, color_role, alpha_mul);
+}
+
+void DrawSlotValue(const RowView& view, ImU32 color_role, float alpha_mul) {
+    if (view.theme == nullptr || view.row == nullptr) return;
+    const char* text = view.row->value;
+    if (text == nullptr || text[0] == '\0') return;
+    const md3::Theme& theme = *view.theme;
+    const ImRect rect = ToRect(view.parts.value);
+    if (!(rect.GetWidth() > 0.0f)) return;
+    const ImU32 color =
+        view.selected ? color_role : md3::ToImU32(theme.scheme.on_surface_variant);
+    const ImVec2 text_size = md3::TextSize(text, theme.body_medium);
+    const float y = rect.Min.y + (rect.GetHeight() - text_size.y) * 0.5f;
+    if (text_size.x <= rect.GetWidth()) {
+        md3::DrawTextAt(text, ImVec2(rect.Min.x, y), theme.body_medium, color, alpha_mul);
+        return;
+    }
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    if (draw == nullptr) return;
+    ImVec4 fade = ImGui::ColorConvertU32ToFloat4(color);
+    fade.w *= alpha_mul;
+    ImGui::PushStyleColor(ImGuiCol_Text, fade);
+    md3::PushFontSize(md3::kBodyMediumPx);
+    ImGui::RenderTextEllipsis(draw, ImVec2(rect.Min.x, y), ImVec2(rect.Max.x, y + text_size.y),
+                              rect.Max.x, text, nullptr, nullptr);
+    ImGui::PopFont();
+    ImGui::PopStyleColor();
 }
 
 void DrawSlotRow(const RowView& view, ImU32 color_role, float alpha_mul) {
-    DrawValueText(ToRect(view.parts.value), view.row->value, color_role, alpha_mul, false);
+    if (view.theme == nullptr || view.row == nullptr) return;
+    const md3::Theme& theme = *view.theme;
+    const ImRect box = ToRect(view.parts.thumb);
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    if (draw != nullptr && box.GetWidth() > 0.0f && box.GetHeight() > 0.0f) {
+        draw->AddRectFilled(box.Min, box.Max,
+                            md3::FadeColor(md3::ToImU32(theme.scheme.surface_container_highest),
+                                           alpha_mul),
+                            kMenuSlotThumbCorner * view.scale);
+    }
+    if (view.row->icon != 0 && box.GetWidth() > 0.0f && box.GetHeight() > 0.0f) {
+        md3::DrawIcon(view.row->icon, box, kMenuIconSize * view.scale,
+                      md3::ToImU32(theme.scheme.on_surface_variant), alpha_mul);
+    }
+    DrawSlotValue(view, color_role, alpha_mul);
 }
 
 void DrawBindingRow(const RowView& view, ImU32 color_role, float alpha_mul) {

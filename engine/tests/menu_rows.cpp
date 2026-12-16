@@ -55,7 +55,7 @@ bool IdCases() {
     if (!Check(row.key == nullptr && row.group == nullptr && row.label == nullptr &&
                    row.kind == menu::MenuRowKind::kValue && row.enabled && !row.restart &&
                    row.value == nullptr && row.setting == nullptr && row.arg == 0 &&
-                   row.possible == 0,
+                   row.possible == 0 && row.icon == 0,
                "MenuRow defaults")) {
         return false;
     }
@@ -465,6 +465,7 @@ struct RowCase {
     menu::MenuRect value;
     menu::MenuRect control;
     menu::MenuRect icon;
+    menu::MenuRect thumb;
 };
 
 const RowCase kRowCases[] = {
@@ -474,6 +475,7 @@ const RowCase kRowCases[] = {
      {272.0f, 100.0f, 780.0f, 152.0f},
      {844.0f, 126.0f, 844.0f, 126.0f},
      {792.0f, 110.0f, 844.0f, 142.0f},
+     {844.0f, 126.0f, 844.0f, 126.0f},
      {844.0f, 126.0f, 844.0f, 126.0f}},
     {"dropdown",
      menu::MenuRowKind::kDropdown,
@@ -481,13 +483,15 @@ const RowCase kRowCases[] = {
      {272.0f, 100.0f, 704.0f, 152.0f},
      {716.0f, 100.0f, 816.0f, 152.0f},
      {844.0f, 126.0f, 844.0f, 126.0f},
-     {820.0f, 114.0f, 844.0f, 138.0f}},
+     {820.0f, 114.0f, 844.0f, 138.0f},
+     {844.0f, 126.0f, 844.0f, 126.0f}},
     {"slider",
      menu::MenuRowKind::kSlider,
      30.0f,
      {272.0f, 100.0f, 572.0f, 152.0f},
      {796.0f, 100.0f, 844.0f, 152.0f},
      {584.0f, 118.0f, 784.0f, 134.0f},
+     {844.0f, 126.0f, 844.0f, 126.0f},
      {844.0f, 126.0f, 844.0f, 126.0f}},
     {"number",
      menu::MenuRowKind::kNumber,
@@ -495,27 +499,31 @@ const RowCase kRowCases[] = {
      {272.0f, 100.0f, 592.0f, 152.0f},
      {722.0f, 100.0f, 822.0f, 152.0f},
      {604.0f, 100.0f, 844.0f, 152.0f},
-     {826.0f, 117.0f, 844.0f, 135.0f}},
+     {826.0f, 117.0f, 844.0f, 135.0f},
+     {844.0f, 126.0f, 844.0f, 126.0f}},
     {"text",
      menu::MenuRowKind::kText,
      100.0f,
      {272.0f, 100.0f, 592.0f, 152.0f},
      {722.0f, 100.0f, 822.0f, 152.0f},
      {604.0f, 100.0f, 844.0f, 152.0f},
-     {826.0f, 117.0f, 844.0f, 135.0f}},
+     {826.0f, 117.0f, 844.0f, 135.0f},
+     {844.0f, 126.0f, 844.0f, 126.0f}},
     {"action",
      menu::MenuRowKind::kAction,
      0.0f,
      {272.0f, 100.0f, 808.0f, 152.0f},
      {844.0f, 126.0f, 844.0f, 126.0f},
      {844.0f, 126.0f, 844.0f, 126.0f},
-     {820.0f, 114.0f, 844.0f, 138.0f}},
+     {820.0f, 114.0f, 844.0f, 138.0f},
+     {844.0f, 126.0f, 844.0f, 126.0f}},
     {"key binding",
      menu::MenuRowKind::kKeyBinding,
      40.0f,
      {272.0f, 100.0f, 768.0f, 152.0f},
      {792.0f, 100.0f, 832.0f, 152.0f},
      {780.0f, 110.0f, 844.0f, 142.0f},
+     {844.0f, 126.0f, 844.0f, 126.0f},
      {844.0f, 126.0f, 844.0f, 126.0f}},
     {"pad binding",
      menu::MenuRowKind::kPadBinding,
@@ -523,6 +531,7 @@ const RowCase kRowCases[] = {
      {272.0f, 100.0f, 768.0f, 152.0f},
      {792.0f, 100.0f, 832.0f, 152.0f},
      {780.0f, 110.0f, 844.0f, 142.0f},
+     {844.0f, 126.0f, 844.0f, 126.0f},
      {844.0f, 126.0f, 844.0f, 126.0f}},
     {"value",
      menu::MenuRowKind::kValue,
@@ -530,28 +539,32 @@ const RowCase kRowCases[] = {
      {272.0f, 100.0f, 732.0f, 152.0f},
      {744.0f, 100.0f, 844.0f, 152.0f},
      {844.0f, 126.0f, 844.0f, 126.0f},
+     {844.0f, 126.0f, 844.0f, 126.0f},
      {844.0f, 126.0f, 844.0f, 126.0f}},
     {"slot used",
      menu::MenuRowKind::kSlotUsed,
      100.0f,
-     {272.0f, 100.0f, 732.0f, 152.0f},
-     {744.0f, 100.0f, 844.0f, 152.0f},
+     {356.0f, 104.0f, 844.0f, 128.0f},
+     {356.0f, 128.0f, 844.0f, 148.0f},
      {844.0f, 126.0f, 844.0f, 126.0f},
-     {844.0f, 126.0f, 844.0f, 126.0f}},
+     {844.0f, 126.0f, 844.0f, 126.0f},
+     {264.0f, 103.5f, 344.0f, 148.5f}},
     {"slot empty",
      menu::MenuRowKind::kSlotEmpty,
      100.0f,
-     {272.0f, 100.0f, 732.0f, 152.0f},
-     {744.0f, 100.0f, 844.0f, 152.0f},
+     {356.0f, 104.0f, 844.0f, 128.0f},
+     {356.0f, 128.0f, 844.0f, 148.0f},
      {844.0f, 126.0f, 844.0f, 126.0f},
-     {844.0f, 126.0f, 844.0f, 126.0f}},
+     {844.0f, 126.0f, 844.0f, 126.0f},
+     {264.0f, 103.5f, 344.0f, 148.5f}},
     {"slot auto",
      menu::MenuRowKind::kSlotAuto,
      100.0f,
-     {272.0f, 100.0f, 732.0f, 152.0f},
-     {744.0f, 100.0f, 844.0f, 152.0f},
+     {356.0f, 104.0f, 844.0f, 128.0f},
+     {356.0f, 128.0f, 844.0f, 148.0f},
      {844.0f, 126.0f, 844.0f, 126.0f},
-     {844.0f, 126.0f, 844.0f, 126.0f}},
+     {844.0f, 126.0f, 844.0f, 126.0f},
+     {264.0f, 103.5f, 344.0f, 148.5f}},
 };
 
 bool CheckParts(const char* name, const menu::MenuRowParts& got, const RowCase& expect) {
@@ -568,6 +581,10 @@ bool CheckParts(const char* name, const menu::MenuRowParts& got, const RowCase& 
         return false;
     }
     if (!RectIs(name, got.icon, expect.icon.x0, expect.icon.y0, expect.icon.x1, expect.icon.y1)) {
+        return false;
+    }
+    if (!RectIs(name, got.thumb, expect.thumb.x0, expect.thumb.y0, expect.thumb.x1,
+                expect.thumb.y1)) {
         return false;
     }
     return true;
@@ -616,6 +633,81 @@ bool RowPartsCases() {
     return true;
 }
 
+bool MinHeightCases() {
+    struct KindHeight {
+        menu::MenuRowKind kind;
+        float height;
+    };
+    const KindHeight cases[] = {
+        {menu::MenuRowKind::kSwitch, 52.0f},    {menu::MenuRowKind::kDropdown, 52.0f},
+        {menu::MenuRowKind::kSlider, 52.0f},    {menu::MenuRowKind::kNumber, 52.0f},
+        {menu::MenuRowKind::kText, 52.0f},      {menu::MenuRowKind::kAction, 52.0f},
+        {menu::MenuRowKind::kSlotUsed, 61.0f},  {menu::MenuRowKind::kSlotEmpty, 61.0f},
+        {menu::MenuRowKind::kSlotAuto, 61.0f},  {menu::MenuRowKind::kKeyBinding, 52.0f},
+        {menu::MenuRowKind::kPadBinding, 52.0f}, {menu::MenuRowKind::kValue, 52.0f},
+    };
+    for (const KindHeight& c : cases) {
+        if (!Near("row min height", menu::MenuRowMinHeight(c.kind), c.height)) return false;
+    }
+    return true;
+}
+
+bool SlotLayoutCases() {
+    const menu::MenuRowKind kinds[] = {menu::MenuRowKind::kSlotUsed, menu::MenuRowKind::kSlotEmpty,
+                                       menu::MenuRowKind::kSlotAuto};
+    const menu::MenuRect row{0.0f, 0.0f, 604.0f, 61.0f};
+    const float widths[] = {0.0f, 400.0f};
+    for (menu::MenuRowKind kind : kinds) {
+        for (float value_w : widths) {
+            const menu::MenuRowParts got = menu::MenuRowLayout(kind, row, value_w, false, 1.0f);
+            if (!RectIs("slot thumb", got.thumb, 8.0f, 8.0f, 88.0f, 53.0f)) return false;
+            if (!RectIs("slot label", got.label, 100.0f, 8.5f, 588.0f, 32.5f)) return false;
+            if (!RectIs("slot value", got.value, 100.0f, 32.5f, 588.0f, 52.5f)) return false;
+        }
+        const menu::MenuRect scaled_row{0.0f, 0.0f, 906.0f, 91.5f};
+        const menu::MenuRowParts scaled =
+            menu::MenuRowLayout(kind, scaled_row, 0.0f, false, 1.5f);
+        if (!RectIs("scaled slot thumb", scaled.thumb, 12.0f, 12.0f, 132.0f, 79.5f)) {
+            return false;
+        }
+        if (!RectIs("scaled slot label", scaled.label, 150.0f, 12.75f, 882.0f, 48.75f)) {
+            return false;
+        }
+        if (!RectIs("scaled slot value", scaled.value, 150.0f, 48.75f, 882.0f, 78.75f)) {
+            return false;
+        }
+        const menu::MenuRowParts plain = menu::MenuRowLayout(kind, row, 0.0f, false, 1.0f);
+        const menu::MenuRowParts restart = menu::MenuRowLayout(kind, row, 0.0f, true, 1.0f);
+        const menu::MenuRowParts value_plain =
+            menu::MenuRowLayout(menu::MenuRowKind::kValue, row, 0.0f, false, 1.0f);
+        const menu::MenuRowParts value_restart =
+            menu::MenuRowLayout(menu::MenuRowKind::kValue, row, 0.0f, true, 1.0f);
+        if (!Near("slot restart label change", plain.label.x1 - restart.label.x1,
+                  value_plain.label.x1 - value_restart.label.x1)) {
+            return false;
+        }
+        if (!RectIs("slot restart label", restart.label, 100.0f, 8.5f, 558.0f, 32.5f)) {
+            return false;
+        }
+        if (!RectIs("slot restart value", restart.value, plain.value.x0, plain.value.y0,
+                    plain.value.x1, plain.value.y1)) {
+            return false;
+        }
+    }
+    const menu::MenuRect narrow{0.0f, 0.0f, 60.0f, 61.0f};
+    for (menu::MenuRowKind kind : kinds) {
+        const menu::MenuRowParts got = menu::MenuRowLayout(kind, narrow, 0.0f, false, 1.0f);
+        const menu::MenuRect parts[] = {got.label, got.value, got.control, got.icon, got.thumb};
+        for (const menu::MenuRect& part : parts) {
+            if (!Check(part.x1 <= 44.0f, "narrow slot part ends at the right inner edge")) {
+                return false;
+            }
+            if (!Check(part.x1 >= part.x0, "narrow slot part has no negative size")) return false;
+        }
+    }
+    return true;
+}
+
 bool ValueWidthCases() {
     const menu::MenuRect row{256.3f, 100.0f, 1000.0f, 152.0f};
     const menu::MenuRowKind kinds[] = {menu::MenuRowKind::kDropdown, menu::MenuRowKind::kValue};
@@ -647,6 +739,8 @@ bool ScaleCases() {
                           test.control.y1 * 1.5f};
         scaled.icon = {test.icon.x0 * 1.5f, test.icon.y0 * 1.5f, test.icon.x1 * 1.5f,
                        test.icon.y1 * 1.5f};
+        scaled.thumb = {test.thumb.x0 * 1.5f, test.thumb.y0 * 1.5f, test.thumb.x1 * 1.5f,
+                        test.thumb.y1 * 1.5f};
         if (!CheckParts("scale 1.5", got, scaled)) return false;
 
         const float bad_scales[] = {0.0f, -1.0f, std::nanf(""),
@@ -681,6 +775,7 @@ bool NarrowCases() {
             if (!PartFits(got.value, row)) return false;
             if (!PartFits(got.control, row)) return false;
             if (!PartFits(got.icon, row)) return false;
+            if (!PartFits(got.thumb, row)) return false;
         }
     }
     return true;
@@ -1094,7 +1189,9 @@ int main() {
     if (!IdCases()) return 1;
     if (!SelectionCases()) return 1;
     if (!ActionCases()) return 1;
+    if (!MinHeightCases()) return 1;
     if (!RowPartsCases()) return 1;
+    if (!SlotLayoutCases()) return 1;
     if (!ValueWidthCases()) return 1;
     if (!ScaleCases()) return 1;
     if (!NarrowCases()) return 1;

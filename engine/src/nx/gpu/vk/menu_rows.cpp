@@ -165,8 +165,30 @@ void LayoutValue(MenuRowParts& parts, const MenuRect& row, const LayoutMetrics& 
     parts.value = FullAtRight(row, m.right, value_width, m.left);
 }
 
+bool IsSlotKind(MenuRowKind kind) {
+    return kind == MenuRowKind::kSlotUsed || kind == MenuRowKind::kSlotEmpty ||
+           kind == MenuRowKind::kSlotAuto;
+}
+
+void LayoutSlot(MenuRowParts& parts, const MenuRect& row, const LayoutMetrics& m, float s,
+                bool restart) {
+    const float thumb_x0 = std::min(row.x0 + kMenuSlotThumbInset * s, m.right);
+    const float thumb_x1 = std::min(thumb_x0 + kMenuSlotThumbW * s, m.right);
+    const float thumb_y0 = m.mid_y - 0.5f * kMenuSlotThumbH * s;
+    const float thumb_y1 = thumb_y0 + kMenuSlotThumbH * s;
+    parts.thumb = NormalizeRect(thumb_x0, thumb_y0, thumb_x1, thumb_y1, row.x0);
+    const float text_x0 = std::min(parts.thumb.x1 + kMenuSlotTextGap * s, m.right);
+    const float block_y0 = m.mid_y - 0.5f * (kMenuSlotLabelH + kMenuSlotValueH) * s;
+    const float label_y1 = block_y0 + kMenuSlotLabelH * s;
+    float label_x1 = m.right;
+    if (restart) label_x1 -= m.gap + m.mark;
+    parts.label = NormalizeRect(text_x0, block_y0, label_x1, label_y1, m.left);
+    parts.value = NormalizeRect(text_x0, label_y1, m.right, label_y1 + kMenuSlotValueH * s,
+                                m.left);
+}
+
 void LayoutRowParts(MenuRowParts& parts, const MenuRect& row, const LayoutMetrics& m, float s,
-                    MenuRowKind kind, float value_w) {
+                    MenuRowKind kind, float value_w, bool restart) {
     switch (kind) {
     case MenuRowKind::kSwitch:
         LayoutSwitch(parts, m, s);
@@ -191,6 +213,8 @@ void LayoutRowParts(MenuRowParts& parts, const MenuRect& row, const LayoutMetric
     case MenuRowKind::kSlotUsed:
     case MenuRowKind::kSlotEmpty:
     case MenuRowKind::kSlotAuto:
+        LayoutSlot(parts, row, m, s, restart);
+        break;
     case MenuRowKind::kValue:
         LayoutValue(parts, row, m, value_w);
         break;
@@ -414,9 +438,30 @@ MenuRowParts MenuRowLayout(MenuRowKind kind, const MenuRect& row, float value_w,
     parts.value = EmptyAt(m.right, m.mid_y);
     parts.control = EmptyAt(m.right, m.mid_y);
     parts.icon = EmptyAt(m.right, m.mid_y);
-    LayoutRowParts(parts, row, m, s, kind, std::ceil(ValidWidth(value_w)));
-    LayoutLabel(parts, row, m, restart);
+    parts.thumb = EmptyAt(m.right, m.mid_y);
+    LayoutRowParts(parts, row, m, s, kind, std::ceil(ValidWidth(value_w)), restart);
+    if (!IsSlotKind(kind)) LayoutLabel(parts, row, m, restart);
     return parts;
+}
+
+float MenuRowMinHeight(MenuRowKind kind) {
+    switch (kind) {
+    case MenuRowKind::kSlotUsed:
+    case MenuRowKind::kSlotEmpty:
+    case MenuRowKind::kSlotAuto:
+        return kMenuSlotRowMinHeight;
+    case MenuRowKind::kSwitch:
+    case MenuRowKind::kDropdown:
+    case MenuRowKind::kSlider:
+    case MenuRowKind::kNumber:
+    case MenuRowKind::kText:
+    case MenuRowKind::kAction:
+    case MenuRowKind::kKeyBinding:
+    case MenuRowKind::kPadBinding:
+    case MenuRowKind::kValue:
+        return kMenuRowMinHeight;
+    }
+    return kMenuRowMinHeight;
 }
 
 bool MenuSliderHit(const MenuRect& track, float x, float y, float scale) {
