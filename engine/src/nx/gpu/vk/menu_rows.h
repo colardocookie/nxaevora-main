@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+// The pure row model of the engine menu: row kinds, selection, actions and the
+// geometry of a row, the slider and the dropdown popup. No ImGui, so the layout
+// test links this file alone.
+
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "nx/gpu/vk/imgui_settings.h"
+
+namespace menu {
+
+// The menu row sizes and gaps, in units at the current menu scale.
+inline constexpr float kMenuRowPad = 16.0f;
+inline constexpr float kMenuPartGap = 12.0f;
+inline constexpr float kMenuInnerGap = 4.0f;
+inline constexpr float kMenuMarkSize = 18.0f;
+inline constexpr float kMenuSwitchW = 52.0f;
+inline constexpr float kMenuSwitchH = 32.0f;
+inline constexpr float kMenuIconSize = 24.0f;
+inline constexpr float kMenuEditIconSize = 18.0f;
+inline constexpr float kMenuTrackW = 200.0f;
+inline constexpr float kMenuTrackH = 16.0f;
+inline constexpr float kMenuTrackMinW = 40.0f;
+inline constexpr float kMenuHandleW = 4.0f;
+inline constexpr float kMenuHandleH = 32.0f;
+inline constexpr float kMenuSliderValueMinW = 48.0f;
+inline constexpr float kMenuEditFieldW = 240.0f;
+inline constexpr float kMenuChipH = 32.0f;
+inline constexpr float kMenuChipPad = 12.0f;
+inline constexpr float kMenuPopupW = 220.0f;
+inline constexpr float kMenuPopupGap = 4.0f;
+inline constexpr float kMenuRightShare = 0.6f;
+
+enum class MenuRowKind {
+    kSwitch,
+    kDropdown,
+    kSlider,
+    kNumber,
+    kText,
+    kAction,
+    kSlotUsed,
+    kSlotEmpty,
+    kSlotAuto,
+    kKeyBinding,
+    kPadBinding,
+    kValue,
+};
+
+enum class MenuAction {
+    kNone,
+    kToggle,
+    kOpen,
+    kEdit,
+    kRun,
+    kLoad,
+    kSave,
+    kDelete,
+    kBind,
+    kUnbind,
+    kDefault,
+    kClear,
+};
+
+// One bit for an action; kNone has no bit.
+constexpr unsigned MenuActionBit(MenuAction action) {
+    if (action == MenuAction::kNone) return 0u;
+    return 1u << (static_cast<unsigned>(action) - 1u);
+}
+
+// The strings and setting belong to the page and live until the end of the
+// frame. possible is a mask of the actions that the page can do now; only the
+// slot and binding kinds use it.
+struct MenuRow {
+    const char* key = nullptr;
+    const char* group = nullptr;
+    const char* label = nullptr;
+    MenuRowKind kind = MenuRowKind::kValue;
+    bool enabled = true;
+    bool restart = false;
+    const char* value = nullptr;
+    const ImguiSettingRow* setting = nullptr;
+    int arg = 0;
+    unsigned possible = 0;
+};
+
+// A stable 32-bit FNV-1a hash of key; NULL or "" gives 0, and 0 becomes 1.
+uint32_t MenuRowId(const char* key);
+
+// State of the selected row for one page, owned by the caller.
+struct MenuSelection {
+    uint32_t id = 0;
+    std::vector<uint32_t> order;
+};
+
+// Clears the selected row and the row order, as a page change does.
+void MenuSelectionReset(MenuSelection& selection);
+
+// Returns the selected row index, or -1. A frozen selection ignores nav_id.
+int MenuSelectionResolve(MenuSelection& selection, const MenuRow* rows, int count, uint32_t nav_id,
+                         bool frozen);
+
+struct MenuRowAction {
+    MenuAction action = MenuAction::kNone;
+    bool possible = false;
+};
+
+enum MenuButton { kMenuButtonA, kMenuButtonX, kMenuButtonY, kMenuButtonCount };
+
+struct MenuRowActions {
+    MenuRowAction button[kMenuButtonCount];
+};
+
+// The three buttons of a row; a disabled row has no action on any button.
+MenuRowActions MenuActionsOf(const MenuRow& row);
+
+// The action of a button when it is possible, else kNone.
+MenuAction MenuActionFor(const MenuRow& row, MenuButton button);
+
+struct MenuRect {
+    float x0 = 0.0f;
+    float y0 = 0.0f;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+};
+
+struct MenuRowParts {
+    MenuRect label;
+    MenuRect value;
+    MenuRect control;
+    MenuRect icon;
+};
+
+// Returns the parts of a row in pixels. A part without a place is empty at the
+// right inner edge and the middle of the row. value_w is the measured value
+// text width. A scale that is not positive or not finite counts as 1; a
+// negative or not finite value_w counts as 0.
+MenuRowParts MenuRowLayout(MenuRowKind kind, const MenuRect& row, float value_w, bool restart,
+                           float scale);
+
+// True when x and y hit the track or the height of its handle.
+bool MenuSliderHit(const MenuRect& track, float x, float y, float scale);
+
+// Returns the track fraction at x, clamped to 0..1; no width or a NaN gives 0.
+float MenuSliderFraction(const MenuRect& track, float x);
+
+// Returns the integer at fraction, rounded to step and clamped to lo..hi.
+int MenuSliderInt(float fraction, int lo, int hi, int step);
+
+// Returns the float at fraction, clamped to lo..hi; fraction 1 gives hi.
+float MenuSliderFloat(float fraction, float lo, float hi);
+
+// Returns the popup rectangle inside the window, below or above the row.
+MenuRect MenuPopupRect(const MenuRect& row, const MenuRect& window, float content_w,
+                       float content_h, float scale);
+
+} // namespace menu

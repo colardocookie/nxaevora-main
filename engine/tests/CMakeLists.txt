@@ -616,6 +616,12 @@ set_target_properties(snx-test-menu-layout PROPERTIES CXX_STANDARD 17 CXX_STANDA
 snx_test_target(snx-test-menu-layout 11)
 add_test(NAME menu_layout COMMAND snx-test-menu-layout)
 
+# The engine menu's row model (src/nx/gpu/vk/menu_rows.cpp), with no ImGui.
+add_executable(snx-test-menu-rows menu_rows.cpp "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_rows.cpp")
+set_target_properties(snx-test-menu-rows PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+snx_test_target(snx-test-menu-rows 11)
+add_test(NAME menu_rows COMMAND snx-test-menu-rows)
+
 # The debug overlays' pure rules (src/nx/gpu/vk/debug_overlays_layout.cpp): the
 # place of each overlay, the rows of each performance level and the HUD line.
 add_executable(snx-test-debug-overlays-layout debug_overlays_layout.cpp
