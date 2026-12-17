@@ -23,6 +23,13 @@ void imgui_ui_reset(void) {
     debug_overlay::Reset();
 }
 
+void imgui_ui_reset_rebuild(void) {
+    EngineMenuInputReset();
+    EngineKeyboardResetUi();
+    engine_menu_reset_rebuild();
+    debug_overlay::Reset();
+}
+
 ImguiUiDraw imgui_ui_draw(ImguiFrame* f) {
     ImguiUiDraw out{};
     /* The on-screen controls and the toast are not debug windows: they draw whatever the setting imgui says. The

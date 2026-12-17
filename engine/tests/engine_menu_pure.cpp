@@ -25,6 +25,7 @@
 #include "nx/gpu/vk/engine_menu_debug.h"
 #include "nx/gpu/vk/engine_menu_game.h"
 #include "nx/gpu/vk/engine_menu_input.h"
+#include "nx/gpu/vk/imgui_input.h"
 #include "nx/gpu/vk/menu_rows.h"
 
 namespace {
@@ -37,8 +38,49 @@ void Check(bool ok, const char* what) {
     std::exit(1);
 }
 
-void CheckChoice(int running, int expected, const char* what) {
-    Check(engine_menu_choice(running) == expected, what);
+void CheckChoice(int state, int expected, const char* what) {
+    Check(engine_menu_choice(state) == expected, what);
+}
+
+void CheckResetState() {
+    EngineMenuResetState state{};
+    state.open = 1;
+    state.page = 3;
+    state.selection.id = 11;
+    state.selection.order = {11, 22};
+    state.selected_row = 4;
+    state.focus_page = 3;
+    state.scroll_target = 120.0f;
+    state.scroll_animating = 1;
+    state.reduce_motion = 1;
+    engine_menu_reset_state(ENGINE_MENU_RESET_REBUILD, &state);
+    Check(state.open == 1, "the rebuild reset keeps the open state");
+    Check(state.page == 3, "the rebuild reset keeps the page");
+    Check(state.selection.id == 11 && state.selection.order.size() == 2 &&
+              state.selection.order[0] == 11 && state.selection.order[1] == 22,
+          "the rebuild reset keeps the row selection id and order");
+    Check(state.reduce_motion == 1, "the rebuild reset keeps the reduce motion flag");
+    Check(state.selected_row == -1, "the rebuild reset clears the selected row");
+    Check(state.focus_page == -1, "the rebuild reset clears the focus");
+    Check(state.scroll_target == 0.0f && state.scroll_animating == 0, "the rebuild reset clears the scroll");
+
+    state.open = 0;
+    engine_menu_reset_state(ENGINE_MENU_RESET_REBUILD, &state);
+    Check(state.open == 0, "the rebuild reset keeps a closed menu closed");
+
+    state.selected_row = 2;
+    state.focus_page = 5;
+    state.scroll_target = 80.0f;
+    state.scroll_animating = 1;
+    engine_menu_reset_state(ENGINE_MENU_RESET_HARD, &state);
+    Check(state.open == 0, "the hard reset closes the menu");
+    Check(state.page == 0, "the hard reset goes to the first page");
+    Check(state.selection.id == 0 && state.selection.order.empty(), "the hard reset clears the row selection");
+    Check(state.reduce_motion == 1, "the hard reset keeps the reduce motion flag");
+    Check(state.selected_row == -1 && state.focus_page == -1 && state.scroll_target == 0.0f &&
+              state.scroll_animating == 0,
+          "the hard reset clears the selected row, focus and scroll");
+    engine_menu_reset_state(ENGINE_MENU_RESET_HARD, nullptr);
 }
 
 void CheckPointer(EngineMenuPointer p, int action, float x, float y, const char* what) {
@@ -701,8 +743,12 @@ void CheckAboutNotices() {
 } // namespace
 
 int main() {
-    CheckChoice(1, ENGINE_MENU_ENGINE, "the windows running use the engine menu");
-    CheckChoice(0, ENGINE_MENU_NONE, "the windows not running have no menu");
+    CheckChoice(IMGUI_INPUT_NOT_STARTED, ENGINE_MENU_NONE, "the windows not started have no menu");
+    CheckChoice(IMGUI_INPUT_RUNNING, ENGINE_MENU_ENGINE, "the windows running use the engine menu");
+    CheckChoice(IMGUI_INPUT_REBUILDING, ENGINE_MENU_REBUILDING, "the windows rebuilding have no menu and no log");
+    CheckChoice(IMGUI_INPUT_FAILED, ENGINE_MENU_NONE, "the windows failed have no menu");
+    CheckChoice(99, ENGINE_MENU_NONE, "an unknown state has no menu");
+    CheckResetState();
 
     {
         uint64_t first = 0;

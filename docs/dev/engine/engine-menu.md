@@ -37,6 +37,8 @@ Esc and the B button of a gamepad close one thing at a time. The first of these 
 
 Closing the menu cancels its dialogs, an open edit and a key or control capture. While the panel closes, no row or pane button runs.
 
+A swapchain rebuild keeps the menu open on its page and row. It cancels an open text edit, a dialog and a key or control capture, and the panel fades in again. While the rebuild runs, the open-menu key does nothing and writes no log line.
+
 ## 3. Frame
 
 The menu is one full-screen panel with square corners. It has three parts:

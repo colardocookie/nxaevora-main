@@ -120,6 +120,38 @@ int main(void) {
         check(!imgui_input_pop(&e), "bytes that are not UTF-8 make no piece");
     }
 
+    /* the windows' life state: only RUNNING is running */
+    imgui_input_state_set(IMGUI_INPUT_NOT_STARTED);
+    check(imgui_input_state() == IMGUI_INPUT_NOT_STARTED && !imgui_input_running(), "not started is not running");
+    imgui_input_state_set(IMGUI_INPUT_RUNNING);
+    check(imgui_input_state() == IMGUI_INPUT_RUNNING && imgui_input_running(), "running is running");
+    imgui_input_state_set(IMGUI_INPUT_REBUILDING);
+    check(imgui_input_state() == IMGUI_INPUT_REBUILDING && !imgui_input_running(), "rebuilding is not running");
+    imgui_input_state_set(IMGUI_INPUT_FAILED);
+    check(imgui_input_state() == IMGUI_INPUT_FAILED && !imgui_input_running(), "failed is not running");
+
+    /* an event or a redraw does not ask for a refresh unless the windows run */
+    {
+        ImguiWants w = {0};
+        imgui_input_publish(&w);
+        imgui_input_state_set(IMGUI_INPUT_RUNNING);
+        push(IMGUI_EV_KEY, 0, 0, 1);
+        check(imgui_input_refresh_wanted(), "running with an event asks for a refresh");
+        imgui_input_state_set(IMGUI_INPUT_REBUILDING);
+        check(!imgui_input_refresh_wanted(), "rebuilding with an event asks for no refresh");
+        imgui_input_state_set(IMGUI_INPUT_FAILED);
+        check(!imgui_input_refresh_wanted(), "failed with an event asks for no refresh");
+        imgui_input_pop(&e);
+        w.redraw = 1;
+        imgui_input_publish(&w);
+        imgui_input_state_set(IMGUI_INPUT_RUNNING);
+        check(imgui_input_refresh_wanted(), "running with a redraw asks for a refresh");
+        imgui_input_state_set(IMGUI_INPUT_REBUILDING);
+        check(!imgui_input_refresh_wanted(), "rebuilding with a redraw asks for no refresh");
+        imgui_input_state_set(IMGUI_INPUT_FAILED);
+        check(!imgui_input_refresh_wanted(), "failed with a redraw asks for no refresh");
+    }
+
     puts("imgui_input: ok");
     return 0;
 }
