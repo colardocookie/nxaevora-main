@@ -853,7 +853,22 @@ struct RowChoices {
     bool custom_on = false;
 };
 
-// The item list of an int whose values are words, with the disabled items of the upscaler and quality rows.
+// Filled by FillMenuChoiceFacts in each page row build. The page row build and the choice builders that read
+// these facts run on the thread that builds the menu now.
+menu::MenuChoiceFacts g_menu_choice_facts{};
+
+// Fills the choice facts from the runtime: the libraries beside the program and the render_resolution row.
+void FillMenuChoiceFacts() {
+    g_menu_choice_facts = menu::MenuChoiceFacts{};
+    for (int value = 0; value < menu::kMenuUpscalerValueCount; ++value)
+        g_menu_choice_facts.upscaler_library[value] = UpscalerLibraryBesideProgram(value);
+    g_menu_choice_facts.render_resolution = 1; /* 1080p, the row's default */
+    ImguiSettingRow render_row{};
+    if (imgui_settings_row_key("render_resolution", &render_row))
+        g_menu_choice_facts.render_resolution = render_row.ivalue;
+}
+
+// The item list of an int whose values are words, with its disabled items from the choice rules.
 void BuildIntWordsChoices(const ImguiSettingRow& row, RowChoices& out) {
     out = RowChoices{};
     const int step = row.step > 0 ? row.step : 1;
@@ -870,18 +885,9 @@ void BuildIntWordsChoices(const ImguiSettingRow& row, RowChoices& out) {
         if (value == row.ivalue) index = i;
     }
     int disabled_count = 0;
-    const bool quality_row = row.key != nullptr && std::strcmp(row.key, "upscaling_quality") == 0;
-    int render_choice = 1; /* 1080p, the row's default */
-    if (quality_row) {
-        ImguiSettingRow render_row{};
-        if (imgui_settings_row_key("render_resolution", &render_row)) render_choice = render_row.ivalue;
-    }
     for (int i = 0; i < count; ++i) {
         const int value = lo + i * step;
-        const bool library_missing = row.key != nullptr && std::strcmp(row.key, "upscaler") == 0 &&
-                                     !UpscalerLibraryBesideProgram(value);
-        const bool quality = quality_row && !arceus_graphics_quality_usable(value, render_choice);
-        if (library_missing || quality) out.disabled[disabled_count++] = i;
+        if (menu::MenuChoiceDisabled(row.key, value, g_menu_choice_facts)) out.disabled[disabled_count++] = i;
     }
     out.count = count;
     out.index = index;
@@ -1003,6 +1009,8 @@ char g_menu_values[kMenuRowMax][md3::kTextFieldMax];
 char g_menu_keys[kMenuRowMax][kMenuKeyMax];
 RowChoices g_dropdown_choices;
 int g_menu_count = 0;
+const char* g_dropped_row_keys_logged[kMenuRowMax] = {};
+int g_dropped_row_keys_logged_count = 0;
 
 // The pane's choice list of a dropdown whose setting has choice texts, in the dropdown's order and with the same
 // labels, saved values and active choice; no list for a dropdown that has none.
@@ -1029,9 +1037,7 @@ void BuildSettingMenuItem(int slot, const ImguiSettingRow& setting, bool custom,
     MenuRow row{};
     MenuControl control{};
     const bool locked = (setting.flags & IMGUI_SETTING_LOCKED) != 0;
-    const bool dlss_preset = setting.key != nullptr && std::strcmp(setting.key, "dlss_preset") == 0;
-    const bool dlss_missing = dlss_preset && !UpscalerLibraryBesideProgram(ARCEUS_UPSCALER_DLSS);
-    row.enabled = !(locked || dlss_missing);
+    row.enabled = !(locked || menu::MenuRowDisabled(setting.key, g_menu_choice_facts));
     row.restart = (setting.flags & IMGUI_SETTING_STARTUP) != 0;
     row.setting = &setting;
     row.group = group;
@@ -1149,8 +1155,23 @@ int BuildModelRowsListAt(const char* page_name, bool display_groups, const char*
                                ? 1
                                : 0;
     }
+    const char* dropped_keys[kMenuRowMax] = {};
+    menu::MenuModelDrops drops{dropped_keys, kMenuRowMax, 0};
     const int model_count = menu::MenuModelRows(g_menu_settings + base, g_menu_shown, g_menu_custom, count,
-                                                g_menu_model, kMenuRowMax);
+                                                g_menu_model, kMenuRowMax, &drops);
+    for (int i = 0; i < drops.count; ++i) {
+        const char* key = dropped_keys[i] != nullptr ? dropped_keys[i] : "";
+        bool logged = false;
+        for (int k = 0; k < g_dropped_row_keys_logged_count; ++k)
+            if (std::strcmp(g_dropped_row_keys_logged[k], key) == 0) {
+                logged = true;
+                break;
+            }
+        if (logged) continue;
+        if (g_dropped_row_keys_logged_count >= kMenuRowMax) break;
+        g_dropped_row_keys_logged[g_dropped_row_keys_logged_count++] = key;
+        LOG("engine menu: %s has no widget for this row type\n", key);
+    }
     int out = 0;
     bool language_started = false;
     for (int m = 0; m < model_count && base + out < kMenuRowMax; ++m) {
@@ -1200,6 +1221,7 @@ int BuildModelRowsList(const char* page_name, bool display_groups) {
 
 void BuildListPageRows(int page, bool menu_open, const ImguiFrame* frame) {
     g_menu_count = 0;
+    FillMenuChoiceFacts();
     if (page == kPageGame) {
         EngineMenuGameBuildRows();
         return;

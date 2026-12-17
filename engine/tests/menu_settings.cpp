@@ -15,6 +15,10 @@
 
 #include "nx/gpu/vk/menu_settings.h"
 
+extern "C" {
+#include "nx/runtime/arceus_graphics.h"
+}
+
 namespace {
 
 void Check(bool ok, const char* what) {
@@ -52,6 +56,15 @@ void CheckNumber(const char* text, int lo, int hi, bool ok, int expected, const 
 
 void CheckDisabled(int index, const int* disabled, int count, bool expected, const char* what) {
     Check((menu_combo_item_disabled(index, disabled, count) != 0) == expected, what);
+}
+
+void CheckChoice(const char* key, int value, const menu::MenuChoiceFacts& facts, bool expected,
+                 const char* what) {
+    Check(menu::MenuChoiceDisabled(key, value, facts) == expected, what);
+}
+
+void CheckRowDisabled(const char* key, const menu::MenuChoiceFacts& facts, bool expected, const char* what) {
+    Check(menu::MenuRowDisabled(key, facts) == expected, what);
 }
 
 void CheckKind(const ImguiSettingRow& row, bool ok, menu::MenuRowKind expected, const char* what) {
@@ -136,6 +149,43 @@ int main() {
         anti_aliasing.ivalue = 3;
         Check(menu_settings_row_shown(&preset_row, &anti_aliasing, nullptr) == 0,
               "the preset row does not show without an upscaler row");
+    }
+
+    // Disabled choices: each expected value is the result of the rule that engine_menu.cpp held.
+    {
+        menu::MenuChoiceFacts facts{};
+        for (int value = 0; value < menu::kMenuUpscalerValueCount; ++value) facts.upscaler_library[value] = true;
+        facts.render_resolution = 1;
+
+        // Old rule (BuildIntWordsChoices): the upscaler row's choice is disabled when !UpscalerLibraryBesideProgram.
+        facts.upscaler_library[ARCEUS_UPSCALER_DLSS] = false;
+        CheckChoice("upscaler", ARCEUS_UPSCALER_DLSS, facts, true,
+                    "an upscaler choice with no library beside the program is disabled");
+        facts.upscaler_library[ARCEUS_UPSCALER_DLSS] = true;
+        CheckChoice("upscaler", ARCEUS_UPSCALER_DLSS, facts, false,
+                    "an upscaler choice with its library beside the program is not disabled");
+
+        // Old rule (BuildIntWordsChoices): a quality choice is disabled when !arceus_graphics_quality_usable(value, 2).
+        facts.render_resolution = 2;
+        CheckChoice("upscaling_quality", ARCEUS_UPSCALING_QUALITY_ULTRA_PERFORMANCE, facts, true,
+                    "an unusable upscaling quality is disabled");
+        facts.render_resolution = 0;
+        CheckChoice("upscaling_quality", ARCEUS_UPSCALING_QUALITY_QUALITY, facts, false,
+                    "a usable upscaling quality is not disabled");
+
+        facts.upscaler_library[ARCEUS_UPSCALER_DLSS] = false;
+        CheckChoice("dlss_preset", ARCEUS_DLSS_PRESET_K, facts, false,
+                    "a dlss_preset choice has no choice rule");
+
+        CheckChoice("fps_limit", 60, facts, false, "a key with no choice rule is not disabled");
+        CheckChoice(nullptr, 0, facts, false, "a NULL key is not a disabled choice");
+
+        // Old rule (BuildSettingMenuItem): a dlss_preset row is disabled when !UpscalerLibraryBesideProgram(DLSS).
+        CheckRowDisabled("dlss_preset", facts, true, "a dlss_preset row with no DLSS library is disabled");
+        facts.upscaler_library[ARCEUS_UPSCALER_DLSS] = true;
+        CheckRowDisabled("dlss_preset", facts, false, "a dlss_preset row with the DLSS library is not disabled");
+        CheckRowDisabled("fps_limit", facts, false, "a key with no row rule is not disabled");
+        CheckRowDisabled(nullptr, facts, false, "a NULL key is not a disabled row");
     }
 
     // Decision 7: a whole number in lo to hi, and an int overflow is a failure.
@@ -307,6 +357,40 @@ int main() {
         Check(menu::MenuModelRows(nullptr, all, nullptr, 4, out, 8) == 0, "NULL rows give 0");
         Check(menu::MenuModelRows(rows, nullptr, nullptr, 4, out, 8) == 0, "NULL shown gives 0");
         Check(menu::MenuModelRows(rows, all, nullptr, 4, nullptr, 8) == 0, "NULL out gives 0");
+    }
+
+    // Dropped model rows: a shown row with no widget leaves the rows and reports its key to the caller.
+    {
+        ImguiSettingRow two_rows[2] = {
+            Row(IMGUI_SETTING_INT, 0, 10, 1, 0, 0),
+            Row(IMGUI_SETTING_FLOAT, 1, 1, 1, 0, 0),
+        };
+        two_rows[0].key = "kept";
+        two_rows[1].key = "dropped";
+        const int both_shown[2] = {1, 1};
+        menu::MenuModelRow out[4] = {};
+        const char* keys[4] = {nullptr, nullptr, nullptr, nullptr};
+        menu::MenuModelDrops drops{keys, 4, 0};
+        Check(menu::MenuModelRows(two_rows, both_shown, nullptr, 2, out, 4, &drops) == 1,
+              "a shown row with no widget is not in the model rows");
+        Check(out[0].index == 0, "the row with a widget stays in the model rows");
+        Check(drops.count == 1 && keys[0] != nullptr && std::strcmp(keys[0], "dropped") == 0,
+              "the key of the dropped row is reported");
+        Check(keys[1] == nullptr, "one dropped row reports one key");
+
+        menu::MenuModelDrops kept{keys, 4, 0};
+        Check(menu::MenuModelRows(two_rows, both_shown, nullptr, 1, out, 4, &kept) == 1 && kept.count == 0,
+              "a row with a widget is not reported");
+
+        const int second_hidden[2] = {1, 0};
+        menu::MenuModelDrops hidden{keys, 4, 0};
+        Check(menu::MenuModelRows(two_rows, second_hidden, nullptr, 2, out, 4, &hidden) == 1 && hidden.count == 0,
+              "a hidden row with no widget is not reported");
+
+        const char* one_key[4] = {nullptr, nullptr, nullptr, nullptr};
+        menu::MenuModelDrops small{one_key, 1, 0};
+        Check(menu::MenuModelRows(two_rows, both_shown, nullptr, 2, out, 4, &small) == 1 && small.count == 1,
+              "a drop list below the dropped count still counts the dropped row");
     }
 
     // The pane note: locked, then blocked, then restart, then startup, else at once; a NULL row only follows blocked.
