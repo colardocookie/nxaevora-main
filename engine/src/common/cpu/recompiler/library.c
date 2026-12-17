@@ -645,7 +645,11 @@ static void worker(void* arg) {
     }
 }
 static void run_queue(Queue* q, unsigned jobs) {
-    snx_work_lock_init(&q->lock);
+    if (snx_work_lock_init(&q->lock)) {
+        q->failed = 1;
+        snprintf(q->error, sizeof(q->error), "cannot initialise worker mutex");
+        return;
+    }
     if (!jobs) jobs = snx_cpu_count();
     if (jobs > q->count) jobs = (unsigned)q->count;
     if (jobs < 1) jobs = 1;
