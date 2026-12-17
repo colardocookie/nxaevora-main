@@ -32,7 +32,7 @@ The first argument selects the command:
 
 | Command | Job | Old form |
 |---|---|---|
-| `recompile <game folder> [options] [--KEY=VALUE]` | Recompile the game. All recompile options stay | `-r` |
+| `recompile <game folder> [options]` | Recompile the game. All recompile options stay | `-r` |
 | `run <game program> [--KEY=VALUE] [-- game arguments]` | Run the game | Play mode (`nxaevora-engine --game=PATH`, no command) |
 | `settings list [--scope=game\|recompile]` | Print the nine-field settings text | `--settings`, `--settings=recompile` |
 | `settings schema` | Print the settings definition as one JSON document on stdout | None |
@@ -42,9 +42,11 @@ The first argument selects the command:
 | `logs export --game=PATH [--out FILE.zip]` | Write one zip with the game's diagnostic files | None |
 | `cache clean --game=PATH [--shaders] [--code] [--units]` | Delete the game's caches | None |
 
-`recompile --help` shows the recompile options. `run --help`, `settings --help` and `settings <command> --help` show
+`recompile` takes only its own settings as `--KEY=VALUE`. A game setting given that way is an unknown option and
+exit 2. Game settings go with `run` or with the play mode. `recompile --help` shows the recompile options.
+`run --help`, `settings --help` and `settings <command> --help` show
 the command's usage. `logs --help`, `logs export --help`, `cache --help` and `cache clean --help` show the command's
-usage too. `--help` comes alone: any other argument with it is exit 2, for all five settings words. `logs` and `cache`
+usage too. `--help` comes alone: any other argument with it is exit 2, for `run` and for all five settings words. `logs` and `cache`
 with no command, an unknown command, an unknown option or a missing `--game=` are exit 2, and they write and delete
 nothing. All four commands that take `--game` refuse a path that is not there with exit 3.
 
@@ -386,7 +388,8 @@ second one. After an interrupt of the parent (Ctrl+C), after a signal ends the c
 start, the parent writes its own error line. An error after a stage has closed gets that stage's name: the stage of
 the parent's next work, which is the stage that the child writes its start and done lines for. A test reads the
 stream of a recompile. A usage error that the command finds while it reads the command line gives exit 2, a message
-on stderr and no stream line: the stream opens after the option checks and before the first stage.
+on stderr and no stream line: the stream opens after the option checks and before the first stage. On the automatic path (`nxaevora-engine GAME ...`), a bare `--progress` with no value is
+also exit 2. The [progress stream](../../docs/dev/engine/cli.md#the-progress-stream) section gives its message.
 
 `--progress=jsonl-stage` is internal: the driver gives it to its child stages, which write stage and error lines and
 no exit line.
@@ -618,7 +621,7 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | --- | --- | --- |
 | `source` | none | Deprecated: the dump an older version's game was made from. The run names it in the log only when the data folder has no `exefs/`, and then stops: recompile the game from its decrypted folder with `-r` |
 | `romfs` | none | The folder of the game's RomFS, which the recompile of a game folder writes. The game reads its RomFS from it with no copy. Empty or left out: the RomFS in the data folder |
-| `state_slots` | `10` | The save state slots that the Save states card on the Game page of the engine menu lists, and that F9 steps through, 1 to 32 |
+| `state_slots` | `10` | The save state slots that the Save states rows on the Game page of the engine menu list, and that F9 steps through, 1 to 32 |
 | `state_auto_backup` | `1` | `1` saves the game to the auto slot before a save state is loaded over it, so the load can be undone |
 | `fullscreen` | `0` | `1` starts fullscreen, except in timed test runs (`--seconds`, `--frames`). `-f` or `--fullscreen=0` sets it for one run. F11 or Alt+Enter switches without changing it |
 | `language` | `1` | The game's language, English (US). The `.ini` lists the others, `0` to `17`. One the runtime doesn't know is English (US) |
@@ -736,11 +739,11 @@ Escape quit. A window shows at most one image per refresh and drops the rest unl
 the pace `fps_limit` sets.
 
 A save state is the whole game at one moment, kept in `states/` in the game's folder, one file a slot. F7 saves to
-the selected slot and F8 loads it, and F9 selects the next slot and says what it holds. The **Save states** card on the
-Game page of the engine menu lists the slots with the date, the play time and a picture of each. Its Save, Load and
-Delete buttons act on the selected slot: a save runs at once, and a load and a delete ask first. The card's Slots row
-sets `state_slots`, and its Auto backup row sets `state_auto_backup`. While the card is open the game keeps running,
-and the Pause switch on the Game page freezes it. Before a load, when `state_auto_backup` is on (the default), the game
+the selected slot and F8 loads it, and F9 selects the next slot and says what it holds. The **Save states** rows on the
+Game page of the engine menu list the slots with the date, the play time and a picture of each. Select a slot to see
+its buttons in the pane. Save writes into an empty slot at once and asks first for a used one. Load and Delete ask
+first. The Slots row sets `state_slots`, and the Auto backup row sets `state_auto_backup`. While the menu is open the
+game keeps running, and the Pause switch on the Game page freezes it. Before a load, when `state_auto_backup` is on (the default), the game
 is saved to the auto slot, listed first, so a load can be undone. The game's own save files are never part of a state,
 and loading one leaves them as they are. A state loads only into the game, update and mods it was saved with. A newer
 NXAevora Engine loads it too, unless it changed the recompiled code (`SNX_ABI`) or the layout of what a state holds, and
@@ -748,7 +751,7 @@ then it says so.
 
 On Windows a save state cannot be loaded yet, because the load needs memory views that share pages, which the Windows
 build does not have yet. Saves work. The refusal comes before anything in the game changes: F8 shows a message that
-loading save states isn't available on Windows yet, the game goes on, and the card's Load button is disabled.
+loading save states isn't available on Windows yet, the game goes on, and the Load button of the selected slot is disabled.
 
 `--state_load=0:FILE` plays a game from the state FILE. On Windows a load is refused as the paragraph above says.
 
@@ -789,17 +792,18 @@ Scripts/disasm/shaders: [DEVELOPMENT](DEVELOPMENT.md).
 
 ## Anti-aliasing and upscaling (Arceus)
 
-Temporal anti-aliasing (TAA) and the upscalers are experimental, and they work in Pokemon Legends: Arceus only. The Graphics page of the engine menu has rows for them: Anti-aliasing (its TAA value), Upscaler and Upscaling quality. The Upscaler row shows only when Anti-aliasing is TAA, and the Upscaling quality row shows only then and when the Upscaler is not Off. You can use the rows instead of the environment variables below. The rows apply at the next start. An environment variable that is set wins over its row for each switch, so set the variables before you start the game if you use them. [engine-menu.md](../../docs/dev/engine/engine-menu.md#display-visuals-graphics-and-performance-pages) describes the rows.
+Temporal anti-aliasing (TAA) and the upscalers are experimental, and they work in Pokemon Legends: Arceus only. The Graphics page of the engine menu has rows for them: Anti-aliasing (its TAA value), Upscaler, Upscaling quality and DLSS Model Presets. The Upscaler row shows only when Anti-aliasing is TAA, and the Upscaling quality row shows only then and when the Upscaler is not Off. You can use the rows instead of the environment variables below. The rows apply at the next start. An environment variable that is set wins over its row for each switch, so set the variables before you start the game if you use them. [engine-menu.md](../../docs/dev/engine/engine-menu.md#display-visuals-graphics-and-performance-pages) describes the rows.
 
 | Variable | Values | Default | Effect |
 | --- | --- | --- | --- |
 | `SNX_ARCEUS_TEMPORAL` | `taa` | unset | `taa` turns on temporal anti-aliasing. Any other value turns it off |
 | `SNX_ARCEUS_UPSCALER` | `fsr`, `xess`, `dlss`, `spatial` | off | Gives the frame to FSR, XeSS or DLSS, or to the spatial hand-over, in place of the TAA resolve. It needs `SNX_ARCEUS_TEMPORAL=taa`. `0`, `off` and unset all mean off |
+| `SNX_ARCEUS_DLSS_PRESET` | `k`, `m`, `l` | `k` | Sets the render preset that DLSS gets: `k` is DLSS 4, and `m` and `l` are DLSS 4.5. It is read only with `SNX_ARCEUS_UPSCALER=dlss`. Another value gives the module's default and one log line |
 | `SNX_ARCEUS_SCENE_SCALE` | `1/2`, `3/5`, `2/3`, `3/4`, `4/5` | unset | Renders the scene below native size. An upscaler brings it back to native size. Without one, the game stretches it, which gives a softer picture. It needs the fixed resolution, which is on by default. Unset is native size |
 
 The libraries are not in this repository. They go beside the program: `amd_fidelityfx_loader_vk.dll` and
-`amd_fidelityfx_upscaler_vk.dll` for FSR, `libxess.dll` for XeSS, and the optional module `snx_upscaler_dlss.dll`,
-which is built apart from the program, for DLSS. FSR and XeSS run on Windows only. The other variables, the log
+`amd_fidelityfx_upscaler_vk.dll` for FSR (the adapter loads the loader by its full path), `libxess.dll` for XeSS, and the optional module `snx_upscaler_dlss.dll`,
+which is built apart from the program ([section 8 of the engine build guide](../../docs/build/engine-build.md#8-build-the-dlss-module-optional)), for DLSS. FSR and XeSS run on Windows only. The other variables, the log
 lines and the limits are in [ai-upscaling.md](../../docs/dev/engine/ai-upscaling.md) and
 [temporal-anti-aliasing.md](../../docs/dev/engine/temporal-anti-aliasing.md).
 

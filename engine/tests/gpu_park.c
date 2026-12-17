@@ -28,7 +28,7 @@
 /* guest memory, aligned as the console's (the semaphores are written as u32s, the pushbuffers read as u32s) */
 static u64 guest[0x10000 / 8];
 u8* g_mem = (u8*)guest;
-_Atomic int g_cs_any, g_gfx_any, g_gfx_img_any;
+_Atomic int g_cs_any, g_gfx_any, g_gfx_held_any, g_gfx_img_any;
 int g_renderer_up = 1;
 u64 g_draws;
 /* GPU addresses are guest ones, 0 unmapped, but for two GPU pages mapped apart (0xA000 at 0x3000, 0xB000 at 0x5000):
@@ -146,9 +146,15 @@ static void compute_read(u64 addr, u64 size) {
     pending_inline.reads++;
     g_cs_any = 0;
 }
+static int mem_pending_hit = 1;
+static u32 gfx_mem_need_calls;
+static int stand_mem_pending(u64 gva, u64 size) { (void)gva, (void)size; return mem_pending_hit; }
+static void stand_gfx_mem_need(u64 gva, u64 size) { (void)gva, (void)size; gfx_mem_need_calls++; }
 static const Renderer stand_in = {.name = "stand-in",
                                   .dma_copy = dma_on_cpu,
                                   .cs_mem_need = compute_read,
+                                  .mem_pending = stand_mem_pending,
+                                  .gfx_mem_need = stand_gfx_mem_need,
                                   .mem_may_have_changed = new_epoch,
                                   .clear = record_clear,
                                   .draw = no_draw,
@@ -299,6 +305,26 @@ static void expect(int ok, const char* what) {
 int main(void) {
     struct timespec ms20 = {0, 20000000};
     gpu_init();
+
+    /* T12: with only a held graphics result pending, gmem_need and gmem_read ask the renderer to land it */
+    {
+        u8 dst[16] = {0};
+        g_gfx_any = g_cs_any = g_gfx_img_any = 0;
+        g_gfx_held_any = 1;
+        mem_pending_hit = 1;
+        gfx_mem_need_calls = 0;
+        gmem_need(0x1000, sizeof dst);
+        expect(gfx_mem_need_calls == 1, "gmem_need calls gfx_mem_need with only a held result pending");
+        gmem_read(0x1000, dst, sizeof dst);
+        expect(gfx_mem_need_calls == 2, "gmem_read calls gfx_mem_need with only a held result pending");
+        mem_pending_hit = 0;
+        gfx_mem_need_calls = 0;
+        gmem_need(0x1000, sizeof dst);
+        gmem_read(0x1000, dst, sizeof dst);
+        expect(gfx_mem_need_calls == 0, "gmem_need and gmem_read skip gfx_mem_need with no pending memory");
+        g_gfx_held_any = 0;
+        mem_pending_hit = 1;
+    }
 
     /* the record of GPU-side writes (maxwell3d.c): a write through one GPU address dirties every GPU page showing the
        same guest memory, 0x3000 and 0xA000 here, and nothing else */

@@ -159,6 +159,9 @@ if(NOT SNX_BUILD_NX)
     return()
 endif()
 add_subdirectory(src/nx)
+# the engine menu's compiled-in fonts (cmake/menu_fonts.cmake) and the rule that picks each font's source
+target_sources(snx_vk PRIVATE "${SNX_MENU_FONTS_SOURCE}" "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_fonts.c"
+                             "${snx_settings_out}/settings_menu.c")
 add_subdirectory(tools)
 
 # `cmake --install` puts the runtime, the desktop entry and the licenses under CMAKE_INSTALL_PREFIX, which is
@@ -177,7 +180,13 @@ install(FILES LICENSE DESTINATION ${licenses})
 install(FILES "${FFmpeg_SOURCE_DIR}/COPYING.LGPLv2.1" "${FFmpeg_SOURCE_DIR}/LICENSE.md" cmake/ffmpeg-vp9-nvdec.patch
         DESTINATION ${licenses}/FFmpeg)
 install(FILES dist/licenses/Noto/OFL.txt DESTINATION ${licenses}/Noto) # the shared fonts' stand-ins (pl.c)
+install(FILES "${snx_menu_fonts_dir}/Roboto-OFL.txt" DESTINATION ${licenses}/Roboto) # the engine menu's Latin font
+install(FILES "${snx_menu_fonts_dir}/MaterialSymbols-LICENSE.txt" DESTINATION ${licenses}/MaterialSymbols) # its icons
 install(FILES dist/licenses/Ryujinx/LICENSE.txt DESTINATION ${licenses}/Ryujinx) # the default Miis (misc.c)
+install(FILES dist/smaa/LICENSE.txt DESTINATION ${licenses}/SMAA) # the SMAA shader port and lookup textures
+install(FILES dist/licenses/XeGTAO/LICENSE.txt DESTINATION ${licenses}/XeGTAO) # the ambient occlusion pass
+install(FILES dist/licenses/material-color-utilities/LICENSE.txt
+        DESTINATION ${licenses}/material-color-utilities) # the engine menu's HCT palette
 install(FILES "${Vulkan-Headers_SOURCE_DIR}/LICENSE.md" DESTINATION ${licenses}/Vulkan-Headers)
 install(DIRECTORY "${Vulkan-Headers_SOURCE_DIR}/LICENSES" DESTINATION ${licenses}/Vulkan-Headers)
 install(FILES "${volk_SOURCE_DIR}/LICENSE.md" DESTINATION ${licenses}/volk)
@@ -186,6 +195,14 @@ install(FILES third_party/FidelityFX-SDK/LICENSE.txt DESTINATION ${licenses}/Fid
 # the XeSS SDK's headers (third_party/XeSS), which the XeSS adapter is built with
 install(FILES third_party/XeSS/LICENSE.txt DESTINATION ${licenses}/XeSS)
 install(FILES "${VulkanMemoryAllocator_SOURCE_DIR}/LICENSE.txt" DESTINATION ${licenses}/VulkanMemoryAllocator)
+# Dear ImGui's (MIT), the in-game windows' library
+install(FILES "${imgui_SOURCE_DIR}/LICENSE.txt" DESTINATION ${licenses}/imgui)
+# miniz's (MIT), the logs zip's library
+install(FILES "${miniz_SOURCE_DIR}/LICENSE" DESTINATION ${licenses}/miniz)
+# xxHash's (BSD-2-Clause), the runtime's content hashes, where the runtime adds it (cmake/dependencies.cmake)
+if(snx_runtime_libs)
+    install(FILES "${xxhash_SOURCE_DIR}/LICENSE" DESTINATION ${licenses}/xxhash)
+endif()
 # renderdoc_app.h's license is the comment at the top of the header
 file(READ "${renderdoc_app_SOURCE_DIR}/renderdoc_app.h" renderdoc_app)
 string(FIND "${renderdoc_app}" "*/" renderdoc_app_end)
@@ -217,3 +234,5 @@ install(FILES "${PROJECT_BINARY_DIR}/cJSON-LICENSE.txt" DESTINATION ${licenses}/
 # No -fno-strict-aliasing or -fwrapv in ScarletNX's own code, once every target is defined (cmake/banned_flags.cmake)
 include(cmake/banned_flags.cmake)
 snx_check_project_flags()
+# after every package is added: the record of the packages this configure used (tools/package_portable.py)
+include(cmake/sources_manifest.cmake)

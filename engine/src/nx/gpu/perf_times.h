@@ -87,11 +87,51 @@ typedef struct {
     uint64_t sum, max, count;
 } PerfTime;
 /* PERF-DRAW (issue #246), log only, with SNX_ARCEUS_PERF_DRAW=1: the six steps of one render_draw and the whole
-   draw, each its ns and the draws that entered it. The GPU thread's only. */
+   draw, each its ns and the draws that entered it. The GPU thread's only. Level 2 (PERF_DRAW_SUBS) adds the 25
+   parts between and inside the steps. Level 3 (PERF_DRAW_TOUCH) adds the landing pass's touch of its three
+   streams. */
+#define PERF_DRAW_SUBS 2
+#define PERF_DRAW_TOUCH 3
+#define PERF_TOUCH_LINE 64
 enum { PD_KEPT, PD_FRAG, PD_BUFS, PD_XFB, PD_PIPE, PD_RECORD, PD_STEPS };
 typedef struct {
     uint64_t ns, draws;
 } PerfDrawStep;
+/* the 25 parts of render_draw, in the order of the draw, with PDS_PARTS as the count and PDS_NONE for none open */
+enum {
+    PDS_NONE = -1,
+    PDS_HEAD_ENTRY,
+    PDS_HEAD_CHECK,
+    PDS_HEAD_SUBMIT,
+    PDS_HEAD_REST,
+    PDS_GAP_HEAD,
+    PDS_GAP_HOOKS,
+    PDS_GAP_TGT,
+    PDS_GAP_CPERF,
+    PDS_GAP_TDRAW,
+    PDS_GAP_CHECK,
+    PDS_GAP_KEY,
+    PDS_BUFS_VTX,
+    PDS_BUFS_PREF,
+    PDS_BUFS_STOR,
+    PDS_BUFS_SETVS,
+    PDS_BUFS_SETFS,
+    PDS_BUFS_IDX,
+    PDS_GAP_XFBPRE,
+    PDS_GAP_PKEY,
+    PDS_GAP_KEEP,
+    PDS_GAP_PASS,
+    PDS_GAP_XEND,
+    PDS_GAP_OBJECT,
+    PDS_GAP_DONE,
+    PDS_TAIL_EXIT,
+    PDS_PARTS
+};
+/* the part open and its start: one clock read closes a part and opens the next */
+typedef struct {
+    int part;
+    uint64_t t0;
+} PerfDrawSubOpen;
 /* where a graphics submission came from (PERF-12, research 21:46): set by the caller just before vk_submit */
 enum {
     SW_OTHER = 0,
@@ -159,6 +199,7 @@ typedef struct {
     /* PERF-DRAW: the GPU thread's, written only when g_perf_draw is set */
     PerfDrawStep draw_step[PD_STEPS]; /* the six steps */
     PerfDrawStep draw_all;
+    PerfDrawStep draw_sub[PDS_PARTS]; /* the 25 parts, at level 2 */
     uint64_t draw_packets, draw_packet_bytes;              /* rec_push packets and bytes during a draw */
     uint64_t tex_hit, tex_miss, view_hit, view_miss;       /* tex_resolve and the view cache */
     uint64_t sampler_hit, sampler_miss;                    /* vk_sampler */
@@ -168,11 +209,14 @@ typedef struct {
 } PerfTimes;
 
 extern int g_perf_times;
+/* SNX_ARCEUS_XFB_HOLD=1 (issue #246): transform feedback results stay on the GPU until an access or their end needs them */
+extern int g_xfb_hold;
 /* SNX_ARCEUS_PERF_PROBES=1 with PERF_TIMES (PERF-29 and the index bound's counts): the perf-p29 line and what it
    counts, which costs in the code it times. 0 unless both are set */
 extern int g_perf_probes;
-/* SNX_ARCEUS_PERF_DRAW=1 with PERF_TIMES (issue #246): the perf-draw line and the step timers in render_draw.
-   0 unless both are set; a frame's counts are written by the GPU thread alone. */
+/* SNX_ARCEUS_PERF_DRAW=1, 2 or 3 with PERF_TIMES (issue #246): the perf-draw line and the step timers in
+   render_draw; 2 adds the 25 sub-timers and the perf-draw-sub line; 3 adds the landing touch and the
+   perf-write-touch line. 0 unless both are set; a frame's counts are written by the GPU thread alone. */
 #ifdef SNX_TEST_PERF_DRAW_STUBS
 static int g_perf_draw;
 extern int g_perf_draw_active;
@@ -266,6 +310,10 @@ void perf_rel_interval(PerfTimes* p, int state, uint64_t start, uint64_t end, ui
 size_t perf_times_line(PerfTimes* p, uint32_t frames, char* out, size_t size);
 /* PERF-DRAW's line: the same window, and starts the next one */
 size_t perf_draw_line(PerfTimes* p, uint32_t frames, char* out, size_t size);
+/* closes the open part (PDS_NONE only closes) and opens next at now */
+void perf_draw_sub_mark(PerfTimes* p, PerfDrawSubOpen* o, int next, uint64_t now);
+/* PERF-DRAW level 2's line: the same window, and starts the next one */
+size_t perf_draw_sub_line(PerfTimes* p, uint32_t frames, char* out, size_t size);
 
 /* PERF-16 (research 23:05): the buffer copies by call site, the passes they ended by the pass's first target, and
    what the draws on a target did with an earlier draw's result. The GPU thread's: the hooks (vk/render.c) count
@@ -601,6 +649,68 @@ void perf_caps_landed(PerfCaps* c, int release, const uint64_t ns[PCL_STEPS], co
 void perf_caps_hold(PerfCaps* c, uint64_t compute, uint64_t graphics, uint64_t releases);
 /* PERF-27's line, after perf-landed: the window's counts a frame, which it starts again */
 size_t perf_caps_line(PerfCaps* c, uint32_t frames, char* out, size_t size);
+/* PERF-DRAW level 2 (issue #246): write_changed split into its five parts: [0] the release thread, [1] elsewhere.
+   The times and counts are atomic. write_changed can nest through vk_rt_before_write: the time of the inner call is
+   then also in rt of the outer call. This is accepted. */
+enum { PWC_COMPARE, PWC_RT, PWC_PTR, PWC_LAND, PWC_MARK, PWC_PARTS };
+typedef struct {
+    uint64_t ns[2][PWC_PARTS];                /* atomic: the parts' ns */
+    uint64_t results[2], same[2], bytes[2];   /* atomic: calls with size, ended at the first memcmp, their bytes */
+} PerfWriteSub;
+extern PerfWriteSub g_perf_write_sub;
+/* one write_changed call of size bytes: its parts' ns (PWC_*), same 1 when the first memcmp found no change */
+void perf_write_sub_add(PerfWriteSub* c, int release, const uint64_t ns[PWC_PARTS], uint64_t results, uint64_t same,
+                        uint64_t bytes);
+/* the line, for frames presents: the parts' ms a frame and us a result, then starts the next window */
+size_t perf_write_sub_line(PerfWriteSub* c, uint32_t frames, char* out, size_t size);
+/* Reads one byte from each 64-byte line of p[0, size) and the last byte; returns their sum, 0 for no p or size. */
+uint64_t perf_touch_lines(const void* p, uint64_t size);
+/* PERF-DRAW level 3 (issue #246): write_changed's touch of its three streams before the landing pass: [0] the
+   release thread, [1] elsewhere. The times and counts are atomic. */
+enum { PWT_RES, PWT_ORG, PWT_CUR, PWT_PARTS };
+typedef struct {
+    uint64_t ns[2][PWT_PARTS];           /* atomic: the parts' ns */
+    uint64_t results[2], nodst[2];       /* atomic: results touched, of them with dst NULL */
+} PerfWriteTouch;
+extern PerfWriteTouch g_perf_write_touch;
+/* one touched result: its parts' ns (PWT_*), and its dst NULL flag */
+void perf_write_touch_add(PerfWriteTouch* c, int release, const uint64_t ns[PWT_PARTS], uint64_t results,
+                          uint64_t nodst);
+/* the line, for frames presents: the parts' ms a frame and us a touched result, then starts the next window */
+size_t perf_write_touch_line(PerfWriteTouch* c, uint32_t frames, char* out, size_t size);
+/* SNX_ARCEUS_XFB_HOLD (issue #246): held transform feedback results and how they ended. The counts are atomic. */
+enum { XH_R_DRAW, XH_R_READ, XH_R_WRITE, XH_R_MAP_RANGE, XH_R_MAP_CPU, XH_R_MAP_FULL, XH_R_SYNCWAIT, XH_R_SIGNAL,
+       XH_R_N };
+enum {
+    XH_HELD, XH_BYTES, XH_SUPERSEDED, XH_DROPPED, XH_LANDED_NEED, XH_LANDED_ORDER,
+    XH_CALLS_DRAW, XH_CALLS_READ, XH_CALLS_WRITE, XH_CALLS_MAP_RANGE, XH_CALLS_MAP_CPU, XH_CALLS_MAP_FULL,
+    XH_CALLS_SYNCWAIT, XH_CALLS_SIGNAL,
+    XH_LANDED_DRAW, XH_LANDED_READ, XH_LANDED_WRITE, XH_LANDED_MAP_RANGE, XH_LANDED_MAP_CPU, XH_LANDED_MAP_FULL,
+    XH_LANDED_SYNCWAIT, XH_LANDED_SIGNAL,
+    XH_HELD_LEN_SUM, XH_HELD_LEN_MAX, XH_LOOKUPS, XH_VISITED, XH_LONG_WALKS, XH_LAND_NS, XH_LAND_MAX_NS, XH_N
+};
+typedef struct {
+    uint64_t v[XH_N]; /* atomic */
+} PerfXfbHold;
+extern PerfXfbHold g_perf_xfb_hold;
+/* one count added to a field (XH_*) */
+void perf_xfb_hold_add(PerfXfbHold* c, int which, uint64_t n);
+/* n kept in a maximum field (XH_HELD_LEN_MAX, XH_LAND_MAX_NS) */
+void perf_xfb_hold_max(PerfXfbHold* c, int which, uint64_t n);
+/* the line, for frames presents: each count a frame with 2 decimals and the maxima as they are, then starts the next
+   window */
+size_t perf_xfb_hold_line(PerfXfbHold* c, uint32_t frames, char* out, size_t size);
+/* PERF-DRAW (issue #246): mapping changes by MapSite, calls/landed/ns totals of the window, atomic. perf_times.h has
+   no gpu.h: PERF_MAP_SITE_N is its site count, checked against MAP_SITE_N in renderer.c */
+#define PERF_MAP_SITE_N 16u
+typedef struct {
+    uint64_t calls[PERF_MAP_SITE_N], landed[PERF_MAP_SITE_N], ns[PERF_MAP_SITE_N]; /* atomic */
+} PerfMapSite;
+extern PerfMapSite g_perf_map_site;
+/* one mapping change at site: its calls, its held results landed and its ns; a site outside the range is not counted */
+void perf_map_site_add(PerfMapSite* c, int site, uint64_t calls, uint64_t landed, uint64_t ns);
+/* the line, for frames presents: each site with calls as calls/landed/ms, then starts the next window; 0 without calls */
+size_t perf_map_site_line(PerfMapSite* c, uint32_t frames, char* out, size_t size);
 /* PERF-29 (research 01:36), log only, with SNX_ARCEUS_PERF_PROBES=1: vk_hash's and vk_hash_copy's callers by return
    address (the first PERF_HASH_SITES, the rest together), the replay's draws timed by step on one in
    PERF_REPLAY_SAMPLE, and the release thread's releases by kind */

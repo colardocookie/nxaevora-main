@@ -57,13 +57,14 @@ static int pipeline_make(VkFormat format) {
     VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     int ok;
     if (g_pipe_format == format) return g_pipe != VK_NULL_HANDLE;
+    /* a failed make is not tried again until the format changes */
+    g_pipe_format = format;
     if (!g_layout && !VK_OK(vkCreatePipelineLayout(g_vk.dev, &lci, NULL, &g_layout))) {
         g_layout = VK_NULL_HANDLE;
         return 0;
     }
     if (g_pipe) vkDestroyPipeline(g_vk.dev, g_pipe, NULL);
     g_pipe = VK_NULL_HANDLE;
-    g_pipe_format = format; /* a failed make is not tried again on every present of this format */
     gci.layout = g_layout;
     vs = vk_module_spv(post_vs_spv, (size_t)(post_vs_spv_size / 4));
     fs = vk_module_spv(opaque_fs_spv, (size_t)(opaque_fs_spv_size / 4));

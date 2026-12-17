@@ -5181,13 +5181,23 @@ static void test_selftest_ngx_own(void) {
     assert(!selftest_ngx_own("VUID-vkCmdDraw-None-09600", NULL, NULL, 0, kinds, ngx, 3));
 }
 
-/* the self-test skips the sign protocol for the module's eight forcing values only */
-static void test_selftest_sign_forcing(void) {
-    static const char* const taken[] = {"--", "-+", "+-", "++", "mm", "mp", "pm", "pp"};
-    static const char* const refused[] = {NULL, "", "off", "0", "-", "+", "---", "+0", "1-", " -", "++ ", "x+",
-                                          "m+", "-p", "mmm", "P", "PP", "mx"};
-    for (size_t k = 0; k < sizeof taken / sizeof taken[0]; k++) assert(selftest_sign_forcing(taken[k]));
-    for (size_t k = 0; k < sizeof refused / sizeof refused[0]; k++) assert(!selftest_sign_forcing(refused[k]));
+/* the sign protocol's verdict: (+1, +1) is variant 0, another sign fails, and no choice is logged only */
+static void test_selftest_sign_verdict(void) {
+    assert(selftest_sign_verdict(0) == SELFTEST_SIGN_PASS);
+    assert(selftest_sign_verdict(1) == SELFTEST_SIGN_FAIL);
+    assert(selftest_sign_verdict(2) == SELFTEST_SIGN_FAIL);
+    assert(selftest_sign_verdict(3) == SELFTEST_SIGN_FAIL);
+    assert(selftest_sign_verdict(-1) == SELFTEST_SIGN_UNRESOLVED);
+}
+
+/* the known reset deviation: DLSS, improving, and with preset M only (K, L and the default are not it) */
+static void test_selftest_reset_known(void) {
+    assert(selftest_reset_known(1, 1, SNX_UPSCALER_PRESET_M));
+    assert(!selftest_reset_known(0, 1, SNX_UPSCALER_PRESET_M));
+    assert(!selftest_reset_known(1, 0, SNX_UPSCALER_PRESET_M));
+    assert(!selftest_reset_known(1, 1, SNX_UPSCALER_PRESET_K));
+    assert(!selftest_reset_known(1, 1, SNX_UPSCALER_PRESET_L));
+    assert(!selftest_reset_known(1, 1, SNX_UPSCALER_PRESET_DEFAULT));
 }
 
 /* DL2's sign protocol, its decision (selftest_sign_choose) */
@@ -6316,8 +6326,9 @@ int main(void) {
     test_upscaler_protocol();
     test_upscaler_modes();
     test_upscaler_state();
-    test_selftest_sign_forcing();
     test_selftest_sign_protocol();
+    test_selftest_sign_verdict();
+    test_selftest_reset_known();
     test_selftest_edges();
     puts("temporal_math: ok");
     return 0;

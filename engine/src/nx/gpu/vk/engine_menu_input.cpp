@@ -9,6 +9,9 @@
 #include "nx/gpu/vk/engine_menu_input.h"
 
 #include <cstdio>
+#include <cstring>
+
+#include "nx/gpu/vk/menu_rows.h"
 
 void EngineMenuPlayerItem(int index, const char* controller, char* out, size_t n) {
     if (out == nullptr || n == 0) return;
@@ -91,9 +94,25 @@ bool EngineMenuPadClearEnabled(const SnxPadMap* map, int bit) {
     return map != nullptr && snx_pad_map_find(map, bit) >= 0;
 }
 
+unsigned EngineMenuPadPossible(const SnxPadMap* map, int bit, bool menu_open) {
+    if (map == nullptr || bit < 0 || bit >= SNX_PAD_BUTTONS) return 0u;
+    unsigned possible = menu_open ? menu::MenuActionBit(menu::MenuAction::kBind) : 0u;
+    if (EngineMenuPadClearEnabled(map, bit)) possible |= menu::MenuActionBit(menu::MenuAction::kClear);
+    return possible;
+}
+
+unsigned EngineMenuKeyPossible(const ImguiKeybind* bind, bool menu_open) {
+    if (bind == nullptr || bind->locked != 0) return 0u;
+    unsigned possible = menu_open ? menu::MenuActionBit(menu::MenuAction::kBind) : 0u;
+    if (std::strcmp(bind->keys, "None") != 0) possible |= menu::MenuActionBit(menu::MenuAction::kUnbind);
+    if (bind->custom != 0) possible |= menu::MenuActionBit(menu::MenuAction::kDefault);
+    return possible;
+}
+
 #ifndef ENGINE_MENU_PURE_TEST
 
 #include "imgui.h"
+#include "nx/gpu/vk/engine_menu_game.h"
 #include "nx/gpu/vk/md3/md3_theme.h"
 #include "nx/gpu/vk/md3/md3_widgets.h"
 
@@ -112,30 +131,100 @@ void ui_unlock(void);
 namespace {
 
 constexpr int kKeyNameMax = 64;
-// The supporting text of a key row: the keys and the default mark.
-constexpr int kKeyRowTextMax = IMGUI_KEYBIND_KEYS + 16;
+constexpr int kKeyRowKeyMax = 16;
+constexpr int kKeyPaneTitleMax = 64;
+constexpr int kKeyPaneFactCount = 2;
 constexpr int kCaptureCancelled = -1; // imgui_keybind_captured: Esc or a loss of the focus
 
-// The right part of a key row holds the three text buttons of the old window.
-constexpr float kKeyRowRightWidthPx = 280.0f;
-// The right part of a button map row holds the chip and its two text buttons.
-constexpr float kPadMapRightWidthPx = 240.0f;
+constexpr int kPadRowKeyMax = 16;
+constexpr int kPadPaneTitleMax = 64;
+constexpr int kPadPaneFactCount = 2;
+constexpr int kPadPaneRangeMax = 32;
+constexpr int kSettingKeyMax = 32;
+constexpr int kSettingValueMax = 8;
+constexpr int kOwnMapLineMax = 48;
+constexpr int kPlayerAll = 0;
+constexpr int kPlayerItemMax = 64;
+constexpr int kSwapChoiceCount = 3;
+constexpr int kRumbleSourceChoiceCount = 2;
+constexpr int kRumbleMin = 0;
+constexpr int kRumbleMax = 100;
+constexpr int kRumbleStep = 10;
+constexpr int kRumbleDefault = 100;
 
-constexpr const char* kKeyBindingsHelp =
-    "Bind, then press the key. A key marked (default) is the default of its button. "
-    "Esc cancels, and F1 to F12, Pause and Alt cannot be bound.";
+constexpr const char* kKeyboardGroup = "Key bindings";
+constexpr const char* kKeyWaitingValue = "Press a key...";
+constexpr const char* kKeyPaneTitleFormat = "Console button: %s";
+constexpr const char* kKeyPaneHelp = "The key that sends this button.";
+constexpr const char* kKeyPaneWaitingHelp = "Press a key. Esc or a click cancels.";
+constexpr const char* kKeyFactName = "Key";
+constexpr const char* kKeyFactDefault = "Default";
 constexpr const char* kKeyNoName = "That key has no name that can be saved, so it cannot be bound.";
-constexpr const char* kKeyCaptureHint = "Press a key (Esc cancels)";
+constexpr const char* kKeyReservedNote = "F1 to F12, Pause and Alt cannot be bound.";
+constexpr const char* kKeyResetLabel = "Reset all to the defaults";
 constexpr const char* kPadCaptureHint = "Press a button...";
-constexpr const char* kPadCaptureHelp = "Press a gamepad button. Escape or a click cancels.";
+constexpr const char* kPadCaptureHelp = "Press a gamepad button. Esc or a click cancels.";
 constexpr const char* kKeyboardLocked = "keyboard_map is set on the command line for this run.";
-constexpr const char* kButtonMapHelp =
-    "The Switch button that each control of a gamepad sends. A button that another control sends "
-    "goes to this one's old control, so no button is lost. This is the map of every player "
-    "(a player's own gamepad_pN_map in the .ini goes over it).";
 constexpr const char* kGamepadLocked = "gamepad_map is set on the command line for this run.";
 
+constexpr const char* kPlayerGroup = "Player";
+constexpr const char* kSettingsGroup = "Settings";
+constexpr const char* kButtonMapGroup = "Button map";
+constexpr const char* kPlayerRowKey = "controller-player";
+constexpr const char* kSwapRowKey = "controller-swap";
+constexpr const char* kRumbleSourceRowKey = "controller-rumble-source";
+constexpr const char* kRumbleRowKey = "controller-rumble";
+constexpr const char* kPadRowKeyFormat = "pad-%d";
+constexpr const char* kControllersModelPage = "Controllers";
+constexpr const char* kPlayerRowLabel = "Settings for";
+constexpr const char* kPlayerPaneHelp =
+    "Whose settings and button map this page shows. A player without their own values uses those of All players.";
+constexpr const char* kSwapRowLabel = "Swap A and B";
+constexpr const char* kSwapPaneHelp = "Swaps A and B for this player. As All uses the setting of All players.";
+constexpr const char* kRumbleSourceRowLabel = "Rumble source";
+constexpr const char* kRumbleSourcePaneHelp =
+    "As All uses the rumble strength of All players. Own gives this player its own strength.";
+constexpr const char* kRumbleRowLabel = "Rumble";
+constexpr const char* kRumblePaneHelp = "How strongly the controllers of this player vibrate.";
+constexpr const char* kPadPaneTitleFormat = "Console button: %s";
+constexpr const char* kPadPaneHelp =
+    "The control that sends this button. If another button uses the new control, the two swap.";
+constexpr const char* kPadFactControl = "Control";
+constexpr const char* kPadFactDefault = "Default";
+constexpr const char* kPadResetLabel = "Reset to the console's layout";
+constexpr const char* kPadUseAllLabel = "Use the All map";
+
+const char* const kSwapItems[kSwapChoiceCount] = {"As All", "Off", "On"};
+const char* const kRumbleSourceItems[kRumbleSourceChoiceCount] = {"As All", "Own"};
+
 EngineMenuCapture g_capture{kEngineMenuCaptureNone, ENGINE_MENU_CAPTURE_NONE, false, false};
+// The frame's key view and the strings of its rows and pane, alive until the end of the frame.
+ImguiKeybind g_key_view[IMGUI_KEYBIND_COUNT];
+char g_key_row_keys[IMGUI_KEYBIND_COUNT][kKeyRowKeyMax];
+char g_key_pane_title[kKeyPaneTitleMax];
+menu::MenuPaneFact g_key_pane_facts[kKeyPaneFactCount];
+menu::MenuPaneButton g_key_reset_button;
+
+// The Controllers page's frame data, alive until the end of the frame.
+SnxPadMap g_shown_map;
+int g_player_has_own = 0;
+bool g_map_locked = false;
+bool g_map_custom = false;
+char g_player_items[ENGINE_MENU_PLAYER_ITEMS][kPlayerItemMax];
+const char* g_player_item_ptrs[ENGINE_MENU_PLAYER_ITEMS];
+char g_pad_row_keys[SNX_PAD_BUTTONS][kPadRowKeyMax];
+ImguiSettingRow g_swap_setting{};
+ImguiSettingRow g_rumble_setting{};
+int g_swap_index = 0;
+int g_rumble_source = 0;
+int g_rumble_own_value = 0;
+int g_rumble_all_value = kRumbleDefault;
+char g_rumble_value_text[kSettingValueMax];
+char g_pad_pane_title[kPadPaneTitleMax];
+menu::MenuPaneFact g_pad_pane_facts[kPadPaneFactCount];
+char g_own_map_line[kOwnMapLineMax];
+char g_pane_range[kPadPaneRangeMax];
+menu::MenuPaneButton g_pad_page_button;
 
 void CaptureStop() {
     if (g_capture.row == kEngineMenuCaptureNone) return;
@@ -156,16 +245,21 @@ void CaptureStart(int device, int row) {
 
 // The key that the capture took goes to the row that asked for it; a cancel or
 // an unnamed key ends the wait.
-void CaptureTake(const ImguiKeybind* keys) {
-    if (g_capture.device != ENGINE_MENU_CAPTURE_KEYBOARD || g_capture.row == kEngineMenuCaptureNone ||
-        keys == nullptr)
-        return;
+void CaptureTake() {
+    if (g_capture.device != ENGINE_MENU_CAPTURE_KEYBOARD || g_capture.row == kEngineMenuCaptureNone) return;
     char key[kKeyNameMax];
     const int result = imgui_keybind_captured(key, sizeof key);
     if (result == 0) return;
-    if (result > 0) imgui_keybind_set(keys[g_capture.row].button, key);
+    if (g_capture.row >= 0 && g_capture.row < IMGUI_KEYBIND_COUNT) {
+        const char* button = g_key_view[g_capture.row].button;
+        if (result > 0 && button != nullptr) imgui_keybind_set(button, key);
+    }
     g_capture.unnamed = result < 0 && result != kCaptureCancelled;
     EngineMenuCaptureStop(g_capture);
+}
+
+bool KeyboardRowWaiting(int row) {
+    return g_capture.device == ENGINE_MENU_CAPTURE_KEYBOARD && g_capture.row == row;
 }
 
 // The control that the gamepad capture took: -1 while it waits, -2 when Esc or a
@@ -179,66 +273,6 @@ int PadCaptureTake() {
     return result > 0 ? control : -2;
 }
 
-void DrawKeyRow(const ImguiKeybind& bind, int row, bool menu_open) {
-    const md3::Theme& theme = md3::CurrentTheme();
-    const float s = theme.scale;
-    const bool capturing = g_capture.device == ENGINE_MENU_CAPTURE_KEYBOARD && g_capture.row == row;
-    char text[kKeyRowTextMax];
-    if (bind.custom)
-        std::snprintf(text, sizeof text, "%s", bind.keys);
-    else
-        std::snprintf(text, sizeof text, "%s (default)", bind.keys);
-    char id[32];
-    std::snprintf(id, sizeof id, "##key_%d", row);
-    ImGui::PushID(row);
-    md3::RowBegin(id, bind.button, capturing ? kKeyCaptureHint : text, false,
-                  kKeyRowRightWidthPx * s, md3::kButtonHeightPx * s);
-    ImGui::BeginDisabled(!menu_open);
-    if (md3::Button("##bind", capturing ? "Cancel" : "Bind", md3::ButtonKind::Text)) {
-        if (capturing)
-            CaptureStop();
-        else
-            CaptureStart(ENGINE_MENU_CAPTURE_KEYBOARD, row);
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (md3::Button("##none", "None", md3::ButtonKind::Text)) imgui_keybind_set(bind.button, "None");
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!bind.custom);
-    if (md3::Button("##default", "Default", md3::ButtonKind::Text))
-        imgui_keybind_set(bind.button, nullptr);
-    ImGui::EndDisabled();
-    md3::RowEnd();
-    ImGui::PopID();
-}
-
-void DrawKeyBindings(bool menu_open) {
-    if (md3::AnyPopupOpen()) CaptureStop();
-    if (EngineMenuCaptureDrawn(g_capture, ENGINE_MENU_CAPTURE_KEYBOARD, menu_open)) CaptureStop();
-    ImguiKeybind keys[IMGUI_KEYBIND_COUNT];
-    imgui_keybind_view(keys);
-    CaptureTake(keys);
-    md3::SectionTitle("Key bindings");
-    md3::BodyText(kKeyBindingsHelp);
-    if (g_capture.unnamed) md3::BodyText(kKeyNoName);
-    const bool locked = keys[0].locked != 0;
-    if (locked) md3::BodyText(kKeyboardLocked);
-    ImGui::BeginDisabled(locked);
-    for (int row = 0; row < IMGUI_KEYBIND_COUNT; ++row) DrawKeyRow(keys[row], row, menu_open);
-    if (md3::Button("##key_reset_all", "Reset all to the defaults", md3::ButtonKind::Outlined))
-        imgui_keybind_set(nullptr, nullptr);
-    ImGui::EndDisabled();
-}
-
-constexpr int kPlayerAll = 0;
-constexpr int kPlayerItemMax = 64;
-constexpr float kPlayerRowWidthPx = 360.0f;
-constexpr float kPlayerComboWidthPx = 220.0f;
-constexpr float kPlayerSliderWidthPx = 240.0f;
-
-constexpr const char* kPlayerCardId = "##controllers_player_card";
-constexpr const char* kSettingsCardId = "##controllers_settings_card";
-constexpr const char* kMapCardId = "##controllers_map_card";
 constexpr const char* kUseAllDialogId = "controllers_use_all_dialog";
 constexpr const char* kUseAllTitle = "Use the All map?";
 constexpr const char* kUseAllFormat = "Player %d will use the map of All players. Its own map is deleted.";
@@ -257,136 +291,12 @@ void PlayerKey(int player, const char* suffix, char* out, size_t n) {
 
 bool ReadPlayerRow(const char* key, ImguiSettingRow* row) { return key != nullptr && imgui_settings_row_key(key, row); }
 
-void DrawPlayerCard() {
-    const md3::Theme& theme = md3::CurrentTheme();
-    const float s = theme.scale;
-    char storage[ENGINE_MENU_PLAYER_ITEMS][kPlayerItemMax];
-    const char* items[ENGINE_MENU_PLAYER_ITEMS];
-    ui_lock();
-    for (int i = 0; i < ENGINE_MENU_PLAYER_ITEMS; ++i) {
-        EngineMenuPlayerItem(i, i == kPlayerAll ? nullptr : gamepad_player_name(i - 1), storage[i], sizeof storage[i]);
-        items[i] = storage[i];
-    }
-    ui_unlock();
-    md3::CardBegin(kPlayerCardId);
-    md3::SectionTitle("Player");
-    md3::RowBegin("##controllers_player", "Player", nullptr, false, kPlayerRowWidthPx * s,
-                  md3::kDropdownHeightPx * s);
-    int chosen = g_player;
-    if (md3::Combo("##player", &chosen, items, ENGINE_MENU_PLAYER_ITEMS) && chosen != g_player) {
-        CaptureStop();
-        g_player = chosen;
-    }
-    md3::RowEnd();
-    md3::CardEnd();
-}
-
-void DrawSwapRow(int player) {
-    char key[32];
-    PlayerKey(player, "swap_ab", key, sizeof key);
-    ImguiSettingRow row{};
-    if (!ReadPlayerRow(key, &row)) return;
-    const md3::Theme& theme = md3::CurrentTheme();
-    const float s = theme.scale;
-    const bool locked = (row.flags & IMGUI_SETTING_LOCKED) != 0;
-    static const char* const items[3] = {"As All", "Off", "On"};
-    const int index = EngineMenuSwapIndex(row.ivalue);
-    ImGui::BeginDisabled(locked);
-    md3::RowBegin("##player_swap_ab", "Swap A and B", nullptr, false, kPlayerComboWidthPx * s,
-                  md3::kDropdownHeightPx * s);
-    int chosen = index;
-    if (md3::Combo("##swap", &chosen, items, 3) && chosen != index) {
-        char value[8];
-        std::snprintf(value, sizeof value, "%d", EngineMenuSwapValue(chosen));
-        imgui_settings_set(row.key, value);
-    }
-    md3::RowEnd();
-    ImGui::EndDisabled();
-}
-
-void DrawRumbleRows(int player, int all_value) {
-    char key[32];
-    PlayerKey(player, "rumble", key, sizeof key);
-    ImguiSettingRow row{};
-    if (!ReadPlayerRow(key, &row)) return;
-    const md3::Theme& theme = md3::CurrentTheme();
-    const float s = theme.scale;
-    const bool locked = (row.flags & IMGUI_SETTING_LOCKED) != 0;
-    static const char* const sources[2] = {"As All", "Own"};
-    const int value = row.ivalue;
-    int source = EngineMenuRumbleSource(value);
-    ImGui::BeginDisabled(locked);
-    md3::RowBegin("##player_rumble_source", "Rumble source", nullptr, false, kPlayerComboWidthPx * s,
-                  md3::kDropdownHeightPx * s);
-    int chosen = source;
-    if (md3::Combo("##source", &chosen, sources, 2) && chosen != source) {
-        source = chosen;
-        char text[8];
-        std::snprintf(text, sizeof text, "%d", EngineMenuRumbleValue(chosen, value, all_value));
-        imgui_settings_set(row.key, text);
-    }
-    md3::RowEnd();
-    ImGui::EndDisabled();
-    if (source == 0) return;
-    const int current = EngineMenuRumbleValue(1, value, all_value);
-    int shown = current;
-    ImGui::BeginDisabled(locked);
-    md3::RowBegin("##player_rumble", "Rumble", nullptr, false, kPlayerSliderWidthPx * s,
-                  md3::kSliderItemHeightPx * s);
-    if (md3::SliderInt("##rumble", &shown, 0, 100, 10, "%d") && shown != current) {
-        char text[8];
-        std::snprintf(text, sizeof text, "%d", shown);
-        imgui_settings_set(row.key, text);
-    }
-    md3::RowEnd();
-    ImGui::EndDisabled();
-}
-
-void DrawControllerSettings(const char* model_page_name) {
-    md3::CardBegin(kSettingsCardId);
-    md3::SectionTitle("Settings");
-    if (g_player == kPlayerAll) {
-        EngineMenuDrawSettingsPage(model_page_name);
-    } else {
-        ImguiSettingRow rumble{};
-        const int all_value = ReadPlayerRow("gamepad_rumble", &rumble) ? rumble.ivalue : 100;
-        DrawSwapRow(g_player);
-        DrawRumbleRows(g_player, all_value);
-        md3::BodyText(kDeadzoneLine);
-    }
-    md3::CardEnd();
-}
-
 // The map as pad_map.h sees it: the view's bits, IMGUI_PADMAP_NONE (-1) for none.
 SnxPadMap PadMapFromView(const ImguiPadMap& view) {
     SnxPadMap map{};
     for (int control = 0; control < SNX_PAD_CONTROLS; ++control)
         map.bit[control] = static_cast<signed char>(view.bit[control]);
     return map;
-}
-
-enum { kPadRowNone, kPadRowBind, kPadRowCancel, kPadRowClear };
-
-// One row of a button map, by console button: its label, the control that sends
-// it now, Bind (Cancel while it waits) and Clear.
-int DrawPadRow(int bit, const SnxPadMap* map, bool capturing, const char* id) {
-    const md3::Theme& theme = md3::CurrentTheme();
-    const float s = theme.scale;
-    ImGui::PushID(bit);
-    md3::RowBegin(id, imgui_padmap_button_name(bit), nullptr, false, kPadMapRightWidthPx * s,
-                  md3::kButtonHeightPx * s);
-    md3::Chip(capturing ? kPadCaptureHint : EngineMenuPadChipText(map, bit));
-    ImGui::SameLine();
-    const bool bind = md3::Button("##bind", capturing ? "Cancel" : "Bind", md3::ButtonKind::Text);
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!EngineMenuPadClearEnabled(map, bit));
-    const bool clear = md3::Button("##clear", "Clear", md3::ButtonKind::Text);
-    ImGui::EndDisabled();
-    md3::RowEnd();
-    ImGui::PopID();
-    if (bind) return capturing ? kPadRowCancel : kPadRowBind;
-    if (clear) return kPadRowClear;
-    return kPadRowNone;
 }
 
 // The write path of a player's map: the view read, edited and stored under one
@@ -425,95 +335,93 @@ bool ClearPlayerPadButton(int player, int bit) {
     return changed != 0;
 }
 
-void DrawAllMap() {
-    ImguiPadMap view;
-    imgui_padmap_view(&view);
-    SnxPadMap shown = PadMapFromView(view);
-    if (g_capture.device == ENGINE_MENU_CAPTURE_GAMEPAD) {
-        const int bit = g_capture.row;
-        const int control = PadCaptureTake();
-        if (control >= 0) {
-            imgui_padmap_set(control, bit);
-            EngineMenuCaptureStop(g_capture);
-            imgui_padmap_view(&view);
-            shown = PadMapFromView(view);
-        }
-    }
-    md3::BodyText(kButtonMapHelp);
-    if (view.locked) md3::BodyText(kGamepadLocked);
-    ImGui::BeginDisabled(view.locked != 0);
-    for (int bit = 0; bit < SNX_PAD_BUTTONS; ++bit) {
-        const bool capturing = g_capture.device == ENGINE_MENU_CAPTURE_GAMEPAD && g_capture.row == bit;
-        const int action = DrawPadRow(bit, &shown, capturing, "##pad");
-        if (action == kPadRowBind) {
-            CaptureStart(ENGINE_MENU_CAPTURE_GAMEPAD, bit);
-        } else if (action == kPadRowCancel) {
-            CaptureStop();
-        } else if (action == kPadRowClear) {
-            const int control = snx_pad_map_find(&shown, bit);
-            if (control >= 0) imgui_padmap_set(control, SNX_PAD_NONE);
-        }
-    }
-    if (g_capture.device == ENGINE_MENU_CAPTURE_GAMEPAD) md3::BodyText(kPadCaptureHelp);
-    ImGui::BeginDisabled(!view.custom);
-    if (md3::Button("##padmap_reset", "Reset to the console's layout", md3::ButtonKind::Outlined))
-        imgui_padmap_reset();
-    ImGui::EndDisabled();
-    ImGui::EndDisabled();
-}
-
-void DrawPlayerMap(int player) {
-    SnxPadMap shown{};
-    int has_own = 0, swap_ab = 0;
+void AddPlayerRow() {
     ui_lock();
-    gamepad_player_map_view(player - 1, &shown, &has_own, &swap_ab);
+    for (int i = 0; i < ENGINE_MENU_PLAYER_ITEMS; ++i) {
+        EngineMenuPlayerItem(i, i == kPlayerAll ? nullptr : gamepad_player_name(i - 1), g_player_items[i],
+                             sizeof g_player_items[i]);
+        g_player_item_ptrs[i] = g_player_items[i];
+    }
     ui_unlock();
-    if (g_capture.device == ENGINE_MENU_CAPTURE_GAMEPAD) {
-        const int bit = g_capture.row;
-        const int control = PadCaptureTake();
-        if (control >= 0) {
-            ApplyPlayerPadChange(player, control, bit);
-            EngineMenuCaptureStop(g_capture);
-            ui_lock();
-            gamepad_player_map_view(player - 1, &shown, &has_own, &swap_ab);
-            ui_unlock();
-        }
-    }
-    if (has_own) {
-        char line[48];
-        std::snprintf(line, sizeof line, kOwnMapFormat, player);
-        md3::BodyText(line);
-    } else {
-        md3::BodyText(kUsesAllMapLine);
-    }
-    for (int bit = 0; bit < SNX_PAD_BUTTONS; ++bit) {
-        const bool capturing = g_capture.device == ENGINE_MENU_CAPTURE_GAMEPAD && g_capture.row == bit;
-        const int action = DrawPadRow(bit, &shown, capturing, "##player_pad");
-        if (action == kPadRowBind) {
-            CaptureStart(ENGINE_MENU_CAPTURE_GAMEPAD, bit);
-        } else if (action == kPadRowCancel) {
-            CaptureStop();
-        } else if (action == kPadRowClear) {
-            if (ClearPlayerPadButton(player, bit)) has_own = 1;
-        }
-    }
-    if (g_capture.device == ENGINE_MENU_CAPTURE_GAMEPAD) md3::BodyText(kPadCaptureHelp);
-    if (!has_own) return;
-    ImGui::Spacing();
-    if (md3::Button("##player_map_use_all", "Use the All map", md3::ButtonKind::Outlined)) {
-        g_use_all_requested = true;
-        g_use_all_player = player;
-    }
+    menu::MenuRow row{};
+    row.key = kPlayerRowKey;
+    row.group = kPlayerGroup;
+    row.label = kPlayerRowLabel;
+    row.kind = menu::MenuRowKind::kDropdown;
+    row.value = g_player_item_ptrs[g_player];
+    EngineMenuAddRow(row, menu::MenuControl{});
 }
 
-void DrawButtonMapCard() {
-    md3::CardBegin(kMapCardId);
-    md3::SectionTitle("Button map");
-    if (g_player == kPlayerAll)
-        DrawAllMap();
-    else
-        DrawPlayerMap(g_player);
-    md3::CardEnd();
+void AddOnePlayerSettingRows() {
+    char swap_key[kSettingKeyMax];
+    PlayerKey(g_player, "swap_ab", swap_key, sizeof swap_key);
+    const bool has_swap = ReadPlayerRow(swap_key, &g_swap_setting);
+    char rumble_key[kSettingKeyMax];
+    PlayerKey(g_player, "rumble", rumble_key, sizeof rumble_key);
+    const bool has_rumble = ReadPlayerRow(rumble_key, &g_rumble_setting);
+    ImguiSettingRow shared{};
+    g_rumble_all_value = ReadPlayerRow("gamepad_rumble", &shared) ? shared.ivalue : kRumbleDefault;
+    bool first = true;
+    if (has_swap) {
+        const bool locked = (g_swap_setting.flags & IMGUI_SETTING_LOCKED) != 0;
+        g_swap_index = EngineMenuSwapIndex(g_swap_setting.ivalue);
+        menu::MenuRow row{};
+        row.key = kSwapRowKey;
+        row.group = kSettingsGroup;
+        row.label = kSwapRowLabel;
+        row.kind = menu::MenuRowKind::kDropdown;
+        row.enabled = !locked;
+        row.value = kSwapItems[g_swap_index];
+        EngineMenuAddRow(row, menu::MenuControl{});
+        first = false;
+    }
+    if (!has_rumble) return;
+    const bool locked = (g_rumble_setting.flags & IMGUI_SETTING_LOCKED) != 0;
+    const int value = g_rumble_setting.ivalue;
+    g_rumble_source = EngineMenuRumbleSource(value);
+    g_rumble_own_value = EngineMenuRumbleValue(1, value, g_rumble_all_value);
+    menu::MenuRow source{};
+    source.key = kRumbleSourceRowKey;
+    source.group = first ? kSettingsGroup : nullptr;
+    source.label = kRumbleSourceRowLabel;
+    source.kind = menu::MenuRowKind::kDropdown;
+    source.enabled = !locked;
+    source.value = kRumbleSourceItems[g_rumble_source];
+    EngineMenuAddRow(source, menu::MenuControl{});
+    first = false;
+    if (g_rumble_source == 0) return;
+    menu::MenuRow row{};
+    menu::MenuControl control{};
+    row.key = kRumbleRowKey;
+    row.group = first ? kSettingsGroup : nullptr;
+    row.label = kRumbleRowLabel;
+    row.kind = menu::MenuRowKind::kSlider;
+    row.enabled = !locked;
+    std::snprintf(g_rumble_value_text, sizeof g_rumble_value_text, "%d", g_rumble_own_value);
+    row.value = g_rumble_value_text;
+    control.ivalue = g_rumble_own_value;
+    control.lo = kRumbleMin;
+    control.hi = kRumbleMax;
+    control.step = kRumbleStep;
+    EngineMenuAddRow(row, control);
+}
+
+void AddPadMapRows(bool menu_open) {
+    for (int bit = 0; bit < SNX_PAD_BUTTONS; ++bit) {
+        const bool waiting = g_capture.device == ENGINE_MENU_CAPTURE_GAMEPAD && g_capture.row == bit;
+        menu::MenuRow row{};
+        std::snprintf(g_pad_row_keys[bit], sizeof g_pad_row_keys[bit], kPadRowKeyFormat, bit);
+        row.key = g_pad_row_keys[bit];
+        row.group = bit == 0 ? kButtonMapGroup : nullptr;
+        row.label = imgui_padmap_button_name(bit);
+        row.kind = menu::MenuRowKind::kPadBinding;
+        row.enabled = g_player != kPlayerAll || !g_map_locked;
+        row.waiting = waiting;
+        row.arg = bit;
+        row.value = waiting ? kPadCaptureHint : EngineMenuPadChipText(&g_shown_map, bit);
+        row.possible = EngineMenuPadPossible(&g_shown_map, bit, menu_open);
+        EngineMenuAddRow(row, menu::MenuControl{});
+    }
 }
 
 // The confirm dialog of "Use the All map", with the focus on Cancel. Use All deletes the player's own map.
@@ -544,23 +452,294 @@ void DrawUseAllDialog() {
 
 } // namespace
 
+void EngineMenuKeyboardBuildRows(bool menu_open) {
+    if (md3::AnyPopupOpen()) CaptureStop();
+    if (EngineMenuCaptureDrawn(g_capture, ENGINE_MENU_CAPTURE_KEYBOARD, menu_open)) CaptureStop();
+    CaptureTake();
+    imgui_keybind_view(g_key_view);
+    for (int i = 0; i < IMGUI_KEYBIND_COUNT; ++i) {
+        const bool waiting = KeyboardRowWaiting(i);
+        menu::MenuRow row{};
+        std::snprintf(g_key_row_keys[i], sizeof g_key_row_keys[i], "key-%d", i);
+        row.key = g_key_row_keys[i];
+        row.group = i == 0 ? kKeyboardGroup : nullptr;
+        row.label = g_key_view[i].button;
+        row.kind = menu::MenuRowKind::kKeyBinding;
+        row.enabled = g_key_view[i].locked == 0;
+        row.waiting = waiting;
+        row.arg = i;
+        row.value = waiting ? kKeyWaitingValue : g_key_view[i].keys;
+        row.possible = EngineMenuKeyPossible(&g_key_view[i], menu_open);
+        EngineMenuAddRow(row, menu::MenuControl{});
+    }
+}
+
+void EngineMenuKeyboardRunAction(const menu::MenuRow& row, menu::MenuAction action) {
+    if (action == menu::MenuAction::kNone) return;
+    if (action == menu::MenuAction::kCancel) {
+        CaptureStop();
+        return;
+    }
+    if (action == menu::MenuAction::kResetAll) {
+        imgui_keybind_set(nullptr, nullptr);
+        return;
+    }
+    if (row.arg < 0 || row.arg >= IMGUI_KEYBIND_COUNT) return;
+    if (action == menu::MenuAction::kBind) {
+        if (!row.enabled || (row.possible & menu::MenuActionBit(menu::MenuAction::kBind)) == 0) return;
+        CaptureStart(ENGINE_MENU_CAPTURE_KEYBOARD, row.arg);
+        return;
+    }
+    if (action != menu::MenuAction::kUnbind && action != menu::MenuAction::kDefault) return;
+    const char* button = g_key_view[row.arg].button;
+    if (button == nullptr) return;
+    if (action == menu::MenuAction::kUnbind)
+        imgui_keybind_set(button, "None");
+    else
+        imgui_keybind_set(button, nullptr);
+}
+
+void EngineMenuKeyboardPane(const menu::MenuRow& row, menu::MenuPaneContent& content) {
+    content.buttons = nullptr;
+    content.button_count = 0;
+    if (row.kind != menu::MenuRowKind::kKeyBinding || row.arg < 0 || row.arg >= IMGUI_KEYBIND_COUNT)
+        return;
+    const ImguiKeybind& bind = g_key_view[row.arg];
+    std::snprintf(g_key_pane_title, sizeof g_key_pane_title, kKeyPaneTitleFormat,
+                  row.label != nullptr ? row.label : "");
+    content.title = g_key_pane_title;
+    content.help = row.waiting ? kKeyPaneWaitingHelp : kKeyPaneHelp;
+    g_key_pane_facts[0].name = kKeyFactName;
+    g_key_pane_facts[0].value = bind.keys;
+    g_key_pane_facts[1].name = kKeyFactDefault;
+    g_key_pane_facts[1].value = bind.defaults;
+    content.facts = g_key_pane_facts;
+    content.fact_count = kKeyPaneFactCount;
+    if (bind.locked != 0)
+        content.note = kKeyboardLocked;
+    else if (g_capture.unnamed)
+        content.note = kKeyNoName;
+    else
+        content.note = kKeyReservedNote;
+    bool any_custom = false;
+    bool locked = false;
+    for (int i = 0; i < IMGUI_KEYBIND_COUNT; ++i) {
+        if (g_key_view[i].custom != 0) any_custom = true;
+        if (g_key_view[i].locked != 0) locked = true;
+    }
+    g_key_reset_button = {};
+    g_key_reset_button.action = menu::MenuAction::kResetAll;
+    g_key_reset_button.label = kKeyResetLabel;
+    g_key_reset_button.kind = md3::ButtonKind::Outlined;
+    g_key_reset_button.enabled = any_custom && !locked && !EngineMenuCaptureActive();
+    g_key_reset_button.own_line = true;
+    content.buttons = &g_key_reset_button;
+    content.button_count = 1;
+}
+
+void EngineMenuControllersBuildRows(bool menu_open) {
+    if (md3::AnyPopupOpen()) CaptureStop();
+    if (EngineMenuCaptureDrawn(g_capture, ENGINE_MENU_CAPTURE_GAMEPAD, menu_open)) CaptureStop();
+    if (g_capture.device == ENGINE_MENU_CAPTURE_GAMEPAD && g_capture.row != kEngineMenuCaptureNone) {
+        const int bit = g_capture.row;
+        const int control = PadCaptureTake();
+        if (control >= 0 && bit >= 0 && bit < SNX_PAD_BUTTONS) {
+            if (g_player == kPlayerAll)
+                imgui_padmap_set(control, bit);
+            else
+                ApplyPlayerPadChange(g_player, control, bit);
+        }
+    }
+    if (g_player == kPlayerAll) {
+        ImguiPadMap view;
+        imgui_padmap_view(&view);
+        g_shown_map = PadMapFromView(view);
+        g_map_locked = view.locked != 0;
+        g_map_custom = view.custom != 0;
+        g_player_has_own = 0;
+    } else {
+        int swap_ab = 0;
+        ui_lock();
+        gamepad_player_map_view(g_player - 1, &g_shown_map, &g_player_has_own, &swap_ab);
+        ui_unlock();
+        g_map_locked = false;
+        g_map_custom = false;
+    }
+    AddPlayerRow();
+    if (g_player == kPlayerAll)
+        EngineMenuAddModelRows(kControllersModelPage, kSettingsGroup);
+    else
+        AddOnePlayerSettingRows();
+    AddPadMapRows(menu_open);
+}
+
+void EngineMenuControllersRunAction(const menu::MenuRow& row, menu::MenuAction action) {
+    if (action == menu::MenuAction::kNone) return;
+    if (action == menu::MenuAction::kCancel) {
+        CaptureStop();
+        return;
+    }
+    if (action == menu::MenuAction::kResetAll) {
+        if (g_player == kPlayerAll) {
+            imgui_padmap_reset();
+        } else {
+            g_use_all_requested = true;
+            g_use_all_player = g_player;
+        }
+        return;
+    }
+    if (row.kind != menu::MenuRowKind::kPadBinding || row.arg < 0 || row.arg >= SNX_PAD_BUTTONS) return;
+    if (action == menu::MenuAction::kBind) {
+        if (!row.enabled || (row.possible & menu::MenuActionBit(menu::MenuAction::kBind)) == 0) return;
+        CaptureStart(ENGINE_MENU_CAPTURE_GAMEPAD, row.arg);
+        return;
+    }
+    if (action != menu::MenuAction::kClear) return;
+    if (!row.enabled || (row.possible & menu::MenuActionBit(menu::MenuAction::kClear)) == 0) return;
+    if (g_player == kPlayerAll) {
+        const int control = snx_pad_map_find(&g_shown_map, row.arg);
+        if (control >= 0) imgui_padmap_set(control, SNX_PAD_NONE);
+    } else {
+        ClearPlayerPadButton(g_player, row.arg);
+    }
+}
+
+menu::MenuChoices EngineMenuControllersChoices(const menu::MenuRow& row) {
+    menu::MenuChoices result{};
+    if (row.key == nullptr) return result;
+    if (std::strcmp(row.key, kPlayerRowKey) == 0) {
+        result.items = g_player_item_ptrs;
+        result.count = ENGINE_MENU_PLAYER_ITEMS;
+        result.index = g_player;
+        return result;
+    }
+    if (g_player == kPlayerAll) return result;
+    if (std::strcmp(row.key, kSwapRowKey) == 0) {
+        result.items = kSwapItems;
+        result.count = kSwapChoiceCount;
+        result.index = g_swap_index;
+    } else if (std::strcmp(row.key, kRumbleSourceRowKey) == 0) {
+        result.items = kRumbleSourceItems;
+        result.count = kRumbleSourceChoiceCount;
+        result.index = g_rumble_source;
+    }
+    return result;
+}
+
+void EngineMenuControllersChoice(const menu::MenuRow& row, int index) {
+    if (row.key == nullptr) return;
+    if (std::strcmp(row.key, kPlayerRowKey) == 0) {
+        if (index < 0 || index >= ENGINE_MENU_PLAYER_ITEMS) return;
+        if (index != g_player) {
+            CaptureStop();
+            g_player = index;
+        }
+        return;
+    }
+    if (g_player == kPlayerAll) return;
+    char key[kSettingKeyMax];
+    char value[kSettingValueMax];
+    if (std::strcmp(row.key, kSwapRowKey) == 0) {
+        if (index < 0 || index >= kSwapChoiceCount) return;
+        PlayerKey(g_player, "swap_ab", key, sizeof key);
+        std::snprintf(value, sizeof value, "%d", EngineMenuSwapValue(index));
+        imgui_settings_set(key, value);
+        return;
+    }
+    if (std::strcmp(row.key, kRumbleSourceRowKey) != 0) return;
+    if (index < 0 || index >= kRumbleSourceChoiceCount) return;
+    PlayerKey(g_player, "rumble", key, sizeof key);
+    std::snprintf(value, sizeof value, "%d",
+                  EngineMenuRumbleValue(index, g_rumble_setting.ivalue, g_rumble_all_value));
+    imgui_settings_set(key, value);
+}
+
+void EngineMenuControllersInt(const menu::MenuRow& row, int value) {
+    if (g_player == kPlayerAll || row.key == nullptr) return;
+    if (std::strcmp(row.key, kRumbleRowKey) != 0) return;
+    if (value < kRumbleMin || value > kRumbleMax || value == g_rumble_own_value) return;
+    char key[kSettingKeyMax];
+    PlayerKey(g_player, "rumble", key, sizeof key);
+    char text[kSettingValueMax];
+    std::snprintf(text, sizeof text, "%d", value);
+    imgui_settings_set(key, text);
+}
+
+void EngineMenuControllersPane(const menu::MenuRow& row, menu::MenuPaneContent& content) {
+    content.buttons = nullptr;
+    content.button_count = 0;
+    if (row.setting != nullptr || row.key == nullptr) return;
+    if (std::strcmp(row.key, kPlayerRowKey) == 0) {
+        content.help = kPlayerPaneHelp;
+        content.note = g_player == kPlayerAll ? nullptr : kDeadzoneLine;
+        return;
+    }
+    if (std::strcmp(row.key, kSwapRowKey) == 0) {
+        content.help = kSwapPaneHelp;
+        content.note = EngineMenuPaneNoteText(&g_swap_setting);
+        return;
+    }
+    if (std::strcmp(row.key, kRumbleSourceRowKey) == 0) {
+        content.help = kRumbleSourcePaneHelp;
+        content.note = EngineMenuPaneNoteText(&g_rumble_setting);
+        return;
+    }
+    if (std::strcmp(row.key, kRumbleRowKey) == 0) {
+        content.help = kRumblePaneHelp;
+        std::snprintf(g_pane_range, sizeof g_pane_range, "%d to %d", kRumbleMin, kRumbleMax);
+        content.range_text = g_pane_range;
+        content.note = EngineMenuPaneNoteText(&g_rumble_setting);
+        return;
+    }
+    if (row.kind != menu::MenuRowKind::kPadBinding || row.arg < 0 || row.arg >= SNX_PAD_BUTTONS) return;
+    const int bit = row.arg;
+    std::snprintf(g_pad_pane_title, sizeof g_pad_pane_title, kPadPaneTitleFormat,
+                  row.label != nullptr ? row.label : "");
+    content.title = g_pad_pane_title;
+    content.help = row.waiting ? kPadCaptureHelp : kPadPaneHelp;
+    g_pad_pane_facts[0].name = kPadFactControl;
+    g_pad_pane_facts[0].value = EngineMenuPadChipText(&g_shown_map, bit);
+    SnxPadMap position{};
+    snx_pad_map_position(&position);
+    g_pad_pane_facts[1].name = kPadFactDefault;
+    g_pad_pane_facts[1].value = EngineMenuPadChipText(&position, bit);
+    content.facts = g_pad_pane_facts;
+    content.fact_count = kPadPaneFactCount;
+    if (g_player == kPlayerAll) {
+        content.note = g_map_locked ? kGamepadLocked : nullptr;
+    } else if (g_player_has_own != 0) {
+        std::snprintf(g_own_map_line, sizeof g_own_map_line, kOwnMapFormat, g_player);
+        content.note = g_own_map_line;
+    } else {
+        content.note = kUsesAllMapLine;
+    }
+    g_pad_page_button = {};
+    g_pad_page_button.action = menu::MenuAction::kResetAll;
+    g_pad_page_button.label = g_player == kPlayerAll ? kPadResetLabel : kPadUseAllLabel;
+    g_pad_page_button.kind = md3::ButtonKind::Outlined;
+    g_pad_page_button.enabled =
+        g_player == kPlayerAll ? (g_map_custom && !g_map_locked && !EngineMenuCaptureActive())
+                               : (g_player_has_own != 0 && !EngineMenuCaptureActive());
+    g_pad_page_button.own_line = true;
+    content.buttons = &g_pad_page_button;
+    content.button_count = 1;
+}
+
+void EngineMenuControllersDrawDialogs() { DrawUseAllDialog(); }
+
+// Clears the open request and the player of the All-map dialog.
+void EngineMenuControllersResetDialogs() {
+    g_use_all_requested = false;
+    g_use_all_player = 0;
+}
+
+bool EngineMenuCaptureActive() { return g_capture.row != kEngineMenuCaptureNone; }
+
+void EngineMenuCaptureCancel() { CaptureStop(); }
+
 void EngineMenuInputPage(bool keyboard_drawn, bool controllers_drawn) {
     if (g_capture.device == ENGINE_MENU_CAPTURE_KEYBOARD && !keyboard_drawn) CaptureStop();
     if (g_capture.device == ENGINE_MENU_CAPTURE_GAMEPAD && !controllers_drawn) CaptureStop();
-}
-
-void EngineMenuDrawKeyboardPage(bool menu_open) { DrawKeyBindings(menu_open); }
-
-void EngineMenuDrawControllersPage(const char* model_page_name, bool menu_open) {
-    if (model_page_name == nullptr) return;
-    if (md3::AnyPopupOpen()) CaptureStop();
-    if (EngineMenuCaptureDrawn(g_capture, ENGINE_MENU_CAPTURE_GAMEPAD, menu_open)) CaptureStop();
-    DrawPlayerCard();
-    ImGui::Spacing();
-    DrawControllerSettings(model_page_name);
-    ImGui::Spacing();
-    DrawButtonMapCard();
-    DrawUseAllDialog();
 }
 
 void EngineMenuInputFrameBegin() {

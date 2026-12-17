@@ -51,6 +51,7 @@ void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
     gmem_read(gva, host, size);
 }
 void vk_guest_peek(u64 gva, void* dst, u64 size) { gmem_read(gva, dst, size); }
+void vk_buf_readwatch_bracket(u64 gva, u64 len, int end) { (void)gva, (void)len, (void)end; }
 u8* gmem_host(u64 gva, u64 size) { return gmem_ptr(gva, size); }
 #define STAGE (8u << 20)
 #define STAGE_BUF ((VkBuffer)(uintptr_t)0x5157)

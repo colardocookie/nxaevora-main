@@ -5,10 +5,10 @@
 
 void arceus_graphics_unit_query(void);
 
-/* Queries the DLSS row from this unit: its line shares the run's count with the test's own query. */
+/* Queries the disabled Ultra Performance row from this unit: its line shares the run's count with the test's. */
 void arceus_graphics_unit_query(void) {
-    g_settings.upscaler = ARCEUS_UPSCALER_DLSS;
-    g_settings.upscaling_quality = ARCEUS_UPSCALING_QUALITY_NATIVE;
+    g_settings.upscaler = ARCEUS_UPSCALER_OFF;
+    g_settings.upscaling_quality = ARCEUS_UPSCALING_QUALITY_ULTRA_PERFORMANCE;
     g_settings.anti_aliasing = ARCEUS_ANTI_ALIASING_OFF;
-    arceus_graphics("SNX_ARCEUS_UPSCALER");
+    arceus_graphics("SNX_ARCEUS_SCENE_SCALE");
 }

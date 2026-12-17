@@ -31,10 +31,10 @@ _Static_assert(SNX_MODULE_TABLE_CALLS == offsetof(SnxUpscalerApi, instance_exten
                    sizeof(((SnxUpscalerApi*)0)->create) == sizeof(void*),
                "the table's six calls, shutdown after them, and since ABI 5 the output's format in the last place");
 
-/* The module at this full path, UTF-8, or NULL with why (SNX_MODULE_*). Its one function is handed the log. A file
-   that is refused is unloaded again: nothing of it was called but that function. One that is taken stays loaded
-   for the session. */
-const SnxUpscalerApi* vk_upscaler_module_load(const char* path, SnxUpscalerLog log, int* why) {
+/* The module at this full path, UTF-8, or NULL with why (SNX_MODULE_*). Its one function is handed the log and the
+   NGX data folder, a full path in UTF-8, or NULL when the host has none. A file that is refused is unloaded again:
+   nothing of it was called but that function. One that is taken stays loaded for the session. */
+const SnxUpscalerApi* vk_upscaler_module_load(const char* path, SnxUpscalerLog log, const char* data_dir, int* why) {
     SnxUpscalerEntry entry = NULL;
     const SnxUpscalerApi* table = NULL;
 #ifdef _WIN32
@@ -70,7 +70,7 @@ const SnxUpscalerApi* vk_upscaler_module_load(const char* path, SnxUpscalerLog l
 #endif
     if (!entry) *why = SNX_MODULE_NO_EXPORT;
     else {
-        table = entry(SNX_UPSCALER_ABI, log);
+        table = entry(SNX_UPSCALER_ABI, log, data_dir);
         *why = snx_module_table(table, SNX_UPSCALER_ABI); /* the number first, the calls only if it is ours */
     }
     if (*why == SNX_MODULE_OK) return table;

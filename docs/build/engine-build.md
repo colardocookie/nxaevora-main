@@ -118,6 +118,36 @@ The DLL names in this list are those of the state with `libLLVM-23`. The number 
 major version. When MSYS2 ships another major version, the names change, and you must find the new names again. Make the
 copy again after each build, because the build changes the program file.
 
+The CI makes the same kind of copy after each build of `main`. It runs `tools/package_portable.py`, which also copies the DLLs by itself and adds their licence texts. It then writes one zip with the top folder `NXAevora`. The steps of the CI and of the nightly builds are in [nightly-release.md](nightly-release.md).
+
+## 8. Build the DLSS module (optional)
+
+The DLSS module, `snx_upscaler_dlss.dll`, is optional. Without it, the DLSS item of the Upscaler row in the engine menu is grey, and the other upscalers work. The [DLSS section of the upscaling guide](../dev/engine/ai-upscaling.md#dlss) says where the module must be when the program runs.
+
+The builder needs the following.
+
+- Visual Studio 2022 Build Tools. The build uses the x64 environment of `vcvars64.bat`.
+- CMake and Ninja.
+- The NVIDIA DLSS SDK. The SDK is never in this repository. It must have the render presets K, L and M that the [DLSS Model Presets row](../dev/engine/ai-upscaling.md#dlss) uses.
+- An internet connection for the configure step. CMake downloads the Vulkan headers.
+
+Run the following command from the root of the repository, in PowerShell and not in the MSYS2 shell. Replace each placeholder in angle brackets with a path of your own.
+
+```powershell
+cmd /c 'call "<Visual Studio>\VC\Auxiliary\Build\vcvars64.bat" && cmake -S engine/msvc/upscaler_dlss -B <build folder> -G Ninja -DCMAKE_BUILD_TYPE=Release -DSNX_DLSS_SDK_DIR=<DLSS SDK folder> -DSNX_RUNTIME_SRC=<repository>/engine -DSNX_DLSS_DEPLOY_DIR=<program folder> && cmake --build <build folder>'
+```
+
+The build writes `snx_upscaler_dlss.dll` into the build folder. The option `SNX_DLSS_DEPLOY_DIR` names the folder of the program that loads the module. For a recompiled game, that is the folder of the game's program.
+
+If `SNX_DLSS_DEPLOY_DIR` is empty, which is the default, nothing is copied. You copy `snx_upscaler_dlss.dll` and `nvngx_dlss.dll` beside the program by hand. The file `nvngx_dlss.dll` is in the `lib/Windows_x86_64/rel` folder of the SDK.
+
+If `SNX_DLSS_DEPLOY_DIR` is set, each build copies both files into that folder. These cases stop the build.
+
+- Configure stops when the folder does not exist. Configure does not make the folder.
+- Configure stops when `lib/Windows_x86_64/rel/nvngx_dlss.dll` is missing from the SDK.
+- The build stops when the module imports `vulkan-1.dll`. This check runs before the copy.
+- The build stops when a copy fails, for example because the game runs and holds one of the files. Close the game before you build.
+
 ## Options
 
 The following table lists the CMake options that a user is likely to set. Give an option to `cmake --preset default`

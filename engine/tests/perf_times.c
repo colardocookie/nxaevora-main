@@ -3,6 +3,7 @@
 /* SNX_ARCEUS_PERF_TIMES's counting (gpu/perf_times.c): sums, largest values, the named waits, the counts and the
    line, which starts the next window empty. */
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/gpu.h" /* MapSite, for perf-map-sites: */
 #include "common/filesystem/host.h" /* PERF-32's PMW_* kinds */
 #include <pthread.h>
 #include <stdio.h>
@@ -1412,6 +1413,248 @@ static void test_draw_line_zero(void) {
     CHECK(strstr(line, "perf-draw: frames=1 "));
 }
 
+/* PERF-DRAW level 2's parts: a mark closes the open part and opens the next one, and a close at the end adds no sum */
+static void test_draw_sub_mark(void) {
+    static PerfTimes p;
+    memset(&p, 0, sizeof p);
+    PerfDrawSubOpen o = {PDS_NONE, 0};
+    perf_draw_sub_mark(&p, &o, PDS_GAP_HEAD, 100);
+    CHECK(o.part == PDS_GAP_HEAD && o.t0 == 100);
+    perf_draw_sub_mark(&p, &o, PDS_GAP_HOOKS, 350);
+    CHECK(p.draw_sub[PDS_GAP_HEAD].ns == 250 && p.draw_sub[PDS_GAP_HEAD].draws == 1);
+    perf_draw_sub_mark(&p, &o, PDS_NONE, 400);
+    CHECK(p.draw_sub[PDS_GAP_HOOKS].ns == 50 && p.draw_sub[PDS_GAP_HOOKS].draws == 1);
+    CHECK(o.part == PDS_NONE && o.t0 == 400);
+    for (int i = 0; i < PDS_PARTS; i++)
+        if (i != PDS_GAP_HEAD && i != PDS_GAP_HOOKS) CHECK(p.draw_sub[i].ns == 0 && p.draw_sub[i].draws == 0);
+    perf_draw_sub_mark(&p, &o, PDS_NONE, 900); /* a second close changes no sum */
+    CHECK(p.draw_sub[PDS_GAP_HEAD].ns == 250 && p.draw_sub[PDS_GAP_HEAD].draws == 1);
+    CHECK(p.draw_sub[PDS_GAP_HOOKS].ns == 50 && p.draw_sub[PDS_GAP_HOOKS].draws == 1);
+    CHECK(o.part == PDS_NONE);
+}
+
+/* a retried draw opens the same part twice: its times add and it counts 2 draws */
+static void test_draw_sub_mark_retry(void) {
+    static PerfTimes p;
+    memset(&p, 0, sizeof p);
+    PerfDrawSubOpen o = {PDS_NONE, 0};
+    perf_draw_sub_mark(&p, &o, PDS_BUFS_VTX, 100);
+    perf_draw_sub_mark(&p, &o, PDS_BUFS_VTX, 160);
+    perf_draw_sub_mark(&p, &o, PDS_NONE, 230);
+    CHECK(p.draw_sub[PDS_BUFS_VTX].ns == 130 && p.draw_sub[PDS_BUFS_VTX].draws == 2);
+}
+
+/* PERF-DRAW level 2's line: each part's ms a frame and us a draw, in table order, and then the reset of draw_sub */
+static void test_draw_sub_line(void) {
+    static PerfTimes p;
+    char line[4096];
+    memset(&p, 0, sizeof p);
+    /* 2 frames: part i has draws = i + 1 and ns = (i + 1) * (i + 2) * 250000, so ms a frame = (i + 1) * (i + 2) * 0.125
+       and us a draw = (i + 2) * 250.0 */
+    for (int i = 0; i < PDS_PARTS; i++) {
+        p.draw_sub[i].ns = (uint64_t)(i + 1) * (uint64_t)(i + 2) * 250000u;
+        p.draw_sub[i].draws = (uint64_t)(i + 1);
+    }
+    p.draw_step[PD_KEPT].ns = 1234;
+    p.draw_step[PD_KEPT].draws = 56;
+    p.draw_all.ns = 7890;
+    p.draw_all.draws = 12;
+    perf_draw_sub_line(&p, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-draw-sub: frames=2 head_entry=0.250/500.0 head_check=0.750/750.0"
+                       " head_submit=1.500/1000.0 head_rest=2.500/1250.0 gap_head=3.750/1500.0"
+                       " gap_hooks=5.250/1750.0 gap_tgt=7.000/2000.0 gap_cperf=9.000/2250.0"
+                       " gap_tdraw=11.250/2500.0 gap_check=13.750/2750.0 gap_key=16.500/3000.0"
+                       " bufs_vtx=19.500/3250.0 bufs_pref=22.750/3500.0 bufs_stor=26.250/3750.0"
+                       " bufs_setvs=30.000/4000.0 bufs_setfs=34.000/4250.0 bufs_idx=38.250/4500.0"
+                       " gap_xfbpre=42.750/4750.0 gap_pkey=47.500/5000.0 gap_keep=52.500/5250.0"
+                       " gap_pass=57.750/5500.0 gap_xend=63.250/5750.0 gap_object=69.000/6000.0"
+                       " gap_done=75.000/6250.0 tail_exit=81.250/6500.0") == 0);
+    CHECK(p.draw_step[PD_KEPT].ns == 1234 && p.draw_step[PD_KEPT].draws == 56);
+    CHECK(p.draw_all.ns == 7890 && p.draw_all.draws == 12);
+    perf_draw_sub_line(&p, 2, line, sizeof line); /* the next window starts empty */
+    CHECK(strcmp(line, "perf-draw-sub: frames=2 head_entry=0.000/0.0 head_check=0.000/0.0"
+                       " head_submit=0.000/0.0 head_rest=0.000/0.0 gap_head=0.000/0.0 gap_hooks=0.000/0.0"
+                       " gap_tgt=0.000/0.0 gap_cperf=0.000/0.0 gap_tdraw=0.000/0.0 gap_check=0.000/0.0"
+                       " gap_key=0.000/0.0 bufs_vtx=0.000/0.0 bufs_pref=0.000/0.0 bufs_stor=0.000/0.0"
+                       " bufs_setvs=0.000/0.0 bufs_setfs=0.000/0.0 bufs_idx=0.000/0.0"
+                       " gap_xfbpre=0.000/0.0 gap_pkey=0.000/0.0 gap_keep=0.000/0.0 gap_pass=0.000/0.0"
+                       " gap_xend=0.000/0.0 gap_object=0.000/0.0 gap_done=0.000/0.0"
+                       " tail_exit=0.000/0.0") == 0);
+    CHECK(p.draw_step[PD_KEPT].ns == 1234 && p.draw_step[PD_KEPT].draws == 56);
+    CHECK(p.draw_all.ns == 7890 && p.draw_all.draws == 12);
+}
+
+/* no draws: no division by zero, every part prints 0; frames 0 reads as 1, size 0 returns 0 */
+static void test_draw_sub_line_zero(void) {
+    static PerfTimes p;
+    char line[4096];
+    memset(&p, 0, sizeof p);
+    perf_draw_sub_line(&p, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-draw-sub: frames=2 head_entry=0.000/0.0 head_check=0.000/0.0"
+                       " head_submit=0.000/0.0 head_rest=0.000/0.0 gap_head=0.000/0.0 gap_hooks=0.000/0.0"
+                       " gap_tgt=0.000/0.0 gap_cperf=0.000/0.0 gap_tdraw=0.000/0.0 gap_check=0.000/0.0"
+                       " gap_key=0.000/0.0 bufs_vtx=0.000/0.0 bufs_pref=0.000/0.0 bufs_stor=0.000/0.0"
+                       " bufs_setvs=0.000/0.0 bufs_setfs=0.000/0.0 bufs_idx=0.000/0.0"
+                       " gap_xfbpre=0.000/0.0 gap_pkey=0.000/0.0 gap_keep=0.000/0.0 gap_pass=0.000/0.0"
+                       " gap_xend=0.000/0.0 gap_object=0.000/0.0 gap_done=0.000/0.0"
+                       " tail_exit=0.000/0.0") == 0);
+    CHECK(perf_draw_sub_line(&p, 1, line, 0) == 0);
+    perf_draw_sub_line(&p, 0, line, sizeof line);
+    CHECK(strstr(line, "perf-draw-sub: frames=1 head_entry=0.000/0.0 "));
+}
+
+/* PERF-DRAW level 2: write_changed's five parts by thread, ms a frame and us a result, then the window's reset */
+static void test_write_sub_line(void) {
+    static PerfWriteSub c;
+    char line[1024];
+    memset(&c, 0, sizeof c);
+    const uint64_t release_ns[PWC_PARTS] = {2000000, 3600000, 4800000, 6000000, 7200000};
+    const uint64_t elsewhere_ns[PWC_PARTS] = {600000, 1200000, 1800000, 2400000, 3000000};
+    perf_write_sub_add(&c, 1, release_ns, 10, 4, 20480);
+    perf_write_sub_add(&c, 0, elsewhere_ns, 6, 2, 12288);
+    perf_write_sub_line(&c, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-write-sub: frames=2 release=5.0 same=2.0 KB=10.0 compare=1.000/200.00"
+                       " rt=1.800/600.00 ptr=2.400/800.00 land=3.000/1000.00 mark=3.600/1200.00"
+                       " elsewhere=3.0 same=1.0 KB=6.0 compare=0.300/100.00 rt=0.600/300.00"
+                       " ptr=0.900/450.00 land=1.200/600.00 mark=1.500/750.00") == 0);
+    perf_write_sub_line(&c, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-write-sub: frames=2 release=0.0 same=0.0 KB=0.0 compare=0.000/0.00"
+                       " rt=0.000/0.00 ptr=0.000/0.00 land=0.000/0.00 mark=0.000/0.00"
+                       " elsewhere=0.0 same=0.0 KB=0.0 compare=0.000/0.00 rt=0.000/0.00"
+                       " ptr=0.000/0.00 land=0.000/0.00 mark=0.000/0.00") == 0);
+    CHECK(perf_write_sub_line(&c, 1, line, 0) == 0);
+}
+
+/* PERF-DRAW level 3: write_changed's three touch parts by thread, ms a frame and us a touched result, then reset */
+static void test_write_touch_line(void) {
+    static PerfWriteTouch c;
+    char line[1024];
+    memset(&c, 0, sizeof c);
+    const uint64_t release_ns[PWT_PARTS] = {2000000, 5000000, 8000000};
+    const uint64_t elsewhere_ns[PWT_PARTS] = {600000, 1200000, 1800000};
+    perf_write_touch_add(&c, 1, release_ns, 10, 3);
+    perf_write_touch_add(&c, 0, elsewhere_ns, 8, 2);
+    perf_write_touch_line(&c, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-write-touch: frames=2 release=5.0 nodst=1.5 res=1.000/200.00"
+                       " org=2.500/500.00 cur=4.000/800.00 elsewhere=4.0 nodst=1.0 res=0.300/75.00"
+                       " org=0.600/150.00 cur=0.900/225.00") == 0);
+    perf_write_touch_line(&c, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-write-touch: frames=2 release=0.0 nodst=0.0 res=0.000/0.00 org=0.000/0.00"
+                       " cur=0.000/0.00 elsewhere=0.0 nodst=0.0 res=0.000/0.00 org=0.000/0.00"
+                       " cur=0.000/0.00") == 0);
+    CHECK(perf_write_touch_line(&c, 1, line, 0) == 0);
+    perf_write_touch_line(&c, 0, line, sizeof line);
+    CHECK(strstr(line, "perf-write-touch: frames=1 ") != NULL);
+}
+
+/* perf_touch_lines reads each line's first byte and the last byte, twice at size 1, and nothing for no p or size */
+static void test_touch_lines(void) {
+    unsigned char buf[130];
+    memset(buf, 0, sizeof buf);
+    buf[0] = 1;
+    buf[PERF_TOUCH_LINE] = 2;
+    buf[2 * PERF_TOUCH_LINE] = 4;
+    buf[129] = 8;
+    CHECK(perf_touch_lines(buf, sizeof buf) == 1 + 2 + 4 + 8);
+    buf[PERF_TOUCH_LINE - 1] = 16;
+    CHECK(perf_touch_lines(buf, PERF_TOUCH_LINE) == 1 + 16);
+    CHECK(perf_touch_lines(buf, 1) == 1 + 1);
+    CHECK(perf_touch_lines(buf, 0) == 0);
+    CHECK(perf_touch_lines(NULL, sizeof buf) == 0);
+}
+
+/* SNX_ARCEUS_XFB_HOLD: each count a frame with 2 decimals, the maxima as they are, land_us of one landing, then the
+   next window starts empty */
+static void test_xfb_hold_line(void) {
+    static PerfXfbHold c;
+    char line[1024];
+    memset(&c, 0, sizeof c);
+    perf_xfb_hold_add(&c, XH_HELD, 10);
+    perf_xfb_hold_add(&c, XH_BYTES, 20480);
+    perf_xfb_hold_add(&c, XH_SUPERSEDED, 4);
+    perf_xfb_hold_add(&c, XH_DROPPED, 8);
+    perf_xfb_hold_add(&c, XH_LANDED_NEED, 12);
+    perf_xfb_hold_add(&c, XH_LANDED_ORDER, 14);
+    perf_xfb_hold_add(&c, XH_CALLS_DRAW, 16);
+    perf_xfb_hold_add(&c, XH_LANDED_DRAW, 18);
+    perf_xfb_hold_add(&c, XH_CALLS_READ, 20);
+    perf_xfb_hold_add(&c, XH_LANDED_READ, 22);
+    perf_xfb_hold_add(&c, XH_CALLS_WRITE, 24);
+    perf_xfb_hold_add(&c, XH_LANDED_WRITE, 26);
+    perf_xfb_hold_add(&c, XH_CALLS_MAP_RANGE, 28);
+    perf_xfb_hold_add(&c, XH_LANDED_MAP_RANGE, 30);
+    perf_xfb_hold_add(&c, XH_CALLS_MAP_CPU, 29);
+    perf_xfb_hold_add(&c, XH_LANDED_MAP_CPU, 31);
+    perf_xfb_hold_add(&c, XH_CALLS_MAP_FULL, 32);
+    perf_xfb_hold_add(&c, XH_LANDED_MAP_FULL, 34);
+    perf_xfb_hold_add(&c, XH_CALLS_SYNCWAIT, 36);
+    perf_xfb_hold_add(&c, XH_LANDED_SYNCWAIT, 38);
+    perf_xfb_hold_add(&c, XH_CALLS_SIGNAL, 40);
+    perf_xfb_hold_add(&c, XH_LANDED_SIGNAL, 42);
+    perf_xfb_hold_add(&c, XH_HELD_LEN_SUM, 44);
+    perf_xfb_hold_max(&c, XH_HELD_LEN_MAX, 45);
+    perf_xfb_hold_add(&c, XH_LOOKUPS, 46);
+    perf_xfb_hold_add(&c, XH_VISITED, 48);
+    perf_xfb_hold_add(&c, XH_LONG_WALKS, 50);
+    perf_xfb_hold_add(&c, XH_LAND_NS, 5200000);
+    perf_xfb_hold_max(&c, XH_LAND_MAX_NS, 3400000);
+    perf_xfb_hold_max(&c, XH_LAND_MAX_NS, 1200000); /* a smaller maximum does not change it */
+    perf_xfb_hold_line(&c, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-xfb-hold: frames=2 held=5.00 KB=10.00 superseded=2.00 dropped=4.00 landed_need=6.00"
+                       " landed_order=7.00 draw=8.00/9.00 read=10.00/11.00 write=12.00/13.00"
+                       " map_range=14.00/15.00 map_cpu=14.50/15.50 map_full=16.00/17.00 syncwait=18.00/19.00"
+                       " signal=20.00/21.00 held_len=22.00/45 lookups=23.00 visited=24.00 long_walks=25.00"
+                       " ms=2.60 max_ms=3.400 land_us=200.00") == 0);
+    perf_xfb_hold_line(&c, 2, line, sizeof line);
+    CHECK(strcmp(line, "perf-xfb-hold: frames=2 held=0.00 KB=0.00 superseded=0.00 dropped=0.00 landed_need=0.00"
+                       " landed_order=0.00 draw=0.00/0.00 read=0.00/0.00 write=0.00/0.00 map_range=0.00/0.00"
+                       " map_cpu=0.00/0.00 map_full=0.00/0.00 syncwait=0.00/0.00 signal=0.00/0.00 held_len=0.00/0"
+                       " lookups=0.00 visited=0.00 long_walks=0.00 ms=0.00 max_ms=0.000 land_us=0.00") == 0);
+    perf_xfb_hold_add(&c, XH_LAND_NS, 5200000); /* time without a landing: land_us is 0 */
+    perf_xfb_hold_line(&c, 2, line, sizeof line);
+    CHECK(strstr(line, " ms=2.60 max_ms=0.000 land_us=0.00") != NULL);
+    CHECK(perf_xfb_hold_line(&c, 1, line, 0) == 0);
+    char small[32];
+    memset(small, 0x7f, sizeof small);
+    CHECK(perf_xfb_hold_line(&c, 1, small + 1, 8) == 7);
+    CHECK(small[0] == 0x7f && small[8] == '\0' && small[9] == 0x7f);
+    CHECK(strncmp(small + 1, "perf-xf", 7) == 0);
+}
+
+/* PERF-DRAW: map changes by MapSite: calls/landed/ms totals of the window, sites with calls only, then the next window
+   starts empty; the longest line, all sites at their largest values, is 1147 bytes */
+static void test_map_site_line(void) {
+    static PerfMapSite c;
+    char line[1024];
+    memset(&c, 0, sizeof c);
+    perf_map_site_add(&c, MAP_SITE_ALIAS_MAP, 2, 3, 4500000);
+    perf_map_site_add(&c, MAP_SITE_GPU, 1, 2, 1000000);
+    perf_map_site_add(&c, -1, 5, 5, 5000000);            /* out of range: not counted */
+    perf_map_site_add(&c, PERF_MAP_SITE_N, 5, 5, 5000000); /* out of range: not counted */
+    CHECK(perf_map_site_line(&c, 2, line, sizeof line) > 0);
+    CHECK(strcmp(line, "perf-map-sites: frames=2 alias_map=2/3/4.50 gpu=1/2/1.00") == 0);
+    CHECK(perf_map_site_line(&c, 2, line, sizeof line) == 0); /* the line started the next window */
+    perf_map_site_add(&c, MAP_SITE_MAP, 4, 5, 1250000);
+    CHECK(perf_map_site_line(&c, 1, line, 0) == 0);
+    CHECK(perf_map_site_line(&c, 0, line, sizeof line) > 0);
+    CHECK(strcmp(line, "perf-map-sites: frames=1 map=4/5/1.25") == 0);
+    memset(line, 0x7f, sizeof line);
+    CHECK(perf_map_site_line(&c, 2, line, sizeof line) == 0); /* no calls: no line, the output stays as it was */
+    CHECK((unsigned char)line[0] == 0x7f);
+    perf_map_site_add(&c, MAP_SITE_UNMAP, 1, 1, 500000);
+    char small[32];
+    memset(small, 0x7f, sizeof small);
+    CHECK(perf_map_site_line(&c, 1, small + 1, 8) == 7);
+    CHECK(small[0] == 0x7f && small[8] == '\0' && small[9] == 0x7f);
+    CHECK(strncmp(small + 1, "perf-ma", 7) == 0);
+    memset(&c, 0, sizeof c);
+    for (int i = 0; i < (int)PERF_MAP_SITE_N; i++)
+        perf_map_site_add(&c, i, UINT64_MAX, UINT64_MAX, UINT64_MAX); /* the longest line */
+    char big[2048];
+    CHECK(perf_map_site_line(&c, UINT32_MAX, big, sizeof big) == 1147);
+    CHECK(big[1147] == '\0');
+}
+
 /* PC_END_XFB is the count of PE_XFB: perf_times_line prints it at its own place, the other end counts unchanged */
 static void test_end_xfb(void) {
     static PerfTimes p;
@@ -1440,6 +1683,15 @@ int main(void) {
     test_small_buffers();
     test_draw_line();
     test_draw_line_zero();
+    test_draw_sub_mark();
+    test_draw_sub_mark_retry();
+    test_draw_sub_line();
+    test_draw_sub_line_zero();
+    test_write_sub_line();
+    test_write_touch_line();
+    test_touch_lines();
+    test_xfb_hold_line();
+    test_map_site_line();
     test_end_xfb();
     test_copies();
     test_copies_full();

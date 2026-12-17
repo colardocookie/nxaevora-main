@@ -385,9 +385,41 @@ extern int g_vk_wsi_lock;
 /* SNX_ARCEUS_VK_VALIDATION=2: the validation layer's synchronization checks too (gpu/vk/device.c), read once */
 extern int g_vk_sync_validation;
 extern int g_gpu_releases; /* the renderer holds releases waiting to happen (renderer.h release_need) */
-/* the renderer's memory lock held across a change of backing. full is for CPU guest pages, whose GPU aliases are
-   unknown; GPU address space changes give the range. Begin is taken before the memory manager's own lock */
-extern void (*g_gpu_mapping_begin)(u64 gva, u64 size, int full);
+/* A guest CPU byte range, rounded out to 4 KiB pages by the caller */
+typedef struct {
+    u64 addr, size;
+} GuestSpan;
+/* The place of a mapping change, for the counters: each mem.c caller, the GPU mapping and the save state */
+typedef enum MapSite {
+    MAP_SITE_MAP,
+    MAP_SITE_UNMAP,
+    MAP_SITE_ALIAS_BEGIN,
+    MAP_SITE_ALIAS_END,
+    MAP_SITE_ALIAS_MAP,
+    MAP_SITE_ALIAS_UNMAP,
+    MAP_SITE_MAP_POOL,
+    MAP_SITE_UNMAP_POOL,
+    MAP_SITE_HEAP_SET,
+    MAP_SITE_MAP_PHYSICAL,
+    MAP_SITE_UNMAP_PHYSICAL,
+    MAP_SITE_MAP_CODE,
+    MAP_SITE_UNMAP_CODE,
+    MAP_SITE_RESTORE_BEGIN,
+    MAP_SITE_GPU,
+    MAP_SITE_SAVE,
+    MAP_SITE_N,
+} MapSite;
+/* A mapping change: full=0 gives the GPU range gva, size; full=1 and ncpu>0 the CPU spans; full=1 and ncpu==0
+   lands all. The caller owns ch and the spans until the hook returns */
+typedef struct {
+    u64 gva, size;
+    int full;
+    const GuestSpan* cpu;
+    int ncpu;
+    int site;
+} GpuMapChange;
+/* the renderer's memory lock held across a change of backing. Begin is taken before the memory manager's own lock */
+extern void (*g_gpu_mapping_begin)(const GpuMapChange* ch);
 extern void (*g_gpu_mapping_end)(void);
 
 /* ---- engines.c: the 3D engine's methods and the report semaphores */

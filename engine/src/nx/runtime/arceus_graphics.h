@@ -8,13 +8,15 @@
 #include "nx/gpu/vk/scale.h" /* vk_render_scale, vk_render_word: the render resolution sizes and words */
 #include "nx/gpu/vk/temporal_spatial.h" /* temporal_spatial_size: the size the spatial hand-over takes */
 #include "nx/runtime/platform/log.h" /* LOG_LIMIT: a row value this build does not offer */
+#include "nx/gpu/vk/upscaler_module.h" /* SNX_MODULE_DLSS_NAME: the module that the DLSS row value names */
+#include "nx/gpu/vk/upscaler_preset.h" /* SNX_UPSCALER_PRESET_*: the preset a switch text names */
 enum {
     ARCEUS_ANTI_ALIASING_OFF,
     ARCEUS_ANTI_ALIASING_FXAA,
     ARCEUS_ANTI_ALIASING_SMAA,
     ARCEUS_ANTI_ALIASING_TAA
 };
-/* The values of the Upscaler row. This build does not offer DLSS. */
+/* The values of the Upscaler row; DLSS is a module beside the program. */
 enum {
     ARCEUS_UPSCALER_OFF,
     ARCEUS_UPSCALER_DLSS,
@@ -22,6 +24,8 @@ enum {
     ARCEUS_UPSCALER_XESS,
     ARCEUS_UPSCALER_SPATIAL
 };
+/* The values of the DLSS Model Presets row; its words are k, m and l. */
+enum { ARCEUS_DLSS_PRESET_K, ARCEUS_DLSS_PRESET_M, ARCEUS_DLSS_PRESET_L };
 /* The values of the Upscaling quality row. This build does not offer Ultra Performance. */
 enum {
     ARCEUS_UPSCALING_QUALITY_NATIVE,
@@ -73,14 +77,37 @@ static inline const char* arceus_graphics_quality_word(int value) {
     if (value == ARCEUS_UPSCALING_QUALITY_ULTRA_PERFORMANCE) return "Ultra Performance";
     return "unknown";
 }
-/* 1 for the Upscaler row's values that scale the scene: FSR, XeSS and Spatial. Off and DLSS do not. */
+/* 1 for the Upscaler row's values that run an upscaler: DLSS, FSR, XeSS and Spatial. Off does not. */
 static inline int arceus_graphics_upscaler_active(int value) {
-    return value == ARCEUS_UPSCALER_FSR || value == ARCEUS_UPSCALER_XESS || value == ARCEUS_UPSCALER_SPATIAL;
+    return value == ARCEUS_UPSCALER_DLSS || value == ARCEUS_UPSCALER_FSR || value == ARCEUS_UPSCALER_XESS ||
+           value == ARCEUS_UPSCALER_SPATIAL;
 }
-/* The switch's name for the Upscaler row: fsr, xess or spatial, else none. */
+/* The switch's name for the Upscaler row: dlss, fsr, xess or spatial, else none. */
 static inline const char* arceus_graphics_upscaler(int value) {
-    if (!arceus_graphics_upscaler_active(value)) return NULL;
-    return value == ARCEUS_UPSCALER_FSR ? "fsr" : value == ARCEUS_UPSCALER_XESS ? "xess" : "spatial";
+    if (value == ARCEUS_UPSCALER_DLSS) return SNX_MODULE_DLSS_NAME;
+    if (value == ARCEUS_UPSCALER_FSR) return "fsr";
+    if (value == ARCEUS_UPSCALER_XESS) return "xess";
+    if (value == ARCEUS_UPSCALER_SPATIAL) return "spatial";
+    return NULL;
+}
+/* The switch's text for the DLSS Model Presets row: k, m or l, else none. */
+static inline const char* arceus_graphics_dlss_preset(int value) {
+    if (value == ARCEUS_DLSS_PRESET_K) return "k";
+    if (value == ARCEUS_DLSS_PRESET_M) return "m";
+    if (value == ARCEUS_DLSS_PRESET_L) return "l";
+    return NULL;
+}
+/* The contract's preset for a SNX_ARCEUS_DLSS_PRESET text: k, m or l. Another text is the module's default, named
+   in one line. */
+static inline int arceus_graphics_dlss_preset_value(const char* text) {
+    if (text) {
+        if (!strcmp(text, "k")) return SNX_UPSCALER_PRESET_K;
+        if (!strcmp(text, "m")) return SNX_UPSCALER_PRESET_M;
+        if (!strcmp(text, "l")) return SNX_UPSCALER_PRESET_L;
+    }
+    LOG_LIMIT(1, "arceus-graphics: SNX_ARCEUS_DLSS_PRESET=%s is not k, m or l; the module's default is sent\n",
+              text ? text : "none");
+    return SNX_UPSCALER_PRESET_DEFAULT;
 }
 /* The SNX_ARCEUS_SCENE_SCALE text for the Upscaling quality row: Native and Ultra Performance give none. */
 static inline const char* arceus_graphics_scene_scale(int value) {
@@ -111,6 +138,7 @@ static inline const char* arceus_graphics_row(const char* name) {
     if (scene_scale && !arceus_graphics_quality_usable(g_settings.upscaling_quality, g_settings.render_resolution))
         scene_scale = NULL;
     if (!strcmp(name, "SNX_ARCEUS_UPSCALER")) return arceus_graphics_upscaler(g_settings.upscaler);
+    if (!strcmp(name, "SNX_ARCEUS_DLSS_PRESET")) return arceus_graphics_dlss_preset(g_settings.dlss_model_presets);
     if (!strcmp(name, "SNX_ARCEUS_SCENE_SCALE")) return scene_scale;
     /* The row gives "1" only to show the intent: the fixed resolution is on by default, so "1" and no value act
        the same (temporal.c's fixed_resolution_on). */
@@ -140,5 +168,14 @@ static inline const char* arceus_graphics(const char* name) {
     }
     arceus_graphics_note_disabled(g_settings.upscaler, g_settings.upscaling_quality, g_settings.render_resolution);
     return row;
+}
+/* The contract's render preset for the adapter named, as the game hands it: DLSS's SNX_ARCEUS_DLSS_PRESET value, K
+   when that is unset; every other adapter the module's default. */
+static inline int arceus_graphics_upscaler_preset(const char* adapter) {
+    if (adapter && !strcmp(adapter, "dlss")) {
+        const char* text = arceus_graphics("SNX_ARCEUS_DLSS_PRESET");
+        return text ? arceus_graphics_dlss_preset_value(text) : SNX_UPSCALER_PRESET_K;
+    }
+    return SNX_UPSCALER_PRESET_DEFAULT;
 }
 #endif

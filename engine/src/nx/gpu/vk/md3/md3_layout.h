@@ -1,39 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
-// The pure layout and field edit rules of the engine menu. No ImGui, so the
-// layout test links this file alone.
+// The pure page scroll, field edit and fade rules of the engine menu. No ImGui, so the layout test links this file
+// alone.
 
 #pragma once
 
 #include <stddef.h>
 
 namespace md3 {
-
-// Decision 2 of the display layout brief: the width that a row's label and
-// supporting text may use. Each size is in pixels at the current theme scale.
-struct TextColumnInput {
-    float row_width;
-    float row_padding; // on each side
-    float icon_slot;   // leading restart icon slot, 0 when there is none
-    float right_width; // the right part
-    float gap;         // between the text and the right part
-};
-
-// The row width minus the two row paddings, the icon slot, the right part and
-// the gap, never below 0. A negative or not finite size counts as 0.
-float TextColumnWidth(const TextColumnInput& in);
-
-// Decision 1: the row height from the measured text block.
-struct RowHeightInput {
-    float text_height;      // label + gap + wrapped supporting text
-    float vertical_padding; // above and below the text
-    float min_height;       // the one-line or two-line row metric
-    float right_height;     // the right part
-};
-
-// The larger of min_height, right_height and the text block with its two
-// paddings. A negative or not finite size counts as 0.
-float SettingsRowHeight(const RowHeightInput& in);
 
 // Decision 5: the page scroll that shows the row of the focused nav item.
 struct PageScrollInput {
@@ -124,6 +98,28 @@ void FieldEditEnd(FieldEdit& state, bool error);
 // close that cancels the edits.
 void FieldEditCancel(FieldEdit& state);
 
+// The combo item disabled rule: true when index is one of the count indexes of
+// disabled. A NULL list or a count of 0 disables none.
+bool ComboItemDisabled(int index, const int* disabled, int disabled_count);
+
+// The number parse rule: true and the number in out when text is a whole
+// number in lo to hi; an int overflow is a failure.
+bool ParseNumber(const char* text, int lo, int hi, int* out);
+
+// The number field entry rule: line is the NUL-terminated text in size bytes,
+// typed is one UTF-16 character (0 for none), backspace removes the last
+// character, lo < 0 permits a leading '-' at index 0, and max_length is the
+// longest text without the terminator. Returns true when the line changed.
+bool NumberFieldInput(char* line, size_t size, unsigned int typed, bool backspace, int lo,
+                      size_t max_length);
+
+// The number field decision: Cancel wins over Commit and lost focus. Commit
+// and lost focus parse line with ParseNumber and give Commit and out, or
+// Error for invalid or out-of-range text. No flag gives Continue.
+enum class NumberFieldDecision { kContinue, kCancel, kCommit, kError };
+NumberFieldDecision NumberFieldDecide(bool cancel, bool commit, bool lost_focus, const char* line,
+                                      int lo, int hi, int* out);
+
 // The MD3 progress bar's pure rules. The indeterminate span is one period long,
 // in seconds, and the span is this part of the bar's width.
 inline constexpr float kProgressPeriodSeconds = 1.5f;
@@ -140,6 +136,10 @@ struct ProgressSpan {
     float end;
 };
 ProgressSpan IndeterminateSpan(float seconds);
+
+// True when the sample is above target_ms * factor. A target of 0 or less, a
+// factor of 0 or less, or a sample at the limit is not a spike.
+bool IsFrameTimeSpike(float sample, float target_ms, float factor);
 
 // The prepare screen's fade: 1 at the start, 0 at and after kPrepareFadeMs.
 // With reduce motion on, 0 at once.

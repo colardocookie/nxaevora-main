@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
-// The Debug page of the engine menu: the table of its settings rows and the
-// cards that draw them. The table has no ImGui, so the pure test reads it.
+// The Debug page of the engine menu: the table of its settings rows, the value
+// text formats and the page's rows, pane and fold actions. The table and the
+// formats have no ImGui, so the pure test reads them.
 
 #pragma once
 
@@ -54,11 +55,20 @@ const EngineMenuDebugEntry* EngineMenuDebugCardEntries(int card, int* count);
 // The title of a card, "" for a card outside the list.
 const char* EngineMenuDebugCardName(int card);
 
-#if defined(__cplusplus) && !defined(ENGINE_MENU_PURE_TEST)
-// The content of the Debug page. engine_menu.cpp owns the page window and its
-// scroll; this function draws the cards only.
-void EngineMenuDrawDebugPage(const ImguiFrame* frame);
+// The value text of the Frame, Hardware and Display rows: a frame rate, the GPU
+// load and a window size. An unknown value (-1, or a size below 1) is the em dash.
+void EngineMenuDebugFrameValue(float fps, char* out, size_t size);
+void EngineMenuDebugHardwareValue(int gpu_load, char* out, size_t size);
+void EngineMenuDebugSizeValue(int w, int h, char* out, size_t size);
 
-// The settings row helper of engine_menu.cpp that the page needs.
-void EngineMenuDrawDebugSettingRow(const ImguiSettingRow& row);
+#if defined(__cplusplus) && !defined(ENGINE_MENU_PURE_TEST)
+#include "nx/gpu/vk/menu_list.h"
+#include "nx/gpu/vk/menu_pane.h"
+
+// The rows, pane and fold action of the Debug page. The strings live in static buffers of the page file.
+void EngineMenuDebugBuildRows(const ImguiFrame* frame);
+void EngineMenuDebugRunAction(const menu::MenuRow& row, menu::MenuAction action);
+void EngineMenuDebugPane(const menu::MenuRow& row, menu::MenuPaneContent& content);
+// Closes the Developer settings fold when the engine menu's context is made again.
+void EngineMenuDebugReset(void);
 #endif

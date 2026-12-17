@@ -34,6 +34,7 @@
 #include "common/cpu/aarch64/cpu.h"
 #include "common/utilities/endian.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/aa_label.h"
 #include "nx/runtime/platform/tracy.h"
 #include "volk.h"
 #include "vk_mem_alloc.h"
@@ -178,6 +179,8 @@ u8* vk_stage_upload(u64 size, u64 align, VkBuffer* buf, u64* off);
 /* GPU-written storage, device-local when host-visible memory and its budget allow;
    includes the allocation for invalidation after its frame fence. */
 u8* vk_stage_output(u64 size, u64 align, VkBuffer* buf, u64* off, VmaAllocation* mem);
+/* the Vulkan memory property flags of an allocation */
+VkMemoryPropertyFlags vk_mem_flags(VmaAllocation mem);
 /* Host-cached memory for the current frame's GPU -> host copies, read after its fence once invalidated. */
 u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem);
 /* ends and submits the commands recorded since the last submit, waiting for wait (at wait_stage) and signaling signal.
@@ -842,6 +845,7 @@ int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off); /* no delayed 
 /* a copy of len bytes made now (data that changes within a frame), or of zeros when gva is 0 */
 int vk_buf_copy(u64 gva, u64 len, VkBuffer* buf, u64* off);
 int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off);
+void vk_buf_readwatch_bracket(u64 gva, u64 len, int end); /* the read probe's runtime bracket over a GPU range */
 typedef struct {
     u64 addr;
     u32 size;
@@ -869,7 +873,12 @@ int vk_buf_pending(u64 gva, u64 len); /* a pending graphics result overlaps the 
 int vk_buf_owned(u64 gva, u64 len);   /* GPU-owned bytes are on the range's pages: guest memory is stale there */
 u64 vk_buf_adds(void);                /* graphics results committed so far: as vk_compute_adds */
 int vk_buf_pending_any(void);         /* any graphics result is pending */
+int vk_buf_pending_landing(void);     /* a pending graphics result is not held */
 int vk_buf_pending_unsubmitted(void); /* one is in the commands recorded since the last submit */
+/* SNX_ARCEUS_XFB_HOLD: mark the result in g_prep (gva, size, buf) as held, or take out older exact held results */
+void vk_buf_xfb_hold(u64 gva, u32 size, VkBuffer buf);
+void vk_buf_xfb_supersede(u64 gva, u32 size);
+void vk_buf_xfb_drop(void); /* drop held results outside the frame window, without landing */
 /* renderdoc.c: with renderdoc set, RenderDoc loaded before the instance exists (load) and the frames
    renderdoc_frames names captured (present, at each present under vk_lock) */
 void vk_renderdoc_load(void);
@@ -931,6 +940,8 @@ void vk_buf_mem_need_map(u64 gva, u64 len);
 void vk_buf_before_write(u64 gva, u64 len);
 void vk_buf_land_syncwait(void);
 void vk_buf_land_map(void);
+void vk_buf_land_map_cpu(const GuestSpan* cpu, int ncpu);
+u64 vk_buf_held_landed(void); /* held results landed so far, never reset: vkr_mapping_begin takes its difference */
 int vk_buf_frame_land_one(u64 frame); /* one result of frame into guest memory: 1 landed, 0 none left (vk_lock) */
 void vk_buf_frame_done(u64 frame);    /* every result of frame in one hold (vk_lock); only the test harness uses it */
 void vk_buf_host_barrier(VkCommandBuffer cb, u64 frame);
@@ -1135,13 +1146,18 @@ void vk_postfx_scale(VkCommandBuffer cb, VkImage sc, VkImageView sc_view, VkImag
                      const float uv[4], const int dst[4], int mode, float sharpness);
 void vk_ui_swapchain_gone(void); /* its images' views go before the swapchain does */
 VkImageView vk_ui_swapchain_view(VkImage sc); /* the view of a swapchain image that ui.c made (gpu/vk/imgui.c draws on it) */
-/* gpu/vk/imgui.c: Dear ImGui's windows over the image, under vk_lock; its backend ends with the swapchain */
-void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h);
+/* gpu/vk/imgui.c: Dear ImGui's windows over the image, under vk_lock; its backend ends with the swapchain. frame is the
+   presented frame the label reports (g_vk_present + 1 for the game's, g_vk_present for vkr_refresh) */
+void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h, u32 frame);
 void vk_imgui_swapchain_gone(void);
 void vk_render_clear(GpuChannel* ch, u32 v);
 /* gpu/vk/temporal.c: the temporal probe (SNX_ARCEUS_TEMPORAL=probe). A draw is shown to it before it is recorded,
    and it runs its passes before the draw of the scene colour's first reader */
 int vk_temporal_enabled(void);
+/* This frame's result for the label: AA_FRAME_OFF, AA_FRAME_PROBE, AA_FRAME_TAA_RAN or AA_FRAME_TAA_NOT_RUN
+   (aa_label.h). On AA_FRAME_TAA_NOT_RUN, *reason is AA_REASON_VIEWPORT, AA_REASON_SCENE_UNKNOWN or
+   AA_REASON_GATE_STOPPED. Read on the GPU thread or by vkr_refresh on the main thread, both under vk_lock */
+int vk_temporal_frame(u32 frame, int* reason);
 void vk_temporal_draw(GpuChannel* ch, const VkSh* vs, const VkSh* fs0, Surf* const* sampled,
                       const u32* const* tic, const u32* const* tsc, int nt, Surf* const* rt, u32 n, Surf* zt);
 void vk_temporal_recorded(const VkViewport* viewport, const VkRect2D* scissor);

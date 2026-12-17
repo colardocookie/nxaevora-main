@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
-// The About page of the engine menu (engine_menu_about.h). The clipboard text, the log folder's URI and the third-party
-// notices' table have no ImGui, so the pure test links this file with ENGINE_MENU_PURE_TEST. The page follows the A2
-// mockup: a header band with the logo, the two cards, the notices' card and the two buttons.
+// The About page of the engine menu (engine_menu_about.h). The clipboard text, the log folder's URI and the
+// third-party notices' table have no ImGui, so the pure test links this file with ENGINE_MENU_PURE_TEST. The page is a
+// list of rows with a supporting pane: its rows, pane and actions follow the Game page.
 
 #include "nx/gpu/vk/engine_menu_about.h"
 
@@ -47,7 +47,6 @@ constexpr Notice kNotices[] = {
     {"ENet / zstd", "MIT / BSD-3-Clause"},
     {"miniz 3.1.2", "MIT"},
     {"lunasvg / plutovg", "MIT / MIT"},
-    {"VGA BIOS font", "Public domain"},
 };
 
 constexpr int kNoticeCount = static_cast<int>(sizeof kNotices / sizeof kNotices[0]);
@@ -132,7 +131,6 @@ int EngineMenuAboutNotice(int row, const char** name, const char** license) {
 #include "common/utilities/common.h"
 #include "imgui.h"
 #include "nx/gpu/vk/engine_menu_game.h"
-#include "nx/gpu/vk/md3/md3_theme.h"
 #include "nx/gpu/vk/md3/md3_widgets.h"
 // build_info.h, log.h and overlay.h hold C functions and have no extern "C" guard: a C++ unit needs the block.
 extern "C" {
@@ -143,37 +141,47 @@ extern "C" {
 
 namespace {
 
-// The sizes and gaps of the A2 mockup, pixels at 1080p.
-constexpr float kLogoSizePx = 96.0f;
-constexpr float kLogoCornerPx = 24.0f;
-constexpr float kHeroCornerPx = 28.0f;
-constexpr float kHeroPaddingXPx = 24.0f;
-constexpr float kHeroPaddingYPx = 20.0f;
-constexpr float kHeroGapPx = 14.0f;
-constexpr float kChipGapPx = 4.0f;
-constexpr float kColumnGapPx = 10.0f;
-constexpr float kButtonGapPx = 8.0f;
-// The vertical padding of md3::Chip around its text, for the header band's vertical centering.
-constexpr float kChipPadYPx = 5.0f;
-
-constexpr int kChipMax = 96;
+constexpr int kBuildPartMax = 96;
+constexpr int kVersionMax = 64;
 constexpr int kCopyMax = 1024;
 // 16 hex digits and the 0 after them.
 constexpr int kTitleIdMax = 17;
+constexpr int kNoticeKeyMax = 24;
+constexpr int kNoticeMax = 64;
 constexpr size_t kLogPathMax = 1400;
 constexpr size_t kLogUriMax = 3608;
 
-const char* const kCopyLabel = "Copy build info";
-const char* const kOpenLogLabel = "Open log folder";
-const char* const kLicenseTitle = "License";
-const char* const kNoticesTitle = "Third-party notices";
-const char* const kGameTitle = "Game";
-const char* const kLicenseText =
+constexpr const char* kEngineGroup = "NXAevora Engine";
+constexpr const char* kBuildKey = "about-build";
+constexpr const char* kBuildLabel = "Build";
+constexpr const char* kGameKey = "about-game";
+constexpr const char* kGameLabel = "Game";
+constexpr const char* kLicenseKey = "about-license";
+constexpr const char* kLicenseLabel = "License";
+constexpr const char* kLicenseValue = "GPL-3.0-or-later";
+constexpr const char* kLicenseText =
     "GPL-3.0-or-later. Unofficial project, not affiliated with the makers of the game. You need your own copy of the "
     "game.";
+constexpr const char* kNoticesKey = "about-notices";
+constexpr const char* kNoticesTitle = "Third-party notices";
+constexpr const char* kNoticesHelp = "The libraries and fonts that the engine uses, with their licenses.";
+constexpr const char* kToolsGroup = "Tools";
+constexpr const char* kCopyKey = "about-copy-build-info";
+constexpr const char* kCopyLabel = "Copy build info";
+constexpr const char* kCopyHelp = "Copies the build and the game version, for a bug report.";
+constexpr const char* kOpenLogKey = "about-open-log-folder";
+constexpr const char* kOpenLogLabel = "Open log folder";
+constexpr const char* kOpenLogHelp = "Opens the folder of the program's log file.";
 
-// The notices' card is closed at the start, and after the engine menu's context is made again.
+// The notices' fold is closed at the start, and after the engine menu's context is made again.
 bool g_notices_open;
+char g_branch_commit[kBuildPartMax];
+char g_compiler[kBuildPartMax];
+char g_os_arch[kBuildPartMax];
+char g_game_version[kVersionMax];
+char g_log_uri[kLogUriMax];
+char g_notice_keys[kNoticeMax][kNoticeKeyMax];
+menu::MenuPaneFact g_build_facts[3];
 
 void CopyTrimmed(const char* begin, const char* end, char* out, size_t size) {
     size_t len;
@@ -232,138 +240,6 @@ void CopyTitleId(unsigned long long id, char* out, size_t size) {
         std::snprintf(out, size, "%s", kUnknown);
 }
 
-void DrawHero() {
-    const md3::Theme& theme = md3::CurrentTheme();
-    const float s = theme.scale;
-    const float logo = kLogoSizePx * s;
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, md3::ToImU32(theme.scheme.secondary_container));
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, kHeroCornerPx * s);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(kHeroPaddingXPx * s, kHeroPaddingYPx * s));
-    ImGui::BeginChild("##about_hero", ImVec2(0.0f, 0.0f),
-                      ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding |
-                          ImGuiChildFlags_NavFlattened);
-    {
-        const ImVec2 logo_min = ImGui::GetCursorScreenPos();
-        const unsigned long long texture = imgui_about_logo_texture();
-        char branch_commit[kChipMax];
-        char compiler[kChipMax];
-        char os_arch[kChipMax];
-        ImGui::Dummy(ImVec2(logo, logo));
-        if (texture != 0) {
-            const ImTextureRef ref(static_cast<ImTextureID>(texture));
-            ImGui::GetWindowDrawList()->AddImageRounded(
-                ref, logo_min, ImVec2(logo_min.x + logo, logo_min.y + logo), ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
-                IM_COL32_WHITE, kLogoCornerPx * s);
-        }
-        ImGui::SameLine(0.0f, kHeroGapPx * s);
-        // Center the name and the chips vertically with the logo.
-        const float text_height =
-            theme.title_large + ImGui::GetStyle().ItemSpacing.y + theme.body_medium + 2.0f * kChipPadYPx * s;
-        if (logo > text_height)
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (logo - text_height) * 0.5f);
-        ImGui::BeginGroup();
-        md3::PushFontSize(md3::kTitleLargePx);
-        ImGui::PushStyleColor(ImGuiCol_Text, md3::ToImU32(theme.scheme.on_secondary_container));
-        ImGui::TextUnformatted(SNX_PROGRAM_NAME);
-        ImGui::PopStyleColor();
-        ImGui::PopFont();
-        SplitBuildLine(snx_build_info(), branch_commit, sizeof branch_commit, compiler, sizeof compiler, os_arch,
-                       sizeof os_arch);
-        md3::Chip(TextOrUnknown(branch_commit));
-        ImGui::SameLine(0.0f, kChipGapPx * s);
-        md3::Chip(TextOrUnknown(compiler));
-        ImGui::SameLine(0.0f, kChipGapPx * s);
-        md3::Chip(TextOrUnknown(os_arch));
-        ImGui::EndGroup();
-    }
-    ImGui::EndChild();
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor();
-}
-
-void DrawInfoRow(const char* label, const char* value) {
-    ImGui::TableNextRow();
-    ImGui::TableNextColumn();
-    md3::BodyText(label);
-    ImGui::TableNextColumn();
-    md3::BodyText(TextOrUnknown(value));
-}
-
-float DrawGameCard() {
-    EngineMenuGameCard game{};
-    char title_id[kTitleIdMax];
-    EngineMenuGameCardLoad(&game);
-    CopyTitleId(game.title_id, title_id, sizeof title_id);
-    md3::CardBegin("##about_game");
-    md3::SectionTitle(kGameTitle);
-    const float s = md3::CurrentTheme().scale;
-    md3::PushFontSize(md3::kBodyMediumPx);
-    const float label_width = ImGui::CalcTextSize("Title ID").x + kColumnGapPx * s;
-    ImGui::PopFont();
-    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(0.0f, 0.0f));
-    if (ImGui::BeginTable("##about_game_rows", 2, ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, label_width);
-        ImGui::TableSetupColumn("##value", ImGuiTableColumnFlags_WidthStretch);
-        DrawInfoRow("Title", game.title);
-        DrawInfoRow("Version", game.version);
-        DrawInfoRow("Title ID", title_id);
-        ImGui::EndTable();
-    }
-    ImGui::PopStyleVar();
-    md3::CardEnd();
-    return ImGui::GetItemRectSize().y;
-}
-
-void DrawLicenseCard(float game_height) {
-    const float s = md3::CurrentTheme().scale;
-    const float inner = game_height - 2.0f * md3::kCardPaddingPx * s;
-    md3::CardBegin("##about_license");
-    const float start = ImGui::GetCursorPosY();
-    md3::SectionTitle(kLicenseTitle);
-    md3::BodyText(kLicenseText);
-    const float extra = inner - (ImGui::GetCursorPosY() - start);
-    if (extra > 0.0f) ImGui::Dummy(ImVec2(0.0f, extra));
-    md3::CardEnd();
-}
-
-void DrawColumns() {
-    const float s = md3::CurrentTheme().scale;
-    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(kColumnGapPx * 0.5f * s, 0.0f));
-    if (ImGui::BeginTable("##about_columns", 2, ImGuiTableFlags_SizingStretchSame)) {
-        ImGui::TableNextColumn();
-        const float game_height = DrawGameCard();
-        ImGui::TableNextColumn();
-        DrawLicenseCard(game_height);
-        ImGui::EndTable();
-    }
-    ImGui::PopStyleVar();
-}
-
-void DrawNoticesCard() {
-    md3::CardBegin("##about_notices");
-    md3::ExpandHeader("##about_notices_header", kNoticesTitle, &g_notices_open);
-    if (g_notices_open && ImGui::BeginTable("##about_notice_rows", 2, ImGuiTableFlags_SizingStretchProp)) {
-        const md3::Theme& theme = md3::CurrentTheme();
-        const int count = EngineMenuAboutNoticeCount();
-        for (int i = 0; i < count; ++i) {
-            const char* name = nullptr;
-            const char* license = nullptr;
-            if (!EngineMenuAboutNotice(i, &name, &license)) continue;
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            md3::PushFontSize(md3::kBodyMediumPx);
-            ImGui::PushStyleColor(ImGuiCol_Text, md3::ToImU32(theme.scheme.on_surface_variant));
-            ImGui::Selectable(name, false, ImGuiSelectableFlags_SpanAllColumns);
-            ImGui::PopStyleColor();
-            ImGui::PopFont();
-            ImGui::TableNextColumn();
-            md3::BodyText(license);
-        }
-        ImGui::EndTable();
-    }
-    md3::CardEnd();
-}
-
 void CopyBuildInfo() {
     EngineMenuGameCard game{};
     char title_id[kTitleIdMax];
@@ -379,31 +255,131 @@ void OpenLogFolder(const char* uri) {
     overlay_about_request(OVERLAY_ABOUT_OPEN, uri);
 }
 
-void DrawButtons() {
-    const float s = md3::CurrentTheme().scale;
-    char path[kLogPathMax];
-    char uri[kLogUriMax] = {};
-    const bool log_ready = imgui_about_log_path(path, sizeof path) != 0 &&
-                           EngineMenuAboutLogFolderUri(path, uri, sizeof uri) != 0;
-    if (md3::Button("##about_copy", kCopyLabel, md3::ButtonKind::Filled)) CopyBuildInfo();
-    ImGui::SameLine(0.0f, kButtonGapPx * s);
-    ImGui::BeginDisabled(!log_ready);
-    if (md3::Button("##about_open_log", kOpenLogLabel, md3::ButtonKind::Outlined)) OpenLogFolder(uri);
-    ImGui::EndDisabled();
-}
-
 } // namespace
 
 void EngineMenuAboutReset(void) { g_notices_open = false; }
 
-void EngineMenuDrawAboutPage(void) {
-    DrawHero();
-    ImGui::Spacing();
-    DrawColumns();
-    ImGui::Spacing();
-    DrawNoticesCard();
-    ImGui::Spacing();
-    DrawButtons();
+void EngineMenuAboutBuildRows(void) {
+    SplitBuildLine(snx_build_info(), g_branch_commit, sizeof g_branch_commit, g_compiler, sizeof g_compiler,
+                   g_os_arch, sizeof g_os_arch);
+    g_build_facts[0].name = "Branch and commit";
+    g_build_facts[0].value = TextOrUnknown(g_branch_commit);
+    g_build_facts[1].name = "Compiler";
+    g_build_facts[1].value = TextOrUnknown(g_compiler);
+    g_build_facts[2].name = "System";
+    g_build_facts[2].value = TextOrUnknown(g_os_arch);
+
+    EngineMenuGameCard game{};
+    EngineMenuGameCardLoad(&game);
+    std::snprintf(g_game_version, sizeof g_game_version, "%s", TextOrUnknown(game.version));
+
+    {
+        menu::MenuRow row{};
+        row.key = kBuildKey;
+        row.label = kBuildLabel;
+        row.kind = menu::MenuRowKind::kValue;
+        row.value = TextOrUnknown(g_branch_commit);
+        row.group = kEngineGroup;
+        EngineMenuAddRow(row, menu::MenuControl{});
+    }
+    {
+        menu::MenuRow row{};
+        row.key = kGameKey;
+        row.label = kGameLabel;
+        row.kind = menu::MenuRowKind::kValue;
+        row.value = g_game_version;
+        EngineMenuAddRow(row, menu::MenuControl{});
+    }
+    {
+        menu::MenuRow row{};
+        row.key = kLicenseKey;
+        row.label = kLicenseLabel;
+        row.kind = menu::MenuRowKind::kValue;
+        row.value = kLicenseValue;
+        EngineMenuAddRow(row, menu::MenuControl{});
+    }
+    {
+        menu::MenuRow row{};
+        row.key = kNoticesKey;
+        row.label = kNoticesTitle;
+        row.kind = menu::MenuRowKind::kAction;
+        row.icon = g_notices_open ? md3::icon::kExpandLess : md3::icon::kExpandMore;
+        EngineMenuAddRow(row, menu::MenuControl{});
+    }
+    if (g_notices_open) {
+        int count = EngineMenuAboutNoticeCount();
+        if (count > kNoticeMax) count = kNoticeMax;
+        for (int i = 0; i < count; ++i) {
+            const char* name = nullptr;
+            const char* license = nullptr;
+            if (!EngineMenuAboutNotice(i, &name, &license)) continue;
+            std::snprintf(g_notice_keys[i], sizeof g_notice_keys[i], "about-notice-%d", i);
+            menu::MenuRow row{};
+            row.key = g_notice_keys[i];
+            row.label = name;
+            row.kind = menu::MenuRowKind::kValue;
+            row.value = license;
+            EngineMenuAddRow(row, menu::MenuControl{});
+        }
+    }
+    {
+        menu::MenuRow row{};
+        row.key = kCopyKey;
+        row.label = kCopyLabel;
+        row.kind = menu::MenuRowKind::kAction;
+        row.icon = md3::icon::kContentCopy;
+        row.group = kToolsGroup;
+        EngineMenuAddRow(row, menu::MenuControl{});
+    }
+    {
+        char path[kLogPathMax];
+        char uri[kLogUriMax] = {};
+        const bool log_ready = imgui_about_log_path(path, sizeof path) != 0 &&
+                               EngineMenuAboutLogFolderUri(path, uri, sizeof uri) != 0;
+        std::snprintf(g_log_uri, sizeof g_log_uri, "%s", log_ready ? uri : "");
+        menu::MenuRow row{};
+        row.key = kOpenLogKey;
+        row.label = kOpenLogLabel;
+        row.kind = menu::MenuRowKind::kAction;
+        row.icon = md3::icon::kFolderOpen;
+        row.enabled = log_ready;
+        EngineMenuAddRow(row, menu::MenuControl{});
+    }
+}
+
+void EngineMenuAboutRunAction(const menu::MenuRow& row, menu::MenuAction action) {
+    if (row.key == nullptr || action != menu::MenuAction::kRun) return;
+    if (std::strcmp(row.key, kNoticesKey) == 0) {
+        g_notices_open = !g_notices_open;
+    } else if (std::strcmp(row.key, kCopyKey) == 0) {
+        CopyBuildInfo();
+    } else if (std::strcmp(row.key, kOpenLogKey) == 0) {
+        OpenLogFolder(g_log_uri);
+    }
+}
+
+void EngineMenuAboutPane(const menu::MenuRow& row, menu::MenuPaneContent& content) {
+    content.note = nullptr;
+    if (row.key == nullptr) return;
+    if (std::strcmp(row.key, kBuildKey) == 0) {
+        content.title = SNX_PROGRAM_NAME;
+        const unsigned long long texture = imgui_about_logo_texture();
+        if (texture != 0) content.logo = ImTextureRef(static_cast<ImTextureID>(texture));
+        content.facts = g_build_facts;
+        content.fact_count = 3;
+    } else if (std::strcmp(row.key, kGameKey) == 0) {
+        int count = 0;
+        content.facts = EngineMenuGameDetailsFacts(&count);
+        content.fact_count = count;
+    } else if (std::strcmp(row.key, kLicenseKey) == 0) {
+        content.help = kLicenseText;
+    } else if (std::strcmp(row.key, kNoticesKey) == 0) {
+        content.help = kNoticesHelp;
+    } else if (std::strcmp(row.key, kCopyKey) == 0) {
+        content.help = kCopyHelp;
+    } else if (std::strcmp(row.key, kOpenLogKey) == 0) {
+        content.help = kOpenLogHelp;
+    }
 }
 
 #endif // ENGINE_MENU_PURE_TEST

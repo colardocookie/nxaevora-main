@@ -8,6 +8,7 @@
 #include "nx/runtime/pause.h"
 #include "nx/runtime/clock.h"
 #include "nx/runtime/state.h"
+#include "nx/runtime/state_slots.h"
 #include "nx/hle/hle.h" /* g_hle.hid: the players and the touch screen hid samples */
 #include "nx/hle/services/hid.h"
 #include "nx/hle/services/services.h" /* am_keyboard_answered: the keyboard's box's answer */
@@ -507,11 +508,14 @@ static const char* keybind_text(void) { return g_keybind_pending ? g_keybind_nex
 void backend_keybind_view(BackendKeybind v[BACKEND_KEYBIND_COUNT]) {
     char text[sizeof g_keybind_next];
     u64 map[SDL_SCANCODE_COUNT];
+    u64 defaults[SDL_SCANCODE_COUNT];
     ui_lock();
     snprintf(text, sizeof text, "%s", keybind_text());
     ui_unlock();
     /* only a text that compiles is in use or waits, so this fails never; no keys is the safe line if it does */
     if (keybind_compile(text, map, 0)) memset(map, 0, sizeof map);
+    /* an empty keyboard_map text compiles to the defaults, the same data a reset uses */
+    if (keybind_compile("", defaults, 0)) memset(defaults, 0, sizeof defaults);
     u64 named = keybind_named(text);
     int locked = options_overridden("keyboard_map");
     for (int i = 0; i < BACKEND_KEYBIND_COUNT; ++i) {
@@ -520,6 +524,7 @@ void backend_keybind_view(BackendKeybind v[BACKEND_KEYBIND_COUNT]) {
         v[i].custom = (named & bit) != 0;
         v[i].locked = locked;
         keybind_keys(map, bit, v[i].keys, sizeof v[i].keys);
+        keybind_keys(defaults, bit, v[i].defaults, sizeof v[i].defaults);
     }
 }
 
@@ -788,30 +793,12 @@ static void set_fullscreen(int on) {
     else
         LOG("video: fullscreen %s failed: %s\n", on ? "on" : "off", SDL_GetError());
 }
-/* ---- a fatal error's box (plat.c's fatal): the game's menu panel (overlay.c) with the error, what it means and what
-   to do, until the player closes it. The game's renderer lets go of the window first (its device may be what was
-   lost), and a second ImGui context on an SDL renderer draws the MD3 C2 page (gpu/vk/crash_view.h) ---- */
+/* ---- a fatal error's box (plat.c's fatal): the MD3 C2 page (gpu/vk/crash_view.h) with the error, what it means and
+   what to do, until the player closes it. The game's renderer lets go of the window first (its device may be what was
+   lost), and a second ImGui context on an SDL renderer draws the page ---- */
 static char* g_fatal_left; /* an error another thread left for the main thread to show */
 static int g_fatal_taken;  /* the main thread is showing it */
 
-/* ui.h's quads: the atlas's premultiplied texels times their colour */
-static void ui_draw_sdl(SDL_Renderer* r, SDL_Texture* atlas, int aw, int ah, const SnxUiList* l) {
-    static const int corners[6] = {0, 1, 2, 0, 2, 3};
-    int i;
-    for (i = 0; i < l->n; ++i) {
-        const SnxUiQuad* q = &l->q[i];
-        float a = (float)(q->rgba >> 24) / 255.0f;
-        SDL_FColor c = {(float)(q->rgba & 0xFF) / 255.0f * a, (float)(q->rgba >> 8 & 0xFF) / 255.0f * a,
-                        (float)(q->rgba >> 16 & 0xFF) / 255.0f * a, a};
-        float u0 = (float)q->u / (float)aw, v0 = (float)q->v / (float)ah;
-        float u1 = (float)(q->u + q->uw) / (float)aw, v1 = (float)(q->v + q->vh) / (float)ah;
-        SDL_Vertex v[4] = {{{q->x, q->y}, c, {u0, v0}},
-                           {{q->x + q->w, q->y}, c, {u1, v0}},
-                           {{q->x + q->w, q->y + q->h}, c, {u1, v1}},
-                           {{q->x, q->y + q->h}, c, {u0, v1}}};
-        SDL_RenderGeometry(r, atlas, v, 4, corners, 6);
-    }
-}
 /* Share Log, as the launcher's: scarletnx.log beside the game's log; its
    path in saved once written (else left as it was), what it did in said */
 static void fatal_share(const char* msg, const char* game_log, char* saved, size_t saved_size, char* said,
@@ -1069,11 +1056,11 @@ int EngineMenuGamePlayerPaused(void) { return game_player_paused(); }
 void EngineMenuGameAction(int action) {
     overlay_action_request(action == ENGINE_MENU_GAME_PAUSE ? OVERLAY_ACTION_PAUSE : OVERLAY_ACTION_EXIT);
 }
-/* The save states' card (engine_menu_game.h): state.c keeps the list, and the page reads a copy of it and sends its
-   requests */
-int EngineMenuStateSlotsCopy(StateSlotCopy* out, int max, unsigned* generation) {
-    return state_slots_copy(out, max, generation);
-}
+/* The save states' card (engine_menu_game.h): state.c publishes the list, and the page holds it by reference and
+   sends its requests */
+void EngineMenuStateSlotsWant(void) { state_slots_want(); }
+const StateSlots* EngineMenuStateSlotsAcquire(unsigned have_gen) { return state_slots_acquire(have_gen); }
+void EngineMenuStateSlotsRelease(const StateSlots* block) { state_slots_release(block); }
 void EngineMenuStateRequest(int op, int slot) { state_request(op, slot); }
 void EngineMenuStateRefresh(void) { state_slots_refresh(); }
 int EngineMenuStateAutoBackup(void) { return g_settings.save_state_backup; }

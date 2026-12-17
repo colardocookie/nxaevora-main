@@ -579,6 +579,11 @@ add_executable(snx-test-imgui-text imgui_text.c "${PROJECT_SOURCE_DIR}/src/nx/gp
 snx_test_target(snx-test-imgui-text 11)
 add_test(NAME imgui_text COMMAND snx-test-imgui-text)
 
+# The Anti-aliasing label (src/nx/gpu/vk/aa_label.h): the setting's name, or the temporal pass's result for TAA.
+add_executable(snx-test-aa-label aa_label.c)
+snx_test_target(snx-test-aa-label 11)
+add_test(NAME aa_label COMMAND snx-test-aa-label)
+
 # The MD3 core of the engine menu (docs/dev/engine/engine-menu.md): the palette, the eased curves and the UI scale have no
 # ImGui, so each test links its module alone. The motion test builds md3_motion.cpp without its ImGui part.
 add_executable(snx-test-md3-palette md3_palette.cpp "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/md3/md3_palette.cpp")
@@ -602,6 +607,20 @@ add_executable(snx-test-md3-layout md3_layout.cpp "${PROJECT_SOURCE_DIR}/src/nx/
 set_target_properties(snx-test-md3-layout PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 snx_test_target(snx-test-md3-layout 11)
 add_test(NAME md3_layout COMMAND snx-test-md3-layout)
+
+# The engine menu's column rules (src/nx/gpu/vk/menu_layout.cpp), with no ImGui. It also links the menu scale for the
+# width-class check of the 1280 x 800 window rule.
+add_executable(snx-test-menu-layout menu_layout.cpp "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_layout.cpp"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/md3/md3_scale.cpp")
+set_target_properties(snx-test-menu-layout PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+snx_test_target(snx-test-menu-layout 11)
+add_test(NAME menu_layout COMMAND snx-test-menu-layout)
+
+# The engine menu's row model (src/nx/gpu/vk/menu_rows.cpp), with no ImGui.
+add_executable(snx-test-menu-rows menu_rows.cpp "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_rows.cpp")
+set_target_properties(snx-test-menu-rows PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+snx_test_target(snx-test-menu-rows 11)
+add_test(NAME menu_rows COMMAND snx-test-menu-rows)
 
 # The debug overlays' pure rules (src/nx/gpu/vk/debug_overlays_layout.cpp): the
 # place of each overlay, the rows of each performance level and the HUD line.
@@ -643,14 +662,13 @@ snx_test_target(snx-test-engine-keyboard 11)
 add_test(NAME engine_keyboard COMMAND snx-test-engine-keyboard)
 
 add_executable(snx-test-imgui-settings imgui_settings.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/imgui_settings.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c" "${snx_settings_out}/settings_menu.c")
 snx_test_target(snx-test-imgui-settings 11)
 target_link_libraries(snx-test-imgui-settings PRIVATE scarletnx-common m)
 target_include_directories(snx-test-imgui-settings PRIVATE "${PROJECT_BINARY_DIR}/generated")
 add_test(NAME imgui_settings COMMAND snx-test-imgui-settings)
 
-# The engine menu's settings pages' pure rules: the widget of a row, the two groups of the Performance page, and the
-# number a field commits (src/nx/gpu/vk/menu_settings.cpp).
+# The engine menu's settings pages' pure rules: the widget of a row and the two groups of the Performance page.
 add_executable(snx-test-menu-settings menu_settings.cpp "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_settings.cpp")
 set_target_properties(snx-test-menu-settings PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_include_directories(snx-test-menu-settings PRIVATE "${PROJECT_SOURCE_DIR}/src")
@@ -1005,6 +1023,15 @@ target_link_libraries(snx-test-hud PRIVATE scarletnx-common m)
 target_include_directories(snx-test-hud PRIVATE "${PROJECT_BINARY_DIR}/generated")
 add_test(NAME hud COMMAND snx-test-hud)
 
+# The save state slot lists' store (src/nx/runtime/state_slots.c): the read rule and a block's reference count and
+# release, with a counting destroy function.
+add_executable(snx-test-state-slots state_slots.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/state_slots.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c")
+snx_test_target(snx-test-state-slots 11)
+target_link_libraries(snx-test-state-slots PRIVATE scarletnx-common m)
+target_include_directories(snx-test-state-slots PRIVATE "${PROJECT_BINARY_DIR}/generated")
+add_test(NAME state_slots COMMAND snx-test-state-slots)
+
 add_executable(snx-test-stats stats.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/stats.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/vpad.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
@@ -1104,6 +1131,9 @@ add_test(NAME deps_cache COMMAND "${CMAKE_COMMAND}" "-DCC=${CMAKE_C_COMPILER}" "
 # LLVM's revision for the unit cache's key, read by CMake from its C++ header (cmake/llvm_revision.cmake)
 add_test(NAME llvm_revision COMMAND "${CMAKE_COMMAND}" "-DSRC=${PROJECT_SOURCE_DIR}"
          "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/llvm-revision-test" -P "${CMAKE_CURRENT_SOURCE_DIR}/llvm_revision_test.cmake")
+# the sources manifest's URL sources and its error lines (cmake/sources_manifest.cmake)
+add_test(NAME sources_manifest COMMAND "${CMAKE_COMMAND}" "-DSRC=${PROJECT_SOURCE_DIR}"
+         "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/sources-manifest-test" -P "${CMAKE_CURRENT_SOURCE_DIR}/sources_manifest_test.cmake")
 
 # hid's shared memory layout (src/nx/hle/services/hid_layout.h) is checked against Eden's declarations at a pinned
 # revision by check_hid_layout.py, run by hand: `python3 tests/check_hid_layout.py --eden <an Eden checkout>`. It
@@ -1494,6 +1524,13 @@ add_executable(snx-test-runtime-settings-dirty runtime_settings_dirty.c runtime_
 snx_test_target(snx-test-runtime-settings-dirty 11)
 target_link_libraries(snx-test-runtime-settings-dirty PRIVATE scarletnx-common)
 add_test(NAME runtime_settings_dirty COMMAND snx-test-runtime-settings-dirty)
+# a reload's startup settings (runtime/options.c): a new value is noted for the next start, the note stays while the
+# file keeps it, and it goes when the file gives the value in effect again
+add_executable(snx-test-runtime-settings-restart runtime_settings_restart.c
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/options.c" "${PROJECT_SOURCE_DIR}/src/common/utilities/ini_lines.c")
+snx_test_target(snx-test-runtime-settings-restart 11)
+target_link_libraries(snx-test-runtime-settings-restart PRIVATE scarletnx-common)
+add_test(NAME runtime_settings_restart COMMAND snx-test-runtime-settings-restart)
 # the module contract's layout as recorded when SNX_ABI last rose (docs/ARCHITECTURE.md, Module ABI)
 add_executable(snx-test-module-contract module_contract.c)
 snx_test_target(snx-test-module-contract 99)
@@ -1683,6 +1720,11 @@ if(NOT SNX_TOOLS_ONLY)
     snx_test_target(snx-test-pl-fonts 23)
     snx_service_swipc(snx-test-pl-fonts hle/services/pl.swipc)
     add_test(NAME pl_fonts COMMAND snx-test-pl-fonts)
+    # the engine menu's fonts: a data folder file first, else the compiled-in copy (cmake/menu_fonts.cmake)
+    add_executable(snx-test-menu-fonts menu_fonts.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_fonts.c"
+        "${SNX_MENU_FONTS_SOURCE}" "${PROJECT_BINARY_DIR}/generated/shared_fonts.c")
+    snx_test_target(snx-test-menu-fonts 99)
+    add_test(NAME menu_fonts COMMAND snx-test-menu-fonts)
 endif()
 
 # audout and hwopus in a fixture, with FFmpeg's Opus decoder for the hwopus decoders that open. FFmpeg::avcodec comes
@@ -1832,6 +1874,13 @@ snx_test_target(snx-test-process-memory 11)
 target_link_libraries(snx-test-process-memory PRIVATE scarletnx-common)
 add_test(NAME process_memory COMMAND snx-test-process-memory)
 
+# the hook of a guest CPU mapping change: the ranges each caller gives, and the landing before the copy (memory_map_spans.c)
+add_executable(snx-test-memory-map-spans memory_map_spans.c
+    "${PROJECT_SOURCE_DIR}/src/nx/memory/mem.c" "${PROJECT_SOURCE_DIR}/src/nx/hle/svc/svc_mem.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/hle/hle.c")
+snx_test_target(snx-test-memory-map-spans 11)
+add_test(NAME memory_map_spans COMMAND snx-test-memory-map-spans)
+
 # EAC worked examples and edenprobe's blocks from rEden's decode_eac test (eac_blocks.c)
 add_executable(snx-test-eac-blocks eac_blocks.c support/etc2.c)
 snx_test_target(snx-test-eac-blocks 23)
@@ -1891,6 +1940,16 @@ add_test(NAME write_pages COMMAND snx-test-write-pages)
 add_executable(snx-test-pending-pages pending_pages.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/pending_pages.c")
 snx_test_target(snx-test-pending-pages 23)
 add_test(NAME pending_pages COMMAND snx-test-pending-pages)
+add_executable(snx-test-readwatch readwatch.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/readwatch.c")
+snx_test_target(snx-test-readwatch 11)
+target_compile_definitions(snx-test-readwatch PRIVATE SNX_READWATCH_TEST SNX_READWATCH_TEST_FAKE)
+add_test(NAME readwatch COMMAND snx-test-readwatch)
+if(WIN32)
+    add_executable(snx-test-readwatch-win32 readwatch_win32.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/readwatch.c")
+    snx_test_target(snx-test-readwatch-win32 11)
+    target_compile_definitions(snx-test-readwatch-win32 PRIVATE SNX_READWATCH_TEST_WIN32)
+    add_test(NAME readwatch_win32 COMMAND snx-test-readwatch-win32)
+endif()
 add_executable(snx-test-unattended-script unattended_script.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-unattended-script 11)
 # unattended.c now writes the run stage's done line: progress.c and its snx_error/snx_os_error, not a stub

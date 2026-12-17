@@ -35,6 +35,7 @@ struct Context {
 Context g_context;
 PFN_vkGetInstanceProcAddr g_lookup;
 SnxUpscalerLog g_log;
+int g_entries; // the entry's calls: the first with the caller's data folder, the second with NULL
 const char* const g_instance_names[2] = {SENTINEL_INSTANCE_EXTENSION_A, SENTINEL_INSTANCE_EXTENSION_B};
 const char* const g_device_names[1] = {SENTINEL_DEVICE_EXTENSION};
 
@@ -108,8 +109,8 @@ int shutdown(VkDevice device) {
 const SnxUpscalerApi g_api = {SNX_UPSCALER_ABI, SENTINEL_NAME, instance_extensions, device_extensions, create,
                               prepare, evaluate, destroy, shutdown, VK_FORMAT_UNDEFINED};
 #elif SNX_STANDIN == 1
-const SnxUpscalerApi g_api = {SNX_UPSCALER_ABI + 1, SENTINEL_NAME, never_instance, never_device, never_create,
-                              never_prepare,        never_evaluate, never_destroy, never_shutdown,
+const SnxUpscalerApi g_api = {SENTINEL_ABI_OTHER, SENTINEL_NAME, never_instance, never_device, never_create,
+                              never_prepare,      never_evaluate, never_destroy, never_shutdown,
                               VK_FORMAT_UNDEFINED};
 #elif SNX_STANDIN == 2
 const SnxUpscalerApi g_api = {SNX_UPSCALER_ABI, SENTINEL_NAME, never_instance, never_device, nullptr,
@@ -118,16 +119,20 @@ const SnxUpscalerApi g_api = {SNX_UPSCALER_ABI, SENTINEL_NAME, never_instance, n
 }  // namespace
 
 #if SNX_STANDIN == 3
-STANDIN_EXPORT const SnxUpscalerApi* snx_upscaler_api(uint32_t, SnxUpscalerLog) { return nullptr; }
+STANDIN_EXPORT const SnxUpscalerApi* snx_upscaler_api(uint32_t, SnxUpscalerLog, const char*) { return nullptr; }
 #elif SNX_STANDIN == 4
 STANDIN_EXPORT int snx_standin_other_export(void) { return 0; }
 #else
 // the table, whatever number is asked for: the host reads the table's own number and decides
-STANDIN_EXPORT const SnxUpscalerApi* snx_upscaler_api(uint32_t, SnxUpscalerLog log) {
+STANDIN_EXPORT const SnxUpscalerApi* snx_upscaler_api(uint32_t, SnxUpscalerLog log, const char* data_dir) {
 #if SNX_STANDIN == 0
+    // the data folder is checked: the first call has the caller's string as it was, the second has NULL
+    g_entries++;
+    if (g_entries == 1 ? (!data_dir || strcmp(data_dir, SENTINEL_DATA_DIR)) : data_dir != nullptr) return nullptr;
     g_log = log;
 #else
     (void)log;
+    (void)data_dir;
 #endif
     return &g_api;
 }

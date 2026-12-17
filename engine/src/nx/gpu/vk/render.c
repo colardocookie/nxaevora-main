@@ -1560,7 +1560,7 @@ static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf,
     /* Pending compute results there land first. A pending graphics result is newer than the guest memory the checks
        below see: the buffer then comes from vk_buf_get_strict, which reads it on the GPU, and isn't cached */
     if (g_cs_any && a) vk_compute_mem_need(a, sz);
-    pending = g_gfx_any && a && vk_buf_pending(a, sz);
+    pending = (g_gfx_any || g_gfx_held_any) && a && vk_buf_pending(a, sz);
     if (!pending && a && c[stage][i].a == a && c[stage][i].epoch == g_vk_epoch &&
         c[stage][i].frame == vk_submit_number() && c[stage][i].sz >= sz &&
         !gpu_mem_dirty_since(c[stage][i].gw, a, sz)) {
@@ -3243,18 +3243,27 @@ static void record_draw_call(VkCommandBuffer cb, int indexed, VkBuffer ibuf, VkD
 }
 
 static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,
-                        u32 base_instance, u32 instances);
+                        u32 base_instance, u32 instances, PerfDrawSubOpen* perf_sub);
 /* a draw as a profiler zone (SNX_TRACY builds), around its many ways out */
 void vk_render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex, u32 base_instance,
                     u32 instances) {
     SNX_ZONE(z, "draw");
     const u64 perf_t0 = g_perf_draw ? plat_ns() : 0;
+    PerfDrawSubOpen perf_open = {PDS_NONE, 0};
+    PerfDrawSubOpen* perf_sub = NULL;
+    if (perf_t0 && g_perf_draw >= PERF_DRAW_SUBS) {
+        perf_open.part = PDS_HEAD_ENTRY;
+        perf_open.t0 = perf_t0;
+        perf_sub = &perf_open;
+    }
     if (perf_t0) g_perf_draw_active = 1;
-    render_draw(ch, indexed, topology, first, count, base_vertex, base_instance, instances);
+    render_draw(ch, indexed, topology, first, count, base_vertex, base_instance, instances, perf_sub);
     if (perf_t0) {
+        const u64 perf_t1 = plat_ns();
         g_perf_draw_active = 0;
-        g_perf.draw_all.ns += plat_ns() - perf_t0;
+        g_perf.draw_all.ns += perf_t1 - perf_t0;
         g_perf.draw_all.draws++;
+        if (perf_sub) perf_draw_sub_mark(&g_perf, perf_sub, PDS_NONE, perf_t1);
     }
     if (g_perf_times && perf_here()) perf_copy_draw(&g_perf_cp, NULL); /* the reads after it are no draw's */
     SNX_ZONE_END(z);
@@ -3364,15 +3373,23 @@ static void bls_lit_diag(const u32* r, const VkSh* fs0, const TexRes* fres, cons
         (unsigned long long)s.tex[4].gva, s.tex[4].w, s.tex[4].h, s.tex[4].fmt);
 }
 
+#define PERF_SUB(next)                                                                                                 \
+    do {                                                                                                               \
+        if (perf_sub) perf_draw_sub_mark(&g_perf, perf_sub, (next), plat_ns());                                        \
+    } while (0)
 static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,
-                        u32 base_instance, u32 instances) {
+                        u32 base_instance, u32 instances, PerfDrawSubOpen* perf_sub) {
     u32* r = ch->r3d;
     /* the stages between the vertex and fragment programs and their sets */
     int bset_ok, b;
     VkSh *vs, *tcs, *tes, *gs, *between[3];
     VkDescriptorSet bset[3];
     if (!count || !instances) return;
+    const u64 perf_submits = perf_sub ? vk_submit_number() : 0;
+    PERF_SUB(PDS_HEAD_CHECK);
     vk_frame_check();
+    if (perf_sub && vk_submit_number() != perf_submits) perf_sub->part = PDS_HEAD_SUBMIT;
+    PERF_SUB(PDS_HEAD_REST);
     vk_query_room(); /* SNX_ARCEUS_PERF_QUERY=1: before the draw's setup, as its query segment may begin a new one */
     if (g_draw.check < 0) {
         const char* e = getenv("SNX_DIRTY_CHECK");
@@ -3404,10 +3421,12 @@ static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u3
     } while (0)
 #define PERF_DRAW_RETURN()                                                                                             \
     do {                                                                                                               \
+        PERF_SUB(PDS_TAIL_EXIT);                                                                                       \
         PERF_DRAW_END();                                                                                               \
         return;                                                                                                        \
     } while (0)
 retry:
+    PERF_SUB(PDS_GAP_HEAD);
     vk_buf_writable_abort();
     indexed = initial_indexed;
     first = initial_first;
@@ -3415,6 +3434,7 @@ retry:
     u64 setup_frame = vk_submit_number();
     u64 code = ((u64)r[0x582] << 32) | r[0x583];
     u32 epoch = __atomic_load_n(&g_vk_epoch, __ATOMIC_RELAXED);
+    PERF_SUB(PDS_NONE);
     /* kept: the state the last draw made holds for this one, as far as each check below tells. Each part is made
        here when it doesn't (and when SNX_DIRTY_CHECK compares) */
     PERF_DRAW_BEGIN(PD_KEPT);
@@ -3439,6 +3459,7 @@ retry:
         sh = made;
     }
     PERF_DRAW_END();
+    PERF_SUB(PDS_GAP_HOOKS);
     topology = sh.topology;
     vs = sh.vs;
     tcs = sh.tcs;
@@ -3480,6 +3501,7 @@ retry:
     vk_vfog_before(ch, sh.fs0, rt, n, zt);
     g_spatial.larger = g_spatial.scene = g_spatial.listed = 0;
     g_spatial.keyed = 0;
+    PERF_SUB(PDS_NONE);
     PERF_DRAW_BEGIN(PD_FRAG);
     if (sh.fs0) {
         fs_key(ch, sh.fs0, fres, last->si.out_mask, sh.rt_int, sh.rt_sint, &fk);
@@ -3556,12 +3578,15 @@ retry:
     cb_prefetch(ch, 0, vs, 0);
     if (fs) cb_prefetch(ch, 4, fs, 0);
     PERF_DRAW_END();
+    PERF_SUB(PDS_GAP_TGT);
     draw_indices_prefetch(ch, indexed, first, count, 0);
     if (!targets_early) read_targets(ch, rt, &zt, &n);
+    PERF_SUB(PDS_GAP_CPERF);
     if (g_perf_times && perf_here()) { /* a draw set up again (retry) counts again */
         const PerfTarget t = perf_target(n ? rt[0] : NULL, zt);
         perf_copy_draw(&g_perf_cp, &t);
     }
+    PERF_SUB(PDS_GAP_TDRAW);
     if (vk_temporal_enabled() || ao_on) { /* what the temporal probe learns from a draw: its targets and sampled surfaces */
         Surf* sampled[SH_MAXTEX];
         const u32 *tic[SH_MAXTEX], *tsc[SH_MAXTEX]; /* the headers of each, for the probe's lines */
@@ -3573,6 +3598,7 @@ retry:
         }
         vk_temporal_draw(ch, vs, sh.fs0, sampled, tic, tsc, nt, rt, n, zt);
     }
+    PERF_SUB(PDS_GAP_CHECK);
     for (u32 i = 0; i < n; i++)
         if (trace_target(rt[i]))
             LOG_LIMIT(64,
@@ -3601,7 +3627,7 @@ retry:
     int stores = vs->si.gbuf_wmask || vs->si.nimg || (fs && (fs->si.gbuf_wmask || fs->si.nimg));
     if (!n && !zt && !xfb_on && !stores) {
         g_vk_skipped++;
-        return;
+        PERF_DRAW_RETURN();
     }
     static u32 last_cw, last_ch; /* the size of the last color target drawn to */
     if (n && rt[0]) {
@@ -3626,8 +3652,9 @@ retry:
             }
         }
         g_vk_skipped++;
-        return;
+        PERF_DRAW_RETURN();
     }
+    PERF_SUB(PDS_GAP_KEY);
 
     /* the pipeline key and its vertex bindings: the kept ones when the targets' formats and the empty streams are the
        same too */
@@ -3646,7 +3673,7 @@ retry:
                 g_draw.sh.vs = NULL;
             }
             g_vk_skipped++;
-            return;
+            PERF_DRAW_RETURN();
         }
         if (kept && memcmp(&made_pl, pl, sizeof made_pl)) {
             draw_differs("vertex bindings");
@@ -3670,6 +3697,7 @@ retry:
     } vq[33];
     u32 nvq = 0;
     PERF_DRAW_BEGIN(PD_BUFS);
+    PERF_SUB(PDS_BUFS_VTX);
     /* each stream up to the last vertex or instance the draw reads, rather than to its limit */
     u64 last_vertex = k->nbind ? draw_last_vertex(ch, indexed, first, count, base_vertex) : ~0ull;
     u64 last_instance = (u64)base_instance + instances - 1;
@@ -3749,12 +3777,14 @@ retry:
         voff[vq[q].b] += vq[q].base;
         vsize[vq[q].b] = qlen - vq[q].base;
     }
+    PERF_SUB(PDS_BUFS_PREF);
     VkPrimitiveTopology topo = topology_vk(topology);
 
     /* descriptor sets (may record uploads and barriers, so before the pass opens) */
     cb_prefetch(ch, 0, vs, 1);
     if (fs) cb_prefetch(ch, 4, fs, 1);
     draw_indices_prefetch(ch, indexed, first, count, 1);
+    PERF_SUB(PDS_BUFS_STOR);
     VkDrawStorage storage;
     draw_storage_read(ch, &storage, vs, fs);
     int alias = storage.n[0] || storage.n[1] ? vk_buf_draw_has_alias(&storage) : 0;
@@ -3766,6 +3796,7 @@ retry:
         g_vk_skipped++;
         PERF_DRAW_RETURN();
     }
+    PERF_SUB(PDS_BUFS_SETVS);
     int zt_ro = 0;
     u32 fb = 0;
     u64 scaled = 0, aspect = 0;
@@ -3789,6 +3820,7 @@ retry:
         g_pg_draw = pass_guest_reduced(initial_count, instances, tw, th, n < 8 ? n : 8, g_pass_shown_w, g_pass_shown_h);
         g_pg_textures = 0;
     }
+    PERF_SUB(PDS_BUFS_SETFS);
     VkDescriptorSet fset =
         fs ? stage_set(ch, 4, fs, rt, zt, n, &zt_ro, &fb, &scaled, &aspect, fres, &storage, &images,
                        sh.fs0 ? sh.fs0->hash : 0)
@@ -3817,6 +3849,7 @@ retry:
         g_vk_skipped++;
         PERF_DRAW_RETURN();
     }
+    PERF_SUB(PDS_BUFS_IDX);
     /* indices, up to the end of the index buffer (0x5F4, inclusive). What is made into other indices on the CPU (quads,
        8-bit indices, another restart index) is capped */
     VkBuffer ibuf = VK_NULL_HANDLE;
@@ -3939,7 +3972,9 @@ retry:
             itype = isz == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
         }
     }
+    PERF_SUB(PDS_NONE);
     PERF_DRAW_END();
+    PERF_SUB(PDS_GAP_XFBPRE);
 
     /* the transform feedback buffers (0xE0 + 8 * i: enable, address, size, start offset), from the start offset on as
        Eden's UpdateTransformFeedbackBuffer binds them: a writable copy of guest memory each, which lands there and
@@ -3948,6 +3983,7 @@ retry:
     VkDeviceSize xoff[4], xsize[4];
     u64 xaddress0 = 0; /* output 0's guest address, for the temporal passes' copy of a skinned character */
     u32 xbound = 0;
+    PERF_SUB(PDS_NONE);
     PERF_DRAW_BEGIN(PD_XFB);
     for (int i = 0; i < 4 && xfb_on; i++) {
         const u32* t = &r[0xE0 + 8 * i];
@@ -3958,7 +3994,9 @@ retry:
             perf_xfb(gs || tes, (ch->xfb_started & ~ch->xfb_reload) >> i & 1, topology, indexed && r[0x591], count,
                      instances, r[0x1C2 + 4 * i], (u64)size);
         perf_bind(PBK_XFB, 0);
+        if (g_xfb_hold) vk_buf_xfb_supersede(a, (u32)size);
         const int got = vk_buf_copy_writable(a, (u32)size, &xbuf[i], &xoff[i]);
+        if (got && g_xfb_hold) vk_buf_xfb_hold(a, (u32)size, xbuf[i]);
         perf_bind(PBK_OTHER, 0);
         if (!got) {
             draw_images_discard(&images);
@@ -3971,6 +4009,7 @@ retry:
         if (!i) xaddress0 = a;
     }
     PERF_DRAW_END();
+    PERF_SUB(PDS_GAP_PKEY);
     /* the feedback loop goes into the key last: stage_set found it */
     u32 feedback = fb && !g_vk.has_feedback_dynamic;
     if (k == &made_k)
@@ -3989,6 +4028,7 @@ retry:
        the key, where the table hashed all of it each draw. Pipelines and modules live as long as the run, so the
        handle stays good, a stand-in for one still being made too (vk_pipeline_get_deferred) */
     VkPipeline pipe;
+    PERF_SUB(PDS_NONE);
     PERF_DRAW_BEGIN(PD_PIPE);
     if (kept) {
         pipe = g_draw.pipe;
@@ -4010,6 +4050,7 @@ retry:
         PERF_DRAW_RETURN();
     }
     PERF_DRAW_END();
+    PERF_SUB(PDS_GAP_KEEP);
     /* SNX_BLS_DIFF: the game program's pipeline for the first draw; the host set's interface is the same */
     VkPipeline bls_game_pipe = VK_NULL_HANDLE;
     if (bls_diff) {
@@ -4074,7 +4115,7 @@ retry:
         draw_images_discard(&images);
         if (++retries < 4) goto retry;
         g_vk_skipped++;
-        return;
+        PERF_DRAW_RETURN();
     }
     /* kept for the next draw */
     if (kept) {
@@ -4094,6 +4135,7 @@ retry:
         vertex_regs_keep(r, vs->si.in_mask);
         g_draw.pend &= ~DRAW_GROUPS;
     }
+    PERF_SUB(PDS_GAP_PASS);
     /* the color slots the draw writes */
     u32 writes = 0;
     if (fs)
@@ -4118,9 +4160,10 @@ retry:
     if (!n && !zt ? !render_begin_empty()
                   : !render_begin(rt, zt, n, zt_ro, r[0x56E] & 1, fb) || !feedback_order(fb, writes)) {
         draw_images_discard(&images);
-        return;
+        PERF_DRAW_RETURN();
     }
     VkCommandBuffer cb = vk_cmd();
+    PERF_SUB(PDS_NONE);
     PERF_DRAW_BEGIN(PD_RECORD);
     /* only what differs from the previous draw's in this command buffer (g_dyn) */
     int fresh = g_dyn.cb != vk_cb_begun();
@@ -4389,6 +4432,7 @@ retry:
                          quads_indexed, ch->render_pred);
     }
     PERF_DRAW_END();
+    PERF_SUB(PDS_GAP_XEND);
     if (xcount) {
         rec_CmdEndTransformFeedbackEXT(cb, 0, xcount, counters, counter_offs);
         ch->xfb_started = (u8)((ch->xfb_started | xbound) & 15);
@@ -4399,6 +4443,7 @@ retry:
         if ((xbound & 1) && vk_temporal_objects())
             vk_temporal_skin_keep(cb, xaddress0, (u32)xsize[0], xbuf[0], xoff[0]);
     }
+    PERF_SUB(PDS_GAP_OBJECT);
     /* Read-only, with SNX_ARCEUS_SCENE_SCALE in use: the used fraction and the viewport of a G-buffer draw */
     if (n >= 3 && zt) vk_scene_scale_note(ch, zt, n);
     /* Read-only: a G-buffer draw whose vertex stream is a transform feedback output of this frame is a skinned
@@ -4600,6 +4645,7 @@ retry:
             }
         }
     }
+    PERF_SUB(PDS_GAP_DONE);
     vk_buf_writable_commit();
     draw_images_commit(&images);
     feedback_done(fb, writes);
@@ -4619,7 +4665,9 @@ retry:
     }
     g_vk_drawn++;
     if (g_perf_draw) g_perf.drawn_draws++;
+    PERF_SUB(PDS_TAIL_EXIT);
 }
+#undef PERF_SUB
 #undef PERF_DRAW_RETURN
 #undef PERF_DRAW_END
 #undef PERF_DRAW_BEGIN

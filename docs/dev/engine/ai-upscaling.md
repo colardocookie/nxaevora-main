@@ -8,20 +8,19 @@
 `SNX_ARCEUS_UPSCALER` gives the frame to a library (FSR, XeSS or DLSS), or to our spatial hand-over, in place of the temporal
 resolve. The base of this feature is [motion-vector.md](motion-vector.md), which provides the vectors, the rectangle and the
 projection. The option needs `SNX_ARCEUS_TEMPORAL=taa`, and it is refused when the environment sets `SNX_ARCEUS_TEMPORAL_REJECT=1`. The feature
-is experimental and works for Pokemon Legends: Arceus only. The Upscaler and Upscaling quality rows of the Graphics page of the [engine menu](../ui/engine-menu.md#display-graphics-and-performance-pages) set its switches, and the environment wins for each one.
+is experimental and works for Pokemon Legends: Arceus only. The Upscaler, Upscaling quality and DLSS Model Presets rows of the Graphics page of the [engine menu](engine-menu.md#display-visuals-graphics-and-performance-pages) set its switches, and the environment wins for each one.
 See [arceus-timing.md](arceus-timing.md).
 
 ## Switches
 
 | Switch | Values | Default | Effect |
 | --- | --- | --- | --- |
-| `SNX_ARCEUS_UPSCALER=fsr` | `fsr`, `xess`, `dlss`, `spatial` | off | Selects a named library, or our spatial hand-over. `0`, `off` and unset all mean off. The Upscaler row sets `fsr`, `xess` or `spatial` and does not offer `dlss`, so only the environment sets `dlss`. The option needs `taa`, and it is refused when the environment sets `SNX_ARCEUS_TEMPORAL_REJECT=1`. The Spatial value of the Upscaler row also sets `SNX_ARCEUS_TEMPORAL_RECT=1`, unless the environment sets it, because the spatial hand-over refuses to start without a rectangle. An environment `spatial` does not set it, so set `SNX_ARCEUS_TEMPORAL_RECT=1` too. |
+| `SNX_ARCEUS_UPSCALER=fsr` | `fsr`, `xess`, `dlss`, `spatial` | off | Selects a named library, or our spatial hand-over. `0`, `off` and unset all mean off. The Upscaler row sets `dlss`, `fsr`, `xess` or `spatial`. The option needs `taa`, and it is refused when the environment sets `SNX_ARCEUS_TEMPORAL_REJECT=1`. The Spatial value of the Upscaler row also sets `SNX_ARCEUS_TEMPORAL_RECT=1`, unless the environment sets it, because the spatial hand-over refuses to start without a rectangle. An environment `spatial` does not set it, so set `SNX_ARCEUS_TEMPORAL_RECT=1` too. |
 | `SNX_ARCEUS_UPSCALER_SELFTEST=<adapter>` | `fsr`, `dlss`, `xess` | off | Runs the adapter self-test instead of the game. `0`, `off` and unset all mean off. |
 | `SNX_ARCEUS_FIXED_RESOLUTION` | `1`, other | on | Needed below native size. It is on unless it is set to another value (`fixed_resolution_on` in `gpu/vk/temporal.c`). The Upscaling quality row sets it to `1` when it gives a scale, and Native leaves it alone, since it is on by default. |
-| `SNX_ARCEUS_SCENE_SCALE` | `1/2`, `3/5`, `2/3`, `3/4`, `4/5` | unset | Sets a scene scale below native size. The rectangle is the render size. With an active upscaler, the Upscaling quality row sets it to the scale of its value, when that value fits the render resolution (see [engine-menu.md](../ui/engine-menu.md)). See `docs/records/game/arceus-timing.md`, "Scene scale". |
+| `SNX_ARCEUS_SCENE_SCALE` | `1/2`, `3/5`, `2/3`, `3/4`, `4/5` | unset | Sets a scene scale below native size. The rectangle is the render size. With an active upscaler, the Upscaling quality row sets it to the scale of its value, when that value fits the render resolution (see [engine-menu.md](engine-menu.md)). See `docs/records/game/arceus-timing.md`, "Scene scale". |
 | `SNX_ARCEUS_TARGET_FPS` | a number | unset | Sets the nominal frame time. It is 1 divided by the number, when that is at most 0.25 second. Otherwise, and when the switch is unset, it is a sixtieth of a second (`temporal.c:3929`, `temporal_math.h:1449`). |
 | `SNX_ARCEUS_XESS_OUTPUT=b10g11r11` | `b10g11r11` | four 32 bit floats | A test override for the XeSS output format. No run uses it. |
-| `SNX_ARCEUS_DLSS_JITTER_SIGN` | `--`, `-+`, `+-`, `++`, `mm`, `mp`, `pm`, `pp` | protocol (+1, +1) | Forces the DLSS jitter sign. This is an experiment. |
 
 ## How it works
 
@@ -202,8 +201,8 @@ submission has completed, are released after the frames in flight. Once a submis
 (which sets the same mark), nothing is destroyed until the end of the session. Each frame has one fate in the counts: the first fate reported for it.
 A frame is counted in one window, together with its decision.
 
-The adapter `gpu/vk/upscaler_fsr.cpp` is for Windows only. It needs `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll` beside the
-program. The user supplies both files, and they are never in this repository. The API headers are in `third_party/FidelityFX-SDK`. The adapter takes
+The adapter `gpu/vk/upscaler_fsr.cpp` is for Windows only. It loads `amd_fidelityfx_loader_vk.dll` by its full path from beside the
+program, and it needs `amd_fidelityfx_upscaler_vk.dll` beside the program too. The user supplies both files, and they are never in this repository. The API headers are in `third_party/FidelityFX-SDK`. The adapter takes
 the newest 3.1 line that the library holds, and it logs what it asked for and what it runs.
 
 ### Below native size
@@ -270,13 +269,27 @@ case 2's sign variants, and it logs all of them. The result was PASS, and case 7
 The module is `snx_upscaler_dlss.dll` in `engine/msvc/upscaler_dlss/`. It is built with the Microsoft compiler, against the DLSS SDK that the builder
 supplies. The SDK is never in this repository, and its folder is named by `SNX_DLSS_SDK_DIR`. The build fails on the import of `vulkan-1.dll`. The lifetimes
 and frame numbers are in `dlss_core.h`, `dlss_eval.h` and `dlss_record.h`. The test in `engine/tests/upscaler_boundary` runs them against a stand-in NGX.
-The NGX data folder must be writable, and the module goes in a folder below the program.
+To use DLSS, the user puts two files beside the program. The first is `snx_upscaler_dlss.dll`, which the builder makes (the file name is at `engine/src/nx/gpu/vk/upscaler_module.h:37`, its full path beside the program is made at `engine/src/nx/gpu/vk/upscaler_module.h:70-87`, and the host passes that path on at `engine/src/nx/gpu/vk/upscaler_host.c:85-95`). The second is `nvngx_dlss.dll`, from the SDK's `lib/Windows_x86_64/rel/` folder. Without the module, the DLSS item of the Upscaler row is greyed out. The module's folder must be a folder below a drive's root, such as `X:\folder`, and not the root itself. NGX is asked to look for the feature library in that folder. The program's folder does not need to be writable. NGX's data folder is `ngx_data` in the game's cache folder, which also holds `shader_cache` (`engine/src/nx/gpu/vk/upscaler_host.c:72-95`). The program makes the folder when it loads the module, and it gives the path to the module (`engine/src/nx/gpu/vk/upscaler_host.c:85-95`). The data folder must be writable, and the module checks this. If the folder cannot be made, DLSS is not available, and the log says why.
 
-In the game, DLSS runs DLAA at native size, and its vectors have two channels. The jitter sign is (+1, +1), following the user's look. `SNX_ARCEUS_DLSS_JITTER_SIGN`
-forces one of eight values. Below native size, the mode is NGX's optimal mode.
+The build of the module, and the copy of its two files beside the program, is described in [section 8 of the engine build guide](../../build/engine-build.md#8-build-the-dlss-module-optional).
 
-The self-test runs the integration matrix at native size, at 1/2 and at 2/3. It makes no quality claim. The result is FAIL, with one known deviation of the
-library: a reset at 1/2 in performance mode (`gpu/vk/upscaler_selftest.c:2151`, `:2911`; `gpu/vk/temporal.c:3939`). The licence question is open, in issue #120.
+The DLSS Model Presets row, which sets `SNX_ARCEUS_DLSS_PRESET`, chooses the render preset that NGX gets. Preset K is DLSS 4 and the default. Presets M and L are DLSS 4.5. A preset that the driver or the module does not have falls back to the module's default. A change applies at the next start.
+
+When the NVIDIA App's DLSS override is on, NGX loads the driver's DLSS library and not the file beside the program, and the App's preset can win over the game's preset.
+
+In the game, DLSS runs DLAA at native size, and its vectors have two channels. The jitter sign is (+1, +1), the sign
+that the self-test's sign protocol chose. Any other jitter sign is a FAIL in the protocol. Below native size, the mode
+is NGX's optimal mode.
+
+The self-test runs the integration matrix at native size, at 1/2 and at 2/3. It makes no quality claim. It gives NGX the
+game's render preset in all six suites: each size, up and down. The preset is the value of `SNX_ARCEUS_DLSS_PRESET` when
+that is set, and the settings row otherwise. The default is preset K. With preset K, the default, the result is PASS. With preset M, the result is FAIL, with one known deviation of
+the library: the reset with preset M. The licence question is open, in issue #120.
+
+A reset FAIL is the known deviation only when the reset improves on no reset, the upscaler is DLSS and the preset is M.
+The gate is `selftest_reset_known` in `gpu/vk/upscaler_selftest.h`. With preset M, NGX keeps state across the reset, and
+the error stays at about 0.004 to 0.006 in each suite. A reset FAIL with preset K, with preset L or with the default is
+a plain FAIL.
 
 ### The upscaler's self-test (`SNX_ARCEUS_UPSCALER_SELFTEST=<adapter>`)
 
@@ -430,11 +443,11 @@ that they agree with the SDK on that scene. Region means can pass with a few bad
   the counts and the last lines from `upscaler_selftest.c` as they are. It covers the ids, the caps, the byte marks and read-back, a multi-byte character at the edge of a piece, and 448 combinations
   of the last lines of case 7. Those combinations cover the wait, the count before, the callback after, and whether the checks were asked, or not asked in six ways. The test runs under the address
   and undefined-behaviour sanitizers. The callback thread against the counts runs under the thread sanitizer.
-- `engine/tests/upscaler_boundary` tests the DLSS pure headers against the stand-in NGX.
+- `engine/tests/upscaler_boundary` tests the DLSS pure headers against the stand-in NGX. The test is registered in CTest as `dlss_core` (`engine/tests/CMakeLists.txt:822`).
 
 ## Current state
 
 - The game path is experimental, and it has not been played.
 - The self-test results are these. XeSS PASS. FSR FAIL, with the open edge budgets and case 4, whose open point is in [upscaler-selftest-runs.md](../../records/graphics/upscaler-selftest-runs.md).
-  DLSS FAIL, with one known library deviation, a reset at 1/2.
+  DLSS PASS with preset K (the default), and FAIL with preset M, with one known library deviation, the reset with preset M.
 - The pre-run checks are open. The DLSS licence is open, in issue #120.

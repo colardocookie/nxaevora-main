@@ -253,6 +253,8 @@ bool EngineKeyboardMinMet(const EngineKeyboardState& state, unsigned min) {
 #include "nx/gpu/vk/imgui_glue.h"
 #include "nx/gpu/vk/imgui_input.h"
 #include "nx/runtime/platform/input_mode.h"
+#include "nx/gpu/vk/engine_menu.h"
+#include "nx/gpu/vk/md3/md3_motion.h"
 #include "nx/gpu/vk/md3/md3_theme.h"
 #include "nx/gpu/vk/md3/md3_widgets.h"
 
@@ -595,7 +597,7 @@ void EngineKeyboardResetUi(void) {
     /* g_open stays: a popup left open in the context closes in the next frame, where the current window is valid */
 }
 
-void EngineKeyboardDraw(ImguiKeyboard& k) {
+void EngineKeyboardDraw(ImguiKeyboard& k, float ui_scale) {
     if (k.shown) {
         const bool fresh = !g_keyboard.was_shown || g_keyboard.ticket != k.ticket;
         if (fresh) {
@@ -620,6 +622,9 @@ void EngineKeyboardDraw(ImguiKeyboard& k) {
         g_open = true;
     }
 
+    const ImGuiStyle saved = ImGui::GetStyle();
+    md3::ApplyTheme(md3::SchemeFromSeed(engine_menu_scheme_seed()), ui_scale);
+    md3::SetReduceMotion(engine_menu_reduce_motion());
     const ImguiKeyboard& box = k.shown ? k : g_last_box;
     const md3::Theme& theme = md3::CurrentTheme();
     const float s = theme.scale;
@@ -695,6 +700,7 @@ void EngineKeyboardDraw(ImguiKeyboard& k) {
         g_keyboard = EngineKeyboardState{};
         g_last_box = ImguiKeyboard{};
     }
+    ImGui::GetStyle() = saved;
 }
 
 namespace {

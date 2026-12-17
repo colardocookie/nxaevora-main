@@ -234,6 +234,10 @@ static struct {
     Image history[2];
     int history_newest;
     u32 resolved_at;
+    /* the label's record of a frame: the frame number, its result (AA_FRAME_TAA_RAN only when the resolve ran or the
+       upscaler evaluated) and, when it did not run, why (AA_REASON_*) */
+    u32 result_at;
+    int result, result_reason;
     u64 resets;
 } g_t = {.mode = -1, .gputime = -1, .time_hook = -1, .time_numbers = -1};
 static TemporalGpuRing g_time_ring; /* the brackets under way and the times kept since the last line */
@@ -276,6 +280,7 @@ static struct {
     /* DL2 point 3: an adapter that takes the vectors in two channels (DLSS) is handed a private copy of red and
        green of the motion image, made each evaluated frame (upscaler_motion) */
     int two_channel;
+    uint32_t render_preset; /* SNX_ARCEUS_DLSS_PRESET as the contract's value: K, M or L */
     Image motion2;
     VkPipeline motion2_pipe;
     TemporalUpscalerHanded handed; /* for the log: the four images as last said */
@@ -1905,6 +1910,22 @@ void vk_temporal_gputime_present(void) {
 /* Before the draw whose fragment program is the scene colour's first reader: the probe's passes. Once a frame. */
 int vk_temporal_enabled(void) { return temporal_on(); }
 
+/* This frame's result for the label (aa_label.h): off, the probe, the anti-aliasing run, or a reason it did not. The
+   result is recorded by vk_temporal_before (temporal_result) and only read here. The writer is the GPU thread or
+   vkr_refresh on the main thread, both under vk_lock, so the state is read as it is. */
+int vk_temporal_frame(u32 frame, int* reason) {
+    if (reason) *reason = AA_REASON_NONE;
+    if (temporal_on() == 0) return AA_FRAME_OFF;
+    if (g_t.mode == MODE_PROBE) return AA_FRAME_PROBE;
+    /* a frame that no scene draw reached vk_temporal_before in has no record */
+    if (g_t.result_at != frame) {
+        if (reason) *reason = AA_REASON_SCENE_UNKNOWN;
+        return AA_FRAME_TAA_NOT_RUN;
+    }
+    if (reason) *reason = g_t.result_reason;
+    return g_t.result;
+}
+
 /* Object vectors. The world matrix of each object block that a G-buffer draw binds is kept in a table by its
    address, with the draws that bound it. The game writes many blocks to two slots in turn, one bound size apart, in
    step with the camera's block. Which slots are such a pair is learned from complete frames (temporal_math.h has
@@ -3241,7 +3262,8 @@ static void upscaler_warm(u32 frame, Surf* scene, Surf* depth, int steady) {
                                     .depth_format = depth->f.vk,
                                     .motion_format = upscaler_motion_format(),
                                     .output_format = g_u.output_format,
-                                    .folder = "."};
+                                    .folder = ".",
+                                    .render_preset = g_u.render_preset};
     /* what the images handed over are made with: sampled inputs, a sampled storage image for the output */
     const VkImageUsageFlags inputs = VK_IMAGE_USAGE_SAMPLED_BIT;
     const VkImageUsageFlags output =
@@ -3954,6 +3976,7 @@ int vk_temporal_spatial_decide(const GpuChannel* ch, const VkSh* vs, const VkSh*
    one line, and the run goes on as without the switch. */
 static void upscaler_start(void) {
     const char* name = arceus_graphics("SNX_ARCEUS_UPSCALER");
+    g_u.render_preset = arceus_graphics_upscaler_preset(name);
     const char* target = getenv("SNX_ARCEUS_TARGET_FPS");
     g_u.asked = 0;
     if (!name || !name[0] || !strcmp(name, "0") || !strcmp(name, "off")) return;
@@ -3974,20 +3997,10 @@ static void upscaler_start(void) {
     const SnxUpscalerApi* api = vk_upscaler_adapter(name);
     /* DLSS and XeSS take the vectors in two channels (DL2 point 3, XESS-DESIGN.md) */
     g_u.two_channel = !strcmp(name, "dlss") || !strcmp(name, "xess");
-    if (!strcmp(name, "dlss")) {
-        /* SNX_ARCEUS_DLSS_JITTER_SIGN, the module's experiment (research 18:45): said here as the module reads it */
-        const char* forced = getenv("SNX_ARCEUS_DLSS_JITTER_SIGN");
-        int is_forced = 0;
-        static const char* const forcing[8] = {"--", "-+", "+-", "++", "mm", "mp", "pm", "pp"};
-        for (int k = 0; forced && k < 8; k++) is_forced |= !strcmp(forced, forcing[k]);
-        if (is_forced)
-            LOG("arceus-upscaler: dlss in the game (DL2): DLAA at full size, the vectors in two channels. The jitter's "
-                "sign %s is forced by experiment (SNX_ARCEUS_DLSS_JITTER_SIGN), not chosen by the protocol, below "
-                "native too\n", forced);
-        else
-            LOG("arceus-upscaler: dlss in the game (DL2): DLAA at full size, the vectors in two channels. The jitter's "
-                "sign (+1, +1), chosen by the user's look in the game (forced -- shook), below native too (D3-4)\n");
-    }
+    if (!strcmp(name, "dlss"))
+        LOG("arceus-upscaler: dlss in the game (DL2): DLAA at full size, the vectors in two channels. The jitter's "
+            "sign (+1, +1), chosen by the self-test's sign protocol at native size and at 1/2 (2026-12-13, DLSS "
+            "310.9.16), below native too (D3-4)\n");
     SnxUpscalerExtensions instance = {0};
     SnxUpscalerDeviceNeeds device = {0};
     const char* why = NULL;
@@ -4039,7 +4052,7 @@ static void upscaler_start(void) {
     g_t.rect_extras_off = 1;
     /* each adapter's own self-test result (FSR's quality suite, DLSS's and XeSS's integration matrix) */
     const char* tested = !strcmp(name, "dlss") ? "its integration self-test fails on one known library deviation "
-                                                 "alone (the reset at 1/2 in performance mode)"
+                                                 "alone (the reset with preset M)"
                          : !strcmp(name, "xess") ? "its integration self-test passes"
                                                  : "its self-test's result is FAIL (the edge case's budgets and case "
                                                    "4's comparison with a plainly scaled frame are not met)";
@@ -4131,6 +4144,14 @@ int vk_temporal_probe_read_prelit(VkAoProbe* out, const Surf* scene) {
     return 1;
 }
 
+/* Records this frame's result for the label (vk_temporal_frame): AA_FRAME_TAA_RAN only where the resolve really ran
+   or the upscaler evaluated, else why it did not. */
+static void temporal_result(u32 frame, int result, int reason) {
+    g_t.result_at = frame;
+    g_t.result = result;
+    g_t.result_reason = result == AA_FRAME_TAA_RAN ? AA_REASON_NONE : reason;
+}
+
 void vk_temporal_before(u64 fs0_hash) {
     if (!temporal_on() || !g_t.reader || fs0_hash != g_t.reader) return;
     const u32 frame = g_vk_present + 1;
@@ -4149,6 +4170,7 @@ void vk_temporal_before(u64 fs0_hash) {
         if (!g_u.colour.layers && upscaler_jittered(frame)) {
             upscaler_guard(frame);
             upscaler_outcome(frame, 1, TEMPORAL_UPSCALER_SKIPPED, "the scene colour is layered or part of an array");
+            temporal_result(frame, AA_FRAME_TAA_NOT_RUN, AA_REASON_NONE);
             return;
         }
     }
@@ -4158,6 +4180,7 @@ void vk_temporal_before(u64 fs0_hash) {
             LOG("arceus-temporal: skipped (camera %d, scene written %d, previous matrix %d), %llu so far\n",
                 g_t.camera_at == frame, g_t.written_at == frame, g_t.have_before, (unsigned long long)g_t.skipped);
         rect_fail(frame, "the scene, its camera or the camera of the frame before is not known");
+        temporal_result(frame, AA_FRAME_TAA_NOT_RUN, AA_REASON_SCENE_UNKNOWN);
         return;
     }
     g_t.ran_at = frame;
@@ -4186,16 +4209,19 @@ void vk_temporal_before(u64 fs0_hash) {
         if (temporal_rect_steady(rg, frame)) temporal_rect_refused(&g_t.rect_gate, frame);
         if (upscaler_on() && upscaler_jittered(frame))
             upscaler_outcome(frame, 1, TEMPORAL_UPSCALER_SKIPPED, "the gate did not take the frame at the hook");
+        temporal_result(frame, AA_FRAME_TAA_NOT_RUN, AA_REASON_GATE_STOPPED);
         return;
     }
     /* with an upscaler a frame without jitter has none of our passes: at most a context is made for it */
     if (upscaler_on() && !upscaler_jittered(frame)) {
         upscaler_warm(frame, scene, depth, rect_ok);
+        temporal_result(frame, AA_FRAME_TAA_NOT_RUN, AA_REASON_NONE);
         return;
     }
     const TemporalRect* area = rect_ok ? &rg->now.rect : NULL;
     if (!layouts_make()) {
         rect_fail(frame, "the passes' layouts");
+        temporal_result(frame, AA_FRAME_TAA_NOT_RUN, AA_REASON_NONE);
         return;
     }
     if (!g_t.motion_pipe)
@@ -4212,6 +4238,7 @@ void vk_temporal_before(u64 fs0_hash) {
     if (!g_t.motion_pipe || (!g_t.rect && probe_view && !g_t.view_pipe) ||
         !image_ensure(&g_t.motion, MOTION_FORMAT, scene->sw, scene->sh, target, "motion")) {
         rect_fail(frame, "the vector pass's pipeline or image");
+        temporal_result(frame, AA_FRAME_TAA_NOT_RUN, AA_REASON_NONE);
         return;
     }
     if (!g_t.stats_pipe)
@@ -4220,12 +4247,14 @@ void vk_temporal_before(u64 fs0_hash) {
     if (!upscaler_on() && (!image_ensure(&g_t.colour[0], scene->f.vk, scene->sw, scene->sh, copy, "colour") ||
                            !image_ensure(&g_t.colour[1], scene->f.vk, scene->sw, scene->sh, copy, "colour"))) {
         rect_fail(frame, "the frame's copies");
+        temporal_result(frame, AA_FRAME_TAA_NOT_RUN, AA_REASON_NONE);
         return;
     }
     const VkComponentMapping identity = {0};
     const VkImageView depth_view = vk_tex_view(depth, VK_IMAGE_VIEW_TYPE_2D, 0, &identity, 0);
     if (!depth_view) {
         rect_fail(frame, "the depth's view");
+        temporal_result(frame, AA_FRAME_TAA_NOT_RUN, AA_REASON_NONE);
         return;
     }
 
@@ -4242,6 +4271,7 @@ void vk_temporal_before(u64 fs0_hash) {
     }
     if (!(pc.depth[1] != 0.0f) || !(pc.viewport[2] != 0.0f) || !(pc.viewport[3] != 0.0f)) {
         rect_fail(frame, "a viewport or depth range without a size");
+        temporal_result(frame, AA_FRAME_TAA_NOT_RUN, AA_REASON_NONE);
         return;
     }
     /* Under the rectangle's gate, what this frame's pictures are made from: the images, the sizes, the rectangle
@@ -4292,6 +4322,7 @@ void vk_temporal_before(u64 fs0_hash) {
         const VkDescriptorSet set = set_make(views, samplers);
         if (!set) {
             rect_fail(frame, "the vector pass's set");
+            temporal_result(frame, AA_FRAME_TAA_NOT_RUN, AA_REASON_NONE);
             return;
         }
         fullscreen(cb, g_t.motion.view, g_t.motion.w, g_t.motion.h, g_t.motion_pipe, set, &mc, area);
@@ -4314,6 +4345,7 @@ void vk_temporal_before(u64 fs0_hash) {
     if (upscaler_on()) {
         upscaler_resolve(frame, cb, scene, depth, depth_view, &pc, area, &hook_view);
         gputime_end(cb, &g_t.time_hook);
+        temporal_result(frame, g_u.evaluated_at == frame ? AA_FRAME_TAA_RAN : AA_FRAME_TAA_NOT_RUN, AA_REASON_NONE);
         return;
     }
     /* this frame's colour is copied aside: the numbers and the error view compare it with last frame's */
@@ -4360,6 +4392,7 @@ void vk_temporal_before(u64 fs0_hash) {
             LOG("arceus-temporal: frame left as drawn (the viewport), %llu so far\n",
                 (unsigned long long)g_t.unsteady);
         numbers = 0;
+        temporal_result(frame, AA_FRAME_TAA_NOT_RUN, AA_REASON_VIEWPORT);
     } else if (taa && g_t.view != 4) {
         /* the resolve: the scene colour and the new history are written, the old history and this frame's copy
            read. No history is used on the first frame, after a gap, after a change of size or a camera cut. */
@@ -4374,6 +4407,7 @@ void vk_temporal_before(u64 fs0_hash) {
             !image_ensure(&g_t.history[0], HISTORY_FORMAT, scene->sw, scene->sh, target, "history") ||
             !image_ensure(&g_t.history[1], HISTORY_FORMAT, scene->sw, scene->sh, target, "history")) {
             rect_fail(frame, "the resolve's pipeline or the history's images");
+            temporal_result(frame, AA_FRAME_TAA_NOT_RUN, AA_REASON_NONE);
             return;
         }
         /* history images made anew are another making */
@@ -4397,6 +4431,7 @@ void vk_temporal_before(u64 fs0_hash) {
         const VkDescriptorSet set = set_make(views, samplers);
         if (!set) {
             rect_fail(frame, "the resolve's set");
+            temporal_result(frame, AA_FRAME_TAA_NOT_RUN, AA_REASON_NONE);
             return;
         }
         /* with SNX_ARCEUS_UPSCALER=spatial the resolve writes the private picture, the scene colour stays as drawn */
@@ -4452,6 +4487,7 @@ void vk_temporal_before(u64 fs0_hash) {
         if (spatial) spatial_record(cb, scene, area, scale_set, &pc);
         g_t.history_newest = !g_t.history_newest;
         g_t.resolved_at = frame;
+        temporal_result(frame, AA_FRAME_TAA_RAN, AA_REASON_NONE);
         if (rect_ok) temporal_rect_wrote(&g_t.rect_gate, frame, &stamp);
         /* the numbers then compare the frame with what the resolve made of it */
         numbers_before = made->view;
@@ -4462,6 +4498,7 @@ void vk_temporal_before(u64 fs0_hash) {
         /* the jittered frame alone: no history to measure, the frame to frame number stays */
         numbers_before = now->view;
         pc.depth[2] = 1.0f;
+        temporal_result(frame, AA_FRAME_TAA_NOT_RUN, AA_REASON_NONE);
     }
 
     /* the bracket around our passes ends here, and an empty one follows it as a baseline */

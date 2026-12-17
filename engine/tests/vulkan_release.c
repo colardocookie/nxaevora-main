@@ -27,6 +27,7 @@ void vk_rt_publish_linear(void);
 int vk_gfx_image_in_flight(int unsubmitted);
 u64 vk_compute_put_aside(void);
 int vk_buf_pending_any(void);
+int vk_buf_pending_landing(void);
 int vk_buf_pending(u64, u64);
 int vk_compute_pending(u64, u64);
 int vk_gfx_image_pending(u64, u64);
@@ -234,6 +235,7 @@ u64 vk_compute_put_aside(void) {
     return value;
 }
 int vk_buf_pending_any(void) { return pending; }
+int vk_buf_pending_landing(void) { return pending; }
 /* another storage result pending over the range read (vk_release_read waits for it instead) */
 int vk_compute_pending(u64 a, u64 n) {
     (void)a;

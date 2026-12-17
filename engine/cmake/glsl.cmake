@@ -19,10 +19,14 @@ if(NOT SNX_GLSLANG)
         set(snx_glslang_sha256 82bf434e69b9bb4829de7e2b4bc2c5e7a7861e53d66cf75e5cc70f5f694a8d9b)
     endif()
     if(snx_glslang_asset)
+        set(snx_glslang_url "https://github.com/KhronosGroup/glslang/releases/download/${snx_glslang_version}/glslang-${snx_glslang_version}-${snx_glslang_asset}")
         CPMAddPackage(NAME glslang-tools VERSION ${snx_glslang_version}
-                      URL https://github.com/KhronosGroup/glslang/releases/download/${snx_glslang_version}/glslang-${snx_glslang_version}-${snx_glslang_asset}
+                      URL ${snx_glslang_url}
                       URL_HASH SHA256=${snx_glslang_sha256}
                       DOWNLOAD_ONLY YES)
+        # the manifest (cmake/sources_manifest.cmake) reads the URL in the top-level scope, where these variables are
+        # unset, and CPM keeps the URL only when it downloads: record the resolved URL for the manifest
+        set_property(GLOBAL PROPERTY snx_manifest_url_glslang-tools "${snx_glslang_url}")
         set(snx_glslang_path "${glslang-tools_SOURCE_DIR}/bin/glslangValidator${CMAKE_HOST_EXECUTABLE_SUFFIX}")
         if (NOT EXISTS "${snx_glslang_path}")
             set(snx_glslang_path "${glslang-tools_SOURCE_DIR}/bin/glslang${CMAKE_HOST_EXECUTABLE_SUFFIX}")
@@ -33,8 +37,7 @@ if(NOT SNX_GLSLANG)
     if(NOT EXISTS "${snx_glslang_path}")
         message(FATAL_ERROR "glslangValidator not found: install glslang (its tools), or set SNX_GLSLANG")
     endif()
-    set(SNX_GLSLANG "${snx_glslang_path}" CACHE FILEPATH
-        "glslangValidator to compile shaders with (empty: the pinned release, or PATH)" FORCE)
+    set(SNX_GLSLANG "${snx_glslang_path}")
 endif()
 
 # snx_glsl_spirv(target SOURCE file.comp NAME symbol HEADER include/path.h [DEFINES MACRO[=value]...])

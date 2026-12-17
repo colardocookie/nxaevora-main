@@ -14,6 +14,7 @@
 #include "nx/gpu/vk/upscaler_needs.h"
 #include "common/gpu/vk/vk_common.h"
 #include "common/utilities/common.h"
+#include "nx/runtime/main.h"
 #include "nx/runtime/platform/log.h"
 #ifdef _WIN32
 #include <windows.h>
@@ -68,6 +69,9 @@ static void module_log(const char* line) {
     copy[n] = 0;
     LOG("%s%s\n", copy, line[n] ? " (cut)" : "");
 }
+/* The NGX data folder's name in the game's cache folder (g_cachedir): the host makes it and gives its path to the
+   module */
+static const char kNgxDataFolder[] = "ngx_data";
 /* An adapter that is a module of its own (snx_module_name): one file beside the program, named by its full path and
    loaded as upscaler_module.c says, once for the session. A load that failed is not tried again. */
 static const SnxUpscalerApi* module_adapter(const char* name) {
@@ -75,28 +79,27 @@ static const SnxUpscalerApi* module_adapter(const char* name) {
     static int tried;
     if (tried) return api;
     tried = 1;
-#ifdef _WIN32
-    static const char file[] = "snx_upscaler_dlss.dll";
-#else
-    static const char file[] = "snx_upscaler_dlss.so";
-#endif
     char* program = snx_executable(NULL);
-    char path[4096];
-    size_t folder = 0;
+    char path[SNX_PATH_SIZE];
     int why = SNX_MODULE_NOT_FULL_PATH;
-    /* the program's own folder: up to its last separator */
-    for (size_t i = 0; program && program[i]; i++)
-        if (program[i] == '/' || program[i] == '\\') folder = i + 1;
-    if (program && folder && folder + sizeof file <= sizeof path) {
-        memcpy(path, program, folder);
-        memcpy(path + folder, file, sizeof file);
-        api = vk_upscaler_module_load(path, module_log, &why);
+    if (snx_module_dlss_path(program, path, sizeof path) == SNX_MODULE_PATH_OK) {
+        char* data_dir = snx_format("%s%s", g_cachedir, kNgxDataFolder);
+        const char* given = data_dir;
+        if (!data_dir) {
+            WARN("arceus-upscaler: %s is not available: the path of NGX's data folder could not be made\n", name);
+            given = NULL;
+        } else if (snx_mkdirs(data_dir)) {
+            WARN("arceus-upscaler: %s is not available: NGX's data folder %s could not be made\n", name, data_dir);
+            given = NULL;
+        }
+        api = vk_upscaler_module_load(path, module_log, given, &why);
+        free(data_dir);
     } else
         path[0] = 0;
     free(program);
     if (!api)
         WARN("arceus-upscaler: %s is not available: %s (%s beside the program%s%s)\n", name, snx_module_text(why),
-             file, path[0] ? ", " : "", path);
+             SNX_MODULE_DLSS_FILE, path[0] ? ", " : "", path);
     return api;
 }
 void* vk_upscaler_library_beside(const char* file, char* tried, size_t tried_size) {
@@ -104,20 +107,13 @@ void* vk_upscaler_library_beside(const char* file, char* tried, size_t tried_siz
     if (tried_size) tried[0] = 0;
 #ifdef _WIN32
     char* program = snx_executable(NULL);
-    const size_t len = strlen(file) + 1;
-    char path[4096];
-    size_t folder = 0;
-    /* the program's own folder: up to its last separator */
-    for (size_t i = 0; program && program[i]; i++)
-        if (program[i] == '/' || program[i] == '\\') folder = i + 1;
-    if (!program || !folder || folder + len > sizeof path) {
-        snprintf(tried, tried_size, "the program's folder is not known");
-        free(program);
+    char path[SNX_PATH_SIZE];
+    const int why = snx_module_beside_path(program, file, path, sizeof path);
+    free(program);
+    if (why != SNX_MODULE_PATH_OK) {
+        snprintf(tried, tried_size, "%s", snx_module_path_text(why));
         return NULL;
     }
-    memcpy(path, program, folder);
-    memcpy(path + folder, file, len);
-    free(program);
     snprintf(tried, tried_size, "%s", path);
     if (!snx_module_full_path(path, 1)) return NULL;
     wchar_t* wide = calloc(32768, sizeof *wide);

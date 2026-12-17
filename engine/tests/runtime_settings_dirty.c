@@ -384,6 +384,7 @@ int main(void) {
     case_row_value_override(root); /* last: an override lasts for the rest of the run */
 
     free(path);
+    assert(!snx_remove_tree(root));
     free(root);
     puts("runtime_settings_dirty passed");
     return 0;

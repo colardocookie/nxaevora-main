@@ -24,15 +24,9 @@ namespace {
 // ours, fixed, GUID-like as NGX asks of a project id (CUSTOM engine)
 const char kProjectId[] = "0f297030-0b63-4170-ac30-3c0d1cb0de45";
 const unsigned kNgxPrinted = 256; // NGX's messages printed in full, the rest counted
-// DL2 point 5: the jitter's sign against NGX's. The self-test's protocol left it unresolved (DL-S3); the user's look
-// in the game chose (+1, +1), the forced (-1, -1) shaking (research 21:20). Every line says so.
-const bool kJitterSignResolved = false; // by the protocol: it is the user's look that chose it
-// SNX_ARCEUS_DLSS_JITTER_SIGN (research 18:45): an experiment that forces the sign handed to NGX in place of the
-// protocol's, read once at the module's entry. Unset or not one of the eight values: as without it.
-int g_sign[2] = {1, 1};
-bool g_sign_forced;
-char g_sign_note[96] =
-    " [the jitter's sign (+1, +1), chosen by the user's look in the game (forced -- shook)]";
+// DL2 point 5: the jitter's sign against NGX's is (+1, +1), chosen by the self-test's sign protocol at native size
+// and at 1/2 (2026-12-13, DLSS 310.9.16, preset K and preset M).
+const int kSign[2] = {1, 1};
 const uint32_t kNamesMost = 32;
 
 SnxUpscalerLog g_log;
@@ -51,11 +45,6 @@ void say(const char* format, ...) {
     if ((size_t)n >= sizeof line) memcpy(line + sizeof line - sizeof cut, cut, sizeof cut);
     size_t end = strlen(line);
     while (end && (line[end - 1] == '\n' || line[end - 1] == '\r')) line[--end] = 0;
-    if (!kJitterSignResolved || g_sign_forced) {
-        const size_t note = strlen(g_sign_note) + 1;
-        if (end + note > sizeof line) end = sizeof line - note;
-        memcpy(line + end, g_sign_note, note);
-    }
     g_log(line);
 }
 
@@ -109,8 +98,12 @@ int join(wchar_t* out, const wchar_t* format, ...) {
 }
 
 // The folders, fixed before the instance exists: NGX looks for the feature library in the module's own folder (a
-// request, not a guarantee), and writes its data in snx-ngx-data under it. 1 when both are there and writable.
+// request, not a guarantee), and writes its data in the folder the host gave at the entry call. 1 when both are
+// there and writable.
 wchar_t g_folder[kPath], g_data[kPath];
+// Whether g_data holds the host's NGX data folder, and if not, why
+enum { kDataMissing, kDataNotConverted, kDataGiven };
+int g_data_state = kDataMissing;
 int g_folders; // 0 not asked yet, 1 ready, -1 refused
 int folders() {
     if (g_folders) return g_folders > 0;
@@ -140,8 +133,10 @@ int folders() {
         return 0;
     }
     g_folder[cut] = 0;
-    if (!join(g_data, L"%ls\\snx-ngx-data", g_folder)) {
-        say("arceus-upscaler: dlss is not available: the path of NGX's data folder could not be made whole");
+    if (g_data_state != kDataGiven) {
+        say("arceus-upscaler: dlss is not available: %s",
+            g_data_state == kDataNotConverted ? "the host's NGX data folder could not be converted from UTF-8"
+                                              : "the host gave no NGX data folder");
         return 0;
     }
     utf8(g_data, shown, sizeof shown);
@@ -446,6 +441,7 @@ struct Context {
     snx_dlss::Made made_with; // what each frame is held to
     PFN_vkCmdPipelineBarrier barrier;
     uint64_t frames;
+    uint32_t preset; // SnxUpscalerCreate.render_preset: the render preset hint for every quality mode
 };
 int ngx_release(void*, void* context) {
     Context* x = static_cast<Context*>(context);
@@ -620,6 +616,7 @@ int create(const SnxUpscalerCreate* c, SnxUpscalerTraits* traits, SnxUpscaler** 
     const int flags = snx_dlss::ngx_flags(c->flags);
     x->device = c->device;
     x->sizes = c->sizes;
+    x->preset = c->render_preset;
     x->made_with = snx_dlss::Made{c->sizes.render_w, c->sizes.render_h, c->sizes.image_w, c->sizes.image_h,
                                   c->sizes.output_w, c->sizes.output_h,
                                   {(int)c->colour_format, (int)c->depth_format, (int)c->motion_format,
@@ -649,22 +646,49 @@ int create(const SnxUpscalerCreate* c, SnxUpscalerTraits* traits, SnxUpscaler** 
     return SNX_UPSCALER_OK;
 }
 
-// The feature's creation, recorded into the runtime's command buffer, with the presets left at their defaults
+// The SDK's hint of the render preset for every quality mode, from the contract's value: 1 with *name set for K, M
+// and L, 0 for the module's default, -1 for a value this build does not know (nothing is set).
+int set_render_preset(Context* x, uint32_t preset, const char** name) {
+    if (!x || !x->params) return 0;
+    unsigned int value = NVSDK_NGX_DLSS_Hint_Render_Preset_Default;
+    switch (preset) {
+        case SNX_UPSCALER_PRESET_DEFAULT: return 0;
+        case SNX_UPSCALER_PRESET_K: value = NVSDK_NGX_DLSS_Hint_Render_Preset_K; *name = "K"; break;
+        case SNX_UPSCALER_PRESET_M: value = NVSDK_NGX_DLSS_Hint_Render_Preset_M; *name = "M"; break;
+        case SNX_UPSCALER_PRESET_L: value = NVSDK_NGX_DLSS_Hint_Render_Preset_L; *name = "L"; break;
+        default: return -1;
+    }
+    static const char* const hints[6] = {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance};
+    for (int k = 0; k < 6; k++) NVSDK_NGX_Parameter_SetUI(x->params, hints[k], value);
+    return 1;
+}
+
+// The feature's creation, recorded into the runtime's command buffer, after the render preset hint of every quality
+// mode is set
 int prepare(SnxUpscaler* u, VkCommandBuffer cb) {
     Context* x = reinterpret_cast<Context*>(u);
     static int presets_said;
     AcquireSRWLockExclusive(&g_lock);
-    if (!presets_said++)
-        say("arceus-upscaler: dlss: the SDK's header names the presets default %d, E %d and F %d (deprecated), J %d, "
-            "K %d, L %d, M %d: the defaults are left", NVSDK_NGX_DLSS_Hint_Render_Preset_Default,
-            NVSDK_NGX_DLSS_Hint_Render_Preset_E, NVSDK_NGX_DLSS_Hint_Render_Preset_F,
-            NVSDK_NGX_DLSS_Hint_Render_Preset_J, NVSDK_NGX_DLSS_Hint_Render_Preset_K,
-            NVSDK_NGX_DLSS_Hint_Render_Preset_L, NVSDK_NGX_DLSS_Hint_Render_Preset_M);
     int answer = SNX_UPSCALER_FAILED;
     if (!snx_dlss::core_known(&g_core, device_key(x->device)))
         say("arceus-upscaler: dlss: a context not prepared: NGX's state for its device is not known");
     else if (x->prepared || x->feature) say("arceus-upscaler: dlss: a context was prepared twice");
     else {
+        const char* preset_name = nullptr;
+        const int preset_sent = set_render_preset(x, x->preset, &preset_name);
+        if (!presets_said++) {
+            if (preset_sent > 0)
+                say("arceus-upscaler: dlss: the render preset %s is set for every quality mode", preset_name);
+            else if (preset_sent == 0)
+                say("arceus-upscaler: dlss: no render preset is set: the module's defaults");
+            else
+                say("arceus-upscaler: dlss: the render preset %u is not known: none is set", x->preset);
+        }
         const double began = now_ms();
         const NVSDK_NGX_Result r = NGX_VULKAN_CREATE_DLSS_EXT1(x->device, cb, 1, 1, &x->feature, x->params, &x->made);
         const double took = now_ms() - began;
@@ -765,7 +789,7 @@ NVSDK_NGX_Resource_VK resource(const SnxUpscalerImage& im, VkImageAspectFlags as
 }
 int evaluate(SnxUpscaler* u, const SnxUpscalerFrame* f) {
     Context* x = reinterpret_cast<Context*>(u);
-    const int* plus = g_sign; /* (+1, +1), or the experiment's forced sign */
+    const int* plus = kSign;
     const SnxUpscalerImage* frame_images[4] = {&f->colour, &f->depth, &f->motion, &f->output};
     snx_dlss::Handed handed[4];
     for (int k = 0; k < 4; k++) {
@@ -863,22 +887,17 @@ const SnxUpscalerApi g_api = {SNX_UPSCALER_ABI, "dlss", instance_extensions, dev
                               evaluate, destroy, shutdown, VK_FORMAT_UNDEFINED};
 } // namespace
 
-// The one export: the table for our number, or nothing. It keeps the host's log and starts nothing.
-extern "C" __declspec(dllexport) const SnxUpscalerApi* snx_upscaler_api(uint32_t abi, SnxUpscalerLog log) {
+// The one export: the table for our number, or nothing. It keeps the host's log, copies and converts the host's
+// NGX data folder, and starts nothing.
+extern "C" __declspec(dllexport) const SnxUpscalerApi* snx_upscaler_api(uint32_t abi, SnxUpscalerLog log,
+                                                                        const char* data_dir) {
     if (abi != SNX_UPSCALER_ABI) return nullptr;
     g_log = log;
-    char value[16] = "";
-    const DWORD n = GetEnvironmentVariableA("SNX_ARCEUS_DLSS_JITTER_SIGN", value, sizeof value);
-    if (n && n < sizeof value) {
-        g_sign_forced = snx_dlss::jitter_sign_forced(value, g_sign) != 0;
-        if (g_sign_forced)
-            snprintf(g_sign_note, sizeof g_sign_note, " [the jitter's sign (%+d, %+d) forced by experiment, not chosen "
-                     "by the protocol]", g_sign[0], g_sign[1]);
-        else
-            say("arceus-upscaler: dlss: SNX_ARCEUS_DLSS_JITTER_SIGN=%s is not --, -+, +-, ++ (or mm, mp, pm, pp): not "
-                "used", value);
-    } else if (n)
-        say("arceus-upscaler: dlss: SNX_ARCEUS_DLSS_JITTER_SIGN is too long: not used");
+    if (data_dir && data_dir[0]) {
+        const int wide = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data_dir, -1, g_data, (int)kPath);
+        g_data_state = wide > 0 ? kDataGiven : kDataNotConverted;
+    } else
+        g_data_state = kDataMissing;
     return &g_api;
 }
 static_assert(std::is_same<decltype(&snx_upscaler_api), SnxUpscalerEntry>::value, "the export's type");

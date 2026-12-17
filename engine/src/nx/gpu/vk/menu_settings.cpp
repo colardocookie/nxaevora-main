@@ -2,14 +2,21 @@
 // Copyright 2026 the NXAevora contributors
 // The engine menu's settings pages read these rules (menu_settings.h). A row of
 // the settings model picks its widget from the model alone, so the pages show
-// every row the model has, and the number field parses on its own.
+// every row the model has.
 
 #include "nx/gpu/vk/menu_settings.h"
+// arceus_graphics.h holds C functions and has no extern "C" guard: a C++ unit needs the block.
+extern "C" {
+#include "nx/runtime/arceus_graphics.h"
+}
 
-#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+
+// The facts list every upscaler value (ARCEUS_UPSCALER_OFF to ARCEUS_UPSCALER_SPATIAL).
+static_assert(ARCEUS_UPSCALER_SPATIAL + 1 == menu::kMenuUpscalerValueCount,
+              "the upscaler facts list every value");
 
 namespace {
 
@@ -86,14 +93,14 @@ extern "C" int menu_settings_row_shown(const ImguiSettingRow* row, const ImguiSe
     if (row == nullptr || row->key == nullptr) return 1;
     const bool upscaler_row = std::strcmp(row->key, "upscaler") == 0;
     const bool quality_row = std::strcmp(row->key, "upscaling_quality") == 0;
-    if (!upscaler_row && !quality_row) return 1;
+    const bool preset_row = std::strcmp(row->key, "dlss_preset") == 0;
+    if (!upscaler_row && !quality_row && !preset_row) return 1;
     int taa = 0;
     if (anti_aliasing == nullptr || !WordValue(anti_aliasing, "TAA", &taa) || anti_aliasing->ivalue != taa)
         return 0;
     if (upscaler_row) return 1;
-    int off = 0;
-    if (upscaler == nullptr || !WordValue(upscaler, "Off", &off) || upscaler->ivalue == off) return 0;
-    return 1;
+    if (preset_row) return upscaler != nullptr && upscaler->ivalue == ARCEUS_UPSCALER_DLSS;
+    return upscaler != nullptr && arceus_graphics_upscaler_active(upscaler->ivalue);
 }
 
 extern "C" int menu_settings_cards(const ImguiSettingRow* rows, const int* shown, int count, int* out, int max) {
@@ -140,30 +147,93 @@ extern "C" int menu_shadow_preset_index(float distance, float sharp_range, int r
     return -1;
 }
 
-extern "C" int menu_combo_item_disabled(int index, const int* disabled, int disabled_count) {
-    if (disabled == nullptr || disabled_count <= 0) return 0;
-    for (int i = 0; i < disabled_count; ++i)
-        if (disabled[i] == index) return 1;
-    return 0;
+namespace menu {
+
+bool MenuChoiceDisabled(const char* key, int value, const MenuChoiceFacts& facts) {
+    if (key == nullptr) return false;
+    if (std::strcmp(key, "upscaler") == 0)
+        return value >= 0 && value < kMenuUpscalerValueCount && !facts.upscaler_library[value];
+    if (std::strcmp(key, "upscaling_quality") == 0)
+        return arceus_graphics_quality_usable(value, facts.render_resolution) == 0;
+    return false;
 }
 
-extern "C" int menu_parse_number(const char* text, int lo, int hi, int* out) {
-    if (text == nullptr || out == nullptr || lo > hi) return 0;
-    int at = 0;
-    bool negative = false;
-    if (text[0] == '-') {
-        negative = true;
-        at = 1;
-    }
-    if (text[at] == '\0') return 0;
-    long long value = 0;
-    for (; text[at] != '\0'; ++at) {
-        if (text[at] < '0' || text[at] > '9') return 0;
-        value = value * 10 + (text[at] - '0');
-        if (value > static_cast<long long>(INT_MAX) + 1) return 0;
-    }
-    if (negative) value = -value;
-    if (value < static_cast<long long>(lo) || value > static_cast<long long>(hi)) return 0;
-    *out = static_cast<int>(value);
-    return 1;
+bool MenuRowDisabled(const char* key, const MenuChoiceFacts& facts) {
+    if (key == nullptr) return false;
+    if (std::strcmp(key, "dlss_preset") == 0) return !facts.upscaler_library[ARCEUS_UPSCALER_DLSS];
+    return false;
 }
+
+bool MenuRowKindOfSetting(const ImguiSettingRow* row, MenuRowKind* kind) {
+    if (row == nullptr || kind == nullptr) return false;
+    switch (menu_settings_widget(row)) {
+        case MENU_WIDGET_SWITCH: *kind = MenuRowKind::kSwitch; return true;
+        case MENU_WIDGET_COMBO: *kind = MenuRowKind::kDropdown; return true;
+        case MENU_WIDGET_SLIDER:
+        case MENU_WIDGET_SLIDER_FLOAT: *kind = MenuRowKind::kSlider; return true;
+        case MENU_WIDGET_NUMBER: *kind = MenuRowKind::kNumber; return true;
+        case MENU_WIDGET_TEXT_FIELD: *kind = MenuRowKind::kText; return true;
+        case MENU_WIDGET_TEXT_ONLY: *kind = MenuRowKind::kValue; return true;
+        case MENU_WIDGET_UNSUPPORTED: return false;
+    }
+    return false;
+}
+
+int MenuModelRows(const ImguiSettingRow* rows, const int* shown, const int* custom, int count,
+                  MenuModelRow* out, int max, MenuModelDrops* drops) {
+    if (drops != nullptr) drops->count = 0;
+    if (rows == nullptr || shown == nullptr || out == nullptr || count <= 0 || max <= 0) return 0;
+    int written = 0;
+    const char* group = nullptr;
+    for (int i = 0; i < count && written < max; ++i) {
+        if (!shown[i]) continue;
+        MenuRowKind kind = MenuRowKind::kValue;
+        if (!MenuRowKindOfSetting(&rows[i], &kind)) {
+            if (drops != nullptr) {
+                if (drops->keys != nullptr && drops->count < drops->max) drops->keys[drops->count] = rows[i].key;
+                ++drops->count;
+            }
+            continue;
+        }
+        const char* title = rows[i].group;
+        if (title != nullptr) {
+            if (group == nullptr || std::strcmp(title, group) != 0) {
+                out[written].index = i;
+                out[written].custom = false;
+                out[written].group = title;
+                ++written;
+                group = title;
+                if (written >= max) break;
+            } else {
+                out[written].index = i;
+                out[written].custom = false;
+                out[written].group = nullptr;
+                ++written;
+            }
+        } else {
+            out[written].index = i;
+            out[written].custom = false;
+            out[written].group = nullptr;
+            ++written;
+        }
+        if (written >= max) break;
+        if (custom != nullptr && custom[i]) {
+            out[written].index = i;
+            out[written].custom = true;
+            out[written].group = nullptr;
+            ++written;
+        }
+    }
+    return written;
+}
+
+MenuPaneNote MenuPaneNoteOf(const ImguiSettingRow* row, bool blocked) {
+    if (row == nullptr) return blocked ? MenuPaneNote::kBlocked : MenuPaneNote::kAtOnce;
+    if ((row->flags & IMGUI_SETTING_LOCKED) != 0) return MenuPaneNote::kHeld;
+    if (blocked) return MenuPaneNote::kBlocked;
+    if ((row->flags & IMGUI_SETTING_RESTART) != 0) return MenuPaneNote::kSavedAfterRestart;
+    if ((row->flags & IMGUI_SETTING_STARTUP) != 0) return MenuPaneNote::kAfterRestart;
+    return MenuPaneNote::kAtOnce;
+}
+
+} // namespace menu

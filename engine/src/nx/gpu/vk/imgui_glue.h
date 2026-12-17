@@ -8,6 +8,7 @@
 #define SNX_IMGUI_GLUE_H
 #include <stdint.h>
 #include "volk.h"
+#include "nx/gpu/vk/menu_fonts.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,9 +26,10 @@ typedef struct {
     VkQueue queue;
     uint32_t image_count; /* the buffers of the backend: at least the frames in flight */
     VkFormat format;      /* of the images drawn on */
-    const char* latin_font;    /* a TTF file, NULL for ImGui's own font */
-    const char* japanese_font; /* merged into the first, NULL for none */
-    const char* icon_font;     /* merged into the first, NULL for none */
+    ImguiGlueFont latin_font;    /* a TTF file, or its compiled-in copy; none for ImGui's own font */
+    ImguiGlueFont japanese_font; /* merged into the first, none for none */
+    ImguiGlueFont icon_font;     /* merged into the first, none for none */
+    ImguiGlueFont latin_medium_font; /* the weight 500 Latin font after the first, none for the regular weight */
     float font_px;
 } ImguiGlueInit;
 
@@ -76,6 +78,8 @@ typedef struct {
     float display_scale;    /* the display's scale, 1.0 for none: the engine menu's UI scale (overlay_display_percent) */
     int vsync;
     int anti_aliasing; /* the setting: 0 off, 1 FXAA, 2 SMAA, 3 TAA */
+    int aa_frame;      /* the temporal pass's result for this frame: AA_FRAME_* (aa_label.h) */
+    int aa_reason;     /* why it did not run, when aa_frame is AA_FRAME_TAA_NOT_RUN */
     int scaling_filter; /* the setting: 0 bilinear, 1 bicubic */
     const char* fps_limit;  /* the setting's text: game, 0 or a number */
     const unsigned char* gpu_uuid; /* the rendering device: 16 bytes */
@@ -107,6 +111,8 @@ void imgui_glue_thumb_unregister(VkDescriptorSet set);
    changed. imgui.c records the copies of the dirty cells into the frame before the draw data. */
 unsigned long long imgui_state_thumbs_texture(void);
 void imgui_state_thumbs_dirty(int cell, const unsigned char* rgba);
+/* every cell forgotten, also when the atlas is not ready: the page calls it before it marks a new list's cells */
+void imgui_state_thumbs_forget(void);
 
 #ifdef __cplusplus
 }

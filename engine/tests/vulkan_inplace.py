@@ -39,6 +39,7 @@ def between(text, first, last):
 
 HEAD = r'''
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/readwatch.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,20 +47,32 @@ HEAD = r'''
 typedef uint64_t u64;
 typedef uint32_t u32;
 typedef uint8_t u8;
+typedef struct {
+    u64 addr, size;
+} GuestSpan;
+typedef struct { u64 gva, len; const GuestSpan* cpu; int ncpu; } HeldStart;
 typedef int VkBuffer;
 typedef void* VmaAllocation;
+#define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT 0x00000001u
+#define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT 0x00000002u
+#define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT 0x00000004u
+#define VK_MEMORY_PROPERTY_HOST_CACHED_BIT 0x00000008u
+static u32 vk_mem_flags(VmaAllocation mem) { (void)mem; return 0; }
+#define LOG(...) ((void)0)
 typedef int RangePages;
 typedef struct GfxOut {
-    u64 addr, size, off, frame, frame_id;
+    u64 addr, size, off, frame, frame_id, seq;
     VkBuffer buf;
     int ok, alias, alias_bytes, composed;
     u8 *org, *ptr;
     VmaAllocation mem;
     u64 pages[1], vmap[1];
     u32 npages;
-    int in_out;
-    struct GfxOut* next;
+    int in_out, held;
+    struct GfxOut *next, *hprev;
 } GfxOut;
+typedef struct { GfxOut* o; u8 need; } HeldPick;
+typedef struct { HeldPick* v; u32 n, cap, direct; u64 mark; u8 closure; } HeldSet;
 typedef struct {
     u64 addr;
     u32 size;
@@ -91,8 +104,9 @@ static struct {
 #define VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT 2
 #define VK_ACCESS_2_MEMORY_READ_BIT 1
 #define VK_ACCESS_2_MEMORY_WRITE_BIT 2
-static GfxOut *g_out, *g_out_tail, *g_prep, *g_prep_tail;
-static int g_gfx_any = 1, g_out_landing, g_cs_any, g_out_pages, g_map_fail;
+static GfxOut *g_out, *g_out_tail, *g_prep, *g_prep_tail, *g_held, *g_held_tail;
+static u64 g_held_count, g_walk_seq;
+static int g_gfx_any = 1, g_gfx_held_any, g_out_landing, g_cs_any, g_out_pages, g_held_pages, g_map_fail;
 static u64 g_wb_draw_miss[4], g_wb_reuses, g_vk_drawn, g_vk_dispatches, g_alias_draws, g_alias_pages;
 static u64 g_submit = 10, g_frame = 10;
 static struct {
@@ -129,7 +143,11 @@ static int out_still_copyable(const GfxOut* o, u64 a, u64 n, u64** rmap, u64 loc
 }
 static int input_class(u64 a, u64 n, u64 exact) { return (void)a, (void)n, (void)exact, classes++, PI_NONE; }
 static int copy_stats_on(void) { return 0; }
-static void land_reason(int why) { assert(why == WB_DRAW), lands++; }
+enum { HELD_LAND_NONE, HELD_LAND_RANGE, HELD_LAND_ALL, HELD_LAND_CPU };
+static void land_reason(int reason, int held_part, const HeldStart* st) {
+    assert(reason == WB_DRAW);
+    (void)held_part, (void)st, lands++;
+}
 static void vk_frame_hold(u64 frame) { (void)frame, holds++; }
 static u32 wmark_slot(const GfxOut* o) { return (void)o, 0; }
 static void wmark_set(GfxOut* o) { g_wmark[0].o = o, g_wmark[0].work = g_vk_drawn + g_vk_dispatches; }
@@ -167,6 +185,18 @@ static int gfx_overlay(u64 a, u64 n, VkBuffer b, u64 off, int site) {
 }
 static u64 g_clock;
 static u64 plat_ns(void) { return ++g_clock; }
+int g_readwatch_on;
+static u64 gmmu_translate(u64 a) { return a; }
+void readwatch_hold(const ReadWatchSpan* s, unsigned n) { (void)s, (void)n; }
+void readwatch_stale(const ReadWatchSpan* s, unsigned n) { (void)s, (void)n; }
+void readwatch_written(u64 addr, u64 size) { (void)addr, (void)size; }
+void readwatch_unmapped(unsigned pages) { (void)pages; }
+void readwatch_runtime_begin(u64 addr, u64 size) { (void)addr, (void)size; }
+void readwatch_runtime_end(u64 addr, u64 size) { (void)addr, (void)size; }
+int readwatch_next_span(const u64* vmap, unsigned npages, u64 addr, u64 size, u64* pos, ReadWatchSpan* out) {
+    (void)vmap, (void)npages, (void)addr, (void)size, (void)pos, (void)out;
+    return 0;
+}
 static void copy_note(u64 a, u64 n) { (void)a, (void)n; }
 static u64 cap_notes, cap_last; /* PERF-27: the captures recorded, and the last one's address */
 static void cap_note(u64 a, u32 n) { (void)n, cap_notes++, cap_last = a; }
@@ -192,6 +222,31 @@ static void walk_remove(GfxOut* o) { (void)o; }
 static void src_index(const RangePages* q) { (void)q; }
 static GfxOut* src_first(u32* at) { return *at = 0, g_out; }
 static GfxOut* src_next(const GfxOut* o, u32* at) { return (void)at, o->next; }
+static void held_pages(GfxOut* o, int d) { (void)o, (void)d; }
+static void held_index_add(GfxOut* o) { (void)o; }
+static int held_meeting(u64 a, u64 n, HeldSet* s) {
+    (void)a, (void)n;
+    s->v = NULL, s->n = s->cap = s->direct = 0;
+    return 1;
+}
+static void held_set_init(HeldSet* s, int closure) { (void)closure, s->v = NULL, s->n = s->cap = s->direct = 0; }
+static void held_set_free(HeldSet* s) { free(s->v), s->v = NULL, s->n = s->cap = s->direct = 0; }
+typedef struct {
+    GfxOut* ord;
+    GfxOut* held;
+    u32 oat;
+} SrcMerge;
+static void src_merge_init(SrcMerge* m, u64 gva, u64 len, RangePages* q, const HeldSet* held, int h_all) {
+    (void)gva, (void)len, (void)q, (void)held, (void)h_all;
+    m->ord = src_first(&m->oat), m->held = NULL;
+}
+static void src_merge_begin(SrcMerge* m) { m->ord = src_first(&m->oat), m->held = NULL; }
+static GfxOut* src_merge_next(SrcMerge* m) {
+    GfxOut* o = m->ord;
+    if (o) m->ord = src_next(o, &m->oat);
+    return o;
+}
+static void src_merge_end(SrcMerge* m) { (void)m; }
 static u64 out_block(u32 npages, u32 len) { return (void)npages, len; }
 static void unlocked_note(int k) { (void)k; }
 static void composed_note(u64 a, u64 n) { (void)a, (void)n; }
@@ -216,6 +271,8 @@ static GfxOut* result(u64 addr, u64 size, VkBuffer buf) {
 static void reset(int level) {
     while (g_out) { GfxOut* o = g_out; g_out = o->next; free(o); }
     g_out_tail = NULL;
+    g_held = g_held_tail = NULL;
+    g_held_count = 0;
     vk_buf_writable_abort();
     g_perf_inplace = level;
     g_out_write_work = 0;

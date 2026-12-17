@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
-// The Debug page of the engine menu (engine_menu_debug.h). The table of its
-// settings rows is pure and the labels are the only names the page shows; the
-// cards read the rows through imgui_settings_row_key and write them through
-// imgui_settings_set, as the other pages do.
+// The Debug page of the engine menu (engine_menu_debug.h). The pure table of its
+// settings rows and the value text formats are tested without ImGui; the page
+// builds its list rows, pane and fold actions from that table and the frame's
+// debug stats.
 
 #include "nx/gpu/vk/engine_menu_debug.h"
 
+#include <cstdio>
 #include <cstring>
 
 namespace {
+
+const char* const kUnknownValue = "\xE2\x80\x94"; // em dash
 
 const char* const kCardNames[ENGINE_MENU_DEBUG_CARD_COUNT] = {
     "Overlays",
@@ -114,16 +117,37 @@ const char* EngineMenuDebugCardName(int card) {
     return kCardNames[card];
 }
 
+void EngineMenuDebugFrameValue(float fps, char* out, size_t size) {
+    if (out == nullptr || size == 0) return;
+    if (fps < 0.0f)
+        std::snprintf(out, size, "%s", kUnknownValue);
+    else
+        std::snprintf(out, size, "%.1f FPS", static_cast<double>(fps));
+}
+
+void EngineMenuDebugHardwareValue(int gpu_load, char* out, size_t size) {
+    if (out == nullptr || size == 0) return;
+    if (gpu_load < 0)
+        std::snprintf(out, size, "GPU %s", kUnknownValue);
+    else
+        std::snprintf(out, size, "GPU %d%%", gpu_load);
+}
+
+void EngineMenuDebugSizeValue(int w, int h, char* out, size_t size) {
+    if (out == nullptr || size == 0) return;
+    if (w < 1 || h < 1)
+        std::snprintf(out, size, "%s", kUnknownValue);
+    else
+        std::snprintf(out, size, "%d x %d", w, h);
+}
+
 #ifndef ENGINE_MENU_PURE_TEST
 
-#include <cstdio>
-#include <cstdlib>
-
-#include "imgui.h"
+#include "nx/gpu/vk/aa_label.h"
 #include "nx/gpu/vk/debug_overlays.h"
 #include "nx/gpu/vk/debug_stats.h"
+#include "nx/gpu/vk/engine_menu_game.h"
 #include "nx/gpu/vk/md3/md3_theme.h"
-#include "nx/gpu/vk/md3/md3_widgets.h"
 // log.h holds C functions and has no extern "C" guard: a C++ unit needs the block.
 extern "C" {
 #include "nx/runtime/platform/log.h"
@@ -131,13 +155,40 @@ extern "C" {
 
 namespace {
 
-// The shared line format and target helpers of the Debug page and the performance overlay (debug_overlays.h).
-// The missing row, the counters and the card ids stay here.
+// The sizes and texts of the Debug page's rows, pane facts and graph.
 constexpr int kValueTextMax = 32;
-constexpr int kLineTextMax = 192;
-constexpr int kCardIdMax = 48;
+constexpr int kDisplayTextMax = 96;
 constexpr int kMissingRowLogMax = 1;
-const char* const kUnknownValue = "\xE2\x80\x94"; // em dash
+constexpr int kFrameFactCount = 6;
+constexpr int kHardwareFactCount = 10;
+constexpr int kDisplayFactCount = 6;
+constexpr float kMiBPerGiB = 1024.0f;
+
+constexpr const char* kLiveGroup = "Live values";
+constexpr const char* kDeveloperGroup = "Developer";
+constexpr const char* kDeveloperKey = "debug-developer";
+constexpr const char* kDeveloperLabel = "Developer settings";
+constexpr const char* kDeveloperHelp =
+    "Recompiler and memory, Vulkan, NVN diagnostics, macros, and profilers. These can slow or stop the game.";
+constexpr const char* kFrameKey = "debug-frame";
+constexpr const char* kFrameLabel = "Frame";
+constexpr const char* kHardwareKey = "debug-hardware";
+constexpr const char* kHardwareLabel = "Hardware";
+constexpr const char* kDisplayKey = "debug-display";
+constexpr const char* kDisplayLabel = "Display";
+
+DebugStats g_stats{};
+float g_frame_target_ms = 0.0f;
+bool g_developer_open = false;
+char g_frame_value[kValueTextMax];
+char g_hardware_value[kValueTextMax];
+char g_display_value[kValueTextMax];
+char g_frame_texts[kFrameFactCount][kValueTextMax];
+char g_hardware_texts[kHardwareFactCount][kValueTextMax];
+char g_display_texts[kDisplayFactCount][kDisplayTextMax];
+menu::MenuPaneFact g_frame_facts[kFrameFactCount];
+menu::MenuPaneFact g_hardware_facts[kHardwareFactCount];
+menu::MenuPaneFact g_display_facts[kDisplayFactCount];
 
 void MissingRow(const char* key) {
     LOG_LIMIT(kMissingRowLogMax, "engine menu: the Debug page has no row for %s\n", key);
@@ -152,147 +203,191 @@ bool ReadDebugRow(const EngineMenuDebugEntry& entry, ImguiSettingRow* row) {
     return true;
 }
 
-void DrawEntry(const EngineMenuDebugEntry& entry) {
-    ImguiSettingRow row{};
-    if (!ReadDebugRow(entry, &row)) return;
-    EngineMenuDrawDebugSettingRow(row);
-}
-
-void DrawRows(int card) {
+void AddCardRows(int card, const char* group) {
     int count = 0;
     const EngineMenuDebugEntry* entries = EngineMenuDebugCardEntries(card, &count);
     if (entries == nullptr) return;
-    for (int i = 0; i < count; ++i) DrawEntry(entries[i]);
-}
-
-void DrawOverlaysCard() {
-    md3::CardBegin("##debug_overlays_card");
-    md3::SectionTitle(EngineMenuDebugCardName(ENGINE_MENU_DEBUG_OVERLAYS));
-    DrawRows(ENGINE_MENU_DEBUG_OVERLAYS);
-    md3::CardEnd();
-}
-
-void DrawHardwareCard(const DebugStats& stats) {
-    char line[kLineTextMax];
-    md3::CardBegin("##debug_hardware_card");
-    md3::SectionTitle(EngineMenuDebugCardName(ENGINE_MENU_DEBUG_HARDWARE));
-    debug_overlay::GpuLine(stats, line, sizeof line);
-    md3::BodyText(line);
-    debug_overlay::VramLine(stats, line, sizeof line);
-    md3::BodyText(line);
-    debug_overlay::CpuLine(stats, line, sizeof line);
-    md3::BodyText(line);
-    debug_overlay::RamLine(stats, line, sizeof line);
-    md3::BodyText(line);
-    md3::CardEnd();
-}
-
-void CostLines(const DebugStats& stats, char* prep, size_t prep_n, char* wait, size_t wait_n) {
-    char prepared[kValueTextMax], busy[kValueTextMax], waits[kValueTextMax];
-    debug_overlay::DashedTenths(prepared, sizeof prepared, stats.prep_ms);
-    debug_overlay::DashedTenths(busy, sizeof busy, stats.cpu_ms);
-    debug_overlay::DashedTenths(waits, sizeof waits, stats.pipeline_wait_ms);
-    std::snprintf(prep, prep_n, "CPU frame prep %s ms, CPU busy %s ms", prepared, busy);
-    if (stats.texture_uploads < 0.0f)
-        std::snprintf(wait, wait_n, "Pipeline waits %s ms, texture uploads %s", waits, kUnknownValue);
-    else
-        std::snprintf(wait, wait_n, "Pipeline waits %s ms, texture uploads %d", waits,
-                      static_cast<int>(stats.texture_uploads + 0.5f));
-}
-
-void DrawFrameCard(const DebugStats& stats, const ImguiFrame* frame) {
-    const md3::Theme& theme = md3::CurrentTheme();
-    const float s = theme.scale;
-    char line[kLineTextMax], prep[kLineTextMax], wait[kLineTextMax];
-    md3::CardBegin("##debug_frame_card");
-    md3::SectionTitle(EngineMenuDebugCardName(ENGINE_MENU_DEBUG_FRAME));
-    debug_overlay::FrameLine(stats, line, sizeof line);
-    md3::BodyText(line);
-    md3::FrameTimeGraph("##debug_frame_graph", stats.frame_ms, stats.frame_count,
-                        debug_overlay::FrameTargetMs(frame != nullptr ? frame->fps_limit : nullptr),
-                        ImVec2(ImGui::GetContentRegionAvail().x, md3::kFrameGraphHeightPx * s));
-    CostLines(stats, prep, sizeof prep, wait, sizeof wait);
-    md3::BodyText(prep);
-    md3::BodyText(wait);
-    md3::CardEnd();
-}
-
-void GameResolutionLine(const ImguiFrame& frame, char* line, size_t n) {
-    if (frame.game_w > 0 && frame.game_h > 0)
-        std::snprintf(line, n, "Game resolution %d x %d", frame.game_w, frame.game_h);
-    else
-        std::snprintf(line, n, "Game resolution %s", kUnknownValue);
-}
-
-void DrawDisplayCard(const ImguiFrame& frame) {
-    char line[kLineTextMax];
-    md3::CardBegin("##debug_display_card");
-    md3::SectionTitle(EngineMenuDebugCardName(ENGINE_MENU_DEBUG_DISPLAY));
-    std::snprintf(line, sizeof line, "Window %d x %d", frame.window_w, frame.window_h);
-    md3::BodyText(line);
-    GameResolutionLine(frame, line, sizeof line);
-    md3::BodyText(line);
-    std::snprintf(line, sizeof line, "Scaling %s", frame.scaling_filter == 1 ? "Bicubic" : "Bilinear");
-    md3::BodyText(line);
-    const char* anti_aliasing =
-        frame.anti_aliasing == 3   ? "TAA"
-        : frame.anti_aliasing == 2 ? "SMAA"
-        : frame.anti_aliasing == 1 ? "FXAA"
-                                   : "Off";
-    std::snprintf(line, sizeof line, "Anti-aliasing %s", anti_aliasing);
-    md3::BodyText(line);
-    std::snprintf(line, sizeof line, "Frame limit %s", frame.fps_limit != nullptr ? frame.fps_limit : kUnknownValue);
-    md3::BodyText(line);
-    const char* vsync = frame.vsync == 2 ? "On (Mailbox)" : frame.vsync ? "On (FIFO)" : "Off";
-    std::snprintf(line, sizeof line, "V-sync %s", vsync);
-    md3::BodyText(line);
-    md3::CardEnd();
-}
-
-void DrawReadOnlyCards(const ImguiFrame* frame) {
-    DebugStats stats{};
-    debug_stats_get(&stats);
-    ImGui::Spacing();
-    DrawHardwareCard(stats);
-    ImGui::Spacing();
-    DrawFrameCard(stats, frame);
-    if (frame == nullptr) return;
-    ImGui::Spacing();
-    DrawDisplayCard(*frame);
-}
-
-void DrawDeveloperCards() {
-    static bool open = false;
-    md3::ExpandHeader("##debug_developer", "Developer", &open);
-    if (!open) return;
-    for (int card = ENGINE_MENU_DEBUG_RECOMPILER; card <= ENGINE_MENU_DEBUG_PROFILERS; ++card) {
-        char id[kCardIdMax];
-        std::snprintf(id, sizeof id, "##debug_group_%d", card);
-        ImGui::Spacing();
-        md3::CardBegin(id);
-        md3::SectionTitle(EngineMenuDebugCardName(card));
-        DrawRows(card);
-        md3::CardEnd();
+    bool first = true;
+    for (int i = 0; i < count; ++i) {
+        ImguiSettingRow row{};
+        if (!ReadDebugRow(entries[i], &row)) continue;
+        EngineMenuAddSettingRow(row, first ? group : nullptr);
+        first = false;
     }
+}
+
+void DashedTenths(char* out, size_t size, float value, const char* unit) {
+    if (value < 0.0f) {
+        std::snprintf(out, size, "%s", kUnknownValue);
+        return;
+    }
+    if (unit != nullptr && unit[0] != '\0')
+        std::snprintf(out, size, "%.1f %s", static_cast<double>(value), unit);
+    else
+        std::snprintf(out, size, "%.1f", static_cast<double>(value));
+}
+
+void FormattedGbPair(char* out, size_t size, int used_mb, int total_mb) {
+    if (used_mb < 0 || total_mb < 0) {
+        std::snprintf(out, size, "%s", kUnknownValue);
+        return;
+    }
+    std::snprintf(out, size, "%.1f / %.1f GB", static_cast<double>(used_mb) / kMiBPerGiB,
+                  static_cast<double>(total_mb) / kMiBPerGiB);
+}
+
+void FormattedGb(char* out, size_t size, int megabytes) {
+    if (megabytes < 0)
+        std::snprintf(out, size, "%s", kUnknownValue);
+    else
+        std::snprintf(out, size, "%.1f GB", static_cast<double>(megabytes) / kMiBPerGiB);
+}
+
+void FillFrameFacts(void) {
+    static const char* const names[kFrameFactCount] = {
+        "Last frame", "Longest frame", "CPU frame prep", "CPU busy", "Pipeline waits", "Texture uploads",
+    };
+    const float tenths[5] = {g_stats.frame_last_ms, g_stats.frame_max_ms, g_stats.prep_ms, g_stats.cpu_ms,
+                             g_stats.pipeline_wait_ms};
+    for (int i = 0; i < 5; ++i)
+        DashedTenths(g_frame_texts[i], sizeof g_frame_texts[i], tenths[i], "ms");
+    if (g_stats.texture_uploads < 0.0f)
+        std::snprintf(g_frame_texts[5], sizeof g_frame_texts[5], "%s", kUnknownValue);
+    else
+        std::snprintf(g_frame_texts[5], sizeof g_frame_texts[5], "%d",
+                      static_cast<int>(g_stats.texture_uploads + 0.5f));
+    for (int i = 0; i < kFrameFactCount; ++i) {
+        g_frame_facts[i].name = names[i];
+        g_frame_facts[i].value = g_frame_texts[i];
+    }
+}
+
+void FillHardwareFacts(void) {
+    static const char* const names[kHardwareFactCount] = {
+        "GPU load",       "GPU temperature",     "GPU power",   "Video memory", "Video memory clock",
+        "Processor load", "Processor temperature", "Processor power", "Memory", "Game memory",
+    };
+    debug_overlay::DashedInt(g_hardware_texts[0], sizeof g_hardware_texts[0], g_stats.gpu_load, "%d %%");
+    debug_overlay::DashedInt(g_hardware_texts[1], sizeof g_hardware_texts[1], g_stats.gpu_temp, "%d \xC2\xB0" "C");
+    debug_overlay::DashedInt(g_hardware_texts[2], sizeof g_hardware_texts[2], g_stats.gpu_power, "%d W");
+    FormattedGbPair(g_hardware_texts[3], sizeof g_hardware_texts[3], g_stats.vram_used_mb, g_stats.vram_total_mb);
+    debug_overlay::DashedInt(g_hardware_texts[4], sizeof g_hardware_texts[4], g_stats.vram_clock_mhz, "%d MHz");
+    debug_overlay::DashedInt(g_hardware_texts[5], sizeof g_hardware_texts[5], g_stats.cpu_load, "%d %%");
+    debug_overlay::DashedInt(g_hardware_texts[6], sizeof g_hardware_texts[6], g_stats.cpu_temp, "%d \xC2\xB0" "C");
+    debug_overlay::DashedInt(g_hardware_texts[7], sizeof g_hardware_texts[7], g_stats.cpu_power, "%d W");
+    FormattedGbPair(g_hardware_texts[8], sizeof g_hardware_texts[8], g_stats.ram_used_mb, g_stats.ram_total_mb);
+    FormattedGb(g_hardware_texts[9], sizeof g_hardware_texts[9], g_stats.game_ram_mb);
+    for (int i = 0; i < kHardwareFactCount; ++i) {
+        g_hardware_facts[i].name = names[i];
+        g_hardware_facts[i].value = g_hardware_texts[i];
+    }
+}
+
+void FillDisplayFacts(const ImguiFrame& frame) {
+    static const char* const names[kDisplayFactCount] = {
+        "Window", "Game resolution", "Scaling", "Anti-aliasing", "Frame limit", "V-sync",
+    };
+    EngineMenuDebugSizeValue(frame.window_w, frame.window_h, g_display_texts[0], sizeof g_display_texts[0]);
+    EngineMenuDebugSizeValue(frame.game_w, frame.game_h, g_display_texts[1], sizeof g_display_texts[1]);
+    std::snprintf(g_display_texts[2], sizeof g_display_texts[2], "%s",
+                  frame.scaling_filter == 1 ? "Bicubic" : "Bilinear");
+    const char* anti_aliasing = aa_label(frame.anti_aliasing, frame.aa_frame, frame.aa_reason);
+    std::snprintf(g_display_texts[3], sizeof g_display_texts[3], "%s",
+                  anti_aliasing != nullptr ? anti_aliasing : kUnknownValue);
+    std::snprintf(g_display_texts[4], sizeof g_display_texts[4], "%s",
+                  frame.fps_limit != nullptr ? frame.fps_limit : kUnknownValue);
+    const char* vsync = frame.vsync == 2 ? "On (Mailbox)" : frame.vsync ? "On (FIFO)" : "Off";
+    std::snprintf(g_display_texts[5], sizeof g_display_texts[5], "%s", vsync);
+    for (int i = 0; i < kDisplayFactCount; ++i) {
+        g_display_facts[i].name = names[i];
+        g_display_facts[i].value = g_display_texts[i];
+    }
+}
+
+void AddLiveRows(const ImguiFrame* frame) {
+    EngineMenuDebugFrameValue(g_stats.fps, g_frame_value, sizeof g_frame_value);
+    EngineMenuDebugHardwareValue(g_stats.gpu_load, g_hardware_value, sizeof g_hardware_value);
+    {
+        menu::MenuRow row{};
+        row.key = kFrameKey;
+        row.label = kFrameLabel;
+        row.kind = menu::MenuRowKind::kValue;
+        row.value = g_frame_value;
+        row.group = kLiveGroup;
+        EngineMenuAddRow(row, menu::MenuControl{});
+    }
+    {
+        menu::MenuRow row{};
+        row.key = kHardwareKey;
+        row.label = kHardwareLabel;
+        row.kind = menu::MenuRowKind::kValue;
+        row.value = g_hardware_value;
+        EngineMenuAddRow(row, menu::MenuControl{});
+    }
+    if (frame == nullptr) return;
+    EngineMenuDebugSizeValue(frame->window_w, frame->window_h, g_display_value, sizeof g_display_value);
+    menu::MenuRow row{};
+    row.key = kDisplayKey;
+    row.label = kDisplayLabel;
+    row.kind = menu::MenuRowKind::kValue;
+    row.value = g_display_value;
+    EngineMenuAddRow(row, menu::MenuControl{});
+}
+
+void AddDeveloperRows(void) {
+    menu::MenuRow row{};
+    row.key = kDeveloperKey;
+    row.label = kDeveloperLabel;
+    row.kind = menu::MenuRowKind::kAction;
+    row.group = kDeveloperGroup;
+    row.icon = g_developer_open ? md3::icon::kExpandLess : md3::icon::kExpandMore;
+    EngineMenuAddRow(row, menu::MenuControl{});
+    if (!g_developer_open) return;
+    for (int card = ENGINE_MENU_DEBUG_RECOMPILER; card <= ENGINE_MENU_DEBUG_PROFILERS; ++card)
+        AddCardRows(card, EngineMenuDebugCardName(card));
 }
 
 } // namespace
 
-void EngineMenuDrawDebugPage(const ImguiFrame* frame) {
-    DrawOverlaysCard();
-    DrawReadOnlyCards(frame);
-    ImGui::Spacing();
-    md3::CardBegin("##debug_logs_card");
-    md3::SectionTitle(EngineMenuDebugCardName(ENGINE_MENU_DEBUG_LOGS));
-    DrawRows(ENGINE_MENU_DEBUG_LOGS);
-    md3::CardEnd();
-    ImGui::Spacing();
-    md3::CardBegin("##debug_textures_card");
-    md3::SectionTitle(EngineMenuDebugCardName(ENGINE_MENU_DEBUG_TEXTURES));
-    DrawRows(ENGINE_MENU_DEBUG_TEXTURES);
-    md3::CardEnd();
-    ImGui::Spacing();
-    DrawDeveloperCards();
+void EngineMenuDebugReset(void) { g_developer_open = false; }
+
+void EngineMenuDebugBuildRows(const ImguiFrame* frame) {
+    debug_stats_get(&g_stats);
+    g_frame_target_ms = debug_overlay::FrameTargetMs(frame != nullptr ? frame->fps_limit : nullptr);
+    FillFrameFacts();
+    FillHardwareFacts();
+    if (frame != nullptr) FillDisplayFacts(*frame);
+    AddLiveRows(frame);
+    AddCardRows(ENGINE_MENU_DEBUG_OVERLAYS, EngineMenuDebugCardName(ENGINE_MENU_DEBUG_OVERLAYS));
+    AddCardRows(ENGINE_MENU_DEBUG_LOGS, EngineMenuDebugCardName(ENGINE_MENU_DEBUG_LOGS));
+    AddCardRows(ENGINE_MENU_DEBUG_TEXTURES, EngineMenuDebugCardName(ENGINE_MENU_DEBUG_TEXTURES));
+    AddDeveloperRows();
+}
+
+void EngineMenuDebugRunAction(const menu::MenuRow& row, menu::MenuAction action) {
+    if (row.key == nullptr || action != menu::MenuAction::kRun) return;
+    if (std::strcmp(row.key, kDeveloperKey) == 0) g_developer_open = !g_developer_open;
+}
+
+void EngineMenuDebugPane(const menu::MenuRow& row, menu::MenuPaneContent& content) {
+    if (row.setting != nullptr) return;
+    content.note = nullptr;
+    if (row.key == nullptr) return;
+    if (std::strcmp(row.key, kFrameKey) == 0) {
+        content.frame_ms = g_stats.frame_ms;
+        content.frame_count = g_stats.frame_count;
+        content.frame_target_ms = g_frame_target_ms;
+        content.facts = g_frame_facts;
+        content.fact_count = kFrameFactCount;
+    } else if (std::strcmp(row.key, kHardwareKey) == 0) {
+        content.facts = g_hardware_facts;
+        content.fact_count = kHardwareFactCount;
+    } else if (std::strcmp(row.key, kDisplayKey) == 0) {
+        content.facts = g_display_facts;
+        content.fact_count = kDisplayFactCount;
+    } else if (std::strcmp(row.key, kDeveloperKey) == 0) {
+        content.help = kDeveloperHelp;
+    }
 }
 
 #endif // ENGINE_MENU_PURE_TEST

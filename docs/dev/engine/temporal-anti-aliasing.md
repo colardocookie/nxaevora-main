@@ -7,7 +7,7 @@
 
 `SNX_ARCEUS_TEMPORAL=taa` adds temporal anti-aliasing to Pokemon Legends: Arceus in the Vulkan renderer. Each frame, it moves the
 scene camera by a sub-pixel offset. It then resolves the scene with a history at the size of the scene. This is the `taa` pass of
-[motion-vector.md](motion-vector.md), which provides the vectors, the rectangle and the projection that the pass uses. The options are environment switches. The Anti-aliasing row on the Graphics page of the [engine menu](../ui/engine-menu.md#display-graphics-and-performance-pages), set to TAA, sets six of them, and an active upscaler sets five (see [Switches](#switches)). The environment wins for each of them. The other options stay environment switches only. The `.ini` settings are described in
+[motion-vector.md](motion-vector.md), which provides the vectors, the rectangle and the projection that the pass uses. The options are environment switches. The Anti-aliasing row on the Graphics page of the [engine menu](engine-menu.md#display-visuals-graphics-and-performance-pages), set to TAA, sets six of them, and an active upscaler sets five (see [Switches](#switches)). The environment wins for each of them. The other options stay environment switches only. The `.ini` settings are described in
 [arceus-timing.md](arceus-timing.md).
 
 ## Switches

@@ -9,6 +9,7 @@
 <p align="center">
 <a href="https://github.com/nxaevora/NXAevora/actions/workflows/ci.yml"><img src="https://github.com/nxaevora/NXAevora/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build NXAevora (Windows)"></a>
 <a href="https://github.com/nxaevora/NXAevora/actions/workflows/repo-checks.yml"><img src="https://github.com/nxaevora/NXAevora/actions/workflows/repo-checks.yml/badge.svg?branch=main" alt="Repository checks"></a>
+<a href="https://github.com/nxaevora/NXAevora/actions/workflows/publish.yml"><img src="https://github.com/nxaevora/NXAevora/actions/workflows/publish.yml/badge.svg" alt="Publish nightly"></a>
 <br>
 <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux(Plan)%20%7C%20MacOS(Plan)-blue?style=flat" alt="Badge">
 <img src="https://img.shields.io/badge/Upscaler-DLSS%20%7C%20FSR3.1%20%7C%20XeSS-green?style=flat" alt="Badge">
@@ -17,19 +18,33 @@
 </p>
 
 <p align="center">
-<a href="ROADMAP.md"><strong>ROADMAP</strong></a> · <a href="docs/dev/engine/overview.md"><strong>Engine Specifications</strong></a> · <a href="#recompile-and-run"><strong>How to Recompile (EXPERIMENTAL)</strong></a>
+<a href="https://github.com/nxaevora/NXAevora/releases">Stable Release</a> · <a href="https://github.com/nxaevora/NXAevora-Nightly/releases/latest">Nightly Release</a>
+<br><a href="ROADMAP.md">ROADMAP</a> · <a href="docs/dev/engine/overview.md">Engine Specifications</a> · <a href="#recompile-and-run">How to Recompile</a> · <a href="docs/usage/README.md">Player Guides</a>
 </p>
 
-NXAevora is a project aimed at running Pokémon Legends: Arceus fully natively.<br>
-The game's code is compiled using <a href="https://github.com/scarletnx/ScarletNX">ScarletNX</a>, a static compiler, while NXAevora provides a wide range of modifications, including the framework for native execution, runtime modifications, patches to the game's code, and a dedicated launcher.
+<p align="center">
+<strong><em>NXAevora is a project aimed at running Pokémon Legends: Arceus fully natively.</em><br>
+The game's code is compiled using <a href="https://github.com/scarletnx/ScarletNX">ScarletNX</a>, a static compiler, while NXAevora provides a wide range of modifications, including the framework for native execution, runtime modifications, patches to the game's code, and a dedicated launcher.</strong>
+</p>
 
+<p align="center">
+  <img src="https://i.imgur.com/BgYYrvV.png" alt="Screenshot of NXAevora" width="35%">
+  <img src="https://i.imgur.com/GSoVji9.png" alt="Screenshot of NXAevora" width="35%">
+  <img src="https://i.imgur.com/nwgCKi1.png" alt="Screenshot of NXAevora" width="35%">
+  <img src="https://i.imgur.com/vwGCRse.png" alt="Screenshot of NXAevora" width="35%">
+</p>
+<p align="center"><sub>Screenshots taken in NXAevora. The game is © Nintendo and © The Pokémon Company, © GAME FREAK; you need your own copy to run it.</sub></p>
 
 > [!IMPORTANT]
 > While AI is used as the primary means of development, human maintainers are responsible for determining the project's development direction, verifying functionality, reviewing and approving changes, and managing the project.
 
 > [!NOTE]
-> Users will be required to provide the game files and update data in an already decrypted format (**RomFS and ExeFS**), rather than as NSP files.<br>
+> Users will be required to provide the game files and update data in an already decrypted format (**RomFS and ExeFS, control.nacp**), rather than as NSP files.<br>
 > <strong>We do not condone the use of illegally distributed copies with this project under any circumstances.</strong> You must use copies obtained and prepared from your own legally acquired game.
+
+> [!CAUTION]
+> NXAevora (including NXAevora Engine and the launchers to be developed going forward) is currently in alpha. You may encounter crash bugs, issues, and minor differences from the actual game. Please keep in mind that this is still an experimental stage.<br>
+> At this time, there is no stable release, and only nightly builds are available. If you play a nightly build and find any bugs, issues, or discrepancies, please open an issue. Reports are always welcome.
 
 ## Reporting Issues and Contributing
 
@@ -41,15 +56,15 @@ If you would like to contribute, please read the [CONTRIBUTING.md](CONTRIBUTING.
 
 ## Status
 
-NXAevora is currently in alpha and is not yet suitable for general use.
+NXAevora is currently in alpha. A nightly build of the Engine is published every day that `main` has a new commit that passed the build and the tests, in [NXAevora-Nightly](https://github.com/nxaevora/NXAevora-Nightly/releases). It has no launcher yet, so you recompile the game with the NXAevora Engine CLI. The [nightly builds guide](docs/usage/nightly-builds.md) tells you how to get and use it.
 
 Azunel, the project owner and one of its main developers, is currently developing the native path, creating the launcher, and refactoring the code, while colardocookie is implementing patches related to improving game quality (such as accurate dynamic FPS, and temporal anti-aliasing and AI upscaling built on the game's motion vectors).
 
-Windows x64 is currently the primary development target, with Linux x64 and MacOS development planned for the beta stage or later. Android and iOS are not being considered and will not be included in the future roadmap.
-
 ## Features
 
-### Implemented features
+<details>
+<summary><strong>Implemented features</strong></summary> 
+
 ・Native NVN processing that bypasses the command stream built by the library (complete, now in the maintenance phase with bug fixes)
 
 ・An accurate dynamic FPS patch (now in the maintenance phase, with changes limited to bug fixes)
@@ -70,11 +85,12 @@ Windows x64 is currently the primary development target, with Linux x64 and MacO
 
 ・DLSS, FSR3.1, and XeSS AI upscaling technologies (EXPERIMENTAL)
 
-### Planned features
+</details>
 
-・Implementation of Screen-Space Global Illumination (SSGI)
+<details>
+<summary><strong>Planned features</strong></summary> 
 
-・Implementation of contact shadows
+・Implementation of the Better Lighting System (BLS)
 
 ・Support for ray-tracing features, including ray-traced shadows, RTGI, and RTAO
 
@@ -90,7 +106,11 @@ Windows x64 is currently the primary development target, with Linux x64 and MacO
 
 ・HDR10 support
 
-<br>The list of the changes in the runtime is in [docs/build/runtime-changes.md](docs/build/runtime-changes.md). 
+・Linux x64 and MacOS support
+
+</details>
+
+The list of the changes in the runtime is in [docs/build/runtime-changes.md](docs/build/runtime-changes.md). 
 
 Also, the plan for native implementation is also documented in [ROADMAP.md](ROADMAP.md).
 
@@ -170,6 +190,10 @@ Freak. Pokemon and Pokemon Legends Arceus are trademarks of their owners.
 
 You must own the game to use NXAevora. The files that you make with it, such as the recompiled code, come from the
 game and are for your own use. Do not distribute them.
+
+NXAevora does not include or distribute the NVIDIA DLSS SDK or any NVIDIA file. You build the optional DLSS module yourself, and you get `nvngx_dlss.dll` from NVIDIA under NVIDIA's own licence. The licence question of the project is open, in issue #120.
+
+NXAevora does not include or distribute the FidelityFX or XeSS runtime DLLs. You get them from AMD and Intel under their licences.
 
 ## License
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 the ScarletNX contributors
 add_library(scarletnx-common STATIC
-    utilities/common.c utilities/process.c utilities/font.c utilities/ini_lines.c utilities/game_ini.c utilities/pad_map.c
+    utilities/common.c utilities/process.c utilities/ini_lines.c utilities/game_ini.c utilities/pad_map.c
     utilities/progress.c
     utilities/users.c utilities/logscan.c utilities/logzip.c utilities/language_tag.c utilities/mods.c utilities/patches.c utilities/cheat_list.c utilities/state_header.c
     utilities/spirv_emit.c
@@ -16,8 +16,6 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     set_source_files_properties(runtime/cas128.c PROPERTIES COMPILE_OPTIONS -mcx16)
 endif()
 target_link_libraries(scarletnx-common PUBLIC Threads::Threads ${CMAKE_DL_LIBS} snx_miniz)
-# the VGA font's notice (utilities/font.c)
-install(FILES "${PROJECT_SOURCE_DIR}/src/gui/FONT-NOTICE.txt" DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/scarletnx)
 # the A64 decoder (cpu/aarch64/a64_decoder.c) tools/a64dec generates from cpu/aarch64/decode/
 include("${PROJECT_SOURCE_DIR}/cmake/a64dec.cmake")
 snx_a64dec(scarletnx-common)

@@ -36,6 +36,7 @@
 #include "nx/runtime/state_fns.h"
 #include "nx/runtime/state_file.h"
 #include "nx/runtime/state_io.h"
+#include "nx/runtime/state_slots.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1200,7 +1201,10 @@ int state_save(const char* path, char* why, size_t whysize) {
     }
     /* what the GPU holds of guest memory lands, and stays landed while the state is written: the GPU is held */
     if (g_renderer->flush_targets) g_renderer->flush_targets();
-    if (g_gpu_mapping_begin) g_gpu_mapping_begin(0, 0, 1);
+    if (g_gpu_mapping_begin) {
+        GpuMapChange ch = {.gva = 0, .size = 0, .full = 1, .cpu = NULL, .ncpu = 0, .site = MAP_SITE_SAVE};
+        g_gpu_mapping_begin(&ch);
+    }
     own_land_all();
     t_land = plat_ns();
     header_make(&h);
@@ -1477,16 +1481,10 @@ static void request_unpack(unsigned r, int* op, int* slot) {
     *op = (int)(r >> 16);
     *slot = (int)(r & 0xFFFFu) - 1;
 }
-/* the slots listed, under ui_lock: their thumbnails are the published list's, freed only under the lock */
-typedef struct {
-    char when[STATE_SLOT_WHEN];
-    char why[STATE_SLOT_WHY];
-    int used;
-    u8* thumb;
-} SlotEntry;
-static SlotEntry g_slots[STATE_SLOTS_MAX];
-static int g_slots_n;
-static unsigned g_slots_gen; /* counts the lists published */
+/* the slot list's ask and its staleness, atomic: the Game page asks on the renderer's thread and state_poll reads on
+   the frontend's thread. The list is stale from the start, so the first ask reads it */
+static int g_slots_want;
+static int g_slots_stale = 1;
 
 static void slot_name(char* out, size_t size, int slot) {
     if (slot)
@@ -1521,16 +1519,22 @@ static void slot_when(char* out, size_t size, const SnxStateHeader* h) {
 #else
     localtime_r(&t, &tm);
 #endif
-    snprintf(out, size, "%04d-%02d-%02d %02d:%02d  %llu:%02u:%02u", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-             tm.tm_hour, tm.tm_min, (unsigned long long)(s / 3600), (unsigned)(s / 60 % 60), (unsigned)(s % 60));
+    state_slot_when_text(out, size, &tm, s);
 }
-/* the slots the Game page lists, read from their files' headers and thumbnails */
+#define SLOTS_LOG_LIMIT 8u /* a failed slot list read is tried again at each state_poll pass while the page shows */
+/* the slots the Game page lists, read from their files' headers and thumbnails into a new block, off ui_lock */
 static void slots_list(void) {
-    SlotEntry list[STATE_SLOTS_MAX];
+    StateSlots* b;
     int n = g_settings.save_state_slots + 1, i;
     if (n < 1) n = 1;
     if (n > STATE_SLOTS_MAX) n = STATE_SLOTS_MAX;
-    memset(list, 0, sizeof list);
+    b = (StateSlots*)calloc(1, sizeof *b);
+    if (!b) {
+        LOG_LIMIT(SLOTS_LOG_LIMIT, "state: the save state slot list could not be made\n");
+        return;
+    }
+    __atomic_store_n(&g_slots_stale, 0, __ATOMIC_RELEASE);
+    b->n = n;
     for (i = 0; i < n; i++) {
         char name[16], path[sizeof g_exedir + sizeof g_exename + 64], why[256];
         SnxStateHeader h;
@@ -1538,50 +1542,25 @@ static void slots_list(void) {
         slot_name(name, sizeof name, i);
         state_path(path, sizeof path, name);
         if (snx_state_peek(path, &h, &thumb, why, sizeof why)) continue;
-        list[i].used = 1;
-        slot_when(list[i].when, sizeof list[i].when, &h);
-        if (state_check(&h, why, sizeof why)) snprintf(list[i].why, sizeof list[i].why, "It can't load: %s.", why);
+        b->slot[i].used = 1;
+        slot_when(b->slot[i].when, sizeof b->slot[i].when, &h);
+        if (state_check(&h, why, sizeof why)) snprintf(b->slot[i].why, sizeof b->slot[i].why, "It can't load: %s.", why);
         if (thumb && h.thumb_w == STATE_THUMB_W && h.thumb_h == STATE_THUMB_H)
-            list[i].thumb = thumb;
+            b->slot[i].thumb = thumb;
         else
             free(thumb);
     }
-    ui_lock();
-    for (i = 0; i < STATE_SLOTS_MAX; ++i) free(g_slots[i].thumb);
-    memset(g_slots, 0, sizeof g_slots);
-    memcpy(g_slots, list, sizeof list[0] * (size_t)n);
-    g_slots_n = n;
-    ++g_slots_gen;
-    ui_unlock();
+    state_slots_publish(b);
 }
 void state_request(int op, int slot) {
     if (op != STATE_SAVE && op != STATE_LOAD && op != STATE_DELETE) return;
     __atomic_store_n(&g_request, request_pack(op, slot), __ATOMIC_RELEASE);
 }
 void state_slots_refresh(void) { __atomic_store_n(&g_refresh, 1, __ATOMIC_RELEASE); }
-int state_slots_copy(StateSlotCopy* out, int max, unsigned* generation) {
-    int i, n;
-    if (!out || max <= 0 || !generation) return -1;
-    ui_lock();
-    if (*generation == g_slots_gen) {
-        ui_unlock();
-        return 0;
-    }
-    n = g_slots_n < max ? g_slots_n : max;
-    for (i = 0; i < n; ++i) {
-        memset(&out[i], 0, sizeof out[i]);
-        memcpy(out[i].when, g_slots[i].when, sizeof out[i].when);
-        memcpy(out[i].why, g_slots[i].why, sizeof out[i].why);
-        out[i].used = g_slots[i].used;
-        if (g_slots[i].thumb) memcpy(out[i].thumb, g_slots[i].thumb, sizeof out[i].thumb);
-    }
-    *generation = g_slots_gen;
-    ui_unlock();
-    return n;
-}
+void state_slots_want(void) { __atomic_store_n(&g_slots_want, 1, __ATOMIC_RELEASE); }
 void state_ask(int op, int slot) { state_request(op, slot); }
 void state_slot_next(void) {
-    char name[16], path[sizeof g_exedir + sizeof g_exename + 64], why[256], when[32];
+    char name[16], path[sizeof g_exedir + sizeof g_exename + 64], why[256], when[STATE_SLOT_WHEN];
     SnxStateHeader h;
     g_slot = g_slot % g_settings.save_state_slots + 1;
     slot_name(name, sizeof name, g_slot);
@@ -1647,7 +1626,7 @@ static void ask_do(int op, int slot) {
 }
 void state_poll(void) {
     unsigned req = __atomic_exchange_n(&g_request, 0u, __ATOMIC_ACQUIRE);
-    int op = 0, slot = 0, refresh;
+    int op = 0, slot = 0, refresh, wanted, stale;
     if (req) request_unpack(req, &op, &slot);
     state_unattended();
     if (op) {
@@ -1655,7 +1634,10 @@ void state_poll(void) {
         /* a load goes back to the game: the menu that asked for it closes first, on this thread */
         if (op == STATE_LOAD) overlay_menu_close();
         ask_do(op, slot);
+        __atomic_store_n(&g_slots_stale, 1, __ATOMIC_RELEASE);
     }
+    wanted = __atomic_exchange_n(&g_slots_want, 0, __ATOMIC_ACQUIRE);
     refresh = __atomic_exchange_n(&g_refresh, 0, __ATOMIC_ACQUIRE);
-    if (op || refresh) slots_list();
+    stale = __atomic_load_n(&g_slots_stale, __ATOMIC_ACQUIRE);
+    if (slots_should_read(wanted, stale, refresh)) slots_list();
 }

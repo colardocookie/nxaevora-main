@@ -36,7 +36,10 @@
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
 #include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/renderer.h"
+
+_Static_assert(MAP_SITE_N == PERF_MAP_SITE_N, "MapSite and PerfMapSite site counts differ");
 
 static VkSemaphore g_acquired[VK_FRAMES];
 /* the CPU fallback's image, and the last presented frame for screenshots */
@@ -88,22 +91,38 @@ static void vkr_gfx_mem_need(u64 gva, u64 size) {
 }
 /* the GPU range a mapping change is changing, from its begin to its end (size 0 for a change of guest memory) */
 static u64 g_mapping_gva, g_mapping_size;
-static void vkr_mapping_begin(u64 gva, u64 size, int full) {
+static void vkr_mapping_begin(const GpuMapChange* ch) {
     vk_lock();
-    g_mapping_gva = gva;
-    g_mapping_size = full ? 0 : size;
+    const u64 t0 = g_perf_times ? plat_ns() : 0;
+    const u64 landed0 = g_perf_times ? vk_buf_held_landed() : 0;
+    g_mapping_gva = ch->gva;
+    g_mapping_size = ch->full ? 0 : ch->size;
     vk_release_drain();
-    if (full) {
-        vk_buf_land_map();
+    if (ch->full) {
+        if (ch->ncpu > 0 && ch->ncpu <= (int)READWATCH_SPANS) {
+            ReadWatchSpan spans[READWATCH_SPANS];
+            for (int i = 0; i < ch->ncpu; i++) {
+                spans[i].addr = ch->cpu[i].addr;
+                spans[i].size = ch->cpu[i].size;
+            }
+            readwatch_unmap(spans, (unsigned)ch->ncpu);
+        } else
+            readwatch_unmap(NULL, 0);
+        if (ch->ncpu > 0)
+            vk_buf_land_map_cpu(ch->cpu, ch->ncpu);
+        else
+            vk_buf_land_map();
         vk_gfx_image_land();
         vk_compute_land();
     } else {
-        vk_buf_mem_need_map(gva, size);
-        vk_gfx_image_mem_need(gva, size);
-        vk_compute_mem_need_map(gva, size);
+        vk_buf_mem_need_map(ch->gva, ch->size);
+        vk_gfx_image_mem_need(ch->gva, ch->size);
+        vk_compute_mem_need_map(ch->gva, ch->size);
         /* Images still describe the old backing until the page table changes. */
-        vk_rt_before_write(gva, size);
+        vk_rt_before_write(ch->gva, ch->size);
     }
+    if (g_perf_times)
+        perf_map_site_add(&g_perf_map_site, ch->site, 1, vk_buf_held_landed() - landed0, plat_ns() - t0);
 }
 /* the pages changed count what is pending at the guest pages they show now. A change of guest memory (full) leaves
    the GMMU as it was: pending pages are compared by address, and freed memory is landed first */
@@ -645,7 +664,8 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
                 imgui_frame_upscaler(upscaler.kind, upscaler.quality, upscaler.in_w, upscaler.in_h, upscaler.out_w,
                                      upscaler.out_h);
             }
-            vk_imgui_draw(cb, sc, src && game ? g_last_w : fw, src && game ? g_last_h : fh); /* the scaled size */
+            vk_imgui_draw(cb, sc, src && game ? g_last_w : fw, src && game ? g_last_h : fh,
+                          game ? g_vk_present + 1 : g_vk_present); /* the scaled size, and the frame the label reports */
             vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0,
                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);

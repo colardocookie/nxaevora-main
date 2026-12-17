@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+
+#include "imgui_internal.h"
 
 namespace md3 {
 namespace {
@@ -14,6 +17,22 @@ namespace {
 Theme g_theme{};
 ImGuiStyle g_base_style{};
 bool g_base_ready = false;
+
+ImFont* FontByName(const ImGuiIO& io, const char* name) {
+    if (io.Fonts == nullptr || name == nullptr) return nullptr;
+    for (int i = 0; i < io.Fonts->Fonts.Size; ++i) {
+        ImFont* font = io.Fonts->Fonts[i];
+        if (font == nullptr || font->Sources.Size == 0 || font->Sources[0] == nullptr) continue;
+        if (std::strcmp(font->Sources[0]->Name, name) == 0) return font;
+    }
+    return nullptr;
+}
+
+// The medium font of the current context, else its default font. The crash page has another context.
+ImFont* MediumFont() {
+    ImFont* font = FontByName(ImGui::GetIO(), kMediumFontName);
+    return font != nullptr ? font : ImGui::GetDefaultFont();
+}
 
 ImU32 Blend(ImU32 container, ImU32 on_color, float amount) {
     const auto channel = [](ImU32 color, int shift) {
@@ -188,15 +207,18 @@ void ApplyTheme(const Scheme& scheme, float ui_scale) {
     }
 
     g_theme.scheme = scheme;
-    g_theme.scale = std::clamp(ui_scale, kMinUiScale, kMaxUiScale);
+    g_theme.scale = std::clamp(ui_scale, kMinThemeScale, kMaxThemeScale);
     g_theme.corner_small = kCornerSmallPx * g_theme.scale;
     g_theme.corner_medium = kCornerMediumPx * g_theme.scale;
     g_theme.corner_large = kCornerLargePx * g_theme.scale;
     g_theme.title_large = kTitleLargePx * g_theme.scale;
+    g_theme.headline_medium = kHeadlineMediumPx * g_theme.scale;
     g_theme.title_medium = kTitleMediumPx * g_theme.scale;
     g_theme.body_large = kBodyLargePx * g_theme.scale;
     g_theme.body_medium = kBodyMediumPx * g_theme.scale;
     g_theme.label_large = kLabelLargePx * g_theme.scale;
+    g_theme.label_medium = kLabelMediumPx * g_theme.scale;
+    g_theme.medium_font = MediumFont();
 
     ImGuiStyle& style = ImGui::GetStyle();
     style = g_base_style;
@@ -204,6 +226,12 @@ void ApplyTheme(const Scheme& scheme, float ui_scale) {
     ApplyColors(style, scheme);
 }
 
-void PushFontSize(float unscaled_px) { ImGui::PushFont(nullptr, unscaled_px); }
+// ImGui::PushFont(NULL, size) keeps the current font, so pass the default font for the regular weight.
+void PushFontSize(float unscaled_px) { ImGui::PushFont(ImGui::GetDefaultFont(), unscaled_px); }
+
+void PushMediumFontSize(float unscaled_px) {
+    ImFont* font = g_theme.medium_font != nullptr ? g_theme.medium_font : ImGui::GetDefaultFont();
+    ImGui::PushFont(font, unscaled_px);
+}
 
 } // namespace md3

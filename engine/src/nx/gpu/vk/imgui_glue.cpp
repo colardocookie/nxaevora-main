@@ -2,6 +2,8 @@
    Copyright 2026 the NXAevora contributors */
 /* The ImGui context, its fonts and its Vulkan backend (imgui_glue.h) */
 #define IMGUI_IMPL_VULKAN_USE_VOLK
+#include <climits>
+#include <cstdio>
 #include "nx/gpu/vk/imgui_glue.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
@@ -11,6 +13,10 @@
 #include "nx/gpu/vk/imgui_style.h"
 #include "nx/gpu/vk/imgui_ui.h"
 #include "nx/gpu/vk/md3/md3_motion.h"
+#include "nx/gpu/vk/md3/md3_theme.h"
+extern "C" {
+#include "nx/runtime/platform/log.h"
+}
 
 namespace {
 constexpr uint32_t TEXTURE_SLOTS = 16; /* sampler descriptors: the font atlas and a few more images */
@@ -56,20 +62,46 @@ void BuildPart(ImDrawData* out, bool overlays) {
         if (list != background_list() && !IsOverlayList(list)) out->AddDrawList(list);
 }
 
-bool add_fonts(const ImguiGlueInit* in) {
+bool has_font(const ImguiGlueFont& font) {
+    return font.path != nullptr || (font.data != nullptr && font.size != 0);
+}
+
+/* One font from its file or its compiled-in copy; a memory copy stays the program's (ImGui does not own it) */
+bool add_font(const ImguiGlueFont& font, float px, const ImFontConfig* base) {
     ImGuiIO& io = ImGui::GetIO();
-    if (!in->latin_font) return true;
-    if (!io.Fonts->AddFontFromFileTTF(in->latin_font, in->font_px)) return false;
+    if (font.path != nullptr) return io.Fonts->AddFontFromFileTTF(font.path, px, base) != nullptr;
+    if (font.data == nullptr || font.size == 0 || font.size > static_cast<size_t>(INT_MAX)) return false;
+    ImFontConfig config = base != nullptr ? *base : ImFontConfig();
+    config.FontDataOwnedByAtlas = false;
+    return io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(font.data), static_cast<int>(font.size), px,
+                                          &config) != nullptr;
+}
+
+bool add_merges(const ImguiGlueInit* in) {
     ImFontConfig merge;
     merge.MergeMode = true;
-    if (in->japanese_font && !io.Fonts->AddFontFromFileTTF(in->japanese_font, in->font_px, &merge)) return false;
-    if (in->icon_font) {
+    if (has_font(in->japanese_font) && !add_font(in->japanese_font, in->font_px, &merge)) return false;
+    if (has_font(in->icon_font)) {
         ImFontConfig icons;
         icons.MergeMode = true;
         icons.GlyphOffset = ImVec2(0.0f, 1.0f);
-        if (!io.Fonts->AddFontFromFileTTF(in->icon_font, in->font_px, &icons)) return false;
+        if (!add_font(in->icon_font, in->font_px, &icons)) return false;
     }
     return true;
+}
+
+bool add_fonts(const ImguiGlueInit* in) {
+    if (!has_font(in->latin_font)) return true;
+    if (!add_font(in->latin_font, in->font_px, nullptr)) return false;
+    if (!add_merges(in)) return false;
+    if (!has_font(in->latin_medium_font)) return true;
+    ImFontConfig medium;
+    std::snprintf(medium.Name, sizeof medium.Name, "%s", md3::kMediumFontName);
+    if (!add_font(in->latin_medium_font, in->font_px, &medium)) {
+        LOG("imgui: no medium Latin font, the regular weight is used\n");
+        return true;
+    }
+    return add_merges(in);
 }
 } // namespace
 

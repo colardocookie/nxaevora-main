@@ -53,16 +53,32 @@ int kthread_live_count(void) { return 1; }
 /* the GPU's side: the bracket must hold around every host change, and the changed ranges are noted */
 static int mapping_depth;
 static u64 changed_lo = ~0ull, changed_hi;
-static void mapping_begin(u64 a, u64 size, int full) {
-    (void)a, (void)size, (void)full;
+static struct {
+    int calls;
+    u64 gva, size;
+    int full, ncpu, site;
+} map_rec;
+static void map_rec_clear(void) { memset(&map_rec, 0, sizeof map_rec); }
+static void map_rec_expect(int full, int ncpu, int site) {
+    CHECK(map_rec.calls == 1 && map_rec.full == full && map_rec.ncpu == ncpu && map_rec.site == site);
+}
+static void mapping_begin(const GpuMapChange* ch) {
     CHECK(mapping_depth == 0);
+    CHECK(ch != NULL);
+    if (mem_pool_active()) CHECK(ch->ncpu == 0);
+    map_rec.calls++;
+    map_rec.gva = ch->gva;
+    map_rec.size = ch->size;
+    map_rec.full = ch->full;
+    map_rec.ncpu = ch->ncpu;
+    map_rec.site = ch->site;
     mapping_depth++;
 }
 static void mapping_end(void) {
     CHECK(mapping_depth == 1);
     mapping_depth--;
 }
-void (*g_gpu_mapping_begin)(u64, u64, int) = mapping_begin;
+void (*g_gpu_mapping_begin)(const GpuMapChange*) = mapping_begin;
 void (*g_gpu_mapping_end)(void) = mapping_end;
 void gpu_mem_changed(u64 a, u64 size) {
     CHECK(mapping_depth == 0);
@@ -232,7 +248,10 @@ static void test_code_view(void) {
     MemCodeMap m = {0, HEAP_BASE + 0x20000, 0x3000, HEAP_BASE + 0x40000, 0x2000};
     MemBlock b;
     gw32(m.source, 0x4E524F30);
+    map_rec_clear();
     CHECK(mem_map_code(&m) == 0 && m.base);
+    map_rec_expect(1, 0, MAP_SITE_MAP_CODE);
+    CHECK(map_rec.gva == 0 && map_rec.size == 0);
     CHECK(mem_pool_used() == 0x5000 && gr32(m.base) == 0x4E524F30);
     CHECK(mem_set_state(m.base, 0x1000, MS_ALIASCODE, PERM_RX) == 0); /* what ldr does to the text */
     gw32(m.base + 0x2000, 1);
@@ -241,7 +260,9 @@ static void test_code_view(void) {
     mem_query(m.source, &b);
     CHECK(b.perm == PERM_NONE && b.attr == 1);
     check_tracking(m.base, 0x5000);
+    map_rec_clear();
     CHECK(mem_unmap_code(&m) == 0);
+    map_rec_expect(1, 0, MAP_SITE_UNMAP_CODE);
     CHECK(mem_pool_used() == 0 && state(m.base) == MS_FREE);
     CHECK(gr32(m.source + 0x2000) == 1 && gr32(m.bss + 0x1000) == 2 && gr32(m.source) == 0x4E524F30);
     mem_query(m.bss, &b);
@@ -431,6 +452,11 @@ int main(int argc, char** argv) {
     test_physical_pool();
     CHECK(mapping_depth == 0);
     if (g_ww) CHECK(plat_ww_scan(g_mem, AS_SIZE, on_written) == 0); /* tracking never went off */
+    map_rec_clear();
+    CHECK(mem_restore_begin() == 0);
+    map_rec_expect(1, 0, MAP_SITE_RESTORE_BEGIN);
+    mem_restore_end(0, 0);
+    CHECK(mapping_depth == 0);
     printf("memory alias: %u checks passed%s\n", checks, g_ww ? "" : " (no write tracking)");
     return 0;
 }

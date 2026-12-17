@@ -14,6 +14,8 @@
 #include <cstring>
 
 #include "nx/gpu/vk/debug_overlays_layout.h"
+#include "nx/gpu/vk/debug_stats.h"
+#include "nx/gpu/vk/aa_label.h"
 #include "nx/gpu/vk/engine_menu.h"
 #include "nx/gpu/vk/imgui_text.h"
 #include "nx/gpu/vk/md3/md3_motion.h"
@@ -84,7 +86,9 @@ constexpr float kShowcaseOutlinePx = 2.0f;
 
 constexpr float kHudMaxWidthRatio = 0.6f;
 constexpr float kHudLineGapPx = 2.0f;
-constexpr int kHudTextMax = 1024;
+// Each wrap replaces ", " (2 bytes) with "\n" (1 byte), so newlines never grow
+// the list; the lead is the only gain. kHudTextMax holds that, the list and a NUL.
+constexpr int kHudTextMax = HUD_DEBUG_MAX + static_cast<int>(sizeof(HUD_DEBUG_LEAD)) - 1;
 constexpr int kHudLineMax = 768;
 
 constexpr int kValueTextMax = 32;
@@ -394,11 +398,7 @@ ImDrawList* DrawPerformanceWindow(const OverlayRect& rect, const ImVec2& viewpor
                         frame.scaling_filter == 1 ? "Bicubic" : "Bilinear");
             y += row_height + kPerfRowGapPx * s;
 
-            const char* anti_aliasing =
-                frame.anti_aliasing == 3   ? "TAA"
-                : frame.anti_aliasing == 2 ? "SMAA"
-                : frame.anti_aliasing == 1 ? "FXAA"
-                                           : "Off";
+            const char* anti_aliasing = aa_label(frame.anti_aliasing, frame.aa_frame, frame.aa_reason);
             DrawPerfRow(draw, origin, size, y, row_height, s, alpha, "Anti-aliasing", nullptr, anti_aliasing);
             y += row_height + kPerfRowGapPx * s;
 
@@ -607,7 +607,7 @@ ImDrawList* DrawHudWindow(const OverlayRect& rect, const ImVec2& viewport_pos, f
     return draw;
 }
 
-void UpdateFades(bool panel_closed) {
+void UpdateFades(bool panel_closed, const char* hud_list) {
     if (!g_fades_started) {
         md3::ResetTween(kPerfFadeTweenId, 0.0f);
         md3::ResetTween(kInputFadeTweenId, 0.0f);
@@ -616,11 +616,9 @@ void UpdateFades(bool panel_closed) {
     }
     const int level = stats_level();
     if (level != kLevelOff) g_perf_last_level = level;
-    char list[HUD_DEBUG_MAX];
-    hud_debug_get(list, sizeof list);
     const bool perf_on = level != kLevelOff;
     const bool input_on = __atomic_load_n(&g_settings.showcase, __ATOMIC_RELAXED) != 0;
-    const bool hud_on = list[0] != '\0';
+    const bool hud_on = hud_list[0] != '\0';
     const float perf_target = (perf_on && panel_closed) ? 1.0f : 0.0f;
     const float input_target = (input_on && panel_closed) ? 1.0f : 0.0f;
     const float hud_target = (hud_on && panel_closed) ? 1.0f : 0.0f;
@@ -650,7 +648,9 @@ OverlayDrawLists Draw(const ImguiFrame* frame, bool panel_closed) {
                     md3::UiScale(frame->window_h, frame->display_scale));
     md3::SetReduceMotion(engine_menu_reduce_motion());
 
-    UpdateFades(panel_closed);
+    char hud_list[HUD_DEBUG_MAX];
+    hud_debug_get(hud_list, sizeof hud_list);
+    UpdateFades(panel_closed, hud_list);
 
     const bool perf_shown = g_perf_alpha > 0.0f;
     const bool input_shown = g_input_alpha > 0.0f;
@@ -681,12 +681,10 @@ OverlayDrawLists Draw(const ImguiFrame* frame, bool panel_closed) {
     if (perf_shown) PerfCardSize(g_perf_last_level, UpscalerRowShown(frame->upscaler), s, &in.perf_w, &in.perf_h);
     if (input_shown) ShowcaseCardSize(s, &in.input_w, &in.input_h);
     if (hud_shown) {
-        char list[HUD_DEBUG_MAX];
-        hud_debug_get(list, sizeof list);
-        if (list[0] != '\0') {
+        if (hud_list[0] != '\0') {
             const float max_width = kHudMaxWidthRatio * viewport_size.x;
             float text_px = theme.label_large;
-            g_hud_lines = HudWrapText(list, max_width, HudTextWidth, &text_px, g_hud_text, sizeof g_hud_text);
+            g_hud_lines = HudWrapText(hud_list, max_width, HudTextWidth, &text_px, g_hud_text, sizeof g_hud_text);
         }
         float widest = 0.0f;
         ForEachHudLine(g_hud_text, [&](const char* line) {
@@ -721,49 +719,6 @@ void DashedTenths(char* out, size_t size, float value) {
         std::snprintf(out, size, "%s", kUnknownValue);
     else
         std::snprintf(out, size, "%.1f", static_cast<double>(value));
-}
-
-void GpuLine(const DebugStats& stats, char* line, size_t size) {
-    char load[kValueTextMax], temp[kValueTextMax], power[kValueTextMax];
-    DashedInt(load, sizeof load, stats.gpu_load, "%d %%");
-    DashedInt(temp, sizeof temp, stats.gpu_temp, "%d \xC2\xB0" "C");
-    DashedInt(power, sizeof power, stats.gpu_power, "%d W");
-    std::snprintf(line, size, "GPU  %s, %s, %s", load, temp, power);
-}
-
-void VramLine(const DebugStats& stats, char* line, size_t size) {
-    if (stats.vram_used_mb < 0 || stats.vram_total_mb < 0) {
-        std::snprintf(line, size, "VRAM  %s / %s", kUnknownValue, kUnknownValue);
-        return;
-    }
-    std::snprintf(line, size, "VRAM  %.1f / %.1f GB", static_cast<double>(stats.vram_used_mb) / kMiBPerGiB,
-                  static_cast<double>(stats.vram_total_mb) / kMiBPerGiB);
-}
-
-void CpuLine(const DebugStats& stats, char* line, size_t size) {
-    char load[kValueTextMax], temp[kValueTextMax], power[kValueTextMax];
-    DashedInt(load, sizeof load, stats.cpu_load, "%d %%");
-    DashedInt(temp, sizeof temp, stats.cpu_temp, "%d \xC2\xB0" "C");
-    DashedInt(power, sizeof power, stats.cpu_power, "%d W");
-    std::snprintf(line, size, "CPU  %s, %s, %s", load, temp, power);
-}
-
-void RamLine(const DebugStats& stats, char* line, size_t size) {
-    if (stats.ram_used_mb < 0 || stats.ram_total_mb < 0 || stats.game_ram_mb < 0) {
-        std::snprintf(line, size, "RAM  %s / %s, game %s", kUnknownValue, kUnknownValue, kUnknownValue);
-        return;
-    }
-    std::snprintf(line, size, "RAM  %.1f / %.1f GB, game %.1f GB", static_cast<double>(stats.ram_used_mb) / kMiBPerGiB,
-                  static_cast<double>(stats.ram_total_mb) / kMiBPerGiB,
-                  static_cast<double>(stats.game_ram_mb) / kMiBPerGiB);
-}
-
-void FrameLine(const DebugStats& stats, char* line, size_t size) {
-    char fps[kValueTextMax], last[kValueTextMax], max[kValueTextMax];
-    DashedTenths(fps, sizeof fps, stats.fps);
-    DashedTenths(last, sizeof last, stats.frame_last_ms);
-    DashedTenths(max, sizeof max, stats.frame_max_ms);
-    std::snprintf(line, size, "%s FPS, last frame %s ms, max %s ms", fps, last, max);
 }
 
 float FrameTargetMs(const char* fps_limit) {

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
-// The pure layout rules of the settings rows and page scroll (md3_layout.h).
+// The pure page scroll, field edit and fade rules of the engine menu (md3_layout.h).
 
 #include "nx/gpu/vk/md3/md3_layout.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 
@@ -19,27 +20,6 @@ float NonNegative(float value) {
 }
 
 } // namespace
-
-float TextColumnWidth(const TextColumnInput& in) {
-    const float row_width = NonNegative(in.row_width);
-    const float padding = NonNegative(in.row_padding);
-    const float icon_slot = NonNegative(in.icon_slot);
-    const float right_width = NonNegative(in.right_width);
-    const float gap = NonNegative(in.gap);
-    const float width = row_width - 2.0f * padding - icon_slot - right_width - gap;
-    return width > 0.0f ? width : 0.0f;
-}
-
-float SettingsRowHeight(const RowHeightInput& in) {
-    const float text_height = NonNegative(in.text_height);
-    const float padding = NonNegative(in.vertical_padding);
-    const float min_height = NonNegative(in.min_height);
-    const float right_height = NonNegative(in.right_height);
-    float height = 2.0f * padding + text_height;
-    if (min_height > height) height = min_height;
-    if (right_height > height) height = right_height;
-    return height;
-}
 
 float PageScrollTarget(const PageScrollInput& in) {
     const float max_scroll = NonNegative(in.max_scroll);
@@ -123,6 +103,69 @@ void FieldEditCancel(FieldEdit& state) {
     state.leave = FieldLeave{};
 }
 
+bool ComboItemDisabled(int index, const int* disabled, int disabled_count) {
+    if (disabled == nullptr || disabled_count <= 0) return false;
+    for (int i = 0; i < disabled_count; ++i)
+        if (disabled[i] == index) return true;
+    return false;
+}
+
+bool ParseNumber(const char* text, int lo, int hi, int* out) {
+    if (text == nullptr || out == nullptr || lo > hi) return false;
+    int at = 0;
+    bool negative = false;
+    if (text[0] == '-') {
+        negative = true;
+        at = 1;
+    }
+    if (text[at] == '\0') return false;
+    long long value = 0;
+    for (; text[at] != '\0'; ++at) {
+        if (text[at] < '0' || text[at] > '9') return false;
+        value = value * 10 + (text[at] - '0');
+        if (value > static_cast<long long>(INT_MAX) + 1) return false;
+    }
+    if (negative) value = -value;
+    if (value < static_cast<long long>(lo) || value > static_cast<long long>(hi)) return false;
+    *out = static_cast<int>(value);
+    return true;
+}
+
+bool NumberFieldInput(char* line, size_t size, unsigned int typed, bool backspace, int lo,
+                      size_t max_length) {
+    if (line == nullptr || size == 0) return false;
+    size_t length = 0;
+    while (length < size && line[length] != '\0') ++length;
+    if (length >= size) return false;
+    if (backspace) {
+        if (length == 0) return false;
+        line[length - 1] = '\0';
+        return true;
+    }
+    if (typed == 0) return false;
+    const size_t limit = max_length < size - 1 ? max_length : size - 1;
+    if (typed >= static_cast<unsigned int>('0') && typed <= static_cast<unsigned int>('9')) {
+        if (length >= limit) return false;
+        line[length] = static_cast<char>(typed);
+        line[length + 1] = '\0';
+        return true;
+    }
+    if (typed == static_cast<unsigned int>('-')) {
+        if (length != 0 || lo >= 0 || limit == 0) return false;
+        line[0] = '-';
+        line[1] = '\0';
+        return true;
+    }
+    return false;
+}
+
+NumberFieldDecision NumberFieldDecide(bool cancel, bool commit, bool lost_focus, const char* line,
+                                      int lo, int hi, int* out) {
+    if (cancel) return NumberFieldDecision::kCancel;
+    if (!commit && !lost_focus) return NumberFieldDecision::kContinue;
+    return ParseNumber(line, lo, hi, out) ? NumberFieldDecision::kCommit : NumberFieldDecision::kError;
+}
+
 float ProgressFraction(float fraction) {
     if (!std::isfinite(fraction) || fraction < 0.0f) return 0.0f;
     if (fraction > 1.0f) return 1.0f;
@@ -137,6 +180,11 @@ ProgressSpan IndeterminateSpan(float seconds) {
     phase /= period;
     const float start = phase * (1.0f - kProgressSpan);
     return {start, start + kProgressSpan};
+}
+
+bool IsFrameTimeSpike(float sample, float target_ms, float factor) {
+    if (!(target_ms > 0.0f) || !(factor > 0.0f)) return false;
+    return sample > target_ms * factor;
 }
 
 float PrepareFadeAlpha(int elapsed_ms, bool reduce_motion) {

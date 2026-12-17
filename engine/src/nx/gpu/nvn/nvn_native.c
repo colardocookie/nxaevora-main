@@ -19,6 +19,7 @@
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/perf_sample.h"
 #include "nx/gpu/frame_log.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/runtime/loader.h"
 #include "nx/runtime/main.h"
 #include "nx/runtime/cheats.h"
@@ -7033,6 +7034,16 @@ static void perf_line(void) {
         perf_draw_line(&g_perf, PERF_TIMES_WINDOW, line, sizeof line);
         LOG("%s\n", line);
     }
+    if (g_perf_draw >= PERF_DRAW_SUBS) { /* issue #246: level 2's parts, the same window, and its own reset */
+        perf_draw_sub_line(&g_perf, PERF_TIMES_WINDOW, line, sizeof line);
+        LOG("%s\n", line);
+        perf_write_sub_line(&g_perf_write_sub, PERF_TIMES_WINDOW, line, sizeof line);
+        LOG("%s\n", line);
+        if (g_perf_draw >= PERF_DRAW_TOUCH) { /* level 3: the landing touch, the same window, and its own reset */
+            perf_write_touch_line(&g_perf_write_touch, PERF_TIMES_WINDOW, line, sizeof line);
+            LOG("%s\n", line);
+        }
+    }
     perf_inplace_line(&g_perf_cp, PERF_TIMES_WINDOW, line, PERF_COPIES_LINE); /* the same window, before its reset */
     LOG("%s\n", line);
     perf_writable_line(&g_perf_cp, PERF_TIMES_WINDOW, line, PERF_COPIES_LINE);
@@ -7049,6 +7060,11 @@ static void perf_line(void) {
     LOG("%s\n", line);
     perf_caps_line(&g_perf_caps, PERF_TIMES_WINDOW, line, PERF_COPIES_LINE); /* PERF-27 */
     LOG("%s\n", line);
+    if (g_xfb_hold) { /* issue #246: the held XFB results, the same window, and its own reset */
+        perf_xfb_hold_line(&g_perf_xfb_hold, PERF_TIMES_WINDOW, line, sizeof line);
+        LOG("%s\n", line);
+    }
+    if (g_perf_times && perf_map_site_line(&g_perf_map_site, PERF_TIMES_WINDOW, line, sizeof line)) LOG("%s\n", line);
     if (g_perf_probes) { /* PERF-29, and PERF-31 with the GPU thread's own time read now */
         perf_p29_line(&g_perf_p29, PERF_TIMES_WINDOW, line, PERF_COPIES_LINE);
         LOG("%s\n", line);
@@ -7108,6 +7124,7 @@ static void frame_run(void* arg) {
     frame_finish(job);
     frame_line(job, &stats, shown, fences, list_count, frame_number, dispatches, dispatch_refusals);
     if (perf_start && !flush) perf_line();
+    if (!flush) readwatch_present();
     if (g_frame_log && !flush) frame_log_flush();
     free(job->init_words);
     free(job);

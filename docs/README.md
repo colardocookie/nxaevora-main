@@ -5,9 +5,15 @@
 
 The notes of NXAevora, by subject.
 
+## Guides for players
+
+- [usage/README.md](usage/README.md): the guides for players on Windows, which start after the engine build and the game recompile.
+- [usage/nightly-builds.md](usage/nightly-builds.md): the daily nightly build of the engine, a download that replaces the engine build.
+
 ## Guides for contributors
 
 - [engine-build.md](build/engine-build.md): how ScarletNX is built on Windows in MSYS2 CLANG64.
+- [nightly-release.md](build/nightly-release.md): how the daily nightly build is made by the CI and published, and how to keep that working.
 - [runtime-changes.md](build/runtime-changes.md): the list of the changes in the vendored ScarletNX. Kept up to date.
 - [CREDITS.md](CREDITS.md): the projects and works that NXAevora uses, and their licenses.
 

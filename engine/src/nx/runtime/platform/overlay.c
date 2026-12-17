@@ -1,25 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "nx/runtime/platform/overlay.h"
-#include "nx/runtime/platform/fatal_screen.h"
 #include "nx/runtime/platform/log.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { VISIBLE = OVERLAY_ROWS - 4 }; /* the items of a dialog that show at once */
 static char toast[OVERLAY_COLS_MAX + 1];
 static u64 toast_until;
-/* the fatal dialog's YoRHa colours, 0xRRGGBB, and as R G B A bytes */
-#define YORHA_INK                0x45413Au
-#define YORHA_SOFT               0x8A8676u
-#define YORHA_PAGE               0xDAD6BEu
-#define YORHA_FAILURE            0xA5473Cu
-#define SNX_OVERLAY_RGBA(rgb, a) ((u32)(a) << 24 | ((rgb) & 0xFFu) << 16 | ((rgb) & 0xFF00u) | ((rgb) >> 16 & 0xFFu))
-#define INK                      SNX_OVERLAY_RGBA(YORHA_INK, 0xFFu)
-#define SOFT                     SNX_OVERLAY_RGBA(YORHA_SOFT, 0xFFu)
-#define LIGHT                    SNX_OVERLAY_RGBA(YORHA_PAGE, 0xFFu)
-#define FAILURE                  SNX_OVERLAY_RGBA(YORHA_FAILURE, 0xFFu)
 
 void overlay_toast(const char* text, u64 now_ns) {
     snprintf(toast, sizeof toast, "%s", text);
@@ -49,29 +37,7 @@ int overlay_cols(int sw, int scale) {
     int cols = sw * 3 / 4 / (8 * (scale < 1 ? 1 : scale));
     return cols < OVERLAY_COLS ? OVERLAY_COLS : cols > OVERLAY_COLS_MAX ? OVERLAY_COLS_MAX : cols;
 }
-/* ---- a dialog over the game: a stopped game's panel, laid out and drawn ---- */
-enum { DIALOG_PARAS = 6, DIALOG_LINES = 12 };
-typedef struct {
-    const char* text; /* UTF-8, wrapped to the box; NULL for none */
-    u32 rgba;
-    int link; /* underlined: its rows are a target (DialogDrawn's link) */
-    int on;   /* right under the paragraph before it, no blank row between */
-    int cut;  /* on a short picture the lowest gives up its rows first; 0 never does */
-} DialogPara;
-typedef struct {
-    const char* title;
-    DialogPara para[DIALOG_PARAS];
-    int paras;
-    const char* label[VISIBLE];   /* the items showing, from top on */
-    const char* value[VISIBLE];   /* at their right; NULL for none */
-    int items, top, shown, focus; /* all the items, the first showing, how many show, the one in focus */
-} Dialog;
-typedef struct {
-    SnxOverlayRect box, link, item[VISIBLE];
-    int cols, scale;
-} DialogDrawn;
-/* the rows paragraphs wrap into: each thread that lays a dialog out has its own */
-typedef char DialogRows[DIALOG_PARAS][DIALOG_LINES][FATAL_ROW];
+/* ---- the software keyboard's box ---- */
 /* the keyboard's box's answer */
 enum { KB_WAITING, KB_GIVEN, KB_CANCELLED };
 /* The keyboard's box: what the game asked, the line as typed (kb.text) and its UTF-16 units, whether it shows (the
@@ -82,92 +48,6 @@ static struct {
     u32 units;
     int kb_shown, refused, answer;
 } g_overlay;
-/* d on a picture sw x sh, into l (NULL: only where it all goes, in out): the head, each paragraph after a blank row,
-   a blank row, the items and a blank row; overlay_cols wide, in the middle */
-static void dialog_draw(SnxUiList* l, int sw, int sh, const Dialog* d, DialogRows rows_of, DialogDrawn* out) {
-    char line[OVERLAY_COLS_MAX + 4];
-    int px, py, s, cols, n[DIALOG_PARAS], k, i, total, room, row, last;
-    float cw, ch, x, y, w;
-    memset(out, 0, sizeof *out);
-    overlay_place(sw, sh, &px, &py, &s);
-    cols = overlay_cols(sw, s);
-    cw = 8.0f * (float)s;
-    ch = 16.0f * (float)s;
-    w = cw * (float)cols;
-    for (k = 0; k < d->paras; ++k) {
-        if (!d->para[k].text)
-            n[k] = 0;
-        else
-            n[k] = fatal_wrap(d->para[k].text, cols - 2, rows_of[k], DIALOG_LINES);
-        if (n[k] > DIALOG_LINES) n[k] = DIALOG_LINES;
-    }
-    room = sh / (int)ch;
-    for (;;) {
-        int pick = -1;
-        total = 1 + 1 + d->shown + 1;
-        for (k = 0, last = -1; k < d->paras; ++k) {
-            if (!n[k]) continue;
-            total += n[k] + (last >= 0 && !(d->para[k].on && last == k - 1));
-            last = k;
-            if (d->para[k].cut && (pick < 0 || d->para[k].cut < d->para[pick].cut)) pick = k;
-        }
-        if (total <= room || pick < 0) break;
-        --n[pick];
-    }
-    x = (float)((sw - cols * 8 * s) / 2);
-    y = (float)((sh - total * (int)ch) / 2);
-    out->box.x = x;
-    out->box.y = y;
-    out->box.w = w;
-    out->box.h = ch * (float)total;
-    out->cols = cols;
-    out->scale = s;
-    if (l) {
-        ui_fill(l, x, y, w, ch * (float)total, LIGHT);
-        ui_fill(l, x, y, w, ch, INK);
-        ui_text(l, x + cw, y, s, d->title, LIGHT);
-    }
-    row = 1;
-    for (k = 0, last = -1; k < d->paras; ++k) {
-        if (!n[k]) continue;
-        if (last >= 0 && !(d->para[k].on && last == k - 1)) ++row;
-        last = k;
-        for (i = 0; i < n[k]; ++i, ++row) {
-            float width, at = y + ch * (float)row;
-            fatal_cp437(rows_of[k][i], line, sizeof line);
-            width = (float)strlen(line) * cw;
-            if (l) ui_text(l, x + cw, at, s, line, d->para[k].rgba);
-            if (!d->para[k].link || width <= 0) continue;
-            if (l) ui_fill(l, x + cw, at + ch - (float)s, width, (float)s, d->para[k].rgba);
-            if (!out->link.h) {
-                out->link.x = x + cw;
-                out->link.y = at;
-            }
-            if (width > out->link.w) out->link.w = width;
-            out->link.h += ch;
-        }
-    }
-    for (i = 0; i < d->shown; ++i) {
-        SnxOverlayRect* at = &out->item[i];
-        int on = d->top + i == d->focus;
-        at->x = x;
-        at->y = y + ch * (float)(total - 1 - d->shown + i);
-        at->w = w;
-        at->h = ch;
-        if (!l) continue;
-        if (on) ui_fill(l, x, at->y, w, ch, INK);
-        snprintf(line, sizeof line, "\xFE %s", d->label[i]);
-        ui_text(l, x + cw, at->y, s, line, on ? LIGHT : INK);
-        if (d->value[i])
-            ui_text(l, x + cw * (float)(cols - 1 - (int)strlen(d->value[i])), at->y, s, d->value[i], on ? LIGHT : INK);
-    }
-    /* more above or under: the font's arrows at the edge */
-    if (l && d->shown && d->top) ui_text(l, x + cw * (float)(cols - 1), out->item[0].y, s, "\x18", SOFT);
-    if (l && d->shown && d->top + d->shown < d->items)
-        ui_text(l, x + cw * (float)(cols - 1), out->item[d->shown - 1].y, s, "\x19", SOFT);
-}
-
-/* ---- the software keyboard's box ---- */
 /* the bytes of the UTF-8 character at s: a lead byte's continuations, three at most; any other byte alone */
 static size_t kb_step(const char* s) {
     size_t n = 1;
@@ -296,29 +176,4 @@ void overlay_toast_copy(SnxOverlayToastCopy* out, u64 now_ns) {
     out->shown = 1;
     out->left_ms = left;
     out->since_ms = SNX_OVERLAY_TOAST_MS - left;
-}
-int overlay_error_hit(const SnxOverlayRect* r, float x, float y) {
-    return r && r->w > 0 && r->h > 0 && x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h;
-}
-void overlay_error_draw(SnxUiList* l, int sw, int sh, SnxOverlayError* e) {
-    static DialogRows rows_of; /* the thread that shows the panel's */
-    static const char* const labels[SNX_OVERLAY_ERROR_ITEMS] = {"Share Log", "Copy path", "Close"};
-    /* on a short picture the log's label gives up rows first, then the hint, the log and the error; never the game's
-       name or what Share Log or Copy path did. The log goes right under its label */
-    const DialogPara para[] = {
-        {e->name, SOFT, 0, 0, 0}, {e->msg, FAILURE, 0, 0, 4}, {fatal_hint(e->msg), INK, 0, 0, 2},
-        {e->how, SOFT, 0, 0, 1},  {e->log, INK, 1, 1, 3},     {e->said, SOFT, 0, 0, 0}};
-    Dialog d;
-    DialogDrawn at;
-    int i;
-    memset(&d, 0, sizeof d);
-    d.title = "SCARLETNX  /  STOPPED";
-    memcpy(d.para, para, sizeof para);
-    d.paras = (int)(sizeof para / sizeof *para);
-    d.items = d.shown = SNX_OVERLAY_ERROR_ITEMS;
-    d.focus = e->focus;
-    for (i = 0; i < SNX_OVERLAY_ERROR_ITEMS; ++i) d.label[i] = labels[i];
-    dialog_draw(l, sw, sh, &d, rows_of, &at);
-    e->link = at.link;
-    for (i = 0; i < SNX_OVERLAY_ERROR_ITEMS; ++i) e->items[i] = at.item[i];
 }
