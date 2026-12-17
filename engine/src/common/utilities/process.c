@@ -18,9 +18,37 @@
 #include <unistd.h>
 #endif
 
-#ifdef _WIN32
-/* an exit code above this is an NTSTATUS exception code, not the child's own exit code */
+/* a Windows stage exit code above this is an NTSTATUS exception code, not the child's own exit code */
 #define SNX_STAGE_EXIT_MAX 255
+/* STATUS_CONTROL_C_EXIT: Ctrl+C reached the child's console group */
+#define SNX_STAGE_CONTROL_C_EXIT 0xC000013Aul
+/* a POSIX child that a signal ended exits with 128 + the signal number */
+#define SNX_STAGE_SIGNAL_EXIT 128
+int snx_child_end(int kind, unsigned code, int interrupted, int* rc) {
+    if (kind == SNX_CHILD_END_WINDOWS) {
+        if (code <= SNX_STAGE_EXIT_MAX) {
+            if (rc) *rc = (int)code;
+            return code ? SNX_CHILD_EXITED_ERROR : SNX_CHILD_EXITED_OK;
+        }
+        if (code == SNX_STAGE_CONTROL_C_EXIT) {
+            if (rc) *rc = SNX_EXIT_INTERRUPT;
+            return SNX_CHILD_INTERRUPTED;
+        }
+        if (rc) *rc = SNX_EXIT_CRASH;
+        return SNX_CHILD_SIGNALED;
+    }
+    if (kind == SNX_CHILD_END_EXITED) {
+        if (rc) *rc = (int)code;
+        return code ? SNX_CHILD_EXITED_ERROR : SNX_CHILD_EXITED_OK;
+    }
+    if (interrupted) {
+        if (rc) *rc = SNX_EXIT_INTERRUPT;
+        return SNX_CHILD_INTERRUPTED;
+    }
+    if (rc) *rc = SNX_STAGE_SIGNAL_EXIT + (int)code;
+    return SNX_CHILD_SIGNALED;
+}
+#ifdef _WIN32
 static volatile LONG interrupted;
 static BOOL WINAPI stage_interrupt(DWORD event) {
     if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
@@ -109,15 +137,14 @@ static int run_stage(const char* const* argv, const char* cwd, const char* stage
         if (waited != WAIT_TIMEOUT) goto failed;
     }
     if (!GetExitCodeProcess(process.hProcess, &code)) goto failed;
-    /* Negative driver results mean "not a tool command" to the runtime entry point. */
-    if (code > SNX_STAGE_EXIT_MAX) {
-        /* an NTSTATUS exception code: the child did not end by itself and wrote no error line */
-        result = SNX_CHILD_SIGNALED;
-    } else {
-        rc = (int)code;
-        result = rc ? SNX_CHILD_EXITED_ERROR : SNX_CHILD_EXITED_OK;
+    {
+        int was_interrupted = InterlockedCompareExchange(&interrupted, 0, 0) ? 1 : 0;
+        result = snx_child_end(SNX_CHILD_END_WINDOWS, (unsigned)code, was_interrupted, &rc);
     }
-    if (rc) snx_error("%s failed (exit status %lu). You can run the same command again.", stage, (unsigned long)code);
+    if (result == SNX_CHILD_INTERRUPTED)
+        snx_error("%s interrupted. You can run the same command again.", stage);
+    else if (rc)
+        snx_error("%s failed (exit status %lu). You can run the same command again.", stage, (unsigned long)code);
     goto done;
 failed:
     if (!error) error = GetLastError();
@@ -150,7 +177,8 @@ static int run_stage(const char* const* argv, const char* cwd, const char* stage
     sigset_t blocked, previous;
     pid_t pid, waited, foreground = -1;
     int status = 0, rc = SNX_EXIT_INTERNAL, sig = 0, installed = 0, tty = 0, group[2] = {-1, -1}, made;
-    int result = SNX_CHILD_NOT_STARTED;
+    int result = SNX_CHILD_NOT_STARTED, kind = SNX_CHILD_END_EXITED, ended = 0;
+    unsigned code = 0;
     size_t i;
     if (child_result) *child_result = SNX_CHILD_NOT_STARTED;
     sigemptyset(&blocked);
@@ -224,28 +252,38 @@ static int run_stage(const char* const* argv, const char* cwd, const char* stage
         perror("scarletnx: waiting for child process");
     else if (WIFSTOPPED(status)) {
         sig = WSTOPSIG(status);
+        kind = SNX_CHILD_END_SIGNALED;
+        code = (unsigned)sig;
+        ended = 1;
     } else if (WIFSIGNALED(status)) {
         sig = WTERMSIG(status);
+        kind = SNX_CHILD_END_SIGNALED;
+        code = (unsigned)sig;
+        ended = 1;
     } else if (WIFEXITED(status)) {
         rc = WEXITSTATUS(status);
-        /* 126 and 127 are the child's own exits before its program ran: group, terminal, cwd or exec failed */
-        if (rc == 126 || rc == 127)
-            result = SNX_CHILD_NOT_STARTED;
-        else
-            result = rc ? SNX_CHILD_EXITED_ERROR : SNX_CHILD_EXITED_OK;
+        kind = SNX_CHILD_END_EXITED;
+        code = (unsigned)rc;
+        ended = 1;
     }
     /* Stop/abort is a failed stage, not a checkpoint. Also stop any outstanding workers. */
     sigprocmask(SIG_BLOCK, &blocked, NULL);
     stage_pid = 0;
-    if (interrupted) sig = (int)interrupted;
-    if (sig || rc) kill(-pid, SIGKILL);
+    if (sig || rc || interrupted) kill(-pid, SIGKILL);
     if (waited > 0 && WIFSTOPPED(status)) {
         do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
     }
-    if (sig) {
-        rc = 128 + sig;
-        result = interrupted ? SNX_CHILD_INTERRUPTED : SNX_CHILD_SIGNALED;
-        snx_error("%s interrupted by signal %d (%s). You can run the same command again.", stage, sig, strsignal(sig));
+    if (ended) {
+        result = snx_child_end(kind, code, interrupted ? 1 : 0, &rc);
+        /* 126 and 127 are the child's own exits before its program ran: group, terminal, cwd or exec failed */
+        if (kind == SNX_CHILD_END_EXITED && (rc == 126 || rc == 127))
+            result = SNX_CHILD_NOT_STARTED;
+        if (result == SNX_CHILD_INTERRUPTED || result == SNX_CHILD_SIGNALED) {
+            int line_sig = result == SNX_CHILD_INTERRUPTED ? (int)interrupted : sig;
+            snx_error("%s interrupted by signal %d (%s). You can run the same command again.", stage, line_sig,
+                      strsignal(line_sig));
+        } else if (rc)
+            snx_error("%s failed (exit status %d). You can run the same command again.", stage, rc);
     } else if (rc)
         snx_error("%s failed (exit status %d). You can run the same command again.", stage, rc);
     goto done;
