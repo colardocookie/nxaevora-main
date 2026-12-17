@@ -86,7 +86,9 @@ constexpr float kShowcaseOutlinePx = 2.0f;
 
 constexpr float kHudMaxWidthRatio = 0.6f;
 constexpr float kHudLineGapPx = 2.0f;
-constexpr int kHudTextMax = 1024;
+// Each wrap replaces ", " (2 bytes) with "\n" (1 byte), so newlines never grow
+// the list; the lead is the only gain. kHudTextMax holds that, the list and a NUL.
+constexpr int kHudTextMax = HUD_DEBUG_MAX + static_cast<int>(sizeof(HUD_DEBUG_LEAD)) - 1;
 constexpr int kHudLineMax = 768;
 
 constexpr int kValueTextMax = 32;

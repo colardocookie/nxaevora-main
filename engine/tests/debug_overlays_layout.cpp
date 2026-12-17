@@ -252,6 +252,78 @@ void HudWrap() {
     assert(debug_overlay::HudWrapText("", 150.0f, TenPxPerByte, nullptr, out, sizeof out) == 0);
     assert(out[0] == '\0');
     assert(debug_overlay::HudWrapText(nullptr, 150.0f, TenPxPerByte, nullptr, out, sizeof out) == 0);
+    // An item over the 127-byte limit is cut: it ends with the mark at 127 bytes.
+    {
+        char list[136];
+        std::memset(list, 'x', 135);
+        list[135] = '\0';
+        char cut_out[160];
+        assert(debug_overlay::HudWrapText(list, 100000.0f, TenPxPerByte, nullptr, cut_out, sizeof cut_out) == 1);
+        assert(std::strlen(cut_out) == 10 + 127);
+        assert(std::strncmp(cut_out, "Debug on: ", 10) == 0);
+        assert(cut_out[10 + 127] == '\0');
+        assert(std::strcmp(cut_out + 10 + 127 - 3, "...") == 0);
+    }
+    // A cut item does not stop the wrap: the next item follows the mark.
+    {
+        char list[144];
+        std::memset(list, 'y', 135);
+        list[135] = ',';
+        list[136] = ' ';
+        list[137] = 'b';
+        list[138] = '=';
+        list[139] = '2';
+        list[140] = '\0';
+        char cut_out[160];
+        const int lines = debug_overlay::HudWrapText(list, 100000.0f, TenPxPerByte, nullptr, cut_out,
+                                                     sizeof cut_out);
+        assert(lines == 1);
+        char want[143];
+        std::memcpy(want, "Debug on: ", 10);
+        std::memset(want + 10, 'y', 124);
+        std::memcpy(want + 10 + 124, "...", 3);
+        std::memcpy(want + 10 + 124 + 3, ", b=2", 5);
+        want[142] = '\0';
+        assert(std::strcmp(cut_out, want) == 0);
+        assert(std::strlen(cut_out) == 142);
+    }
+    // A buffer too small for all items cuts with the mark, adds no item after
+    // the cut, keeps the NUL, and returns the lines that are in the text.
+    {
+        char small_out[20];
+        const int lines = debug_overlay::HudWrapText("a=1, b=2, c=3", 150.0f, TenPxPerByte, nullptr, small_out,
+                                                     sizeof small_out);
+        assert(std::strcmp(small_out, "Debug on: a=1\nb=...") == 0);
+        assert(std::strlen(small_out) == 19);
+        assert(small_out[19] == '\0');
+        assert(std::strstr(small_out, "c=3") == nullptr);
+        int newlines = 0;
+        for (const char* p = small_out; *p != '\0'; ++p)
+            if (*p == '\n') newlines += 1;
+        assert(lines == 2 && lines == newlines + 1);
+    }
+    // A buffer of exact size for the text has no mark and holds all items.
+    {
+        char exact_out[19];
+        const int lines = debug_overlay::HudWrapText("a=1, b=2", 200.0f, TenPxPerByte, nullptr, exact_out,
+                                                     sizeof exact_out);
+        assert(lines == 1);
+        assert(std::strcmp(exact_out, "Debug on: a=1, b=2") == 0);
+        assert(std::strlen(exact_out) == 18);
+        assert(exact_out[18] == '\0');
+        assert(std::strstr(exact_out, "...") == nullptr);
+    }
+    // The line count of a normal wrap is the newlines in the text plus one.
+    {
+        char wrap_out[96];
+        const int lines = debug_overlay::HudWrapText("a=1, b=2, c=3", 60.0f, TenPxPerByte, nullptr, wrap_out,
+                                                     sizeof wrap_out);
+        assert(std::strcmp(wrap_out, "Debug on: a=1\nb=2\nc=3") == 0);
+        int newlines = 0;
+        for (const char* p = wrap_out; *p != '\0'; ++p)
+            if (*p == '\n') newlines += 1;
+        assert(lines == 3 && lines == newlines + 1);
+    }
 }
 
 } // namespace

@@ -16,6 +16,10 @@ namespace {
 
 const char kMiddleDot[] = "\xC2\xB7";
 const char* const kUnknownValue = "\xE2\x80\x94"; // em dash
+constexpr char kCutMark[] = "...";
+constexpr size_t kCutMarkLength = sizeof(kCutMark) - 1;
+constexpr size_t kHudItemMax = 127;
+static_assert(kHudItemMax > kCutMarkLength, "the item limit holds the cut mark");
 
 bool IsTop(int corner) { return corner == kCornerTopLeft || corner == kCornerTopRight; }
 
@@ -23,16 +27,26 @@ bool IsLeft(int corner) { return corner == kCornerTopLeft || corner == kCornerBo
 
 bool OverlapX(const OverlayRect& a, const OverlayRect& b) { return a.x < b.x + b.w && b.x < a.x + a.w; }
 
-// Appends text to out, cut to its room, and returns the appended length.
-size_t AppendText(char* out, size_t size, const char* text) {
+// Appends text to out, cut to its room with kCutMark. Returns true when it cut.
+bool AppendText(char* out, size_t size, const char* text) {
+    if (out == nullptr || text == nullptr || size == 0) return true;
     const size_t used = std::strlen(out);
-    if (used + 1 >= size) return 0;
-    const size_t room = size - used - 1;
-    size_t length = std::strlen(text);
-    if (length > room) length = room;
-    std::memcpy(out + used, text, length);
-    out[used + length] = '\0';
-    return length;
+    const size_t length = std::strlen(text);
+    if (used + length + 1 <= size) {
+        std::memcpy(out + used, text, length + 1);
+        return false;
+    }
+    if (size < kCutMarkLength + 1) {
+        out[0] = '\0';
+        return true;
+    }
+    const size_t keep = size - 1 - kCutMarkLength;
+    const size_t from_out = used < keep ? used : keep;
+    const size_t from_text = keep - from_out;
+    std::memcpy(out + from_out, text, from_text);
+    std::memcpy(out + keep, kCutMark, kCutMarkLength);
+    out[size - 1] = '\0';
+    return true;
 }
 
 } // namespace
@@ -114,8 +128,7 @@ int HudWrapText(const char* list, float max_width, float (*measure)(const char* 
     out[0] = '\0';
     if (list == nullptr || list[0] == '\0') return 0;
 
-    AppendText(out, size, HUD_DEBUG_LEAD);
-    int lines = 1;
+    if (AppendText(out, size, HUD_DEBUG_LEAD)) return out[0] != '\0' ? 1 : 0;
     bool line_has_item = false;
     size_t line_start = 0;
 
@@ -123,24 +136,35 @@ int HudWrapText(const char* list, float max_width, float (*measure)(const char* 
     while (*cursor != '\0') {
         const char* end = std::strstr(cursor, ", ");
         const size_t item_length = end != nullptr ? static_cast<size_t>(end - cursor) : std::strlen(cursor);
-        char item[128];
-        const size_t copy = item_length < sizeof(item) - 1 ? item_length : sizeof(item) - 1;
+        const bool item_cut = item_length > kHudItemMax;
+        char item[kHudItemMax + 1];
+        const size_t copy = item_cut ? kHudItemMax - kCutMarkLength : item_length;
         std::memcpy(item, cursor, copy);
-        item[copy] = '\0';
+        if (item_cut) std::memcpy(item + copy, kCutMark, kCutMarkLength);
+        item[item_cut ? kHudItemMax : copy] = '\0';
 
         const size_t line_end = std::strlen(out);
-        if (line_has_item) AppendText(out, size, ", ");
-        AppendText(out, size, item);
+        bool stop = false;
+        if (line_has_item && AppendText(out, size, ", ")) stop = true;
+        if (!stop && AppendText(out, size, item)) stop = true;
+        if (stop) break;
         const bool too_wide = line_has_item && measure != nullptr && measure(out + line_start, ctx) > max_width;
         if (too_wide) {
             out[line_end] = '\0';
-            AppendText(out, size, "\n");
+            if (AppendText(out, size, "\n")) break;
             line_start = std::strlen(out);
-            AppendText(out, size, item);
-            lines += 1;
+            if (AppendText(out, size, item)) break;
         }
         line_has_item = true;
         cursor = end != nullptr ? end + 2 : cursor + item_length;
+    }
+
+    int lines = 0;
+    if (out[0] != '\0') {
+        lines = 1;
+        for (const char* p = out; *p != '\0'; ++p) {
+            if (*p == '\n') lines += 1;
+        }
     }
     return lines;
 }

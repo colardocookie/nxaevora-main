@@ -94,11 +94,10 @@ OverlayPlacement PlaceOverlays(const OverlayPlacementInput& in);
 // (10 while the Upscaler row shows).
 int PerfRowCount(int level, int upscaler_row);
 
-// Wraps a HUD list into lines within max_width. The first line starts with
-// HUD_DEBUG_LEAD and a line breaks only between the items (at ", ") when the
-// next item would make the line wider than max_width. measure gives the width
-// of a text. Returns the line count and writes the lines with "\n" to out; a
-// NULL or empty list gives 0 lines and no HUD.
+// Wraps a HUD list into lines within max_width (measure gives a text's width).
+// The first line starts with HUD_DEBUG_LEAD; a line breaks at ", " when the next
+// item is wider than max_width. A cut ends out with "..." and stops. Returns the
+// line count of out; a NULL or empty list gives 0 lines and no HUD.
 int HudWrapText(const char* list, float max_width, float (*measure)(const char* text, void* ctx), void* ctx,
                 char* out, size_t size);
 
