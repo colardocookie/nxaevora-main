@@ -407,7 +407,7 @@ The Tracy rows (`tracy_profiler`, `tracy_sampling`, `tracy_port`, `tracy_capture
 
 The rows use the same widget rules as the other settings pages (section 4).
 
-The hardware values (the GPU, the video memory, the processor and the memory) are read only while the Debug page is on screen, or while the performance overlay (the setting `stats`) is at level Standard or Detailed. In other cases, no hardware read is requested.
+The hardware values (the GPU, the video memory, the processor and the memory) are read only while the Debug page is on screen, or while the performance overlay (the setting `stats`) is at level Standard or Detailed. In other cases, no hardware read is requested. When the ImGui windows stop, the request is cleared.
 
 ### Performance overlay rows
 

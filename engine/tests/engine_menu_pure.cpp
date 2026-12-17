@@ -264,6 +264,16 @@ const char* const kDebugKeys[] = {
 constexpr int kDebugKeyCount = static_cast<int>(sizeof kDebugKeys / sizeof kDebugKeys[0]);
 constexpr int kOverlayKeyCount = 4;
 
+// Checks the keys of one card against the literal list in the page's order.
+template <size_t N>
+void CheckCardKeys(int card, const char* const (&keys)[N], const char* what) {
+    int count = -1;
+    const EngineMenuDebugEntry* entries = EngineMenuDebugCardEntries(card, &count);
+    Check(entries != nullptr && count == static_cast<int>(N), what);
+    for (int i = 0; i < count; ++i)
+        Check(std::strcmp(entries[i].key, keys[i]) == 0, what);
+}
+
 void CheckDebugPage() {
     int count = 0;
     const EngineMenuDebugEntry* entries = EngineMenuDebugEntries(&count);
@@ -302,14 +312,30 @@ void CheckDebugPage() {
     const EngineMenuDebugEntry* log_entry = EngineMenuDebugEntryOfKey("log");
     Check(log_entry != nullptr && !log_entry->build_optional, "log is not a key a build leaves out");
 
-    // The 4 overlay keys are in the Overlays card in the page's order.
-    static const char* const overlay_keys[kOverlayKeyCount] = {"stats", "stats_corner", "showcase",
-                                                               "showcase_corner"};
-    int overlay_count = 0;
-    const EngineMenuDebugEntry* overlays = EngineMenuDebugCardEntries(ENGINE_MENU_DEBUG_OVERLAYS, &overlay_count);
-    Check(overlays != nullptr && overlay_count == kOverlayKeyCount, "4 keys in the Overlays card");
-    for (int i = 0; i < overlay_count; ++i) Check(std::strcmp(overlays[i].key, overlay_keys[i]) == 0,
-                                                  "the Overlays keys in the page's order");
+    // Each card's keys in the page's order, written as literals from the page's
+    // table; the read-only cards have no settings row.
+    static const char* const overlay_keys[] = {"stats", "stats_corner", "showcase", "showcase_corner"};
+    static const char* const logs_keys[] = {"log", "log_max", "auto_stub_ipc"};
+    static const char* const textures_keys[] = {"native_astc", "native_bc", "native_etc2"};
+    static const char* const recompiler_keys[] = {"slp_vectorizer", "fpsr_flags", "volatile_memory", "gdb_jit",
+                                                  "alias_pool"};
+    static const char* const vulkan_keys[] = {"diag", "vk_validation", "vk_gpu_profile", "vk_buffer_stats",
+                                               "vk_record", "compute", "vk_max_allocation_mb", "vk_budget_mb"};
+    static const char* const nvn_keys[] = {"nvn_trace", "nvn_legacy", "nvn_drawrec", "nvn_measure",
+                                           "nvn_native_missing", "nvn_selftest", "nvn_selftest_mutate",
+                                           "nvn_exectest", "shader_corpus", "gpu_trace_target"};
+    static const char* const macros_keys[] = {"mme_hle", "mme_jit", "mme_verify"};
+    static const char* const profilers_keys[] = {"profile", "renderdoc", "renderdoc_frames", "tracy_profiler",
+                                                  "tracy_sampling", "tracy_port", "tracy_capture_tool",
+                                                  "tracy_open_trace"};
+    CheckCardKeys(ENGINE_MENU_DEBUG_OVERLAYS, overlay_keys, "the Overlays keys in the page's order");
+    CheckCardKeys(ENGINE_MENU_DEBUG_LOGS, logs_keys, "the Logs and IPC keys in the page's order");
+    CheckCardKeys(ENGINE_MENU_DEBUG_TEXTURES, textures_keys, "the Textures keys in the page's order");
+    CheckCardKeys(ENGINE_MENU_DEBUG_RECOMPILER, recompiler_keys, "the Recompiler and memory keys in the page's order");
+    CheckCardKeys(ENGINE_MENU_DEBUG_VULKAN, vulkan_keys, "the Vulkan keys in the page's order");
+    CheckCardKeys(ENGINE_MENU_DEBUG_NVN, nvn_keys, "the NVN diagnostics keys in the page's order");
+    CheckCardKeys(ENGINE_MENU_DEBUG_MACROS, macros_keys, "the Macros keys in the page's order");
+    CheckCardKeys(ENGINE_MENU_DEBUG_PROFILERS, profilers_keys, "the Profilers and captures keys in the page's order");
 
     // The read-only cards have no settings row.
     for (int card = ENGINE_MENU_DEBUG_HARDWARE; card <= ENGINE_MENU_DEBUG_DISPLAY; ++card) {

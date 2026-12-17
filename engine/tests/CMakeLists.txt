@@ -663,6 +663,7 @@ snx_test_target(snx-test-engine-keyboard 11)
 add_test(NAME engine_keyboard COMMAND snx-test-engine-keyboard)
 
 add_executable(snx-test-imgui-settings imgui_settings.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/imgui_settings.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/debug_stats.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c" "${snx_settings_out}/settings_menu.c")
 snx_test_target(snx-test-imgui-settings 11)
 target_link_libraries(snx-test-imgui-settings PRIVATE scarletnx-common m)

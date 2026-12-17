@@ -21,6 +21,7 @@ void imgui_ui_reset(void) {
     EngineKeyboardResetUi();
     engine_menu_reset();
     debug_overlay::Reset();
+    debug_stats_hardware_demand(nullptr);
 }
 
 void imgui_ui_reset_rebuild(void) {
