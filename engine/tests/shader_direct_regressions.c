@@ -2521,6 +2521,41 @@ static void transform_feedback(void) {
         save_fixture(xfb_path, spv, words);
     }
     free(spv);
+    check(info.xfb_slots[0][0] == 3 && info.xfb_slots[1][0] == 1 && info.xfb_slots[2][0] == 0 &&
+              info.xfb_slots[3][0] == 0 && info.xfb_slots[0][1] == 0,
+          "generic captures set their word slots");
+    const u64 position_instructions[] = {
+        mov32i(0, 0x3f800000), mov32i(1, 0x40000000), mov32i(2, 0x40400000), mov32i(3, 0x40800000),
+        0xeff000000007ff00ull | (0x70ull << 20) | (3ull << 47)};
+    code = guest_program(position_instructions, 5, NULL, &slots);
+    if (code) {
+        memset(&info, 0, sizeof info);
+        info.xfb.layout[0][0] = 28;
+        info.xfb.layout[0][1] = 29;
+        info.xfb.layout[0][2] = 30;
+        info.xfb.layout[0][3] = 31;
+        info.xfb.count[0] = 4;
+        info.xfb.stride[0] = 16;
+        u32* pspv = spirv_of(code, slots * sizeof *code, ST_VS, &info, &words, 0, 1, 1, 1);
+        check_translated(pspv, &info, "a position capture translates");
+        check(info.xfb_slots[0][0] == 15 && info.xfb_slots[0][1] == 0 && info.xfb_slots[1][0] == 0 &&
+                  info.xfb_slots[2][0] == 0 && info.xfb_slots[3][0] == 0,
+              "a position capture sets its four slots");
+        free(pspv);
+        memset(&info, 0, sizeof info);
+        info.xfb.layout[0][0] = 28;
+        info.xfb.layout[0][1] = 29;
+        info.xfb.layout[0][2] = 30;
+        info.xfb.count[0] = 3;
+        info.xfb.stride[0] = 16;
+        pspv = spirv_of(code, slots * sizeof *code, ST_VS, &info, &words, 0, 1, 1, 1);
+        check_translated(pspv, &info, "a position capture with three words translates");
+        check(info.xfb_slots[0][0] == 0 && info.xfb_slots[0][1] == 0 && info.xfb_slots[1][0] == 0 &&
+                  info.xfb_slots[2][0] == 0 && info.xfb_slots[3][0] == 0,
+              "a position capture without its fourth word sets no slot");
+        free(pspv);
+        free(code);
+    }
 }
 
 static void attribute_pointer(void) {

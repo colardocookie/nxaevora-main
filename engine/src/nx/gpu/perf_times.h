@@ -389,10 +389,17 @@ enum {
 };
 /* a transform feedback binding: whether the draw provably writes all of it (captured vertices times the stride, no
    geometry or tessellation stage), and why not when it can't be told */
-enum { PXF_WHOLE, PXF_SHORT, PXF_STAGE, PXF_RESUME, PXF_TOPOLOGY, PXF_N };
+enum { PXF_WHOLE, PXF_SHORT, PXF_STAGE, PXF_RESUME, PXF_TOPOLOGY, PXF_PRED, PXF_GAP, PXF_ALIGN, PXF_N };
 enum { PXP_POINTS, PXP_LINES, PXP_LINE_STRIP, PXP_TRIANGLES, PXP_TRIANGLE_STRIP, PXP_TRIANGLE_FAN, PXP_OTHER };
 /* the vertices a capture writes for count vertices of a primitive kind (PXP_*), times instances: ~0 when unknown */
 uint64_t perf_xfb_vertices(int prim, uint64_t count, uint64_t instances);
+#define PERF_XFB_MASK_WORDS 4u /* 32-bit words in one capture buffer's slot mask (ShaderInfo.xfb_slots) */
+#define PERF_XFB_SLOT_BITS  32u
+#define PERF_XFB_SLOT_BYTES 4u /* bytes of one captured slot */
+/* the class of one capture buffer: topology, predicate, gap, align and short from its stride, size and slot mask;
+   *captured gets the bytes the class proves (size, vertices * stride, or 0) */
+int perf_xfb_class(int staged, int resumed, uint32_t topology, int restart, uint64_t count, uint64_t instances,
+                   uint64_t stride, uint64_t size, int pred, const uint32_t* slots, uint64_t* captured);
 /* PERF-22 (research 06:40): buf_get's slow path, past its checks, by what it did, why, its bytes and its time */
 enum {
     PO_STAGED,     /* copied into this frame's staging ring */

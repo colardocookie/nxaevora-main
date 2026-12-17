@@ -762,6 +762,48 @@ static void test_inplace_counts(void) {
     CHECK(perf_inplace_line(&c, 1, small, 0) == 0);
 }
 
+/* PERF-20: one transform feedback capture buffer's class from its topology, stride, size and slot mask */
+static void test_xfb_class(void) {
+    const u32 whole[4] = {3, 0, 0, 0}; /* stride 8: slots 0 and 1 */
+    const u32 tri[4] = {7, 0, 0, 0};   /* stride 12: slots 0 to 2 */
+    const u32 none[4] = {0, 0, 0, 0};
+    const u32 missed[4] = {3, 0, 0, 0};
+    const u32 extra[4] = {15, 0, 0, 0};
+    const u32 w128[4] = {0xFFFFFFFFu, 0, 0, 0};   /* stride 128: slots 0 to 31 */
+    const u32 w132[4] = {0xFFFFFFFFu, 1, 0, 0};   /* stride 132: slots 0 to 32 */
+    const u32 w512[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}; /* slots 0 to 127 */
+    const u32 w132x[4] = {0xFFFFFFFFu, 3, 0, 0};  /* stride 132 with slot 33 too */
+    u64 captured = 1;
+    CHECK(perf_xfb_class(0, 0, 0, 0, 3, 1, 8, 24, 0, whole, &captured) == PXF_WHOLE && captured == 24);
+    CHECK(perf_xfb_class(1, 0, 0, 0, 3, 1, 8, 24, 0, whole, &captured) == PXF_STAGE && captured == 0);
+    CHECK(perf_xfb_class(0, 1, 0, 0, 3, 1, 8, 24, 0, whole, &captured) == PXF_RESUME && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 2, 0, 3, 1, 8, 24, 0, whole, &captured) == PXF_TOPOLOGY && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 5, 1, 3, 1, 8, 24, 0, whole, &captured) == PXF_TOPOLOGY && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 0, 0, 3, 1, 0, 0, 0, none, &captured) == PXF_TOPOLOGY && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 0, 0, 3, 1, 8, 24, 1, whole, &captured) == PXF_PRED && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 4, 0, 3, 1, 12, 36, 0, tri, &captured) == PXF_WHOLE && captured == 36);
+    CHECK(perf_xfb_class(0, 0, 4, 0, 3, 1, 12, 36, 0, missed, &captured) == PXF_GAP && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 4, 0, 3, 1, 12, 36, 0, extra, &captured) == PXF_GAP && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 0, 0, 3, 1, 10, 30, 0, extra, &captured) == PXF_GAP && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 4, 0, 3, 1, 12, 36, 0, none, &captured) == PXF_GAP && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 0, 0, 3, 1, 8, 24, 0, NULL, &captured) == PXF_GAP && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 4, 0, 15, 1, 12, 180, 0, tri, &captured) == PXF_WHOLE && captured == 180);
+    CHECK(perf_xfb_class(0, 0, 4, 0, 15, 1, 12, 192, 0, tri, &captured) == PXF_ALIGN && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 0, 0, 3, 1, 8, 40, 0, whole, &captured) == PXF_SHORT && captured == 24);
+    CHECK(perf_xfb_class(0, 0, 4, 0, 3, 1, 12, 48, 0, tri, &captured) == PXF_ALIGN && captured == 0);
+    CHECK(perf_xfb_class(1, 1, 2, 1, 3, 1, 10, 40, 1, none, &captured) == PXF_STAGE && captured == 0);
+    CHECK(perf_xfb_class(0, 1, 2, 1, 3, 1, 10, 40, 1, none, &captured) == PXF_RESUME && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 5, 1, 3, 1, 10, 40, 1, none, &captured) == PXF_TOPOLOGY && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 0, 0, 3, 1, 10, 40, 1, none, &captured) == PXF_PRED && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 4, 0, 3, 1, 12, 40, 0, missed, &captured) == PXF_GAP && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 0, 0, 3, 1, 8, 24, 0, whole, NULL) == PXF_WHOLE);
+    CHECK(perf_xfb_class(0, 0, 4, 0, 3, 1, 128, 384, 0, w128, &captured) == PXF_WHOLE && captured == 384);
+    CHECK(perf_xfb_class(0, 0, 4, 0, 3, 1, 132, 396, 0, w132, &captured) == PXF_WHOLE && captured == 396);
+    CHECK(perf_xfb_class(0, 0, 4, 0, 3, 1, 512, 1536, 0, w512, &captured) == PXF_WHOLE && captured == 1536);
+    CHECK(perf_xfb_class(0, 0, 4, 0, 3, 1, 516, 1548, 0, w512, &captured) == PXF_GAP && captured == 0);
+    CHECK(perf_xfb_class(0, 0, 4, 0, 3, 1, 132, 396, 0, w132x, &captured) == PXF_GAP && captured == 0);
+}
+
 /* PERF-20: the vertices a capture writes by primitive kind, and the writable steps and capture classes on their line */
 static void test_writable(void) {
     CHECK(perf_xfb_vertices(PXP_POINTS, 7, 2) == 14);
@@ -793,7 +835,13 @@ static void test_writable(void) {
     CHECK(strstr(line, "perf-writable: frames=2 "));
     CHECK(strstr(line, " composed_empty=1.0/3.0 1.000:2.000:0.000:0.000:3.000:0.000:0.000:0.500 xfb"));
     CHECK(!strstr(line, " plain=") && !strstr(line, " owned="));
-    CHECK(strstr(line, " xfb whole=0.5 short=0.5 stage=0.0 resume=0.5 topology=0.0 xfb_KB=2.0 captured_KB=0.8"));
+    CHECK(strstr(line, " xfb whole=0.5 short=0.5 stage=0.0 resume=0.5 topology=0.0 pred=0.0 gap=0.0 align=0.0 "
+                       "xfb_KB=2.0 captured_KB=0.8"));
+    const char* names = strstr(line, " xfb "), *names_end = strstr(line, " xfb_KB=");
+    int name_count = 0;
+    if (names && names_end && names < names_end)
+        for (const char* p = names + 5; p < names_end; p++) name_count += *p == '=';
+    CHECK(name_count == PXF_N);
     perf_copies_line(&c, 2, line, sizeof line); /* the window's counts go with it */
     CHECK(c.wr_calls[PW_COMPOSED_EMPTY] == 0 && c.xfb[PXF_WHOLE] == 0 && c.xfb_bound == 0);
     perf_writable_line(&c, 0, line, sizeof line);
@@ -1699,6 +1747,7 @@ int main(void) {
     test_copies_threads();
     test_inplace_class();
     test_inplace_counts();
+    test_xfb_class();
     test_writable();
     test_own();
     test_landed();
