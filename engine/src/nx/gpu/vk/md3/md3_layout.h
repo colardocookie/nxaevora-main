@@ -98,6 +98,28 @@ void FieldEditEnd(FieldEdit& state, bool error);
 // close that cancels the edits.
 void FieldEditCancel(FieldEdit& state);
 
+// The combo item disabled rule: true when index is one of the count indexes of
+// disabled. A NULL list or a count of 0 disables none.
+bool ComboItemDisabled(int index, const int* disabled, int disabled_count);
+
+// The number parse rule: true and the number in out when text is a whole
+// number in lo to hi; an int overflow is a failure.
+bool ParseNumber(const char* text, int lo, int hi, int* out);
+
+// The number field entry rule: line is the NUL-terminated text in size bytes,
+// typed is one UTF-16 character (0 for none), backspace removes the last
+// character, lo < 0 permits a leading '-' at index 0, and max_length is the
+// longest text without the terminator. Returns true when the line changed.
+bool NumberFieldInput(char* line, size_t size, unsigned int typed, bool backspace, int lo,
+                      size_t max_length);
+
+// The number field decision: Cancel wins over Commit and lost focus. Commit
+// and lost focus parse line with ParseNumber and give Commit and out, or
+// Error for invalid or out-of-range text. No flag gives Continue.
+enum class NumberFieldDecision { kContinue, kCancel, kCommit, kError };
+NumberFieldDecision NumberFieldDecide(bool cancel, bool commit, bool lost_focus, const char* line,
+                                      int lo, int hi, int* out);
+
 // The MD3 progress bar's pure rules. The indeterminate span is one period long,
 // in seconds, and the span is this part of the bar's width.
 inline constexpr float kProgressPeriodSeconds = 1.5f;

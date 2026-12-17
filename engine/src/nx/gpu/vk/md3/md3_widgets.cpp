@@ -17,7 +17,6 @@
 #include "nx/gpu/vk/md3/md3_layout.h"
 #include "nx/gpu/vk/md3/md3_motion.h"
 #include "nx/gpu/vk/md3/md3_theme.h"
-#include "nx/gpu/vk/menu_settings.h"
 
 namespace md3 {
 namespace {
@@ -510,7 +509,7 @@ bool ComboItems(int* index, const char* const* items, int count, const int* disa
         const ImRect item_box(item_origin,
                               ImVec2(item_origin.x + item_width, item_origin.y + item_height));
         const ImGuiID item_id = ImGui::GetID("##item");
-        const bool item_disabled = menu_combo_item_disabled(i, disabled, disabled_count) != 0;
+        const bool item_disabled = ComboItemDisabled(i, disabled, disabled_count);
         if (item_disabled) ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
         ItemState item_state = RunItem(item_box, item_id);
         if (item_disabled) ImGui::PopItemFlag();
@@ -571,7 +570,7 @@ bool NumberField(const char* id, int* value, int lo, int hi, int step) {
         if (FieldEditTakeLeaving(g_field, item_id, frame, leaving, sizeof leaving)) {
             int parsed = 0;
             // A refused leaving value is dropped: the field keeps its value, no error.
-            if (menu_parse_number(leaving, lo, hi, &parsed)) {
+            if (ParseNumber(leaving, lo, hi, &parsed)) {
                 *value = parsed;
                 changed = true;
             }
@@ -584,38 +583,29 @@ bool NumberField(const char* id, int* value, int lo, int hi, int step) {
         const bool commit = ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
                             ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
                             ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false);
-        if (cancel) {
+        int parsed = 0;
+        const NumberFieldDecision decision =
+            NumberFieldDecide(cancel, commit, !item.focused, g_field.text, lo, hi, &parsed);
+        ImGuiIO& io = ImGui::GetIO();
+        if (decision == NumberFieldDecision::kCancel) {
             FieldEditEnd(g_field, false);
-        } else if (commit || !item.focused) {
-            int parsed = 0;
-            if (menu_parse_number(g_field.text, lo, hi, &parsed)) {
-                *value = parsed;
-                changed = true;
-                FieldEditEnd(g_field, false);
-            } else {
-                // The field keeps the old value and shows the error colour.
-                FieldEditEnd(g_field, true);
-            }
+        } else if (decision == NumberFieldDecision::kCommit) {
+            *value = parsed;
+            changed = true;
+            FieldEditEnd(g_field, false);
+        } else if (decision == NumberFieldDecision::kError) {
+            // The field keeps the old value and shows the error colour.
+            FieldEditEnd(g_field, true);
         } else {
-            static const ImGuiKey kDigitKeys[10] = {ImGuiKey_0, ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4,
-                                                    ImGuiKey_5, ImGuiKey_6, ImGuiKey_7, ImGuiKey_8, ImGuiKey_9};
-            static const ImGuiKey kKeypadKeys[10] = {
-                ImGuiKey_Keypad0, ImGuiKey_Keypad1, ImGuiKey_Keypad2, ImGuiKey_Keypad3, ImGuiKey_Keypad4,
-                ImGuiKey_Keypad5, ImGuiKey_Keypad6, ImGuiKey_Keypad7, ImGuiKey_Keypad8, ImGuiKey_Keypad9};
-            const size_t length = std::strlen(g_field.text);
-            for (int digit = 0; digit < 10; ++digit) {
-                if (!ImGui::IsKeyPressed(kDigitKeys[digit], true) && !ImGui::IsKeyPressed(kKeypadKeys[digit], true))
-                    continue;
-                if (length + 1 < static_cast<size_t>(kNumberFieldTextMax)) {
-                    g_field.text[length] = static_cast<char>('0' + digit);
-                    g_field.text[length + 1] = '\0';
-                }
-                break;
+            const size_t max_length = static_cast<size_t>(kNumberFieldTextMax - 1);
+            const int typed_count = io.InputQueueCharacters.Size;
+            for (int i = 0; i < typed_count; ++i) {
+                const unsigned int typed = static_cast<unsigned int>(io.InputQueueCharacters[i]);
+                NumberFieldInput(g_field.text, sizeof g_field.text, typed, false, lo, max_length);
             }
-            if (ImGui::IsKeyPressed(ImGuiKey_Backspace, true)) {
-                const size_t now = std::strlen(g_field.text);
-                if (now > 0) g_field.text[now - 1] = '\0';
-            }
+            const bool backspace = ImGui::IsKeyPressed(ImGuiKey_Backspace, true);
+            NumberFieldInput(g_field.text, sizeof g_field.text, 0, backspace, lo, max_length);
+            io.InputQueueCharacters.resize(0);
         }
     } else if (item.pressed) {
         char line[kNumberFieldTextMax];
@@ -667,6 +657,14 @@ bool NumberField(const char* id, int* value, int lo, int hi, int step) {
         draw->AddLine(ImVec2(caret_x, box.Min.y + kDropdownPaddingPx * s),
                       ImVec2(caret_x, box.Max.y - kDropdownPaddingPx * s), FadeColor(ToImU32(theme.scheme.primary)),
                       kTextFieldCaretPx * s);
+        // imgui_events publishes WantTextInput and imgui_sdl starts SDL text input only when it is set;
+        // without it no typed character reaches InputQueueCharacters.
+        ImGuiContext* context = ImGui::GetCurrentContext();
+        context->PlatformImeData.WantTextInput = true;
+        context->PlatformImeData.WantVisible = true;
+        context->PlatformImeData.InputPos = ImVec2(caret_x, text_pos.y);
+        context->PlatformImeData.InputLineHeight = text_size.y;
+        context->PlatformImeData.ViewportId = ImGui::GetMainViewport()->ID;
     }
     DrawFocusRing(box, kDropdownCornerPx * s, theme, item.focus_visible);
     return changed;

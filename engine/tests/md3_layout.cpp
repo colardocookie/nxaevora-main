@@ -2,6 +2,7 @@
 // Copyright 2026 the NXAevora contributors
 // The page scroll, field edit and fade rules of the engine menu (md3_layout.h).
 
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -258,6 +259,188 @@ bool FieldLeaveCases() {
     return true;
 }
 
+// The combo disabled list and the number parse rules moved from the menu
+// settings test.
+bool ComboDisabledCases() {
+    const int disabled[2] = {1, 4};
+    struct DisabledCase {
+        int index;
+        const int* list;
+        int count;
+        bool expected;
+        const char* what;
+    };
+    const DisabledCase cases[] = {
+        {1, disabled, 2, true, "an item in the disabled list"},
+        {4, disabled, 2, true, "the last item in the disabled list"},
+        {0, disabled, 2, false, "an item not in the disabled list"},
+        {2, disabled, 2, false, "a missing item of the disabled list"},
+        {1, nullptr, 0, false, "no disabled list"},
+        {1, disabled, 0, false, "an empty disabled list"},
+    };
+    for (const DisabledCase& test : cases) {
+        if (md3::ComboItemDisabled(test.index, test.list, test.count) != test.expected) {
+            std::printf("FAIL combo disabled: %s\n", test.what);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ParseNumberCases() {
+    struct ParseCase {
+        const char* name;
+        const char* text;
+        int lo;
+        int hi;
+        bool ok;
+        int expected;
+    };
+    const ParseCase cases[] = {
+        {"0", "0", 0, 1000, true, 0},
+        {"lo", "10", 10, 1000, true, 10},
+        {"hi", "1000", 10, 1000, true, 1000},
+        {"lo - 1", "9", 10, 1000, false, 0},
+        {"hi + 1", "1001", 10, 1000, false, 0},
+        {"an empty text", "", 10, 1000, false, 0},
+        {"a letter", "12a", 10, 1000, false, 0},
+        {"a negative number", "-5", 0, 1000, false, 0},
+        {"an int overflow", "99999999999", 0, 1000, false, 0},
+        {"a negative in range", "-5", -10, 10, true, -5},
+        {"a lone minus", "-", -10, 10, false, 0},
+        {"2147483648 overflow", "2147483648", -2147483647, 2147483647, false, 0},
+        {"INT_MIN", "-2147483648", INT_MIN, INT_MAX, true, INT_MIN},
+        {"lo greater than hi", "5", 10, 0, false, 0},
+    };
+    for (const ParseCase& test : cases) {
+        int value = -12345;
+        const bool result = md3::ParseNumber(test.text, test.lo, test.hi, &value);
+        if (result != test.ok || (test.ok && value != test.expected)) {
+            std::printf("FAIL parse number %s: text '%s' gave %d, value %d\n", test.name, test.text,
+                        result ? 1 : 0, value);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool EntryCase(const char* name, const char* start, unsigned int typed, bool backspace, int lo,
+               size_t max_length, bool expected_changed, const char* expected) {
+    char line[md3::kTextFieldMax];
+    std::snprintf(line, sizeof line, "%s", start);
+    const bool changed = md3::NumberFieldInput(line, sizeof line, typed, backspace, lo, max_length);
+    if (changed != expected_changed || std::strcmp(line, expected) != 0) {
+        std::printf("FAIL number entry %s: changed %d, line '%s', expected changed %d, line '%s'\n", name,
+                    changed ? 1 : 0, line, expected_changed ? 1 : 0, expected);
+        return false;
+    }
+    return true;
+}
+
+// The number field entry rule: append-only digits, a leading minus only when
+// lo < 0, rejected characters, the maximum length and Backspace.
+bool NumberFieldEntryCases() {
+    constexpr size_t kMaxLength = 15;
+    const unsigned int minus = static_cast<unsigned int>('-');
+    if (!EntryCase("digits append", "12", static_cast<unsigned int>('3'), false, 0, kMaxLength, true, "123"))
+        return false;
+    if (!EntryCase("leading minus with a negative lo", "", minus, false, -10, kMaxLength, true, "-"))
+        return false;
+    if (!EntryCase("minus with a non-negative lo", "", minus, false, 0, kMaxLength, false, "")) return false;
+    if (!EntryCase("minus after a digit", "1", minus, false, -10, kMaxLength, false, "1")) return false;
+    if (!EntryCase("dot refused", "12", static_cast<unsigned int>('.'), false, -10, kMaxLength, false, "12"))
+        return false;
+    if (!EntryCase("plus refused", "12", static_cast<unsigned int>('+'), false, -10, kMaxLength, false, "12"))
+        return false;
+    if (!EntryCase("letter refused", "12", static_cast<unsigned int>('a'), false, -10, kMaxLength, false, "12"))
+        return false;
+    if (!EntryCase("maximum length stops the append", "12", static_cast<unsigned int>('3'), false, 0, 3, true,
+                   "123"))
+        return false;
+    if (!EntryCase("maximum length full refuses", "123", static_cast<unsigned int>('4'), false, 0, 3, false,
+                   "123"))
+        return false;
+    if (!EntryCase("backspace removes the last character", "12", 0, true, 0, kMaxLength, true, "1")) return false;
+    if (!EntryCase("backspace on an empty line", "", 0, true, 0, kMaxLength, false, "")) return false;
+    if (!EntryCase("character above 0xFFFF refused", "12", 0x10030u, false, 0, kMaxLength, false, "12"))
+        return false;
+    if (!EntryCase("surrogate unit refused", "12", 0xD800u, false, 0, kMaxLength, false, "12")) return false;
+    if (md3::NumberFieldInput(nullptr, 16, static_cast<unsigned int>('1'), false, 0, kMaxLength)) {
+        std::printf("FAIL number entry null line\n");
+        return false;
+    }
+    {
+        char line[1] = "";
+        if (md3::NumberFieldInput(line, 0, static_cast<unsigned int>('1'), false, 0, kMaxLength)) {
+            std::printf("FAIL number entry size 0\n");
+            return false;
+        }
+        if (md3::NumberFieldInput(line, sizeof line, static_cast<unsigned int>('1'), false, 0, kMaxLength) ||
+            line[0] != '\0') {
+            std::printf("FAIL number entry size 1 refuses a digit\n");
+            return false;
+        }
+    }
+    {
+        char line[4] = "12";
+        if (!md3::NumberFieldInput(line, sizeof line, static_cast<unsigned int>('3'), false, 0, kMaxLength) ||
+            std::strcmp(line, "123") != 0 ||
+            md3::NumberFieldInput(line, sizeof line, static_cast<unsigned int>('4'), false, 0, kMaxLength) ||
+            std::strcmp(line, "123") != 0) {
+            std::printf("FAIL number entry size limit stops at size - 1: line '%s'\n", line);
+            return false;
+        }
+    }
+    {
+        char line[4] = {'1', '2', '3', '4'};
+        const bool changed =
+            md3::NumberFieldInput(line, sizeof line, static_cast<unsigned int>('5'), false, 0, kMaxLength);
+        if (changed || line[0] != '1' || line[1] != '2' || line[2] != '3' || line[3] != '4') {
+            std::printf("FAIL number entry unterminated line\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool DecideCase(const char* name, bool cancel, bool commit, bool lost_focus, const char* line, int lo,
+                int hi, md3::NumberFieldDecision expected_decision, int expected_value) {
+    int value = -12345;
+    const md3::NumberFieldDecision got =
+        md3::NumberFieldDecide(cancel, commit, lost_focus, line, lo, hi, &value);
+    if (got != expected_decision ||
+        (expected_decision == md3::NumberFieldDecision::kCommit && value != expected_value)) {
+        std::printf("FAIL number decision %s: decision %d, value %d\n", name, static_cast<int>(got), value);
+        return false;
+    }
+    return true;
+}
+
+// The number field commit and cancel rules. The expected values come from
+// decisions 2 and 4 of the p75-g2a brief.
+bool NumberFieldDecisionCases() {
+    if (!DecideCase("Enter with valid text", false, true, false, "42", 0, 100,
+                    md3::NumberFieldDecision::kCommit, 42))
+        return false;
+    if (!DecideCase("lost focus", false, false, true, "-5", -10, 10, md3::NumberFieldDecision::kCommit, -5))
+        return false;
+    if (!DecideCase("cancel with commit", true, true, false, "42", 0, 100,
+                    md3::NumberFieldDecision::kCancel, 0))
+        return false;
+    if (!DecideCase("cancel with lost focus", true, false, true, "42", 0, 100,
+                    md3::NumberFieldDecision::kCancel, 0))
+        return false;
+    if (!DecideCase("out of range", false, true, false, "200", 0, 100, md3::NumberFieldDecision::kError, 0))
+        return false;
+    if (!DecideCase("empty text", false, true, false, "", 0, 100, md3::NumberFieldDecision::kError, 0))
+        return false;
+    if (!DecideCase("minus alone", false, true, false, "-", -10, 10, md3::NumberFieldDecision::kError, 0))
+        return false;
+    if (!DecideCase("no flag", false, false, false, "42", 0, 100, md3::NumberFieldDecision::kContinue, 0))
+        return false;
+    return true;
+}
+
 // The progress bar and prepare fade rules (the p75-r3a-1 brief): the
 // fraction clamp, the indeterminate span and the fade alpha.
 bool ProgressCases() {
@@ -370,6 +553,10 @@ int main() {
     if (!ConvertedScrollCase()) return 1;
     if (!FieldEditCases()) return 1;
     if (!FieldLeaveCases()) return 1;
+    if (!ComboDisabledCases()) return 1;
+    if (!ParseNumberCases()) return 1;
+    if (!NumberFieldEntryCases()) return 1;
+    if (!NumberFieldDecisionCases()) return 1;
     if (!ProgressCases()) return 1;
     if (!ToastCases()) return 1;
     if (!SpikeCases()) return 1;

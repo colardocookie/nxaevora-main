@@ -5,6 +5,7 @@
 #include "nx/gpu/vk/md3/md3_layout.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 
@@ -100,6 +101,69 @@ bool FieldEditTakeLeaving(FieldEdit& state, unsigned int id, int frame, char* li
 void FieldEditCancel(FieldEdit& state) {
     FieldEditEnd(state, false);
     state.leave = FieldLeave{};
+}
+
+bool ComboItemDisabled(int index, const int* disabled, int disabled_count) {
+    if (disabled == nullptr || disabled_count <= 0) return false;
+    for (int i = 0; i < disabled_count; ++i)
+        if (disabled[i] == index) return true;
+    return false;
+}
+
+bool ParseNumber(const char* text, int lo, int hi, int* out) {
+    if (text == nullptr || out == nullptr || lo > hi) return false;
+    int at = 0;
+    bool negative = false;
+    if (text[0] == '-') {
+        negative = true;
+        at = 1;
+    }
+    if (text[at] == '\0') return false;
+    long long value = 0;
+    for (; text[at] != '\0'; ++at) {
+        if (text[at] < '0' || text[at] > '9') return false;
+        value = value * 10 + (text[at] - '0');
+        if (value > static_cast<long long>(INT_MAX) + 1) return false;
+    }
+    if (negative) value = -value;
+    if (value < static_cast<long long>(lo) || value > static_cast<long long>(hi)) return false;
+    *out = static_cast<int>(value);
+    return true;
+}
+
+bool NumberFieldInput(char* line, size_t size, unsigned int typed, bool backspace, int lo,
+                      size_t max_length) {
+    if (line == nullptr || size == 0) return false;
+    size_t length = 0;
+    while (length < size && line[length] != '\0') ++length;
+    if (length >= size) return false;
+    if (backspace) {
+        if (length == 0) return false;
+        line[length - 1] = '\0';
+        return true;
+    }
+    if (typed == 0) return false;
+    const size_t limit = max_length < size - 1 ? max_length : size - 1;
+    if (typed >= static_cast<unsigned int>('0') && typed <= static_cast<unsigned int>('9')) {
+        if (length >= limit) return false;
+        line[length] = static_cast<char>(typed);
+        line[length + 1] = '\0';
+        return true;
+    }
+    if (typed == static_cast<unsigned int>('-')) {
+        if (length != 0 || lo >= 0 || limit == 0) return false;
+        line[0] = '-';
+        line[1] = '\0';
+        return true;
+    }
+    return false;
+}
+
+NumberFieldDecision NumberFieldDecide(bool cancel, bool commit, bool lost_focus, const char* line,
+                                      int lo, int hi, int* out) {
+    if (cancel) return NumberFieldDecision::kCancel;
+    if (!commit && !lost_focus) return NumberFieldDecision::kContinue;
+    return ParseNumber(line, lo, hi, out) ? NumberFieldDecision::kCommit : NumberFieldDecision::kError;
 }
 
 float ProgressFraction(float fraction) {

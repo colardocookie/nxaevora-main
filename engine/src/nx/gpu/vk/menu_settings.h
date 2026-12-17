@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 // The rules of the engine menu's settings pages: which MD3 widget draws a row of
-// the settings model (imgui_settings.h) and the number that a number field
-// commits. No ImGui, so a test links this file alone.
+// the settings model (imgui_settings.h). No ImGui, so a test links this file
+// alone.
 
 #pragma once
 
@@ -37,12 +37,6 @@ int menu_settings_row_shown(const ImguiSettingRow* row, const ImguiSettingRow* a
    the card of the row before it; a row whose shown flag is 0 starts and ends no card. A NULL row list has no
    card. */
 int menu_settings_cards(const ImguiSettingRow* rows, const int* shown, int count, int* out, int max);
-
-/* 1 and the number in out when text is a whole number in lo to hi, else 0. An int overflow is a failure. */
-int menu_parse_number(const char* text, int lo, int hi, int* out);
-
-/* 1 when index is one of the count indexes of disabled, else 0. A NULL list or a count of 0 disables none. */
-int menu_combo_item_disabled(int index, const int* disabled, int disabled_count);
 
 #ifdef __cplusplus
 }
