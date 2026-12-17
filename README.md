@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-<a href="https://github.com/nxaevora/NXAevora/releases">Stable Release</a> · <a href="https://github.com/nxaevora/NXAevora-Nightly/releases">Nightly Release</a>
+<a href="https://github.com/nxaevora/NXAevora/releases">Stable Release</a> · <a href="https://github.com/nxaevora/NXAevora-Nightly/releases/latest">Nightly Release</a>
 <br><a href="ROADMAP.md">ROADMAP</a> · <a href="docs/dev/engine/overview.md">Engine Specifications</a> · <a href="#recompile-and-run">How to Recompile</a> · <a href="docs/usage/README.md">Player Guides</a>
 </p>
 
