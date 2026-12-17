@@ -254,6 +254,8 @@ typedef struct GfxOut {
     /* earlier pending results were copied into buf on the GPU when it was made (gfx_overlay, atlas_fill): org holds
        guest memory without them until each lands (out_rebase) */
     int composed;
+    /* the result passed over a held result of the same range, so its base must follow later landings */
+    int passed_held;
     u32 wseen; /* the write tracking clock before org was read (vk_ww_now): copyable_span skips comparing pages since */
     /* SNX_ARCEUS_PERF_COMPARE=2 (PERF-28 3): a composed result's places in the walk's index (walk_add), its order
        among the results and the stamp of the last landing that found it there */
@@ -882,9 +884,13 @@ static int held_set_add(HeldSet* s, GfxOut* o, int need) {
     *held_set_mark(o, s) = s->mark;
     return 1;
 }
+/* whether a later landing into o's pages must rebase o's original bytes */
+static int out_follows_landings(const GfxOut* o) {
+    return o->composed || o->passed_held;
+}
 /* adds o to walk_index's candidates once, in the stamp; 0 at the bound or without memory */
 static int walk_cand(GfxOut* o, u64 stamp, u32* n) {
-    if (o->wstamp == stamp || !o->composed) return 1;
+    if (o->wstamp == stamp || !out_follows_landings(o)) return 1;
     if (o->wdepth && o->wdepth != g_walk_depth) return 1;
     if (*n == WALK_BOUND) {
         walk_noted(1, 1, *n + 1);
@@ -944,7 +950,7 @@ static void out_rebase_later(const GfxOut* e, GfxOut* rest, u64* runs_ns, u64* w
     for (int l = 0; l < 4; l++)
         for (GfxOut* o = lists[l]; o; o = o->next) {
             if (walk) walk[PCW_VISITED]++, walk[PCW_COMPOSED] += o->composed;
-            if (o->composed && pages_meet(e, o)) {
+            if (out_follows_landings(o) && pages_meet(e, o)) {
                 if (walk) walk[PCW_MET]++;
                 out_rebase(e, o);
             }
@@ -2985,6 +2991,15 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     o = gfx_out_new((u32)(((gva & 0xFFF) + len + 0xFFF) >> 12), len);
     if (!o) return 0;
     wr_step(&wr_t, st, PWS_RECORD);
+    /* before the original bytes: vk_stage_output can land old held results into guest memory */
+    u64 align = vk_stage_align();
+    if (align < g_vk.props.limits.nonCoherentAtomSize) align = g_vk.props.limits.nonCoherentAtomSize;
+    o->ptr = vk_stage_output(len, align, buf, off, &o->mem);
+    if (!o->ptr) {
+        free(o);
+        return 0;
+    }
+    wr_step(&wr_t, st, PWS_STAGE);
     if (pending == 2) { /* guest memory's bytes, with the earlier results copied over them below (out_rebase) */
         read_untracked(gva, o->org, len);
         o->composed = 1;
@@ -3001,14 +3016,6 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     wr_step(&wr_t, st, PWS_ORIGINAL);
     out_map(o, gva);
     wr_step(&wr_t, st, PWS_MAP);
-    u64 align = vk_stage_align();
-    if (align < g_vk.props.limits.nonCoherentAtomSize) align = g_vk.props.limits.nonCoherentAtomSize;
-    o->ptr = vk_stage_output(len, align, buf, off, &o->mem);
-    if (!o->ptr) {
-        free(o);
-        return 0;
-    }
-    wr_step(&wr_t, st, PWS_STAGE);
     if (owned) {
         if (!writable_owned(o, gva, len, *buf, *off)) {
             free(o);

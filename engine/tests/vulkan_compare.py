@@ -183,6 +183,11 @@ static int vmaInvalidateAllocation(void* vma, VmaAllocation m, u64 at, u64 n) {
 }
 static struct {
     void* vma;
+    struct {
+        struct {
+            u32 nonCoherentAtomSize;
+        } limits;
+    } props;
 } g_vk;
 static int copy_stats_on(void) { return 0; }
 static u64 g_wb_outputs, g_wb_bytes;
@@ -1001,6 +1006,7 @@ static void xfb_setup(void) {
     alloc_fails = 0;
     wait_submit_hook = NULL;
     wait_finish_hook = NULL;
+    stage_output_hook = NULL;
     landing_before_write = NULL;
     n_wait_events = 0;
 }
@@ -1666,6 +1672,7 @@ static void xfb_case_end(void) {
     alloc_fails = 0;
     wait_submit_hook = NULL;
     wait_finish_hook = NULL;
+    stage_output_hook = NULL;
     landing_before_write = NULL;
     xfb_clear_lists();
     free_owned();
@@ -2383,6 +2390,89 @@ static void check_u6_t6_5(void) {
     invalidate_hook = NULL;
     xfb_case_end();
 }
+/* T7-1: P's original bytes come after the held result that vk_stage_output lands */
+static void u7_t71_land(void) {
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = 0x2000, .len = 64});
+}
+static void check_u7_t7_1(void) {
+    xfb_setup();
+    GfxOut* r = half_result(0x2000, 64, 3);
+    r->held = 1, r->frame_id = 1;
+    memset(r->ptr, 0x11, r->size);
+    xfb_commit(r);
+    assert(g_held == r && g_held_count == 1 && guest[0x2000] == 0);
+    stage_output_hook = u7_t71_land;
+    VkBuffer buf = 0;
+    u64 off = 0;
+    assert(vk_buf_copy_writable(0x2000, 64, &buf, &off) == 1);
+    assert(!g_held && g_held_count == 0);
+    GfxOut* p = g_prep;
+    assert(p && g_prep_tail == p && !p->next);
+    assert(p->addr == 0x2000 && p->size == 64 && p->composed == 0 && p->passed_held == 0);
+    for (u32 i = 0; i < 64; i++) assert(p->org[i] == 0x11);
+    printf("vulkan_compare: T7-1 P's original bytes follow a held result landed by vk_stage_output\n");
+    stage_output_hook = NULL;
+    xfb_case_end();
+}
+/* T7-2: passed_held follows landings in walk_cand and out_rebase_later; both 0 does not */
+static void check_u7_t7_2(void) {
+    xfb_setup();
+    GfxOut* p = half_result(0x2000, 64, 3);
+    p->passed_held = 1;
+    GfxOut* q = half_result(0x3000, 64, 3);
+    u32 n = 0;
+    assert(walk_cand(p, 0x51, &n) == 1 && n == 1 && g_wcand[0] == p && p->wstamp == 0x51);
+    assert(walk_cand(q, 0x51, &n) == 1 && n == 1 && q->wstamp != 0x51);
+    free(p);
+    free(q);
+    xfb_case_end();
+    xfb_setup();
+    g_perf_compare = 0;
+    GfxOut* e = half_result(0x2000, 64, 3);
+    GfxOut* o = half_result(0x2000, 64, 3);
+    GfxOut* z = half_result(0x2000, 64, 3);
+    memset(e->ptr, 0x11, e->size);
+    memset(o->ptr, 0x22, o->size);
+    memset(z->ptr, 0x33, z->size);
+    o->passed_held = 1;
+    half_commit(e);
+    half_commit(o);
+    half_commit(z);
+    assert(vk_buf_frame_land_one(3) == 1);
+    assert(g_out == o && o->next == z && g_out_tail == z);
+    assert(guest[0x2000] == 0x11);
+    for (u32 i = 0; i < 64; i++) assert(o->org[i] == 0x11);
+    for (u32 i = 0; i < 64; i++) assert(z->org[i] == 0);
+    printf("vulkan_compare: T7-2 passed_held follows landings, both 0 does not\n");
+    xfb_case_end();
+    g_perf_compare = 0;
+}
+/* T7-3: composed behaves as before in walk_cand and out_rebase_later */
+static void check_u7_t7_3(void) {
+    xfb_setup();
+    GfxOut* p = half_result(0x2000, 64, 3);
+    p->composed = 1;
+    u32 n = 0;
+    assert(walk_cand(p, 0x61, &n) == 1 && n == 1 && g_wcand[0] == p && p->wstamp == 0x61);
+    free(p);
+    xfb_case_end();
+    xfb_setup();
+    g_perf_compare = 0;
+    GfxOut* e = half_result(0x2000, 64, 3);
+    GfxOut* o = half_result(0x2000, 64, 3);
+    memset(e->ptr, 0x11, e->size);
+    memset(o->ptr, 0x22, o->size);
+    o->composed = 1;
+    half_commit(e);
+    half_commit(o);
+    assert(vk_buf_frame_land_one(3) == 1);
+    assert(g_out == o && !o->next && g_out_tail == o);
+    assert(guest[0x2000] == 0x11);
+    for (u32 i = 0; i < 64; i++) assert(o->org[i] == 0x11);
+    printf("vulkan_compare: T7-3 composed still is a candidate and rebases\n");
+    xfb_case_end();
+    g_perf_compare = 0;
+}
 int main(void) {
     check_level2();
     check_found();
@@ -2433,9 +2523,76 @@ int main(void) {
     check_u6_t6_3();
     check_u6_t6_4();
     check_u6_t6_5();
+    check_u7_t7_1();
+    check_u7_t7_2();
+    check_u7_t7_3();
     printf("vulkan_compare: all checks passed\n");
     return 0;
 }
+'''
+
+
+STUBS = r'''
+/* the smallest stand-ins that vk_buf_copy_writable needs for T7-1 */
+static void (*stage_output_hook)(void);
+static u8 stage_output_buf[4096];
+static u8* vk_stage_output(u64 size, u64 align, VkBuffer* buf, u64* off, VmaAllocation* mem) {
+    assert(size <= sizeof stage_output_buf);
+    memset(stage_output_buf, 0, (size_t)size);
+    *buf = 301;
+    *off = 0x4000;
+    *mem = (VmaAllocation)(uintptr_t)0x301;
+    (void)align;
+    if (stage_output_hook) stage_output_hook();
+    return stage_output_buf;
+}
+static u64 vk_stage_align(void) { return 64; }
+static int vk_buf_copy(u64 gva, u64 len, VkBuffer* buf, u64* off) {
+    (void)gva; (void)len; (void)buf; (void)off;
+    return 0;
+}
+static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, u64 align, int kind) {
+    (void)gva; (void)len; (void)buf; (void)off; (void)writable; (void)align; (void)kind;
+    return 0;
+}
+static void composed_note(u64 gva, u64 len) { (void)gva; (void)len; }
+static void gmem_need(u64 gva, u64 len) { (void)gva; (void)len; }
+static int range_owned(u64 gva, u64 len) { (void)gva; (void)len; return 0; }
+static GfxOut* gfx_out_new(u32 npages, u32 len) {
+    GfxOut* o = calloc(1, (size_t)out_block(npages, len));
+    if (!o) return NULL;
+    o->pages = (u64*)(o + 1);
+    o->vmap = o->pages + npages;
+    o->npages = npages;
+    o->org = (u8*)(o->vmap + npages);
+    return o;
+}
+static void read_untracked(u64 gva, u8* dst, u64 len) {
+    if (len) memcpy(dst, guest + gva, len);
+}
+static const u8* guest_bytes(u64 gva, u64 len) { return gmem_ptr(gva, len); }
+static void out_map(GfxOut* o, u64 gva) {
+    for (u32 i = 0; i < o->npages; i++) {
+        const u64 cpu = gmmu_translate((gva & ~0xFFFull) + (u64)i * 0x1000);
+        o->vmap[i] = o->pages[i] = cpu ? cpu >> 12 : ~0ull;
+    }
+}
+static int writable_owned(GfxOut* o, u64 gva, u32 len, VkBuffer buf, u64 off) {
+    (void)o; (void)gva; (void)len; (void)buf; (void)off;
+    return 0;
+}
+static int gfx_overlay(u64 gva, u64 len, VkBuffer dst, u64 dst_off, int site) {
+    (void)gva; (void)len; (void)dst; (void)dst_off; (void)site;
+    return 0;
+}
+static void wmark_set(const GfxOut* o) { (void)o; }
+static void copy_note(u64 gva, u64 len) { (void)gva; (void)len; }
+static void cap_note(u64 gva, u32 len) { (void)gva; (void)len; }
+static void vk_perf_empty(int site, u64 bytes) { (void)site; (void)bytes; }
+static void vk_perf_extra(int which) { (void)which; }
+static void vk_perf_made(int producer) { (void)producer; }
+static void vk_perf_writable(int path, const u64* ns, u64 bytes) { (void)path; (void)ns; (void)bytes; }
+static void wr_step(u64* t, u64* st, int k) { (void)t; (void)st; (void)k; }
 '''
 
 
@@ -2450,6 +2607,7 @@ def main():
     body += "static GfxOut *g_prep, *g_prep_tail, *g_out, *g_out_tail, *g_held, *g_held_tail;\n"
     body += "static u64 g_held_count;\nstatic u64 g_held_landed_total;\n"
     body += function(buffer, "static u64 out_block(")
+    body += STUBS
     body += between(buffer, "/* SNX_ARCEUS_PERF_COMPARE=2 (PERF-28 3): the results not landed yet",
                     "/* e has landed")
     body += function(buffer, "void vk_buf_writable_abort(void) {")
@@ -2520,6 +2678,8 @@ def main():
     body += function(buffer, "void vk_buf_frame_done(")
     body += function(buffer, "static int seq_desc_cmp(")
     body += function(buffer, "static GfxOut** out_newest_first(")
+    body += function(buffer, "static int out_any_meets(")
+    body += function(buffer, "int vk_buf_copy_writable(")
     body += "#undef malloc\n#undef realloc\n" + TESTS
     cc = sys.argv[1:] or ["cc", "-std=gnu11", "-O2"]
     with tempfile.TemporaryDirectory() as d:
