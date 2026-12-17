@@ -156,6 +156,9 @@ extern "C" {
 }
 #include "nx/gpu/vk/upscaler_module.h"
 
+// The menu's text field and its rows keep the same text limit.
+static_assert(md3::kTextFieldMax == IMGUI_SETTING_TEXT_MAX, "the text field and the settings rows have one limit");
+
 namespace {
 
 using menu::MenuControl;

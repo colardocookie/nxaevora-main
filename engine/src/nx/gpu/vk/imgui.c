@@ -520,7 +520,10 @@ static void thumb_upload(VkCommandBuffer cb) {
             continue;
         }
         to = vk_stage(cell_bytes, 4, &buf, &off);
-        if (!to) break; /* the frame's staging is full: this cell and the later ones wait for the next frame */
+        if (!to) {
+            LOG_LIMIT(1, "engine menu: the save states' thumbnail upload has no staging room, the cell waits\n");
+            break; /* the frame's staging is full: this cell and the later ones wait for the next frame */
+        }
         memcpy(to, g_thumb_cells[cell], (size_t)cell_bytes);
         copy.bufferOffset = off;
         rec_CmdCopyBufferToImage(cb, buf, g_thumb_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
@@ -676,7 +679,10 @@ static void logo_upload(VkCommandBuffer cb) {
     u8* to;
     if (!g_logo_img || !g_logo_dirty) return;
     to = vk_stage(g_logo_bytes, 4, &buf, &off);
-    if (!to) return;
+    if (!to) {
+        LOG_LIMIT(1, "engine menu: the About page's logo upload has no staging room, it waits\n");
+        return;
+    }
     memcpy(to, g_logo_pixels, (size_t)g_logo_bytes);
     vk_barrier(cb, g_logo_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, from_access, from,
                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);

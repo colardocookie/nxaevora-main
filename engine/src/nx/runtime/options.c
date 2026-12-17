@@ -119,7 +119,7 @@ int snx_setting_known(const char* key) { return find_row(key, NULL) || unattende
 #define STORE_MAX 256
 #define VALUE_MAX 2048
 #define OVERRIDE_MAX 64
-#define CHANGE_VALUE_MAX 256 /* a gamepad map's text is up to 165 bytes (pad_map.h) */
+#define CHANGE_VALUE_MAX 1024 /* the engine menu's text field limit */
 
 /* The file as last read, with the changes made in the game. dirty: the value came from the game and the file does not
    have it yet. g_store_lock guards every entry and flag, and is a leaf: no call that takes a lock runs under it */

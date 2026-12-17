@@ -14,7 +14,7 @@
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/backend.h"
 
-enum { SAVED_VALUE_MAX = 64 };
+enum { SAVED_VALUE_MAX = 1024 };
 enum { DEFAULT_TEXT_MAX = 128 };
 #define SAVED_FLOAT_EPSILON 1e-6 /* a saved float this close to the running one is the same */
 #define FPS_LIMIT_KEY "fps_limit"

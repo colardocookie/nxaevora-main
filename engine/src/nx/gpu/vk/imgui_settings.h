@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 enum { IMGUI_SETTING_INT, IMGUI_SETTING_FLOAT, IMGUI_SETTING_TEXT };
-enum { IMGUI_SETTING_TEXT_MAX = 64 };
+enum { IMGUI_SETTING_TEXT_MAX = 1024 };
 enum {
     IMGUI_SETTING_STARTUP = 1, /* read when the game starts: a change is saved and applies at the next start */
     IMGUI_SETTING_LOCKED = 2,  /* the command line holds it for this run: a change is not taken */
