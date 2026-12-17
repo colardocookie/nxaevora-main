@@ -325,7 +325,7 @@ static void frame_recycle(Frame* f) {
         f->last = 0;
         f->hold = 0;
     }
-    vk_buf_xfb_drop();
+    vk_buf_xfb_land_old();
     vk_gpuprof_frame_done((u32)(f - g_fr)); /* its timestamps, read before the slot records again */
     vk_temporal_gputime_poll();
     vk_temporal_upscaler_poll(); /* it only notes: nothing may be queued from a recycle */

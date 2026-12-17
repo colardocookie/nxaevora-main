@@ -878,7 +878,7 @@ int vk_buf_pending_unsubmitted(void); /* one is in the commands recorded since t
 /* SNX_ARCEUS_XFB_HOLD: mark the result in g_prep (gva, size, buf) as held, or take out older exact held results */
 void vk_buf_xfb_hold(u64 gva, u32 size, VkBuffer buf);
 void vk_buf_xfb_supersede(u64 gva, u32 size);
-void vk_buf_xfb_drop(void); /* drop held results outside the frame window, without landing */
+void vk_buf_xfb_land_old(void); /* land held results outside the frame window */
 /* renderdoc.c: with renderdoc set, RenderDoc loaded before the instance exists (load) and the frames
    renderdoc_frames names captured (present, at each present under vk_lock) */
 void vk_renderdoc_load(void);

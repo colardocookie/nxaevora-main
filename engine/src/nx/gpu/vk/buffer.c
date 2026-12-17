@@ -240,6 +240,8 @@ typedef struct GfxOut {
     u32 size;
     VkBuffer buf;
     u64 off;
+    /* mem and ptr name the bytes the result lands from; after vk_buf_host_barrier copies it back, they name the
+       host-cached back ring */
     VmaAllocation mem;
     u8* ptr;
     u8* org;
@@ -1142,14 +1144,16 @@ static void out_land_result(GfxOut* o, GfxOut* prev) {
     out_land_body(o, 1);
 }
 /* Lands one held result, with its listed ends already removed (R5, R6). Under vk_lock. */
-static void held_land_one(GfxOut* o, int need, int reason) {
+static void held_land_one(GfxOut* o, int need, int reason, int recycle) {
     const int timed = g_perf_times;
     const u64 t0 = timed ? plat_ns() : 0;
     g_held_landed_total++;
     held_remove(o);
     if (g_perf_compare == 2) o->wdepth = g_walk_depth + 1;
     out_land_body(o, 0);
-    if (need) {
+    if (recycle)
+        perf_xfb_hold_add(&g_perf_xfb_hold, XH_LANDED_RECYCLE, 1);
+    else if (need) {
         perf_xfb_hold_add(&g_perf_xfb_hold, XH_LANDED_NEED, 1);
         if (reason >= 0 && reason < XH_R_N) perf_xfb_hold_add(&g_perf_xfb_hold, XH_LANDED_DRAW + reason, 1);
     } else
@@ -1175,7 +1179,7 @@ static void held_land_all(int reason, int xr) {
         vk_wait_submit(newest);
         vk_land_through(newest);
     }
-    while (g_held) held_land_one(g_held, 1, xr);
+    while (g_held) held_land_one(g_held, 1, xr, 0);
 }
 /* Finds the held result in page's bucket with exactly gva, size and a frame_id older than frame_id (R2). */
 static GfxOut* xfb_bucket_find(u64 page, u64 gva, u32 size, u64 frame_id) {
@@ -1208,21 +1212,16 @@ void vk_buf_xfb_supersede(u64 gva, u32 size) {
         perf_xfb_hold_add(&g_perf_xfb_hold, XH_SUPERSEDED, 1);
     }
 }
-/* Drops held results from the head of g_held while they are outside the frame window (R3). Under vk_lock. */
-void vk_buf_xfb_drop(void) {
+/* Lands held results from the head of g_held while they are outside the frame window (R3). Under vk_lock. */
+void vk_buf_xfb_land_old(void) {
     if (g_xfb_hold) {
         perf_xfb_hold_add(&g_perf_xfb_hold, XH_HELD_LEN_SUM, g_held_count);
         perf_xfb_hold_max(&g_perf_xfb_hold, XH_HELD_LEN_MAX, g_held_count);
     }
     if (!g_held_count) return;
     const u64 frame_id = vk_frame_id();
-    while (g_held && g_held->frame_id + VK_FRAMES <= frame_id) {
-        GfxOut* o = g_held;
-        held_remove(o);
-        readwatch_stale_result(o);
-        result_free(o);
-        perf_xfb_hold_add(&g_perf_xfb_hold, XH_DROPPED, 1);
-    }
+    while (g_held && g_held->frame_id + VK_FRAMES <= frame_id)
+        held_land_one(g_held, 0, -1, 1);
 }
 /* Marks the result in g_prep with gva, size and buf as held; none when the capture reuses an older result. */
 void vk_buf_xfb_hold(u64 gva, u32 size, VkBuffer buf) {
@@ -1263,7 +1262,7 @@ int vk_buf_frame_land_one(u64 frame) {
     frame_probe_begin(frame); /* before the result leaves g_out: the probe counts all of them */
     GfxOut* h = g_held_count ? held_blocker(o) : NULL;
     if (h) {
-        held_land_one(h, 0, -1);
+        held_land_one(h, 0, -1, 0);
         return 1;
     }
     out_land_result(o, prev);
@@ -1274,32 +1273,21 @@ int vk_buf_frame_land_one(u64 frame) {
 void vk_buf_frame_done(u64 frame) {
     while (vk_buf_frame_land_one(frame)) continue;
 }
-/* At the frame's submit: its storage results are copied into host-cached memory (vk_stage_back), where landing them
-   compares bytes quickly. A result whose copy can't be allocated is read where the shader wrote it. */
-void vk_buf_host_barrier(VkCommandBuffer cb, u64 frame) {
-    unlocked_note(VKU_BARRIER);
-    GfxOut* first = g_out;
-    while (first && first->frame != frame) first = first->next;
-    if (!first) return;
-    VkMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                          .srcStageMask = out_stages(),
-                          .srcAccessMask = out_access(),
-                          .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
-                          .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
-    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
-    rec_CmdPipelineBarrier2(cb, &d);
+#define HOST_BARRIER_REGIONS 64u
+/* Copies the held results of frame into the host-cached back ring (vk_stage_back) and points them at it. */
+static void host_barrier_held(VkCommandBuffer cb, u64 frame) {
     /* consecutive results usually share both buffers: one copy command each run */
-    VkBufferCopy regions[64];
+    VkBufferCopy regions[HOST_BARRIER_REGIONS];
     u32 n = 0;
     VkBuffer src = VK_NULL_HANDLE, dst = VK_NULL_HANDLE;
-    for (GfxOut* o = first; o; o = o->next) {
+    for (GfxOut* o = g_held; o; o = o->next) {
         if (o->frame != frame) continue;
         VkBuffer back;
         u64 at;
         VmaAllocation mem;
         u8* p = vk_stage_back(o->size, &back, &at, &mem);
         if (!p) break; /* out of memory: this result and the rest stay where the shader wrote them */
-        if (n && (n == sizeof regions / sizeof *regions || o->buf != src || back != dst)) {
+        if (n && (n == HOST_BARRIER_REGIONS || o->buf != src || back != dst)) {
             rec_CmdCopyBuffer(cb, src, dst, n, regions);
             n = 0;
         }
@@ -1310,6 +1298,47 @@ void vk_buf_host_barrier(VkCommandBuffer cb, u64 frame) {
         o->mem = mem;
     }
     if (n) rec_CmdCopyBuffer(cb, src, dst, n, regions);
+}
+/* At the frame's submit: its ordinary and held storage results are copied into host-cached memory (vk_stage_back),
+   where landing them compares bytes quickly. A result whose copy can't be allocated is read where the shader wrote it. */
+void vk_buf_host_barrier(VkCommandBuffer cb, u64 frame) {
+    unlocked_note(VKU_BARRIER);
+    GfxOut* first = g_out;
+    while (first && first->frame != frame) first = first->next;
+    int held = 0;
+    for (GfxOut* o = g_held; o && !held; o = o->next)
+        held = o->frame == frame;
+    if (!first && !held) return;
+    VkMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                          .srcStageMask = out_stages(),
+                          .srcAccessMask = out_access(),
+                          .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                          .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
+    rec_CmdPipelineBarrier2(cb, &d);
+    /* consecutive results usually share both buffers: one copy command each run */
+    VkBufferCopy regions[HOST_BARRIER_REGIONS];
+    u32 n = 0;
+    VkBuffer src = VK_NULL_HANDLE, dst = VK_NULL_HANDLE;
+    for (GfxOut* o = first; o; o = o->next) {
+        if (o->frame != frame) continue;
+        VkBuffer back;
+        u64 at;
+        VmaAllocation mem;
+        u8* p = vk_stage_back(o->size, &back, &at, &mem);
+        if (!p) break; /* out of memory: this result and the rest stay where the shader wrote them */
+        if (n && (n == HOST_BARRIER_REGIONS || o->buf != src || back != dst)) {
+            rec_CmdCopyBuffer(cb, src, dst, n, regions);
+            n = 0;
+        }
+        src = o->buf;
+        dst = back;
+        regions[n++] = (VkBufferCopy){.srcOffset = o->off, .dstOffset = at, .size = o->size};
+        o->ptr = p;
+        o->mem = mem;
+    }
+    if (n) rec_CmdCopyBuffer(cb, src, dst, n, regions);
+    if (held) host_barrier_held(cb, frame);
     b.srcStageMask |= VK_PIPELINE_STAGE_2_COPY_BIT;
     b.srcAccessMask |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
     b.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
@@ -1658,7 +1687,7 @@ static int held_land_closure_start(const HeldStart* st, int reason) {
     }
     for (u32 i = 0; i < s.n; i++) {
         GfxOut* o = s.v[i].o;
-        held_land_one(o, s.v[i].need, reason);
+        held_land_one(o, s.v[i].need, reason, 0);
     }
     held_set_free(&s);
     return 1;

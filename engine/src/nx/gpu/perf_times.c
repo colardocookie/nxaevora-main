@@ -1786,12 +1786,12 @@ size_t perf_xfb_hold_line(PerfXfbHold* c, uint32_t frames, char* out, size_t siz
     const uint64_t landed = v[XH_LANDED_NEED] + v[XH_LANDED_ORDER];
     const double land_us = landed ? (double)v[XH_LAND_NS] / (double)landed / 1e3 : 0.0;
     size_t at = putf(out, size, 0,
-                     "perf-xfb-hold: frames=%u held=%.2f KB=%.2f superseded=%.2f dropped=%.2f landed_need=%.2f "
+                     "perf-xfb-hold: frames=%u held=%.2f KB=%.2f superseded=%.2f landed_recycle=%.2f landed_need=%.2f "
                      "landed_order=%.2f draw=%.2f/%.2f read=%.2f/%.2f write=%.2f/%.2f map_range=%.2f/%.2f "
                      "map_cpu=%.2f/%.2f map_full=%.2f/%.2f syncwait=%.2f/%.2f signal=%.2f/%.2f held_len=%.2f/%llu "
                      "lookups=%.2f visited=%.2f long_walks=%.2f ms=%.2f max_ms=%.3f land_us=%.2f",
                      frames ? frames : 1, v[XH_HELD] / f, v[XH_BYTES] / f / 1024, v[XH_SUPERSEDED] / f,
-                     v[XH_DROPPED] / f, v[XH_LANDED_NEED] / f, v[XH_LANDED_ORDER] / f, v[XH_CALLS_DRAW] / f,
+                     v[XH_LANDED_RECYCLE] / f, v[XH_LANDED_NEED] / f, v[XH_LANDED_ORDER] / f, v[XH_CALLS_DRAW] / f,
                      v[XH_LANDED_DRAW] / f, v[XH_CALLS_READ] / f, v[XH_LANDED_READ] / f, v[XH_CALLS_WRITE] / f,
                      v[XH_LANDED_WRITE] / f, v[XH_CALLS_MAP_RANGE] / f, v[XH_LANDED_MAP_RANGE] / f,
                      v[XH_CALLS_MAP_CPU] / f, v[XH_LANDED_MAP_CPU] / f, v[XH_CALLS_MAP_FULL] / f,
