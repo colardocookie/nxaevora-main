@@ -639,6 +639,7 @@ add_executable(snx-test-engine-menu engine_menu_pure.cpp "${PROJECT_SOURCE_DIR}/
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/engine_menu_controls.cpp"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/engine_menu_debug.cpp"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/engine_menu_game.cpp"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_rows.cpp"
     "${PROJECT_SOURCE_DIR}/src/common/utilities/pad_map.c"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/engine_menu_input.cpp")
 set_target_properties(snx-test-engine-menu PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
