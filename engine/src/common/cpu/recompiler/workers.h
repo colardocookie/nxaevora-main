@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* What the recompiles that compile their units on several threads share (library.c, nx/loader/module_llvm.c and
+/* What the code that compiles units on several threads shares (library.c, nx/loader/module_pool.c, module_llvm.c and
    module_arm.c): the lock of their queue, the threads that run its worker, and a unit's IR kept as a file */
 #ifndef SNX_RECOMPILER_WORKERS_H
 #define SNX_RECOMPILER_WORKERS_H
@@ -27,11 +27,12 @@ typedef struct {
 #endif
 } SnxWorkLock;
 
-static inline void snx_work_lock_init(SnxWorkLock* l) {
+static inline int snx_work_lock_init(SnxWorkLock* l) {
 #ifdef _WIN32
     InitializeCriticalSection(&l->section);
+    return 0;
 #else
-    pthread_mutex_init(&l->mutex, NULL);
+    return pthread_mutex_init(&l->mutex, NULL);
 #endif
 }
 static inline void snx_work_lock_destroy(SnxWorkLock* l) {
