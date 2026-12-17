@@ -18,5 +18,7 @@ struct ImguiUiDraw {
 ImguiUiDraw imgui_ui_draw(ImguiFrame* f);
 /* the windows start again from a closed state: after the context is made again or the windows were off */
 void imgui_ui_reset(void);
+/* the context is made again after a swapchain rebuild: the menu keeps its open state, page and row selection */
+void imgui_ui_reset_rebuild(void);
 
 #endif

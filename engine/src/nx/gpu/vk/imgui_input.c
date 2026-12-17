@@ -9,7 +9,7 @@ static ImguiEvent g_queue[QUEUE_MAX];
 static int g_head, g_count;
 static PMutex g_lock = PMUTEX_INIT;
 static int g_wants_mouse, g_wants_keyboard, g_wants_text, g_wants_release, g_wants_redraw, g_ime_x, g_ime_y, g_ime_h;
-static int g_running;
+static int g_state = IMGUI_INPUT_NOT_STARTED;
 
 static ImguiEvent* at(int i) { return &g_queue[(g_head + i) % QUEUE_MAX]; }
 
@@ -78,13 +78,15 @@ ImguiWants imgui_input_wants(void) {
     return w;
 }
 
-void imgui_input_running_set(int running) { __atomic_store_n(&g_running, running, __ATOMIC_RELAXED); }
+void imgui_input_state_set(int state) { __atomic_store_n(&g_state, state, __ATOMIC_RELAXED); }
 
-int imgui_input_running(void) { return __atomic_load_n(&g_running, __ATOMIC_RELAXED); }
+int imgui_input_state(void) { return __atomic_load_n(&g_state, __ATOMIC_RELAXED); }
+
+int imgui_input_running(void) { return __atomic_load_n(&g_state, __ATOMIC_RELAXED) == IMGUI_INPUT_RUNNING; }
 
 int imgui_input_refresh_wanted(void) {
     int waiting;
-    if (!__atomic_load_n(&g_running, __ATOMIC_RELAXED)) return 0;
+    if (!imgui_input_running()) return 0;
     if (__atomic_load_n(&g_wants_redraw, __ATOMIC_RELAXED)) return 1;
     pm_lock(&g_lock);
     waiting = g_count > 0;

@@ -94,7 +94,7 @@ static int ready(void) {
     }
     if (g_failed) return 0;
     if (imgui_glue_ready()) {
-        imgui_input_running_set(1);
+        imgui_input_state_set(IMGUI_INPUT_RUNNING);
         return 1;
     }
     latin_font = menu_font(latin, LATIN_FONT, snx_font_latin, snx_font_latin_size);
@@ -120,7 +120,7 @@ static int ready(void) {
         LOG("imgui: no icon font, the text font is used\n");
     g_failed = !imgui_glue_init(&in);
     if (g_failed) LOG("imgui: the Vulkan backend did not start\n");
-    imgui_input_running_set(!g_failed);
+    imgui_input_state_set(g_failed ? IMGUI_INPUT_FAILED : IMGUI_INPUT_RUNNING);
     return !g_failed;
 }
 
@@ -730,7 +730,7 @@ void vk_imgui_swapchain_gone(void) {
     menu_image_gone();
     thumbs_gone();
     logo_gone();
-    imgui_input_running_set(0);
+    imgui_input_state_set(IMGUI_INPUT_REBUILDING);
     imgui_input_publish(&none);
     imgui_glue_shutdown();
     g_failed = 0;
@@ -783,7 +783,7 @@ void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h, u32 f
     if (imgui_glue_vk_failed()) { /* the backend stays until the swapchain goes: frames may still use it */
         int cancelled;
         g_failed = 1;
-        imgui_input_running_set(0);
+        imgui_input_state_set(IMGUI_INPUT_FAILED);
         LOG("imgui: the Vulkan backend reported an error, the windows are off\n");
         /* no window can answer an open keyboard box: it ends as cancelled, or am waits for it forever */
         ui_lock();
