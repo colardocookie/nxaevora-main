@@ -247,6 +247,8 @@ These pages list the settings of their groups as rows. The rules below give the 
 
 A settings row can have a group title, which is the `group` line of its setting in `settings.txt`. A page draws one group for each run of shown rows that have the same group title, and the group shows the title at its top. A row with no group title joins the group of the row before it. A hidden row (see the Upscaler rows below) starts and ends no group.
 
+The disabled rules of a choice or a row are in `MenuChoiceDisabled` and `MenuRowDisabled` in `engine/src/nx/gpu/vk/menu_settings.cpp`, and they read the facts that `engine/src/nx/gpu/vk/engine_menu.cpp` fills at the start of each build of the page rows. A shown setting with no widget is left out of its page, and the engine menu writes one log line for each such key in a run: `engine menu: <key> has no widget for this row type`.
+
 The Display page has the group **Window**, with the fullscreen setting, and the group **Language and motion**, which starts with the first row after the fullscreen setting. The Reduce motion switch ends the page. It has no group and is not saved in the ini file.
 
 The Visuals page has the groups Colour grading, Ambient occlusion, Subsurface scattering and Volumetric fog. The Graphics page has the groups Image, Anti-aliasing and upscaling, and Presentation and video. The Performance page has the groups Frame rate, Memory, Pipelines and JIT.
