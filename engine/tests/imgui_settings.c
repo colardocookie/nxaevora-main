@@ -51,7 +51,7 @@ static float g_volumetric_light_shaft_saturation = 1.0f;
 static int g_volumetric_light_shafts = 1;
 static float g_volumetric_light_shaft_strength = 1.0f;
 static char g_fps_text[16] = "game", g_heap_text[32] = "512", g_jit_text[2] = "2";
-static char g_renderdoc_text[80] = "";
+static char g_renderdoc_text[1024] = "";
 static int g_shadows = 1, g_scaling_filter, g_anti_aliasing;
 
 #define NO_SET NULL
@@ -552,6 +552,32 @@ int main(void) {
         check(!imgui_settings_text("log", full, sizeof full) && full[0] == 0, "an int key has no text");
         strcpy(full, "x");
         check(!imgui_settings_text("nothing", full, sizeof full) && full[0] == 0, "an unknown key has no text");
+    }
+
+    /* the text limit follows the field: 200 and 1023 bytes are saved and shown in full */
+    {
+        char two_hundred[201], longest[1024], full[1024];
+        memset(two_hundred, 'a', 200);
+        two_hundred[200] = 0;
+        snprintf(g_renderdoc_text, sizeof g_renderdoc_text, "%s", two_hundred);
+        check(row_of("Debug", "renderdoc", &r) && !strcmp(r.text, two_hundred), "the row shows 200 bytes");
+        check(imgui_settings_text("renderdoc", full, sizeof full) && !strcmp(full, two_hundred),
+              "the text gives 200 bytes");
+        g_saved_key = "renderdoc";
+        g_saved_value = two_hundred;
+        strcpy(g_renderdoc_text, "short");
+        check(row_of("Debug", "renderdoc", &r) && (r.flags & IMGUI_SETTING_RESTART) && !strcmp(r.text, two_hundred),
+              "the saved 200 bytes show in the row");
+        check(imgui_settings_text("renderdoc", full, sizeof full) && !strcmp(full, two_hundred),
+              "the saved 200 bytes are kept in full");
+        memset(longest, 'b', 1023);
+        longest[1023] = 0;
+        g_saved_value = longest;
+        check(row_of("Debug", "renderdoc", &r) && (r.flags & IMGUI_SETTING_RESTART) && !strcmp(r.text, longest),
+              "the row shows 1023 bytes");
+        check(imgui_settings_text("renderdoc", full, sizeof full) && !strcmp(full, longest),
+              "the text keeps 1023 bytes in full");
+        g_saved_key = NULL;
     }
 
     /* a text that holds a whole number of megabytes is a number */

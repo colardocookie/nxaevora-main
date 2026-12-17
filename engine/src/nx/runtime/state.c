@@ -1613,6 +1613,8 @@ static void ask_do(int op, int slot) {
         WARN("state: %s wasn't loaded: %s\n", path, why);
         return;
     }
+    /* a load goes back to the game: the menu that asked for it closes first, on this thread */
+    if (op == STATE_LOAD) overlay_menu_close();
     /* the game as it was, kept to go back to: a load of the auto slot itself keeps that one */
     if (g_settings.save_state_backup && slot) {
         char back[sizeof path], bwhy[256];
@@ -1631,8 +1633,6 @@ void state_poll(void) {
     state_unattended();
     if (op) {
         if (slot < 0) slot = g_slot;
-        /* a load goes back to the game: the menu that asked for it closes first, on this thread */
-        if (op == STATE_LOAD) overlay_menu_close();
         ask_do(op, slot);
         __atomic_store_n(&g_slots_stale, 1, __ATOMIC_RELEASE);
     }

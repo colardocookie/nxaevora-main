@@ -467,7 +467,7 @@ void keyboard_map_set(const IniOpt* o, const char* v) {
 /* ---- what the engine menu's settings pages change (backend.h). The menu runs on the renderer's thread. A change
    waits here under ui_lock, and the main thread applies it in video_poll, where the input code that reads the settings
    runs ---- */
-enum { CHANGES_MAX = 16, CHANGE_KEY_MAX = 64, CHANGE_VALUE_MAX = 64 };
+enum { CHANGES_MAX = 16, CHANGE_KEY_MAX = 64, CHANGE_VALUE_MAX = 1024 }; /* the engine menu's text field limit */
 typedef struct {
     char key[CHANGE_KEY_MAX];
     char value[CHANGE_VALUE_MAX];
