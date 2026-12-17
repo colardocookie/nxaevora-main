@@ -2,11 +2,10 @@
 // Copyright 2026 the NXAevora contributors
 // The engine menu's settings pages' pure rules (src/nx/gpu/vk/menu_settings.cpp):
 // the widget of a row, the rows that an anti-aliasing and upscaler value hide,
-// the two groups of the Performance page, and the number that a number field
-// commits. Every expected value comes from the decisions: presets before the
-// Off|On switch before the other words before the slider before the number
-// field, 64 slider steps and not 65, the five main keys in their order and the
-// other rows in model order, and a whole number in range alone.
+// the two groups of the Performance page. Every expected value comes from the
+// decisions: presets before the Off|On switch before the other words before the
+// slider before the number field, 64 slider steps and not 65, the five main
+// keys in their order and the other rows in model order.
 
 #include <cmath>
 #include <cstdio>
@@ -45,17 +44,6 @@ ImguiSettingRow Row(int type, double lo, double hi, int step, int has_words, int
 
 void CheckWidget(const ImguiSettingRow& row, int expected, const char* what) {
     Check(menu_settings_widget(&row) == expected, what);
-}
-
-void CheckNumber(const char* text, int lo, int hi, bool ok, int expected, const char* what) {
-    int value = -12345;
-    const int result = menu_parse_number(text, lo, hi, &value);
-    Check((result != 0) == ok, what);
-    if (ok) Check(value == expected, what);
-}
-
-void CheckDisabled(int index, const int* disabled, int count, bool expected, const char* what) {
-    Check((menu_combo_item_disabled(index, disabled, count) != 0) == expected, what);
 }
 
 void CheckChoice(const char* key, int value, const menu::MenuChoiceFacts& facts, bool expected,
@@ -186,28 +174,6 @@ int main() {
         CheckRowDisabled("dlss_preset", facts, false, "a dlss_preset row with the DLSS library is not disabled");
         CheckRowDisabled("fps_limit", facts, false, "a key with no row rule is not disabled");
         CheckRowDisabled(nullptr, facts, false, "a NULL key is not a disabled row");
-    }
-
-    // Decision 7: a whole number in lo to hi, and an int overflow is a failure.
-    CheckNumber("0", 0, 1000, true, 0, "0");
-    CheckNumber("10", 10, 1000, true, 10, "lo");
-    CheckNumber("1000", 10, 1000, true, 1000, "hi");
-    CheckNumber("9", 10, 1000, false, 0, "lo - 1");
-    CheckNumber("1001", 10, 1000, false, 0, "hi + 1");
-    CheckNumber("", 10, 1000, false, 0, "an empty text");
-    CheckNumber("12a", 10, 1000, false, 0, "a letter");
-    CheckNumber("-5", 0, 1000, false, 0, "a negative number");
-    CheckNumber("99999999999", 0, 1000, false, 0, "an int overflow");
-
-    // A combo's disabled list: an index in it is disabled, and no list disables none.
-    {
-        const int disabled[2] = {1, 4};
-        CheckDisabled(1, disabled, 2, true, "an item in the disabled list");
-        CheckDisabled(4, disabled, 2, true, "the last item in the disabled list");
-        CheckDisabled(0, disabled, 2, false, "an item not in the disabled list");
-        CheckDisabled(2, disabled, 2, false, "a missing item of the disabled list");
-        CheckDisabled(1, nullptr, 0, false, "no disabled list");
-        CheckDisabled(1, disabled, 0, false, "an empty disabled list");
     }
 
     // Card 2 of the change: rows in sequence with the same group title, a row with no group, and hidden rows.

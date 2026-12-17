@@ -2,7 +2,7 @@
 // Copyright 2026 the NXAevora contributors
 // The engine menu's settings pages read these rules (menu_settings.h). A row of
 // the settings model picks its widget from the model alone, so the pages show
-// every row the model has, and the number field parses on its own.
+// every row the model has.
 
 #include "nx/gpu/vk/menu_settings.h"
 // arceus_graphics.h holds C functions and has no extern "C" guard: a C++ unit needs the block.
@@ -10,7 +10,6 @@ extern "C" {
 #include "nx/runtime/arceus_graphics.h"
 }
 
-#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -103,34 +102,6 @@ extern "C" int menu_settings_cards(const ImguiSettingRow* rows, const int* shown
         have_card = true;
     }
     return cards;
-}
-
-extern "C" int menu_combo_item_disabled(int index, const int* disabled, int disabled_count) {
-    if (disabled == nullptr || disabled_count <= 0) return 0;
-    for (int i = 0; i < disabled_count; ++i)
-        if (disabled[i] == index) return 1;
-    return 0;
-}
-
-extern "C" int menu_parse_number(const char* text, int lo, int hi, int* out) {
-    if (text == nullptr || out == nullptr || lo > hi) return 0;
-    int at = 0;
-    bool negative = false;
-    if (text[0] == '-') {
-        negative = true;
-        at = 1;
-    }
-    if (text[at] == '\0') return 0;
-    long long value = 0;
-    for (; text[at] != '\0'; ++at) {
-        if (text[at] < '0' || text[at] > '9') return 0;
-        value = value * 10 + (text[at] - '0');
-        if (value > static_cast<long long>(INT_MAX) + 1) return 0;
-    }
-    if (negative) value = -value;
-    if (value < static_cast<long long>(lo) || value > static_cast<long long>(hi)) return 0;
-    *out = static_cast<int>(value);
-    return 1;
 }
 
 namespace menu {

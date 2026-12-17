@@ -284,7 +284,7 @@ The Performance page shows its rows in the groups of their settings, in the orde
 
 A number field edits as follows:
 
-- A click, Enter or A on a gamepad starts an edit. The field then holds the current value. Only digits go in, and Backspace removes the last digit.
+- A click, Enter or A on a gamepad starts an edit. The field then holds the current value. The typed characters come from the text input. Digits go in at the end of the text. A minus sign goes in only as the first character, and only when the lower limit of the row is below 0. Any other character is refused. Backspace removes the last character. The text holds at most 15 characters.
 - Enter, or a loss of focus, commits the edit. A whole number in the range of the row becomes the value. Any other text keeps the old value, and the outline and the text turn to the error color until the next edit starts.
 - Esc or the B button of a gamepad cancels the edit. While an edit is open, these keys do not close the menu.
 - A page change ends an open edit the same way as a loss of focus.

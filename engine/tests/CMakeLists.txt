@@ -668,8 +668,7 @@ target_link_libraries(snx-test-imgui-settings PRIVATE scarletnx-common m)
 target_include_directories(snx-test-imgui-settings PRIVATE "${PROJECT_BINARY_DIR}/generated")
 add_test(NAME imgui_settings COMMAND snx-test-imgui-settings)
 
-# The engine menu's settings pages' pure rules: the widget of a row, the two groups of the Performance page, and the
-# number a field commits (src/nx/gpu/vk/menu_settings.cpp).
+# The engine menu's settings pages' pure rules: the widget of a row and the two groups of the Performance page.
 add_executable(snx-test-menu-settings menu_settings.cpp "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_settings.cpp")
 set_target_properties(snx-test-menu-settings PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_include_directories(snx-test-menu-settings PRIVATE "${PROJECT_SOURCE_DIR}/src")
