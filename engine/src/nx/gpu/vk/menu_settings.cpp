@@ -15,6 +15,10 @@ extern "C" {
 #include <cstddef>
 #include <cstring>
 
+// The facts list every upscaler value (ARCEUS_UPSCALER_OFF to ARCEUS_UPSCALER_SPATIAL).
+static_assert(ARCEUS_UPSCALER_SPATIAL + 1 == menu::kMenuUpscalerValueCount,
+              "the upscaler facts list every value");
+
 namespace {
 
 constexpr int kSliderMaxSteps = 64;
@@ -131,6 +135,21 @@ extern "C" int menu_parse_number(const char* text, int lo, int hi, int* out) {
 
 namespace menu {
 
+bool MenuChoiceDisabled(const char* key, int value, const MenuChoiceFacts& facts) {
+    if (key == nullptr) return false;
+    if (std::strcmp(key, "upscaler") == 0)
+        return value >= 0 && value < kMenuUpscalerValueCount && !facts.upscaler_library[value];
+    if (std::strcmp(key, "upscaling_quality") == 0)
+        return arceus_graphics_quality_usable(value, facts.render_resolution) == 0;
+    return false;
+}
+
+bool MenuRowDisabled(const char* key, const MenuChoiceFacts& facts) {
+    if (key == nullptr) return false;
+    if (std::strcmp(key, "dlss_preset") == 0) return !facts.upscaler_library[ARCEUS_UPSCALER_DLSS];
+    return false;
+}
+
 bool MenuRowKindOfSetting(const ImguiSettingRow* row, MenuRowKind* kind) {
     if (row == nullptr || kind == nullptr) return false;
     switch (menu_settings_widget(row)) {
@@ -147,14 +166,21 @@ bool MenuRowKindOfSetting(const ImguiSettingRow* row, MenuRowKind* kind) {
 }
 
 int MenuModelRows(const ImguiSettingRow* rows, const int* shown, const int* custom, int count,
-                  MenuModelRow* out, int max) {
+                  MenuModelRow* out, int max, MenuModelDrops* drops) {
+    if (drops != nullptr) drops->count = 0;
     if (rows == nullptr || shown == nullptr || out == nullptr || count <= 0 || max <= 0) return 0;
     int written = 0;
     const char* group = nullptr;
     for (int i = 0; i < count && written < max; ++i) {
         if (!shown[i]) continue;
         MenuRowKind kind = MenuRowKind::kValue;
-        if (!MenuRowKindOfSetting(&rows[i], &kind)) continue;
+        if (!MenuRowKindOfSetting(&rows[i], &kind)) {
+            if (drops != nullptr) {
+                if (drops->keys != nullptr && drops->count < drops->max) drops->keys[drops->count] = rows[i].key;
+                ++drops->count;
+            }
+            continue;
+        }
         const char* title = rows[i].group;
         if (title != nullptr) {
             if (group == nullptr || std::strcmp(title, group) != 0) {

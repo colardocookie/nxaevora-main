@@ -56,6 +56,25 @@ namespace menu {
 /* The row kind of a settings row, from its widget; false for an unsupported or NULL row. */
 bool MenuRowKindOfSetting(const ImguiSettingRow* row, MenuRowKind* kind);
 
+/* The upscaler values (ARCEUS_UPSCALER_*): Off, DLSS, FSR, XeSS and Spatial. */
+inline constexpr int kMenuUpscalerValueCount = 5;
+
+/* The facts that a choice disabled rule reads, filled by the caller from the runtime: for each upscaler value,
+   1 when its library is beside the program, and the render_resolution row value. */
+struct MenuChoiceFacts {
+    bool upscaler_library[kMenuUpscalerValueCount] = {};
+    int render_resolution = 1;
+};
+
+/* The disabled state of choice value of the row with key key: an upscaler choice whose library is not beside
+   the program, or an upscaling quality choice not usable at render_resolution. A key with no choice rule or a
+   NULL key is not disabled. */
+bool MenuChoiceDisabled(const char* key, int value, const MenuChoiceFacts& facts);
+
+/* The disabled state of the whole row with key key: a dlss_preset row whose DLSS library is not beside the
+   program. A key with no row rule or a NULL key is not disabled. */
+bool MenuRowDisabled(const char* key, const MenuChoiceFacts& facts);
+
 /* One entry of the models' row order: a row of the model, or its custom row after it. */
 struct MenuModelRow {
     int index;
@@ -63,10 +82,19 @@ struct MenuModelRow {
     const char* group;
 };
 
+/* The keys of the shown rows that MenuModelRows dropped because no widget draws them. keys is the caller's
+   array of at least max entries; count is the count of dropped rows, even above max. */
+struct MenuModelDrops {
+    const char** keys = nullptr;
+    int max = 0;
+    int count = 0;
+};
+
 /* The shown and supported rows in their order, each followed by its custom entry when its custom flag
-   is set; group is set only on the first entry of a group. Returns the written count (at most max). */
+   is set; group is set only on the first entry of a group. Returns the written count (at most max). A shown
+   row with no widget is not in the rows and its key goes to drops when drops is not NULL. */
 int MenuModelRows(const ImguiSettingRow* rows, const int* shown, const int* custom, int count,
-                  MenuModelRow* out, int max);
+                  MenuModelRow* out, int max, MenuModelDrops* drops = nullptr);
 
 /* The note line of a supporting pane for a row: locked, then blocked, then restart, then startup, else at once. A NULL row
    is blocked only when blocked is set. */
