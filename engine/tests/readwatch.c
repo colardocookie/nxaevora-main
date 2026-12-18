@@ -596,6 +596,444 @@ int main(void) {
         check(g_arm_calls == arms0 + 1 && fake_has(0x3B0), "T28: the runtime end guards the page once");
     }
 
+    /* T29 (T-a): HOST, STEP and POOL each add only their own count; blind is their sum */
+    {
+        case_start();
+        ReadWatchSpan s = {0x400000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        const int span = readwatch_host_begin(0x400800ull, 1, 0, "blind-host");
+        ReadWatchCounts c = get_counts();
+        check(c.blind_host == 1 && c.blind_step == 0 && c.blind_pool == 0 && c.blind == 1,
+              "T29: a host blind event adds only blind_host");
+        readwatch_host_end(span);
+    }
+    {
+        case_start();
+        ReadWatchSpan s = {0x410000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        for (unsigned i = 0; i < READWATCH_STEPS_PER_PAGE; i++) {
+            fake_fault(0x410);
+            check(readwatch_fault(0x410800ull, 0, 0, 0x51000000ull) == RW_FAULT_STEP,
+                  "T29: a page under its step limit asks for a step");
+            check(readwatch_step() == 1 && fake_has(0x410), "T29: the step arms the page");
+        }
+        fake_fault(0x410);
+        check(readwatch_fault(0x410800ull, 0, 0, 0x51000000ull) == RW_FAULT_DONE,
+              "T29: past the page step limit returns done");
+        ReadWatchCounts c = get_counts();
+        check(c.blind_step == 1 && c.blind_host == 0 && c.blind_pool == 0 && c.blind == 1,
+              "T29: a page step limit adds only blind_step");
+    }
+    {
+        case_start();
+        for (unsigned i = 0; i < READWATCH_STEP_PAGES; i++) {
+            const uint64_t page = 0x420u + i;
+            ReadWatchSpan s = {page << 12, 0x100ull};
+            readwatch_hold(&s, 1);
+            fake_fault(page);
+            check(readwatch_fault((page << 12) | 0x800ull, 0, 0, 0x52000000ull + i) == RW_FAULT_STEP,
+                  "T29: a pending page asks for a step");
+        }
+        const uint64_t page = 0x420u + READWATCH_STEP_PAGES;
+        ReadWatchSpan s = {page << 12, 0x100ull};
+        readwatch_hold(&s, 1);
+        fake_fault(page);
+        check(readwatch_fault((page << 12) | 0x800ull, 0, 0, 0x53000000ull) == RW_FAULT_DONE,
+              "T29: the 17th pending page returns done");
+        ReadWatchCounts c = get_counts();
+        check(c.blind_pool == 1 && c.blind_host == 0 && c.blind_step == 0 && c.blind == 1,
+              "T29: a full pending pool adds only blind_pool");
+    }
+
+    /* T30 (T-b): blind sites keep cause, write, rip or name, first address and count */
+    {
+        case_start();
+        ReadWatchSpan s = {0x440000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        const char* const name = "host-blind";
+        int tok = readwatch_host_begin(0x440800ull, 1, 0, name);
+        readwatch_host_end(tok);
+        tok = readwatch_host_begin(0x440900ull, 1, 0, name);
+        readwatch_host_end(tok);
+        tok = readwatch_host_begin(0x440800ull, 1, 0, "host-other");
+        readwatch_host_end(tok);
+        ReadWatchBlindSite info[READWATCH_BLIND_SITES];
+        const unsigned n = readwatch_blind_sites(info, READWATCH_BLIND_SITES);
+        check(n == 2, "T30: two host call names give two entries");
+        check(info[0].cause == READWATCH_BLIND_HOST && info[0].is_write == 0 && info[0].rip == 0 &&
+                  info[0].site && strcmp(info[0].site, name) == 0 && info[0].first_addr == 0x440800ull &&
+                  info[0].count == 2,
+              "T30: the host site holds the name, address and count two");
+        check(info[1].cause == READWATCH_BLIND_HOST && info[1].site &&
+                  strcmp(info[1].site, "host-other") == 0 && info[1].count == 1,
+              "T30: another host call name gives another entry");
+    }
+    {
+        case_start();
+        ReadWatchSpan s = {0x450000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        for (unsigned i = 0; i < READWATCH_STEPS_PER_PAGE; i++) {
+            fake_fault(0x450);
+            check(readwatch_fault(0x450800ull, 0, 0, 0x61000000ull) == RW_FAULT_STEP,
+                  "T30: a page under its step limit asks for a step");
+            check(readwatch_step() == 1 && fake_has(0x450), "T30: the step arms the page");
+        }
+        fake_fault(0x450);
+        check(readwatch_fault(0x450800ull, 1, 0, 0x62000000ull) == RW_FAULT_DONE, "T30: step blind event one");
+        check(readwatch_fault(0x450900ull, 1, 0, 0x62000000ull) == RW_FAULT_DONE, "T30: step blind event two");
+        ReadWatchBlindSite info[READWATCH_BLIND_SITES];
+        const unsigned n = readwatch_blind_sites(info, READWATCH_BLIND_SITES);
+        check(n == 1 && info[0].cause == READWATCH_BLIND_STEP && info[0].is_write == 1 &&
+                  info[0].rip == 0x62000000ull && info[0].site == NULL && info[0].first_addr == 0x450800ull &&
+                  info[0].count == 2,
+              "T30: a step blind site joins both events of the same key");
+    }
+    {
+        case_start();
+        for (unsigned i = 0; i < READWATCH_STEP_PAGES; i++) {
+            const uint64_t page = 0x460u + i;
+            ReadWatchSpan s = {page << 12, 0x100ull};
+            readwatch_hold(&s, 1);
+            fake_fault(page);
+            check(readwatch_fault((page << 12) | 0x800ull, 0, 0, 0x63000000ull + i) == RW_FAULT_STEP,
+                  "T30: a pending page asks for a step");
+        }
+        const uint64_t page = 0x460u + READWATCH_STEP_PAGES;
+        ReadWatchSpan s = {page << 12, 0x100ull};
+        readwatch_hold(&s, 1);
+        fake_fault(page);
+        const uint64_t addr = (page << 12) | 0x800ull;
+        const uint64_t next_addr = (page << 12) | 0x900ull;
+        check(readwatch_fault(addr, 0, 0, 0x64000000ull) == RW_FAULT_DONE, "T30: pool blind event one");
+        check(readwatch_fault(next_addr, 0, 0, 0x64000000ull) == RW_FAULT_DONE, "T30: pool blind event two");
+        ReadWatchBlindSite info[READWATCH_BLIND_SITES];
+        const unsigned n = readwatch_blind_sites(info, READWATCH_BLIND_SITES);
+        check(n == 1 && info[0].cause == READWATCH_BLIND_POOL && info[0].is_write == 0 &&
+                  info[0].rip == 0x64000000ull && info[0].site == NULL && info[0].first_addr == addr &&
+                  info[0].count == 2,
+              "T30: a pool blind site joins both events of the same key");
+    }
+    {
+        case_start();
+        ReadWatchSpan s = {0x470000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        fake_fault(0x470);
+        check(readwatch_fault(0x470800ull, 1, 1, 0x65000000ull) == RW_FAULT_DONE, "T30: runtime blind event one");
+        check(readwatch_fault(0x470900ull, 1, 1, 0x65000000ull) == RW_FAULT_DONE, "T30: runtime blind event two");
+        check(readwatch_fault(0x470800ull, 1, 1, 0x65000010ull) == RW_FAULT_DONE,
+              "T30: a runtime blind event with another rip");
+        ReadWatchBlindSite info[READWATCH_BLIND_SITES];
+        const unsigned n = readwatch_blind_sites(info, READWATCH_BLIND_SITES);
+        check(n == 2, "T30: a different rip gives a second blind entry");
+        check(info[0].cause == READWATCH_BLIND_RT && info[0].is_write == 1 && info[0].rip == 0x65000000ull &&
+                  info[0].site == NULL && info[0].first_addr == 0x470800ull && info[0].count == 2,
+              "T30: a runtime blind site joins both events of the same key");
+        check(info[1].cause == READWATCH_BLIND_RT && info[1].rip == 0x65000010ull && info[1].count == 1,
+              "T30: the second runtime rip has its own blind entry");
+    }
+
+    /* T31 (T-c): a runtime fault in a range gives an rt site and an RT blind site; outside gives RT only */
+    {
+        case_start();
+        ReadWatchSpan s = {0x480000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        fake_fault(0x480);
+        check(readwatch_fault(0x480010ull, 0, 1, 0x71000000ull) == RW_FAULT_DONE,
+              "T31: an inside runtime fault is handled");
+        ReadWatchSiteInfo sites[READWATCH_SITES];
+        ReadWatchBlindSite blinds[READWATCH_BLIND_SITES];
+        const unsigned ns = readwatch_sites(sites, READWATCH_SITES);
+        const unsigned nb = readwatch_blind_sites(blinds, READWATCH_BLIND_SITES);
+        check(ns == 1 && sites[0].runtime == 1 && sites[0].rip == 0x71000000ull && sites[0].count == 1,
+              "T31: an inside runtime fault keeps its rt site");
+        check(nb == 1 && blinds[0].cause == READWATCH_BLIND_RT && blinds[0].rip == 0x71000000ull &&
+                  blinds[0].count == 1,
+              "T31: an inside runtime fault gets its RT blind site");
+    }
+    {
+        case_start();
+        ReadWatchSpan s = {0x490000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        fake_fault(0x490);
+        check(readwatch_fault(0x490800ull, 0, 1, 0x71000010ull) == RW_FAULT_DONE,
+              "T31: an outside runtime fault is handled");
+        ReadWatchSiteInfo sites[READWATCH_SITES];
+        ReadWatchBlindSite blinds[READWATCH_BLIND_SITES];
+        check(readwatch_sites(sites, READWATCH_SITES) == 0, "T31: an outside runtime fault gives no rt site");
+        const unsigned nb = readwatch_blind_sites(blinds, READWATCH_BLIND_SITES);
+        check(nb == 1 && blinds[0].cause == READWATCH_BLIND_RT && blinds[0].rip == 0x71000010ull,
+              "T31: an outside runtime fault gives the RT blind site");
+        const ReadWatchCounts c = get_counts();
+        check(c.blind_rt == 1 && c.blind == 0, "T31: the RT blind event is blind_rt, not blind");
+    }
+
+    /* T32 (T-d): 64 blind sites fill the table; the 65th counts blind_sites_lost; a held read keeps its site */
+    {
+        case_start();
+        ReadWatchSpan s = {0x4A0000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        for (unsigned i = 0; i < READWATCH_STEPS_PER_PAGE; i++) {
+            fake_fault(0x4A0);
+            check(readwatch_fault(0x4A0800ull, 0, 0, 0x72000000ull) == RW_FAULT_STEP,
+                  "T32: a page under its step limit asks for a step");
+            check(readwatch_step() == 1 && fake_has(0x4A0), "T32: the step arms the page");
+        }
+        fake_fault(0x4A0);
+        for (unsigned i = 0; i < READWATCH_BLIND_SITES; i++)
+            check(readwatch_fault(0x4A0800ull, 0, 0, 0x73000000ull + (uint64_t)i * 0x10ull) == RW_FAULT_DONE,
+                  "T32: a blind site event is handled");
+        ReadWatchCounts c = get_counts();
+        check(c.blind_step == READWATCH_BLIND_SITES && c.blind_sites_lost == 0 && c.sites_lost == 0,
+              "T32: 64 blind sites fill the table with no loss");
+        ReadWatchBlindSite blinds[READWATCH_BLIND_SITES];
+        check(readwatch_blind_sites(blinds, READWATCH_BLIND_SITES) == READWATCH_BLIND_SITES,
+              "T32: 64 blind entries are in the table");
+        check(readwatch_fault(0x4A0800ull, 0, 0, 0x74000000ull) == RW_FAULT_DONE,
+              "T32: the 65th blind event is handled");
+        c = get_counts();
+        check(c.blind_sites_lost == 1 && c.sites_lost == 0 && c.sites == 0,
+              "T32: the 65th blind site counts blind_sites_lost only");
+        readwatch_hold(&s, 1);
+        fake_fault(0x4A0);
+        check(readwatch_fault(0x4A0010ull, 0, 0, 0x75000000ull) == RW_FAULT_DONE,
+              "T32: a held read after the full blind table is handled");
+        ReadWatchSiteInfo sites[READWATCH_SITES];
+        c = get_counts();
+        check(c.sites == 1 && c.sites_lost == 0 && readwatch_sites(sites, READWATCH_SITES) == 1 &&
+                  sites[0].rip == 0x75000000ull,
+              "T32: a held read still gets its site");
+    }
+
+    /* T33 (T-e): level 2 has no page step limit; more than 256 shared faults step with blind 0 */
+    {
+        readwatch_start(2);
+        check(g_readwatch_on == 2, "T33: level 2 sets the level");
+        case_start();
+        ReadWatchSpan s = {0x4B0000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        for (unsigned i = 0; i < 3u * 256u; i++) {
+            fake_fault(0x4B0);
+            check(readwatch_fault(0x4B0800ull, 0, 0, 0x76000000ull) == RW_FAULT_STEP,
+                  "T33: level 2 steps past 256 shared faults");
+            check(readwatch_step() == 1 && fake_has(0x4B0), "T33: level 2 arms the page after each step");
+        }
+        ReadWatchCounts c = get_counts();
+        check(c.shared == 3u * 256u && c.blind == 0 && c.blind_step == 0 && c.blind_pool == 0,
+              "T33: level 2 stays under no page step limit with blind 0");
+        readwatch_start(3);
+        check(g_readwatch_on == 1, "T33: a nonzero level other than 2 sets level 1");
+        readwatch_start(1);
+        check(g_readwatch_on == 1, "T33: level 1 is set again");
+    }
+
+    /* T34 (T-f): the line has the new fields with their values; the snapshot clears the new counts and table */
+    {
+        case_start();
+        ReadWatchSpan s_step = {0x4C0000ull, 0x100ull};
+        readwatch_hold(&s_step, 1);
+        for (unsigned i = 0; i < READWATCH_STEPS_PER_PAGE; i++) {
+            fake_fault(0x4C0);
+            check(readwatch_fault(0x4C0800ull, 0, 0, 0x77000000ull) == RW_FAULT_STEP,
+                  "T34: a page under its step limit asks for a step");
+            check(readwatch_step() == 1 && fake_has(0x4C0), "T34: the step arms the page");
+        }
+        fake_fault(0x4C0);
+        check(readwatch_fault(0x4C0800ull, 0, 0, 0x77000000ull) == RW_FAULT_DONE, "T34: the step blind event");
+        for (unsigned i = 0; i < READWATCH_STEP_PAGES; i++) {
+            const uint64_t page = 0x4D0u + i;
+            ReadWatchSpan s = {page << 12, 0x100ull};
+            readwatch_hold(&s, 1);
+            fake_fault(page);
+            check(readwatch_fault((page << 12) | 0x800ull, 0, 0, 0x78000000ull + i) == RW_FAULT_STEP,
+                  "T34: a pending page asks for a step");
+        }
+        const uint64_t pool_page = 0x4D0u + READWATCH_STEP_PAGES;
+        ReadWatchSpan s_pool = {pool_page << 12, 0x100ull};
+        readwatch_hold(&s_pool, 1);
+        fake_fault(pool_page);
+        check(readwatch_fault((pool_page << 12) | 0x800ull, 0, 0, 0x79000000ull) == RW_FAULT_DONE,
+              "T34: the pool blind event");
+        ReadWatchSpan s_host = {0x4F0000ull, 0x100ull};
+        readwatch_hold(&s_host, 1);
+        const int host = readwatch_host_begin(0x4F0800ull, 1, 0, "blind-line");
+        readwatch_host_end(host);
+        ReadWatchCounts c = get_counts();
+        check(c.blind_host == 1 && c.blind_step == 1 && c.blind_pool == 1 && c.blind == 3 &&
+                  c.blind_sites_lost == 0,
+              "T34: the new counts have their values before the line");
+        char line[READWATCH_LINE_SIZE];
+        const size_t len = readwatch_line(line, sizeof line);
+        check(len > 0 && len < sizeof line && len == strlen(line), "T34: the perf-read line fits the buffer");
+        check(strstr(line, " blind=3 blind_rt=0 ") != NULL, "T34: the line keeps blind as the sum");
+        check(strstr(line, " blind_host=1 blind_step=1 blind_pool=1 blind_sites_lost=0") != NULL,
+              "T34: the line ends with the new fields and their values");
+        c = get_counts();
+        check(c.blind_host == 0 && c.blind_step == 0 && c.blind_pool == 0 && c.blind == 0 &&
+                  c.blind_sites_lost == 0,
+              "T34: the snapshot clears the new counts");
+        ReadWatchBlindSite blinds[READWATCH_BLIND_SITES];
+        check(readwatch_blind_sites(blinds, READWATCH_BLIND_SITES) == 0,
+              "T34: the snapshot clears the blind site table");
+    }
+
+    /* T35 (R-d): both limits give STEP, a level 2 pool gives POOL, and a host site without a name is "?" */
+    {
+        case_start();
+        ReadWatchSpan s = {0x500000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        for (unsigned i = 0; i < READWATCH_STEPS_PER_PAGE; i++) {
+            fake_fault(0x500);
+            check(readwatch_fault(0x500800ull, 0, 0, 0x80000000ull) == RW_FAULT_STEP,
+                  "T35: the page reaches its step limit");
+            check(readwatch_step() == 1 && fake_has(0x500), "T35: the page arms after each step");
+        }
+        for (unsigned i = 0; i < READWATCH_STEP_PAGES; i++) {
+            const uint64_t page = 0x510u + i;
+            ReadWatchSpan p = {page << 12, 0x100ull};
+            readwatch_hold(&p, 1);
+            fake_fault(page);
+            check(readwatch_fault((page << 12) | 0x800ull, 0, 0, 0x81000000ull + i) == RW_FAULT_STEP,
+                  "T35: the pool fills with pending steps");
+        }
+        fake_fault(0x500);
+        check(readwatch_fault(0x500800ull, 0, 0, 0x82000000ull) == RW_FAULT_DONE,
+              "T35: the page with both limits reached is handled");
+        ReadWatchCounts c = get_counts();
+        check(c.blind_step == 1 && c.blind_pool == 0, "T35: both limits reached together give STEP");
+    }
+    {
+        readwatch_start(2);
+        check(g_readwatch_on == 2, "T35: level 2 is set");
+        for (unsigned i = 0; i < READWATCH_STEP_PAGES; i++) {
+            const uint64_t page = 0x550u + i;
+            ReadWatchSpan p = {page << 12, 0x100ull};
+            readwatch_hold(&p, 1);
+            fake_fault(page);
+            check(readwatch_fault((page << 12) | 0x800ull, 0, 0, 0x83000000ull + i) == RW_FAULT_STEP,
+                  "T35: level 2 steps and fills the pool");
+        }
+        const uint64_t page = 0x550u + READWATCH_STEP_PAGES;
+        ReadWatchSpan p = {page << 12, 0x100ull};
+        readwatch_hold(&p, 1);
+        fake_fault(page);
+        check(readwatch_fault((page << 12) | 0x800ull, 0, 0, 0x84000000ull) == RW_FAULT_DONE,
+              "T35: level 2 with a full pool is handled");
+        ReadWatchCounts c = get_counts();
+        check(c.blind_pool == 1 && c.blind_step == 0, "T35: a full pool at level 2 gives POOL");
+        readwatch_start(1);
+    }
+    {
+        case_start();
+        ReadWatchSpan s = {0x580000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        const int tok = readwatch_host_begin(0x580800ull, 1, 0, NULL);
+        readwatch_host_end(tok);
+        ReadWatchBlindSite info[READWATCH_BLIND_SITES];
+        const unsigned n = readwatch_blind_sites(info, READWATCH_BLIND_SITES);
+        check(n == 1 && info[0].cause == READWATCH_BLIND_HOST && info[0].site &&
+                  strcmp(info[0].site, "?") == 0,
+              "T35: a host site with a NULL name is named ?");
+    }
+
+    /* T36: raw copy events and the landing rule of paused pages */
+    {
+        case_start();
+        capture_reset();
+        ReadWatchSpan s = {0x600000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        readwatch_copy_begin(0x600010ull, 0x20ull, 0, "gmem-read");
+        ReadWatchCounts c = get_counts();
+        check(c.os_r == 1 && c.os_w == 0, "T36: a copy read over held bytes counts os_r = 1 and os_w = 0");
+        check(c.blind == 0 && c.blind_rt == 0 && c.blind_host == 0 && c.blind_step == 0 &&
+                  c.blind_pool == 0 && c.blind_sites_lost == 0,
+              "T36: a copy read over held bytes counts no blind event");
+        check(!fake_has(0x600), "T36: the copy read opens the page");
+        readwatch_runtime_end(0x600010ull, 0x20ull);
+        check(fake_has(0x600), "T36: the page is armed after the copy read end");
+        readwatch_print();
+        check(strstr(g_capture, "class=os r state=- count=1 at=gmem-read guest=0x600010") != NULL,
+              "T36: the copy read records one site with its name");
+    }
+    {
+        case_start();
+        capture_reset();
+        ReadWatchSpan s = {0x610000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        readwatch_copy_begin(0x610010ull, 0x20ull, 1, "gmem-write");
+        ReadWatchCounts c = get_counts();
+        check(c.os_w == 1 && c.os_r == 0, "T36: a copy write over held bytes counts os_w = 1 and os_r = 0");
+        check(c.blind == 0 && c.blind_rt == 0 && c.blind_host == 0 && c.blind_step == 0 &&
+                  c.blind_pool == 0 && c.blind_sites_lost == 0,
+              "T36: a copy write over held bytes counts no blind event");
+        check(!fake_has(0x610), "T36: the copy write opens the page");
+        readwatch_runtime_end(0x610010ull, 0x20ull);
+        check(fake_has(0x610), "T36: the page is armed after the copy write end");
+        readwatch_print();
+        check(strstr(g_capture, "class=os w state=- count=1 at=gmem-write guest=0x610010") != NULL,
+              "T36: the copy write records one site with its name");
+    }
+    {
+        case_start();
+        ReadWatchSpan a = {0x620000ull, 0x100ull};
+        ReadWatchSpan b = {0x621800ull, 0x100ull};
+        readwatch_hold(&a, 1);
+        readwatch_hold(&b, 1);
+        readwatch_copy_begin(0x620000ull, 0x2000ull, 0, "gmem-two");
+        ReadWatchCounts c = get_counts();
+        check(c.os_r == 1 && c.os_w == 0, "T36: a copy over two held pages counts one event");
+        check(!fake_has(0x620) && !fake_has(0x621), "T36: both pages are open during the copy");
+        readwatch_runtime_end(0x620000ull, 0x2000ull);
+        check(fake_has(0x620) && fake_has(0x621), "T36: both pages are armed after the copy end");
+    }
+    {
+        case_start();
+        ReadWatchSpan s = {0x630000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        for (int w = 0; w < 2; w++) {
+            readwatch_copy_begin(0x630800ull, 0x20ull, w, w ? "gmem-beside-write" : "gmem-beside-read");
+            ReadWatchCounts c = get_counts();
+            check(c.os_r == 0 && c.os_w == 0 && c.blind == 0 && c.blind_rt == 0 && c.blind_host == 0 &&
+                      c.blind_step == 0 && c.blind_pool == 0 && c.blind_sites_lost == 0,
+                  "T36: a copy beside held bytes counts nothing");
+            ReadWatchBlindSite blinds[READWATCH_BLIND_SITES];
+            check(readwatch_blind_sites(blinds, READWATCH_BLIND_SITES) == 0,
+                  "T36: a copy beside held bytes records no blind site");
+            check(!fake_has(0x630) && c.armed == 0, "T36: the page is not armed during the copy beside");
+            readwatch_runtime_end(0x630800ull, 0x20ull);
+            check(fake_has(0x630) && get_counts().armed == 1, "T36: the page is armed after the copy beside end");
+        }
+    }
+    {
+        case_start();
+        ReadWatchSpan s = {0x640000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        readwatch_runtime_begin(s.addr, s.size);
+        check(!fake_has(0x640), "T36: the outer runtime begin opens the page");
+        readwatch_copy_begin(0x640010ull, 0x20ull, 0, "gmem-in-runtime");
+        ReadWatchCounts c = get_counts();
+        check(c.os_r == 0 && c.os_w == 0 && c.blind == 0 && c.blind_rt == 0 && c.blind_host == 0 &&
+                  c.blind_step == 0 && c.blind_pool == 0 && c.blind_sites_lost == 0,
+              "T36: a copy over held bytes in a landing counts nothing");
+        check(!fake_has(0x640), "T36: the page stays open during the copy in a landing");
+        readwatch_runtime_end(0x640010ull, 0x20ull);
+        check(!fake_has(0x640) && get_counts().armed == 0, "T36: the page stays open after the inner end");
+        readwatch_runtime_end(s.addr, s.size);
+        check(fake_has(0x640) && get_counts().armed == 1, "T36: the page is armed only after the outer end");
+    }
+    {
+        case_start();
+        ReadWatchSpan s = {0x650000ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        g_readwatch_on = 0;
+        const unsigned arms0 = g_arm_calls;
+        readwatch_copy_begin(0x650010ull, 0x20ull, 0, "gmem-off");
+        ReadWatchCounts c = get_counts();
+        check(c.os_r == 0 && c.os_w == 0, "T36: with the probe off a copy counts nothing");
+        check(fake_has(0x650) && c.armed == 1 && c.pages == 1 && g_arm_calls == arms0,
+              "T36: with the probe off a copy changes no page");
+        g_readwatch_on = 1;
+    }
+
     if (failures) return 1;
     printf("readwatch: holds, stale, steps, blind, landings, unmaps, spans, sites and the full table\n");
     return 0;

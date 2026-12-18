@@ -7125,6 +7125,7 @@ static void frame_run(void* arg) {
     frame_line(job, &stats, shown, fences, list_count, frame_number, dispatches, dispatch_refusals);
     if (perf_start && !flush) perf_line();
     if (!flush) readwatch_present();
+    if (!flush) vk_buf_land_times_present();
     if (g_frame_log && !flush) frame_log_flush();
     free(job->init_words);
     free(job);

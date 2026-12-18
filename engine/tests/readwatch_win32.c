@@ -105,6 +105,23 @@ static DWORD WINAPI runtime_reader(LPVOID arg) {
     memcpy(job->dst, job->src, job->size);
     return 0;
 }
+static DWORD WINAPI runtime_writer(LPVOID arg) {
+    ReadJob* const job = (ReadJob*)arg;
+    g_readwatch_test_guest = 0;
+    memcpy(job->dst, job->src, job->size);
+    return 0;
+}
+static int in_main_image(uint64_t rip) {
+    HMODULE module = GetModuleHandleW(NULL);
+    if (!module) return 0;
+    const unsigned char* base = (const unsigned char*)(uintptr_t)module;
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return 0;
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    const uint64_t start = (uint64_t)(uintptr_t)base;
+    return rip >= start && rip < start + nt->OptionalHeader.SizeOfImage;
+}
 
 int main(void) {
     g_readwatch_test_guest = 1;
@@ -242,6 +259,34 @@ int main(void) {
         readwatch_unmap(NULL, 0);
     }
 
+    /* R-b: a runtime write fault through memcpy gives an RT blind site at a rip in this test program */
+    {
+        readwatch_reset();
+        unsigned char src[READWATCH_PAGE_SIZE];
+        for (size_t i = 0; i < sizeof src; i++) src[i] = (unsigned char)(i * 13u + 5u);
+        memset(base + 0x4000, 0, sizeof src);
+        ReadWatchSpan s = {0x4000ull, READWATCH_PAGE_SIZE};
+        readwatch_hold(&s, 1);
+        check(page_guarded(base + 0x4000), "R-b: the guest page is guarded");
+        ReadJob job = {src, base + 0x4000, sizeof src};
+        HANDLE th = CreateThread(NULL, 0, runtime_writer, &job, 0, NULL);
+        check(th != NULL, "R-b: the runtime writer starts");
+        if (th) {
+            const DWORD wait = WaitForSingleObject(th, 5000);
+            DWORD code = 1;
+            GetExitCodeThread(th, &code);
+            CloseHandle(th);
+            check(wait == WAIT_OBJECT_0 && code == 0, "R-b: the runtime writer completes");
+            check(memcmp(base + 0x4000, src, sizeof src) == 0, "R-b: memcpy gives the written bytes");
+        }
+        ReadWatchBlindSite blinds[READWATCH_BLIND_SITES];
+        const unsigned n = readwatch_blind_sites(blinds, READWATCH_BLIND_SITES);
+        check(n == 1 && blinds[0].cause == READWATCH_BLIND_RT && blinds[0].is_write == 1 &&
+                  blinds[0].site == NULL && blinds[0].count >= 1 && in_main_image(blinds[0].rip),
+              "R-b: a runtime write fault through memcpy gives an RT blind site in this test program");
+        readwatch_unmap(NULL, 0);
+    }
+
     /* W4: a shared access steps, re-guards the page and clears the trap flag */
     {
         readwatch_reset();
@@ -295,6 +340,46 @@ int main(void) {
         check(memcmp(base + 0x8000, buf, nbytes) == 0, "W: ReadFile fills the guest page");
         if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
         if (path[0]) DeleteFileA(path);
+        readwatch_unmap(NULL, 0);
+    }
+
+    /* W5 (T-g): level 2: 20 shared reads of one page step with no blind, then a read inside the watch counts r */
+    {
+        readwatch_start(2);
+        check(g_readwatch_on == 2, "W5: level 2 is on");
+        base[0xA100] = 0x24;
+        base[0xA800] = 0x42;
+        ReadWatchSpan s = {0xA100ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        check(page_guarded(base + 0xA000), "W5: the page is guarded");
+        for (unsigned i = 0; i < 20u; i++) {
+            const volatile unsigned char v = *(const volatile unsigned char*)(base + 0xA800);
+            check(v == 0x42, "W5: a shared read gives the correct value");
+        }
+        ReadWatchCounts c = get_counts();
+        check(c.shared == 20 && c.blind == 0 && c.blind_step == 0 && c.blind_pool == 0,
+              "W5: 20 shared reads at level 2 count no blind");
+        const volatile unsigned char in = *(const volatile unsigned char*)(base + 0xA100);
+        check(in == 0x24, "W5: the in-watch read gives the correct value");
+        c = get_counts();
+        check(c.r_held == 1 && c.blind == 0, "W5: the in-watch read counts r");
+        readwatch_unmap(NULL, 0);
+    }
+
+    /* R-a: a second start does not register the handler again; one shared read counts shared = 1 */
+    {
+        readwatch_start(1);
+        readwatch_start(2);
+        check(g_readwatch_on == 2, "R-a: the level is set after the second start");
+        check(readwatch_test_veh_adds() == 1, "R-a: the handler is registered one time");
+        base[0xB100] = 0x24;
+        base[0xB800] = 0x42;
+        ReadWatchSpan s = {0xB100ull, 0x100ull};
+        readwatch_hold(&s, 1);
+        const volatile unsigned char v = *(const volatile unsigned char*)(base + 0xB800);
+        check(v == 0x42, "R-a: the shared read gives the correct value");
+        const ReadWatchCounts c = get_counts();
+        check(c.shared == 1, "R-a: one shared read counts shared = 1");
         readwatch_unmap(NULL, 0);
     }
 

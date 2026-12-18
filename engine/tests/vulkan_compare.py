@@ -296,6 +296,7 @@ static u64 g_walk_seq;
 static int g_out_pages, g_held_pages;
 static unsigned finishes, land_through_calls;
 static int g_out_landing, g_gfx_any, g_gfx_held_any;
+static u64* g_xl_nested;
 /* wait events recorded by the stubs, for T19: kind 1 is vk_wait_submit, 2 is wait_finish */
 enum { WAIT_EV_SUBMIT = 1, WAIT_EV_FINISH = 2 };
 static u64 wait_events[16][2];
@@ -1003,6 +1004,9 @@ static void xfb_setup(void) {
     g_walk_lost = 0;
     g_held_walk_lost = 0;
     memset(&g_perf_xfb_hold, 0, sizeof g_perf_xfb_hold);
+    memset(&g_perf_xfb_land, 0, sizeof g_perf_xfb_land);
+    g_xl_nested = NULL;
+    g_xfb_land_times = 0;
     alloc_fails = 0;
     wait_submit_hook = NULL;
     wait_finish_hook = NULL;
@@ -2873,6 +2877,103 @@ static void check_u5fix_t10_2(void) {
     u5fix_t10_2_r = NULL;
     xfb_case_end();
 }
+/* T-j: with the switch on one recycled held landing adds one landing of kind recycle with its size and pages; an
+   ordinary landing adds nothing; with the switch off a held landing adds nothing */
+static void check_u7_t_j(void) {
+    const u32 size = 0x1234; /* two pages */
+    xfb_setup();
+    g_xfb_land_times = 1;
+    GfxOut* h = half_result(0x2000, size, 3);
+    h->held = 1, h->frame_id = 1;
+    memset(h->ptr, 0x11, h->size);
+    xfb_commit(h);
+    g_frame_id = 1 + VK_FRAMES;
+    vk_buf_xfb_land_old();
+    assert(g_perf_xfb_land.landings == 1 && g_perf_xfb_land.kind == XLK_RECYCLE);
+    assert(g_perf_xfb_land.bytes == size && g_perf_xfb_land.pages == 2);
+    assert(g_perf_xfb_land.ns == g_perf_xfb_land.total);
+    xfb_setup();
+    g_xfb_land_times = 1;
+    GfxOut* o = half_result(0x2000, 64, 3);
+    o->frame_id = 1;
+    memset(o->ptr, 0x22, o->size);
+    xfb_commit(o);
+    assert(vk_buf_frame_land_one(3) == 1);
+    assert(g_perf_xfb_land.landings == 0 && g_perf_xfb_land.ns == 0);
+    xfb_setup();
+    GfxOut* off = half_result(0x2000, 64, 3);
+    off->held = 1, off->frame_id = 1;
+    memset(off->ptr, 0x33, off->size);
+    xfb_commit(off);
+    g_frame_id = 1 + VK_FRAMES;
+    vk_buf_xfb_land_old();
+    assert(g_perf_xfb_land.landings == 0 && g_perf_xfb_land.ns == 0);
+    printf("vulkan_compare: T-j held land times count a recycled held landing only with the switch on\n");
+    xfb_clear_lists();
+    free_owned();
+}
+/* T-k: the land times keep kind need and order for their landings */
+static void check_u7_t_k(void) {
+    xfb_setup();
+    g_xfb_land_times = 1;
+    GfxOut* h = half_result(0x3000, 64, 3);
+    h->held = 1, h->frame_id = 1;
+    memset(h->ptr, 0x11, h->size);
+    xfb_commit(h);
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = h->addr, .len = h->size});
+    assert(g_perf_xfb_hold.v[XH_LANDED_NEED] == 1);
+    assert(g_perf_xfb_land.landings == 1 && g_perf_xfb_land.kind == XLK_NEED);
+    assert(g_perf_xfb_land.bytes == 64 && g_perf_xfb_land.pages == 1);
+    xfb_setup();
+    g_xfb_land_times = 1;
+    GfxOut* h1 = half_result(0x1000, 0x40, 5);
+    h1->held = 1, h1->frame_id = 1;
+    memset(h1->ptr, 0x22, h1->size);
+    GfxOut* o = half_result(0x1020, 0x40, 6);
+    o->frame_id = 1;
+    memset(o->ptr, 0x33, o->size);
+    xfb_commit(h1);
+    xfb_commit(o);
+    assert(vk_buf_frame_land_one(6) == 1);
+    assert(g_perf_xfb_hold.v[XH_LANDED_ORDER] == 1);
+    assert(g_perf_xfb_land.landings == 1 && g_perf_xfb_land.kind == XLK_ORDER);
+    assert(g_perf_xfb_land.bytes == 0x40 && g_perf_xfb_land.pages == 1);
+    printf("vulkan_compare: T-k held land times keep kind need and order\n");
+    g_xfb_land_times = 0;
+    xfb_case_end();
+}
+static int t_l_nested_done;
+static void t_l_land_nested(void) {
+    if (t_l_nested_done) return;
+    t_l_nested_done = 1;
+    vk_buf_xfb_land_old();
+}
+/* R-e: a held landing inside another gives two landings, the longest with nested one, and resets g_xl_nested */
+static void check_u7_t_l(void) {
+    xfb_setup();
+    g_xfb_land_times = 1;
+    GfxOut* a = half_result(0x2000, 64, 3);
+    a->held = 1, a->frame_id = 1;
+    memset(a->ptr, 0x11, a->size);
+    xfb_commit(a);
+    GfxOut* b = half_result(0x3000, 64, 3);
+    b->held = 1, b->frame_id = 1;
+    memset(b->ptr, 0x22, b->size);
+    xfb_commit(b);
+    g_frame_id = 1 + VK_FRAMES;
+    g_inv_mem = NULL;
+    g_inv_frame = 0;
+    t_l_nested_done = 0;
+    invalidate_hook = t_l_land_nested;
+    vk_buf_xfb_land_old();
+    invalidate_hook = NULL;
+    assert(!g_held && g_held_count == 0);
+    assert(g_perf_xfb_land.landings == 2 && g_perf_xfb_land.nested == 1);
+    assert(g_xl_nested == NULL);
+    printf("vulkan_compare: R-e nested held landing counts two landings and one nested\n");
+    g_xfb_land_times = 0;
+    xfb_case_end();
+}
 int main(void) {
     check_level2();
     check_found();
@@ -2941,6 +3042,9 @@ int main(void) {
     check_u5b_t9_6();
     check_u5fix_t10_1();
     check_u5fix_t10_2();
+    check_u7_t_j();
+    check_u7_t_k();
+    check_u7_t_l();
     printf("vulkan_compare: all checks passed\n");
     return 0;
 }
@@ -3065,7 +3169,7 @@ def main():
                 "static int held_blockers_closure(HeldSet* s, const GfxOut* target) {"):
         body += function(buffer, sig)
     body += between(buffer, "static GfxOut** g_scand;", "/* kind: the caller")
-    for sig in ("static void out_rebase_later(", "static void cap_step("):
+    for sig in ("static void out_rebase_later(", "static void cap_step(", "static void xl_step("):
         body += function(buffer, sig)
     # PERF-35's per-frame probe stays apart: the landing's behavior does not use it
     body += "static VmaAllocation g_inv_mem;\nstatic u64 g_inv_frame;\n"
@@ -3077,6 +3181,7 @@ def main():
                 "static void held_land_all(int reason, int xr) {", "static GfxOut* xfb_bucket_find(",
                 "static GfxOut* xfb_supersede_find(", "static void xfb_supersede(u64 gva, u32 size, u64 frame_id) {",
                 "void vk_buf_xfb_land_old(",
+                "void vk_buf_land_times_present(",
                 "void vk_buf_xfb_hold(", "static GfxOut* held_blocker(GfxOut* target) {",
                 "static int held_land_closure_start(const HeldStart* st, int reason) {",
                 "static int held_land_closure(u64 gva, u64 len, int reason) {",

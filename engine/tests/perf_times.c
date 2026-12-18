@@ -1675,6 +1675,44 @@ static void test_xfb_hold_line(void) {
     CHECK(strncmp(small + 1, "perf-xf", 7) == 0);
 }
 
+/* T-h: two held landings, the longer first: count, mean, maximum, and the steps, bytes, pages, kind and nested of the
+   longer one; the line does not clear the data */
+static void test_xfb_land_line(void) {
+    static PerfXfbLand c;
+    char line[PERF_XFB_LAND_LINE], again[PERF_XFB_LAND_LINE];
+    const uint64_t longer[XL_STEPS] = {100000, 200000, 300000, 400000, 500000, 600000}; /* 2.1 ms */
+    const uint64_t shorter[XL_STEPS] = {150000, 150000, 150000, 150000, 150000, 150000}; /* 0.9 ms */
+    memset(&c, 0, sizeof c);
+    perf_xfb_land_add(&c, longer, 8192, 3, XLK_NEED, 2);
+    perf_xfb_land_add(&c, shorter, 4096, 2, XLK_ORDER, 0);
+    CHECK(perf_xfb_land_line(&c, 2, line, sizeof line) > 0);
+    CHECK(strcmp(line, "perf-xfb-land: frames=2 landings=2 mean_us=1500.00 over_1ms=1 max_ms=2.100 kind=need"
+                       " bytes=8192 pages=3 nested=2 us remove=100.0 invalidate=200.0 baseline=300.0 write=400.0"
+                       " later=500.0 free=600.0") == 0);
+    CHECK(perf_xfb_land_line(&c, 2, again, sizeof again) > 0 && strcmp(line, again) == 0);
+    CHECK(c.landings == 2 && c.ns == 3000000);
+}
+
+/* T-i: over_1ms counts exactly 1 ms and not 1 ms less 1 ns; an empty window has kind=- and zeros */
+static void test_xfb_land_over(void) {
+    static PerfXfbLand c, empty;
+    char line[PERF_XFB_LAND_LINE];
+    const uint64_t ms[XL_STEPS] = {1000000, 0, 0, 0, 0, 0};
+    const uint64_t under[XL_STEPS] = {0, 999999, 0, 0, 0, 0};
+    memset(&c, 0, sizeof c);
+    perf_xfb_land_add(&c, ms, 64, 1, XLK_RECYCLE, 0);
+    CHECK(c.over_1ms == 1);
+    perf_xfb_land_add(&c, under, 64, 1, XLK_RECYCLE, 0);
+    CHECK(c.over_1ms == 1 && c.landings == 2);
+    perf_xfb_land_line(&c, 1, line, sizeof line);
+    CHECK(strstr(line, " landings=2 ") != NULL && strstr(line, " over_1ms=1 ") != NULL);
+    memset(&empty, 0, sizeof empty);
+    perf_xfb_land_line(&empty, 1, line, sizeof line);
+    CHECK(strcmp(line, "perf-xfb-land: frames=1 landings=0 mean_us=0.00 over_1ms=0 max_ms=0.000 kind=- bytes=0 pages=0"
+                       " nested=0 us remove=0.0 invalidate=0.0 baseline=0.0 write=0.0 later=0.0 free=0.0") == 0);
+    CHECK(perf_xfb_land_line(&empty, 1, line, 0) == 0);
+}
+
 /* PERF-DRAW: map changes by MapSite: calls/landed/ms totals of the window, sites with calls only, then the next window
    starts empty; the longest line, all sites at their largest values, is 1147 bytes */
 static void test_map_site_line(void) {
@@ -1745,6 +1783,8 @@ int main(void) {
     test_write_touch_line();
     test_touch_lines();
     test_xfb_hold_line();
+    test_xfb_land_line();
+    test_xfb_land_over();
     test_map_site_line();
     test_end_xfb();
     test_copies();

@@ -42,6 +42,7 @@
 #include "nx/gpu/texture/blocklinear.h"
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/memory/mem.h"
 #include "nx/runtime/platform/log.h"
@@ -76,10 +77,21 @@ static int copy_runs(u64 gva, u8* in, const u8* out, u64 size) {
             goto next;
         }
         if (__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) own_acquire(cpu, n);
-        if (in)
+        if (g_readwatch_on) {
+            if (in) {
+                readwatch_copy_begin(cpu, n, 0, "gmem-read");
+                memcpy(in, GP(cpu), (size_t)n);
+                readwatch_runtime_end(cpu, n);
+            } else {
+                readwatch_copy_begin(cpu, n, 1, "gmem-write");
+                memcpy(GP(cpu), out, (size_t)n);
+                readwatch_runtime_end(cpu, n);
+            }
+        } else if (in) {
             memcpy(in, GP(cpu), (size_t)n);
-        else
+        } else {
             memcpy(GP(cpu), out, (size_t)n);
+        }
     next:
         if (in)
             in += n;

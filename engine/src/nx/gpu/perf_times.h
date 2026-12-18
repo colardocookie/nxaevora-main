@@ -211,6 +211,8 @@ typedef struct {
 extern int g_perf_times;
 /* SNX_ARCEUS_XFB_HOLD=1 (issue #246): transform feedback results stay on the GPU until an access or their end needs them */
 extern int g_xfb_hold;
+/* SNX_ARCEUS_XFB_LAND_TIMES=1 with SNX_ARCEUS_XFB_HOLD=1: the steps of each held landing and the longest one */
+extern int g_xfb_land_times;
 /* SNX_ARCEUS_PERF_PROBES=1 with PERF_TIMES (PERF-29 and the index bound's counts): the perf-p29 line and what it
    counts, which costs in the code it times. 0 unless both are set */
 extern int g_perf_probes;
@@ -707,6 +709,25 @@ void perf_xfb_hold_max(PerfXfbHold* c, int which, uint64_t n);
 /* the line, for frames presents: each count a frame with 2 decimals and the maxima as they are, then starts the next
    window */
 size_t perf_xfb_hold_line(PerfXfbHold* c, uint32_t frames, char* out, size_t size);
+/* SNX_ARCEUS_XFB_LAND_TIMES: the held landings' steps and the longest one. Plain fields under vk_lock: the held
+   landings run under vk_lock, and the line copies and clears the data under it. */
+#define PERF_XFB_LAND_OVER_NS 1000000ull /* a landing of 1 ms or more counts in over_1ms */
+#define PERF_XFB_LAND_LINE 512u          /* one perf-xfb-land line at most */
+enum { XL_REMOVE, XL_INVALIDATE, XL_BASELINE, XL_WRITE, XL_LATER, XL_FREE, XL_STEPS };
+enum { XLK_RECYCLE, XLK_NEED, XLK_ORDER, XLK_NONE };
+typedef struct {
+    uint64_t landings, ns, over_1ms; /* all held landings of the window, their ns, and those of 1 ms or more */
+    uint64_t total, step[XL_STEPS];  /* the longest landing: its total and each step, ns */
+    uint64_t bytes, pages, nested;   /* and its bytes, pages and nested held landings */
+    int kind;                        /* XLK_RECYCLE, XLK_NEED, XLK_ORDER, or XLK_NONE when no landing */
+} PerfXfbLand;
+extern PerfXfbLand g_perf_xfb_land;
+/* one landing added: its steps (XL_STEPS), bytes, pages, kind (XLK_*) and nested held landings */
+void perf_xfb_land_add(PerfXfbLand* c, const uint64_t* steps, uint64_t bytes, uint64_t pages, int kind, uint64_t nested);
+/* the line, for frames presents; it does not clear the data */
+size_t perf_xfb_land_line(const PerfXfbLand* c, uint32_t frames, char* out, size_t size);
+/* one line every PERF_TIMES_WINDOW presents, on the GPU thread; no clock read with the switch off */
+void vk_buf_land_times_present(void);
 /* PERF-DRAW (issue #246): mapping changes by MapSite, calls/landed/ns totals of the window, atomic. perf_times.h has
    no gpu.h: PERF_MAP_SITE_N is its site count, checked against MAP_SITE_N in renderer.c */
 #define PERF_MAP_SITE_N 16u
