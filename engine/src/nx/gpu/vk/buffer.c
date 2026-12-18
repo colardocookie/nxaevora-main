@@ -294,6 +294,21 @@ typedef struct {
     const GuestSpan* cpu;
     int ncpu;
 } HeldStart;
+/* SNX_ARCEUS_XFB_HOLD: a capture copy passes over held results of exactly this range with an older frame_id.
+   Set, read and cleared only while the thread holds vk_lock. */
+static struct {
+    u64 addr, len, frame_id;
+    int on;
+    int passed; /* at least one held result of the range was passed over in this copy */
+} g_pass_over;
+/* 1 when o is a held result that the capture copy in progress passes over; notes it in g_pass_over */
+static int out_passed_over(const GfxOut* o) {
+    if (!g_pass_over.on || !o->held || o->addr != g_pass_over.addr || o->size != g_pass_over.len ||
+        o->frame_id >= g_pass_over.frame_id)
+        return 0;
+    g_pass_over.passed = 1;
+    return 1;
+}
 /* SNX_ARCEUS_PERF_TIMES (PERF-11): the draw that last bound a result for writing, by result in a fixed table, to
    count gfx_gpu_src's barriers that no write since the barrier before needed. A slot another result took: unknown */
 #define WMARK_N 1024u
@@ -1619,7 +1634,8 @@ static int held_closure(HeldSet* s, const HeldStart* st) {
         return 0;
     }
     int ok = 1;
-    for (u32 i = 0; i < seeds.n && ok; i++) ok = held_set_add(s, seeds.v[i].o, 1);
+    for (u32 i = 0; i < seeds.n && ok; i++)
+        if (!out_passed_over(seeds.v[i].o)) ok = held_set_add(s, seeds.v[i].o, 1);
     held_set_free(&seeds);
     for (u32 qi = 0; qi < s->n && ok; qi++) {
         GfxOut* h = s->v[qi].o;
@@ -1631,7 +1647,7 @@ static int held_closure(HeldSet* s, const HeldStart* st) {
         }
         for (u32 i = 0; i < m.n && ok; i++) {
             GfxOut* b = m.v[i].o;
-            if (b->seq < h->seq) ok = held_set_add(s, b, 0);
+            if (b->seq < h->seq && !out_passed_over(b)) ok = held_set_add(s, b, 0);
         }
         held_set_free(&m);
     }
@@ -2051,6 +2067,7 @@ static int gfx_overlay(u64 gva, u64 len, VkBuffer dst, u64 dst_off, int site) {
     c.site = site;
     cover_init(&cov, len);
     for (u32 i = 0; i < n && !cover_full(&cov); i++) {
+        if (out_passed_over(newest[i])) continue;
         Overlay v = {&c, newest[i], dst_off, 0, 0, &cov};
         out_spans(newest[i], gva, len, rmap, overlay_span, &v);
     }
@@ -2309,8 +2326,10 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
         held_set_init(&hs, 0);
     SrcMerge m;
     src_merge_init(&m, gva, len, &q, &hs, h_all);
-    for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m), walked++)
+    for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m), walked++) {
+        if (out_passed_over(o)) continue;
         if (out_meets_range(o, gva, len, &q)) newest = o;
+    }
     if (!newest) {
         src_walked(&walk_t0, walked);
         src_merge_end(&m);
@@ -2323,8 +2342,10 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
     if (g_perf_inplace >= 1 && !writable && !(gva >= newest->addr && gva + len <= newest->addr + newest->size)) {
         GfxOut* nb = NULL;
         src_merge_begin(&m);
-        for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m))
+        for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m)) {
+            if (out_passed_over(o)) continue;
             if (out_meets(o, gva, len, &q, &rmap, local)) nb = o; /* conservative by page without a map */
+        }
         if (nb && gva >= nb->addr && gva + len <= nb->addr + nb->size) newest = nb;
     }
     /* The newest result over the range was composed over the older ones when it was made (gfx_overlay, through any
@@ -2349,6 +2370,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
     } else {
         src_merge_begin(&m);
         for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m)) {
+            if (out_passed_over(o)) continue;
             if (!out_meets_range(o, gva, len, &q)) continue;
             if (!out_still_copyable(o, gva, len, &rmap, local)) {
                 src_walked(&walk_t0, walked);
@@ -2926,7 +2948,11 @@ static int out_any_meets(u64 gva, u64 len) {
         if (!held_meeting(gva, len, &hs))
             any = 1; /* no memory: conservative, as out_meets without a page map */
         else {
-            any = hs.n != 0;
+            for (u32 i = 0; i < hs.n; i++)
+                if (!out_passed_over(hs.v[i].o)) {
+                    any = 1;
+                    break;
+                }
             held_set_free(&hs);
         }
     }
@@ -2966,7 +2992,7 @@ static void cap_note(u64 gva, u32 len) {
     (void)gpu_mem_written_ask(gen[1], 0, gva, len, &outside, &kinds);
     perf_caps_add(&g_perf_caps, frame, gva, len, kinds & (1u << PSK_GPU | 1u << PSK_PUBLISH));
 }
-int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
+static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     GfxOut* o;
     unlocked_note(VKU_COPY_WRITABLE);
     out_wrote(); /* every way out that hands a buffer is a write (SNX_ARCEUS_PERF_INPLACE=3), the zero one too */
@@ -3038,6 +3064,7 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     o->off = *off;
     o->frame = vk_submit_number();
     o->frame_id = vk_frame_id();
+    o->passed_held = g_pass_over.on && g_pass_over.passed;
     wmark_set(o); /* the draw being prepared writes it */
     if (g_prep_tail)
         g_prep_tail->next = o;
@@ -3060,6 +3087,21 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
                          st, len);
     }
     return 1;
+}
+int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
+    return buf_copy_writable_body(gva, len, buf, off);
+}
+int vk_buf_copy_capture(u64 gva, u32 len, VkBuffer* buf, u64* off) {
+    vk_lock();
+    g_pass_over.addr = gva;
+    g_pass_over.len = len;
+    g_pass_over.frame_id = vk_frame_id();
+    g_pass_over.passed = 0;
+    g_pass_over.on = 1;
+    const int ok = buf_copy_writable_body(gva, len, buf, off);
+    memset(&g_pass_over, 0, sizeof g_pass_over);
+    vk_unlock();
+    return ok;
 }
 
 typedef struct {

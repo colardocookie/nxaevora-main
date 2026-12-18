@@ -63,7 +63,7 @@ typedef int RangePages;
 typedef struct GfxOut {
     u64 addr, size, off, frame, frame_id, seq;
     VkBuffer buf;
-    int ok, alias, alias_bytes, composed;
+    int ok, alias, alias_bytes, composed, passed_held;
     u8 *org, *ptr;
     VmaAllocation mem;
     u64 pages[1], vmap[1];
@@ -457,9 +457,10 @@ int main(void) {
 def main():
     buffer = (SRC / "nx/gpu/vk/buffer.c").read_text()
     code = HEAD
+    code += between(buffer, "/* SNX_ARCEUS_XFB_HOLD: a capture copy passes over", "/* SNX_ARCEUS_PERF_TIMES (PERF-11)")
     code += between(buffer, "static u64 g_out_write_work;", "void vk_buf_writable_commit(void) {")
     for sig in ["void vk_buf_writable_abort(void) {", "void vk_buf_writable_commit(void) {", "static void src_walked(", "static void wr_step(", "static int out_any_meets(",
-                "static int gfx_gpu_src(u64 gva", "int vk_buf_copy_writable(u64 gva",
+                "static int gfx_gpu_src(u64 gva", "static int buf_copy_writable_body(", "int vk_buf_copy_writable(u64 gva",
                 "static int draw_output_page(", "int vk_buf_draw_prepare(VkDrawStorage* draw) {"]:
         code += function(buffer, sig)
     code += BODY

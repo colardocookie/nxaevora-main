@@ -1007,8 +1007,10 @@ static void xfb_setup(void) {
     wait_submit_hook = NULL;
     wait_finish_hook = NULL;
     stage_output_hook = NULL;
+    stage_output_fail = 0;
     landing_before_write = NULL;
     n_wait_events = 0;
+    memset(&g_pass_over, 0, sizeof g_pass_over);
 }
 static void xfb_prep(GfxOut* o) {
     if (g_prep_tail)
@@ -2473,6 +2475,205 @@ static void check_u7_t7_3(void) {
     xfb_case_end();
     g_perf_compare = 0;
 }
+/* T8: a capture copy passes over a held result of the same range and an older frame_id (design u5 rule 2) */
+static void u8_t81_land(void) {
+    assert(g_pass_over.on == 1 && g_pass_over.addr == 0x2000 && g_pass_over.len == 64 &&
+           g_pass_over.frame_id == g_frame_id);
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = 0x2000, .len = 64});
+}
+static void check_u8_t8_1(void) {
+    xfb_setup();
+    g_frame_id = 2;
+    GfxOut* r = half_result(0x2000, 64, 3);
+    r->held = 1, r->frame_id = 1;
+    memset(r->ptr, 0x11, r->size);
+    xfb_commit(r);
+    stage_output_hook = u8_t81_land;
+    VkBuffer buf = 0;
+    u64 off = 0;
+    assert(vk_buf_copy_capture(0x2000, 64, &buf, &off) == 1);
+    assert(g_held == r && g_held_count == 1);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x2000 + i] == 0);
+    assert(finishes == 0);
+    GfxOut* p = g_prep;
+    assert(p && g_prep_tail == p && !p->next);
+    assert(p->addr == 0x2000 && p->size == 64 && p->composed == 0 && p->passed_held == 1);
+    assert(g_pass_over.on == 0);
+    printf("vulkan_compare: T8-1 a capture passes over a held result of the same range\n");
+    stage_output_hook = NULL;
+    xfb_case_end();
+}
+static void u8_t82_land(void) {
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = 0x2000, .len = 64});
+}
+static void check_u8_t8_2(void) {
+    xfb_setup();
+    g_frame_id = 2;
+    GfxOut* r = half_result(0x2000, 64, 3);
+    r->held = 1, r->frame_id = 1;
+    memset(r->ptr, 0x11, r->size);
+    xfb_commit(r);
+    stage_output_hook = u8_t82_land;
+    VkBuffer buf = 0;
+    u64 off = 0;
+    assert(vk_buf_copy_writable(0x2000, 64, &buf, &off) == 1);
+    assert(!g_held && g_held_count == 0);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x2000 + i] == 0x11);
+    assert(finishes == 1);
+    GfxOut* p = g_prep;
+    assert(p && g_prep_tail == p && !p->next);
+    assert(p->addr == 0x2000 && p->size == 64 && p->composed == 0 && p->passed_held == 0);
+    assert(g_pass_over.on == 0);
+    printf("vulkan_compare: T8-2 vk_buf_copy_writable lands the held result as before\n");
+    stage_output_hook = NULL;
+    xfb_case_end();
+}
+static void u8_t83_land(void) {
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = 0x2000, .len = 64});
+}
+static void check_u8_t8_3(void) {
+    xfb_setup();
+    g_frame_id = 2;
+    GfxOut* r = half_result(0x2000, 64, 3);
+    r->held = 1, r->frame_id = 2;
+    memset(r->ptr, 0x11, r->size);
+    xfb_commit(r);
+    stage_output_hook = u8_t83_land;
+    VkBuffer buf = 0;
+    u64 off = 0;
+    assert(vk_buf_copy_capture(0x2000, 64, &buf, &off) == 1);
+    assert(!g_held && g_held_count == 0);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x2000 + i] == 0x11);
+    assert(finishes == 1);
+    GfxOut* p = g_prep;
+    assert(p && p->passed_held == 0);
+    assert(g_pass_over.on == 0);
+    printf("vulkan_compare: T8-3 a held result of the same frame_id is not passed over\n");
+    stage_output_hook = NULL;
+    xfb_case_end();
+}
+static void u8_t84_other_gva(void) {
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = 0x3000, .len = 64});
+}
+static void u8_t84_other_len(void) {
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = 0x2000, .len = 32});
+}
+static void check_u8_t8_4(void) {
+    xfb_setup();
+    g_frame_id = 2;
+    GfxOut* r = half_result(0x3000, 64, 3);
+    r->held = 1, r->frame_id = 1;
+    memset(r->ptr, 0x11, r->size);
+    xfb_commit(r);
+    stage_output_hook = u8_t84_other_gva;
+    VkBuffer buf = 0;
+    u64 off = 0;
+    assert(vk_buf_copy_capture(0x2000, 64, &buf, &off) == 1);
+    assert(!g_held && g_held_count == 0);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x3000 + i] == 0x11);
+    assert(finishes == 1);
+    GfxOut* p = g_prep;
+    assert(p && p->addr == 0x2000 && p->size == 64 && p->passed_held == 0);
+    assert(g_pass_over.on == 0);
+    stage_output_hook = NULL;
+    xfb_case_end();
+    xfb_setup();
+    g_frame_id = 2;
+    r = half_result(0x2000, 32, 3);
+    r->held = 1, r->frame_id = 1;
+    memset(r->ptr, 0x22, r->size);
+    xfb_commit(r);
+    stage_output_hook = u8_t84_other_len;
+    buf = 0, off = 0;
+    assert(vk_buf_copy_capture(0x2000, 64, &buf, &off) == 1);
+    assert(!g_held && g_held_count == 0);
+    for (u32 i = 0; i < 32; i++) assert(guest[0x2000 + i] == 0x22);
+    assert(guest[0x2020] == 0);
+    assert(finishes == 1);
+    p = g_prep;
+    assert(p && p->addr == 0x2000 && p->size == 64 && p->passed_held == 0);
+    assert(g_pass_over.on == 0);
+    printf("vulkan_compare: T8-4 a held result of another range is not passed over\n");
+    stage_output_hook = NULL;
+    xfb_case_end();
+}
+static void check_u8_t8_5(void) {
+    xfb_setup();
+    g_frame_id = 2;
+    GfxOut* r = half_result(0x2000, 64, 3);
+    r->held = 1, r->frame_id = 1;
+    memset(r->ptr, 0x11, r->size);
+    xfb_commit(r);
+    stage_output_fail = 1;
+    VkBuffer buf = 0;
+    u64 off = 0;
+    assert(vk_buf_copy_capture(0x2000, 64, &buf, &off) == 0);
+    assert(g_pass_over.on == 0);
+    assert(!g_prep && !g_prep_tail);
+    assert(g_held == r && g_held_count == 1);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x2000 + i] == 0);
+    assert(vk_buf_copy_capture(0, 64, &buf, &off) == 0);
+    assert(g_pass_over.on == 0);
+    printf("vulkan_compare: T8-5 a capture copy that fails clears the pass-over\n");
+    stage_output_fail = 0;
+    xfb_case_end();
+}
+static void check_u8_t8_6(void) {
+    xfb_setup();
+    u6_reset();
+    g_frame_id = 2;
+    GfxOut* r = half_result(0x2000, 64, 3);
+    r->held = 1, r->frame_id = 1, r->buf = 401, r->off = 0x80;
+    memset(r->ptr, 0x11, r->size);
+    xfb_commit(r);
+    GfxOut* q = half_result(0x2000, 32, 3);
+    q->frame_id = 2, q->buf = 501, q->off = 0x100;
+    memset(q->ptr, 0x22, q->size);
+    xfb_commit(q);
+    VkBuffer buf = 0;
+    u64 off = 0;
+    assert(vk_buf_copy_capture(0x2000, 64, &buf, &off) == 1);
+    assert(n_copy_calls >= 1 && copy_calls[0].src == q->buf && copy_calls[0].n == 1 &&
+           copy_calls[0].regions[0].size == 32);
+    assert(g_held == r && g_held_count == 1);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x2000 + i] == 0);
+    assert(finishes == 0);
+    GfxOut* p = g_prep;
+    assert(p && g_prep_tail == p && !p->next);
+    assert(p->addr == 0x2000 && p->size == 64 && p->composed == 1 && p->passed_held == 1);
+    assert(g_pass_over.on == 0);
+    u32 bytes = 0;
+    for (u32 i = 0; i < n_copy_calls; i++) {
+        assert(copy_calls[i].src == q->buf);
+        for (u32 j = 0; j < copy_calls[i].n; j++) {
+            assert(copy_calls[i].src != r->buf);
+            bytes += copy_calls[i].regions[j].size;
+        }
+    }
+    assert(bytes == 32);
+    printf("vulkan_compare: T8-6 a capture composition passes over a held result and composes the rest\n");
+    u6_reset();
+    xfb_case_end();
+}
+static void check_u8_t8_7(void) {
+    xfb_setup();
+    g_frame_id = 2;
+    GfxOut* r = half_result(0x2000, 64, 3);
+    r->held = 1, r->frame_id = 1;
+    memset(r->ptr, 0x11, r->size);
+    xfb_commit(r);
+    g_pass_over.addr = 0x2000;
+    g_pass_over.len = 64;
+    g_pass_over.frame_id = 2;
+    g_pass_over.on = 1;
+    assert(out_any_meets(0x2000, 64) == 0);
+    assert(g_pass_over.passed == 1);
+    memset(&g_pass_over, 0, sizeof g_pass_over);
+    assert(out_any_meets(0x2000, 64) == 1);
+    printf("vulkan_compare: T8-7 out_any_meets passes over the held result\n");
+    memset(&g_pass_over, 0, sizeof g_pass_over);
+    xfb_case_end();
+}
 int main(void) {
     check_level2();
     check_found();
@@ -2526,6 +2727,13 @@ int main(void) {
     check_u7_t7_1();
     check_u7_t7_2();
     check_u7_t7_3();
+    check_u8_t8_1();
+    check_u8_t8_2();
+    check_u8_t8_3();
+    check_u8_t8_4();
+    check_u8_t8_5();
+    check_u8_t8_6();
+    check_u8_t8_7();
     printf("vulkan_compare: all checks passed\n");
     return 0;
 }
@@ -2535,6 +2743,7 @@ int main(void) {
 STUBS = r'''
 /* the smallest stand-ins that vk_buf_copy_writable needs for T7-1 */
 static void (*stage_output_hook)(void);
+static int stage_output_fail;
 static u8 stage_output_buf[4096];
 static u8* vk_stage_output(u64 size, u64 align, VkBuffer* buf, u64* off, VmaAllocation* mem) {
     assert(size <= sizeof stage_output_buf);
@@ -2544,7 +2753,7 @@ static u8* vk_stage_output(u64 size, u64 align, VkBuffer* buf, u64* off, VmaAllo
     *mem = (VmaAllocation)(uintptr_t)0x301;
     (void)align;
     if (stage_output_hook) stage_output_hook();
-    return stage_output_buf;
+    return stage_output_fail ? NULL : stage_output_buf;
 }
 static u64 vk_stage_align(void) { return 64; }
 static int vk_buf_copy(u64 gva, u64 len, VkBuffer* buf, u64* off) {
@@ -2553,7 +2762,7 @@ static int vk_buf_copy(u64 gva, u64 len, VkBuffer* buf, u64* off) {
 }
 static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, u64 align, int kind) {
     (void)gva; (void)len; (void)buf; (void)off; (void)writable; (void)align; (void)kind;
-    return 0;
+    return g_out && g_held_count ? 2 : 0;
 }
 static void composed_note(u64 gva, u64 len) { (void)gva; (void)len; }
 static void gmem_need(u64 gva, u64 len) { (void)gva; (void)len; }
@@ -2581,10 +2790,6 @@ static int writable_owned(GfxOut* o, u64 gva, u32 len, VkBuffer buf, u64 off) {
     (void)o; (void)gva; (void)len; (void)buf; (void)off;
     return 0;
 }
-static int gfx_overlay(u64 gva, u64 len, VkBuffer dst, u64 dst_off, int site) {
-    (void)gva; (void)len; (void)dst; (void)dst_off; (void)site;
-    return 0;
-}
 static void wmark_set(const GfxOut* o) { (void)o; }
 static void copy_note(u64 gva, u64 len) { (void)gva; (void)len; }
 static void cap_note(u64 gva, u32 len) { (void)gva; (void)len; }
@@ -2593,6 +2798,14 @@ static void vk_perf_extra(int which) { (void)which; }
 static void vk_perf_made(int producer) { (void)producer; }
 static void vk_perf_writable(int path, const u64* ns, u64 bytes) { (void)path; (void)ns; (void)bytes; }
 static void wr_step(u64* t, u64* st, int k) { (void)t; (void)st; (void)k; }
+#define VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT 0x20u
+#define VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT 0x40u
+#define VK_ACCESS_2_MEMORY_READ_BIT 0x80u
+#define VK_ACCESS_2_MEMORY_WRITE_BIT 0x100u
+static VkCommandBuffer vk_cmd(void) { return 0; }
+static void vk_render_end(void) {}
+static void vk_perf_copy(int site) { (void)site; }
+static void vk_perf_copy_bytes(u64 n) { (void)n; }
 '''
 
 
@@ -2606,6 +2819,7 @@ def main():
     body += "typedef struct { u64 gva, len; const GuestSpan* cpu; int ncpu; } HeldStart;\n"
     body += "static GfxOut *g_prep, *g_prep_tail, *g_out, *g_out_tail, *g_held, *g_held_tail;\n"
     body += "static u64 g_held_count;\nstatic u64 g_held_landed_total;\n"
+    body += between(buffer, "/* SNX_ARCEUS_XFB_HOLD: a capture copy passes over", "/* SNX_ARCEUS_PERF_TIMES (PERF-11)")
     body += function(buffer, "static u64 out_block(")
     body += STUBS
     body += between(buffer, "/* SNX_ARCEUS_PERF_COMPARE=2 (PERF-28 3): the results not landed yet",
@@ -2678,8 +2892,13 @@ def main():
     body += function(buffer, "void vk_buf_frame_done(")
     body += function(buffer, "static int seq_desc_cmp(")
     body += function(buffer, "static GfxOut** out_newest_first(")
+    body += between(buffer, "typedef struct {\n    VkBufferCopy regions[64];", "static void read_untracked(")
+    body += between(buffer, "typedef struct {\n    u64 a, b;\n} CoverRun;", "static int seq_desc_cmp(")
+    body += between(buffer, "typedef struct {\n    CopyBatch* c;", "/* A draw or dispatch can read an earlier one's storage result")
     body += function(buffer, "static int out_any_meets(")
+    body += function(buffer, "static int buf_copy_writable_body(")
     body += function(buffer, "int vk_buf_copy_writable(")
+    body += function(buffer, "int vk_buf_copy_capture(")
     body += "#undef malloc\n#undef realloc\n" + TESTS
     cc = sys.argv[1:] or ["cc", "-std=gnu11", "-O2"]
     with tempfile.TemporaryDirectory() as d:
