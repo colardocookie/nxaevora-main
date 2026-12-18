@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright 2026 the NXAevora contributors
+#
+# Build NXAevora Engine on Ubuntu 24.04 and run its ctest suite.
+# No game file, key or save is used: the tests need none, and a hosted runner has no GPU, so the game is never run.
+# The job name "Linux build and test" is the check name to require on main. Keep it stable.
+name: Build NXAevora (Linux)
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its older run. Pushes to main and manual runs are never cancelled.
+concurrency:
+  group: >-
+    ci-linux-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)
+    || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: Linux build and test
+    runs-on: ubuntu-24.04
+    # The Windows job's limit; a slow runner needs the room.
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Ubuntu build packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git cmake ninja-build clang llvm-dev nasm pkg-config python3 \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev jq
+
+      - name: Show the toolchain
+        id: toolchain
+        run: |
+          set -euo pipefail
+          clang --version
+          llvm-config-18 --version
+          cmake --version
+          clang="$(clang --version | head -n1 | tr -c 'A-Za-z0-9.\n' '-')"
+          # The prefix of the FFmpeg and OpenSSL cache keys. The saved keys add the folders in use (see the save step).
+          echo "deps=ffmpeg-openssl-linux-$clang-${{ hashFiles('engine/cmake/dependencies.cmake', 'engine/cmake/ffmpeg*', 'engine/cmake/openssl.cmake', 'engine/cmake/deps_*.cmake') }}" >> "$GITHUB_OUTPUT"
+          # FFmpeg and OpenSSL are built once per toolchain and reused (cmake/deps_cache.cmake).
+          echo "SNX_DEPS_CACHE=$PWD/.cache/deps" >> "$GITHUB_ENV"
+          snx_home="$RUNNER_TEMP/snx-home"
+          mkdir -p "$snx_home"
+          echo "SNX_CI_HOME=$snx_home" >> "$GITHUB_ENV"
+
+      # Source archives that CPM downloads, each checked by SHA-256. A miss only means a download.
+      - name: Cache the CPM sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: engine/.cache/cpm
+          key: cpm-linux-${{ hashFiles('engine/cmake/dependencies.cmake') }}
+
+      # The FFmpeg and OpenSSL builds. The cache folder checks its own inputs, so a stale entry is rebuilt, not used.
+      # No saved key equals the prefix itself, so this restores the newest entry of the prefix.
+      - name: Restore the FFmpeg and OpenSSL builds
+        id: deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: engine/.cache/deps
+          key: ${{ steps.toolchain.outputs.deps }}
+          restore-keys: ${{ steps.toolchain.outputs.deps }}-
+
+      # Use the pinned SDL3 source build instead of a system SDL3 package.
+      # SNX_DEPLOY=OFF: CI has no recompiled game to copy the runtime to.
+      - name: Configure
+        run: |
+          set -euo pipefail
+          cmake --preset default \
+            -DSNX_LLVM_CONFIG=/usr/bin/llvm-config-18 \
+            -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON \
+            -DSNX_DEPLOY=OFF
+
+      - name: Build
+        id: build
+        run: cmake --build --preset default --parallel "$(nproc)"
+
+      # Each folder name holds the hash of the build's inputs (with the system headers), and snx-deps/*.dir names the
+      # folders this build used. A rebuild after a package update gives a new name, so a new key, and the entry is saved.
+      # Folders the build did not use are removed first, so old builds do not pile up in the entry.
+      - name: Keep only the FFmpeg and OpenSSL builds in use
+        id: deps-used
+        if: steps.build.outcome == 'success'
+        run: |
+          set -euo pipefail
+          used="$(cat build/default/snx-deps/*.dir | tr -d '\r' | LC_ALL=C sort)"
+          for dir in .cache/deps/*; do
+            grep -qxF "$(basename "$dir")" <<< "$used" || rm -rf "$dir"
+          done
+          echo "key=${{ steps.toolchain.outputs.deps }}-$(sha256sum <<< "$used" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Save the FFmpeg and OpenSSL builds
+        if: steps.deps-used.outcome == 'success' && steps.deps-used.outputs.key != steps.deps.outputs.cache-matched-key
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: engine/.cache/deps
+          key: ${{ steps.deps-used.outputs.key }}
+
+      - name: Check the executable starts
+        run: build/default/nxaevora-engine --help > /dev/null
+
+      # The XDG folders give the tests that write settings a clean home of their own.
+      - name: Run ctest
+        run: |
+          set -euo pipefail
+          export XDG_DATA_HOME="$SNX_CI_HOME/data"
+          export XDG_CONFIG_HOME="$SNX_CI_HOME/config"
+          export XDG_STATE_HOME="$SNX_CI_HOME/state"
+          export XDG_CACHE_HOME="$SNX_CI_HOME/cache"
+          ctest --test-dir build/default --output-on-failure --no-tests=error --timeout 900 --parallel 4
+
+      - name: Upload the ctest log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ctest-log-${{ github.run_id }}-${{ github.run_attempt }}
+          path: engine/build/default/Testing/Temporary/LastTest*.log
+          if-no-files-found: ignore
+          retention-days: 7

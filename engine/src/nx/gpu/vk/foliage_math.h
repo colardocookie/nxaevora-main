@@ -7,6 +7,7 @@
 #ifndef SNX_VK_FOLIAGE_MATH_H
 #define SNX_VK_FOLIAGE_MATH_H
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* The fragment program of the game's lit draws (89619027ba43e5d3). */

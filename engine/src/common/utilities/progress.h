@@ -69,9 +69,9 @@ void snx_progress_finish(int code);
 #define SNX_CHILD_END_SIGNALED 1
 #define SNX_CHILD_END_WINDOWS 2
 /* Decides the result and the process exit code of a stage child from how it ended: kind is SNX_CHILD_END_*,
-   code is the exit code, signal number or Windows exit code, and interrupted is the parent's interrupt flag.
-   rc, when not NULL, receives the parent's exit code. Returns one of SNX_CHILD_*. */
-int snx_child_end(int kind, unsigned code, int interrupted, int* rc);
+   code is the exit code, signal number or Windows exit code, and parent_signal is the signal number the parent got
+   (0 for none, or 0/1 on Windows). rc, when not NULL, receives the parent's exit code. Returns one of SNX_CHILD_*. */
+int snx_child_end(int kind, unsigned code, int parent_signal, int* rc);
 /* the result of a failed child redirect or restore whose dup2 set no errno (a negative value) */
 #define SNX_PROGRESS_NO_ERRNO (-1)
 /* Puts the private stream on fd 1 for the spawn of a child, and stderr back after it returns (driver.c). Only a child

@@ -5,12 +5,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static void child_end(int kind, unsigned code, int interrupted, int expected_result, int expected_rc) {
+static void child_end(int kind, unsigned code, int parent_signal, int expected_result, int expected_rc) {
     int rc = -1;
-    int result = snx_child_end(kind, code, interrupted, &rc);
+    int result = snx_child_end(kind, code, parent_signal, &rc);
     if (result != expected_result || rc != expected_rc) {
-        fprintf(stderr, "child_end: kind %d code %u interrupted %d: got result %d rc %d, expected %d and %d\n",
-                kind, code, interrupted, result, rc, expected_result, expected_rc);
+        fprintf(stderr, "child_end: kind %d code %u parent_signal %d: got result %d rc %d, expected %d and %d\n",
+                kind, code, parent_signal, result, rc, expected_result, expected_rc);
         exit(1);
     }
 }
@@ -21,9 +21,11 @@ int main(void) {
     child_end(SNX_CHILD_END_EXITED, 0, 1, SNX_CHILD_EXITED_OK, 0);
     child_end(SNX_CHILD_END_EXITED, 7, 0, SNX_CHILD_EXITED_ERROR, 7);
     child_end(SNX_CHILD_END_EXITED, 7, 1, SNX_CHILD_EXITED_ERROR, 7);
-    /* 1b and 1c: a POSIX signal with the parent's flag is an interrupt, and without it 128 + the signal */
+    /* 1b and 1c: a POSIX signal with a parent signal gives 128 + the parent's signal, and without it 128 + the child's */
     child_end(SNX_CHILD_END_SIGNALED, 15, 0, SNX_CHILD_SIGNALED, 143);
-    child_end(SNX_CHILD_END_SIGNALED, 15, 1, SNX_CHILD_INTERRUPTED, 130);
+    child_end(SNX_CHILD_END_SIGNALED, 15, 2, SNX_CHILD_INTERRUPTED, 130);
+    child_end(SNX_CHILD_END_SIGNALED, 15, 15, SNX_CHILD_INTERRUPTED, 143);
+    child_end(SNX_CHILD_END_SIGNALED, 9, 15, SNX_CHILD_INTERRUPTED, 143);
     /* Windows: 0 to 255 is the child's own code, STATUS_CONTROL_C_EXIT is an interrupt, another above 255 a crash */
     child_end(SNX_CHILD_END_WINDOWS, 0, 0, SNX_CHILD_EXITED_OK, 0);
     child_end(SNX_CHILD_END_WINDOWS, 0xC000013Aul, 0, SNX_CHILD_INTERRUPTED, 130);
@@ -31,6 +33,6 @@ int main(void) {
     child_end(SNX_CHILD_END_WINDOWS, 0xC0000005ul, 0, SNX_CHILD_SIGNALED, 6);
     child_end(SNX_CHILD_END_WINDOWS, 255, 0, SNX_CHILD_EXITED_ERROR, 255);
     child_end(SNX_CHILD_END_WINDOWS, 256, 0, SNX_CHILD_SIGNALED, 6);
-    printf("Child end: 12 checks passed\n");
+    printf("Child end: 14 checks passed\n");
     return 0;
 }

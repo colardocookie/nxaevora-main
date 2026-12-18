@@ -854,6 +854,9 @@ add_test(NAME nvn_frame COMMAND snx-test-nvn-frame)
 
 add_executable(snx-test-nvn-replay nvn/nvn_replay.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_replay.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmdlist.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c")
 snx_test_target(snx-test-nvn-replay 11)
+if(NOT WIN32)
+    target_link_libraries(snx-test-nvn-replay PRIVATE m)
+endif()
 add_test(NAME nvn_replay COMMAND snx-test-nvn-replay)
 
 add_executable(snx-test-nvn-rt nvn/nvn_rt.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_rt.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c")
@@ -1153,6 +1156,7 @@ add_library(snx_test_common STATIC "${PROJECT_SOURCE_DIR}/src/common/utilities/c
     "${PROJECT_SOURCE_DIR}/src/common/utilities/ini_lines.c" "${PROJECT_SOURCE_DIR}/src/common/utilities/game_ini.c"
     "${PROJECT_SOURCE_DIR}/src/common/utilities/progress.c")
 snx_test_target(snx_test_common 99)
+target_compile_definitions(snx_test_common PRIVATE _GNU_SOURCE)
 if(WIN32)
     target_link_libraries(snx_test_common PUBLIC advapi32)
 endif()
