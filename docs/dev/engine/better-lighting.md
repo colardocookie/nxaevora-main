@@ -14,10 +14,11 @@ The settings are in `engine/src/nx/runtime/settings.txt`, in the card Lighting o
 | Setting | Values | Default | Effect |
 | --- | --- | --- | --- |
 | `better_lighting` | `0` Off, `1` On | `0` (Off) | Off substitutes no program. On lets a debug view, or else the host lit program, replace the lit draw. |
-| `bls_debug_view` | `0` Off, `1` Material, `2` Normal, `3` Roughness, `4` Metalness, `5` Occlusion, `6` Shadow, `7` Terrain mask | `0` (Off) | Shows one G-buffer channel or mask in place of the lit scene. It has no effect while `better_lighting` is Off. |
+| `bls_debug_view` | `0` Off, `1` Material, `2` Normal, `3` Roughness, `4` Metalness, `5` Occlusion, `6` Shadow, `7` Terrain mask, `8` Contact shadows | `0` (Off) | Shows one G-buffer channel, mask or shadow view in place of the lit scene. It has no effect while `better_lighting` is Off. |
 | `bls_terrain_shine` | `0.0` to `1.0` | `0.5` | Scales the reflection and the sun highlight on terrain pixels and raises their roughness floor. `1.0` gives the game's own picture. It has no effect while `better_lighting` is Off. |
 | `bls_sky_ambient` | `0.0` to `1.0` | `0.5` | Tints the indirect light towards the sky hue on up-facing surfaces and the ground hue on down-facing surfaces. `0.0` gives the game's own picture. It has no effect while `better_lighting` is Off. |
 | `bls_ao_target` | `0` Indirect only, `1` As before | `0` (Indirect only) | Chooses whether the host AO darkens only the ambient and reflection terms in the BLS lit pass or the whole lit colour after the lit draws. |
+| `bls_contact_shadows` | `0.0` to `1.0` | `1.0` | Scales the strength of the screen-space contact shadows in both host lit programs. `0.0` gives the picture without contact shadows. It has no effect while `better_lighting` is Off. |
 
 The card Lighting comes after the card Colour grading and before the card Ambient occlusion.
 
@@ -26,7 +27,7 @@ The card Lighting comes after the card Colour grading and before the card Ambien
 The substitution runs in `vk_render_draw` in `engine/src/nx/gpu/vk/render.c`, after the renderer chooses the fragment program of the draw. The renderer replaces the program only when all these conditions hold, and the interface check below passes.
 
 - The setting `better_lighting` is On.
-- The fragment program has the hash `0x89619027ba43e5d3` (`BLS_LIT_HASH`), or it has the hash `0xfddd1ce88da11da0` (`BLS_LIT_HASH_SECOND`) and the debug view is Off.
+- The fragment program has the hash `0x89619027ba43e5d3` (`BLS_LIT_HASH`), or it has the hash `0xfddd1ce88da11da0` (`BLS_LIT_HASH_SECOND`) and the debug view is Off or Contact shadows.
 - The program has no variant key. A draw with a variant key is drawn by the game's program, and one line says so for the session.
 
 The debug view or a host lit program then replaces the program, as [The lit program](#the-lit-program) describes.
@@ -41,7 +42,7 @@ The host program reads each G-buffer texture at the pixel that the game program 
 
 ## The debug views and the log lines
 
-Each view is one build of `engine/src/nx/gpu/vk/shaders/bls_debug.frag`, with the define `BLS_VIEW` set from 1 to 7. Each view writes an opaque colour to every pixel of the scene.
+Each of the views 1 to 7 is one build of `engine/src/nx/gpu/vk/shaders/bls_debug.frag`, with the define `BLS_VIEW` set from 1 to 7. Each of these views writes an opaque colour to every pixel of the scene. View 8 is not a build of that shader. The two host lit programs draw it in place of their lit colour.
 
 - Material: a colour from the palette of the 6-bit material id. The id is in the alpha byte of the base colour texture (slot 4). The palette has 4 levels for each channel. The colour is at full strength when the sun shadow bit is set, and at half strength when it is not.
 - Normal: the decoded normal of the normal texture (slot 0), mapped from the range minus 1 to 1 to the range 0 to 1.
@@ -50,6 +51,7 @@ Each view is one build of `engine/src/nx/gpu/vk/shaders/bls_debug.frag`, with th
 - Occlusion: one minus the red channel of the metal texture, shown as grey.
 - Shadow: the red channel of the sun shadow mask (slot 10) for a pixel whose material has the sun shadow bit. Other pixels are blue.
 - Terrain mask: red for a pixel with the material byte 66 and an empty `0x2E` record, which is a terrain pixel for `bls_terrain_shine`. A pixel with the material byte 66 and a filled `0x2E` record is yellow. Each other pixel is the base colour at 25 percent.
+- Contact shadows (view 8): red is the shadow that the contact shadows add, and blue is the shadow that the game has already.
 
 The renderer writes a line that starts with `bls: lit` for each lit program hash. It writes the line at the first draw and at each change of a printed value. The line gives the depth and stencil state, the targets, the draw counts and topology, and the address, size and format of the textures with the handles 0x2A, 0x2E, 0x34, 0x36 and 0x3A. The renderer writes at most 16 such lines for each hash in a session. The line is written while `better_lighting` is On, also when the debug view is Off.
 
@@ -57,25 +59,26 @@ Other lines report a refusal. One names the first interface difference. One name
 
 ## The lit program
 
-With `better_lighting` On and the debug view Off, the lit draw of the program `0x89619027ba43e5d3` is drawn by the host lit program. Its source is `engine/src/nx/gpu/vk/shaders/bls_lit.frag`. The function `bls_select` in `engine/src/nx/gpu/vk/bls_math.h` chooses the program of each lit draw, with these rules.
+With `better_lighting` On and the debug view Off or Contact shadows, the lit draw of the program `0x89619027ba43e5d3` is drawn by the host lit program. Its source is `engine/src/nx/gpu/vk/shaders/bls_lit.frag`. The function `bls_select` in `engine/src/nx/gpu/vk/bls_math.h` chooses the program of each lit draw, with these rules.
 
 - The game's program is drawn unless the setting is On, the program is one of the two lit programs, the draw has no variant key, and the interface check of that program passes.
-- When those conditions hold and the debug view is not Off, the debug view replaces `0x89619027ba43e5d3`, and `0xfddd1ce88da11da0` stays the game's program.
-- When those conditions hold and the debug view is Off, the host lit program of that game program is drawn.
+- When those conditions hold and the debug view is one of the views 1 to 7, the debug view replaces `0x89619027ba43e5d3`, and `0xfddd1ce88da11da0` stays the game's program.
+- When those conditions hold and the debug view is Off or Contact shadows, the host lit program of that game program is drawn.
 
 The host lit program is our own program for the behavior of the game's lit program. It is not a copy of the game's program. It reads every value from the game's textures, constant banks and push constants at run time, and it has the game's interface.
 
-The program `0xfddd1ce88da11da0` (`BLS_LIT_HASH_SECOND`) lights the base ground (stencil 1) with its own 16-tap cascade shadow and cloud shadow. When `better_lighting` is On and `bls_debug_view` is Off, it is replaced by the second variant of `bls_lit.frag` (`BLS_LIT_SECOND=1`). Its own interface check, `bls_iface_second` in `engine/src/nx/gpu/vk/bls.c` and `bls_iface_diff_second` in `bls_math.h`, checks 12 texture slots (`BLS_SLOT_COUNT_SECOND`), the constant banks and the size of bank 1. A difference writes one line, and only the second lit draw keeps the game's program. The first lit program is still replaced.
+The program `0xfddd1ce88da11da0` (`BLS_LIT_HASH_SECOND`) lights the base ground (stencil 1) with its own 16-tap cascade shadow and cloud shadow. When `better_lighting` is On and `bls_debug_view` is Off or Contact shadows, it is replaced by the second variant of `bls_lit.frag` (`BLS_LIT_SECOND=1`). Its own interface check, `bls_iface_second` in `engine/src/nx/gpu/vk/bls.c` and `bls_iface_diff_second` in `bls_math.h`, checks 12 texture slots (`BLS_SLOT_COUNT_SECOND`), the constant banks and the size of bank 1. A difference writes one line, and only the second lit draw keeps the game's program. The first lit program is still replaced.
 
 If the first lit module cannot be made, the substitution is off for the rest of the run, so the game's program is drawn. One line says so: `bls: the lit program cannot make its fragment module: the game's lit program is drawn`. If the second lit module cannot be made, only the second lit draw keeps the game's program, and the line is `bls: the second lit program cannot make its fragment module: the game's lit program is drawn`.
 
 ## The lighting settings
 
-Three settings in the Lighting card adjust the host lit programs while `better_lighting` is On.
+Four settings in the Lighting card adjust the host lit programs while `better_lighting` is On.
 
 - Terrain shine (`bls_terrain_shine`, default `0.5`): on a terrain pixel (material byte 66 and an empty `0x2E` record), it scales the reflection and the sun highlight and raises the roughness floor to 0.6. At `1.0`, the picture is the game's own.
 - Sky ambient (`bls_sky_ambient`, default `0.5`): tints the indirect light by blending between the sky colour on up-facing surfaces and the down side of the diffuse cube on down-facing surfaces, using the world normal. Only the hue changes, because each colour is divided by its Rec. 709 luma so the brightness of the ambient term stays the same. At `0.0`, the picture is the game's own.
 - AO target (`bls_ao_target`, default `0`, Indirect only): when set to Indirect only, the host AO runs before the lit pass and darkens only the ambient and reflection terms in `bls_lit.frag`, as [ambient-occlusion.md](ambient-occlusion.md) describes.
+- Contact shadows (`bls_contact_shadows`, default `1.0`): `bls_contact` in `engine/src/nx/gpu/vk/shaders/bls_lit.frag` runs a screen-space ray march in both lit programs, and `engine/src/nx/gpu/vk/bls_math.h` holds the same formulas and constants, which `engine/tests/bls_math.c` tests. The ray goes from the surface toward the sun for 0.5 world units, in 4 to 64 steps by the length of the ray on the screen, and 5 bisections find the entry into the occluder. The occluder thickness is 0.1, with full weight up to half of it and then linear to 0. The amount falls with the distance along the ray as `1 - t * t`, and the bias is 0.002 times the depth. The shadow fades from a view depth of 30 to 60, and from a ray depth of 50 the bias is as large as the thickness, so no shadow is left there. It multiplies the sun shadow of the direct light only, so the ambient, the reflection and the local light do not change. It does not run where the game's sun factor is 0.01 or less, and strength 0 gives the picture without contact shadows. For each lit pixel, the march takes up to 64 depth reads along the ray plus the bisection, and the cost in a frame was not measured.
 
 ## The SNX_BLS_DIFF diagnostic
 
@@ -103,7 +106,7 @@ A measured frame writes one line of this form, when the schedule below asks for 
 
 A line is written for the measured frames 1 to 8, and then for each 300th measured frame after them, which is frame 308, frame 608 and so on. At most 64 lines are written for a run.
 
-While the variable is set, each measured lit draw is drawn twice, copied and compared, and the counters are read back on each frame. The frame rate drops. In the user's runs it was about 13 to 55 fps, against 60 fps without the variable. To compare against the game's own picture, set `bls_terrain_shine` to `1.0`, `bls_sky_ambient` to `0.0` and `bls_ao_target` to `1` (As before), because other values change the lighting on purpose. The diagnostic does not measure the second lit program.
+While the variable is set, each measured lit draw is drawn twice, copied and compared, and the counters are read back on each frame. The frame rate drops. In the user's runs it was about 13 to 55 fps, against 60 fps without the variable. To compare against the game's own picture, set `bls_terrain_shine` to `1.0`, `bls_sky_ambient` to `0.0`, `bls_ao_target` to `1` (As before) and `bls_contact_shadows` to `0.0`, because other values change the lighting on purpose. The diagnostic does not measure the second lit program.
 
 A frame is a fault when any pixel is in bucket 3 (`h3`) or bucket 4 (`h4`) or is NaN. A fault frame logs one line of the form `bls: diff fault frame=... max_abs=... nan=... cls=...` and the state of up to 8 measured draws (`bls: diff fault draw=... blend=... img34=... img36=...`), with `bank3_49c=...` when the bound range of bank 3 holds it. At most 32 fault frames are logged per run, after which `bls: diff fault: line limit reached` is written.
 
@@ -125,6 +128,7 @@ Three environment variables, all off by default and read once per run, log facts
 - The existing passes, the AO, the foliage light and the volumetric fog, read the G-buffer and not the lit colour. Whether they give the same result over a debug view as over the game's lit colour is not checked.
 - In one long run, one measured frame near the entry of a cave differed in all material classes. A later run that entered a cave did not show it. The diagnostic logs one measured frame in 300, so a fault of a single frame can be missed.
 - The host test `bls_math` in `engine/tests/bls_math.c` covers the pure rules. The shader and the GPU path have no host test.
+- Contact shadows see only what is in the depth image on the screen. A fine comb of thin lines can stay at the edge of a shadow. A large vertical body gets less contact shadow than it should. A larger thickness gives false shadow behind thin parts such as a foot.
 
 ## Plan
 
@@ -132,14 +136,14 @@ The plan of the project has four phases.
 
 - Phase 1: a host lighting program that gives the same picture as the game. Done.
 - Phase 2: lighting by material id, with less false shine, while Pokemon and people keep the anime look. It adds sky-linked ambient light and ambient occlusion on the ambient term only. The terrain shine, the sky ambient and the AO on the indirect light are in the code. The terrain shine changes only the terrain pixels. Rock, bark and the other materials keep the shine of the game, because the values that the lit program reads do not separate them from Pokemon and people.
-- Phase 3: short contact shadows from depth, and the foliage light folded into BLS. Not written yet.
+- Phase 3: short contact shadows from depth (written), and the foliage light folded into BLS (not written yet).
 - Phase 4: later, with their own switches, half-resolution SSGI with one bounce and a link to a filmic tone map. Not written yet.
 
 The cloud shadow distance and the shadow cascade distance are settings of their own, described in [shadow-settings.md](shadow-settings.md).
 
 ## Current state
 
-- Units 1 and 2 and the terrain shine, sky ambient and AO target settings are in the code. With a debug view chosen, On draws that view in place of the lit scene. With the debug view Off, On draws both lit draws with the host lit programs, as [The lit program](#the-lit-program) describes.
-- Contact shadows from depth, the foliage light folded into BLS, SSGI and the link to a filmic tone map are not written yet.
+- Units 1 and 2, the terrain shine, sky ambient and AO target settings, and the contact shadows are in the code. With one of the debug views 1 to 7 chosen, On draws that view in place of the lit scene. With the debug view Off or Contact shadows, On draws both lit draws with the host lit programs, as [The lit program](#the-lit-program) describes.
+- The foliage light folded into BLS, SSGI and the link to a filmic tone map are not written yet.
 - Both `better_lighting` and `bls_debug_view` default to Off. `bls_terrain_shine` defaults to `0.5`, `bls_sky_ambient` defaults to `0.5`, and `bls_ao_target` defaults to `0` (Indirect only).
 - With `SNX_BLS_DIFF=1`, the lit program matched the game program in the check scenes: Jubilife Village and the Obsidian Fieldlands in the morning, by day, in the evening and at night, indoors, in a cave, and with a Pokemon close to the camera. In the logged frames the largest difference was at most 0.06, and every `cls` number was 0, so no pixel of any class differed by more than 1 in 16. A run without the variable kept 60 fps.

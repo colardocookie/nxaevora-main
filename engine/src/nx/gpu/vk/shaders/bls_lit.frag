@@ -33,7 +33,7 @@ layout(set = 1, binding = 3) uniform BlsBank3 { uvec4 word[4096]; } b3;
 layout(set = 1, binding = 4) uniform BlsBank4 { uvec4 word[4096]; } b4;
 layout(set = 1, binding = 5) uniform BlsBank5 { uvec4 word[4096]; } b5;
 layout(set = 1, binding = 16) uniform BlsBank16 { uvec4 word[4096]; } b16;
-layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[2]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine; [1].y: the sky ambient
+layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[2]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine; [1].y: the sky ambient; [1].z: the contact shadows; [1].w 1 for the Contact shadows debug view
 #else
 // The game program's fragment set 1: its texture slots and constant banks (spec 6-9).
 layout(set = 1, binding = 34) uniform sampler2D u_normal;       // slot 0, 0x2C: octahedral normal and roughness
@@ -53,7 +53,7 @@ layout(set = 1, binding = 1) uniform BlsBank1 { uvec4 word[4096]; } b1;
 layout(set = 1, binding = 3) uniform BlsBank3 { uvec4 word[4096]; } b3;
 layout(set = 1, binding = 4) uniform BlsBank4 { uvec4 word[4096]; } b4;
 layout(set = 1, binding = 16) uniform BlsBank16 { uvec4 word[4096]; } b16;
-layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[2]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine; [1].y: the sky ambient
+layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[2]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine; [1].y: the sky ambient; [1].z: the contact shadows; [1].w 1 for the Contact shadows debug view
 #endif
 // The host AO of the indirect term at binding 47: the resolved AO, or white (1) when the AO is not applied.
 layout(set = 1, binding = 47) uniform sampler2D u_ao;
@@ -193,20 +193,181 @@ int fetch_axis(float fragment, float reciprocal, float scale, bool scaled, bool 
     return int(floor(pixel));
 }
 
-// The pixel of a texture slot: its scaled and own-position bits in the push block give the mapping (spec 5, 9).
-ivec2 fetch_pixel(uint slot) {
+// The pixel of a texture slot at a fragment position: its scaled and own-position bits in the push block give the
+// mapping (spec 5, 9).
+ivec2 fetch_pixel(uint slot, vec2 pos) {
     float reciprocal = render_scale.scale[0].x;
     float scale = render_scale.scale[0].z;
     bool scaled = ((pc.texel.x >> slot) & 1u) != 0u;
     bool own = ((pc.texel.z >> slot) & 1u) != 0u;
-    return ivec2(fetch_axis(gl_FragCoord.x, reciprocal, scale, scaled, own),
-                 fetch_axis(gl_FragCoord.y, reciprocal, scale, scaled, own));
+    return ivec2(fetch_axis(pos.x, reciprocal, scale, scaled, own),
+                 fetch_axis(pos.y, reciprocal, scale, scaled, own));
+}
+
+// The pixel of a texture slot at this fragment.
+ivec2 fetch_pixel(uint slot) { return fetch_pixel(slot, gl_FragCoord.xy); }
+
+// Unit E, the contact shadows: a short depth-buffer ray march toward the sun. The host mirrors in bls_math.h use the
+// same formulas. The constants are start values for the trial.
+const int BLS_CONTACT_STEPS_MIN = 4;
+const int BLS_CONTACT_STEPS_MAX = 64;
+const int BLS_CONTACT_REFINE = 5;
+const float BLS_CONTACT_LENGTH = 0.5;
+const float BLS_CONTACT_THICKNESS = 0.1;
+const float BLS_CONTACT_BIAS = 0.002;
+const float BLS_CONTACT_FADE_START = 30.0;
+const float BLS_CONTACT_FADE_END = 60.0;
+// Below this sun factor the contact shadow can change the sun by 1 % at most, and the cascade value does not reach 0.
+const float BLS_CONTACT_MIN_SUN = 0.01;
+
+// True when the sun factor shadow is above BLS_CONTACT_MIN_SUN (a NaN gives false), so the march can run.
+bool bls_contact_lit(float shadow) { return shadow > BLS_CONTACT_MIN_SUN; }
+
+// The step count from the screen length of the ray in fragment pixels: ceil(pixels) held to
+// BLS_CONTACT_STEPS_MIN..BLS_CONTACT_STEPS_MAX; a value not > 0, a NaN or an infinite value gives the minimum.
+int bls_contact_steps(float pixels) {
+    if (!(pixels > 0.0) || isinf(pixels)) return BLS_CONTACT_STEPS_MIN;
+    const float steps = ceil(pixels);
+    if (steps < float(BLS_CONTACT_STEPS_MIN)) return BLS_CONTACT_STEPS_MIN;
+    if (steps > float(BLS_CONTACT_STEPS_MAX)) return BLS_CONTACT_STEPS_MAX;
+    return int(steps);
+}
+
+// Distance fade of the contact shadows: 1 up to the start, 0 from the end, linear between.
+float bls_contact_fade(float view_depth) {
+    if (!(view_depth > BLS_CONTACT_FADE_START)) return 1.0;
+    if (view_depth >= BLS_CONTACT_FADE_END) return 0.0;
+    return (BLS_CONTACT_FADE_END - view_depth) / (BLS_CONTACT_FADE_END - BLS_CONTACT_FADE_START);
+}
+
+// View depth of a stored depth at NDC: 1 / (row 0xCC..0xFC of bank 4), or 0 when the divisor is not > 0.
+float bls_contact_scene_depth(vec2 ndc, float d) {
+    const float denom = b4f(0xCCu) * ndc.x + b4f(0xDCu) * ndc.y + b4f(0xECu) * d + b4f(0xFCu);
+    return denom > 0.0 ? 1.0 / denom : 0.0;
+}
+
+// The weight of a surface depth scene_w for a ray depth ray_w, 0..1: 0 when the scene depth is not > 0 or delta =
+// ray_w - scene_w is not > BLS_CONTACT_BIAS * ray_w; 1 up to half BLS_CONTACT_THICKNESS; then linear to 0 at
+// BLS_CONTACT_THICKNESS.
+float bls_contact_weight(float ray_w, float scene_w) {
+    if (!(scene_w > 0.0)) return 0.0;
+    const float delta = ray_w - scene_w;
+    if (!(delta > BLS_CONTACT_BIAS * ray_w)) return 0.0;
+    const float half_thickness = 0.5 * BLS_CONTACT_THICKNESS;
+    if (delta <= half_thickness) return 1.0;
+    if (delta >= BLS_CONTACT_THICKNESS) return 0.0;
+    return (BLS_CONTACT_THICKNESS - delta) / (BLS_CONTACT_THICKNESS - half_thickness);
+}
+
+// The contact shadow amount of a weight at t: weight * (1 - t * t).
+float bls_contact_amount(float weight, float t) { return weight * (1.0 - t * t); }
+
+// Visibility: 1 - strength * fade * amount, and 1 when the strength or the amount is not > 0.
+float bls_contact_visibility(float strength, float fade, float amount) {
+    if (!(strength > 0.0) || !(amount > 0.0)) return 1.0;
+    return 1.0 - strength * fade * amount;
+}
+
+// Step parameter t = (i + 1) / steps, so the last sample is t = 1.
+float bls_contact_step(int i, int steps) { return (float(i) + 1.0) / float(steps); }
+
+// Project a world point with bank 4's row-vector view-projection: clip.x is x*[0x00] + y*[0x10] +
+// z*[0x20] + [0x30], and the same for y, z and w from 0x04, 0x08 and 0x0C.
+vec4 bls_contact_project(vec3 p) {
+    return vec4(
+        p.x * b4f(0x00u) + p.y * b4f(0x10u) + p.z * b4f(0x20u) + b4f(0x30u),
+        p.x * b4f(0x04u) + p.y * b4f(0x14u) + p.z * b4f(0x24u) + b4f(0x34u),
+        p.x * b4f(0x08u) + p.y * b4f(0x18u) + p.z * b4f(0x28u) + b4f(0x38u),
+        p.x * b4f(0x0Cu) + p.y * b4f(0x1Cu) + p.z * b4f(0x2Cu) + b4f(0x3Cu));
+}
+
+// One sample of the march at t: x is the weight, y is 1 when the sample is out of the screen or the depth image.
+vec2 bls_contact_sample(uint slot, vec3 start, vec3 end, vec2 ndc_pixel, vec2 ndc_grad, ivec2 depth_size, float t) {
+    const vec3 p = mix(start, end, t);
+    const vec4 clip = bls_contact_project(p);
+    if (!(clip.w > 0.0)) return vec2(0.0, 0.0);
+    const vec2 ndc_step = clip.xy / clip.w;
+    if (any(lessThan(ndc_step, vec2(-1.0))) || any(greaterThan(ndc_step, vec2(1.0)))) return vec2(0.0, 1.0);
+    const vec2 frag = gl_FragCoord.xy + (ndc_step - ndc_pixel) / ndc_grad;
+    const ivec2 at = fetch_pixel(slot, floor(frag) + 0.5);
+    if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, depth_size))) return vec2(0.0, 1.0);
+    const float d = texelFetch(u_depth, at, 0).r;
+    const float scene_w = bls_contact_scene_depth(ndc_step, d);
+    return vec2(bls_contact_weight(clip.w, scene_w), 0.0);
+}
+
+// The contact visibility in 0..1: a short depth-buffer march from world toward the sun; 1 when the strength is 0,
+// the sun is below the horizon, the surface faces away, the depth or gradient is not valid, or the fade is at its end.
+float bls_contact(uint slot, vec3 world, vec3 N, vec3 L, vec2 ndc_pixel, vec2 ndc_grad, float strength) {
+    if (!(strength > 0.0) || !(L.y > 0.0) || !(dot(N, L) > 0.0)) return 1.0;
+    if (!(abs(ndc_grad.x) > 0.0) || !(abs(ndc_grad.y) > 0.0)) return 1.0;
+    const float d_pixel = texelFetch(u_depth, fetch_pixel(slot), 0).r;
+    const float w = b4f(0xCCu) * ndc_pixel.x + b4f(0xDCu) * ndc_pixel.y + b4f(0xECu) * d_pixel + b4f(0xFCu);
+    if (!(w > 0.0)) return 1.0;
+    const float view_depth = 1.0 / w;
+    if (!(view_depth < BLS_CONTACT_FADE_END)) return 1.0;
+    const vec3 start = world + N * (BLS_CONTACT_BIAS * view_depth);
+    const vec3 end = start + L * BLS_CONTACT_LENGTH;
+    const float fade = bls_contact_fade(view_depth);
+    const ivec2 depth_size = textureSize(u_depth, 0);
+    int steps = BLS_CONTACT_STEPS_MAX;
+    const vec4 clip_end = bls_contact_project(end);
+    if (clip_end.w > 0.0) {
+        const vec4 clip_start = bls_contact_project(start);
+        const vec2 ndc_start = clip_start.xy / clip_start.w;
+        const vec2 ndc_end = clip_end.xy / clip_end.w;
+        steps = bls_contact_steps(length((ndc_end - ndc_start) / ndc_grad));
+    }
+    float best = 0.0;
+    float entry_t = 0.0;
+    float previous_t = 0.0;
+    float previous_weight = 0.0;
+    for (int i = 0; i < steps; ++i) {
+        const float t = bls_contact_step(i, steps);
+        const vec2 sampled = bls_contact_sample(slot, start, end, ndc_pixel, ndc_grad, depth_size, t);
+        if (sampled.y > 0.0) break;
+        const float weight = sampled.x;
+        if (weight > 0.0 && !(previous_weight > 0.0)) {
+            float lower_t = previous_t;
+            float upper_t = t;
+            for (int r = 0; r < BLS_CONTACT_REFINE; ++r) {
+                const float middle_t = 0.5 * (lower_t + upper_t);
+                const float middle_weight =
+                    bls_contact_sample(slot, start, end, ndc_pixel, ndc_grad, depth_size, middle_t).x;
+                if (middle_weight > 0.0) upper_t = middle_t;
+                else lower_t = middle_t;
+            }
+            entry_t = upper_t;
+        }
+        if (weight > 0.0) best = max(best, bls_contact_amount(weight, entry_t));
+        if (weight >= 1.0) break;
+        previous_t = t;
+        previous_weight = weight;
+    }
+    return bls_contact_visibility(strength, fade, best);
+}
+
+// Debug view, the shadow that the game has without the contact shadows: clamp(1 - shadow_f, 0, 1).
+float bls_contact_game(float shadow_f) { return clamp(1.0 - shadow_f, 0.0, 1.0); }
+
+// Debug view, the shadow that the contact shadows add: clamp(shadow_f - shadow_direct, 0, 1).
+float bls_contact_added(float shadow_f, float shadow_direct) {
+    return clamp(shadow_f - shadow_direct, 0.0, 1.0);
+}
+
+// Contact shadows debug view: base * 0.25 with blue for the shadow that the game already has, and red for the shadow
+// that the contact shadows add.
+vec3 bls_contact_debug(vec3 base, float shadow_f, float shadow_direct) {
+    const float game = bls_contact_game(shadow_f);
+    const float added = bls_contact_added(shadow_f, shadow_direct);
+    return mix(base * 0.25 + vec3(0.0, 0.0, 0.5 * game), vec3(1.0, 0.0, 0.0), added);
 }
 
 void main() {
     // spec 4: the screen UV, from the fragment's NDC and the bank-3 scale.
     float ndcx = v_attr0.x / v_attr0.w;
     float ndcy = v_attr0.y / v_attr0.w;
+    const vec2 ndc_grad = vec2(dFdx(ndcx), dFdy(ndcy));
     vec2 u = vec2((ndcx * 0.5 + 0.5) * b3f(0x628u), (ndcy * (-0.5) + 0.5) * b3f(0x62Cu));
 
 #if BLS_LIT_SECOND
@@ -366,6 +527,10 @@ void main() {
     float nlr = sat((NdotL - b3f(0x1C8u + 16u * li)) /
                     nmax(b3f(0x1CCu + 16u * li) - b3f(0x1C8u + 16u * li), b1f(0x20u)));
     float shadow_f = 1.0 + b3f(BLS_SUN_SHADOW) * (nlr * cascade_cloud - 1.0);
+    float contact = 1.0;
+    if (render_scale.scale[1].z > 0.0 && L.y > 0.0 && NdotL > 0.0 && bls_contact_lit(nlr * cascade_cloud))
+        contact = bls_contact(0u, world, N, L, vec2(ndcx, ndcy), ndc_grad, render_scale.scale[1].z);
+    float shadow_direct = 1.0 + b3f(BLS_SUN_SHADOW) * (nlr * cascade_cloud * contact - 1.0);
 #else
     // spec 18-19: the occlusion and the fade.
     float occ_tex = texture(u_occlusion, u).r;
@@ -383,6 +548,10 @@ void main() {
     float nlr = sat((NdotL - b3f(0x1C8u + 16u * li)) /
                     nmax(b3f(0x1CCu + 16u * li) - b3f(0x1C8u + 16u * li), b1f(0x20u)));
     float shadow_f = 1.0 + fade * b3f(0x678u) * (nlr * mask - 1.0);
+    float contact = 1.0;
+    if (render_scale.scale[1].z > 0.0 && L.y > 0.0 && NdotL > 0.0 && bit1 != 0u && bls_contact_lit(nlr * mask))
+        contact = bls_contact(1u, world, N, L, vec2(ndcx, ndcy), ndc_grad, render_scale.scale[1].z);
+    float shadow_direct = 1.0 + fade * b3f(0x678u) * (nlr * mask * contact - 1.0);
 #endif
 
     // spec 24-25: the specular lobe; the second program always uses GGX (explorer-8 Differs 4).
@@ -444,10 +613,10 @@ void main() {
 #if BLS_LIT_SECOND
     // new line 14: shadowF enters as the fused Fma(shadowF, lit - D, D) with the direct light lit.
     vec3 direct_lit = sun * (lobe * m + b1f(BLS_VOLUME) * a);
-    vec3 direct = fma(vec3(shadow_f), direct_lit - diffuse, diffuse);
+    vec3 direct = fma(vec3(shadow_direct), direct_lit - diffuse, diffuse);
 #else
-    vec3 direct = shadow_f * occ_mix * sun * (lobe * m + b1f(0x34u) * a) +
-                  (1.0 - shadow_f * occ_mix) * diffuse;
+    vec3 direct = shadow_direct * occ_mix * sun * (lobe * m + b1f(0x34u) * a) +
+                  (1.0 - shadow_direct * occ_mix) * diffuse;
 #endif
     vec3 vol3a = texture(u_unknown, u).rgb;
 #if BLS_LIT_SECOND
@@ -538,6 +707,7 @@ void main() {
         float gate = nmin(2.0 * a4, 1.0) * f2 * (1.0 - tc * tc * (3.0 - 2.0 * tc));
         out_rgb = lerp3(fogged, C.rgb * cov, gate);
     }
+    if (render_scale.scale[1].w > 0.5) out_rgb = bls_contact_debug(base, shadow_f, shadow_direct);
     o_colour = vec4(out_rgb, 1.0);
 
     // spec 42: the push-constant debug kill, after the store, with the game program's condition.

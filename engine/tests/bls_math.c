@@ -47,23 +47,28 @@ static void test_iface(void) {
     assert(bls_iface_diff(NULL, type, array, bls_bank_mask()) == BLS_IFACE_BANKS);
 }
 
-/* Decision 2: Off gives the game program. On gives the debug view when one is chosen and the lit program when the
-   view is Off, under the same hash, variant-key and interface conditions as before. Each condition false alone gives
-   the game program. Decision 3: the second hash gives the second lit program only with the view Off; with a debug view
-   on it keeps the game program. */
+/* Decision 2: Off and Contact shadows give the lit program; the other views give the debug view, under the same
+   hash, variant-key and interface conditions as before. Each condition false alone gives the game program. Decision 3:
+   the second hash gives the second lit program only with the view Off or Contact shadows; with another debug view on
+   it keeps the game program. */
 static void test_select(void) {
     const uint64_t hash = BLS_LIT_HASH;
-    for (int view = BLS_VIEW_OFF; view <= BLS_VIEW_TERRAIN; ++view) {
+    for (int view = BLS_VIEW_OFF; view <= BLS_VIEW_CONTACT; ++view) {
+        const int lit = view == BLS_VIEW_OFF || view == BLS_VIEW_CONTACT;
         assert(bls_select(0, view, hash, 1, 1) == BLS_PROGRAM_GAME);
         assert(bls_select(1, view, hash, 0, 1) == BLS_PROGRAM_GAME);
         assert(bls_select(1, view, hash, 1, 0) == BLS_PROGRAM_GAME);
         assert(bls_select(1, view, BLS_LIT_HASH_SECOND, 1, 1) ==
-               (view == BLS_VIEW_OFF ? BLS_PROGRAM_LIT_SECOND : BLS_PROGRAM_GAME));
+               (lit ? BLS_PROGRAM_LIT_SECOND : BLS_PROGRAM_GAME));
         assert(bls_select(0, view, BLS_LIT_HASH_SECOND, 1, 1) == BLS_PROGRAM_GAME);
         assert(bls_select(1, view, BLS_LIT_HASH_SECOND, 0, 1) == BLS_PROGRAM_GAME);
         assert(bls_select(1, view, BLS_LIT_HASH_SECOND, 1, 0) == BLS_PROGRAM_GAME);
-        assert(bls_substitute(1, view, BLS_LIT_HASH_SECOND, 1, 1) == (view == BLS_VIEW_OFF));
+        assert(bls_substitute(1, view, BLS_LIT_HASH_SECOND, 1, 1) == lit);
         assert(bls_substitute(0, view, hash, 1, 1) == 0);
+        if (lit) {
+            assert(bls_select(1, view, hash, 1, 1) == BLS_PROGRAM_LIT);
+            assert(bls_substitute(1, view, hash, 1, 1) == 1);
+        }
     }
     for (int view = BLS_VIEW_MATERIAL; view <= BLS_VIEW_TERRAIN; ++view) {
         assert(bls_select(1, view, hash, 1, 1) == BLS_PROGRAM_DEBUG);
@@ -134,7 +139,7 @@ static void test_palette(void) {
     bls_palette_colour(0, NULL);
 }
 
-/* The names of the debug views map to their values and off is 0; a value out of 0 to 7 gives 0. */
+/* The names of the debug views map to their values and off is 0; a value out of 0 to 8 gives 0. */
 static void test_debug_view(void) {
     assert(BLS_VIEW_OFF == 0);
     assert(BLS_VIEW_MATERIAL == 1);
@@ -144,9 +149,11 @@ static void test_debug_view(void) {
     assert(BLS_VIEW_OCCLUSION == 5);
     assert(BLS_VIEW_SHADOW == 6);
     assert(BLS_VIEW_TERRAIN == 7);
-    for (int i = 0; i <= BLS_VIEW_TERRAIN; ++i) assert(bls_debug_view(i) == i);
+    assert(BLS_VIEW_CONTACT == 8);
+    for (int i = 0; i <= BLS_VIEW_CONTACT; ++i) assert(bls_debug_view(i) == i);
     assert(bls_debug_view(-1) == 0);
-    assert(bls_debug_view(8) == 0);
+    assert(bls_debug_view(8) == 8);
+    assert(bls_debug_view(9) == 0);
 }
 
 /* The terrain model byte: 66/255 is terrain; 65/255, 67/255 and 0 are not. */
@@ -239,6 +246,152 @@ static void test_sky_ambient_factor(void) {
     assert(bls_sky_ambient_factor(0.0f, 3.0f) == 1.0f);
     assert(bls_sky_ambient_factor(1.0f, 0.5f) == 0.5f);
     assert(bls_sky_ambient_factor(0.5f, 3.0f) == 2.0f);
+}
+
+/* The contact shadows setting: -1 gives 0, 0.25 gives 0.25, 2 gives 1, and a NaN gives the default 1. */
+static void test_contact_clamp(void) {
+    assert(bls_contact_clamp(-1.0f) == 0.0f);
+    assert(bls_contact_clamp(0.25f) == 0.25f);
+    assert(bls_contact_clamp(2.0f) == 1.0f);
+    assert(bls_contact_clamp(NAN) == 1.0f);
+}
+
+/* The distance fade: 1 up to 30, 0.5 at 45, 0 from 60, and 1 at 0 and 0 at 100. */
+static void test_contact_fade(void) {
+    assert(bls_contact_fade(0.0f) == 1.0f);
+    assert(bls_contact_fade(30.0f) == 1.0f);
+    assert(bls_contact_fade(45.0f) == 0.5f);
+    assert(bls_contact_fade(60.0f) == 0.0f);
+    assert(bls_contact_fade(100.0f) == 0.0f);
+}
+
+/* The step count: 0, -1, a NaN and infinity give 4; 3 gives 4; 10.2 gives 11; 32 gives 32; 40 gives 40; 64 gives
+   64; 65 gives 64; 500 gives 64. */
+static void test_contact_steps(void) {
+    assert(bls_contact_steps(0.0f) == 4);
+    assert(bls_contact_steps(-1.0f) == 4);
+    assert(bls_contact_steps(NAN) == 4);
+    assert(bls_contact_steps(INFINITY) == 4);
+    assert(bls_contact_steps(3.0f) == 4);
+    assert(bls_contact_steps(10.2f) == 11);
+    assert(bls_contact_steps(32.0f) == 32);
+    assert(bls_contact_steps(40.0f) == 40);
+    assert(bls_contact_steps(64.0f) == 64);
+    assert(bls_contact_steps(65.0f) == 64);
+    assert(bls_contact_steps(500.0f) == 64);
+}
+
+/* The weight at ray depth 10 (bias 0.002 * 10 = 0.02, thickness 0.1 and its half 0.05): a scene at 11 is in front, at
+   9.99 inside the bias, at 9.97 at weight 1, at 9.925 at weight 0.5, at 9.85 behind the thickness; a scene depth of 0
+   or -1 gives 0. */
+static void test_contact_weight(void) {
+    assert(bls_contact_weight(10.0f, 11.0f) == 0.0f);
+    assert(bls_contact_weight(10.0f, 9.99f) == 0.0f);
+    assert(bls_contact_weight(10.0f, 9.97f) == 1.0f);
+    assert(fabsf(bls_contact_weight(10.0f, 9.925f) - 0.5f) < 1e-4f);
+    assert(bls_contact_weight(10.0f, 9.85f) == 0.0f);
+    assert(bls_contact_weight(10.0f, 0.0f) == 0.0f);
+    assert(bls_contact_weight(10.0f, -1.0f) == 0.0f);
+}
+
+/* The amount weight * (1 - t * t): (1, 0) gives 1, (1, 0.5) gives 0.75, (0.5, 0.5) gives 0.375, (1, 1) gives 0. */
+static void test_contact_amount(void) {
+    assert(bls_contact_amount(1.0f, 0.0f) == 1.0f);
+    assert(bls_contact_amount(1.0f, 0.5f) == 0.75f);
+    assert(bls_contact_amount(0.5f, 0.5f) == 0.375f);
+    assert(bls_contact_amount(1.0f, 1.0f) == 0.0f);
+}
+
+/* The visibility 1 - strength * fade * amount: amount 0 or strength 0 is 1; strength 1 with fade 1 and amount 1 is
+   0; strength 0.5 gives 0.5; strength 1 with fade 0.5 and amount 0.5 gives 0.75. */
+static void test_contact_visibility(void) {
+    assert(bls_contact_visibility(1.0f, 1.0f, 0.0f) == 1.0f);
+    assert(bls_contact_visibility(0.0f, 1.0f, 1.0f) == 1.0f);
+    assert(bls_contact_visibility(1.0f, 1.0f, 1.0f) == 0.0f);
+    assert(bls_contact_visibility(0.5f, 1.0f, 1.0f) == 0.5f);
+    assert(bls_contact_visibility(1.0f, 0.5f, 0.5f) == 0.75f);
+}
+
+/* The step parameter: (0, 4) gives 0.25 and (3, 4) gives 1. */
+static void test_contact_step(void) {
+    assert(bls_contact_step(0, 4) == 0.25f);
+    assert(bls_contact_step(3, 4) == 1.0f);
+}
+
+/* The bisection of the entry: an occluder that starts at t = 0.3, between 0.25 and 0.5, gives an entry in
+   0.3..0.3 + 0.25 / 32. */
+typedef struct {
+    float start;
+} ContactOccluder;
+
+static float contact_occluder_weight(const void *context, float t) {
+    const ContactOccluder *occluder = context;
+    return t >= occluder->start ? 1.0f : 0.0f;
+}
+
+static void test_contact_refine(void) {
+    const ContactOccluder occluder = {0.3f};
+    const float entry = bls_contact_refine(contact_occluder_weight, &occluder, 0.25f, 0.5f);
+    assert(entry >= 0.3f && entry <= 0.3f + 0.25f / 32.0f);
+}
+
+/* The row-vector projection in bank 4's layout, with p = (2, -1, -4) and the matrix rows [1.5 0 0 0; 0 2 0 0;
+   0 0 3 -1; 0.25 -0.5 1.5 0]: clip.x = 2*1.5 + (-1)*0 + (-4)*0 + 0.25 = 3.25;
+   clip.y = 2*0 + (-1)*2 + (-4)*0 - 0.5 = -2.5; clip.z = 2*0 + (-1)*0 + (-4)*3 + 1.5 = -10.5;
+   clip.w = 2*0 + (-1)*0 + (-4)*(-1) + 0 = 4. A transposed layout would give clip.x 3 and clip.y -2. */
+static void test_contact_project(void) {
+    const float m[16] = {1.5f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f, 0.0f,
+                         0.0f, 0.0f, 3.0f, -1.0f, 0.25f, -0.5f, 1.5f, 0.0f};
+    const float p[3] = {2.0f, -1.0f, -4.0f};
+    float clip[4];
+    bls_contact_project(m, p, clip);
+    assert(clip[0] == 3.25f);
+    assert(clip[1] == -2.5f);
+    assert(clip[2] == -10.5f);
+    assert(clip[3] == 4.0f);
+}
+
+/* The sun test: below 0.01 the march does not run, above it does, and a NaN gives 0. */
+static void test_contact_lit(void) {
+    assert(bls_contact_lit(0.0f) == 0);
+    assert(bls_contact_lit(0.005f) == 0);
+    assert(bls_contact_lit(0.02f) == 1);
+    assert(bls_contact_lit(1.0f) == 1);
+    assert(bls_contact_lit(NAN) == 0);
+}
+
+/* The debug game shadow clamp(1 - shadow_f, 0, 1): 1 gives 0, 0.25 gives 0.75, 0 gives 1, 1.5 gives 0. */
+static void test_contact_game(void) {
+    assert(bls_contact_game(1.0f) == 0.0f);
+    assert(bls_contact_game(0.25f) == 0.75f);
+    assert(bls_contact_game(0.0f) == 1.0f);
+    assert(bls_contact_game(1.5f) == 0.0f);
+}
+
+/* The debug added shadow clamp(shadow_f - shadow_direct, 0, 1): (1, 0.25) gives 0.75, (0.5, 0.5) gives 0,
+   (0.25, 0) gives 0.25, (0.25, 0.5) gives 0. */
+static void test_contact_added(void) {
+    assert(bls_contact_added(1.0f, 0.25f) == 0.75f);
+    assert(bls_contact_added(0.5f, 0.5f) == 0.0f);
+    assert(bls_contact_added(0.25f, 0.0f) == 0.25f);
+    assert(bls_contact_added(0.25f, 0.5f) == 0.0f);
+}
+
+/* View depth from a stored depth at near 0.1 and far 5000: A = n/(f-n), B = nf/(f-n), stored d = B/view_depth - A,
+   so the inverse row uses 1/B for d and 1/f for the constant. Near gives 0.1, far gives 5000, and view depth 10
+   gives 10 again; float rounding allows 1e-4 for near, 1 for far and 1e-3 for 10. */
+static void test_contact_scene_depth(void) {
+    const float n = 0.1f, f = 5000.0f;
+    const float a = n / (f - n);
+    const float b = n * f / (f - n);
+    const float c_d = 1.0f / b;
+    const float c_1 = 1.0f / f;
+    const float near_w = bls_contact_scene_depth(0.0f, 0.0f, b / n - a, 0.0f, 0.0f, c_d, c_1);
+    const float far_w = bls_contact_scene_depth(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, c_d, c_1);
+    const float w10 = bls_contact_scene_depth(0.0f, 0.0f, b / 10.0f - a, 0.0f, 0.0f, c_d, c_1);
+    assert(fabsf(near_w - n) < 1e-4f);
+    assert(fabsf(far_w - f) < 1.0f);
+    assert(fabsf(w10 - 10.0f) < 1e-3f);
 }
 
 /* The clear line: the first logs (no before), the same address and words do not, another word or address does. */
@@ -704,6 +857,19 @@ int main(void) {
     test_tint();
     test_hemi_weight();
     test_sky_ambient_factor();
+    test_contact_clamp();
+    test_contact_fade();
+    test_contact_steps();
+    test_contact_weight();
+    test_contact_amount();
+    test_contact_visibility();
+    test_contact_lit();
+    test_contact_game();
+    test_contact_added();
+    test_contact_step();
+    test_contact_refine();
+    test_contact_project();
+    test_contact_scene_depth();
     test_diag4_clear_changed();
     test_fetch_pixel();
     test_diff_mode();

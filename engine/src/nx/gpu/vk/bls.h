@@ -39,12 +39,17 @@ extern const u64 bls_diff_spv_size;
 int vk_bls_on(void);
 /* The debug view of this frame, 0 when the setting is off. */
 int vk_bls_debug_view(void);
+/* 1 when the debug view shows the contact shadows in the lit program (scale[1].w is 1). */
+int vk_bls_contact_view(void);
 /* The terrain shine of this frame, held to 0..1 (the default for a NaN). Read atomically, so it applies at the next
    frame. */
 float vk_bls_terrain_shine(void);
 /* The sky ambient of this frame, held to 0..1 (the default for a NaN). Read atomically, so it applies at the next
    frame. */
 float vk_bls_sky_ambient(void);
+/* The contact shadows of this frame, held to 0..1 (the default for a NaN). Read atomically, so it applies at the
+   next frame. */
+float vk_bls_contact_shadows(void);
 /* 1 when a refused interface or a failed make turned BLS off for the session. */
 int vk_bls_session_off(void);
 /* 1 when s is one of the two host lit programs (not a debug view). */

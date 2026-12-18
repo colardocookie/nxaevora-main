@@ -56,7 +56,8 @@ enum {
     BLS_VIEW_METALNESS = 4,
     BLS_VIEW_OCCLUSION = 5,
     BLS_VIEW_SHADOW = 6,
-    BLS_VIEW_TERRAIN = 7
+    BLS_VIEW_TERRAIN = 7,
+    BLS_VIEW_CONTACT = 8
 };
 
 /* The AO target with Better lighting on: the indirect term only, or the whole lit colour as before. */
@@ -213,13 +214,19 @@ typedef enum {
     BLS_PROGRAM_LIT_SECOND = 3
 } BlsProgram;
 
+/* 1 when the view is drawn by the lit program (Off and the contact shadows); the other views use their debug
+   program. */
+static inline int bls_view_is_lit(int debug_view) {
+    return debug_view == BLS_VIEW_OFF || debug_view == BLS_VIEW_CONTACT;
+}
+
 /* The selected program. The game program unless the setting is on, the draw has no variant key and the interface
-   matches. The first hash gives the debug view when one is chosen, else the lit program. The second hash gives the
-   second lit program only when the view is Off: with a debug view on it keeps the game program. */
+   matches. The first hash gives the lit program for Off and the contact shadows, else the debug view. The second hash
+   gives the second lit program for Off and the contact shadows, else the game program. */
 static inline BlsProgram bls_select(int better_lighting, int debug_view, uint64_t hash, int fk_zero, int iface_ok) {
     if (!better_lighting || !fk_zero || !iface_ok) return BLS_PROGRAM_GAME;
-    if (hash == BLS_LIT_HASH) return debug_view != BLS_VIEW_OFF ? BLS_PROGRAM_DEBUG : BLS_PROGRAM_LIT;
-    if (hash == BLS_LIT_HASH_SECOND) return debug_view != BLS_VIEW_OFF ? BLS_PROGRAM_GAME : BLS_PROGRAM_LIT_SECOND;
+    if (hash == BLS_LIT_HASH) return bls_view_is_lit(debug_view) ? BLS_PROGRAM_LIT : BLS_PROGRAM_DEBUG;
+    if (hash == BLS_LIT_HASH_SECOND) return bls_view_is_lit(debug_view) ? BLS_PROGRAM_LIT_SECOND : BLS_PROGRAM_GAME;
     return BLS_PROGRAM_GAME;
 }
 
@@ -271,9 +278,9 @@ static inline void bls_palette_colour(uint32_t id, float out[3]) {
     out[2] = bls_palette_level(id >> 4);
 }
 
-/* The debug view of a setting value: the value 0 to 7, else 0. */
+/* The debug view of a setting value: the value 0 to 8, else 0. */
 static inline int bls_debug_view(int value) {
-    return value >= BLS_VIEW_OFF && value <= BLS_VIEW_TERRAIN ? value : BLS_VIEW_OFF;
+    return value >= BLS_VIEW_OFF && value <= BLS_VIEW_CONTACT ? value : BLS_VIEW_OFF;
 }
 
 /* SNX_BLS_DIFF, the diagnostic that compares the game's lit draw with the host program: the switch's values, the
@@ -789,5 +796,124 @@ static inline float bls_hemi_weight(float up) {
 
 /* One channel of mix(1, hemi, s): 1 at s 0, hemi at s 1, the mix between. */
 static inline float bls_sky_ambient_factor(float s, float hemi) { return fmaf(hemi - 1.0f, s, 1.0f); }
+
+/* Unit E, the contact shadows: the setting's range and default, the trial constants, and the rules of
+   shaders/bls_lit.frag (it uses the same formulas). Pure C. The constants are start values for the trial. */
+#define BLS_CONTACT_SHADOWS_MIN 0.0f
+#define BLS_CONTACT_SHADOWS_MAX 1.0f
+#define BLS_CONTACT_SHADOWS_DEFAULT 1.0f
+#define BLS_CONTACT_STEPS_MIN 4
+#define BLS_CONTACT_STEPS_MAX 64
+#define BLS_CONTACT_REFINE 5
+#define BLS_CONTACT_LENGTH 0.5f
+#define BLS_CONTACT_THICKNESS 0.1f
+#define BLS_CONTACT_BIAS 0.002f
+#define BLS_CONTACT_FADE_START 30.0f
+#define BLS_CONTACT_FADE_END 60.0f
+/* Below this sun factor the contact shadow can change the sun by 1 % at most, and the cascade value does not reach 0. */
+#define BLS_CONTACT_MIN_SUN 0.01f
+
+/* 1 when the sun factor shadow is above BLS_CONTACT_MIN_SUN (a NaN gives 0), so the march can run. */
+static inline int bls_contact_lit(float shadow) { return shadow > BLS_CONTACT_MIN_SUN; }
+
+/* The contact shadows setting held to 0..1; a NaN gives the default 1. */
+static inline float bls_contact_clamp(float value) {
+    if (isnan(value)) return BLS_CONTACT_SHADOWS_DEFAULT;
+    if (value < BLS_CONTACT_SHADOWS_MIN) return BLS_CONTACT_SHADOWS_MIN;
+    if (value > BLS_CONTACT_SHADOWS_MAX) return BLS_CONTACT_SHADOWS_MAX;
+    return value;
+}
+
+/* Distance fade of the contact shadows: 1 up to the start, 0 from the end, linear between. */
+static inline float bls_contact_fade(float view_depth) {
+    if (!(view_depth > BLS_CONTACT_FADE_START)) return 1.0f;
+    if (view_depth >= BLS_CONTACT_FADE_END) return 0.0f;
+    return (BLS_CONTACT_FADE_END - view_depth) / (BLS_CONTACT_FADE_END - BLS_CONTACT_FADE_START);
+}
+
+/* The step count from the screen length of the ray in fragment pixels: ceil(pixels) held to
+   BLS_CONTACT_STEPS_MIN..BLS_CONTACT_STEPS_MAX; a value not > 0, a NaN or an infinite value gives the minimum. */
+static inline int bls_contact_steps(float pixels) {
+    if (!(pixels > 0.0f) || isinf(pixels)) return BLS_CONTACT_STEPS_MIN;
+    const float steps = ceilf(pixels);
+    if (steps < (float)BLS_CONTACT_STEPS_MIN) return BLS_CONTACT_STEPS_MIN;
+    if (steps > (float)BLS_CONTACT_STEPS_MAX) return BLS_CONTACT_STEPS_MAX;
+    return (int)steps;
+}
+
+/* The weight of a surface depth scene_w for a ray depth ray_w, 0..1: 0 when the scene depth is not > 0 or delta =
+   ray_w - scene_w is not > BLS_CONTACT_BIAS * ray_w; 1 up to half BLS_CONTACT_THICKNESS; then linear to 0 at
+   BLS_CONTACT_THICKNESS. */
+static inline float bls_contact_weight(float ray_w, float scene_w) {
+    if (!(scene_w > 0.0f)) return 0.0f;
+    const float delta = ray_w - scene_w;
+    if (!(delta > BLS_CONTACT_BIAS * ray_w)) return 0.0f;
+    const float half = 0.5f * BLS_CONTACT_THICKNESS;
+    if (delta <= half) return 1.0f;
+    if (delta >= BLS_CONTACT_THICKNESS) return 0.0f;
+    return (BLS_CONTACT_THICKNESS - delta) / (BLS_CONTACT_THICKNESS - half);
+}
+
+/* The contact shadow amount of a weight at t: weight * (1 - t * t). */
+static inline float bls_contact_amount(float weight, float t) { return weight * (1.0f - t * t); }
+
+/* Visibility: 1 - strength * fade * amount, and 1 when the strength or the amount is not > 0. */
+static inline float bls_contact_visibility(float strength, float fade, float amount) {
+    if (!(strength > 0.0f) || !(amount > 0.0f)) return 1.0f;
+    return 1.0f - strength * fade * amount;
+}
+
+/* Step parameter t = (i + 1) / steps, so the last sample is t = 1. */
+static inline float bls_contact_step(int i, int steps) {
+    return (float)(i + 1) / (float)steps;
+}
+
+/* The weight of one march sample at t, for the bisection. */
+typedef float (*BlsContactWeight)(const void *context, float t);
+
+/* The entry t of an occluder between lower_t (weight 0) and upper_t (weight > 0): BLS_CONTACT_REFINE bisection
+   steps; a middle sample with weight > 0 moves the upper end, else the lower end. Returns the upper end. */
+static inline float bls_contact_refine(BlsContactWeight weight, const void *context, float lower_t, float upper_t) {
+    for (int i = 0; i < BLS_CONTACT_REFINE; ++i) {
+        const float middle = 0.5f * (lower_t + upper_t);
+        if (weight(context, middle) > 0.0f) upper_t = middle;
+        else lower_t = middle;
+    }
+    return upper_t;
+}
+
+/* Project a world point with bank 4's row-vector view-projection: clip.x is x*[0x00] + y*[0x10] +
+   z*[0x20] + [0x30], and the same for y, z and w from 0x04, 0x08 and 0x0C. */
+static inline void bls_contact_project(const float m[16], const float p[3], float clip[4]) {
+    clip[0] = p[0] * m[0] + p[1] * m[4] + p[2] * m[8] + m[12];
+    clip[1] = p[0] * m[1] + p[1] * m[5] + p[2] * m[9] + m[13];
+    clip[2] = p[0] * m[2] + p[1] * m[6] + p[2] * m[10] + m[14];
+    clip[3] = p[0] * m[3] + p[1] * m[7] + p[2] * m[11] + m[15];
+}
+
+/* View depth of a stored depth at NDC: 1 / (m_cc * ndc_x + m_dc * ndc_y + m_ec * d + m_fc), or 0 when the divisor
+   is not > 0. */
+static inline float bls_contact_scene_depth(float ndc_x, float ndc_y, float d, float m_cc, float m_dc, float m_ec,
+                                             float m_fc) {
+    const float denom = m_cc * ndc_x + m_dc * ndc_y + m_ec * d + m_fc;
+    if (!(denom > 0.0f)) return 0.0f;
+    return 1.0f / denom;
+}
+
+/* Debug view, the shadow that the game has without the contact shadows: clamp(1 - shadow_f, 0, 1). */
+static inline float bls_contact_game(float shadow_f) {
+    const float value = 1.0f - shadow_f;
+    if (!(value > 0.0f)) return 0.0f;
+    if (value > 1.0f) return 1.0f;
+    return value;
+}
+
+/* Debug view, the shadow that the contact shadows add: clamp(shadow_f - shadow_direct, 0, 1). */
+static inline float bls_contact_added(float shadow_f, float shadow_direct) {
+    const float value = shadow_f - shadow_direct;
+    if (!(value > 0.0f)) return 0.0f;
+    if (value > 1.0f) return 1.0f;
+    return value;
+}
 
 #endif

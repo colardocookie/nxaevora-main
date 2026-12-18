@@ -75,6 +75,8 @@ int vk_bls_debug_view(void) {
     return bls_debug_view(__atomic_load_n(&g_settings.bls_debug_view, __ATOMIC_RELAXED));
 }
 
+int vk_bls_contact_view(void) { return vk_bls_debug_view() == BLS_VIEW_CONTACT; }
+
 float vk_bls_terrain_shine(void) {
     float value;
     __atomic_load((const float*)&g_settings.terrain_shine, &value, __ATOMIC_RELAXED);
@@ -85,6 +87,12 @@ float vk_bls_sky_ambient(void) {
     float value;
     __atomic_load((const float*)&g_settings.sky_ambient, &value, __ATOMIC_RELAXED);
     return bls_sky_ambient_clamp(value);
+}
+
+float vk_bls_contact_shadows(void) {
+    float value;
+    __atomic_load((const float*)&g_settings.contact_shadows, &value, __ATOMIC_RELAXED);
+    return bls_contact_clamp(value);
 }
 
 int vk_bls_session_off(void) { return g_bls_off; }
