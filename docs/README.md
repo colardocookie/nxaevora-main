@@ -7,7 +7,7 @@ The notes of NXAevora, by subject.
 
 ## Guides for players
 
-- [usage/README.md](usage/README.md): the guides for players on Windows, which start after the engine build and the game recompile.
+- [usage/README.md](usage/README.md): the guides for players on Windows, which mostly start after the engine build and the game recompile.
 - [usage/nightly-builds.md](usage/nightly-builds.md): the daily nightly build of the engine, a download that replaces the engine build.
 
 ## Guides for contributors
