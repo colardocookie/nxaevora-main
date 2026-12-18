@@ -10,6 +10,7 @@
 #include "nx/runtime/main.h"
 #include "nx/runtime/platform/log.h"
 #include "common/utilities/exit_codes.h"
+#include "common/utilities/progress.h"
 #include <SDL3/SDL_thread.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1099,12 +1100,19 @@ static void crash_signal(int sig, siginfo_t* si, void* ctx) {
         errno = saved;
         return;
     }
-    /* a fault inside the report itself */
-    if (t_crashed) _exit(SNX_EXIT_CRASH);
-    t_crashed = 1;
+    /* a fault inside the report itself: write one error line without the progress lock; a fault in that writer
+       re-enters with t_crashed 2 and ends without it, so it cannot loop */
+    if (t_crashed) {
+        if (t_crashed == 1) {
+            t_crashed = 2;
+            snx_progress_crash_error("a fault during the crash report", SNX_EXIT_CRASH);
+        }
+        _exit(SNX_EXIT_CRASH);
+    }
     /* one report at a time: it ends the process, so a second crashing thread just waits for that */
     if (!__atomic_compare_exchange_n(&g_crash_reporting, &idle, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
         for (;;) pause();
+    t_crashed = 1;
     log_crash_mode();
     /* for SIGILL and SIGFPE si_addr is the instruction, not an address it touched */
     fault = sig == SIGSEGV || sig == SIGBUS ? si->si_addr : NULL;

@@ -14,6 +14,14 @@ static void child_end(int kind, unsigned code, int parent_signal, int expected_r
         exit(1);
     }
 }
+static void child_end_null(int kind, unsigned code, int parent_signal, int expected_result) {
+    int result = snx_child_end(kind, code, parent_signal, NULL);
+    if (result != expected_result) {
+        fprintf(stderr, "child_end: kind %d code %u parent_signal %d with rc NULL: got result %d, expected %d\n", kind,
+                code, parent_signal, result, expected_result);
+        exit(1);
+    }
+}
 
 int main(void) {
     /* 1a: a child that exited by itself keeps its own code, also after an interrupt of the parent */
@@ -33,6 +41,14 @@ int main(void) {
     child_end(SNX_CHILD_END_WINDOWS, 0xC0000005ul, 0, SNX_CHILD_SIGNALED, 6);
     child_end(SNX_CHILD_END_WINDOWS, 255, 0, SNX_CHILD_EXITED_ERROR, 255);
     child_end(SNX_CHILD_END_WINDOWS, 256, 0, SNX_CHILD_SIGNALED, 6);
-    printf("Child end: 14 checks passed\n");
+    /* the parent signal changes nothing for a Windows child */
+    child_end(SNX_CHILD_END_WINDOWS, 0, 1, SNX_CHILD_EXITED_OK, 0);
+    child_end(SNX_CHILD_END_WINDOWS, 7, 1, SNX_CHILD_EXITED_ERROR, 7);
+    child_end(SNX_CHILD_END_WINDOWS, 0xC0000005ul, 1, SNX_CHILD_SIGNALED, 6);
+    /* rc may be NULL for each kind */
+    child_end_null(SNX_CHILD_END_EXITED, 0, 0, SNX_CHILD_EXITED_OK);
+    child_end_null(SNX_CHILD_END_SIGNALED, 15, 0, SNX_CHILD_SIGNALED);
+    child_end_null(SNX_CHILD_END_WINDOWS, 0, 0, SNX_CHILD_EXITED_OK);
+    printf("Child end: 20 checks passed\n");
     return 0;
 }

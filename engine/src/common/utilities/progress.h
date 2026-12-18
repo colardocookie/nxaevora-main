@@ -55,8 +55,9 @@ void snx_progress_game_error(const char* message, int code, int game_code);
 void snx_progress_exit(int code);
 /* keeps text as the last error, a bounded copy, for snx_progress_finish */
 void snx_progress_note_error(const char* text);
-/* The error line of a crash: no lock and no allocation, one raw write to the stream, for the thread that crashed. It
-   reads the stream without the lock (the crashed thread may hold it): an accepted race for a process that ends */
+/* The error line of a crash: no lock and no allocation, one raw write to the stream, for the thread that crashed.
+   It reads the stream without the lock (the crashed thread may hold it): an accepted race for a process that ends.
+   The stage is error_stage(), or the last stage when that is NULL and no error line is written yet */
 void snx_progress_crash_error(const char* message, int code);
 /* The end of a command process: with a nonzero code, the open stage's error line, or the last closed stage's when this
    process noted an error after it closed; then the exit line. A child stage writes no exit line: with a nonzero code it
@@ -73,8 +74,9 @@ void snx_progress_finish(int code);
 #define SNX_CHILD_END_SIGNALED 1
 #define SNX_CHILD_END_WINDOWS 2
 /* Decides the result and the process exit code of a stage child from how it ended: kind is SNX_CHILD_END_*,
-   code is the exit code, signal number or Windows exit code, and parent_signal is the signal number the parent got
-   (0 for none, or 0/1 on Windows). rc, when not NULL, receives the parent's exit code. Returns one of SNX_CHILD_*. */
+   code is the exit code, signal number or Windows exit code, and parent_signal is the POSIX signal number the parent
+   got (0 for none; a Windows child does not use it). rc, when not NULL, receives the parent's exit code.
+   Returns one of SNX_CHILD_*. */
 int snx_child_end(int kind, unsigned code, int parent_signal, int* rc);
 /* the result of a failed child redirect or restore whose dup2 set no errno (a negative value) */
 #define SNX_PROGRESS_NO_ERRNO (-1)

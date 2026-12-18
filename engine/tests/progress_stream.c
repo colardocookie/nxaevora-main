@@ -448,13 +448,30 @@ int main(void) {
         snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
         fclose(out);
     }
-    /* no open stage: the crash writer writes nothing */
+    /* a crash after a stage closed: one error line under that stage (cli.md, "An error after a stage has closed") */
     out = attach(SNX_PROGRESS_JSONL);
     snx_progress_stage(SNX_PROGRESS_STAGE_INPUT);
     snx_progress_done(SNX_PROGRESS_STAGE_INPUT);
-    snx_progress_crash_error("ignored", 6);
+    snx_progress_crash_error("a crash between two stages", 6);
     expect(out, "{\"v\":1,\"stage\":\"input\",\"event\":\"start\"}\n"
-                "{\"v\":1,\"stage\":\"input\",\"event\":\"done\"}\n");
+                "{\"v\":1,\"stage\":\"input\",\"event\":\"done\"}\n"
+                "{\"v\":1,\"stage\":\"input\",\"event\":\"error\",\"message\":\"a crash between two stages\","
+                "\"code\":6}\n");
+    snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
+    fclose(out);
+    /* an error in a stage, then the crash writer with no open stage: no second line */
+    out = attach(SNX_PROGRESS_JSONL);
+    snx_progress_stage(SNX_PROGRESS_STAGE_RUN);
+    snx_progress_error("a run error", 4);
+    snx_progress_crash_error("ignored", 6);
+    expect(out, "{\"v\":1,\"stage\":\"run\",\"event\":\"start\"}\n"
+                "{\"v\":1,\"stage\":\"run\",\"event\":\"error\",\"message\":\"a run error\",\"code\":4}\n");
+    snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
+    fclose(out);
+    /* no stage at all: the crash writer writes no line */
+    out = attach(SNX_PROGRESS_JSONL);
+    snx_progress_crash_error("ignored", 6);
+    expect(out, "");
     snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
     fclose(out);
     /* the stream off writes nothing */
