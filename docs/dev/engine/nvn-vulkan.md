@@ -135,7 +135,7 @@ The AVX2 run pass compares 32 bytes at a time. It builds a 32-bit mask of the by
 
 ### Held transform feedback results
 
-With `SNX_ARCEUS_XFB_HOLD=1`, a transform feedback result stays in its Vulkan buffer on the GPU when the capture provably fills its whole range (`PXF_WHOLE` in `render.c` and `perf_times.h`). Every other capture takes the ordinary path. Without the switch, the result is copied to guest memory when its frame ends. A held result is kept in a list of its own, and it has a page index of its own. Each held result is entered in that index under each guest CPU page that it covers. The index does not depend on `SNX_ARCEUS_PERF_COMPARE`. A held result is never in the index of the ordinary results, and an ordinary result is never in the index of the held results. At each submit, `vk_buf_host_barrier` copies the held results of that submit into the host-cached back ring, so a landing reads cached memory instead of the uncached output ring. A result that gets no copy still lands from the output ring.
+By default (`SNX_ARCEUS_XFB_HOLD` unset or `1`), a transform feedback result stays in its Vulkan buffer on the GPU when the capture provably fills its whole range (`PXF_WHOLE` in `render.c` and `perf_times.h`). Every other capture takes the ordinary path. With `SNX_ARCEUS_XFB_HOLD=0` (or any value other than `1`), the result is copied to guest memory when its frame ends. A held result is kept in a list of its own, and it has a page index of its own. Each held result is entered in that index under each guest CPU page that it covers. The index does not depend on `SNX_ARCEUS_PERF_COMPARE`. A held result is never in the index of the ordinary results, and an ordinary result is never in the index of the held results. At each submit, `vk_buf_host_barrier` copies the held results of that submit into the host-cached back ring, so a landing reads cached memory instead of the uncached output ring. A result that gets no copy still lands from the output ring.
 
 A held result ends in one of three ways. Each way removes it from its list and its index at once:
 
@@ -161,7 +161,7 @@ A change of the guest CPU mapping lands only the held results that have a page i
 
 ### Counters of held results
 
-The `perf-xfb-hold:` line is written every 600 presents. It needs `SNX_ARCEUS_XFB_HOLD=1` and `SNX_ARCEUS_PERF_TIMES`. Its first field, `frames`, gives the number of presents in the window. The counts are per frame, with two decimal places, except the fields `held_len`, `max_ms` and `land_us`, which the list below describes. The fields are these:
+The `perf-xfb-hold:` line is written every 600 presents. It needs held results (on by default, off with `SNX_ARCEUS_XFB_HOLD=0`) and `SNX_ARCEUS_PERF_TIMES`. Its first field, `frames`, gives the number of presents in the window. The counts are per frame, with two decimal places, except the fields `held_len`, `max_ms` and `land_us`, which the list below describes. The fields are these:
 
 - `held`: the held results committed in the window, per frame.
 - `KB`: the bytes of those held results, per frame, in units of 1024 bytes.
@@ -177,7 +177,7 @@ The `perf-xfb-hold:` line is written every 600 presents. It needs `SNX_ARCEUS_XF
 
 The `perf-map-sites:` line also needs `SNX_ARCEUS_PERF_TIMES`. It lists each site of a change of the mapping that had at least one call in the window. For each such site, it gives three numbers for the whole window, not per frame: the calls, the held results that these calls landed, and the milliseconds that the renderer's begin hook of the change took after it took its lock, including the landings. The site names are `map`, `unmap`, `alias_begin`, `alias_end`, `alias_map`, `alias_unmap`, `map_pool`, `unmap_pool`, `heap_set`, `map_physical`, `unmap_physical`, `map_code`, `unmap_code`, `restore_begin`, `gpu` and `save`. The `gpu` site is a change of the GPU address mapping, and the `save` site is the save state. The other names are the callers in `mem.c`.
 
-Set `SNX_ARCEUS_XFB_LAND_TIMES=1` to log the `perf-xfb-land:` line every 600 presents. It needs `SNX_ARCEUS_XFB_HOLD=1`, and it works with `SNX_ARCEUS_PERF_TIMES` off. It exists because `SNX_ARCEUS_PERF_TIMES` adds its own work to the time of a landing, so `max_ms` of `perf-xfb-hold:` is higher than the time in normal play. The line gives the counts for the window and the steps, in microseconds, of the longest held landing in the window:
+Set `SNX_ARCEUS_XFB_LAND_TIMES=1` to log the `perf-xfb-land:` line every 600 presents. It needs held results (on by default, off with `SNX_ARCEUS_XFB_HOLD=0`), and it works with `SNX_ARCEUS_PERF_TIMES` off. It exists because `SNX_ARCEUS_PERF_TIMES` adds its own work to the time of a landing, so `max_ms` of `perf-xfb-hold:` is higher than the time in normal play. The line gives the counts for the window and the steps, in microseconds, of the longest held landing in the window:
 
 - `frames`: the number of presents in the window.
 - `landings`: the held landings in the window.
@@ -191,9 +191,9 @@ Set `SNX_ARCEUS_XFB_LAND_TIMES=1` to log the `perf-xfb-land:` line every 600 pre
 
 ### Read probe of held results
 
-The read probe finds direct CPU reads of held transform feedback results. With `SNX_ARCEUS_XFB_HOLD=1`, a held result does not reach guest memory, so such a read gets old bytes.
+The read probe finds direct CPU reads of held transform feedback results. Because a held result does not reach guest memory while held results are on (default; off with `SNX_ARCEUS_XFB_HOLD=0`), such a read gets old bytes.
 
-The probe is off by default. Set `SNX_ARCEUS_PERF_READ=1` or `SNX_ARCEUS_PERF_READ=2` with `SNX_ARCEUS_XFB_HOLD=1`. It works on Windows only, and it changes no behavior of the held results. Level 2 removes the limit of 16 steps on a page, and the game can be much slower.
+The probe is off by default. Set `SNX_ARCEUS_PERF_READ=1` or `SNX_ARCEUS_PERF_READ=2` while held results are on (default; off with `SNX_ARCEUS_XFB_HOLD=0`). It works on Windows only, and it changes no behavior of the held results. Level 2 removes the limit of 16 steps on a page, and the game can be much slower.
 
 A range is held while its result is held. It is stale after the result was superseded. A stale range ends when a landing covers it fully, when its mapping changes or when a new hold overlaps it. A write of the game or the runtime to a part of the range does not end it. So the bytes of a stale range can be newer than the result, for example when the game uses the memory again for other data.
 
@@ -263,7 +263,7 @@ The diagnostics are in `engine/src/nx/gpu/nvn/diag/`:
 
 The NVN settings and their defaults are in `engine/src/nx/runtime/settings.txt`: `nvn_trace` 0, `nvn_legacy` 0, `nvn_drawrec` 0, `nvn_measure` 0, `nvn_native_missing` 1, `nvn_selftest` 0, `nvn_selftest_mutate` empty and `nvn_exectest` 0.
 
-The eight `SNX_ARCEUS_PERF_*` switches of the FPS play set are on by default. Unset gives the switch's default level, one of its levels gives that level, and any other value gives 0.
+The eight `SNX_ARCEUS_PERF_*` switches of the FPS play set and `SNX_ARCEUS_XFB_HOLD` are on by default. Unset gives the switch's default level, one of its levels gives that level, and any other value gives 0.
 
 | Switch | Default | What it changes |
 | --- | --- | --- |
@@ -275,17 +275,17 @@ The eight `SNX_ARCEUS_PERF_*` switches of the FPS play set are on by default. Un
 | `SNX_ARCEUS_PERF_SCAN` | 1 | A command list keeps the offsets of its fence, wait and call ops, and the submit reads them there. The only level is 1. |
 | `SNX_ARCEUS_PERF_STORAGE` | 1 | The release queue walks translate the range they look for once. The only level is 1. |
 | `SNX_ARCEUS_PERF_INPLACE` | 4 | Reads bind pending results in place (1), a vertex stream is looked up at its exact length (2), a read skips the reuse barrier (3), and a writable composition skips `gfx_overlay` (4). Each level adds to those below, and the levels are 1 to 4. |
+| `SNX_ARCEUS_XFB_HOLD` | 1 | A transform feedback result that provably fills its whole range stays in its Vulkan buffer on the GPU when its frame ends, instead of being copied to guest memory then. It stays until a newer result replaces it, its frame is recycled and lands it, or an access needs its bytes, as [Held transform feedback results](#held-transform-feedback-results) describes. Its limit is that a direct read of a held range by the guest CPU, with no access that the renderer sees first, can get old bytes. Its counts are in the `perf-xfb-hold:` line, which [Counters of held results](#counters-of-held-results) describes. Set `SNX_ARCEUS_XFB_HOLD=0` to turn it off. |
 
-These log and profile switches, and the switch for held results, are off unless set:
+These log and profile switches are off unless set:
 
 | Switch | What it does |
 | --- | --- |
 | `SNX_ARCEUS_PERF_TIMES` | `1` logs a `perf-times:` line every 600 presents; `2` also records every byte as it is written. |
 | `SNX_ARCEUS_PERF_PROBES` | Adds the `perf-p29:` and the other probe lines; it needs `SNX_ARCEUS_PERF_TIMES`. |
 | `SNX_ARCEUS_PERF_DRAW` | `1` adds a `perf-draw:` line to the same 600 present window as `SNX_ARCEUS_PERF_TIMES`. The switch has no effect without `SNX_ARCEUS_PERF_TIMES`. The line times six steps of one draw (`step_kept`, `step_frag`, `step_bufs`, `step_xfb`, `step_pipe` and `step_record`) and the whole draw (`step_draw`). It counts the packets and bytes of `rec_push` (`packets` and `packet_KB`), the hit and miss counts of the texture, view, sampler, prefetch and input caches (`tex`, `view`, `sampler`, `prefetch` and `input`), and the kept and drawn draws (`kept` and `drawn`). With the switch off, each new site tests one int. The value `2` keeps the `perf-draw:` line and adds two lines to the same window. The `perf-draw-sub:` line gives the 25 parts of one draw, between and inside the steps, in milliseconds per frame and microseconds per draw that entered the part. The `perf-write-sub:` line splits `write_changed`, which lands a shader result in guest memory, into `compare`, `rt`, `ptr`, `land` and `mark`. It gives these parts for the release thread (`release`) and for all other threads (`elsewhere`), with the count of results per frame, the results without a change (`same`) per frame and the size in `KB` per frame. The extra clock reads of the value `2` cost time in the code that they time, so a frame rate measured with it is lower. The value `3` keeps the lines of the value `2` and adds the `perf-write-touch:` line to the same window. Its landing touch reads one byte of each 64-byte line of three streams before the landing reads them: the result's own bytes (`res`), the bytes that the shader started from (`org`) and the current guest bytes (`cur`). The touch reads occur in the landing code, so the landing times of the value `3` include them. The line gives, for the results that land on the release thread (`release`) and for those that land on other threads (`elsewhere`), the touched results per frame, the touched results with no host pointer to their guest memory (`nodst`) per frame, and for each of the three streams, the time per frame in milliseconds and the time per touched result in microseconds. |
-| `SNX_ARCEUS_XFB_HOLD` | Off by default. Only the value `1` sets it. A transform feedback result that provably fills its whole range stays in its Vulkan buffer on the GPU when its frame ends, instead of being copied to guest memory then. It stays until a newer result replaces it, its frame is recycled and lands it, or an access needs its bytes, as [Held transform feedback results](#held-transform-feedback-results) describes. Its limit is that a direct read of a held range by the guest CPU, with no access that the renderer sees first, can get old bytes. Its counts are in the `perf-xfb-hold:` line, which [Counters of held results](#counters-of-held-results) describes. |
-| `SNX_ARCEUS_XFB_LAND_TIMES` | Off by default, and only `1` sets it. It logs the `perf-xfb-land:` line every 600 presents with the steps of the longest held landing in the window, and it needs `SNX_ARCEUS_XFB_HOLD=1`, even with `SNX_ARCEUS_PERF_TIMES` off. [Counters of held results](#counters-of-held-results) describes it. |
-| `SNX_ARCEUS_PERF_READ` | Off by default; `1` and `2` set it. It logs the direct CPU reads of held transform feedback results with the `perf-read:`, `perf-read-site:` and `perf-read-blind:` lines, and it needs `SNX_ARCEUS_XFB_HOLD=1`. [Read probe of held results](#read-probe-of-held-results) describes it. |
+| `SNX_ARCEUS_XFB_LAND_TIMES` | Off by default, and only `1` sets it. It logs the `perf-xfb-land:` line every 600 presents with the steps of the longest held landing in the window, and it needs held results (on by default, off with `SNX_ARCEUS_XFB_HOLD=0`), even with `SNX_ARCEUS_PERF_TIMES` off. [Counters of held results](#counters-of-held-results) describes it. |
+| `SNX_ARCEUS_PERF_READ` | Off by default; `1` and `2` set it. It logs the direct CPU reads of held transform feedback results with the `perf-read:`, `perf-read-site:` and `perf-read-blind:` lines, and it needs held results (on by default, off with `SNX_ARCEUS_XFB_HOLD=0`). [Read probe of held results](#read-probe-of-held-results) describes it. |
 | `SNX_ARCEUS_FRAME_LOG` | Logs the interval between the game's present posts, every 600 presents. |
 | `SNX_ARCEUS_LATENCY_PROBE` | Logs a scripted press from the HID update to the presented frames. |
 | `SNX_ARCEUS_PROFILE` | `1` sets the `profiler` option. |

@@ -209,9 +209,10 @@ typedef struct {
 } PerfTimes;
 
 extern int g_perf_times;
-/* SNX_ARCEUS_XFB_HOLD=1 (issue #246): transform feedback results stay on the GPU until an access or their end needs them */
+/* SNX_ARCEUS_XFB_HOLD, on by default (issue #246), =0 turns it off: transform feedback results stay on the GPU
+   until an access or their end needs them */
 extern int g_xfb_hold;
-/* SNX_ARCEUS_XFB_LAND_TIMES=1 with SNX_ARCEUS_XFB_HOLD=1: the steps of each held landing and the longest one */
+/* SNX_ARCEUS_XFB_LAND_TIMES=1 with SNX_ARCEUS_XFB_HOLD on: the steps of each held landing and the longest one */
 extern int g_xfb_land_times;
 /* SNX_ARCEUS_PERF_PROBES=1 with PERF_TIMES (PERF-29 and the index bound's counts): the perf-p29 line and what it
    counts, which costs in the code it times. 0 unless both are set */
@@ -846,8 +847,8 @@ void perf_copy_wpage(PerfCopies* c, uint64_t page, uint64_t frame);
 size_t perf_same_line(const PerfCopies* c, PerfStamps* s, PerfStamps* real, uint32_t frames, double clock_ns, char* out,
                       size_t size);
 
-/* The FPS play set's eight levels, on by default (the user's verified set, 2026-11-22): unset gives top, =0 or any
-   value other than a level from lo to top turns it off, as SNX_ARCEUS_* switches do */
+/* The levels of the FPS play set (the user's verified set, 2026-11-22) and of SNX_ARCEUS_XFB_HOLD, on by default:
+   unset gives top, =0 or any value other than a level from lo to top turns it off, as SNX_ARCEUS_* switches do */
 static inline int perf_level(const char* v, int lo, int top) {
     if (!v) return top;
     return v[0] >= '0' + lo && v[0] <= '0' + top && !v[1] ? v[0] - '0' : 0;
