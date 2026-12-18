@@ -287,6 +287,113 @@ int main(void) {
                 "{\"v\":1,\"event\":\"exit\",\"code\":7}\n");
     snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
     fclose(out);
+    /* an error under a stage name alone in the command process: no error line, only the exit line */
+    out = attach(SNX_PROGRESS_JSONL);
+    snx_progress_stage_name(SNX_PROGRESS_STAGE_BUILD);
+    snx_progress_error("ignored", 5);
+    snx_progress_finish(5);
+    expect(out, "{\"v\":1,\"event\":\"exit\",\"code\":5}\n");
+    snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
+    fclose(out);
+    /* a named stage with a noted error in the stage mode: one error line with the note and code, no exit line */
+    out = attach(SNX_PROGRESS_JSONL_STAGE);
+    snx_progress_stage_name(SNX_PROGRESS_STAGE_BUILD);
+    snx_progress_note_error("the build failed");
+    snx_progress_finish(2);
+    expect(out, "{\"v\":1,\"stage\":\"build\",\"event\":\"error\",\"message\":\"the build failed\","
+                "\"code\":2}\n");
+    snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
+    fclose(out);
+    /* a named stage with no note in the stage mode: one error line with the fallback text and code */
+    out = attach(SNX_PROGRESS_JSONL_STAGE);
+    snx_progress_stage_name(SNX_PROGRESS_STAGE_BUILD);
+    snx_progress_finish(5);
+    expect(out, "{\"v\":1,\"stage\":\"build\",\"event\":\"error\","
+                "\"message\":\"the command failed with exit code 5\",\"code\":5}\n");
+    snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
+    fclose(out);
+    /* a named stage, an error and then finish: only the first error line */
+    out = attach(SNX_PROGRESS_JSONL_STAGE);
+    snx_progress_stage_name(SNX_PROGRESS_STAGE_RUN);
+    snx_progress_error("the first failure", 4);
+    snx_progress_finish(4);
+    expect(out, "{\"v\":1,\"stage\":\"run\",\"event\":\"error\",\"message\":\"the first failure\",\"code\":4}\n");
+    snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
+    fclose(out);
+    /* the done of a stage and then finish: one error line under that stage, with no exit line */
+    out = attach(SNX_PROGRESS_JSONL_STAGE);
+    snx_progress_stage(SNX_PROGRESS_STAGE_BUILD);
+    snx_progress_done(SNX_PROGRESS_STAGE_BUILD);
+    snx_progress_finish(3);
+    expect(out, "{\"v\":1,\"stage\":\"build\",\"event\":\"start\"}\n"
+                "{\"v\":1,\"stage\":\"build\",\"event\":\"done\"}\n"
+                "{\"v\":1,\"stage\":\"build\",\"event\":\"error\","
+                "\"message\":\"the command failed with exit code 3\",\"code\":3}\n");
+    snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
+    fclose(out);
+    /* an error in a stage, a new stage with done and then finish: no second error line */
+    out = attach(SNX_PROGRESS_JSONL_STAGE);
+    snx_progress_stage(SNX_PROGRESS_STAGE_BUILD);
+    snx_progress_error("a build error", 4);
+    snx_progress_stage(SNX_PROGRESS_STAGE_RUN);
+    snx_progress_done(SNX_PROGRESS_STAGE_RUN);
+    snx_progress_finish(3);
+    expect(out, "{\"v\":1,\"stage\":\"build\",\"event\":\"start\"}\n"
+                "{\"v\":1,\"stage\":\"build\",\"event\":\"error\",\"message\":\"a build error\",\"code\":4}\n"
+                "{\"v\":1,\"stage\":\"run\",\"event\":\"start\"}\n"
+                "{\"v\":1,\"stage\":\"run\",\"event\":\"done\"}\n");
+    snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
+    fclose(out);
+    /* no named stage in the stage mode: no error line at an error or at finish */
+    out = attach(SNX_PROGRESS_JSONL_STAGE);
+    snx_progress_error("no stage", 1);
+    snx_progress_finish(2);
+    expect(out, "");
+    snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
+    fclose(out);
+    /* finish with code 0 in the stage mode: no error line */
+    out = attach(SNX_PROGRESS_JSONL_STAGE);
+    snx_progress_stage_name(SNX_PROGRESS_STAGE_BUILD);
+    snx_progress_finish(0);
+    expect(out, "");
+    snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
+    fclose(out);
+    /* the crash writer: a named stage with no open stage writes its error line in the stage mode */
+    out = attach(SNX_PROGRESS_JSONL_STAGE);
+    snx_progress_stage_name(SNX_PROGRESS_STAGE_BUILD);
+    snx_progress_crash_error("a crash before the stage", 6);
+    expect(out, "{\"v\":1,\"stage\":\"build\",\"event\":\"error\",\"message\":\"a crash before the stage\","
+                "\"code\":6}\n");
+    snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
+    fclose(out);
+    /* a game error under a named stage with no open stage: one error line with the game's code */
+    out = attach(SNX_PROGRESS_JSONL_STAGE);
+    snx_progress_stage_name(SNX_PROGRESS_STAGE_RUN);
+    snx_progress_game_error("the game failed", 8, 42);
+    expect(out, "{\"v\":1,\"stage\":\"run\",\"event\":\"error\",\"message\":\"the game failed\","
+                "\"code\":8,\"game_code\":42}\n");
+    snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
+    fclose(out);
+    /* an open stage, the crash writer and then finish: one error line, with no exit line */
+    out = attach(SNX_PROGRESS_JSONL_STAGE);
+    snx_progress_stage(SNX_PROGRESS_STAGE_RUN);
+    snx_progress_crash_error("a crash of the game", 6);
+    snx_progress_finish(6);
+    expect(out, "{\"v\":1,\"stage\":\"run\",\"event\":\"start\"}\n"
+                "{\"v\":1,\"stage\":\"run\",\"event\":\"error\",\"message\":\"a crash of the game\",\"code\":6}\n");
+    snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
+    fclose(out);
+    /* an error in a stage, a new stage that stays open and then finish: no second error line */
+    out = attach(SNX_PROGRESS_JSONL_STAGE);
+    snx_progress_stage(SNX_PROGRESS_STAGE_BUILD);
+    snx_progress_error("a build error", 4);
+    snx_progress_stage(SNX_PROGRESS_STAGE_RUN);
+    snx_progress_finish(3);
+    expect(out, "{\"v\":1,\"stage\":\"build\",\"event\":\"start\"}\n"
+                "{\"v\":1,\"stage\":\"build\",\"event\":\"error\",\"message\":\"a build error\",\"code\":4}\n"
+                "{\"v\":1,\"stage\":\"run\",\"event\":\"start\"}\n");
+    snx_progress_test_attach(NULL, SNX_PROGRESS_OFF);
+    fclose(out);
     /* the crash writer: one error line of the open stage, with the message and the code */
     out = attach(SNX_PROGRESS_JSONL);
     snx_progress_stage(SNX_PROGRESS_STAGE_RUN);

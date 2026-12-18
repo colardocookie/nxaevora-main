@@ -547,7 +547,11 @@ int snx_driver(int argc, char** argv) {
             goto done;
         }
 #endif
-        if (parsed) continue;
+        if (parsed) {
+            if ((flags & SNX_RECOMP) && snx_progress_mode() == SNX_PROGRESS_JSONL_STAGE)
+                snx_progress_stage_name(SNX_PROGRESS_STAGE_BUILD);
+            continue;
+        }
         if (!strcmp(argv[i], "--backend") || !strncmp(argv[i], "--backend=", 10)) {
             /* LLVM is the only code generator: older scripts name it */
             const char* backend = argv[i][9] ? argv[i] + 10 : i + 1 < argc ? argv[++i] : "";
