@@ -564,6 +564,7 @@ static void readwatch_gpu_bracket(u64 gva, u64 len, int end) {
     }
 }
 void vk_buf_readwatch_bracket(u64 gva, u64 len, int end) { readwatch_gpu_bracket(gva, len, end); }
+static void xfb_supersede(u64 gva, u32 size, u64 frame_id);
 void vk_buf_writable_commit(void) {
     unlocked_note(VKU_COMMIT);
     if (!g_prep) return;
@@ -573,6 +574,7 @@ void vk_buf_writable_commit(void) {
         o->next = NULL;
         o->seq = ++g_walk_seq; /* every result's order, ordinary or held, and also without PERF_COMPARE */
         if (o->held) {
+            xfb_supersede(o->addr, (u32)o->size, o->frame_id);
             walk_remove(o); /* a held result is never in g_out's walk index */
             held_pages(o, 1);
             held_index_add(o);
@@ -1222,9 +1224,8 @@ static GfxOut* xfb_supersede_find(u64 gva, u32 size, u64 frame_id) {
     return xfb_bucket_find(cpu ? cpu >> 12 : ~0ull, gva, size, frame_id);
 }
 /* Takes out each held result with exactly this range and an older frame_id: no landing, no out_rebase_later. */
-void vk_buf_xfb_supersede(u64 gva, u32 size) {
+static void xfb_supersede(u64 gva, u32 size, u64 frame_id) {
     if (!g_held_count || !size) return;
-    const u64 frame_id = vk_frame_id();
     GfxOut* o;
     while ((o = xfb_supersede_find(gva, size, frame_id))) {
         held_remove(o);
@@ -2343,7 +2344,6 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
         GfxOut* nb = NULL;
         src_merge_begin(&m);
         for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m)) {
-            if (out_passed_over(o)) continue;
             if (out_meets(o, gva, len, &q, &rmap, local)) nb = o; /* conservative by page without a map */
         }
         if (nb && gva >= nb->addr && gva + len <= nb->addr + nb->size) newest = nb;

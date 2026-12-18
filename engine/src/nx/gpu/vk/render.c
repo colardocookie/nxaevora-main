@@ -3803,8 +3803,8 @@ retry:
             whole = g_xfb_hold && cls == PXF_WHOLE;
         }
         perf_bind(PBK_XFB, 0);
-        if (whole) vk_buf_xfb_supersede(a, (u32)size);
-        const int got = vk_buf_copy_writable(a, (u32)size, &xbuf[i], &xoff[i]);
+        const int got = whole ? vk_buf_copy_capture(a, (u32)size, &xbuf[i], &xoff[i])
+                              : vk_buf_copy_writable(a, (u32)size, &xbuf[i], &xoff[i]);
         if (got && whole) vk_buf_xfb_hold(a, (u32)size, xbuf[i]);
         perf_bind(PBK_OTHER, 0);
         if (!got) {

@@ -1078,7 +1078,7 @@ static void check_xfb_readwatch(void) {
     assert(rw_ncalls == 1 && rw_calls[0].kind == RWK_HOLD && rw_calls[0].addr == 0x2000 &&
            rw_calls[0].size == 64 && rw_calls[0].n == 1);
     rw_ncalls = 0;
-    vk_buf_xfb_supersede(0x2000, 64);
+    xfb_supersede(0x2000, 64, g_frame_id);
     assert(rw_ncalls == 1 && rw_calls[0].kind == RWK_STALE && rw_calls[0].addr == 0x2000 &&
            rw_calls[0].size == 64 && rw_calls[0].n == 1);
     xfb_setup();
@@ -1099,7 +1099,7 @@ static void check_xfb_readwatch(void) {
     z->held = 1, z->frame_id = 0;
     rw_ncalls = 0;
     xfb_commit(z);
-    vk_buf_xfb_supersede(0x4000, 64);
+    xfb_supersede(0x4000, 64, g_frame_id);
     assert(rw_ncalls == 0);
     xfb_setup();
     GfxOut* zl = half_result(0x5000, 64, 3);
@@ -1331,11 +1331,11 @@ static void check_xfb_supersede(void) {
     other->held = 1, other->frame_id = 0, other->ptr[0] = 0x22;
     GfxOut* ord = half_result(0x3000, 64, 3);
     ord->frame_id = 0, ord->ptr[0] = 0x33;
-    xfb_commit(old);
     xfb_commit(same);
     xfb_commit(other);
+    xfb_commit(old);
     xfb_commit(ord);
-    vk_buf_xfb_supersede(0x3000, 64);
+    xfb_supersede(0x3000, 64, g_frame_id);
     assert(!list_has(old) && list_has(same) && list_has(other) && list_has(ord));
     assert(g_out == ord && g_out_tail == ord && !ord->next && g_gfx_any);
     assert(g_held == same && same->next == other && g_held_tail == other && !other->next && g_held_count == 2);
@@ -1410,7 +1410,7 @@ static void check_xfb_consistency(void) {
     xfb_commit(a);
     xfb_commit(b);
     xfb_commit(c);
-    vk_buf_xfb_supersede(0x3000, 64); /* head held out */
+    xfb_supersede(0x3000, 64, g_frame_id); /* head held out */
     assert(!list_has(a) && g_out == b && g_out_tail == b && !b->next && g_held == c && g_held_tail == c && !c->next);
     assert(g_gfx_any && page_recs_match() && g_held_count == 1 && vk_buf_pending_landing());
     held_land_one(c, 1, XH_R_DRAW, 0); /* tail held out */
@@ -1426,7 +1426,7 @@ static void check_xfb_consistency(void) {
     e->held = 1, e->frame_id = 0;
     xfb_commit(d);
     xfb_commit(e);
-    vk_buf_xfb_supersede(0x7000, 64); /* tail held out */
+    xfb_supersede(0x7000, 64, g_frame_id); /* tail held out */
     assert(g_out == d && g_out_tail == d && !d->next && g_gfx_any && page_recs_match());
     assert(g_held_count == 0 && !g_held && vk_buf_pending_landing());
     assert(vk_buf_frame_land_one(1) == 1);
@@ -1435,7 +1435,7 @@ static void check_xfb_consistency(void) {
     GfxOut* f = half_result(0x8000, 64, 2);
     f->held = 1, f->frame_id = 0;
     xfb_commit(f);
-    vk_buf_xfb_supersede(0x8000, 64); /* last held out by supersede */
+    xfb_supersede(0x8000, 64, g_frame_id); /* last held out by supersede */
     assert(!g_out && !g_out_tail && !g_gfx_any && page_recs_match());
     assert(g_held_count == 0 && !g_held && held_index_empty() && !vk_buf_pending_landing());
     printf("vulkan_compare: xfb hold, lists, tails and page records agree after each way out\n");
@@ -1564,9 +1564,9 @@ static void check_u2_t13(void) {
     assert(g_gfx_held_any);
     xfb_commit(s2);
     assert(g_gfx_held_any);
-    vk_buf_xfb_supersede(s1->addr, s1->size);
+    xfb_supersede(s1->addr, s1->size, g_frame_id);
     assert(g_gfx_held_any && g_held == s2);
-    vk_buf_xfb_supersede(s2->addr, s2->size);
+    xfb_supersede(s2->addr, s2->size, g_frame_id);
     assert(!g_gfx_held_any && !g_held && g_held_count == 0);
     xfb_setup();
     g_frame_id = 5;
@@ -2182,7 +2182,7 @@ static void check_u5b_nonwhole_keeps_held(void) {
     GfxOut* p = half_result(0x3000, 64, 4);
     p->frame_id = 2, p->composed = 1;
     memset(p->ptr, 0x22, p->size);
-    xfb_commit(p); /* a not-whole capture: it calls neither vk_buf_xfb_supersede nor vk_buf_xfb_hold */
+    xfb_commit(p); /* a not-whole capture: it calls neither xfb_supersede nor vk_buf_xfb_hold */
     assert(g_held == r && g_held_tail == r && g_held_count == 1);
     assert(g_out == p && g_out_tail == p && !p->next && p->seq > r->seq);
     assert(g_perf_xfb_hold.v[XH_SUPERSEDED] == 0);
@@ -2674,6 +2674,133 @@ static void check_u8_t8_7(void) {
     memset(&g_pass_over, 0, sizeof g_pass_over);
     xfb_case_end();
 }
+/* U5b2b2 T9: R held at 0x2000, 64, frame_id 1; a capture at g_frame_id 2 makes P. Returns P, with R still held. */
+static GfxOut* t9_capture_held(GfxOut** r_out) {
+    xfb_setup();
+    g_frame_id = 2;
+    memset(guest + 0x2000, 0x5A, 64);
+    GfxOut* r = half_result(0x2000, 64, 3);
+    r->held = 1, r->frame_id = 1;
+    memset(r->ptr, 0x11, r->size);
+    xfb_commit(r);
+    assert(g_held == r && g_held_count == 1);
+    VkBuffer buf = 0;
+    u64 off = 0;
+    assert(vk_buf_copy_capture(0x2000, 64, &buf, &off) == 1);
+    vk_buf_xfb_hold(0x2000, 64, buf);
+    GfxOut* p = g_prep;
+    assert(p && p != r && p->held && p->addr == 0x2000 && p->size == 64);
+    if (r_out) *r_out = r;
+    return p;
+}
+/* T9-1: the commit of P supersedes R, and guest memory stays unchanged */
+static void check_u5b_t9_1(void) {
+    GfxOut* r;
+    GfxOut* p = t9_capture_held(&r);
+    assert(g_held == r && g_held_count == 1);
+    vk_buf_writable_commit();
+    assert(g_held == p && g_held_tail == p && !p->next && g_held_count == 1);
+    assert(g_perf_xfb_hold.v[XH_SUPERSEDED] == 1);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x2000 + i] == 0x5A);
+    assert(finishes == 0);
+    printf("vulkan_compare: T9-1 the commit of a captured held result supersedes the older held result\n");
+    xfb_case_end();
+}
+/* T9-2: an abandoned draw keeps R held; landing R writes R's bytes */
+static void check_u5b_t9_2(void) {
+    GfxOut* r;
+    t9_capture_held(&r);
+    vk_buf_writable_abort();
+    assert(g_held == r && g_held_tail == r && g_held_count == 1);
+    assert(g_perf_xfb_hold.v[XH_SUPERSEDED] == 0);
+    assert(!g_prep && !g_prep_tail);
+    land_reason(WB_MAP, HELD_LAND_ALL, NULL);
+    assert(!g_held && g_held_count == 0);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x2000 + i] == 0x11);
+    printf("vulkan_compare: T9-2 an abandoned draw keeps the older held result\n");
+    xfb_case_end();
+}
+/* T9-3: after the commit, P's bytes win on landing, including one byte equal to the original guest byte */
+static void check_u5b_t9_3(void) {
+    GfxOut* r;
+    GfxOut* p = t9_capture_held(&r);
+    memset(p->ptr, 0x22, p->size);
+    p->ptr[7] = 0x5A;
+    r->ptr[7] = 0x11;
+    vk_buf_writable_commit();
+    assert(g_held == p && g_held_tail == p && !p->next && g_held_count == 1);
+    assert(g_perf_xfb_hold.v[XH_SUPERSEDED] == 1);
+    u8 expect[64];
+    memcpy(expect, p->ptr, sizeof expect);
+    land_reason(WB_MAP, HELD_LAND_ALL, NULL);
+    assert(!g_held && g_held_count == 0);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x2000 + i] == expect[i]);
+    assert(expect[7] == 0x5A && expect[8] == 0x22);
+    printf("vulkan_compare: T9-3 after the commit, the bytes of P win in guest memory\n");
+    xfb_case_end();
+}
+/* T9-4: R and P with the same frame_id both stay held after the commit */
+static void check_u5b_t9_4(void) {
+    xfb_setup();
+    g_frame_id = 2;
+    memset(guest + 0x2000, 0x5A, 64);
+    GfxOut* r = half_result(0x2000, 64, 3);
+    r->held = 1, r->frame_id = 2;
+    memset(r->ptr, 0x11, r->size);
+    xfb_commit(r);
+    VkBuffer buf = 0;
+    u64 off = 0;
+    assert(vk_buf_copy_capture(0x2000, 64, &buf, &off) == 1);
+    vk_buf_xfb_hold(0x2000, 64, buf);
+    GfxOut* p = g_prep;
+    assert(p && p->held && p->frame_id == 2);
+    vk_buf_writable_commit();
+    assert(g_held == r && r->next == p && g_held_tail == p && !p->next && g_held_count == 2);
+    assert(g_perf_xfb_hold.v[XH_SUPERSEDED] == 0);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x2000 + i] == 0x5A);
+    assert(finishes == 0);
+    printf("vulkan_compare: T9-4 held results of the same frame_id both stay held\n");
+    xfb_case_end();
+}
+/* T9-5: the commit uses P's frame_id, not g_frame_id, so R stays */
+static void check_u5b_t9_5(void) {
+    xfb_setup();
+    g_frame_id = 2;
+    memset(guest + 0x2000, 0x5A, 64);
+    GfxOut* r = half_result(0x2000, 64, 3);
+    r->held = 1, r->frame_id = 2;
+    memset(r->ptr, 0x11, r->size);
+    xfb_commit(r);
+    VkBuffer buf = 0;
+    u64 off = 0;
+    assert(vk_buf_copy_capture(0x2000, 64, &buf, &off) == 1);
+    vk_buf_xfb_hold(0x2000, 64, buf);
+    GfxOut* p = g_prep;
+    assert(p && p->held && p->frame_id == 2);
+    g_frame_id = 3;
+    vk_buf_writable_commit();
+    assert(g_held == r && r->next == p && g_held_tail == p && !p->next && g_held_count == 2);
+    assert(g_perf_xfb_hold.v[XH_SUPERSEDED] == 0);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x2000 + i] == 0x5A);
+    assert(finishes == 0);
+    printf("vulkan_compare: T9-5 the frame_id of P counts at the commit\n");
+    xfb_case_end();
+}
+/* T9-6: in the commit, the stale mark of R comes before the hold of P */
+static void check_u5b_t9_6(void) {
+    GfxOut* r;
+    GfxOut* p = t9_capture_held(&r);
+    g_readwatch_on = 1;
+    rw_ncalls = 0;
+    vk_buf_writable_commit();
+    assert(g_held == p && g_held_tail == p && !p->next && g_held_count == 1);
+    assert(rw_ncalls == 2 && rw_calls[0].kind == RWK_STALE && rw_calls[0].addr == 0x2000 &&
+           rw_calls[0].size == 64 && rw_calls[0].n == 1 && rw_calls[1].kind == RWK_HOLD &&
+           rw_calls[1].addr == 0x2000 && rw_calls[1].size == 64 && rw_calls[1].n == 1);
+    g_readwatch_on = 0;
+    printf("vulkan_compare: T9-6 the commit marks R stale before it holds P\n");
+    xfb_case_end();
+}
 int main(void) {
     check_level2();
     check_found();
@@ -2734,6 +2861,12 @@ int main(void) {
     check_u8_t8_5();
     check_u8_t8_6();
     check_u8_t8_7();
+    check_u5b_t9_1();
+    check_u5b_t9_2();
+    check_u5b_t9_3();
+    check_u5b_t9_4();
+    check_u5b_t9_5();
+    check_u5b_t9_6();
     printf("vulkan_compare: all checks passed\n");
     return 0;
 }
@@ -2868,7 +3001,8 @@ def main():
     for sig in ("static void out_unlink(", "static void held_remove(", "static void result_free(",
                 "static void out_land_body(", "static void out_land_result(", "static void held_land_one(",
                 "static void held_land_all(int reason, int xr) {", "static GfxOut* xfb_bucket_find(",
-                "static GfxOut* xfb_supersede_find(", "void vk_buf_xfb_supersede(", "void vk_buf_xfb_land_old(",
+                "static GfxOut* xfb_supersede_find(", "static void xfb_supersede(u64 gva, u32 size, u64 frame_id) {",
+                "void vk_buf_xfb_land_old(",
                 "void vk_buf_xfb_hold(", "static GfxOut* held_blocker(GfxOut* target) {",
                 "static int held_land_closure_start(const HeldStart* st, int reason) {",
                 "static int held_land_closure(u64 gva, u64 len, int reason) {",
