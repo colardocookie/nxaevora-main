@@ -8,11 +8,9 @@
 
 <p align="center">
 <a href="https://github.com/nxaevora/NXAevora/actions/workflows/ci.yml"><img src="https://github.com/nxaevora/NXAevora/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build NXAevora (Windows)"></a>
-<a href="https://github.com/nxaevora/NXAevora/actions/workflows/repo-checks.yml"><img src="https://github.com/nxaevora/NXAevora/actions/workflows/repo-checks.yml/badge.svg?branch=main" alt="Repository checks"></a>
-<a href="https://github.com/nxaevora/NXAevora/actions/workflows/publish.yml"><img src="https://github.com/nxaevora/NXAevora/actions/workflows/publish.yml/badge.svg" alt="Publish nightly"></a>
+<a href="https://github.com/nxaevora/NXAevora/actions/workflows/ci-linux.yml"><img src="https://github.com/nxaevora/NXAevora/actions/workflows/ci-linux.yml/badge.svg" alt="Build NXAevora (Linux)"></a>
 <br>
-<img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux(Plan)%20%7C%20MacOS(Plan)-blue?style=flat" alt="Badge">
-<img src="https://img.shields.io/badge/Upscaler-DLSS%20%7C%20FSR3.1%20%7C%20XeSS-green?style=flat" alt="Badge">
+<img src="https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20Linux%20x64%20%7C%20MacOS-blue?style=flat" alt="Badge">
 <img src="https://img.shields.io/badge/Status-work%20in%20progress%20(alpha%20stage)-orange?style=flat" alt="Status: work in progress (alpha stage)">
 <img src="https://img.shields.io/badge/License-GPL--3.0%20(v3)-lightgrey?style=flat" alt="License: GPL-3.0 (v3)">
 </p>
