@@ -44,6 +44,10 @@ static inline int shader_same_indexed_table(const ShTex* a, const ShTex* b) {
 #define SH_GBUF_BANK(d)   ((d) >> 16)
 #define SH_GBUF_OFFSET(d) ((d) & 0xFFFFu)
 static inline int shader_gbuf_sized(int stage, u32 d) { return d >= 0x110 && d < (stage == ST_CS ? 0x410u : 0x830u); }
+#define SH_XFB_SLOT_BYTES 4   /* a capture slot is one 4-byte word of a vertex record */
+#define SH_XFB_SLOT_BITS  32  /* slots one 32-bit mask word holds */
+#define SH_XFB_SLOTS      128 /* capture slots in one buffer's mask */
+#define SH_XFB_MASK_WORDS (SH_XFB_SLOTS / SH_XFB_SLOT_BITS)
 /* Transform feedback (key of the last program before rasterization): for each of the 4 buffers, the attribute word
    each 4-byte word of a vertex there holds (its ISA attribute address / 4: the position's x is 28, generic i's
    component k 32 + 4 * i + k), of count words, the vertices stride bytes apart. All counts 0: nothing is captured */
@@ -112,6 +116,9 @@ typedef struct {
        last of all, a corpus of the size before them loads with both zeroed, one with the first alone (767cb91e) with
        the second zeroed */
     u64 tex_txq_mask, tex_offset_size_mask;
+    /* per transform feedback buffer, a bit for each 4-byte word of a vertex record: set when translation emits a
+       capture variable at that slot (byte offset 4 * slot) */
+    u32 xfb_slots[4][SH_XFB_MASK_WORDS];
 } ShaderInfo;
 #define SH_DC_COLOR_MAX  10 /* slots tex_dc_color_funcs has room for */
 /* Each stage has a descriptor set (shader_vk_set), its bindings grouped by kind. */

@@ -447,21 +447,23 @@ static u32* translate(const u8* code, u32 max_bytes, int stage, const ShaderInfo
 }
 
 /* Records of each size a corpus was saved with, any padding past the last field of the size not 0: before txq_fixed,
-   before tex_txq_mask, with tex_txq_mask alone (767cb91e) and the current one. Each loads with the fields it lacks 0
-   and the rest as written. A size not on that list is refused. */
+   before tex_txq_mask, with tex_txq_mask alone (767cb91e), before xfb_slots and the current one. Each loads with the
+   fields it lacks 0 and the rest as written. A size not on that list is refused. */
 static void old_records(void) {
     const size_t align = _Alignof(ShaderInfo);
-    const size_t sizes[4] = {(offsetof(ShaderInfo, txq_fixed) + align - 1) / align * align,
+    const size_t sizes[5] = {(offsetof(ShaderInfo, txq_fixed) + align - 1) / align * align,
                              (offsetof(ShaderInfo, tex_txq_mask) + align - 1) / align * align,
                              (offsetof(ShaderInfo, tex_offset_size_mask) + align - 1) / align * align,
+                             (offsetof(ShaderInfo, xfb_slots) + align - 1) / align * align,
                              sizeof(ShaderInfo)};
-    const size_t lacks[4] = {offsetof(ShaderInfo, txq_fixed), offsetof(ShaderInfo, tex_txq_mask),
-                             offsetof(ShaderInfo, tex_offset_size_mask), sizeof(ShaderInfo)};
+    const size_t lacks[5] = {offsetof(ShaderInfo, txq_fixed), offsetof(ShaderInfo, tex_txq_mask),
+                             offsetof(ShaderInfo, tex_offset_size_mask), offsetof(ShaderInfo, xfb_slots),
+                             sizeof(ShaderInfo)};
     static const char path[] = "txq_variant_old_record.snxs";
     const unsigned char code[4] = {1, 2, 3, 4};
-    assert(sizes[0] < sizes[1] && sizes[1] < sizes[2] && sizes[2] < sizes[3]);
-    for (int k = 0; k <= 4; k++) {
-        const size_t size = k < 4 ? sizes[k] : sizes[2] + 4; /* 4: a size no build wrote */
+    assert(sizes[0] < sizes[1] && sizes[1] < sizes[2] && sizes[2] < sizes[3] && sizes[3] < sizes[4]);
+    for (int k = 0; k <= 5; k++) {
+        const size_t size = k < 5 ? sizes[k] : sizes[3] + 4; /* 5: a size no build wrote */
         const u32 header[5] = {1, (u32)size, ST_FS, 4, 4}; /* version, record size, stage, length, window */
         ShaderInfo written;
         unsigned char record[sizeof(ShaderInfo) + 8];
@@ -472,9 +474,10 @@ static void old_records(void) {
         written.txq_fixed[2] = 1080;
         written.tex_txq_mask = 0x81;
         written.tex_offset_size_mask = 0x42;
+        written.xfb_slots[1][2] = 0x5A;
         memset(record, 0xA5, sizeof record);
         memcpy(record, &written, sizeof written);
-        if (k < 4) memset(record + lacks[k], 0xA5, sizeof record - lacks[k]);
+        if (k < 5) memset(record + lacks[k], 0xA5, sizeof record - lacks[k]);
         FILE* f = fopen(path, "wb");
         assert(f && fwrite("SNXS", 1, 4, f) == 4 && fwrite(header, 1, sizeof header, f) == sizeof header &&
                fwrite(record, 1, size, f) == size && fwrite(code, 1, sizeof code, f) == sizeof code && !fclose(f));
@@ -484,7 +487,7 @@ static void old_records(void) {
         memset(&info, 0x5A, sizeof info);
         u8* loaded = shader_corpus_load(path, &max_bytes, &stage, &info);
         remove(path);
-        if (k == 4) {
+        if (k == 5) {
             assert(!loaded);
             continue;
         }
@@ -492,7 +495,10 @@ static void old_records(void) {
         assert(info.txq_fixed[0] == (k ? 0x29u : 0) && info.txq_fixed[1] == (k ? 1920u : 0) &&
                info.txq_fixed[2] == (k ? 1080u : 0));
         assert(info.tex_txq_mask == (k >= 2 ? 0x81u : 0));
-        assert(info.tex_offset_size_mask == (k == 3 ? 0x42u : 0));
+        assert(info.tex_offset_size_mask == (k >= 3 ? 0x42u : 0));
+        for (int b = 0; b < 4; b++)
+            for (int w = 0; w < SH_XFB_MASK_WORDS; w++)
+                assert(info.xfb_slots[b][w] == (k == 4 && b == 1 && w == 2 ? 0x5Au : 0));
         free(loaded);
     }
 }

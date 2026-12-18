@@ -530,6 +530,43 @@ uint64_t perf_xfb_vertices(int prim, uint64_t count, uint64_t instances) {
     }
     return n * instances;
 }
+int perf_xfb_class(int staged, int resumed, uint32_t topology, int restart, uint64_t count, uint64_t instances,
+                   uint64_t stride, uint64_t size, int pred, const uint32_t* slots, uint64_t* captured) {
+    int prim = PXP_OTHER;
+    uint32_t group = 0;
+    switch (topology) {
+        case 0: prim = PXP_POINTS; group = 1; break;
+        case 1: prim = PXP_LINES; group = 2; break;
+        case 3: prim = restart ? PXP_OTHER : PXP_LINE_STRIP; group = 2; break;
+        case 4: prim = PXP_TRIANGLES; group = 3; break;
+        case 5: prim = restart ? PXP_OTHER : PXP_TRIANGLE_STRIP; group = 3; break;
+        case 6: prim = restart ? PXP_OTHER : PXP_TRIANGLE_FAN; group = 3; break;
+        default: break;
+    }
+    if (captured) *captured = 0;
+    if (staged) return PXF_STAGE;
+    if (resumed) return PXF_RESUME;
+    const uint64_t vertices = perf_xfb_vertices(prim, count, instances);
+    if (vertices == ~0ull || !stride) return PXF_TOPOLOGY;
+    if (pred) return PXF_PRED;
+    const uint64_t used = stride / PERF_XFB_SLOT_BYTES;
+    if (stride % PERF_XFB_SLOT_BYTES || !slots || !used || used > PERF_XFB_MASK_WORDS * PERF_XFB_SLOT_BITS) return PXF_GAP;
+    for (uint32_t k = 0; k < PERF_XFB_MASK_WORDS; k++) {
+        const uint64_t first = (uint64_t)k * PERF_XFB_SLOT_BITS;
+        uint32_t want = 0;
+        if (used >= first + PERF_XFB_SLOT_BITS) want = ~0u;
+        else if (used > first) want = (1u << (uint32_t)(used - first)) - 1u;
+        if (slots[k] != want) return PXF_GAP;
+    }
+    if (size % (group * stride)) return PXF_ALIGN;
+    const uint64_t bytes = vertices * stride;
+    if (bytes < size) {
+        if (captured) *captured = bytes;
+        return PXF_SHORT;
+    }
+    if (captured) *captured = size;
+    return PXF_WHOLE;
+}
 PerfLanded g_perf_landed[PERF_LANDED];
 static uint32_t landed_home(uint64_t page) { return (uint32_t)((page * 0x9E3779B97F4A7C15ull) >> 51); }
 #define LANDED_PROBE 8u
@@ -999,7 +1036,8 @@ size_t perf_inplace_line(const PerfCopies* c, uint32_t frames, char* out, size_t
 
 size_t perf_writable_line(const PerfCopies* c, uint32_t frames, char* out, size_t size) {
     static const char* const paths[PW_PATHS] = {"plain", "composed_empty", "composed_bytes", "owned"};
-    static const char* const xfbs[PXF_N] = {"whole", "short", "stage", "resume", "topology"};
+    static const char* const xfbs[PXF_N] = {"whole", "short", "stage", "resume", "topology",
+                                           "pred", "gap", "align"};
     if (!size) return 0;
     const double f = frames ? frames : 1;
     size_t at = putf(out, size, 0, "perf-writable: frames=%u (a frame: calls/KB, then ms in setup:record:original:"
@@ -1745,15 +1783,15 @@ size_t perf_xfb_hold_line(PerfXfbHold* c, uint32_t frames, char* out, size_t siz
     const double f = frames ? frames : 1;
     uint64_t v[XH_N];
     for (int i = 0; i < XH_N; i++) v[i] = take64(&c->v[i]);
-    const uint64_t landed = v[XH_LANDED_NEED] + v[XH_LANDED_ORDER];
+    const uint64_t landed = v[XH_LANDED_NEED] + v[XH_LANDED_ORDER] + v[XH_LANDED_RECYCLE];
     const double land_us = landed ? (double)v[XH_LAND_NS] / (double)landed / 1e3 : 0.0;
     size_t at = putf(out, size, 0,
-                     "perf-xfb-hold: frames=%u held=%.2f KB=%.2f superseded=%.2f dropped=%.2f landed_need=%.2f "
+                     "perf-xfb-hold: frames=%u held=%.2f KB=%.2f superseded=%.2f landed_recycle=%.2f landed_need=%.2f "
                      "landed_order=%.2f draw=%.2f/%.2f read=%.2f/%.2f write=%.2f/%.2f map_range=%.2f/%.2f "
                      "map_cpu=%.2f/%.2f map_full=%.2f/%.2f syncwait=%.2f/%.2f signal=%.2f/%.2f held_len=%.2f/%llu "
                      "lookups=%.2f visited=%.2f long_walks=%.2f ms=%.2f max_ms=%.3f land_us=%.2f",
                      frames ? frames : 1, v[XH_HELD] / f, v[XH_BYTES] / f / 1024, v[XH_SUPERSEDED] / f,
-                     v[XH_DROPPED] / f, v[XH_LANDED_NEED] / f, v[XH_LANDED_ORDER] / f, v[XH_CALLS_DRAW] / f,
+                     v[XH_LANDED_RECYCLE] / f, v[XH_LANDED_NEED] / f, v[XH_LANDED_ORDER] / f, v[XH_CALLS_DRAW] / f,
                      v[XH_LANDED_DRAW] / f, v[XH_CALLS_READ] / f, v[XH_LANDED_READ] / f, v[XH_CALLS_WRITE] / f,
                      v[XH_LANDED_WRITE] / f, v[XH_CALLS_MAP_RANGE] / f, v[XH_LANDED_MAP_RANGE] / f,
                      v[XH_CALLS_MAP_CPU] / f, v[XH_LANDED_MAP_CPU] / f, v[XH_CALLS_MAP_FULL] / f,

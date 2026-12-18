@@ -240,6 +240,8 @@ typedef struct GfxOut {
     u32 size;
     VkBuffer buf;
     u64 off;
+    /* mem and ptr name the bytes the result lands from; after vk_buf_host_barrier copies it back, they name the
+       host-cached back ring */
     VmaAllocation mem;
     u8* ptr;
     u8* org;
@@ -252,6 +254,8 @@ typedef struct GfxOut {
     /* earlier pending results were copied into buf on the GPU when it was made (gfx_overlay, atlas_fill): org holds
        guest memory without them until each lands (out_rebase) */
     int composed;
+    /* the result passed over a held result of the same range, so its base must follow later landings */
+    int passed_held;
     u32 wseen; /* the write tracking clock before org was read (vk_ww_now): copyable_span skips comparing pages since */
     /* SNX_ARCEUS_PERF_COMPARE=2 (PERF-28 3): a composed result's places in the walk's index (walk_add), its order
        among the results and the stamp of the last landing that found it there */
@@ -290,6 +294,21 @@ typedef struct {
     const GuestSpan* cpu;
     int ncpu;
 } HeldStart;
+/* SNX_ARCEUS_XFB_HOLD: a capture copy passes over held results of exactly this range with an older frame_id.
+   Set, read and cleared only while the thread holds vk_lock. */
+static struct {
+    u64 addr, len, frame_id;
+    int on;
+    int passed; /* at least one held result of the range was passed over in this copy */
+} g_pass_over;
+/* 1 when o is a held result that the capture copy in progress passes over; notes it in g_pass_over */
+static int out_passed_over(const GfxOut* o) {
+    if (!g_pass_over.on || !o->held || o->addr != g_pass_over.addr || o->size != g_pass_over.len ||
+        o->frame_id >= g_pass_over.frame_id)
+        return 0;
+    g_pass_over.passed = 1;
+    return 1;
+}
 /* SNX_ARCEUS_PERF_TIMES (PERF-11): the draw that last bound a result for writing, by result in a fixed table, to
    count gfx_gpu_src's barriers that no write since the barrier before needed. A slot another result took: unknown */
 #define WMARK_N 1024u
@@ -545,6 +564,7 @@ static void readwatch_gpu_bracket(u64 gva, u64 len, int end) {
     }
 }
 void vk_buf_readwatch_bracket(u64 gva, u64 len, int end) { readwatch_gpu_bracket(gva, len, end); }
+static void xfb_supersede(u64 gva, u32 size, u64 frame_id);
 void vk_buf_writable_commit(void) {
     unlocked_note(VKU_COMMIT);
     if (!g_prep) return;
@@ -554,6 +574,7 @@ void vk_buf_writable_commit(void) {
         o->next = NULL;
         o->seq = ++g_walk_seq; /* every result's order, ordinary or held, and also without PERF_COMPARE */
         if (o->held) {
+            xfb_supersede(o->addr, (u32)o->size, o->frame_id);
             walk_remove(o); /* a held result is never in g_out's walk index */
             held_pages(o, 1);
             held_index_add(o);
@@ -880,9 +901,13 @@ static int held_set_add(HeldSet* s, GfxOut* o, int need) {
     *held_set_mark(o, s) = s->mark;
     return 1;
 }
+/* whether a later landing into o's pages must rebase o's original bytes */
+static int out_follows_landings(const GfxOut* o) {
+    return o->composed || o->passed_held;
+}
 /* adds o to walk_index's candidates once, in the stamp; 0 at the bound or without memory */
 static int walk_cand(GfxOut* o, u64 stamp, u32* n) {
-    if (o->wstamp == stamp || !o->composed) return 1;
+    if (o->wstamp == stamp || !out_follows_landings(o)) return 1;
     if (o->wdepth && o->wdepth != g_walk_depth) return 1;
     if (*n == WALK_BOUND) {
         walk_noted(1, 1, *n + 1);
@@ -942,7 +967,7 @@ static void out_rebase_later(const GfxOut* e, GfxOut* rest, u64* runs_ns, u64* w
     for (int l = 0; l < 4; l++)
         for (GfxOut* o = lists[l]; o; o = o->next) {
             if (walk) walk[PCW_VISITED]++, walk[PCW_COMPOSED] += o->composed;
-            if (o->composed && pages_meet(e, o)) {
+            if (out_follows_landings(o) && pages_meet(e, o)) {
                 if (walk) walk[PCW_MET]++;
                 out_rebase(e, o);
             }
@@ -1142,14 +1167,16 @@ static void out_land_result(GfxOut* o, GfxOut* prev) {
     out_land_body(o, 1);
 }
 /* Lands one held result, with its listed ends already removed (R5, R6). Under vk_lock. */
-static void held_land_one(GfxOut* o, int need, int reason) {
+static void held_land_one(GfxOut* o, int need, int reason, int recycle) {
     const int timed = g_perf_times;
     const u64 t0 = timed ? plat_ns() : 0;
     g_held_landed_total++;
     held_remove(o);
     if (g_perf_compare == 2) o->wdepth = g_walk_depth + 1;
     out_land_body(o, 0);
-    if (need) {
+    if (recycle)
+        perf_xfb_hold_add(&g_perf_xfb_hold, XH_LANDED_RECYCLE, 1);
+    else if (need) {
         perf_xfb_hold_add(&g_perf_xfb_hold, XH_LANDED_NEED, 1);
         if (reason >= 0 && reason < XH_R_N) perf_xfb_hold_add(&g_perf_xfb_hold, XH_LANDED_DRAW + reason, 1);
     } else
@@ -1175,7 +1202,7 @@ static void held_land_all(int reason, int xr) {
         vk_wait_submit(newest);
         vk_land_through(newest);
     }
-    while (g_held) held_land_one(g_held, 1, xr);
+    while (g_held) held_land_one(g_held, 1, xr, 0);
 }
 /* Finds the held result in page's bucket with exactly gva, size and a frame_id older than frame_id (R2). */
 static GfxOut* xfb_bucket_find(u64 page, u64 gva, u32 size, u64 frame_id) {
@@ -1197,9 +1224,8 @@ static GfxOut* xfb_supersede_find(u64 gva, u32 size, u64 frame_id) {
     return xfb_bucket_find(cpu ? cpu >> 12 : ~0ull, gva, size, frame_id);
 }
 /* Takes out each held result with exactly this range and an older frame_id: no landing, no out_rebase_later. */
-void vk_buf_xfb_supersede(u64 gva, u32 size) {
+static void xfb_supersede(u64 gva, u32 size, u64 frame_id) {
     if (!g_held_count || !size) return;
-    const u64 frame_id = vk_frame_id();
     GfxOut* o;
     while ((o = xfb_supersede_find(gva, size, frame_id))) {
         held_remove(o);
@@ -1208,30 +1234,22 @@ void vk_buf_xfb_supersede(u64 gva, u32 size) {
         perf_xfb_hold_add(&g_perf_xfb_hold, XH_SUPERSEDED, 1);
     }
 }
-/* Drops held results from the head of g_held while they are outside the frame window (R3). Under vk_lock. */
-void vk_buf_xfb_drop(void) {
+/* Lands held results from the head of g_held while they are outside the frame window (R3). Under vk_lock. */
+void vk_buf_xfb_land_old(void) {
     if (g_xfb_hold) {
         perf_xfb_hold_add(&g_perf_xfb_hold, XH_HELD_LEN_SUM, g_held_count);
         perf_xfb_hold_max(&g_perf_xfb_hold, XH_HELD_LEN_MAX, g_held_count);
     }
     if (!g_held_count) return;
     const u64 frame_id = vk_frame_id();
-    while (g_held && g_held->frame_id + VK_FRAMES <= frame_id) {
-        GfxOut* o = g_held;
-        held_remove(o);
-        readwatch_stale_result(o);
-        result_free(o);
-        perf_xfb_hold_add(&g_perf_xfb_hold, XH_DROPPED, 1);
-    }
+    while (g_held && g_held->frame_id + VK_FRAMES <= frame_id)
+        held_land_one(g_held, 0, -1, 1);
 }
 /* Marks the result in g_prep with gva, size and buf as held; none when the capture reuses an older result. */
 void vk_buf_xfb_hold(u64 gva, u32 size, VkBuffer buf) {
     for (GfxOut* o = g_prep; o; o = o->next)
         if (o->addr == gva && o->size == size && o->buf == buf) {
-            if (!o->held) {
-                o->held = 1;
-                walk_remove(o); /* a held result is never in g_out's walk index */
-            }
+            if (!o->held) o->held = 1;
             return;
         }
 }
@@ -1263,7 +1281,7 @@ int vk_buf_frame_land_one(u64 frame) {
     frame_probe_begin(frame); /* before the result leaves g_out: the probe counts all of them */
     GfxOut* h = g_held_count ? held_blocker(o) : NULL;
     if (h) {
-        held_land_one(h, 0, -1);
+        held_land_one(h, 0, -1, 0);
         return 1;
     }
     out_land_result(o, prev);
@@ -1274,32 +1292,21 @@ int vk_buf_frame_land_one(u64 frame) {
 void vk_buf_frame_done(u64 frame) {
     while (vk_buf_frame_land_one(frame)) continue;
 }
-/* At the frame's submit: its storage results are copied into host-cached memory (vk_stage_back), where landing them
-   compares bytes quickly. A result whose copy can't be allocated is read where the shader wrote it. */
-void vk_buf_host_barrier(VkCommandBuffer cb, u64 frame) {
-    unlocked_note(VKU_BARRIER);
-    GfxOut* first = g_out;
-    while (first && first->frame != frame) first = first->next;
-    if (!first) return;
-    VkMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                          .srcStageMask = out_stages(),
-                          .srcAccessMask = out_access(),
-                          .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
-                          .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
-    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
-    rec_CmdPipelineBarrier2(cb, &d);
+#define HOST_BARRIER_REGIONS 64u
+/* Copies the held results of frame into the host-cached back ring (vk_stage_back) and points them at it. */
+static void host_barrier_held(VkCommandBuffer cb, u64 frame) {
     /* consecutive results usually share both buffers: one copy command each run */
-    VkBufferCopy regions[64];
+    VkBufferCopy regions[HOST_BARRIER_REGIONS];
     u32 n = 0;
     VkBuffer src = VK_NULL_HANDLE, dst = VK_NULL_HANDLE;
-    for (GfxOut* o = first; o; o = o->next) {
+    for (GfxOut* o = g_held; o; o = o->next) {
         if (o->frame != frame) continue;
         VkBuffer back;
         u64 at;
         VmaAllocation mem;
         u8* p = vk_stage_back(o->size, &back, &at, &mem);
         if (!p) break; /* out of memory: this result and the rest stay where the shader wrote them */
-        if (n && (n == sizeof regions / sizeof *regions || o->buf != src || back != dst)) {
+        if (n && (n == HOST_BARRIER_REGIONS || o->buf != src || back != dst)) {
             rec_CmdCopyBuffer(cb, src, dst, n, regions);
             n = 0;
         }
@@ -1310,6 +1317,47 @@ void vk_buf_host_barrier(VkCommandBuffer cb, u64 frame) {
         o->mem = mem;
     }
     if (n) rec_CmdCopyBuffer(cb, src, dst, n, regions);
+}
+/* At the frame's submit: its ordinary and held storage results are copied into host-cached memory (vk_stage_back),
+   where landing them compares bytes quickly. A result whose copy can't be allocated is read where the shader wrote it. */
+void vk_buf_host_barrier(VkCommandBuffer cb, u64 frame) {
+    unlocked_note(VKU_BARRIER);
+    GfxOut* first = g_out;
+    while (first && first->frame != frame) first = first->next;
+    int held = 0;
+    for (GfxOut* o = g_held; o && !held; o = o->next)
+        held = o->frame == frame;
+    if (!first && !held) return;
+    VkMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                          .srcStageMask = out_stages(),
+                          .srcAccessMask = out_access(),
+                          .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                          .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
+    rec_CmdPipelineBarrier2(cb, &d);
+    /* consecutive results usually share both buffers: one copy command each run */
+    VkBufferCopy regions[HOST_BARRIER_REGIONS];
+    u32 n = 0;
+    VkBuffer src = VK_NULL_HANDLE, dst = VK_NULL_HANDLE;
+    for (GfxOut* o = first; o; o = o->next) {
+        if (o->frame != frame) continue;
+        VkBuffer back;
+        u64 at;
+        VmaAllocation mem;
+        u8* p = vk_stage_back(o->size, &back, &at, &mem);
+        if (!p) break; /* out of memory: this result and the rest stay where the shader wrote them */
+        if (n && (n == HOST_BARRIER_REGIONS || o->buf != src || back != dst)) {
+            rec_CmdCopyBuffer(cb, src, dst, n, regions);
+            n = 0;
+        }
+        src = o->buf;
+        dst = back;
+        regions[n++] = (VkBufferCopy){.srcOffset = o->off, .dstOffset = at, .size = o->size};
+        o->ptr = p;
+        o->mem = mem;
+    }
+    if (n) rec_CmdCopyBuffer(cb, src, dst, n, regions);
+    if (held) host_barrier_held(cb, frame);
     b.srcStageMask |= VK_PIPELINE_STAGE_2_COPY_BIT;
     b.srcAccessMask |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
     b.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
@@ -1584,7 +1632,8 @@ static int held_closure(HeldSet* s, const HeldStart* st) {
         return 0;
     }
     int ok = 1;
-    for (u32 i = 0; i < seeds.n && ok; i++) ok = held_set_add(s, seeds.v[i].o, 1);
+    for (u32 i = 0; i < seeds.n && ok; i++)
+        if (!out_passed_over(seeds.v[i].o)) ok = held_set_add(s, seeds.v[i].o, 1);
     held_set_free(&seeds);
     for (u32 qi = 0; qi < s->n && ok; qi++) {
         GfxOut* h = s->v[qi].o;
@@ -1658,7 +1707,7 @@ static int held_land_closure_start(const HeldStart* st, int reason) {
     }
     for (u32 i = 0; i < s.n; i++) {
         GfxOut* o = s.v[i].o;
-        held_land_one(o, s.v[i].need, reason);
+        held_land_one(o, s.v[i].need, reason, 0);
     }
     held_set_free(&s);
     return 1;
@@ -2016,6 +2065,7 @@ static int gfx_overlay(u64 gva, u64 len, VkBuffer dst, u64 dst_off, int site) {
     c.site = site;
     cover_init(&cov, len);
     for (u32 i = 0; i < n && !cover_full(&cov); i++) {
+        if (out_passed_over(newest[i])) continue;
         Overlay v = {&c, newest[i], dst_off, 0, 0, &cov};
         out_spans(newest[i], gva, len, rmap, overlay_span, &v);
     }
@@ -2274,8 +2324,10 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
         held_set_init(&hs, 0);
     SrcMerge m;
     src_merge_init(&m, gva, len, &q, &hs, h_all);
-    for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m), walked++)
+    for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m), walked++) {
+        if (out_passed_over(o)) continue;
         if (out_meets_range(o, gva, len, &q)) newest = o;
+    }
     if (!newest) {
         src_walked(&walk_t0, walked);
         src_merge_end(&m);
@@ -2288,8 +2340,9 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
     if (g_perf_inplace >= 1 && !writable && !(gva >= newest->addr && gva + len <= newest->addr + newest->size)) {
         GfxOut* nb = NULL;
         src_merge_begin(&m);
-        for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m))
+        for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m)) {
             if (out_meets(o, gva, len, &q, &rmap, local)) nb = o; /* conservative by page without a map */
+        }
         if (nb && gva >= nb->addr && gva + len <= nb->addr + nb->size) newest = nb;
     }
     /* The newest result over the range was composed over the older ones when it was made (gfx_overlay, through any
@@ -2314,6 +2367,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
     } else {
         src_merge_begin(&m);
         for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m)) {
+            if (out_passed_over(o)) continue;
             if (!out_meets_range(o, gva, len, &q)) continue;
             if (!out_still_copyable(o, gva, len, &rmap, local)) {
                 src_walked(&walk_t0, walked);
@@ -2891,7 +2945,11 @@ static int out_any_meets(u64 gva, u64 len) {
         if (!held_meeting(gva, len, &hs))
             any = 1; /* no memory: conservative, as out_meets without a page map */
         else {
-            any = hs.n != 0;
+            for (u32 i = 0; i < hs.n; i++)
+                if (!out_passed_over(hs.v[i].o)) {
+                    any = 1;
+                    break;
+                }
             held_set_free(&hs);
         }
     }
@@ -2931,7 +2989,7 @@ static void cap_note(u64 gva, u32 len) {
     (void)gpu_mem_written_ask(gen[1], 0, gva, len, &outside, &kinds);
     perf_caps_add(&g_perf_caps, frame, gva, len, kinds & (1u << PSK_GPU | 1u << PSK_PUBLISH));
 }
-int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
+static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     GfxOut* o;
     unlocked_note(VKU_COPY_WRITABLE);
     out_wrote(); /* every way out that hands a buffer is a write (SNX_ARCEUS_PERF_INPLACE=3), the zero one too */
@@ -2956,6 +3014,15 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     o = gfx_out_new((u32)(((gva & 0xFFF) + len + 0xFFF) >> 12), len);
     if (!o) return 0;
     wr_step(&wr_t, st, PWS_RECORD);
+    /* before the original bytes: vk_stage_output can land old held results into guest memory */
+    u64 align = vk_stage_align();
+    if (align < g_vk.props.limits.nonCoherentAtomSize) align = g_vk.props.limits.nonCoherentAtomSize;
+    o->ptr = vk_stage_output(len, align, buf, off, &o->mem);
+    if (!o->ptr) {
+        free(o);
+        return 0;
+    }
+    wr_step(&wr_t, st, PWS_STAGE);
     if (pending == 2) { /* guest memory's bytes, with the earlier results copied over them below (out_rebase) */
         read_untracked(gva, o->org, len);
         o->composed = 1;
@@ -2972,14 +3039,6 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     wr_step(&wr_t, st, PWS_ORIGINAL);
     out_map(o, gva);
     wr_step(&wr_t, st, PWS_MAP);
-    u64 align = vk_stage_align();
-    if (align < g_vk.props.limits.nonCoherentAtomSize) align = g_vk.props.limits.nonCoherentAtomSize;
-    o->ptr = vk_stage_output(len, align, buf, off, &o->mem);
-    if (!o->ptr) {
-        free(o);
-        return 0;
-    }
-    wr_step(&wr_t, st, PWS_STAGE);
     if (owned) {
         if (!writable_owned(o, gva, len, *buf, *off)) {
             free(o);
@@ -3002,6 +3061,7 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     o->off = *off;
     o->frame = vk_submit_number();
     o->frame_id = vk_frame_id();
+    o->passed_held = g_pass_over.on && g_pass_over.passed;
     wmark_set(o); /* the draw being prepared writes it */
     if (g_prep_tail)
         g_prep_tail->next = o;
@@ -3024,6 +3084,21 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
                          st, len);
     }
     return 1;
+}
+int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
+    return buf_copy_writable_body(gva, len, buf, off);
+}
+int vk_buf_copy_capture(u64 gva, u32 len, VkBuffer* buf, u64* off) {
+    vk_lock();
+    g_pass_over.addr = gva;
+    g_pass_over.len = len;
+    g_pass_over.frame_id = vk_frame_id();
+    g_pass_over.passed = 0;
+    g_pass_over.on = 1;
+    const int ok = buf_copy_writable_body(gva, len, buf, off);
+    memset(&g_pass_over, 0, sizeof g_pass_over);
+    vk_unlock();
+    return ok;
 }
 
 typedef struct {

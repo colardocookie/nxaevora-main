@@ -63,7 +63,7 @@ typedef int RangePages;
 typedef struct GfxOut {
     u64 addr, size, off, frame, frame_id, seq;
     VkBuffer buf;
-    int ok, alias, alias_bytes, composed;
+    int ok, alias, alias_bytes, composed, passed_held;
     u8 *org, *ptr;
     VmaAllocation mem;
     u64 pages[1], vmap[1];
@@ -121,6 +121,8 @@ static void note(char what) {
 }
 static u64 vk_frame_id(void) { return g_frame; }
 static u64 vk_submit_number(void) { return g_submit; }
+static void vk_lock(void) {}
+static void vk_unlock(void) {}
 static u64 vk_stage_align(void) { return 4; }
 static void vk_compute_mem_need(u64 a, u64 n) { (void)a, (void)n; }
 static int pend_hit(int* p, u64 a, u64 n) { return (void)p, (void)a, (void)n, 1; }
@@ -225,25 +227,59 @@ static GfxOut* src_next(const GfxOut* o, u32* at) { return (void)at, o->next; }
 static void held_pages(GfxOut* o, int d) { (void)o, (void)d; }
 static void held_index_add(GfxOut* o) { (void)o; }
 static int held_meeting(u64 a, u64 n, HeldSet* s) {
-    (void)a, (void)n;
     s->v = NULL, s->n = s->cap = s->direct = 0;
+    for (GfxOut* o = g_held; o; o = o->next) {
+        if (!out_meets_range(o, a, n, NULL)) continue;
+        HeldPick* v = realloc(s->v, (size_t)(s->n + 1) * sizeof *v);
+        if (!v) {
+            free(s->v);
+            s->v = NULL, s->n = s->cap = s->direct = 0;
+            return 0;
+        }
+        s->v = v, s->cap = s->n + 1;
+        s->v[s->n++] = (HeldPick){o, 0};
+    }
+    for (u32 i = 1; i < s->n; i++) {
+        const HeldPick k = s->v[i];
+        u32 j = i;
+        while (j && s->v[j - 1].o->seq > k.o->seq) s->v[j] = s->v[j - 1], j--;
+        s->v[j] = k;
+    }
     return 1;
 }
 static void held_set_init(HeldSet* s, int closure) { (void)closure, s->v = NULL, s->n = s->cap = s->direct = 0; }
 static void held_set_free(HeldSet* s) { free(s->v), s->v = NULL, s->n = s->cap = s->direct = 0; }
+static void xfb_supersede(u64 gva, u32 size, u64 frame_id) {
+    (void)gva, (void)size, (void)frame_id;
+}
 typedef struct {
     GfxOut* ord;
     GfxOut* held;
     u32 oat;
+    const HeldPick* hv;
+    u32 hn, hi;
 } SrcMerge;
-static void src_merge_init(SrcMerge* m, u64 gva, u64 len, RangePages* q, const HeldSet* held, int h_all) {
-    (void)gva, (void)len, (void)q, (void)held, (void)h_all;
-    m->ord = src_first(&m->oat), m->held = NULL;
+static GfxOut* src_held_next(SrcMerge* m) {
+    return m->hi < m->hn ? m->hv[m->hi++].o : NULL;
 }
-static void src_merge_begin(SrcMerge* m) { m->ord = src_first(&m->oat), m->held = NULL; }
+static void src_merge_init(SrcMerge* m, u64 gva, u64 len, RangePages* q, const HeldSet* held, int h_all) {
+    (void)gva, (void)len, (void)q, (void)h_all;
+    m->hv = held ? held->v : NULL, m->hn = held ? held->n : 0, m->hi = 0;
+    m->ord = src_first(&m->oat), m->held = src_held_next(m);
+}
+static void src_merge_begin(SrcMerge* m) {
+    m->hi = 0;
+    m->ord = src_first(&m->oat), m->held = src_held_next(m);
+}
 static GfxOut* src_merge_next(SrcMerge* m) {
+    if (!m->ord && !m->held) return NULL;
+    if (!m->ord || (m->held && m->held->seq < m->ord->seq)) {
+        GfxOut* o = m->held;
+        m->held = src_held_next(m);
+        return o;
+    }
     GfxOut* o = m->ord;
-    if (o) m->ord = src_next(o, &m->oat);
+    m->ord = src_next(o, &m->oat);
     return o;
 }
 static void src_merge_end(SrcMerge* m) { (void)m; }
@@ -271,8 +307,10 @@ static GfxOut* result(u64 addr, u64 size, VkBuffer buf) {
 static void reset(int level) {
     while (g_out) { GfxOut* o = g_out; g_out = o->next; free(o); }
     g_out_tail = NULL;
-    g_held = g_held_tail = NULL;
+    while (g_held) { GfxOut* o = g_held; g_held = o->next; free(o); }
+    g_held_tail = NULL;
     g_held_count = 0;
+    memset(&g_pass_over, 0, sizeof g_pass_over);
     vk_buf_writable_abort();
     g_perf_inplace = level;
     g_out_write_work = 0;
@@ -442,11 +480,73 @@ static void test_level4(void) {
     assert(overlay_entered(4, 0, 1) == 1); /* no page map: a page in common counts, entered */
     assert(overlay_entered(3, 1, 0) == 1);
 }
+/* a held result in g_held, as a committed whole capture leaves it */
+static GfxOut* held_result(u64 addr, u64 size, VkBuffer buf, u64 frame_id, u64 seq) {
+    GfxOut* o = gfx_out_new(1, (u32)size);
+    assert(o);
+    o->addr = addr, o->size = size, o->buf = buf, o->frame = g_submit, o->frame_id = frame_id, o->held = 1;
+    o->seq = seq;
+    if (g_held_tail) g_held_tail->next = o; else g_held = o;
+    g_held_tail = o;
+    g_held_count++;
+    return o;
+}
+/* T9-7: a capture passes over the held R and makes a new result; vk_buf_copy_writable finds R */
+static void test_capture_held_skip(void) {
+    reset(0);
+    GfxOut* r = held_result(0x10000, 0x100, 5, 9, 1);
+    VkBuffer b = 0;
+    u64 off = ~0ull;
+    lands = holds = 0;
+    assert(vk_buf_copy_capture(0x10000, 0x100, &b, &off) == 1);
+    assert(lands == 0 && holds == 0);
+    GfxOut* p = g_prep;
+    assert(p && p != r && p->addr == 0x10000 && p->size == 0x100 && p->composed == 0 && p->passed_held == 1);
+    assert(g_held == r && g_held_count == 1);
+    reset(0);
+    r = held_result(0x10000, 0x100, 5, 9, 1);
+    b = 0;
+    off = ~0ull;
+    lands = holds = 0;
+    assert(vk_buf_copy_writable(0x10000, 0x100, &b, &off) == 1);
+    assert(b == r->buf && off == r->off && !g_prep);
+    printf("vulkan_inplace: T9-7 a capture passes over the held result; the writable path finds it\n");
+}
+static void t98_setup(GfxOut** r_out) {
+    reset(0);
+    GfxOut* r = held_result(0x10000, 0x100, 5, 9, 1);
+    r->ok = 0;
+    GfxOut* q = result(0x10080, 0x80, 7);
+    q->seq = 2;
+    *r_out = r;
+}
+/* T9-8: a capture composes over the held R and partial Q; vk_buf_copy_writable lands R */
+static void test_capture_held_compose(void) {
+    GfxOut* r;
+    t98_setup(&r);
+    VkBuffer b = 0;
+    u64 off = ~0ull;
+    lands = holds = 0;
+    assert(vk_buf_copy_capture(0x10000, 0x100, &b, &off) == 1);
+    assert(lands == 0 && holds == 0);
+    GfxOut* p = g_prep;
+    assert(p && p != r && p->addr == 0x10000 && p->size == 0x100 && p->composed == 1);
+    assert(g_held == r && g_held_count == 1);
+    t98_setup(&r);
+    b = 0;
+    off = ~0ull;
+    lands = holds = 0;
+    assert(vk_buf_copy_writable(0x10000, 0x100, &b, &off) == 1);
+    assert(lands == 1);
+    printf("vulkan_inplace: T9-8 a capture composes over the held result; the writable path lands it\n");
+}
 int main(void) {
     test_level4();
     test_level3();
     test_level0();
     test_level1();
+    test_capture_held_skip();
+    test_capture_held_compose();
     reset(0);
     puts("vulkan_inplace: ok");
     return 0;
@@ -457,9 +557,11 @@ int main(void) {
 def main():
     buffer = (SRC / "nx/gpu/vk/buffer.c").read_text()
     code = HEAD
+    code += between(buffer, "/* SNX_ARCEUS_XFB_HOLD: a capture copy passes over", "/* SNX_ARCEUS_PERF_TIMES (PERF-11)")
     code += between(buffer, "static u64 g_out_write_work;", "void vk_buf_writable_commit(void) {")
     for sig in ["void vk_buf_writable_abort(void) {", "void vk_buf_writable_commit(void) {", "static void src_walked(", "static void wr_step(", "static int out_any_meets(",
-                "static int gfx_gpu_src(u64 gva", "int vk_buf_copy_writable(u64 gva",
+                "static int gfx_gpu_src(u64 gva", "static int buf_copy_writable_body(", "int vk_buf_copy_writable(u64 gva",
+                "int vk_buf_copy_capture(u64 gva",
                 "static int draw_output_page(", "int vk_buf_draw_prepare(VkDrawStorage* draw) {"]:
         code += function(buffer, sig)
     code += BODY

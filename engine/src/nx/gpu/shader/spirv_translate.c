@@ -3432,6 +3432,13 @@ static int structure_step(DirectCtx* c, StructEmit* se) {
     return SE_DONE;
 }
 
+/* set the capture slot of one 4-byte word in a transform feedback buffer's mask */
+static void xfb_slot_set(u32 slots[4][SH_XFB_MASK_WORDS], u32 buffer, u32 offset) {
+    const u32 slot = offset / SH_XFB_SLOT_BYTES;
+    if (!slots || buffer >= 4 || slot >= SH_XFB_SLOTS) return;
+    slots[buffer][slot / SH_XFB_SLOT_BITS] |= 1u << (slot % SH_XFB_SLOT_BITS);
+}
+
 static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, ShaderInfo* si, size_t* word_count,
                      int can_flush, int can_preserve, int can_preserve_f64, int can_subgroup) {
     u32 clip;
@@ -4750,6 +4757,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
     u8 xfb_buf[160], attr_private[32] = {0};
     u16 xfb_off[160] = {0};
     u32 xfb_components[32][4] = {{0}};
+    u32 xfb_slots[4][SH_XFB_MASK_WORDS] = {{0}};
     int xfb_on = 0;
     memset(xfb_buf, 0xFF, sizeof xfb_buf);
     u32 clip_output = 0, clip_count = 0;
@@ -4832,8 +4840,10 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
             /* the position is a built-in: captured only whole, its four words in order in one buffer */
             if (xfb_buf[28] != 0xFF && xfb_buf[29] == xfb_buf[28] && xfb_buf[30] == xfb_buf[28] &&
                 xfb_buf[31] == xfb_buf[28] && xfb_off[29] == xfb_off[28] + 4 && xfb_off[30] == xfb_off[28] + 8 &&
-                xfb_off[31] == xfb_off[28] + 12)
+                xfb_off[31] == xfb_off[28] + 12) {
                 spv_emit_xfb_capture(&c->emit, position, xfb_buf[28], si->xfb.stride[xfb_buf[28]], xfb_off[28]);
+                for (u32 k = 0; k < 4; k++) xfb_slot_set(xfb_slots, xfb_buf[28], xfb_off[28] + k * SH_XFB_SLOT_BYTES);
+            }
         }
         for (u32 i = 0; i < 32; i++)
             if (outputs_used[i]) {
@@ -4851,9 +4861,11 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
                         u32 word = 32 + 4 * i + k;
                         xfb_components[i][k] = spv_emit_output_component(&c->emit, c->f32_type, i, k);
                         interfaces[count++] = xfb_components[i][k];
-                        if (xfb_buf[word] != 0xFF)
+                        if (xfb_buf[word] != 0xFF) {
                             spv_emit_xfb_capture(&c->emit, xfb_components[i][k], xfb_buf[word],
                                                  si->xfb.stride[xfb_buf[word]], xfb_off[word]);
+                            xfb_slot_set(xfb_slots, xfb_buf[word], xfb_off[word]);
+                        }
                     }
                     continue;
                 }
@@ -8524,6 +8536,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
     memcpy(next.txq_fixed, si->txq_fixed, sizeof next.txq_fixed);
     next.tex_txq_mask = si->tex_txq_mask;
     next.tex_offset_size_mask = si->tex_offset_size_mask;
+    memcpy(next.xfb_slots, xfb_slots, sizeof xfb_slots);
     next.ntex = texture_count;
     next.nimg = image_info.nimg;
     memcpy(next.img, image_info.img, (size_t)image_info.nimg * sizeof image_info.img[0]);
