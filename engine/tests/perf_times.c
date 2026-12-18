@@ -1385,7 +1385,7 @@ static void test_same(void) {
 /* The play set's levels as main.c and release.c read them (perf_level): unset gives the top level, 0 and any value
    that is not one level from lo to top turn it off */
 static void test_levels(void) {
-    static const struct { int lo, top; } sw[] = {{3, 3}, {1, 3}, {1, 1}, {1, 1}, {1, 4}, {1, 1}, {1, 1}, {2, 2}};
+    static const struct { int lo, top; } sw[] = {{3, 3}, {1, 3}, {1, 1}, {1, 1}, {1, 4}, {1, 1}, {1, 1}, {2, 2}, {1, 1}};
     static const char* const bad[] = {"0", "", "5", "9", "1x", "33", "-1", "on", " 1", "1 "};
     for (size_t i = 0; i < sizeof sw / sizeof *sw; i++) {
         CHECK(perf_level(NULL, sw[i].lo, sw[i].top) == sw[i].top);
