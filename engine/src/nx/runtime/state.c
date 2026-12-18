@@ -1210,10 +1210,23 @@ int state_save(const char* path, char* why, size_t whysize) {
     header_make(&h);
     h.thumb_w = STATE_THUMB_W;
     h.thumb_h = STATE_THUMB_H;
-    if (save_hle(&hle, &heap, &names) || gpu_state_save(&gio) || video_save(&vio) || fs_state_temp_save(&tio) ||
-        (g_renderer->save_targets && g_renderer->save_targets(&sio))) {
-        snprintf(why, whysize, "the game's state couldn't be gathered (the log says what)");
-        goto end;
+    {
+        const char* stage = NULL;
+        if (save_hle(&hle, &heap, &names))
+            stage = "save_hle";
+        else if (gpu_state_save(&gio))
+            stage = "gpu_state_save";
+        else if (video_save(&vio))
+            stage = "video_save";
+        else if (fs_state_temp_save(&tio))
+            stage = "fs_state_temp_save";
+        else if (g_renderer->save_targets && g_renderer->save_targets(&sio))
+            stage = "save_targets";
+        if (stage) {
+            WARN("state: the save state's gather failed at %s\n", stage);
+            snprintf(why, whysize, "the game's state couldn't be gathered (the log says what)");
+            goto end;
+        }
     }
     t_gather = plat_ns();
     snprintf(folder, sizeof folder, "%sstates", g_exedir);
