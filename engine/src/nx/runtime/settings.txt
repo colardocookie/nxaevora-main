@@ -248,8 +248,8 @@ setting Better lighting
     int 0 1
     default 0
     words Off|On
-    help Better Lighting System. Replaces the game's lit draw with our own lighting. Work in progress: only the debug
-    help views work now.
+    help Better Lighting System. Replaces the game's lit draw with our own lighting. The settings below it adjust the
+    help terrain shine, the sky ambient and the ambient occlusion.
 setting BLS debug view
     key bls_debug_view
     group Lighting
