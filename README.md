@@ -17,7 +17,7 @@
 
 <p align="center">
 <a href="https://github.com/nxaevora/NXAevora/releases">Stable Release</a> · <a href="https://github.com/nxaevora/NXAevora-Nightly/releases/latest">Nightly Release</a>
-<br><a href="ROADMAP.md">ROADMAP</a> · <a href="docs/dev/engine/overview.md">Engine Specifications</a> · <a href="#recompile-and-run">How to Recompile</a> · <a href="docs/usage/README.md">Player Guides</a>
+<br><a href="ROADMAP.md">ROADMAP</a> · <a href="docs/dev/engine/overview.md">Engine Specifications</a> · <a href="docs/usage/README.md">Player Guides</a>
 </p>
 
 <p align="center">
@@ -129,57 +129,7 @@ git clone <this repository>
 The build steps for Windows are in [docs/build/engine-build.md](docs/build/engine-build.md). They use MSYS2
 and the CLANG64 environment.
 
-## Recompile and run
-
-Build NXAevora Engine first, as [docs/build/engine-build.md](docs/build/engine-build.md) describes. The build makes `engine/build/default/nxaevora-engine.exe`. A portable copy, made with step 7 of that guide, works too. Its program is `nxaevora-portable/bin/nxaevora-engine.exe` in your MSYS2 home folder.
-
-### The game folder
-
-The input is a folder that you make from your own game. It holds:
-
-- `exefs/` (or `ExeFS/`), with the program files `main` and `main.npdm`. Use the ExeFS of the v1.1.1 update.
-- `romfs/` (or `RomFS/`), with the RomFS of the game and the v1.1.1 update applied.
-- `control.nacp`.
-
-No keys are needed. The recompiler refuses NSP and XCI files, so decrypt your copy to a folder first.
-
-### Optional: make the jump-table hints
-
-The recompiler does not read the jump tables of the game. The hints file lists the targets of these tables, so the recompiled code has a start point at each target. The hints are valid for one game version only. Make them again for another version.
-
-The scan does not create folders. Make the game's output folder first, then write the hints into it:
-
-```sh
-mkdir -p game/recompiled/01001F5010DFA000
-export SNX_SCARLETNX="$(cygpath -m "$PWD/engine/build/default/nxaevora-engine.exe")"
-python tools/jump_table_scan.py "C:/path/to/game folder" --hints game/recompiled/01001F5010DFA000/01001F5010DFA000.hints --merge
-```
-
-With `--merge`, the targets in an existing hints file stay, and the old file is copied to `<file>.bak`. The recompile reads the hints file by itself. It must have the name `<name>.hints` in the game's folder.
-
-### Recompile
-
-```sh
-engine/build/default/nxaevora-engine.exe recompile "C:/path/to/game folder" --outdir game/recompiled
-```
-
-The game takes its title ID, `01001F5010DFA000`, as its name. The recompile writes its folder, `game/recompiled/01001F5010DFA000/`, with:
-
-- `01001F5010DFA000.exe` and `01001F5010DFA000_code.dll`, the runtime and the compiled game code.
-- `01001F5010DFA000.ini`, the settings. Its `[Game]` section has `romfs=`, the path of your RomFS folder. The runtime reads the RomFS from that folder, with no copy. Moving or deleting the folder stops the run.
-- `01001F5010DFA000_data/`, the saves and `control.nacp`.
-
-### Run
-
-```sh
-engine/build/default/nxaevora-engine.exe run game/recompiled/01001F5010DFA000
-```
-
-The `run` command takes the folder of a recompiled game.
-
-### Settings
-
-The `settings` command reads and writes the game's settings. `settings list` prints them, `settings get KEY --game=PATH` prints one value, `settings set KEY VALUE --game=PATH` writes one value, and `settings check KEY VALUE` checks one value with no file. The full list of commands and options is in [engine/docs/USAGE.md](engine/docs/USAGE.md).
+Once you have the engine, follow [docs/usage/how-to-recompile.md](docs/usage/how-to-recompile.md) to recompile your game files. Then follow [docs/usage/getting-started.md](docs/usage/getting-started.md) to start the game and configure its settings.
 
 ## Legal
 
