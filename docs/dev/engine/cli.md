@@ -140,7 +140,7 @@ The commands `settings get` and `settings set` then read the `.ini`. If the file
 | 8 | `SNX_EXIT_GAME_CODE` | The game ended with a nonzero code, which the log keeps. |
 | 130 | `SNX_EXIT_INTERRUPT` | The command was stopped by the user with Ctrl+C. |
 
-Two more codes are set by the driver on POSIX only. A driver stage that cannot be prepared exits 126, for a process group, a terminal or a working directory. A stage that cannot be started exits 127, because the exec failed. The driver passes both on. A stage that a signal ended exits with 128 plus a signal number. It is the signal that the driver got, for example 143 for SIGTERM, or the signal of the stage when the driver got none. On Windows a start failure is exit 1. A child exit code above 255 is exit 6, except `0xC000013A`, which is exit 130.
+Three more codes are set by the driver on POSIX only. A driver stage that cannot be prepared exits 126, for a process group, a terminal or a working directory. A stage that cannot be started exits 127, because the exec failed. The driver passes both on. A stage that a signal ended exits with 128 plus a signal number. It is the signal that the driver got, for example 143 for SIGTERM, or the signal of the stage when the driver got none. On Windows a start failure is exit 1. A child exit code above 255 is exit 6, except `0xC000013A`, which is exit 130.
 
 A `fatal` before the renderer runs writes to stderr and to `scarletnx-error.log` in the state folder, and it shows no dialog. After the renderer runs, a crash still shows the crash page. A usage error before the log file exists writes to stderr only.
 
