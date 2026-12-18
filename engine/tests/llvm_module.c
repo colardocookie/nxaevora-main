@@ -285,8 +285,9 @@ static int has_built_line(const char* text) {
     return 0;
 }
 
-/* The JSON Lines of a recompile: input, recompile with its progress, build, then exit 0. stderr has the Built line */
-static void check_stream(const char* json, const char* human) {
+/* The JSON Lines of a recompile: input, recompile with its progress, build, then exit 0. stderr has the Built line.
+   Returns the unit total. */
+static unsigned long long check_stream(const char* json, const char* human) {
     const char* p = json;
     int state = 0, progresses = 0, have_total = 0;
     unsigned long long first_total = 0, last = 0, total = 0;
@@ -295,16 +296,16 @@ static void check_stream(const char* json, const char* human) {
         size_t size;
         if (!newline) {
             check(0, "a progress line ends with a newline");
-            return;
+            return 0;
         }
         size = (size_t)(newline - p);
         if (size && p[size - 1] == '\r') {
             check(0, "a progress line ends with LF only");
-            return;
+            return 0;
         }
         if (size < 2 || p[0] != '{' || p[size - 1] != '}') {
             check(0, "a progress line is one JSON object");
-            return;
+            return 0;
         }
         switch (state) {
             case 0:
@@ -358,6 +359,36 @@ static void check_stream(const char* json, const char* human) {
     }
     check(state == 7, "the stream has every stage and the exit line");
     check(has_built_line(human), "stderr has the Built line");
+    return total;
+}
+
+/* One stream recompile of input into dir with up to two option words; returns the unit total */
+static unsigned long long recompile_stream(const char* bin, const char* repo, const char* self, const char* root,
+                                           const char* input, const char* dir, const char* option1,
+                                           const char* option2) {
+    const char* args[24];
+    char *json = NULL, *human = NULL;
+    unsigned long long total;
+    int k = 0;
+    args[k++] = bin;
+    args[k++] = "recompile";
+    args[k++] = input;
+    args[k++] = "Program";
+    args[k++] = "--outdir";
+    args[k++] = dir;
+    args[k++] = "--repo";
+    args[k++] = repo;
+    args[k++] = "--runtime";
+    args[k++] = self;
+    if (option1) args[k++] = option1;
+    if (option2) args[k++] = option2;
+    args[k++] = "--progress=jsonl";
+    args[k] = NULL;
+    check(!run_split(args, root, &json, &human), "a recompile with --progress=jsonl");
+    total = check_stream(json, human);
+    free(json);
+    free(human);
+    return total;
 }
 
 /* The driver's stream of recompile <prepared game>: driver input, then the child's stages, then one exit line */
@@ -720,6 +751,7 @@ int main(int argc, char** argv) {
     char *root, *input, *self, *out[2], *module[2], *text = NULL;
     char *stream_dir, *json = NULL, *human = NULL;
     const char* args[24];
+    unsigned long long chunk_total;
     int b, k;
     size_t i;
     if (argc != 3) return 2;
@@ -777,25 +809,27 @@ int main(int argc, char** argv) {
     }
     /* the JSON Lines stream of a recompile of the same NRO: stdout only JSON, stderr the human lines */
     stream_dir = snx_path_join(root, "llvm-stream");
-    k = 0;
-    args[k++] = argv[1];
-    args[k++] = "recompile";
-    args[k++] = input;
-    args[k++] = "Program";
-    args[k++] = "--outdir";
-    args[k++] = stream_dir;
-    args[k++] = "--repo";
-    args[k++] = argv[2];
-    args[k++] = "--runtime";
-    args[k++] = self;
-    args[k++] = "--chunk";
-    args[k++] = "4";
-    args[k++] = "--progress=jsonl";
-    args[k] = NULL;
-    check(!run_split(args, root, &json, &human), "a recompile with --progress=jsonl");
-    check_stream(json, human);
-    free(json);
-    free(human);
+    chunk_total = recompile_stream(argv[1], argv[2], self, root, input, stream_dir, "--chunk", "4");
+    /* unit_instructions sizes the units as --chunk does: 4 gives the same units, the default gives fewer */
+    {
+        char* unit_dir = snx_path_join(root, "llvm-units");
+        char* default_dir = snx_path_join(root, "llvm-units-default");
+        unsigned long long unit_total =
+            recompile_stream(argv[1], argv[2], self, root, input, unit_dir, "--unit_instructions=4", NULL);
+        unsigned long long default_total =
+            recompile_stream(argv[1], argv[2], self, root, input, default_dir, NULL, NULL);
+#ifdef _WIN32
+        char* unit_module = snx_path_join(unit_dir, "Program/Program_code.dll");
+#else
+        char* unit_module = snx_path_join(unit_dir, "Program/Program_code.so");
+#endif
+        check(unit_total == chunk_total, "unit_instructions=4 gives as many units as --chunk 4");
+        check(default_total < unit_total, "the default unit_instructions gives fewer units");
+        check(snx_is_file(unit_module), "the unit_instructions recompile writes its module");
+        free(unit_module);
+        free(unit_dir);
+        free(default_dir);
+    }
     /* the driver's child path: recompile the program that the stream recompile made, a prepared game */
     {
 #ifdef _WIN32
