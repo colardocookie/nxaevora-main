@@ -745,6 +745,12 @@ snx_test_target(snx-test-arceus-shadow 11)
 target_link_libraries(snx-test-arceus-shadow PRIVATE m)
 add_test(NAME arceus_shadow COMMAND snx-test-arceus-shadow)
 
+# The parts of a depth target's pixels for a save state (src/nx/gpu/vk/zt_parts.h): the limit, the full rows and the
+# file's byte order.
+add_executable(snx-test-zt-parts zt_parts.c)
+snx_test_target(snx-test-zt-parts 11)
+add_test(NAME zt_parts COMMAND snx-test-zt-parts)
+
 # The rules of the screen-space radial sun shafts (src/nx/gpu/vk/vfog_shaft_math.h): the direction to the sun, its
 # screen position, the two fades, the source mask, the weight sum and the composite.
 add_executable(snx-test-vfog-shaft-math vfog_shaft_math.c)
