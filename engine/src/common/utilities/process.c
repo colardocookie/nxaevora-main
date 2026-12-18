@@ -24,7 +24,7 @@
 #define SNX_STAGE_CONTROL_C_EXIT 0xC000013Aul
 /* a POSIX child that a signal ended exits with 128 + the signal number */
 #define SNX_STAGE_SIGNAL_EXIT 128
-int snx_child_end(int kind, unsigned code, int interrupted, int* rc) {
+int snx_child_end(int kind, unsigned code, int parent_signal, int* rc) {
     if (kind == SNX_CHILD_END_WINDOWS) {
         if (code <= SNX_STAGE_EXIT_MAX) {
             if (rc) *rc = (int)code;
@@ -41,8 +41,8 @@ int snx_child_end(int kind, unsigned code, int interrupted, int* rc) {
         if (rc) *rc = (int)code;
         return code ? SNX_CHILD_EXITED_ERROR : SNX_CHILD_EXITED_OK;
     }
-    if (interrupted) {
-        if (rc) *rc = SNX_EXIT_INTERRUPT;
+    if (parent_signal) {
+        if (rc) *rc = SNX_STAGE_SIGNAL_EXIT + parent_signal;
         return SNX_CHILD_INTERRUPTED;
     }
     if (rc) *rc = SNX_STAGE_SIGNAL_EXIT + (int)code;
@@ -274,7 +274,7 @@ static int run_stage(const char* const* argv, const char* cwd, const char* stage
         do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
     }
     if (ended) {
-        result = snx_child_end(kind, code, interrupted ? 1 : 0, &rc);
+        result = snx_child_end(kind, code, (int)interrupted, &rc);
         /* 126 and 127 are the child's own exits before its program ran: group, terminal, cwd or exec failed */
         if (kind == SNX_CHILD_END_EXITED && (rc == 126 || rc == 127))
             result = SNX_CHILD_NOT_STARTED;

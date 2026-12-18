@@ -128,8 +128,8 @@ def main():
                 'was left by an older version' not in text, f'the {start} start of a game in its folder said so', text
             )
         check((folder / 'Smoke.log').read_text() == 'older log\n', 'the game wrote in the older Smoke.log', out)
-        # a .ini the game cannot read: said with its path and the reason, the defaults taken, the file not written over.
-        # Root reads it all the same
+        # a .ini the game cannot read: stops before opening a log with the path and the reason, the file not written
+        # over. Root reads it all the same
         if hasattr(os, 'geteuid') and os.geteuid() != 0 and ini.is_file():  # its absence is said above
             before = ini.read_bytes()
             ini.chmod(0)
@@ -137,9 +137,8 @@ def main():
                 status, out = run(['./Smoke', '-H'], cwd=folder)
             finally:
                 ini.chmod(0o644)
-            text = log.read_text(errors='replace') if log.is_file() else ''
-            said = f'settings: cannot read {ini} ({os.strerror(errno.EACCES)}): every setting takes its default'
-            check(said in text, f'the game did not say "{said}"', text)
+            said = f'FATAL: The settings file {ini} exists but cannot be read ({os.strerror(errno.EACCES)})'
+            check(status != 0 and said in out, f'the game did not stop and say "{said}" (exit {status})', out)
             check(ini.read_bytes() == before, 'the game wrote over the .ini it could not read', out)
         check((folder / 'threads.txt').read_text() == 'older threads\n', 'the older threads.txt was touched', out)
         check(
