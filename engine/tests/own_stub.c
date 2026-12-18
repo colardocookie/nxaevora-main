@@ -5,6 +5,7 @@
 #include "nx/gpu/vk/readwatch.h"
 
 int g_own_any;
+int g_readwatch_on; /* the read probe is off: gpu.c reads it, readwatch.c is not linked */
 void own_acquire(u64 addr, u64 size) {
     (void)addr;
     (void)size;
