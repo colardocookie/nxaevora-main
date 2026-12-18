@@ -3,6 +3,8 @@
 /* Exercise the real driver/supervisor with synthetic recompilation and game children. */
 #define _POSIX_C_SOURCE 200809L
 #include "common/utilities/common.h"
+#include "common/utilities/exit_codes.h"
+#include "common/utilities/progress.h"
 #include "common/utilities/setup.h"
 #include "nx/runtime/driver/driver.h"
 #include "nx/runtime/driver/game_name.h"
@@ -143,9 +145,13 @@ static void make_game(const char* folder, const char* name, const SnxPaths* path
    is an NRO or an ExeFS folder; the source is left where it is */
 int snx_recompile_game(int argc, char** argv, const SnxPaths* paths) {
     char *partial, *name, *folder, *data;
+    const char* source;
+    int progress = argc > 2 && !strcmp(argv[2], "--progress=jsonl-stage");
     int rc;
-    CHECK((argc == 4 || argc == 5) && !strcmp(argv[0], "--outdir") && !strcmp(argv[2], "--"));
-    CHECK(snx_is_dir(argv[3]) || snx_is_file(argv[3])); /* an NRO, or a game folder's _data */
+    CHECK((argc == 4 + progress || argc == 5 + progress) && !strcmp(argv[0], "--outdir") &&
+          !strcmp(argv[2 + progress], "--"));
+    source = argv[3 + progress];
+    CHECK(snx_is_dir(source) || snx_is_file(source)); /* an NRO, or a game folder's _data */
     CHECK(!snx_mkdirs(argv[1]));
     partial = snx_path_join(argv[1], "partial-build");
     CHECK(!snx_write_file(partial, "partial", 7));
@@ -157,26 +163,26 @@ int snx_recompile_game(int argc, char** argv, const SnxPaths* paths) {
     { /* the program loaded, as the recompile loads it: a broken NPDM stops it */
         SnxNpdm npdm;
         char error[256];
-        if (snx_load_npdm(argv[3], &npdm, error, sizeof error)) {
+        if (snx_load_npdm(source, &npdm, error, sizeof error)) {
             fprintf(stderr, "scarletnx: %s\n", error);
             return 1;
         }
-        name = argc == 5 ? snx_strdup(argv[4]) : snx_game_name(NULL, &npdm, argv[3]);
+        name = argc == 5 + progress ? snx_strdup(argv[4 + progress]) : snx_game_name(NULL, &npdm, source);
     }
     folder = snx_path_join(argv[1], name);
     data = snx_format("%s/%s_data", folder, name);
     CHECK(!snx_mkdirs(folder) && !snx_mkdirs(data));
     partial = snx_format("%s/exefs", data);
     CHECK(!snx_mkdirs(partial));
-    if (snx_is_file(argv[3])) { /* an NRO's RomFS stays in its image; its ExeFS is the NRO */
+    if (snx_is_file(source)) { /* an NRO's RomFS stays in its image; its ExeFS is the NRO */
         char* main = snx_path_join(partial, "main.nro");
-        CHECK(!snx_copy_file(argv[3], main));
+        CHECK(!snx_copy_file(source, main));
         free(main);
     } else { /* a folder's ExeFS files */
         static const char* const files[] = {"main", "main.npdm"};
         size_t k;
         for (k = 0; k < 2; ++k) {
-            char *from = snx_format("%s/exefs/%s", argv[3], files[k]), *to = snx_path_join(partial, files[k]);
+            char *from = snx_format("%s/exefs/%s", source, files[k]), *to = snx_path_join(partial, files[k]);
             if (snx_is_file(from) && strcmp(from, to)) CHECK(!snx_copy_file(from, to));
             free(from);
             free(to);
@@ -184,7 +190,7 @@ int snx_recompile_game(int argc, char** argv, const SnxPaths* paths) {
     }
     free(partial);
     {
-        char* from = snx_path_join(argv[3], "romfs"), *to = snx_format("%s/romfs", data);
+        char* from = snx_path_join(source, "romfs"), *to = snx_format("%s/romfs", data);
         if (snx_is_dir(from) && !snx_is_dir(to)) CHECK(!snx_copy_tree(from, to));
         free(from);
         free(to);
@@ -288,6 +294,78 @@ static void usage_error_progress_bare(const char* exe, const char* repo, const c
         fprintf(stderr, "bare --progress said: %s\n", output ? output : "(nothing)");
     CHECK(output && strstr(output, "--progress=jsonl") && !strstr(output, "a second"));
     free(output);
+}
+/* The automatic driver path with the stream on a file: a synthetic recompile child that fails before its first stage
+   writes one build error line with its code, then the driver writes the exit line */
+static void early_recompile_progress(const char* exe, const char* repo, const char* nro, const char* root) {
+    const char* args[8];
+    char* path = snx_path_join(root, "recompile failure stream");
+    char* output = NULL;
+    char* text;
+    size_t size;
+    int rc;
+    static const char expected[] =
+        "{\"v\":1,\"stage\":\"input\",\"event\":\"start\"}\n"
+        "{\"v\":1,\"stage\":\"input\",\"event\":\"done\"}\n"
+        "{\"v\":1,\"stage\":\"build\",\"event\":\"error\",\"message\":\"the command failed with exit code 7\","
+        "\"code\":7}\n"
+        "{\"v\":1,\"event\":\"exit\",\"code\":7}\n";
+    args[0] = exe;
+    args[1] = "--repo";
+    args[2] = repo;
+    args[3] = "--build-dir";
+    args[4] = repo;
+    args[5] = nro;
+    args[6] = "--progress=jsonl";
+    args[7] = NULL;
+    set_env("SNX_WORKFLOW_STDIO", path);
+    set_env("SNX_WORKFLOW_FAIL", "R");
+    rc = snx_run(args, NULL, NULL, &output);
+    set_env("SNX_WORKFLOW_STDIO", "");
+    set_env("SNX_WORKFLOW_FAIL", "");
+    CHECK(rc == 7);
+    text = (char*)snx_read_file(path, &size);
+    if (!text || strcmp(text, expected)) fprintf(stderr, "the recompile progress stream is:\n%s\n", text ? text : "(no file)");
+    CHECK(text && !strcmp(text, expected));
+    free(text);
+    free(output);
+    free(path);
+}
+/* The automatic driver path with a prepared game and the stream on a file: the failing synthetic game child writes one
+   run error line with its code, then the driver writes the exit line */
+static void game_failure_progress(const char* exe, const char* repo, const char* game, const char* root) {
+    const char* args[8];
+    char* path = snx_path_join(root, "game failure stream");
+    char* output = NULL;
+    char* text;
+    size_t size;
+    int rc;
+    static const char expected[] =
+        "{\"v\":1,\"stage\":\"input\",\"event\":\"start\"}\n"
+        "{\"v\":1,\"stage\":\"input\",\"event\":\"done\"}\n"
+        "{\"v\":1,\"stage\":\"run\",\"event\":\"error\",\"message\":\"the command failed with exit code 7\","
+        "\"code\":7}\n"
+        "{\"v\":1,\"event\":\"exit\",\"code\":7}\n";
+    args[0] = exe;
+    args[1] = "--repo";
+    args[2] = repo;
+    args[3] = "--build-dir";
+    args[4] = repo;
+    args[5] = game;
+    args[6] = "--progress=jsonl";
+    args[7] = NULL;
+    set_env("SNX_WORKFLOW_STDIO", path);
+    set_env("SNX_WORKFLOW_FAIL", "G");
+    rc = snx_run(args, NULL, NULL, &output);
+    set_env("SNX_WORKFLOW_STDIO", "");
+    set_env("SNX_WORKFLOW_FAIL", "");
+    CHECK(rc == 7);
+    text = (char*)snx_read_file(path, &size);
+    if (!text || strcmp(text, expected)) fprintf(stderr, "the game progress stream is:\n%s\n", text ? text : "(no file)");
+    CHECK(text && !strcmp(text, expected));
+    free(text);
+    free(output);
+    free(path);
 }
 /* the runtime's settings (runtime/options.c): those this test gives */
 int snx_setting_known(const char* key) {
@@ -473,13 +551,26 @@ int main(int argc, char** argv) {
     }
     if (argc > 1) { /* the setup's options taken out first, as the program's entry does (runtime/entry.c) */
         char why[160];
+        const char* stream_path = getenv("SNX_WORKFLOW_STDIO");
+        if (stream_path && *stream_path) { /* the progress test puts the stream on a file, not on the captured pipe */
+            int fd = TEST_OPEN(stream_path, TEST_OPEN_FLAGS, 0600);
+            CHECK(fd >= 0);
+            CHECK(TEST_DUP2(fd, TEST_FILENO(stdout)) >= 0);
+            CHECK(!TEST_CLOSE(fd));
+            set_env("SNX_WORKFLOW_STDIO", "");
+        }
         argc = snx_setup_options(argc, argv, why, sizeof why);
         if (argc < 0) {
             fprintf(stderr, "scarletnx: %s\n", why);
             return 2;
         }
+        if (snx_progress_open_stage(argc, argv)) return SNX_EXIT_INTERNAL;
+        if (snx_progress_mode() == SNX_PROGRESS_JSONL_STAGE) snx_progress_stage_name(SNX_PROGRESS_STAGE_RUN);
         rc = snx_driver(argc, argv);
-        if (rc >= 0) return rc;
+        if (rc >= 0) {
+            snx_progress_finish(rc);
+            return rc;
+        }
     }
     if (getenv("SNX_WORKFLOW_CHILD")) {
         const char* flag = getenv("SNX_WORKFLOW_HEADLESS");
@@ -505,7 +596,9 @@ int main(int argc, char** argv) {
             free(expected_cwd);
         }
         free(cwd);
-        return event('G');
+        rc = event('G');
+        snx_progress_finish(rc);
+        return rc;
     }
     exe = snx_executable(argv[0]);
     root = snx_temp_dir(NULL);
@@ -557,6 +650,13 @@ int main(int argc, char** argv) {
     run(exe, repo, nro, log, 7, "R", "Recompilation failed");
     set_env("SNX_WORKFLOW_FAIL", "");
     run(exe, repo, nro, log, 0, "RG", NULL);
+    /* an early recompile failure with the stream on a file: one build error line with the child's code, then exit */
+    reset(repo, nro);
+    early_recompile_progress(exe, repo, nro, root);
+    run(exe, repo, nro, log, 0, "RG", NULL);
+    /* a game child failure with the stream on a file: the stage lines, one run error line, then the exit line */
+    game_failure_progress(exe, repo, game, root);
+    run(exe, repo, game, log, 0, "G", NULL);
     /* Missing/mismatched/malformed ABI stamps are never trusted, nor one another build wrote with the same ABI: an
        older version's ABI alone, another commit's, or this one's cut short or with more after it */
     {

@@ -253,7 +253,7 @@ The disabled rules of a choice or a row are in `MenuChoiceDisabled` and `MenuRow
 
 The Display page has the group **Window**, with the fullscreen setting, and the group **Language and motion**, which starts with the first row after the fullscreen setting. The Reduce motion switch ends the page. It has no group and is not saved in the ini file.
 
-The Visuals page has the groups Colour grading, Ambient occlusion, Subsurface scattering and Volumetric fog. The Graphics page has the groups Image, Anti-aliasing and upscaling, and Presentation and video. The Performance page has the groups Frame rate, Memory, Pipelines and JIT.
+The Visuals page has the groups Colour grading, Shadows, Lighting, Ambient occlusion, Subsurface scattering and Volumetric fog. The Graphics page has the groups Image, Anti-aliasing and upscaling, and Presentation and video. The Performance page has the groups Frame rate, Memory, Pipelines and JIT.
 
 The Graphics page has the row Anti-aliasing, for the setting `anti_aliasing`. Its values are Off (0), FXAA (1), SMAA (2) and TAA (3). FXAA and SMAA are present-time passes. TAA is the engine's temporal anti-aliasing, which is described in [temporal-anti-aliasing.md](temporal-anti-aliasing.md). TAA is exclusive with FXAA and SMAA, so the row runs one of them at most. The setting has the startup flag, so a change applies at the next start, and the row shows the restart mark. When the row is TAA, the engine sets the TAA switches that [temporal-anti-aliasing.md](../engine/temporal-anti-aliasing.md) lists. An active upscaler (see the Upscaler row below) sets most of them too, also when the row is Off, FXAA or SMAA, as the same document describes. The environment wins for each switch. The Display row of the Debug page and the performance overlay show "TAA" for value 3. If the environment sets `SNX_ARCEUS_TEMPORAL` to a value other than `taa`, the scene gets no anti-aliasing, because TAA runs no present pass.
 
@@ -277,6 +277,8 @@ Each row takes its widget from the model alone. The first rule that matches pick
 6. Any other int is a number field.
 7. A text row without words is a text field. A text field starts, commits and cancels an edit as a number field does, but it takes any text and has no arrow-key steps. The field takes at most 1023 bytes, which is also the limit of the setting request, the saved value and the shown value. A text row whose buffer is 0 bytes or more than 1024 bytes (`kTextFieldMax`) has no field, and its pane says Edit it in the .ini file.
 8. A float row with a finite range is a slider. A float row without a finite range is not drawn. No row of these two pages is a float row.
+
+One row of the Visuals page is not a setting of the model. It is the Shadow quality dropdown at the top of the group Shadows, which sets three shadow settings together, as [shadow-settings.md](shadow-settings.md) describes.
 
 The model gives `heap_max_mb`, a text setting, as an int row, so it gets a number field (`NUMBER_TEXT` in `imgui_settings.c`).
 
@@ -407,7 +409,7 @@ The Tracy rows (`tracy_profiler`, `tracy_sampling`, `tracy_port`, `tracy_capture
 
 The rows use the same widget rules as the other settings pages (section 4).
 
-The hardware values (the GPU, the video memory, the processor and the memory) are read only while the Debug page is on screen, or while the performance overlay (the setting `stats`) is at level Standard or Detailed. In other cases, no hardware read is requested.
+The hardware values (the GPU, the video memory, the processor and the memory) are read only while the Debug page is on screen, or while the performance overlay (the setting `stats`) is at level Standard or Detailed. In other cases, no hardware read is requested. When the ImGui windows stop, the request is cleared.
 
 ### Performance overlay rows
 

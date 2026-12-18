@@ -50,6 +50,7 @@
 void* snx_alloc(size_t size) {
     void* p = malloc(size ? size : 1);
     if (!p) {
+        snx_progress_crash_error("out of memory", SNX_EXIT_INTERNAL);
         fputs("scarletnx: out of memory\n", stderr);
         exit(SNX_EXIT_INTERNAL);
     }
@@ -58,6 +59,7 @@ void* snx_alloc(size_t size) {
 void* snx_realloc(void* ptr, size_t size) {
     void* p = realloc(ptr, size ? size : 1);
     if (!p) {
+        snx_progress_crash_error("out of memory", SNX_EXIT_INTERNAL);
         fputs("scarletnx: out of memory\n", stderr);
         exit(SNX_EXIT_INTERNAL);
     }

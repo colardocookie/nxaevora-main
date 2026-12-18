@@ -36,7 +36,7 @@ endfunction()
 snx_component(core runtime/main.c runtime/arm.c runtime/loader.c runtime/rtapi.c runtime/clock.c runtime/pause.c runtime/state.c runtime/state_slots.c runtime/state_fns.c runtime/state_file.c runtime/crash.c runtime/test_stop.c runtime/options.c
               runtime/settings_cli.c runtime/maintenance_cli.c runtime/startup.c runtime/gdbstub.c runtime/present.c runtime/guest_jit.c
               runtime/cheats.c runtime/arceus_clock.c runtime/arceus_graphics.c runtime/discord_presence.c)
-target_link_libraries(snx_core PRIVATE snx_driver snx_lz4 snx_zstd snx_build_info)
+target_link_libraries(snx_core PRIVATE snx_lz4 snx_zstd snx_build_info)
 target_link_libraries(snx_core PUBLIC snx_settings_runtime) # the game's .ini's tables (cmake/settings.cmake)
 snx_component(kernel hle/hle.c hle/kernel/kernel.c hle/kernel/thread.c hle/kernel/sync.c hle/svc/svc.c hle/svc/svc_mem.c hle/kernel/debug.c
               memory/mem.c memory/own.c hle/kernel/ipc.c)
@@ -106,7 +106,7 @@ snx_shaderdec(snx_shader)
 snx_component(vk gpu/vk/landing.c gpu/vk/land_sections.c gpu/vk/renderer.c gpu/vk/device.c gpu/vk/cmd.c gpu/vk/record.c gpu/vk/format.c gpu/vk/surface.c gpu/vk/rt_group.c gpu/vk/texture.c
                  gpu/vk/buffer.c gpu/vk/writeback.c gpu/vk/pipeline.c gpu/vk/pipeline_file.c gpu/vk/render.c gpu/vk/release.c gpu/vk/query.c gpu/vk/compute.c
                  gpu/vk/pending_pages.c gpu/vk/readwatch.c gpu/vk/memory.c gpu/vk/renderdoc.c gpu/vk/astc.c gpu/vk/blocklinear.c gpu/vk/texconv.c gpu/vk/owned.c gpu/vk/nvdec.c gpu/vk/dma.c gpu/vk/blit.c gpu/vk/ui.c gpu/texture/blocklinear.c gpu/texture/depth.c gpu/vk/vic.c gpu/vk/vma.cpp gpu/vk/gpuprof.c
-                 gpu/vk/ftz_probe.c gpu/vk/pass_guest.c gpu/vk/postfx.c gpu/vk/temporal.c gpu/vk/grade.c gpu/vk/ao.c gpu/vk/foliage.c gpu/vk/vfog.c gpu/vk/scene_scale.c gpu/vk/upscaler.c gpu/vk/upscaler_host.c gpu/vk/upscaler_module.c gpu/vk/upscaler_selftest.c gpu/vk/imgui.c gpu/vk/imgui_glue.cpp gpu/vk/imgui_style.cpp gpu/vk/imgui_input.c gpu/vk/imgui_text.c gpu/vk/imgui_events.cpp gpu/vk/imgui_ui.cpp gpu/vk/prepare_view.cpp gpu/vk/crash_view.cpp gpu/vk/toast_view.cpp gpu/vk/vpad_view.cpp gpu/vk/imgui_settings.c gpu/vk/menu_settings.cpp gpu/vk/debug_stats.c gpu/vk/debug_overlays.cpp gpu/vk/debug_overlays_layout.cpp gpu/vk/engine_menu.cpp gpu/vk/engine_menu_about.cpp gpu/vk/engine_menu_controls.cpp gpu/vk/engine_menu_debug.cpp gpu/vk/engine_menu_game.cpp gpu/vk/engine_menu_input.cpp gpu/vk/engine_keyboard.cpp gpu/vk/menu_layout.cpp gpu/vk/menu_rows.cpp gpu/vk/menu_list.cpp gpu/vk/menu_pane.cpp gpu/vk/md3/md3_palette.cpp gpu/vk/md3/md3_layout.cpp gpu/vk/md3/md3_scale.cpp gpu/vk/md3/md3_theme.cpp gpu/vk/md3/md3_motion.cpp gpu/vk/md3/md3_widgets.cpp
+                 gpu/vk/ftz_probe.c gpu/vk/pass_guest.c gpu/vk/postfx.c gpu/vk/temporal.c gpu/vk/grade.c gpu/vk/ao.c gpu/vk/foliage.c gpu/vk/vfog.c gpu/vk/bls.c gpu/vk/scene_scale.c gpu/vk/upscaler.c gpu/vk/upscaler_host.c gpu/vk/upscaler_module.c gpu/vk/upscaler_selftest.c gpu/vk/imgui.c gpu/vk/imgui_glue.cpp gpu/vk/imgui_style.cpp gpu/vk/imgui_input.c gpu/vk/imgui_text.c gpu/vk/imgui_events.cpp gpu/vk/imgui_ui.cpp gpu/vk/prepare_view.cpp gpu/vk/crash_view.cpp gpu/vk/toast_view.cpp gpu/vk/vpad_view.cpp gpu/vk/imgui_settings.c gpu/vk/menu_settings.cpp gpu/vk/debug_stats.c gpu/vk/debug_overlays.cpp gpu/vk/debug_overlays_layout.cpp gpu/vk/engine_menu.cpp gpu/vk/engine_menu_about.cpp gpu/vk/engine_menu_controls.cpp gpu/vk/engine_menu_debug.cpp gpu/vk/engine_menu_game.cpp gpu/vk/engine_menu_input.cpp gpu/vk/engine_keyboard.cpp gpu/vk/menu_layout.cpp gpu/vk/menu_rows.cpp gpu/vk/menu_list.cpp gpu/vk/menu_pane.cpp gpu/vk/md3/md3_palette.cpp gpu/vk/md3/md3_layout.cpp gpu/vk/md3/md3_scale.cpp gpu/vk/md3/md3_theme.cpp gpu/vk/md3/md3_motion.cpp gpu/vk/md3/md3_widgets.cpp
                  "${volk_SOURCE_DIR}/volk.c"
                  "${imgui_SOURCE_DIR}/imgui.cpp" "${imgui_SOURCE_DIR}/imgui_draw.cpp"
                  "${imgui_SOURCE_DIR}/imgui_tables.cpp" "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
@@ -176,6 +176,7 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/xegtao_denoise.comp NAME xegtao_deno
                HEADER nx/gpu/vk/ao_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/ao_blur.comp NAME ao_blur_spv HEADER nx/gpu/vk/ao_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/ao_apply.frag NAME ao_apply_spv HEADER nx/gpu/vk/ao_spv.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/ao_resolve.frag NAME ao_resolve_spv HEADER nx/gpu/vk/ao_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/foliage_apply.frag NAME foliage_apply_spv HEADER nx/gpu/vk/foliage.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_apply.frag NAME vfog_apply_spv HEADER nx/gpu/vk/vfog.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_inject.comp NAME vfog_inject_spv HEADER nx/gpu/vk/vfog.h)
@@ -184,6 +185,28 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_integrate.comp NAME vfog_integr
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_shaft.comp NAME vfog_shaft_spv HEADER nx/gpu/vk/vfog.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_shaft_apply.frag NAME vfog_shaft_apply_spv
                HEADER nx/gpu/vk/vfog.h)
+# the Better Lighting System's debug view: one build of the same fragment program for each view (bls_math.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_debug.frag NAME bls_debug_material_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_VIEW=1)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_debug.frag NAME bls_debug_normal_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_VIEW=2)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_debug.frag NAME bls_debug_roughness_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_VIEW=3)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_debug.frag NAME bls_debug_metalness_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_VIEW=4)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_debug.frag NAME bls_debug_occlusion_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_VIEW=5)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_debug.frag NAME bls_debug_shadow_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_VIEW=6)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_debug.frag NAME bls_debug_terrain_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_VIEW=7)
+# the Better Lighting System's lit program, drawn when the debug view is Off (bls_math.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_lit.frag NAME bls_lit_spv HEADER nx/gpu/vk/bls.h)
+# the Better Lighting System's second lit program (fddd1ce8), drawn when the debug view is Off (bls_math.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_lit.frag NAME bls_lit_second_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_LIT_SECOND=1)
+# the Better Lighting System's diagnostic compare pass (bls_math.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_diff.comp NAME bls_diff_spv HEADER nx/gpu/vk/bls.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/smaa.frag NAME smaa_edges_fs_spv HEADER nx/gpu/vk/post_spv.h
                DEFINES SMAA_PASS_EDGES)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/smaa.frag NAME smaa_weights_fs_spv HEADER nx/gpu/vk/post_spv.h

@@ -312,3 +312,5 @@ void debug_stats_hardware_demand(const uint8_t* gpu_uuid) {
     }
     pm_unlock(&g_lock);
 }
+
+int debug_stats_hardware_demanded(void) { return __atomic_load_n(&g_demand, __ATOMIC_ACQUIRE); }

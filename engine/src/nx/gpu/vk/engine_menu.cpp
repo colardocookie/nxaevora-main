@@ -259,6 +259,16 @@ constexpr size_t kUpscalerReasonSize = 160;
 constexpr size_t kPaneRangeMax = 64;
 constexpr size_t kPaneDefaultMax = 128;
 constexpr const char* kTextOnlySupporting = "Edit it in the .ini file";
+constexpr const char* kShadowQualityKey = "shadow_quality";
+constexpr const char* kShadowDistanceKey = "shadow_draw_distance";
+constexpr const char* kSharpRangeKey = "sharp_shadow_range";
+constexpr const char* kShadowResolutionKey = "shadow_map_resolution";
+constexpr const char* kShadowsGroup = "Shadows";
+constexpr const char* kShadowQualityLabel = "Shadow quality";
+constexpr const char* kShadowCustomLabel = "Custom";
+constexpr const char* kShadowQualityHelp =
+    "Sets the shadow draw distance, sharp range and map resolution together. The resolution applies at the next start.";
+constexpr int kShadowValueTextMax = 16;
 constexpr const char* kPaneNoteAtOnce = "Applies at once.";
 constexpr const char* kPaneNoteAfterRestart = "Applies after a restart.";
 constexpr const char* kPaneNoteSavedAfterRestart = "Saved. Applies after a restart.";
@@ -841,13 +851,26 @@ void BuildPaneContent(const MenuRow& row, const MenuControl& control, menu::Menu
         }
     } else if (row.key != nullptr && std::strcmp(row.key, kReduceMotionKey) == 0) {
         content.help = kReduceMotionHelp;
+    } else if (row.key != nullptr && std::strcmp(row.key, kShadowQualityKey) == 0) {
+        content.help = kShadowQualityHelp;
     }
     if (IsGameSettingsRow(row) || g_ui.page != kPageGame) {
         const bool dlss_missing = setting != nullptr && setting->key != nullptr &&
                                   std::strcmp(setting->key, "dlss_preset") == 0 &&
                                   !UpscalerLibraryBesideProgram(ARCEUS_UPSCALER_DLSS);
         const bool blocked = dlss_missing || row.kind == menu::MenuRowKind::kValue;
-        content.note = PaneNoteText(menu::MenuPaneNoteOf(setting, blocked), dlss_missing);
+        const ImguiSettingRow* note_row = setting;
+        ImguiSettingRow shadow_note{};
+        if (setting == nullptr && row.key != nullptr && std::strcmp(row.key, kShadowQualityKey) == 0) {
+            ImguiSettingRow distance{}, sharp_range{}, resolution{};
+            if (imgui_settings_row_key(kShadowDistanceKey, &distance) &&
+                imgui_settings_row_key(kSharpRangeKey, &sharp_range) &&
+                imgui_settings_row_key(kShadowResolutionKey, &resolution)) {
+                shadow_note.flags = distance.flags | sharp_range.flags | resolution.flags;
+                note_row = &shadow_note;
+            }
+        }
+        content.note = PaneNoteText(menu::MenuPaneNoteOf(note_row, blocked), dlss_missing);
     }
     if (g_ui.page == kPageGame)
         EngineMenuGamePane(row, content);
@@ -999,6 +1022,12 @@ void BuildChoices(const ImguiSettingRow& row, RowChoices& out) {
         BuildIntWordsChoices(row, out);
 }
 
+const ImguiSettingRow* FindSettingRow(const ImguiSettingRow* rows, int count, const char* key) {
+    for (int i = 0; i < count; ++i)
+        if (rows[i].key != nullptr && std::strcmp(rows[i].key, key) == 0) return &rows[i];
+    return nullptr;
+}
+
 // The shown flag of each row: the upscaler rows are hidden unless their anti-aliasing and upscaler values apply.
 void ReadSettingsShown(const ImguiSettingRow* rows, int count, int* shown) {
     const ImguiSettingRow* anti_aliasing = nullptr;
@@ -1032,6 +1061,7 @@ menu::MenuModelRow g_menu_model[kMenuRowMax];
 char g_menu_values[kMenuRowMax][md3::kTextFieldMax];
 char g_menu_keys[kMenuRowMax][kMenuKeyMax];
 RowChoices g_dropdown_choices;
+const char* g_shadow_choices[kMenuComboMax];
 int g_menu_count = 0;
 const char* g_dropped_row_keys_logged[kMenuRowMax] = {};
 int g_dropped_row_keys_logged_count = 0;
@@ -1167,6 +1197,100 @@ void BuildSettingMenuItem(int slot, const ImguiSettingRow& setting, bool custom,
     g_menu_controls[slot] = control;
 }
 
+// The index of the shadow preset whose values match the three settings rows, or -1.
+int ShadowPresetIndex(const ImguiSettingRow* distance, const ImguiSettingRow* sharp_range,
+                      const ImguiSettingRow* resolution) {
+    if (distance == nullptr || sharp_range == nullptr || resolution == nullptr) return -1;
+    return menu_shadow_preset_index(distance->fvalue, sharp_range->fvalue, resolution->ivalue);
+}
+
+// The value text of the Shadow quality row: the preset name, or Custom when no preset matches.
+const char* ShadowPresetValue(const ImguiSettingRow* distance, const ImguiSettingRow* sharp_range,
+                              const ImguiSettingRow* resolution) {
+    const int index = ShadowPresetIndex(distance, sharp_range, resolution);
+    if (index >= 0) {
+        const char* name = nullptr;
+        float value = 0.0f;
+        float range = 0.0f;
+        int choice = 0;
+        if (menu_shadow_preset_get(index, &name, &value, &range, &choice) && name != nullptr) return name;
+    }
+    return kShadowCustomLabel;
+}
+
+// Fills the Shadow quality row of the settings list: its value, its restart mark and its locked state.
+void BuildShadowPresetRow(int slot, const ImguiSettingRow& distance, const ImguiSettingRow& sharp_range,
+                          const ImguiSettingRow& resolution, const char* group) {
+    MenuRow row{};
+    MenuControl control{};
+    row.key = kShadowQualityKey;
+    row.label = kShadowQualityLabel;
+    row.kind = menu::MenuRowKind::kDropdown;
+    row.group = group;
+    row.value = ShadowPresetValue(&distance, &sharp_range, &resolution);
+    const int flags = distance.flags | sharp_range.flags | resolution.flags;
+    row.enabled = (flags & IMGUI_SETTING_LOCKED) == 0;
+    row.restart = (resolution.flags & IMGUI_SETTING_STARTUP) != 0;
+    row.setting = nullptr;
+    g_menu_rows[slot] = row;
+    g_menu_controls[slot] = control;
+}
+
+// 1 and the three rows when the page has all three shadow settings rows.
+bool FindShadowRows(const ImguiSettingRow* rows, int count, const ImguiSettingRow** distance,
+                    const ImguiSettingRow** sharp_range, const ImguiSettingRow** resolution) {
+    *distance = FindSettingRow(rows, count, kShadowDistanceKey);
+    *sharp_range = FindSettingRow(rows, count, kSharpRangeKey);
+    *resolution = FindSettingRow(rows, count, kShadowResolutionKey);
+    return *distance != nullptr && *sharp_range != nullptr && *resolution != nullptr;
+}
+
+// The choices of the Shadow quality row: the presets, and Custom when no preset matches.
+menu::MenuChoices ShadowPresetChoices(void) {
+    menu::MenuChoices result{};
+    ImguiSettingRow distance{}, sharp_range{}, resolution{};
+    if (!imgui_settings_row_key(kShadowDistanceKey, &distance) ||
+        !imgui_settings_row_key(kSharpRangeKey, &sharp_range) ||
+        !imgui_settings_row_key(kShadowResolutionKey, &resolution))
+        return result;
+    const int preset_count = menu_shadow_preset_count();
+    int count = 0;
+    for (int i = 0; i < preset_count && count < kMenuComboMax; ++i) {
+        const char* name = nullptr;
+        float value = 0.0f;
+        float range = 0.0f;
+        int choice = 0;
+        if (!menu_shadow_preset_get(i, &name, &value, &range, &choice)) break;
+        g_shadow_choices[count++] = name;
+    }
+    const int index = ShadowPresetIndex(&distance, &sharp_range, &resolution);
+    const int custom_index = count;
+    if (index < 0 && count < kMenuComboMax) g_shadow_choices[count++] = kShadowCustomLabel;
+    result.items = g_shadow_choices;
+    result.count = count;
+    result.index = index < 0 ? custom_index : index;
+    if (result.index >= result.count) result.index = 0;
+    return result;
+}
+
+// Applies a shadow preset to its three settings, as the old combo did.
+void ApplyShadowPreset(int index) {
+    const char* name = nullptr;
+    float distance = 0.0f;
+    float sharp_range = 0.0f;
+    int resolution = 0;
+    if (!menu_shadow_preset_get(index, &name, &distance, &sharp_range, &resolution)) return;
+    char distance_text[kShadowValueTextMax];
+    char sharp_range_text[kShadowValueTextMax];
+    char resolution_text[kShadowValueTextMax];
+    std::snprintf(distance_text, sizeof distance_text, "%.6g", static_cast<double>(distance));
+    std::snprintf(sharp_range_text, sizeof sharp_range_text, "%.6g", static_cast<double>(sharp_range));
+    std::snprintf(resolution_text, sizeof resolution_text, "%d", resolution);
+    imgui_settings_set(kShadowDistanceKey, distance_text);
+    imgui_settings_set(kSharpRangeKey, sharp_range_text);
+    imgui_settings_set(kShadowResolutionKey, resolution_text);
+}
+
 int BuildModelRowsListAt(const char* page_name, bool display_groups, const char* fixed_group, int base) {
     const int page = SettingsPageByName(page_name);
     if (page < 0 || base < 0 || base >= kMenuRowMax) return 0;
@@ -1198,6 +1322,7 @@ int BuildModelRowsListAt(const char* page_name, bool display_groups, const char*
     }
     int out = 0;
     bool language_started = false;
+    bool shadow_added = false;
     for (int m = 0; m < model_count && base + out < kMenuRowMax; ++m) {
         const menu::MenuModelRow& entry = g_menu_model[m];
         const ImguiSettingRow& setting = g_menu_settings[base + entry.index];
@@ -1213,6 +1338,17 @@ int BuildModelRowsListAt(const char* page_name, bool display_groups, const char*
                 group = kLanguageMotionGroup;
                 language_started = true;
             } else {
+                group = nullptr;
+            }
+        }
+        if (!entry.custom && entry.group != nullptr && !shadow_added &&
+            std::strcmp(entry.group, kShadowsGroup) == 0) {
+            const ImguiSettingRow *distance = nullptr, *sharp_range = nullptr, *resolution = nullptr;
+            if (FindShadowRows(g_menu_settings + base, count, &distance, &sharp_range, &resolution)) {
+                BuildShadowPresetRow(base + out, *distance, *sharp_range, *resolution, entry.group);
+                shadow_added = true;
+                ++out;
+                if (base + out >= kMenuRowMax) break;
                 group = nullptr;
             }
         }
@@ -1290,6 +1426,7 @@ menu::MenuChoices ListChoices(int row) {
     const MenuRow& item = g_menu_rows[row];
     if (item.setting == nullptr) {
         if (g_ui.page == kPageControllers) return EngineMenuControllersChoices(item);
+        if (item.key != nullptr && std::strcmp(item.key, kShadowQualityKey) == 0) return ShadowPresetChoices();
         return result;
     }
     BuildChoices(*item.setting, g_dropdown_choices);
@@ -1369,7 +1506,10 @@ void ApplyListEvent(const MenuEvent& event) {
         return;
     case menu::MenuEventType::kChoice: {
         if (setting == nullptr) {
-            if (g_ui.page == kPageControllers) EngineMenuControllersChoice(row, event.ivalue);
+            if (g_ui.page == kPageControllers)
+                EngineMenuControllersChoice(row, event.ivalue);
+            else if (row.key != nullptr && std::strcmp(row.key, kShadowQualityKey) == 0)
+                ApplyShadowPreset(event.ivalue);
             return;
         }
         RowChoices choices;

@@ -120,7 +120,7 @@ def main():
             status, out = run(['./Smoke', '-H'], cwd=folder)
             text = log.read_text(errors='replace') if log.is_file() else ''
             check(
-                status != 0 and 'ScarletNX - Smoke' in text and 'Could not load the game executables' in text,
+                status != 0 and 'NXAevora Engine - Smoke' in text and 'has no exefs/' in text,
                 f'the game did not log to {log} and stop before the GPU (exit {status}, {start} start)',
                 out,
             )
@@ -128,8 +128,8 @@ def main():
                 'was left by an older version' not in text, f'the {start} start of a game in its folder said so', text
             )
         check((folder / 'Smoke.log').read_text() == 'older log\n', 'the game wrote in the older Smoke.log', out)
-        # a .ini the game cannot read: said with its path and the reason, the defaults taken, the file not written over.
-        # Root reads it all the same
+        # a .ini the game cannot read: stops before opening a log with the path and the reason, the file not written
+        # over. Root reads it all the same
         if hasattr(os, 'geteuid') and os.geteuid() != 0 and ini.is_file():  # its absence is said above
             before = ini.read_bytes()
             ini.chmod(0)
@@ -137,9 +137,8 @@ def main():
                 status, out = run(['./Smoke', '-H'], cwd=folder)
             finally:
                 ini.chmod(0o644)
-            text = log.read_text(errors='replace') if log.is_file() else ''
-            said = f'settings: cannot read {ini} ({os.strerror(errno.EACCES)}): every setting takes its default'
-            check(said in text, f'the game did not say "{said}"', text)
+            said = f'FATAL: The settings file {ini} exists but cannot be read ({os.strerror(errno.EACCES)})'
+            check(status != 0 and said in out, f'the game did not stop and say "{said}" (exit {status})', out)
             check(ini.read_bytes() == before, 'the game wrote over the .ini it could not read', out)
         check((folder / 'threads.txt').read_text() == 'older threads\n', 'the older threads.txt was touched', out)
         check(
@@ -273,7 +272,7 @@ def main():
             )
 
         # an older version's game has no record: its settings where the environment it starts in puts them, the one
-        # that made it reading them as before, another saying which .ini names no dump
+        # that made it reading them as before, another stopping because its data folder has no exefs/
         name = 'PortableConfig'
         game = data / 'recompiled' / name
         (game / f'{name}.folders').unlink(missing_ok=True)
@@ -283,7 +282,12 @@ def main():
         said = 'fs: source=/nonexistent/Game.nsp'
         check(said in log.read_text(errors='replace'), f'the game without a record did not read {ini}', out)
         status, out = run([f'./{name}', '-H'], cwd=game)
-        check(said in log.read_text(errors='replace'), 'the game without exefs/ did not log from its source=', out)
+        second = log.read_text(errors='replace')
+        check(
+            f'The data folder {game}/{name}_data/ has no exefs/' in second and 'fs: source=' not in second,
+            f'the game without exefs/ did not stop with no-exefs or logged fs: source= in {log}',
+            out,
+        )
         # a record naming a folder that is not there: said, with the one the game takes instead
         (game / f'{name}.folders').write_text(f'config={root / "gone"}\n')
         status, out = run([f'./{name}', '-H'], cwd=game)

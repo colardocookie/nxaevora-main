@@ -39,12 +39,15 @@ int snx_progress_mode(void);
 void snx_progress_stage(const char* stage);
 /* writes "done" when stage is the open stage of this process, and clears it; otherwise writes nothing */
 void snx_progress_done(const char* stage);
-/* Names the stage of the parent's next work without a start line: a child process writes that stage's start and done
-   lines, and snx_progress_finish writes the parent's noted error under it */
+/* Names the stage of the parent's next work or of this child stage without a start line: a child process writes that
+   stage's start and done lines, and the parent's noted error uses it. In jsonl-stage, an error before the first stage
+   and snx_progress_finish use it until an error line is written */
 void snx_progress_stage_name(const char* stage);
 /* writes "progress" with value and total for stage */
 void snx_progress_value(const char* stage, unsigned long long value, unsigned long long total);
-/* writes "error" for the open stage with message and code, and clears it; nothing without an open stage */
+/* writes "error" for the open stage, or for the named stage of a child stage before its first error, with message and
+   code, and clears the open stage; nothing without a stage. In jsonl-stage, writes nothing when an error line is
+   already written, also with an open stage; the jsonl mode uses only the open stage */
 void snx_progress_error(const char* message, int code);
 /* snx_progress_error with the game's own exit code as game_code (the process ends with SNX_EXIT_GAME_CODE) */
 void snx_progress_game_error(const char* message, int code, int game_code);
@@ -52,11 +55,13 @@ void snx_progress_game_error(const char* message, int code, int game_code);
 void snx_progress_exit(int code);
 /* keeps text as the last error, a bounded copy, for snx_progress_finish */
 void snx_progress_note_error(const char* text);
-/* The error line of a crash: no lock and no allocation, one raw write to the stream, for the thread that crashed. It
-   reads the stream without the lock (the crashed thread may hold it): an accepted race for a process that ends */
+/* The error line of a crash: no lock and no allocation, one raw write to the stream, for the thread that crashed.
+   It reads the stream without the lock (the crashed thread may hold it): an accepted race for a process that ends.
+   The stage is error_stage(), or the last stage when that is NULL and no error line is written yet */
 void snx_progress_crash_error(const char* message, int code);
-/* The end of a command process: the open stage's error line, or the last closed stage's when this process noted an
-   error after it closed, when code is nonzero; then the exit line. A child stage writes no exit line */
+/* The end of a command process: with a nonzero code, the open stage's error line, or the last closed stage's when this
+   process noted an error after it closed; then the exit line. A child stage writes no exit line: with a nonzero code it
+   writes its error line under the open stage, else the named stage, unless it wrote one before */
 void snx_progress_finish(int code);
 /* the result of snx_run_stage's child (common.h): the restore's rule of the parent's noted error */
 #define SNX_CHILD_NOT_STARTED 0  /* no child wrote an error line: a start or wait failure */
@@ -64,6 +69,15 @@ void snx_progress_finish(int code);
 #define SNX_CHILD_EXITED_ERROR 2 /* the child ended by itself with a nonzero code and wrote the error line */
 #define SNX_CHILD_SIGNALED 3     /* a signal ended the child */
 #define SNX_CHILD_INTERRUPTED 4  /* the parent was interrupted (Ctrl+C) */
+/* The kind snx_child_end reads: a POSIX exit status, a POSIX signal number, or a Windows exit code */
+#define SNX_CHILD_END_EXITED 0
+#define SNX_CHILD_END_SIGNALED 1
+#define SNX_CHILD_END_WINDOWS 2
+/* Decides the result and the process exit code of a stage child from how it ended: kind is SNX_CHILD_END_*,
+   code is the exit code, signal number or Windows exit code, and parent_signal is the POSIX signal number the parent
+   got (0 for none; a Windows child does not use it). rc, when not NULL, receives the parent's exit code.
+   Returns one of SNX_CHILD_*. */
+int snx_child_end(int kind, unsigned code, int parent_signal, int* rc);
 /* the result of a failed child redirect or restore whose dup2 set no errno (a negative value) */
 #define SNX_PROGRESS_NO_ERRNO (-1)
 /* Puts the private stream on fd 1 for the spawn of a child, and stderr back after it returns (driver.c). Only a child

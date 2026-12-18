@@ -66,7 +66,7 @@ static int run_pool(Fixture* fixture, SnxModuleUnit* units, size_t count, unsign
 }
 
 int main(void) {
-    /* more jobs than units: jobs is clamped to the unit count (module_pool.c:118), every unit compiles once */
+    /* more jobs than units: jobs is clamped to the unit count (module_pool.c:69), every unit compiles once */
     {
         Fixture fixture;
         SnxModuleUnit units[UNITS_MAX];
@@ -77,7 +77,7 @@ int main(void) {
         for (i = 0; i < 3; ++i) check(fixture.calls[i] == 1, "8 jobs, 3 units: every unit once");
         for (i = 0; i < 3; ++i) check(fixture.labeled[i] == 1, "8 jobs, 3 units: every unit labeled");
     }
-    /* 0 jobs: jobs is clamped to 1 (module_pool.c:119), the pool still runs every unit */
+    /* 0 jobs: jobs is clamped to 1 (module_pool.c:70), the pool still runs every unit */
     {
         Fixture fixture;
         SnxModuleUnit units[UNITS_MAX];
@@ -87,7 +87,7 @@ int main(void) {
         check(run_pool(&fixture, units, 4, 0, 0, fake_label, error, sizeof error) == 0, "0 jobs: result 0");
         for (i = 0; i < 4; ++i) check(fixture.calls[i] == 1, "0 jobs: every unit once");
     }
-    /* abortable = 0: the pool does not read the abort request (module_pool.c:60), so it runs every unit even when
+    /* abortable = 0: the pool does not read the abort request (module_pool.c:28), so it runs every unit even when
        the request is set (snx_abort_request, common.c:1381) */
     {
         Fixture fixture;
@@ -101,7 +101,7 @@ int main(void) {
         for (i = 0; i < 5; ++i) check(fixture.calls[i] == 1, "abortable 0: every unit once");
     }
     /* two units fail, jobs > 1: the error is a failing unit's reason, and after the first failure no new unit starts
-       (module_pool.c:60-90). Units after the failing one may have run before the failure was seen, so no thread order
+       (module_pool.c:28-58). Units after the failing one may have run before the failure was seen, so no thread order
        is assumed: the pool guarantees that every unit before the failing one was claimed, and a claimed unit
        completes. */
     {
@@ -127,7 +127,7 @@ int main(void) {
         for (i = 0; i <= first; ++i) check(fixture.calls[i] == 1, "two failures: every unit to the first failure ran");
         check(ran >= first + 1 && ran <= 6, "two failures: the run count follows the rule");
     }
-    /* label == NULL: the pool runs every unit and calls no label, so it reports no line (module_pool.c:75,82) */
+    /* label == NULL: the pool runs every unit and calls no label, so it reports no line (module_pool.c:43,50) */
     {
         Fixture fixture;
         SnxModuleUnit units[UNITS_MAX];

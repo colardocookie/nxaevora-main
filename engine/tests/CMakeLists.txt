@@ -663,6 +663,7 @@ snx_test_target(snx-test-engine-keyboard 11)
 add_test(NAME engine_keyboard COMMAND snx-test-engine-keyboard)
 
 add_executable(snx-test-imgui-settings imgui_settings.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/imgui_settings.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/debug_stats.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c" "${snx_settings_out}/settings_menu.c")
 snx_test_target(snx-test-imgui-settings 11)
 target_link_libraries(snx-test-imgui-settings PRIVATE scarletnx-common m)
@@ -729,6 +730,20 @@ add_executable(snx-test-vfog-math vfog_math.c)
 snx_test_target(snx-test-vfog-math 11)
 target_link_libraries(snx-test-vfog-math PRIVATE m)
 add_test(NAME vfog_math COMMAND snx-test-vfog-math)
+
+# The rules of the Better Lighting System (src/nx/gpu/vk/bls_math.h): the lit program's slot table and bank set, the
+# interface compare, the substitution decision, the material bit fields, the palette and the debug view.
+add_executable(snx-test-bls-math bls_math.c)
+snx_test_target(snx-test-bls-math 11)
+target_link_libraries(snx-test-bls-math PRIVATE m)
+add_test(NAME bls_math COMMAND snx-test-bls-math)
+
+# The rule of the cloud shadow distance multiplier (src/nx/runtime/arceus_shadow.h): the two ramp floats scaled by
+# the row, and every refused multiplier or ramp left unchanged.
+add_executable(snx-test-arceus-shadow arceus_shadow.c)
+snx_test_target(snx-test-arceus-shadow 11)
+target_link_libraries(snx-test-arceus-shadow PRIVATE m)
+add_test(NAME arceus_shadow COMMAND snx-test-arceus-shadow)
 
 # The rules of the screen-space radial sun shafts (src/nx/gpu/vk/vfog_shaft_math.h): the direction to the sun, its
 # screen position, the two fades, the source mask, the weight sum and the composite.
@@ -853,6 +868,9 @@ add_test(NAME nvn_frame COMMAND snx-test-nvn-frame)
 
 add_executable(snx-test-nvn-replay nvn/nvn_replay.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_replay.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmdlist.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c")
 snx_test_target(snx-test-nvn-replay 11)
+if(NOT WIN32)
+    target_link_libraries(snx-test-nvn-replay PRIVATE m)
+endif()
 add_test(NAME nvn_replay COMMAND snx-test-nvn-replay)
 
 add_executable(snx-test-nvn-rt nvn/nvn_rt.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_rt.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c")
@@ -1152,6 +1170,7 @@ add_library(snx_test_common STATIC "${PROJECT_SOURCE_DIR}/src/common/utilities/c
     "${PROJECT_SOURCE_DIR}/src/common/utilities/ini_lines.c" "${PROJECT_SOURCE_DIR}/src/common/utilities/game_ini.c"
     "${PROJECT_SOURCE_DIR}/src/common/utilities/progress.c")
 snx_test_target(snx_test_common 99)
+target_compile_definitions(snx_test_common PRIVATE _GNU_SOURCE)
 if(WIN32)
     target_link_libraries(snx_test_common PUBLIC advapi32)
 endif()
@@ -1185,6 +1204,17 @@ add_executable(snx-test-progress-stream progress_stream.c)
 snx_test_target(snx-test-progress-stream 99)
 target_link_libraries(snx-test-progress-stream PRIVATE scarletnx-common)
 add_test(NAME progress_stream COMMAND snx-test-progress-stream)
+# the stage child's end rule (common/utilities/process.c): the result and exit code for each way a child ends
+add_executable(snx-test-child-end child_end.c)
+snx_test_target(snx-test-child-end 99)
+target_link_libraries(snx-test-child-end PRIVATE scarletnx-common)
+add_test(NAME child_end COMMAND snx-test-child-end)
+# the test faults of snx_run_stage (common/utilities/process.c): each fault's result, error line and no child left
+add_executable(snx-test-stage-faults stage_faults.c)
+snx_test_target(snx-test-stage-faults 99)
+target_link_libraries(snx-test-stage-faults PRIVATE scarletnx-common)
+add_test(NAME stage_faults COMMAND snx-test-stage-faults)
+set_tests_properties(stage_faults PROPERTIES TIMEOUT 60)
 if(UNIX)
     foreach(name user_dirs left_behind)
         string(REPLACE "_" "-" target "snx-test-${name}")
@@ -1851,7 +1881,8 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(snx-test-plat-cpus plat_cpus.c)
     snx_test_target(snx-test-plat-cpus 11)
-    target_link_libraries(snx-test-plat-cpus PRIVATE SDL3::SDL3) # plat_posix.c's threads end SDL's per-thread state
+    # plat_posix.c's threads end SDL's per-thread state, and its crash report writes the progress stream's error line
+    target_link_libraries(snx-test-plat-cpus PRIVATE SDL3::SDL3 scarletnx-common)
     add_test(NAME plat_cpus COMMAND snx-test-plat-cpus)
 endif()
 
@@ -1887,7 +1918,7 @@ if(UNIX)
         "${PROJECT_SOURCE_DIR}/src/nx/hle/hle.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_posix.c"
         "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_sdl.c" "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
     snx_test_target(snx-test-memory-alias 11)
-    target_link_libraries(snx-test-memory-alias PRIVATE SDL3::SDL3 ${CMAKE_DL_LIBS})
+    target_link_libraries(snx-test-memory-alias PRIVATE SDL3::SDL3 ${CMAKE_DL_LIBS} scarletnx-common)
     add_test(NAME memory_alias COMMAND snx-test-memory-alias)
     set_tests_properties(memory_alias PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     # the same calls with the alias pool off (alias_pool=0): views are copies, as on Windows
@@ -1899,7 +1930,7 @@ if(UNIX)
         "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_posix.c"
         "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_sdl.c" "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
     snx_test_target(snx-test-memory-own 11)
-    target_link_libraries(snx-test-memory-own PRIVATE Threads::Threads SDL3::SDL3 ${CMAKE_DL_LIBS})
+    target_link_libraries(snx-test-memory-own PRIVATE Threads::Threads SDL3::SDL3 ${CMAKE_DL_LIBS} scarletnx-common)
     add_test(NAME memory_own COMMAND snx-test-memory-own)
     set_tests_properties(memory_own PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 endif()
@@ -1953,7 +1984,7 @@ if(NOT WIN32 AND TARGET SDL3::SDL3) # SDL3 is there with a driver that draws (cm
     add_executable(snx-test-platform-posix platform_posix.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_sdl.c"
         "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
     snx_test_target(snx-test-platform-posix 11)
-    target_link_libraries(snx-test-platform-posix PRIVATE SDL3::SDL3 ${CMAKE_DL_LIBS})
+    target_link_libraries(snx-test-platform-posix PRIVATE SDL3::SDL3 ${CMAKE_DL_LIBS} scarletnx-common)
     add_test(NAME platform_posix COMMAND snx-test-platform-posix "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 # the system parts and the log line built from them (platform/plat_posix.c's and plat_win32.c's plat_system_parts)
@@ -1961,7 +1992,7 @@ if(TARGET SDL3::SDL3)
     add_executable(snx-test-plat-system plat_system.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_sdl.c"
         "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
     snx_test_target(snx-test-plat-system 11)
-    target_link_libraries(snx-test-plat-system PRIVATE SDL3::SDL3 ${CMAKE_DL_LIBS})
+    target_link_libraries(snx-test-plat-system PRIVATE SDL3::SDL3 ${CMAKE_DL_LIBS} scarletnx-common)
     if(WIN32)
         target_link_libraries(snx-test-plat-system PRIVATE psapi)
     endif()

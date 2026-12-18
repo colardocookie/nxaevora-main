@@ -66,6 +66,18 @@ bool GroupIs(const menu::MenuModelRow& row, const char* expected) {
     return row.group != nullptr && std::strcmp(row.group, expected) == 0;
 }
 
+void CheckShadowPreset(int index, const char* name, float distance, float sharp_range, int resolution,
+                       const char* what) {
+    const char* got_name = nullptr;
+    float got_distance = 0.0f;
+    float got_sharp_range = 0.0f;
+    int got_resolution = 0;
+    Check(menu_shadow_preset_get(index, &got_name, &got_distance, &got_sharp_range, &got_resolution) != 0, what);
+    Check(std::strcmp(got_name, name) == 0, what);
+    Check(got_distance == distance && got_sharp_range == sharp_range && got_resolution == resolution, what);
+    Check(menu_shadow_preset_index(distance, sharp_range, resolution) == index, what);
+}
+
 } // namespace
 
 int main() {
@@ -221,6 +233,69 @@ int main() {
         Check(menu_settings_cards(all_hidden, shown_all, 3, small, 2) == 3,
               "a max below the card count gives the full count");
         Check(small[0] == 0 && small[1] == 1 && small[2] == -1, "only max starts are written");
+    }
+
+    // Decision 1: the 5 shadow quality presets, their names, their 3 values and their indexes.
+    Check(menu_shadow_preset_count() == 5, "five shadow quality presets");
+    CheckShadowPreset(0, "Original", 1.0f, 1.0f, 0, "Original");
+    CheckShadowPreset(1, "Medium", 2.0f, 1.0f, 1, "Medium");
+    CheckShadowPreset(2, "High", 2.0f, 1.0f, 2, "High");
+    CheckShadowPreset(3, "Ultra", 3.0f, 1.5f, 2, "Ultra");
+    CheckShadowPreset(4, "Max", 4.0f, 1.5f, 2, "Max");
+
+    // One changed value of each preset, one at a time, gives no match.
+    Check(menu_shadow_preset_index(1.5f, 1.0f, 0) == -1, "Original with another distance");
+    Check(menu_shadow_preset_index(1.0f, 1.25f, 0) == -1, "Original with another sharp range");
+    Check(menu_shadow_preset_index(1.0f, 1.0f, 1) == -1, "Original with another resolution");
+    Check(menu_shadow_preset_index(2.5f, 1.0f, 1) == -1, "Medium with another distance");
+    Check(menu_shadow_preset_index(2.0f, 1.25f, 1) == -1, "Medium with another sharp range");
+    Check(menu_shadow_preset_index(2.0f, 1.0f, 0) == -1, "Medium with another resolution");
+    Check(menu_shadow_preset_index(2.5f, 1.0f, 2) == -1, "High with another distance");
+    Check(menu_shadow_preset_index(2.0f, 1.25f, 2) == -1, "High with another sharp range");
+    Check(menu_shadow_preset_index(2.0f, 1.0f, 0) == -1, "High with another resolution");
+    Check(menu_shadow_preset_index(3.5f, 1.5f, 2) == -1, "Ultra with another distance");
+    Check(menu_shadow_preset_index(3.0f, 1.25f, 2) == -1, "Ultra with another sharp range");
+    Check(menu_shadow_preset_index(3.0f, 1.5f, 1) == -1, "Ultra with another resolution");
+    Check(menu_shadow_preset_index(3.5f, 1.5f, 2) == -1, "Max with another distance");
+    Check(menu_shadow_preset_index(4.0f, 1.25f, 2) == -1, "Max with another sharp range");
+    Check(menu_shadow_preset_index(4.0f, 1.5f, 1) == -1, "Max with another resolution");
+
+    // Medium and High differ in the resolution only: each gives its own index.
+    Check(menu_shadow_preset_index(2.0f, 1.0f, 1) == 1, "Medium from its resolution");
+    Check(menu_shadow_preset_index(2.0f, 1.0f, 2) == 2, "High from its resolution");
+
+    // A difference of 0.004 matches; 0.006 does not, on both floats and in both directions.
+    Check(menu_shadow_preset_index(1.004f, 1.0f, 0) == 0, "distance 0.004 above Original");
+    Check(menu_shadow_preset_index(0.996f, 1.0f, 0) == 0, "distance 0.004 below Original");
+    Check(menu_shadow_preset_index(1.006f, 1.0f, 0) == -1, "distance 0.006 above Original");
+    Check(menu_shadow_preset_index(0.994f, 1.0f, 0) == -1, "distance 0.006 below Original");
+    Check(menu_shadow_preset_index(1.0f, 1.004f, 0) == 0, "sharp range 0.004 above Original");
+    Check(menu_shadow_preset_index(1.0f, 0.996f, 0) == 0, "sharp range 0.004 below Original");
+    Check(menu_shadow_preset_index(1.0f, 1.006f, 0) == -1, "sharp range 0.006 above Original");
+    Check(menu_shadow_preset_index(1.0f, 0.994f, 0) == -1, "sharp range 0.006 below Original");
+
+    // NaN and infinity give no match.
+    Check(menu_shadow_preset_index(NAN, 1.0f, 0) == -1, "a NaN distance");
+    Check(menu_shadow_preset_index(1.0f, NAN, 0) == -1, "a NaN sharp range");
+    Check(menu_shadow_preset_index(INFINITY, 1.0f, 0) == -1, "an endless distance");
+    Check(menu_shadow_preset_index(1.0f, -INFINITY, 0) == -1, "a negative endless sharp range");
+
+    // An index out of range or a NULL output gives 0 and writes no output.
+    {
+        const char* name = "same";
+        float distance = 7.0f;
+        float sharp_range = 8.0f;
+        int resolution = 9;
+        Check(menu_shadow_preset_get(-1, &name, &distance, &sharp_range, &resolution) == 0, "index -1");
+        Check(menu_shadow_preset_get(5, &name, &distance, &sharp_range, &resolution) == 0, "index 5");
+        Check(std::strcmp(name, "same") == 0 && distance == 7.0f && sharp_range == 8.0f && resolution == 9,
+              "an index out of range writes no output");
+        Check(menu_shadow_preset_get(0, nullptr, &distance, &sharp_range, &resolution) == 0, "a NULL name");
+        Check(menu_shadow_preset_get(0, &name, nullptr, &sharp_range, &resolution) == 0, "a NULL distance");
+        Check(menu_shadow_preset_get(0, &name, &distance, nullptr, &resolution) == 0, "a NULL sharp range");
+        Check(menu_shadow_preset_get(0, &name, &distance, &sharp_range, nullptr) == 0, "a NULL resolution");
+        Check(std::strcmp(name, "same") == 0 && distance == 7.0f && sharp_range == 8.0f && resolution == 9,
+              "a NULL output writes no output");
     }
 
     // Row kinds of the settings widgets.

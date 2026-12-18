@@ -38,6 +38,16 @@ int menu_settings_row_shown(const ImguiSettingRow* row, const ImguiSettingRow* a
    card. */
 int menu_settings_cards(const ImguiSettingRow* rows, const int* shown, int count, int* out, int max);
 
+/* The number of shadow quality presets. */
+int menu_shadow_preset_count(void);
+
+/* Preset i: its name and its 3 values. 1, or 0 for an index out of range or a NULL output. */
+int menu_shadow_preset_get(int i, const char** name, float* distance, float* sharp_range, int* resolution);
+
+/* The index of the preset that the 3 values match, or -1 when none matches. A float matches when its difference
+   is less than 0.005; a value that is not finite matches nothing. The resolution must be equal. */
+int menu_shadow_preset_index(float distance, float sharp_range, int resolution);
+
 #ifdef __cplusplus
 }
 #endif

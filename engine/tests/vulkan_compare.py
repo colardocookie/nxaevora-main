@@ -1509,8 +1509,12 @@ static void check_u2_t9(void) {
 static void t11_case(int count) {
     xfb_setup();
     GfxOut* h[3];
+    u64 h_addr[3];
+    u32 h_size[3];
     for (int i = 0; i < count; i++) {
         h[i] = half_result(0x2000 + (u64)i * 0x20, 0x40, 3);
+        h_addr[i] = h[i]->addr;
+        h_size[i] = h[i]->size;
         h[i]->held = 1, h[i]->frame_id = 1;
         if (i) h[i]->composed = 1;
         memset(h[i]->ptr, 0x11 * (i + 1), h[i]->size);
@@ -1528,7 +1532,7 @@ static void t11_case(int count) {
     for (u64 a = 0x2000; a < end; a++) {
         int win = -1;
         for (int i = 0; i < count; i++)
-            if (a >= h[i]->addr && a < h[i]->addr + h[i]->size) win = i;
+            if (a >= h_addr[i] && a < h_addr[i] + h_size[i]) win = i;
         assert(win >= 0 && guest[a] == (u8)(0x11 * (win + 1)));
     }
     printf("vulkan_compare: T11 closure of %d held results lands each once in seq order\n", count);
