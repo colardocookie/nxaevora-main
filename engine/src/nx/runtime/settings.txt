@@ -253,10 +253,12 @@ setting Better lighting
 setting BLS debug view
     key bls_debug_view
     group Lighting
-    int 0 7
+    int 0 8
     default 0
-    words Off|Material|Normal|Roughness|Metalness|Occlusion|Shadow|Terrain mask
-    help Shows one G-buffer channel in place of the lit scene. It needs Better lighting on.
+    words Off|Material|Normal|Roughness|Metalness|Occlusion|Shadow|Terrain mask|Contact shadows
+    help Shows one G-buffer channel or the contact shadows in place of the lit scene. It needs Better lighting on. In
+    help the contact view red is the shadow that the contact shadows add, and blue is the shadow that the game has
+    help already.
 setting Terrain shine
     key bls_terrain_shine
     group Lighting
@@ -271,6 +273,13 @@ setting Sky ambient
     default 0.5
     help How the sky tints the indirect light with Better lighting on: 0 the game's own, 1 the full sky hue. An
     help up-facing surface takes the sky colour and a down-facing surface the ground colour. Only the hue changes.
+setting Contact shadows
+    key bls_contact_shadows
+    group Lighting
+    float 0.0 1.0
+    default 1.0
+    help Short shadows where objects touch the ground, with Better lighting on: 0 is off, 1 is as dark as the
+    help game's own shadow.
 setting BLS AO target
     key bls_ao_target
     group Lighting
