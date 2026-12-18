@@ -1632,7 +1632,7 @@ static void check_u2_t10(void) {
     memset(o->ptr, 0x11, o->size);
     xfb_prep(o);
     vk_buf_xfb_hold(0x2000, 64, 5);
-    assert(o->held && o->wrefs == NULL && index_empty());
+    assert(o->held && o->wrefs != NULL && !index_empty());
     assert(g_perf_xfb_hold.v[XH_HELD] == 0 && g_perf_xfb_hold.v[XH_BYTES] == 0);
     assert(g_held_count == 0 && !g_held);
     vk_buf_writable_abort();
@@ -2805,6 +2805,74 @@ static void check_u5b_t9_6(void) {
     printf("vulkan_compare: T9-6 the commit marks R stale before it holds P\n");
     xfb_case_end();
 }
+/* T10-1: R (passed over) still lands before a newer held result H that meets it, before an abandoned draw */
+static void u5fix_t10_1_land(void) {
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = 0x2000, .len = 64});
+}
+static void check_u5fix_t10_1(void) {
+    xfb_setup();
+    g_frame_id = 3;
+    memset(guest + 0x2000, 0x5A, 0x60);
+    GfxOut* r = half_result(0x2000, 64, 3);
+    r->held = 1, r->frame_id = 1, r->composed = 1;
+    memset(r->ptr, 0xBB, r->size);
+    GfxOut* h = half_result(0x2020, 64, 3);
+    h->held = 1, h->frame_id = 1, h->composed = 1;
+    memset(h->ptr, 0xCC, h->size);
+    xfb_commit(r);
+    xfb_commit(h);
+    assert(g_held == r && r->next == h && g_held_tail == h && g_held_count == 2);
+    stage_output_hook = u5fix_t10_1_land;
+    VkBuffer buf = 0;
+    u64 off = 0;
+    assert(vk_buf_copy_capture(0x2000, 64, &buf, &off) == 1);
+    assert(g_prep && g_prep->addr == 0x2000 && g_prep->size == 64);
+    vk_buf_writable_abort();
+    land_reason(WB_MAP, HELD_LAND_ALL, NULL);
+    assert(!g_prep && !g_held && g_held_count == 0);
+    for (u32 i = 0; i < 0x20; i++) assert(guest[0x2000 + i] == 0xBB);
+    for (u32 i = 0x20; i < 0x60; i++) assert(guest[0x2000 + i] == 0xCC);
+    printf("vulkan_compare: T10-1 a passed-over held blocker lands before the newer held result\n");
+    stage_output_hook = NULL;
+    xfb_case_end();
+}
+/* T10-2: with g_perf_compare == 2, a held result of g_prep stays in the walk index and rebases before its commit */
+static GfxOut* u5fix_t10_2_r;
+static void u5fix_t10_2_pass(void) {
+    assert(out_passed_over(u5fix_t10_2_r) == 1);
+}
+static void check_u5fix_t10_2(void) {
+    xfb_setup();
+    assert(g_perf_compare == 2);
+    g_frame_id = 3;
+    memset(guest + 0x2000, 0xAA, 64);
+    GfxOut* r = half_result(0x2000, 64, 3);
+    r->held = 1, r->frame_id = 1;
+    memset(r->ptr, 0xBB, r->size);
+    xfb_commit(r);
+    assert(g_held == r && g_held_count == 1);
+    u5fix_t10_2_r = r;
+    stage_output_hook = u5fix_t10_2_pass;
+    VkBuffer buf = 0;
+    u64 off = 0;
+    assert(vk_buf_copy_capture(0x2000, 64, &buf, &off) == 1);
+    stage_output_hook = NULL;
+    GfxOut* p = g_prep;
+    assert(p && p->addr == 0x2000 && p->size == 64 && p->passed_held == 1);
+    assert(p->org[0] == 0xAA && p->ptr[0] == 0xAA);
+    vk_buf_xfb_hold(0x2000, 64, buf);
+    assert(p->held && g_held == r && g_held_count == 1);
+    land_reason(WB_DRAW, HELD_LAND_RANGE, &(HeldStart){.gva = 0x2000, .len = 64});
+    assert(!g_held && g_held_count == 0 && guest[0x2000] == 0xBB);
+    vk_buf_writable_commit();
+    assert(g_held == p && g_held_count == 1 && p->held);
+    land_reason(WB_MAP, HELD_LAND_ALL, NULL);
+    assert(!g_held && g_held_count == 0);
+    for (u32 i = 0; i < 64; i++) assert(guest[0x2000 + i] == 0xAA);
+    printf("vulkan_compare: T10-2 a held prep result rebases from a landing before commit\n");
+    u5fix_t10_2_r = NULL;
+    xfb_case_end();
+}
 int main(void) {
     check_level2();
     check_found();
@@ -2871,6 +2939,8 @@ int main(void) {
     check_u5b_t9_4();
     check_u5b_t9_5();
     check_u5b_t9_6();
+    check_u5fix_t10_1();
+    check_u5fix_t10_2();
     printf("vulkan_compare: all checks passed\n");
     return 0;
 }

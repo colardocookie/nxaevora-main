@@ -1783,7 +1783,7 @@ size_t perf_xfb_hold_line(PerfXfbHold* c, uint32_t frames, char* out, size_t siz
     const double f = frames ? frames : 1;
     uint64_t v[XH_N];
     for (int i = 0; i < XH_N; i++) v[i] = take64(&c->v[i]);
-    const uint64_t landed = v[XH_LANDED_NEED] + v[XH_LANDED_ORDER];
+    const uint64_t landed = v[XH_LANDED_NEED] + v[XH_LANDED_ORDER] + v[XH_LANDED_RECYCLE];
     const double land_us = landed ? (double)v[XH_LAND_NS] / (double)landed / 1e3 : 0.0;
     size_t at = putf(out, size, 0,
                      "perf-xfb-hold: frames=%u held=%.2f KB=%.2f superseded=%.2f landed_recycle=%.2f landed_need=%.2f "

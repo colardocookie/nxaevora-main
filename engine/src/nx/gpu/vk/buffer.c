@@ -1249,10 +1249,7 @@ void vk_buf_xfb_land_old(void) {
 void vk_buf_xfb_hold(u64 gva, u32 size, VkBuffer buf) {
     for (GfxOut* o = g_prep; o; o = o->next)
         if (o->addr == gva && o->size == size && o->buf == buf) {
-            if (!o->held) {
-                o->held = 1;
-                walk_remove(o); /* a held result is never in g_out's walk index */
-            }
+            if (!o->held) o->held = 1;
             return;
         }
 }
@@ -1648,7 +1645,7 @@ static int held_closure(HeldSet* s, const HeldStart* st) {
         }
         for (u32 i = 0; i < m.n && ok; i++) {
             GfxOut* b = m.v[i].o;
-            if (b->seq < h->seq && !out_passed_over(b)) ok = held_set_add(s, b, 0);
+            if (b->seq < h->seq) ok = held_set_add(s, b, 0);
         }
         held_set_free(&m);
     }

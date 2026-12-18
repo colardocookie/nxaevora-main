@@ -1647,12 +1647,13 @@ static void test_xfb_hold_line(void) {
     perf_xfb_hold_add(&c, XH_LAND_NS, 5200000);
     perf_xfb_hold_max(&c, XH_LAND_MAX_NS, 3400000);
     perf_xfb_hold_max(&c, XH_LAND_MAX_NS, 1200000); /* a smaller maximum does not change it */
+    /* land_us: 5200000 ns / (12 need + 14 order + 8 recycle = 34 landings) = 152941.18 ns = 152.94 us */
     perf_xfb_hold_line(&c, 2, line, sizeof line);
     CHECK(strcmp(line, "perf-xfb-hold: frames=2 held=5.00 KB=10.00 superseded=2.00 landed_recycle=4.00 landed_need=6.00"
                        " landed_order=7.00 draw=8.00/9.00 read=10.00/11.00 write=12.00/13.00"
                        " map_range=14.00/15.00 map_cpu=14.50/15.50 map_full=16.00/17.00 syncwait=18.00/19.00"
                        " signal=20.00/21.00 held_len=22.00/45 lookups=23.00 visited=24.00 long_walks=25.00"
-                       " ms=2.60 max_ms=3.400 land_us=200.00") == 0);
+                       " ms=2.60 max_ms=3.400 land_us=152.94") == 0);
     perf_xfb_hold_line(&c, 2, line, sizeof line);
     CHECK(strcmp(line, "perf-xfb-hold: frames=2 held=0.00 KB=0.00 superseded=0.00 landed_recycle=0.00 landed_need=0.00"
                        " landed_order=0.00 draw=0.00/0.00 read=0.00/0.00 write=0.00/0.00 map_range=0.00/0.00"
@@ -1661,6 +1662,11 @@ static void test_xfb_hold_line(void) {
     perf_xfb_hold_add(&c, XH_LAND_NS, 5200000); /* time without a landing: land_us is 0 */
     perf_xfb_hold_line(&c, 2, line, sizeof line);
     CHECK(strstr(line, " ms=2.60 max_ms=0.000 land_us=0.00") != NULL);
+    perf_xfb_hold_add(&c, XH_LANDED_RECYCLE, 4);
+    perf_xfb_hold_add(&c, XH_LAND_NS, 1200000);
+    perf_xfb_hold_line(&c, 1, line, sizeof line);
+    CHECK(strstr(line, " landed_recycle=4.00 landed_need=0.00 landed_order=0.00 ") != NULL);
+    CHECK(strstr(line, " ms=1.20 max_ms=0.000 land_us=300.00") != NULL);
     CHECK(perf_xfb_hold_line(&c, 1, line, 0) == 0);
     char small[32];
     memset(small, 0x7f, sizeof small);
