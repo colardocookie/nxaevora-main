@@ -3,7 +3,13 @@
 game/
 __pycache__/
 *.py[cod]
-# Local agent instructions and work plans, not part of the project
+# Local agent instructions and work plans, not part of the project. The rest of .agents/ is tracked.
 /CLAUDE.md
 /AGENTS.md
-/.claude/
+/.agents/WORK_PLAN.md
+/.agents/OLD-WORK_PLAN.md
+/.agents/tasks/
+/.agents/skills/shared-board/
+/.agents/settings.local.json
+# A local link to .agents/, because Claude Code reads only this name
+/.claude
