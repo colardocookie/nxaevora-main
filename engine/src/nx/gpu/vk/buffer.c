@@ -275,6 +275,7 @@ static GfxOut *g_prep, *g_prep_tail, *g_out, *g_out_tail;
 static GfxOut *g_held, *g_held_tail;
 static u64 g_held_count;
 static u64 g_held_landed_total; /* all held landings, never reset: vkr_mapping_begin takes its difference */
+static u64* g_xl_nested; /* SNX_ARCEUS_XFB_LAND_TIMES: the active held landing's nested count, NULL when none */
 /* SNX_ARCEUS_XFB_HOLD: one held lookup or landing closure: held results marked once and their order by seq */
 typedef struct {
     GfxOut* o;
@@ -980,6 +981,12 @@ static void cap_step(u64* t, u64* ns, int step) {
     ns[step] += now - *t;
     *t = now;
 }
+/* SNX_ARCEUS_XFB_LAND_TIMES: the time since *t into steps[step], and *t moved on */
+static void xl_step(u64* t, u64* steps, int step) {
+    const u64 now = plat_ns();
+    steps[step] += now - *t;
+    *t = now;
+}
 /* The frame fence has signaled. Its stage allocations still exist here; cmd.c frees them only after this call. */
 static int g_ww;
 static int written_since_gva(u64 gva, u64 len, u32 since);
@@ -1096,24 +1103,28 @@ static void result_free(GfxOut* o) {
 }
 /* The body of one landing: o has left its list and index; its bytes land, later composed results rebase, and it
    frees. pages_pending: its page records still count and leave after the write. Under vk_lock. */
-static void out_land_body(GfxOut* o, int pages_pending) {
+static void out_land_body(GfxOut* o, int pages_pending, u64* xl) {
     g_out_landing++;
     if (g_perf_compare == 2) g_walk_depth++;
     const int land_probe = g_perf_probes && g_out_landing == 1; /* PERF-35, the outermost landing only */
     const u64 loop0 = land_probe ? plat_ns() : 0;
     u64 t = g_perf_times ? plat_ns() : 0, ns[PCL_STEPS] = {0}, walk[PCW_N] = {0}, runs_t = 0; /* PERF-27 */
+    u64 xl_t = 0; /* SNX_ARCEUS_XFB_LAND_TIMES, read only with xl */
+    if (xl) xl_t = plat_ns();
     if (o->mem && (g_inv_mem != o->mem || g_inv_frame != o->frame)) { /* one call for each allocation and frame */
         if (!VK_OK(vmaInvalidateAllocation(g_vk.vma, o->mem, 0, VK_WHOLE_SIZE)))
             fatal("Could not invalidate a graphics storage buffer after its frame completed");
         g_inv_mem = o->mem;
         g_inv_frame = o->frame;
     }
+    if (xl) xl_step(&xl_t, xl, XL_INVALIDATE);
     if (o->initial) {
         if (!VK_OK(vmaInvalidateAllocation(g_vk.vma, o->initial_mem, 0, VK_WHOLE_SIZE)))
             fatal("Could not invalidate a graphics storage buffer baseline");
         memcpy(o->org, o->initial, o->size);
         o->initial = NULL;
     }
+    if (xl) xl_step(&xl_t, xl, XL_BASELINE);
     if (t) cap_step(&t, ns, PCL_INVALIDATE);
     readwatch_land_begin(o);
     if (g_perf_compare == 2) { /* 1b: the write's own pass finds the changed runs, unless a landing nested */
@@ -1126,10 +1137,12 @@ static void out_land_body(GfxOut* o, int pages_pending) {
         vk_write_changed(o->addr, o->ptr, o->org, o->size);
     readwatch_land_end(o);
     readwatch_land_written(o);
+    if (xl) xl_step(&xl_t, xl, XL_WRITE);
     if (t) cap_step(&t, ns, PCL_WRITE);
     if (pages_pending) out_pages(o, -1);
     if (t) cap_step(&t, ns, PCL_PAGES);
     out_rebase_later(o, NULL, &runs_t, t ? walk : NULL); /* the frame's later results are still in g_out */
+    if (xl) xl_step(&xl_t, xl, XL_LATER);
     if (t) {
         ns[PCL_RUNS] += runs_t - t;
         t = runs_t;
@@ -1153,7 +1166,9 @@ static void out_land_body(GfxOut* o, int pages_pending) {
         perf_mem_free(&g_perf_mem, g_perf_release_thread, out_block(o->npages, o->size));
         perf_sub_landed(&g_perf, o->frame, plat_ns()); /* PERF-33: a result of that submission */
     }
+    if (xl) xl_t = plat_ns();
     free(o);
+    if (xl) xl_step(&xl_t, xl, XL_FREE);
     if (loop0) __atomic_fetch_add(&g_perf_handoff.land_loop_ns, plat_ns() - loop0, __ATOMIC_RELAXED);
     g_out_landing--;
     if (g_perf_compare == 2) g_walk_depth--;
@@ -1164,16 +1179,30 @@ static void out_land_result(GfxOut* o, GfxOut* prev) {
     out_unlink(o, prev);
     if (g_perf_compare == 2) o->wdepth = g_walk_depth + 1, o->in_out = 0; /* out of g_out, in this landing */
     walk_remove(o); /* it leaves the lists: no walk meets it now, a nested landing's neither */
-    out_land_body(o, 1);
+    out_land_body(o, 1, NULL);
 }
 /* Lands one held result, with its listed ends already removed (R5, R6). Under vk_lock. */
 static void held_land_one(GfxOut* o, int need, int reason, int recycle) {
     const int timed = g_perf_times;
     const u64 t0 = timed ? plat_ns() : 0;
+    const int land = g_xfb_land_times;
+    u64 xl[XL_STEPS], xl_t = 0, nested = 0, bytes = 0, pages = 0;
+    u64* outer = NULL;
     g_held_landed_total++;
+    if (land) {
+        memset(xl, 0, sizeof xl);
+        bytes = o->size;
+        pages = o->npages;
+        outer = g_xl_nested;
+        if (outer) (*outer)++;
+        g_xl_nested = &nested;
+        xl_t = plat_ns();
+    }
     held_remove(o);
+    if (land) xl_step(&xl_t, xl, XL_REMOVE);
     if (g_perf_compare == 2) o->wdepth = g_walk_depth + 1;
-    out_land_body(o, 0);
+    out_land_body(o, 0, land ? xl : NULL);
+    if (land) g_xl_nested = outer;
     if (recycle)
         perf_xfb_hold_add(&g_perf_xfb_hold, XH_LANDED_RECYCLE, 1);
     else if (need) {
@@ -1186,6 +1215,9 @@ static void held_land_one(GfxOut* o, int need, int reason, int recycle) {
         perf_xfb_hold_add(&g_perf_xfb_hold, XH_LAND_NS, ns);
         perf_xfb_hold_max(&g_perf_xfb_hold, XH_LAND_MAX_NS, ns);
     }
+    if (land)
+        perf_xfb_land_add(&g_perf_xfb_land, xl, bytes, pages,
+                          recycle ? XLK_RECYCLE : need ? XLK_NEED : XLK_ORDER, nested);
 }
 /* Lands all held results in seq order (g_held is in commit order): R6 for WB_MAP full, and the no-memory fallback.
    Waits for every held result first: finishes when one is still recording, else waits for its submit. */
@@ -1447,6 +1479,20 @@ void vk_buf_land_map(void) { land_reason(WB_MAP, HELD_LAND_ALL, NULL); }
    The ordinary part is as vk_buf_land_map. Under vk_lock, which the hook holds until g_gpu_mapping_end */
 void vk_buf_land_map_cpu(const GuestSpan* cpu, int ncpu) { land_reason(WB_MAP, HELD_LAND_CPU, &(HeldStart){.cpu = cpu, .ncpu = ncpu}); }
 u64 vk_buf_held_landed(void) { return g_held_landed_total; }
+/* SNX_ARCEUS_XFB_LAND_TIMES: one line every PERF_TIMES_WINDOW presents; copies and clears under vk_lock, logs after */
+void vk_buf_land_times_present(void) {
+    if (!g_xfb_land_times) return;
+    static u32 presents; /* GPU thread only */
+    if (++presents % PERF_TIMES_WINDOW) return;
+    PerfXfbLand copy;
+    vk_lock();
+    copy = g_perf_xfb_land;
+    memset(&g_perf_xfb_land, 0, sizeof g_perf_xfb_land);
+    vk_unlock();
+    char line[PERF_XFB_LAND_LINE];
+    perf_xfb_land_line(&copy, PERF_TIMES_WINDOW, line, sizeof line);
+    LOG("%s\n", line);
+}
 /* Two GPU virtual ranges can name the same guest pages. Mapping changes land pending output while holding vk_lock,
    so the translations remain stable until this check and any following landing have completed. */
 static int page_cmp(const void* a, const void* b) {

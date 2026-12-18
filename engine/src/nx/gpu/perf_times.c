@@ -8,6 +8,7 @@
 
 int g_perf_times;
 int g_xfb_hold;
+int g_xfb_land_times;
 int g_perf_probes;
 int g_perf_draw;
 int g_perf_draw_active;
@@ -23,6 +24,7 @@ PerfCaps g_perf_caps;
 PerfWriteSub g_perf_write_sub;
 PerfWriteTouch g_perf_write_touch;
 PerfXfbHold g_perf_xfb_hold;
+PerfXfbLand g_perf_xfb_land;
 PerfMapSite g_perf_map_site;
 PerfP29 g_perf_p29;
 PerfMem g_perf_mem;
@@ -1799,6 +1801,43 @@ size_t perf_xfb_hold_line(PerfXfbHold* c, uint32_t frames, char* out, size_t siz
                      v[XH_CALLS_SIGNAL] / f, v[XH_LANDED_SIGNAL] / f, v[XH_HELD_LEN_SUM] / f,
                      (unsigned long long)v[XH_HELD_LEN_MAX], v[XH_LOOKUPS] / f, v[XH_VISITED] / f,
                      v[XH_LONG_WALKS] / f, v[XH_LAND_NS] / f / 1e6, (double)v[XH_LAND_MAX_NS] / 1e6, land_us);
+    return at < size ? at : size - 1;
+}
+void perf_xfb_land_add(PerfXfbLand* c, const uint64_t* steps, uint64_t bytes, uint64_t pages, int kind, uint64_t nested) {
+    if (!c || !steps) return;
+    uint64_t total = 0;
+    for (int i = 0; i < XL_STEPS; i++) total += steps[i];
+    if (kind < XLK_RECYCLE || kind > XLK_ORDER) kind = XLK_NONE;
+    const int longest = !c->landings || total > c->total;
+    c->landings++;
+    c->ns += total;
+    if (total >= PERF_XFB_LAND_OVER_NS) c->over_1ms++;
+    if (!longest) return;
+    c->total = total;
+    for (int i = 0; i < XL_STEPS; i++) c->step[i] = steps[i];
+    c->bytes = bytes;
+    c->pages = pages;
+    c->nested = nested;
+    c->kind = kind;
+}
+size_t perf_xfb_land_line(const PerfXfbLand* c, uint32_t frames, char* out, size_t size) {
+    static const char* const kinds[] = {"recycle", "need", "order", "-"};
+    if (!size || !c || !out) return 0;
+    const int any = c->landings != 0;
+    const double mean_us = any ? (double)c->ns / (double)c->landings / 1e3 : 0.0;
+    const char* kind = "-";
+    if (any && c->kind >= XLK_RECYCLE && c->kind <= XLK_ORDER) kind = kinds[c->kind];
+    const uint64_t zero[XL_STEPS] = {0};
+    const uint64_t* steps = any ? c->step : zero;
+    size_t at = putf(out, size, 0,
+                     "perf-xfb-land: frames=%u landings=%llu mean_us=%.2f over_1ms=%llu max_ms=%.3f kind=%s bytes=%llu "
+                     "pages=%llu nested=%llu us remove=%.1f invalidate=%.1f baseline=%.1f write=%.1f later=%.1f free=%.1f",
+                     frames ? frames : 1, (unsigned long long)c->landings, mean_us, (unsigned long long)c->over_1ms,
+                     any ? (double)c->total / 1e6 : 0.0, kind, (unsigned long long)(any ? c->bytes : 0),
+                     (unsigned long long)(any ? c->pages : 0), (unsigned long long)(any ? c->nested : 0),
+                     (double)steps[XL_REMOVE] / 1e3, (double)steps[XL_INVALIDATE] / 1e3,
+                     (double)steps[XL_BASELINE] / 1e3, (double)steps[XL_WRITE] / 1e3,
+                     (double)steps[XL_LATER] / 1e3, (double)steps[XL_FREE] / 1e3);
     return at < size ? at : size - 1;
 }
 void perf_map_site_add(PerfMapSite* c, int site, uint64_t calls, uint64_t landed, uint64_t ns) {

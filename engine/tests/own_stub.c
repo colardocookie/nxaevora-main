@@ -17,3 +17,13 @@ int readwatch_host_begin(uint64_t addr, uint64_t size, int is_write, const char*
     return 0;
 }
 void readwatch_host_end(int token) { (void)token; }
+void readwatch_copy_begin(uint64_t addr, uint64_t size, int is_write, const char* site) {
+    (void)addr;
+    (void)size;
+    (void)is_write;
+    (void)site;
+}
+void readwatch_runtime_end(uint64_t addr, uint64_t size) {
+    (void)addr;
+    (void)size;
+}

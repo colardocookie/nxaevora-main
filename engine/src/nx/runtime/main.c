@@ -897,12 +897,26 @@ int snx_main(int argc, char** argv) {
                       : !strcmp(draw, "3") ? PERF_DRAW_TOUCH : 0;
         const char* hold = getenv("SNX_ARCEUS_XFB_HOLD"); /* issue #246: transform feedback results stay on the GPU */
         g_xfb_hold = hold && !strcmp(hold, "1");
-        const char* read = getenv("SNX_ARCEUS_PERF_READ");
-        if (read && !strcmp(read, "1")) {
+        const char* land_times = getenv("SNX_ARCEUS_XFB_LAND_TIMES"); /* issue #246: the held landings' steps */
+        const int land_times_on = land_times && !strcmp(land_times, "1");
+        g_xfb_land_times = land_times_on && g_xfb_hold;
+        if (land_times_on) {
             if (g_xfb_hold)
-                readwatch_start(1);
+                LOG("perf-xfb-land: on, a line every %u presents with the steps of the longest held landing "
+                    "(SNX_ARCEUS_XFB_LAND_TIMES)\n", PERF_TIMES_WINDOW);
             else
+                LOG("perf-xfb-land: needs SNX_ARCEUS_XFB_HOLD=1, the timer stays off\n");
+        }
+        const char* read = getenv("SNX_ARCEUS_PERF_READ");
+        const int read_level = !read ? 0 : !strcmp(read, "2") ? 2 : !strcmp(read, "1") ? 1 : 0;
+        if (read_level) {
+            if (g_xfb_hold) {
+                readwatch_start(read_level);
+                if (g_readwatch_on == 2)
+                    LOG("perf-read: level 2, the page step limit is off and the game can be very slow\n");
+            } else {
                 LOG("perf-read: needs SNX_ARCEUS_XFB_HOLD=1, the probe stays off\n");
+            }
         }
         if (g_perf_probes) {
             static const PmWaitHook hook = {perf_hook_now, perf_wait_note}; /* PERF-32 */

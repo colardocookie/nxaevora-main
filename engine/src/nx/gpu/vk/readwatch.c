@@ -70,11 +70,22 @@ typedef struct RwHostSite {
     uint8_t used;
 } RwHostSite;
 
+typedef struct RwBlindSite {
+    const char* site;
+    uint64_t rip;
+    uint64_t first_addr;
+    uint64_t count;
+    uint8_t cause;
+    uint8_t is_write;
+    uint8_t used;
+} RwBlindSite;
+
 typedef struct RwCounters {
     uint64_t r_held, r_stale, w_held, w_stale;
     uint64_t rt, shared, blind, blind_rt;
+    uint64_t blind_host, blind_step, blind_pool;
     uint64_t os_r, os_w;
-    uint64_t stray, unmapped, lost, arm_failed, sites_lost;
+    uint64_t stray, unmapped, lost, arm_failed, sites_lost, blind_sites_lost;
     uint64_t asked;
 } RwCounters;
 
@@ -87,6 +98,8 @@ static RwWatch g_rw_watches[READWATCH_WATCHES];
 static RwPage g_rw_pages[READWATCH_PAGES];
 static RwSite g_rw_sites[READWATCH_SITES];
 static RwHostSite g_rw_os_sites[READWATCH_OS_SITES];
+static RwBlindSite g_rw_blind_sites[READWATCH_BLIND_SITES];
+static const char* const g_rw_blind_names[READWATCH_BLIND_CAUSES] = {"host", "step", "pool", "rt"};
 static RwHostSpan g_rw_host_spans[READWATCH_HOST_SPANS];
 static uint32_t g_rw_host_overflow;
 static RwCounters g_rw;
@@ -574,6 +587,49 @@ static void os_site_add(const char* site, int is_write, uint64_t addr) {
     }
 }
 
+/* Add one blind event to its cause and to the blind sum. Caller holds rw_lock. */
+static void blind_add(unsigned cause) {
+    if (cause == READWATCH_BLIND_HOST)
+        g_rw.blind_host++;
+    else if (cause == READWATCH_BLIND_STEP)
+        g_rw.blind_step++;
+    else if (cause == READWATCH_BLIND_POOL)
+        g_rw.blind_pool++;
+    else
+        return;
+    g_rw.blind++;
+}
+
+/* Add one blind event to the blind site table. Caller holds rw_lock. */
+static void blind_site_add(unsigned cause, int is_write, uint64_t rip, const char* site, uint64_t addr) {
+    const char* const name = cause == READWATCH_BLIND_HOST ? (site ? site : "?") : NULL;
+    for (uint32_t i = 0; i < READWATCH_BLIND_SITES; i++) {
+        RwBlindSite* b = &g_rw_blind_sites[i];
+        if (!b->used) continue;
+        if (b->cause != (uint8_t)cause || b->is_write != (uint8_t)is_write || b->rip != rip) continue;
+        if (name) {
+            if (!b->site || strcmp(b->site, name) != 0) continue;
+        } else if (b->site) {
+            continue;
+        }
+        b->count++;
+        return;
+    }
+    for (uint32_t i = 0; i < READWATCH_BLIND_SITES; i++) {
+        RwBlindSite* b = &g_rw_blind_sites[i];
+        if (b->used) continue;
+        b->used = 1;
+        b->cause = (uint8_t)cause;
+        b->is_write = (uint8_t)is_write;
+        b->rip = rip;
+        b->site = name;
+        b->first_addr = addr;
+        b->count = 1;
+        return;
+    }
+    g_rw.blind_sites_lost++;
+}
+
 int readwatch_host_begin(uint64_t addr, uint64_t size, int is_write, const char* site) {
     if (!g_readwatch_on || !size) return 0;
     const uint64_t end = addr + size;
@@ -614,7 +670,8 @@ int readwatch_host_begin(uint64_t addr, uint64_t size, int is_write, const char*
                 if (page_overlap)
                     p->rearm = 0;
                 else {
-                    g_rw.blind++;
+                    blind_add(READWATCH_BLIND_HOST);
+                    blind_site_add(READWATCH_BLIND_HOST, is_write, 0, site, addr);
                     p->rearm = 1;
                 }
             }
@@ -679,13 +736,8 @@ void readwatch_unmapped(unsigned pages) {
     rw_unlock();
 }
 
-void readwatch_runtime_begin(uint64_t addr, uint64_t size) {
-    if (!g_readwatch_on || !size) return;
-    const uint64_t end = addr + size;
-    if (end < addr) return;
-    const uint64_t first = addr >> 12;
-    const uint64_t last = (end - 1) >> 12;
-    rw_lock();
+/* Gives the pages of [first, last] to a landing. Caller holds rw_lock. */
+static void rw_pause_pages(uint64_t first, uint64_t last) {
     for (uint64_t page = first;; page++) {
         RwPage* p = page_find(page);
         if (p) {
@@ -697,6 +749,49 @@ void readwatch_runtime_begin(uint64_t addr, uint64_t size) {
         }
         if (page == last) break;
     }
+}
+
+/* Whether an unpaused page of [first, last] holds an open watch over [addr, end). Caller holds rw_lock. */
+static int rw_copy_overlaps(uint64_t addr, uint64_t end, uint64_t first, uint64_t last) {
+    for (uint64_t page = first;; page++) {
+        RwPage* p = page_find(page);
+        if (p && !p->paused) {
+            for (uint16_t k = 0; k < p->refs; k++) {
+                RwWatch* w = &g_rw_watches[p->entries[k]];
+                if (w->open && watch_overlaps_range(w, addr, end)) return 1;
+            }
+        }
+        if (page == last) break;
+    }
+    return 0;
+}
+
+void readwatch_copy_begin(uint64_t addr, uint64_t size, int is_write, const char* site) {
+    if (!g_readwatch_on || !size) return;
+    const uint64_t end = addr + size;
+    if (end < addr) return;
+    const uint64_t first = addr >> 12;
+    const uint64_t last = (end - 1) >> 12;
+    rw_lock();
+    if (rw_copy_overlaps(addr, end, first, last)) {
+        if (is_write)
+            g_rw.os_w++;
+        else
+            g_rw.os_r++;
+        os_site_add(site, is_write, addr);
+    }
+    rw_pause_pages(first, last);
+    rw_unlock();
+}
+
+void readwatch_runtime_begin(uint64_t addr, uint64_t size) {
+    if (!g_readwatch_on || !size) return;
+    const uint64_t end = addr + size;
+    if (end < addr) return;
+    const uint64_t first = addr >> 12;
+    const uint64_t last = (end - 1) >> 12;
+    rw_lock();
+    rw_pause_pages(first, last);
     rw_unlock();
 }
 
@@ -767,13 +862,17 @@ static void site_add(uint64_t rip, int is_write, int state, int runtime, uint64_
 }
 
 /* Ask for a single step that re-guards a shared page after the faulting instruction. Caller holds rw_lock. */
-static ReadWatchFault step_request(RwPage* p, uint64_t page) {
-    if (p->steps < READWATCH_STEPS_PER_PAGE && g_step_count < READWATCH_STEP_PAGES) {
-        p->steps++;
+static ReadWatchFault step_request(RwPage* p, uint64_t page, uint64_t addr, int is_write, uint64_t rip) {
+    const int step_limited = g_readwatch_on != 2; /* level 2 has no page step limit */
+    if ((!step_limited || p->steps < READWATCH_STEPS_PER_PAGE) && g_step_count < READWATCH_STEP_PAGES) {
+        if (step_limited) p->steps++;
         g_step_pages[g_step_count++] = page;
         return RW_FAULT_STEP;
     }
-    g_rw.blind++;
+    const unsigned cause =
+        step_limited && p->steps >= READWATCH_STEPS_PER_PAGE ? READWATCH_BLIND_STEP : READWATCH_BLIND_POOL;
+    blind_add(cause);
+    blind_site_add(cause, is_write, rip, NULL, addr);
     return RW_FAULT_DONE;
 }
 
@@ -803,6 +902,7 @@ ReadWatchFault readwatch_fault(uint64_t addr, int is_write, int runtime, uint64_
     if (runtime) {
         g_rw.rt++;
         g_rw.blind_rt++;
+        blind_site_add(READWATCH_BLIND_RT, is_write, rip, NULL, addr);
         if (holder) site_add(rip, is_write, holder->state, 1, addr);
         rw_unlock();
         return RW_FAULT_DONE;
@@ -824,7 +924,7 @@ ReadWatchFault readwatch_fault(uint64_t addr, int is_write, int runtime, uint64_
         return RW_FAULT_DONE;
     }
     g_rw.shared++;
-    const ReadWatchFault fault = step_request(p, page);
+    const ReadWatchFault fault = step_request(p, page, addr, is_write, rip);
     rw_unlock();
     return fault;
 }
@@ -849,6 +949,8 @@ typedef struct RwSnapshot {
     unsigned nsites;
     RwHostSite hosts[READWATCH_OS_SITES];
     unsigned nhosts;
+    RwBlindSite blinds[READWATCH_BLIND_SITES];
+    unsigned nblinds;
 } RwSnapshot;
 
 static void rw_fill_counts(ReadWatchCounts* out) {
@@ -860,6 +962,9 @@ static void rw_fill_counts(ReadWatchCounts* out) {
     out->shared = g_rw.shared;
     out->blind = g_rw.blind;
     out->blind_rt = g_rw.blind_rt;
+    out->blind_host = g_rw.blind_host;
+    out->blind_step = g_rw.blind_step;
+    out->blind_pool = g_rw.blind_pool;
     out->os_r = g_rw.os_r;
     out->os_w = g_rw.os_w;
     out->stray = g_rw.stray;
@@ -867,6 +972,7 @@ static void rw_fill_counts(ReadWatchCounts* out) {
     out->lost = g_rw.lost;
     out->arm_failed = g_rw.arm_failed;
     out->sites_lost = g_rw.sites_lost;
+    out->blind_sites_lost = g_rw.blind_sites_lost;
     out->asked = g_rw.asked;
     for (uint32_t i = 0; i < READWATCH_WATCHES; i++) {
         if (!g_rw_watches[i].open) continue;
@@ -899,8 +1005,14 @@ static void rw_snapshot(RwSnapshot* snap) {
         if (!h->used) continue;
         if (h->count) snap->hosts[snap->nhosts++] = *h;
     }
+    for (uint32_t i = 0; i < READWATCH_BLIND_SITES; i++) {
+        const RwBlindSite* b = &g_rw_blind_sites[i];
+        if (!b->used) continue;
+        if (b->count) snap->blinds[snap->nblinds++] = *b;
+    }
     memset(g_rw_sites, 0, sizeof g_rw_sites);
     memset(g_rw_os_sites, 0, sizeof g_rw_os_sites);
+    memset(g_rw_blind_sites, 0, sizeof g_rw_blind_sites);
     memset(&g_rw, 0, sizeof g_rw);
     rw_unlock();
 }
@@ -932,6 +1044,25 @@ unsigned readwatch_sites(ReadWatchSiteInfo* out, unsigned max) {
     return n;
 }
 
+unsigned readwatch_blind_sites(ReadWatchBlindSite* out, unsigned max) {
+    if (!out || !max) return 0;
+    unsigned n = 0;
+    rw_lock();
+    for (uint32_t i = 0; i < READWATCH_BLIND_SITES && n < max; i++) {
+        const RwBlindSite* b = &g_rw_blind_sites[i];
+        if (!b->used) continue;
+        out[n].rip = b->rip;
+        out[n].first_addr = b->first_addr;
+        out[n].count = b->count;
+        out[n].cause = b->cause;
+        out[n].is_write = b->is_write;
+        out[n].site = b->site;
+        n++;
+    }
+    rw_unlock();
+    return n;
+}
+
 void readwatch_reset(void) {
     rw_lock();
     for (uint32_t i = 0; i < READWATCH_PAGES; i++) {
@@ -947,6 +1078,7 @@ void readwatch_reset(void) {
     memset(g_rw_watches, 0, sizeof g_rw_watches);
     memset(g_rw_sites, 0, sizeof g_rw_sites);
     memset(g_rw_os_sites, 0, sizeof g_rw_os_sites);
+    memset(g_rw_blind_sites, 0, sizeof g_rw_blind_sites);
     memset(g_rw_host_spans, 0, sizeof g_rw_host_spans);
     g_rw_host_overflow = 0;
     memset(&g_rw, 0, sizeof g_rw);
@@ -987,7 +1119,8 @@ static size_t format_main(char* out, size_t size, const ReadWatchCounts* c) {
     used = line_add(out, size, used,
                     "perf-read: watches=%llu/%llu pages=%llu armed=%llu asked=%llu arm_failed=%llu r=%llu/%llu "
                     "w=%llu/%llu rt=%llu shared=%llu blind=%llu blind_rt=%llu os_r=%llu os_w=%llu stray=%llu "
-                    "unmapped=%llu lost=%llu sites_lost=%llu",
+                    "unmapped=%llu lost=%llu sites_lost=%llu blind_host=%llu blind_step=%llu blind_pool=%llu "
+                    "blind_sites_lost=%llu",
                     (unsigned long long)c->watches_held, (unsigned long long)c->watches_stale,
                     (unsigned long long)c->pages, (unsigned long long)c->armed, (unsigned long long)c->asked,
                     (unsigned long long)c->arm_failed, (unsigned long long)c->r_held, (unsigned long long)c->r_stale,
@@ -995,7 +1128,9 @@ static size_t format_main(char* out, size_t size, const ReadWatchCounts* c) {
                     (unsigned long long)c->shared, (unsigned long long)c->blind, (unsigned long long)c->blind_rt,
                     (unsigned long long)c->os_r, (unsigned long long)c->os_w, (unsigned long long)c->stray,
                     (unsigned long long)c->unmapped, (unsigned long long)c->lost,
-                    (unsigned long long)c->sites_lost);
+                    (unsigned long long)c->sites_lost, (unsigned long long)c->blind_host,
+                    (unsigned long long)c->blind_step, (unsigned long long)c->blind_pool,
+                    (unsigned long long)c->blind_sites_lost);
     return used;
 }
 
@@ -1033,6 +1168,21 @@ static int rw_resolve_site(uint64_t rip, char* name, size_t name_size, uint64_t*
 }
 #endif
 
+/* The place of one site line: the host call name or the module and offset of the raw RIP. */
+static void rw_format_place(uint64_t rip, const char* host_site, char* place, size_t size) {
+    if (!place || !size) return;
+    if (host_site) {
+        snprintf(place, size, "%s", host_site);
+        return;
+    }
+    char module[RW_NAME_CHARS];
+    uint64_t offset = 0;
+    if (rw_resolve_site(rip, module, sizeof module, &offset))
+        snprintf(place, size, "%s+0x%llx", module, (unsigned long long)offset);
+    else
+        snprintf(place, size, "?0x%llx", (unsigned long long)rip);
+}
+
 void readwatch_print(void) {
     RwSnapshot snap;
     rw_snapshot(&snap);
@@ -1041,13 +1191,8 @@ void readwatch_print(void) {
     LOG("%s\n", line);
     for (unsigned i = 0; i < snap.nsites; i++) {
         const RwSite* s = &snap.sites[i];
-        char module[RW_NAME_CHARS];
         char place[READWATCH_SITE_LINE_SIZE];
-        uint64_t offset = 0;
-        if (rw_resolve_site(s->rip, module, sizeof module, &offset))
-            snprintf(place, sizeof place, "%s+0x%llx", module, (unsigned long long)offset);
-        else
-            snprintf(place, sizeof place, "?0x%llx", (unsigned long long)s->rip);
+        rw_format_place(s->rip, NULL, place, sizeof place);
         LOG("perf-read-site: class=%s %c state=%s count=%llu at=%s guest=0x%llx\n", s->runtime ? "rt" : "guest",
             s->is_write ? 'w' : 'r', s->state == READWATCH_STALE ? "STALE" : "HELD",
             (unsigned long long)s->count, place, (unsigned long long)s->first_addr);
@@ -1056,6 +1201,13 @@ void readwatch_print(void) {
         const RwHostSite* h = &snap.hosts[i];
         LOG("perf-read-site: class=os %c state=- count=%llu at=%s guest=0x%llx\n", h->is_write ? 'w' : 'r',
             (unsigned long long)h->count, h->site, (unsigned long long)h->first_addr);
+    }
+    for (unsigned i = 0; i < snap.nblinds; i++) {
+        const RwBlindSite* b = &snap.blinds[i];
+        char place[READWATCH_SITE_LINE_SIZE];
+        rw_format_place(b->rip, b->cause == READWATCH_BLIND_HOST ? b->site : NULL, place, sizeof place);
+        LOG("perf-read-blind: cause=%s %c count=%llu at=%s guest=0x%llx\n", g_rw_blind_names[b->cause],
+            b->is_write ? 'w' : 'r', (unsigned long long)b->count, place, (unsigned long long)b->first_addr);
     }
 }
 
@@ -1071,6 +1223,14 @@ void readwatch_exit(void) {
 }
 
 #if RW_REAL_WIN32
+static PVOID g_rw_veh;
+static int g_rw_veh_tried;
+static uint64_t g_rw_image_lo;
+static uint64_t g_rw_image_hi;
+#if defined(SNX_READWATCH_TEST_WIN32)
+static unsigned g_rw_test_veh_adds;
+unsigned readwatch_test_veh_adds(void) { return g_rw_test_veh_adds; }
+#endif
 #if defined(SNX_READWATCH_TEST_WIN32)
 extern unsigned char* g_readwatch_test_mem;
 extern uint64_t g_readwatch_test_size;
@@ -1087,6 +1247,48 @@ static void* rw_guest_base(uint64_t* size) {
 }
 static int rw_is_runtime(void) { return tls_thread == NULL; }
 #endif
+
+/* The main program image range, read once from its PE header. */
+static void rw_image_range(void) {
+    if (g_rw_image_lo) return;
+    HMODULE module = GetModuleHandleW(NULL);
+    if (!module) return;
+    const unsigned char* base = (const unsigned char*)(uintptr_t)module;
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return;
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    const uint32_t size = nt->OptionalHeader.SizeOfImage;
+    if (!size) return;
+    g_rw_image_lo = (uint64_t)(uintptr_t)base;
+    g_rw_image_hi = g_rw_image_lo + size;
+}
+/* The first frame in the main image from a copy of a runtime fault's context. */
+static uint64_t rw_unwind_rip(const CONTEXT* fault) {
+    const uint64_t fault_rip = (uint64_t)fault->Rip;
+    if (!g_rw_image_lo || !g_rw_image_hi) return fault_rip;
+    CONTEXT ctx = *fault;
+    for (unsigned i = 0; i < READWATCH_UNWIND_FRAMES; i++) {
+        const uint64_t rip = (uint64_t)ctx.Rip;
+        if (!rip) return fault_rip;
+        if (rip >= g_rw_image_lo && rip < g_rw_image_hi) return rip;
+        if (i + 1 == READWATCH_UNWIND_FRAMES) break;
+        DWORD64 image = 0;
+        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry((DWORD64)rip, &image, NULL);
+        if (!fn) {
+            if (i != 0 || !ctx.Rsp) return fault_rip;
+            const uint64_t ret = *(const uint64_t*)(uintptr_t)ctx.Rsp;
+            if (!ret) return fault_rip;
+            ctx.Rip = (DWORD64)ret;
+            ctx.Rsp += sizeof(uint64_t);
+            continue;
+        }
+        PVOID handler_data = NULL;
+        DWORD64 frame = 0;
+        (void)RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, (DWORD64)rip, fn, &ctx, &handler_data, &frame, NULL);
+    }
+    return fault_rip;
+}
 
 /* The host pointer of one guest CPU page; guest memory is base + the guest CPU address. */
 static void* rw_host_page(uint64_t page) {
@@ -1114,6 +1316,7 @@ void readwatch_disarm_page(uint64_t page) {
 }
 
 static LONG CALLBACK readwatch_handler(EXCEPTION_POINTERS* info) {
+    if (!info || !info->ExceptionRecord || !info->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
     if (!g_readwatch_on) return EXCEPTION_CONTINUE_SEARCH;
     const EXCEPTION_RECORD* const r = info->ExceptionRecord;
     if (r->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION) {
@@ -1124,8 +1327,10 @@ static LONG CALLBACK readwatch_handler(EXCEPTION_POINTERS* info) {
         const uint64_t host = (uint64_t)r->ExceptionInformation[1];
         if (host < mem || host - mem >= size) return EXCEPTION_CONTINUE_SEARCH;
         const int is_write = r->ExceptionInformation[0] == 1;
-        const uint64_t rip = (uint64_t)info->ContextRecord->Rip;
-        const ReadWatchFault fault = readwatch_fault(host - mem, is_write, rw_is_runtime(), rip);
+        const int runtime = rw_is_runtime();
+        const uint64_t fault_rip = (uint64_t)info->ContextRecord->Rip;
+        const uint64_t rip = runtime ? rw_unwind_rip(info->ContextRecord) : fault_rip;
+        const ReadWatchFault fault = readwatch_fault(host - mem, is_write, runtime, rip);
         if (fault == RW_FAULT_NOT_OURS) return EXCEPTION_CONTINUE_SEARCH;
         if (fault == RW_FAULT_STEP) info->ContextRecord->EFlags |= RW_TRAP_FLAG;
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -1143,8 +1348,19 @@ static LONG CALLBACK readwatch_handler(EXCEPTION_POINTERS* info) {
 void readwatch_start(int on) {
     if (!on) return;
     readwatch_reset();
-    AddVectoredExceptionHandler(1, readwatch_handler);
-    g_readwatch_on = 1;
+    if (!g_rw_veh_tried) {
+        g_rw_veh_tried = 1;
+        rw_image_range();
+        g_rw_veh = AddVectoredExceptionHandler(1, readwatch_handler);
+        if (!g_rw_veh) {
+            LOG("perf-read: handler registration failed, the probe stays off\n");
+        } else {
+#if defined(SNX_READWATCH_TEST_WIN32)
+            g_rw_test_veh_adds++;
+#endif
+        }
+    }
+    g_readwatch_on = g_rw_veh ? (on == 2 ? 2 : 1) : 0;
 }
 #elif defined(SNX_READWATCH_TEST)
 #ifndef SNX_READWATCH_TEST_FAKE /* the host test supplies its own page backend */
@@ -1156,7 +1372,7 @@ void readwatch_disarm_page(uint64_t page) { (void)page; }
 #endif
 void readwatch_start(int on) {
     readwatch_reset();
-    g_readwatch_on = on ? 1 : 0;
+    g_readwatch_on = on == 2 ? 2 : on ? 1 : 0;
 }
 #else
 int readwatch_arm_page(uint64_t page) {
