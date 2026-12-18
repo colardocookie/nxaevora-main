@@ -35,6 +35,14 @@ ImDrawList* background_list() { return ImGui::GetBackgroundDrawList(); }
 bool has_background_list() { return background_list()->VtxBuffer.Size > 0; }
 int direct_part_list_count() { return g_overlays.count + (has_background_list() ? 1 : 0); }
 
+/* The windows are off: the menu closes and wants no input. */
+void reset_hard() {
+    imgui_ui_reset();
+    g_overlays = debug_overlay::OverlayDrawLists{};
+    ImguiWants none = {};
+    imgui_input_publish(&none);
+}
+
 void check_vk_result(VkResult r) {
     if (r < 0) g_vk_failed = true;
 }
@@ -143,6 +151,7 @@ extern "C" int imgui_glue_init(const ImguiGlueInit* in) {
     vi.PipelineInfoMain.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
     vi.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &in->format;
     if (!ImGui_ImplVulkan_Init(&vi)) {
+        reset_hard();
         ImGui::DestroyContext(g_ctx);
         g_ctx = nullptr;
         return 0;
@@ -154,7 +163,8 @@ extern "C" int imgui_glue_init(const ImguiGlueInit* in) {
 
 extern "C" void imgui_glue_shutdown(void) {
     if (!g_ready) return;
-    imgui_ui_reset();
+    imgui_ui_reset_rebuild();
+    g_overlays = debug_overlay::OverlayDrawLists{};
     ImGui_ImplVulkan_Shutdown();
     ImGui::DestroyContext(g_ctx);
     g_ctx = nullptr;
@@ -199,12 +209,7 @@ extern "C" int imgui_glue_frame(ImguiFrame* f) {
     return ImGui::GetDrawData()->TotalVtxCount > 0;
 }
 
-extern "C" void imgui_glue_unwanted(void) {
-    imgui_ui_reset();
-    g_overlays = debug_overlay::OverlayDrawLists{};
-    ImguiWants none = {};
-    imgui_input_publish(&none);
-}
+extern "C" void imgui_glue_unwanted(void) { reset_hard(); }
 
 extern "C" int imgui_glue_overlay_count(void) { return direct_part_list_count(); }
 

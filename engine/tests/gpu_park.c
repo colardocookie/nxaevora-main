@@ -9,6 +9,8 @@
    Each mark is a ClearBuffers value the stand-in renderer records; the platform's locks are pthreads */
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/maxwell/engines_int.h"
+#include "nx/gpu/nvn/diag/nvn_measure.h"
+#include "nx/gpu/nvn/diag/nvn_trace.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/renderer.h"
 #include "support/dma_ref.h"
@@ -216,6 +218,9 @@ int plat_thread(PThreadFn fn, void* arg, size_t stack) {
     thread_fn = fn;
     return pthread_create(&t, NULL, thread_main, arg) != 0;
 }
+int nvn_trace_active(void) { return 0; }
+void nvn_measure_old_guest(uint64_t ns) { (void)ns; }
+void nvn_measure_old_gpu(uint64_t ns) { (void)ns; }
 
 /* ------------------------------------------------ pushbuffers */
 #define SEM  0x8000 /* the semaphores */

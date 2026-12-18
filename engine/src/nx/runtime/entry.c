@@ -33,11 +33,14 @@ int snx_switch_main(int argc, char** argv) {
         return result;
     }
     if (snx_progress_open_stage(argc, argv)) return SNX_EXIT_INTERNAL;
+    if (snx_progress_mode() == SNX_PROGRESS_JSONL_STAGE) snx_progress_stage_name(SNX_PROGRESS_STAGE_RUN);
     if (argc > 1 && !strcmp(argv[1], "--mcp")) return snx_mcp(argc, argv);
     result = snx_driver(argc, argv);
     if (result >= 0) {
         snx_progress_finish(result);
         return result;
     }
-    return snx_main(argc, argv);
+    result = snx_main(argc, argv);
+    snx_progress_finish(result);
+    return result;
 }

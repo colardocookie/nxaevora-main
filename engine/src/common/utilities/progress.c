@@ -39,16 +39,18 @@
 #define SNX_PROGRESS_ERROR_SIZE 1024
 
 /* The process-wide state: the stream (NULL off), its mode, the open stage, the last closed stage, the last error text,
-   the private fd of the stream (-1 off) and the stream's fd for the crash writer (-1 off) */
+   whether an error line is written, the private fd of the stream (-1 off) and the stream's fd for the crash writer
+   (-1 off) */
 static struct {
     FILE* stream;
     int mode;
     const char* open_stage;
     const char* last_stage;
     char last_error[SNX_PROGRESS_ERROR_SIZE];
+    int wrote_error;
     int private_fd;
     int stream_fd;
-} g_progress = {NULL, SNX_PROGRESS_OFF, NULL, NULL, "", -1, -1};
+} g_progress = {NULL, SNX_PROGRESS_OFF, NULL, NULL, "", 0, -1, -1};
 
 #ifdef _WIN32
 static CRITICAL_SECTION g_progress_lock;
@@ -111,6 +113,21 @@ static void line_put_close(ProgressLine* line, const char* text, size_t size) {
 
 static void line_puts_close(ProgressLine* line, const char* text) { line_put_close(line, text, strlen(text)); }
 
+/* appends the decimal text of value without stdio formatting. 0u - value is the magnitude of INT_MIN too, whose
+   negation does not fit an int */
+static void line_put_int(ProgressLine* line, int value) {
+    char digits[12]; /* -2147483648 and its NUL */
+    char* p = digits + sizeof digits;
+    unsigned int magnitude = value < 0 ? 0u - (unsigned int)value : (unsigned int)value;
+    *--p = 0;
+    do {
+        *--p = (char)('0' + magnitude % 10);
+        magnitude /= 10;
+    } while (magnitude);
+    if (value < 0) *--p = '-';
+    line_puts_close(line, p);
+}
+
 static void line_addf(ProgressLine* line, const char* fmt, ...) {
     va_list ap;
     int n;
@@ -125,7 +142,13 @@ static void line_addf(ProgressLine* line, const char* fmt, ...) {
 }
 
 static void line_prefix(ProgressLine* line, const char* stage, const char* event) {
-    line_addf(line, "{\"v\":%d,\"stage\":\"%s\",\"event\":\"%s\"", SNX_PROGRESS_VERSION, stage, event);
+    line_puts(line, "{\"v\":");
+    line_put_int(line, SNX_PROGRESS_VERSION);
+    line_puts(line, ",\"stage\":\"");
+    line_puts(line, stage);
+    line_puts(line, "\",\"event\":\"");
+    line_puts(line, event);
+    line_puts(line, "\"");
 }
 
 /* the bytes of one valid UTF-8 sequence at s, or 0 when s does not start one: a bad lead, an overlong, a surrogate,
@@ -226,9 +249,19 @@ static int open_failed(const char* what) {
     return SNX_EXIT_INTERNAL;
 }
 
+/* the stage an error line names: in jsonl-stage NULL after an error line, else the open stage, else the named stage */
+static const char* error_stage(void) {
+    const char* open = g_progress.open_stage;
+    if (g_progress.mode == SNX_PROGRESS_JSONL_STAGE && g_progress.wrote_error) return NULL;
+    if (open) return open;
+    if (g_progress.mode == SNX_PROGRESS_JSONL_STAGE) return g_progress.last_stage;
+    return NULL;
+}
+
 static void error_line(const char* stage, const char* message, int code, int game_code, int has_game_code) {
     ProgressLine line;
     char buf[SNX_PROGRESS_LINE_SIZE];
+    g_progress.wrote_error = 1;
     line_init(&line, buf, sizeof buf);
     line_prefix(&line, stage, "error");
     line_puts(&line, ",\"message\":\"");
@@ -248,10 +281,9 @@ static void exit_line(int code) {
     line_emit(&line);
 }
 
-/* the last error text, or a line that names code when snx_error kept none */
-static void finish_error(int code) {
+/* the last error text, or a line that names code when snx_error kept none, under stage */
+static void finish_error(int code, const char* stage) {
     char fallback[96];
-    const char* stage = g_progress.open_stage;
     if (g_progress.last_error[0]) {
         error_line(stage, g_progress.last_error, code, 0, 0);
     } else {
@@ -349,6 +381,7 @@ int snx_progress_open(int mode) {
     g_progress.open_stage = NULL;
     g_progress.private_fd = fd;
     g_progress.stream_fd = fd;
+    g_progress.wrote_error = 0;
     g_progress.last_error[0] = 0;
     progress_unlock();
     return 0;
@@ -420,22 +453,28 @@ void snx_progress_value(const char* stage, unsigned long long value, unsigned lo
 
 void snx_progress_error(const char* message, int code) {
     progress_lock();
-    if (progress_on() && g_progress.open_stage) {
-        error_line(g_progress.open_stage, message, code, 0, 0);
-        g_progress.last_stage = g_progress.open_stage;
-        g_progress.open_stage = NULL;
-        g_progress.last_error[0] = 0;
+    if (progress_on()) {
+        const char* stage = error_stage();
+        if (stage) {
+            error_line(stage, message, code, 0, 0);
+            g_progress.last_stage = stage;
+            g_progress.open_stage = NULL;
+            g_progress.last_error[0] = 0;
+        }
     }
     progress_unlock();
 }
 
 void snx_progress_game_error(const char* message, int code, int game_code) {
     progress_lock();
-    if (progress_on() && g_progress.open_stage) {
-        error_line(g_progress.open_stage, message, code, game_code, 1);
-        g_progress.last_stage = g_progress.open_stage;
-        g_progress.open_stage = NULL;
-        g_progress.last_error[0] = 0;
+    if (progress_on()) {
+        const char* stage = error_stage();
+        if (stage) {
+            error_line(stage, message, code, game_code, 1);
+            g_progress.last_stage = stage;
+            g_progress.open_stage = NULL;
+            g_progress.last_error[0] = 0;
+        }
     }
     progress_unlock();
 }
@@ -453,21 +492,6 @@ void snx_progress_note_error(const char* text) {
     progress_unlock();
 }
 
-/* appends the decimal text of value: no stdio formatting, for the crash writer. 0u - value is the magnitude of INT_MIN
-   too, whose negation does not fit an int */
-static void line_put_int(ProgressLine* line, int value) {
-    char digits[12]; /* -2147483648 and its NUL */
-    char* p = digits + sizeof digits;
-    unsigned int magnitude = value < 0 ? 0u - (unsigned int)value : (unsigned int)value;
-    *--p = 0;
-    do {
-        *--p = (char)('0' + magnitude % 10);
-        magnitude /= 10;
-    } while (magnitude);
-    if (value < 0) *--p = '-';
-    line_puts_close(line, p);
-}
-
 /* Crash mode: the crashed thread may hold g_progress_lock and the stdio locks, so this path reads without the lock
    and writes one prepared line with a raw write; the race with a normal writer is accepted for a process that ends.
    fatal_code calls logf_ before this writer, so this path is not fully async-signal-safe */
@@ -475,10 +499,15 @@ void snx_progress_crash_error(const char* message, int code) {
     ProgressLine line;
     char buf[SNX_PROGRESS_LINE_SIZE];
     FILE* stream = g_progress.stream;
-    const char* stage = g_progress.open_stage;
+    const char* stage = error_stage();
     int fd = g_progress.stream_fd;
     size_t done = 0;
+    if (!stage && !g_progress.wrote_error) {
+        const char* last = g_progress.last_stage;
+        stage = last;
+    }
     if (!stream || !stage || fd < 0) return;
+    g_progress.wrote_error = 1;
     line_init(&line, buf, sizeof buf);
     line_prefix(&line, stage, "error");
     line_puts(&line, ",\"message\":\"");
@@ -510,9 +539,10 @@ void snx_progress_finish(int code) {
     progress_lock();
     if (progress_on()) {
         if (code != 0) {
-            if (g_progress.open_stage)
-                finish_error(code);
-            else if (g_progress.last_stage && g_progress.last_error[0]) {
+            const char* stage = error_stage();
+            if (stage)
+                finish_error(code, stage);
+            else if (g_progress.mode != SNX_PROGRESS_JSONL_STAGE && g_progress.last_stage && g_progress.last_error[0]) {
                 error_line(g_progress.last_stage, g_progress.last_error, code, 0, 0);
                 g_progress.last_error[0] = 0;
             }
@@ -574,6 +604,7 @@ void snx_progress_test_attach(FILE* out, int mode) {
     g_progress.last_stage = NULL;
     g_progress.private_fd = -1;
     g_progress.stream_fd = g_progress.stream ? progress_fileno(out) : -1;
+    g_progress.wrote_error = 0;
     g_progress.last_error[0] = 0;
     progress_unlock();
 }

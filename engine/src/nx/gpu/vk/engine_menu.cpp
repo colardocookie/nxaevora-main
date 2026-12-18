@@ -6,6 +6,7 @@
 // ENGINE_MENU_PURE_TEST.
 
 #include "nx/gpu/vk/engine_menu.h"
+#include "nx/gpu/vk/imgui_input.h"
 
 #include <SDL3/SDL_gamepad.h>
 #include <algorithm>
@@ -17,6 +18,7 @@
 namespace {
 
 constexpr float kStickDeadzone = 0.5f;
+constexpr int kMenuFirstPage = 0;
 constexpr float kTriggerDown = 0.5f;
 
 float AxisMagnitude(int value) {
@@ -82,7 +84,27 @@ int PadAxis(int control, int value, EngineMenuPadEvent out[2]) {
 
 } // namespace
 
-extern "C" int engine_menu_choice(int running) { return running ? ENGINE_MENU_ENGINE : ENGINE_MENU_NONE; }
+extern "C" int engine_menu_choice(int state) {
+    switch (state) {
+        case IMGUI_INPUT_RUNNING: return ENGINE_MENU_ENGINE;
+        case IMGUI_INPUT_REBUILDING: return ENGINE_MENU_REBUILDING;
+        case IMGUI_INPUT_NOT_STARTED:
+        case IMGUI_INPUT_FAILED:
+        default: return ENGINE_MENU_NONE;
+    }
+}
+
+void engine_menu_reset_state(int kind, EngineMenuResetState* state) {
+    if (state == nullptr) return;
+    state->selected_row = -1;
+    state->focus_page = -1;
+    state->scroll_target = 0.0f;
+    state->scroll_animating = 0;
+    if (kind == ENGINE_MENU_RESET_REBUILD) return;
+    state->open = 0;
+    state->page = kMenuFirstPage;
+    menu::MenuSelectionReset(state->selection);
+}
 
 extern "C" int engine_menu_pad_events(int kind, int control, int value, EngineMenuPadEvent out[2]) {
     out[0] = {-1, 0, 0.0f};
@@ -135,7 +157,6 @@ extern "C" EngineMenuPointer engine_menu_pointer(int phase, uint64_t id, float f
 #include "nx/gpu/vk/engine_menu_game.h"
 #include "nx/gpu/vk/engine_menu_input.h"
 #include "nx/gpu/vk/imgui_events.h"
-#include "nx/gpu/vk/imgui_input.h"
 #include "nx/gpu/vk/imgui_settings.h"
 #include "nx/gpu/vk/md3/md3_layout.h"
 #include "nx/gpu/vk/md3/md3_motion.h"
@@ -155,6 +176,9 @@ extern "C" {
 #include "nx/runtime/arceus_graphics.h"
 }
 #include "nx/gpu/vk/upscaler_module.h"
+
+// The menu's text field and its rows keep the same text limit.
+static_assert(md3::kTextFieldMax == IMGUI_SETTING_TEXT_MAX, "the text field and the settings rows have one limit");
 
 namespace {
 
@@ -1779,7 +1803,18 @@ bool HandlePageKeys() {
     return g_ui.page != previous_page;
 }
 
-void ResetUiState() {
+void ResetUiState(int kind) {
+    EngineMenuResetState state{};
+    state.open = g_state.load(std::memory_order_acquire) != MENU_CLOSED;
+    state.page = g_ui.page;
+    state.selection = g_ui.selection;
+    state.selected_row = g_ui.selected_row;
+    state.focus_page = g_ui.focus_page;
+    state.scroll_target = g_ui.page_scroll_target;
+    state.scroll_animating = g_ui.page_scroll_animating ? 1 : 0;
+    state.reduce_motion = g_ui.reduce_motion ? 1 : 0;
+    engine_menu_reset_state(kind, &state);
+    if (!state.open) g_state.store(MENU_CLOSED, std::memory_order_release);
     md3::CancelTextEditing();
     md3::CancelDialogs(kKeyboardDialogId);
     EngineMenuGameResetDialogs();
@@ -1788,9 +1823,10 @@ void ResetUiState() {
     EngineMenuDebugReset();
     g_ui.panel_alpha = 0.0f;
     g_ui.panel_offset = 0.0f;
-    g_ui.page = kPageGame;
+    g_ui.page = state.page;
     g_ui.pending_page = -1;
-    g_ui.anim_page = kPageGame;
+    g_ui.anim_page = state.page;
+    g_ui.reduce_motion = state.reduce_motion != 0;
     g_ui.was_visible = false;
     g_ui.focus_panel = false;
     g_ui.hint_fading = false;
@@ -1798,19 +1834,25 @@ void ResetUiState() {
     g_ui.hint_old_device = InputDevice::Keyboard;
     g_ui.last_device = InputDevice::Keyboard;
     g_ui.page_anchor = md3::NavAnchor{};
-    g_ui.focus_page = -1;
+    g_ui.focus_page = state.focus_page;
     g_ui.page_window = nullptr;
     g_ui.page_window_frame = 0;
-    g_ui.page_scroll_target = 0.0f;
-    g_ui.page_scroll_animating = false;
+    g_ui.page_scroll_target = state.scroll_target;
+    g_ui.page_scroll_animating = state.scroll_animating != 0;
     g_ui.rail_page = -1;
-    g_ui.selected_row = -1;
+    g_ui.selected_row = state.selected_row;
     g_ui.pane_focused_prev = false;
-    menu::MenuSelectionReset(g_ui.selection);
+    g_ui.selection = state.selection;
     menu::MenuListReset();
     menu::MenuPaneLeave();
     g_custom_key = nullptr;
     EngineMenuAboutReset();
+}
+
+void ResetMenu(int kind) {
+    g_panel_alpha = 0.0f;
+    g_debug_page_shown = false;
+    ResetUiState(kind);
 }
 
 } // namespace
@@ -1832,12 +1874,9 @@ bool engine_menu_reduce_motion(void) { return g_ui.reduce_motion; }
 
 bool engine_menu_debug_shown(void) { return g_debug_page_shown; }
 
-extern "C" void engine_menu_reset(void) {
-    g_state.store(MENU_CLOSED, std::memory_order_release);
-    g_panel_alpha = 0.0f;
-    g_debug_page_shown = false;
-    ResetUiState();
-}
+extern "C" void engine_menu_reset(void) { ResetMenu(ENGINE_MENU_RESET_HARD); }
+
+extern "C" void engine_menu_reset_rebuild(void) { ResetMenu(ENGINE_MENU_RESET_REBUILD); }
 
 extern "C" void engine_menu_gamepad_button(int sdl_button, int down) {
     EngineMenuPadEvent events[2];

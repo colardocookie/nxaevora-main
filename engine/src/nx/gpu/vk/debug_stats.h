@@ -37,6 +37,8 @@ void debug_stats_get(DebugStats* out); /* any thread */
 /* the window is open (called at every frame it draws): poll the machine once a second. gpu_uuid is the rendering
    Vulkan device's UUID (16 bytes), which picks the NVIDIA device. NULL when the window is closed: the polling stops */
 void debug_stats_hardware_demand(const uint8_t* gpu_uuid);
+/* 1 while a window asks for the machine's poll (debug_stats_hardware_demand), 0 when it stopped */
+int debug_stats_hardware_demanded(void);
 
 #ifdef __cplusplus
 }

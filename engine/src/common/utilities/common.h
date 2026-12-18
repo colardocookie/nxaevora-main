@@ -230,6 +230,19 @@ int snx_run(const char* const* argv, const char* cwd, const char* home, char** o
 /* snx_run calling tick(data) about once a second while the child runs: a long tool can say how far it is */
 int snx_run_ticking(const char* const* argv, const char* cwd, const char* home, char** output, void (*tick)(void*),
                     void* data);
+/* Test seam of snx_run_stage: arms one fault for the next stage. The stage takes it at its start, so it fires
+   one time and never reaches a later stage. Not thread safe */
+enum {
+    SNX_STAGE_FAULT_NONE = 0,
+    SNX_STAGE_FAULT_SPAWN,
+    SNX_STAGE_FAULT_WAIT,
+#ifdef _WIN32
+    SNX_STAGE_FAULT_ASSIGN,
+    SNX_STAGE_FAULT_RESUME,
+    SNX_STAGE_FAULT_INTERRUPT
+#endif
+};
+void snx_stage_test_fault(int fault);
 /* Foreground workflow stage with inherited stdio, interruption forwarding and diagnostics.
    A stopped POSIX child is aborted so a rerun can restart that stage. Not thread safe.
    child_result, when not NULL, receives one of progress.h's SNX_CHILD_* values.

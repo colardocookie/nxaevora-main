@@ -14,6 +14,7 @@
 #include "common/cpu/arm/llvm.h"
 #include "common/cpu/arm/successors.h"
 #include "common/cpu/recompiler/llvm/link.h"
+#include "common/cpu/recompiler/workers.h"
 #include "snx_settings.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -355,7 +356,7 @@ static int compile_unit(void* context, size_t index, char* error, size_t error_s
         snx_ir_free(ir);
         return -1;
     }
-    rc = q->build->keep_ir && snx_module_save_ir(ir, q->build->keep_ir, name);
+    rc = q->build->keep_ir && snx_save_ir(ir, q->build->keep_ir, name);
     if (rc) snprintf(error, error_size, "cannot save the IR of %s", name);
     if (!rc && q->cache)
         rc = snx_unit_cache_object(q->cache, ir, &u->object, &u->size, &u->reused, error, error_size);
@@ -519,7 +520,7 @@ int snx_build_module_arm(SnxProgram* loaded, const SnxCodegenOptions* options, c
     start = snx_seconds();
     ir = snx_ir_new("module", build->opt, error, sizeof(error));
     if (!ir || emit_descriptor(ir, d.blocks, d.count, options, loaded, error, sizeof(error)) ||
-        (build->keep_ir && snx_module_save_ir(ir, build->keep_ir, "module")) ||
+        (build->keep_ir && snx_save_ir(ir, build->keep_ir, "module")) ||
         snx_ir_object(ir, build->opt, &module_object, &module_size, error, sizeof(error))) {
         snx_error("LLVM backend: %s", error);
         goto done;

@@ -5,8 +5,6 @@
    LLVM-C headers, as module_llvm.c: not for the C99 driver */
 #ifndef SNX_NX_MODULE_POOL_H
 #define SNX_NX_MODULE_POOL_H
-
-#include "common/cpu/recompiler/llvm/ir.h"
 #include <stddef.h>
 
 typedef struct {
@@ -30,9 +28,6 @@ typedef struct {
 
 /* compiles every unit; 0, or nonzero with the first failure's reason in error */
 int snx_unit_pool_run(const SnxUnitPool* pool, char* error, size_t error_size);
-
-/* the IR as dir/name.ll (SnxLlvmBuild.keep_ir) */
-int snx_module_save_ir(SnxIr* ir, const char* dir, const char* name);
 
 /* the file name in path, after its last '/' or '\\' (snx_link's module name) */
 const char* snx_module_base_name(const char* path);

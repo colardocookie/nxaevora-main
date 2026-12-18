@@ -11,14 +11,33 @@
 #include "nx/gpu/vk/imgui_glue.h" /* ImguiFrame; the pure test leaves it out */
 #endif
 #ifdef __cplusplus
+#include "nx/gpu/vk/menu_rows.h"
+/* The menu fields that a reset keeps or clears. open is 1 while the menu is open or closing, 0 when closed. */
+typedef struct {
+    int open;
+    int page;
+    menu::MenuSelection selection;
+    int selected_row;
+    int focus_page;
+    float scroll_target;
+    int scroll_animating;
+    int reduce_motion;
+} EngineMenuResetState;
+#endif
+#ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Which menu a run uses: none when the engine menu's windows did not start. */
-enum { ENGINE_MENU_ENGINE, ENGINE_MENU_NONE };
+/* Which menu a run uses: none when the engine menu's windows did not start. REBUILDING: no menu and no log. */
+enum { ENGINE_MENU_ENGINE, ENGINE_MENU_NONE, ENGINE_MENU_REBUILDING };
 
-/* The menu of a run from whether the ImGui windows run: the engine menu when they do, else none. Pure. */
-int engine_menu_choice(int running);
+/* The reset kinds: HARD closes the menu and goes to the first page; REBUILD keeps the open state, page, row
+   selection and reduce motion, and clears the selected row, focus and scroll. */
+enum { ENGINE_MENU_RESET_HARD, ENGINE_MENU_RESET_REBUILD };
+
+/* The menu of a run from the ImGui input state (imgui_input.h): the engine menu while RUNNING, no menu with no log
+   while REBUILDING, else none. Pure. */
+int engine_menu_choice(int state);
 
 /* One gamepad control to push to the ImGui queue. key is an ImGuiKey value. */
 enum { ENGINE_MENU_PAD_BUTTON, ENGINE_MENU_PAD_AXIS };
@@ -58,14 +77,19 @@ void engine_menu_close(void);
 int engine_menu_active(void);
 /* The GPU thread: the panel alpha of the last frame, for the offscreen composite. */
 float engine_menu_panel_alpha(void);
-/* The ImGui context is made again: the menu is closed. */
+/* The ImGui context is made again: the menu is closed (hard reset). */
 void engine_menu_reset(void);
+/* The ImGui context is made again after a swapchain rebuild: the menu keeps its open state, page, row selection and
+   reduce motion. */
+void engine_menu_reset_rebuild(void);
 /* The main thread: one SDL gamepad control into the ImGui queue while the menu is active. */
 void engine_menu_gamepad_button(int sdl_button, int down);
 void engine_menu_gamepad_axis(int sdl_axis, int value);
 
 #ifdef __cplusplus
 }
+/* Applies the reset's keep rule to state. Pure. */
+void engine_menu_reset_state(int kind, EngineMenuResetState* state);
 
 #if !defined(ENGINE_MENU_PURE_TEST)
 /* The GPU thread: draws the menu for the frame and returns whether the panel showed. */

@@ -7,10 +7,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "nx/gpu/vk/debug_stats.h"
 #include "nx/gpu/vk/scale.h"
 #include "nx/runtime/ini.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/backend.h"
+#include "nx/runtime/platform/log.h"
+#include "nx/runtime/platform/plat.h"
 
 /* ---- the runtime the view reads, replaced by what each case needs ---- */
 int g_opt_fps;
@@ -34,6 +37,13 @@ int backend_key_captured(char* name, size_t n) { return (void)name, (void)n, 0; 
 void backend_padmap_view(BackendPadMap* v) { (void)v; }
 void backend_padmap_request(int control, int bit) { (void)control, (void)bit; }
 
+/* debug_stats.c's runtime on the host: no thread starts, no line is logged, and one thread uses the lock */
+void logf_(int lvl, const char* fmt, ...) { (void)lvl, (void)fmt; }
+int plat_thread(PThreadFn fn, void* arg, size_t stack) { return (void)fn, (void)arg, (void)stack, -1; }
+void plat_sleep_ns(i64 ns) { (void)ns; }
+void pm_lock(PMutex* m) { (void)m; }
+void pm_unlock(PMutex* m) { (void)m; }
+
 /* ---- the tables ---- */
 static int g_showcase, g_fullscreen = 1, g_language, g_vsync = 1, g_aniso, g_resolution = 1;
 static float g_grade_saturation = 1.0f, g_grade_contrast = 1.0f, g_grade_brightness = 1.0f, g_grade_temperature;
@@ -51,7 +61,7 @@ static float g_volumetric_light_shaft_saturation = 1.0f;
 static int g_volumetric_light_shafts = 1;
 static float g_volumetric_light_shaft_strength = 1.0f;
 static char g_fps_text[16] = "game", g_heap_text[32] = "512", g_jit_text[2] = "2";
-static char g_renderdoc_text[80] = "";
+static char g_renderdoc_text[1024] = "";
 static int g_shadows = 1, g_scaling_filter, g_anti_aliasing;
 
 #define NO_SET NULL
@@ -527,6 +537,13 @@ int main(void) {
     check(!imgui_settings_text_word("fullscreen", 0, value, sizeof value, label, sizeof label) &&
               !imgui_settings_text_word("nothing", 0, value, sizeof value, label, sizeof label),
           "an int and an unknown key have no text words");
+    check(imgui_settings_text_word("stats_corner", 0, value, sizeof value, label, sizeof label) &&
+              !strcmp(value, "tl") && !strcmp(label, "Top left"),
+          "the first word of a hidden text key");
+    check(imgui_settings_text_word("stats_corner", 1, value, sizeof value, label, sizeof label) &&
+              !strcmp(value, "tr") && !strcmp(label, "Top right") &&
+              !imgui_settings_text_word("stats_corner", 2, value, sizeof value, label, sizeof label),
+          "the last word of a hidden text key and the end");
     g_saved_key = "jit_opt";
     g_saved_value = "3";
     check(row_of("Performance", "jit_opt", &r) && !strcmp(r.text, "3") && (r.flags & IMGUI_SETTING_RESTART),
@@ -552,6 +569,32 @@ int main(void) {
         check(!imgui_settings_text("log", full, sizeof full) && full[0] == 0, "an int key has no text");
         strcpy(full, "x");
         check(!imgui_settings_text("nothing", full, sizeof full) && full[0] == 0, "an unknown key has no text");
+    }
+
+    /* the text limit follows the field: 200 and 1023 bytes are saved and shown in full */
+    {
+        char two_hundred[201], longest[1024], full[1024];
+        memset(two_hundred, 'a', 200);
+        two_hundred[200] = 0;
+        snprintf(g_renderdoc_text, sizeof g_renderdoc_text, "%s", two_hundred);
+        check(row_of("Debug", "renderdoc", &r) && !strcmp(r.text, two_hundred), "the row shows 200 bytes");
+        check(imgui_settings_text("renderdoc", full, sizeof full) && !strcmp(full, two_hundred),
+              "the text gives 200 bytes");
+        g_saved_key = "renderdoc";
+        g_saved_value = two_hundred;
+        strcpy(g_renderdoc_text, "short");
+        check(row_of("Debug", "renderdoc", &r) && (r.flags & IMGUI_SETTING_RESTART) && !strcmp(r.text, two_hundred),
+              "the saved 200 bytes show in the row");
+        check(imgui_settings_text("renderdoc", full, sizeof full) && !strcmp(full, two_hundred),
+              "the saved 200 bytes are kept in full");
+        memset(longest, 'b', 1023);
+        longest[1023] = 0;
+        g_saved_value = longest;
+        check(row_of("Debug", "renderdoc", &r) && (r.flags & IMGUI_SETTING_RESTART) && !strcmp(r.text, longest),
+              "the row shows 1023 bytes");
+        check(imgui_settings_text("renderdoc", full, sizeof full) && !strcmp(full, longest),
+              "the text keeps 1023 bytes in full");
+        g_saved_key = NULL;
     }
 
     /* a text that holds a whole number of megabytes is a number */
@@ -596,6 +639,16 @@ int main(void) {
               "a buffer that is too small cuts the text and ends it");
         check(!imgui_settings_default_text("fullscreen", NULL, 16), "a NULL out gives 0");
         check(!imgui_settings_default_text("fullscreen", def, 0), "a zero size out gives 0");
+    }
+
+    /* the hardware demand: a device id sets it, NULL clears it as imgui_ui_reset does */
+    {
+        static const uint8_t gpu_uuid[16] = {1};
+        check(debug_stats_hardware_demanded() == 0, "the hardware demand starts off");
+        debug_stats_hardware_demand(gpu_uuid);
+        check(debug_stats_hardware_demanded() == 1, "a non-NULL id sets the hardware demand");
+        debug_stats_hardware_demand(NULL);
+        check(debug_stats_hardware_demanded() == 0, "NULL clears the hardware demand");
     }
 
     puts("imgui_settings: ok");

@@ -467,7 +467,7 @@ void keyboard_map_set(const IniOpt* o, const char* v) {
 /* ---- what the engine menu's settings pages change (backend.h). The menu runs on the renderer's thread. A change
    waits here under ui_lock, and the main thread applies it in video_poll, where the input code that reads the settings
    runs ---- */
-enum { CHANGES_MAX = 16, CHANGE_KEY_MAX = 64, CHANGE_VALUE_MAX = 64 };
+enum { CHANGES_MAX = 16, CHANGE_KEY_MAX = 64, CHANGE_VALUE_MAX = 1024 }; /* the engine menu's text field limit */
 typedef struct {
     char key[CHANGE_KEY_MAX];
     char value[CHANGE_VALUE_MAX];
@@ -1138,15 +1138,16 @@ static u64 finger_id(const SDL_TouchFingerEvent* f) {
 }
 static u64 g_menu_pointer_finger; /* the finger that drives the engine menu's pointer, 0 when none */
 /* The menu of this run: the engine menu while the Dear ImGui windows run, else none. */
-static int engine_choice(void) { return engine_menu_choice(imgui_input_running()); }
+static int engine_choice(void) { return engine_menu_choice(imgui_input_state()); }
 /* One line, once per run: an opener found no menu because the engine menu's windows did not start. */
 static void menu_unavailable(void) {
     LOG_LIMIT(1, "engine menu: not available, the ImGui windows did not start\n");
 }
 /* Opens or closes the engine menu, with the releases that a menu takes. */
 static void game_menu_toggle(void) {
-    if (engine_choice() != ENGINE_MENU_ENGINE) {
-        menu_unavailable();
+    int choice = engine_choice();
+    if (choice != ENGINE_MENU_ENGINE) {
+        if (choice == ENGINE_MENU_NONE) menu_unavailable();
         return;
     }
     int was = engine_menu_active();
@@ -1185,6 +1186,27 @@ static void menu_pointer_event(const SDL_Event* e) {
         imgui_input_push(&btn);
     }
 }
+/* The input events that an open menu takes: keys, text, mouse, touch and gamepad buttons and axes. Pure. */
+static int menu_input_event(const SDL_Event* e) {
+    switch (e->type) {
+        case SDL_EVENT_KEY_DOWN:
+        case SDL_EVENT_KEY_UP:
+        case SDL_EVENT_TEXT_INPUT:
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+        case SDL_EVENT_MOUSE_MOTION:
+        case SDL_EVENT_MOUSE_WHEEL:
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+        case SDL_EVENT_FINGER_DOWN:
+        case SDL_EVENT_FINGER_MOTION:
+        case SDL_EVENT_FINGER_UP:
+        case SDL_EVENT_FINGER_CANCELED:
+            return 1;
+        default: return 0;
+    }
+}
 static int menu_event(const SDL_Event* e) {
     int choice = engine_choice();
     int mode = input_mode_current();
@@ -1204,7 +1226,8 @@ static int menu_event(const SDL_Event* e) {
                 game_menu_toggle();
             return 1;
         }
-        menu_unavailable();
+        if (choice == ENGINE_MENU_REBUILDING && engine_menu_active()) return 1;
+        if (choice == ENGINE_MENU_NONE) menu_unavailable();
         return 0;
     }
     if (vpad_editing() && e->type == SDL_EVENT_KEY_DOWN && e->key.key == SDLK_ESCAPE) {
@@ -1237,9 +1260,9 @@ static int menu_event(const SDL_Event* e) {
             e->type == SDL_EVENT_MOUSE_MOTION || e->type == SDL_EVENT_MOUSE_WHEEL)
             return 1;
     }
-    if (choice == ENGINE_MENU_ENGINE) {
-        /* the engine menu is the only user of the input while it shows; the ImGui queue already has the keys and mouse */
-        if (!engine_menu_active()) return 0;
+    if ((choice == ENGINE_MENU_ENGINE || choice == ENGINE_MENU_REBUILDING) && engine_menu_active()) {
+        /* the engine menu is the only user of the input while it shows; the ImGui queue already has the keys and mouse,
+           and it keeps them across a rebuild for the new ImGui context */
         /* the button's and the stick's ends always pass, so a press before a mode change cannot stay down */
         if (input_mode_accept(mode, INPUT_CLASS_GAMEPAD) || e->type == SDL_EVENT_GAMEPAD_BUTTON_UP ||
             (e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION && e->gaxis.value == 0)) {
@@ -1248,24 +1271,9 @@ static int menu_event(const SDL_Event* e) {
             else if (e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION)
                 engine_menu_gamepad_axis(e->gaxis.axis, (int)e->gaxis.value);
         }
-        switch (e->type) {
-            case SDL_EVENT_KEY_DOWN:
-            case SDL_EVENT_KEY_UP:
-            case SDL_EVENT_TEXT_INPUT:
-            case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            case SDL_EVENT_MOUSE_BUTTON_UP:
-            case SDL_EVENT_MOUSE_MOTION:
-            case SDL_EVENT_MOUSE_WHEEL:
-            case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-            case SDL_EVENT_GAMEPAD_BUTTON_UP:
-            case SDL_EVENT_GAMEPAD_AXIS_MOTION:
-            case SDL_EVENT_FINGER_DOWN:
-            case SDL_EVENT_FINGER_MOTION:
-            case SDL_EVENT_FINGER_UP:
-            case SDL_EVENT_FINGER_CANCELED:
-                menu_pointer_event(e);
-                return 1;
-            default: break;
+        if (menu_input_event(e)) {
+            menu_pointer_event(e);
+            return 1;
         }
         return 0;
     }

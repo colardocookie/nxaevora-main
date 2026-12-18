@@ -25,6 +25,7 @@
 #include "nx/gpu/vk/engine_menu_debug.h"
 #include "nx/gpu/vk/engine_menu_game.h"
 #include "nx/gpu/vk/engine_menu_input.h"
+#include "nx/gpu/vk/imgui_input.h"
 #include "nx/gpu/vk/menu_rows.h"
 
 namespace {
@@ -37,8 +38,49 @@ void Check(bool ok, const char* what) {
     std::exit(1);
 }
 
-void CheckChoice(int running, int expected, const char* what) {
-    Check(engine_menu_choice(running) == expected, what);
+void CheckChoice(int state, int expected, const char* what) {
+    Check(engine_menu_choice(state) == expected, what);
+}
+
+void CheckResetState() {
+    EngineMenuResetState state{};
+    state.open = 1;
+    state.page = 3;
+    state.selection.id = 11;
+    state.selection.order = {11, 22};
+    state.selected_row = 4;
+    state.focus_page = 3;
+    state.scroll_target = 120.0f;
+    state.scroll_animating = 1;
+    state.reduce_motion = 1;
+    engine_menu_reset_state(ENGINE_MENU_RESET_REBUILD, &state);
+    Check(state.open == 1, "the rebuild reset keeps the open state");
+    Check(state.page == 3, "the rebuild reset keeps the page");
+    Check(state.selection.id == 11 && state.selection.order.size() == 2 &&
+              state.selection.order[0] == 11 && state.selection.order[1] == 22,
+          "the rebuild reset keeps the row selection id and order");
+    Check(state.reduce_motion == 1, "the rebuild reset keeps the reduce motion flag");
+    Check(state.selected_row == -1, "the rebuild reset clears the selected row");
+    Check(state.focus_page == -1, "the rebuild reset clears the focus");
+    Check(state.scroll_target == 0.0f && state.scroll_animating == 0, "the rebuild reset clears the scroll");
+
+    state.open = 0;
+    engine_menu_reset_state(ENGINE_MENU_RESET_REBUILD, &state);
+    Check(state.open == 0, "the rebuild reset keeps a closed menu closed");
+
+    state.selected_row = 2;
+    state.focus_page = 5;
+    state.scroll_target = 80.0f;
+    state.scroll_animating = 1;
+    engine_menu_reset_state(ENGINE_MENU_RESET_HARD, &state);
+    Check(state.open == 0, "the hard reset closes the menu");
+    Check(state.page == 0, "the hard reset goes to the first page");
+    Check(state.selection.id == 0 && state.selection.order.empty(), "the hard reset clears the row selection");
+    Check(state.reduce_motion == 1, "the hard reset keeps the reduce motion flag");
+    Check(state.selected_row == -1 && state.focus_page == -1 && state.scroll_target == 0.0f &&
+              state.scroll_animating == 0,
+          "the hard reset clears the selected row, focus and scroll");
+    engine_menu_reset_state(ENGINE_MENU_RESET_HARD, nullptr);
 }
 
 void CheckPointer(EngineMenuPointer p, int action, float x, float y, const char* what) {
@@ -222,6 +264,16 @@ const char* const kDebugKeys[] = {
 constexpr int kDebugKeyCount = static_cast<int>(sizeof kDebugKeys / sizeof kDebugKeys[0]);
 constexpr int kOverlayKeyCount = 4;
 
+// Checks the keys of one card against the literal list in the page's order.
+template <size_t N>
+void CheckCardKeys(int card, const char* const (&keys)[N], const char* what) {
+    int count = -1;
+    const EngineMenuDebugEntry* entries = EngineMenuDebugCardEntries(card, &count);
+    Check(entries != nullptr && count == static_cast<int>(N), what);
+    for (int i = 0; i < count; ++i)
+        Check(std::strcmp(entries[i].key, keys[i]) == 0, what);
+}
+
 void CheckDebugPage() {
     int count = 0;
     const EngineMenuDebugEntry* entries = EngineMenuDebugEntries(&count);
@@ -260,14 +312,30 @@ void CheckDebugPage() {
     const EngineMenuDebugEntry* log_entry = EngineMenuDebugEntryOfKey("log");
     Check(log_entry != nullptr && !log_entry->build_optional, "log is not a key a build leaves out");
 
-    // The 4 overlay keys are in the Overlays card in the page's order.
-    static const char* const overlay_keys[kOverlayKeyCount] = {"stats", "stats_corner", "showcase",
-                                                               "showcase_corner"};
-    int overlay_count = 0;
-    const EngineMenuDebugEntry* overlays = EngineMenuDebugCardEntries(ENGINE_MENU_DEBUG_OVERLAYS, &overlay_count);
-    Check(overlays != nullptr && overlay_count == kOverlayKeyCount, "4 keys in the Overlays card");
-    for (int i = 0; i < overlay_count; ++i) Check(std::strcmp(overlays[i].key, overlay_keys[i]) == 0,
-                                                  "the Overlays keys in the page's order");
+    // Each card's keys in the page's order, written as literals from the page's
+    // table; the read-only cards have no settings row.
+    static const char* const overlay_keys[] = {"stats", "stats_corner", "showcase", "showcase_corner"};
+    static const char* const logs_keys[] = {"log", "log_max", "auto_stub_ipc"};
+    static const char* const textures_keys[] = {"native_astc", "native_bc", "native_etc2"};
+    static const char* const recompiler_keys[] = {"slp_vectorizer", "fpsr_flags", "volatile_memory", "gdb_jit",
+                                                  "alias_pool"};
+    static const char* const vulkan_keys[] = {"diag", "vk_validation", "vk_gpu_profile", "vk_buffer_stats",
+                                               "vk_record", "compute", "vk_max_allocation_mb", "vk_budget_mb"};
+    static const char* const nvn_keys[] = {"nvn_trace", "nvn_legacy", "nvn_drawrec", "nvn_measure",
+                                           "nvn_native_missing", "nvn_selftest", "nvn_selftest_mutate",
+                                           "nvn_exectest", "shader_corpus", "gpu_trace_target"};
+    static const char* const macros_keys[] = {"mme_hle", "mme_jit", "mme_verify"};
+    static const char* const profilers_keys[] = {"profile", "renderdoc", "renderdoc_frames", "tracy_profiler",
+                                                  "tracy_sampling", "tracy_port", "tracy_capture_tool",
+                                                  "tracy_open_trace"};
+    CheckCardKeys(ENGINE_MENU_DEBUG_OVERLAYS, overlay_keys, "the Overlays keys in the page's order");
+    CheckCardKeys(ENGINE_MENU_DEBUG_LOGS, logs_keys, "the Logs and IPC keys in the page's order");
+    CheckCardKeys(ENGINE_MENU_DEBUG_TEXTURES, textures_keys, "the Textures keys in the page's order");
+    CheckCardKeys(ENGINE_MENU_DEBUG_RECOMPILER, recompiler_keys, "the Recompiler and memory keys in the page's order");
+    CheckCardKeys(ENGINE_MENU_DEBUG_VULKAN, vulkan_keys, "the Vulkan keys in the page's order");
+    CheckCardKeys(ENGINE_MENU_DEBUG_NVN, nvn_keys, "the NVN diagnostics keys in the page's order");
+    CheckCardKeys(ENGINE_MENU_DEBUG_MACROS, macros_keys, "the Macros keys in the page's order");
+    CheckCardKeys(ENGINE_MENU_DEBUG_PROFILERS, profilers_keys, "the Profilers and captures keys in the page's order");
 
     // The read-only cards have no settings row.
     for (int card = ENGINE_MENU_DEBUG_HARDWARE; card <= ENGINE_MENU_DEBUG_DISPLAY; ++card) {
@@ -701,8 +769,12 @@ void CheckAboutNotices() {
 } // namespace
 
 int main() {
-    CheckChoice(1, ENGINE_MENU_ENGINE, "the windows running use the engine menu");
-    CheckChoice(0, ENGINE_MENU_NONE, "the windows not running have no menu");
+    CheckChoice(IMGUI_INPUT_NOT_STARTED, ENGINE_MENU_NONE, "the windows not started have no menu");
+    CheckChoice(IMGUI_INPUT_RUNNING, ENGINE_MENU_ENGINE, "the windows running use the engine menu");
+    CheckChoice(IMGUI_INPUT_REBUILDING, ENGINE_MENU_REBUILDING, "the windows rebuilding have no menu and no log");
+    CheckChoice(IMGUI_INPUT_FAILED, ENGINE_MENU_NONE, "the windows failed have no menu");
+    CheckChoice(99, ENGINE_MENU_NONE, "an unknown state has no menu");
+    CheckResetState();
 
     {
         uint64_t first = 0;

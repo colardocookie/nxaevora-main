@@ -49,10 +49,15 @@ typedef struct {
     int ime_x, ime_y, ime_h;
 } ImguiWants;
 void imgui_input_publish(const ImguiWants* w);
-/* the frame runs (the backend is up and the setting is on), set by the frame's owner. The main thread asks whether the
-   game's last picture must be shown again for the windows: they have something drawn, or an event waits for the next
-   frame. This does not depend on a recent frame, so it also starts the windows again after a stall */
-void imgui_input_running_set(int running);
+/* The life of the ImGui windows: the GPU thread sets it under vk_lock, the main thread reads it. The menu is shown
+   only while RUNNING; during REBUILDING an opener does nothing and writes no log. */
+enum { IMGUI_INPUT_NOT_STARTED, IMGUI_INPUT_RUNNING, IMGUI_INPUT_REBUILDING, IMGUI_INPUT_FAILED };
+
+/* The GPU thread sets the life state of the windows under vk_lock; the main thread reads it. The main thread asks
+   whether the game's last picture must be shown again for the windows: they have something drawn, or an event waits
+   for the next frame. This does not depend on a recent frame, so it also starts the windows again after a stall */
+void imgui_input_state_set(int state);
+int imgui_input_state(void);
 int imgui_input_refresh_wanted(void);
 /* the windows own what the player needs (the keyboard's box, the menu): the backend is up, the setting is on, and it
    has not failed. A part that would otherwise draw it leaves it to them while this is 1. It follows the backend's
