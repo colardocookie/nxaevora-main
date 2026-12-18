@@ -10,16 +10,19 @@
 
 #include "nx/gpu/vk/ao.h"
 #include "nx/gpu/vk/ao_math.h"
+#include "nx/gpu/vk/bls.h"
 #include "nx/gpu/vk/ao_spv.h"
 #include "nx/gpu/vk/post_spv.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
 
 #define AO_GROUP 16 /* threads of each compute pass, one texel a thread */
-#define AO_PIPELINE_COUNT 6 /* the pipelines ao_pipelines makes: prefilter, main, denoise, blur, apply and apply mask */
+#define AO_PIPELINE_COUNT 6 /* the pipelines of one set: prefilter, main, denoise, blur, apply and apply mask */
 #define AO_LAYOUT_COUNT 5   /* the set and pipeline layouts: prefilter, main, denoise, blur and apply (both applies) */
 #define AO_DEPTH_FORMAT VK_FORMAT_R32_SFLOAT
 #define AO_AO_FORMAT VK_FORMAT_R8_UNORM
+#define AO_RESOLVED_FORMAT VK_FORMAT_R8_UNORM /* the resolved AO the BLS lit programs sample */
+#define AO_WHITE_SIZE 1u                       /* the 1 x 1 white image of a frame the AO does not own */
 #define AO_LOG_EVERY 600u
 #define AO_ORDER_LOG_DRAWS 32u   /* the draws kept for the lit-order log */
 #define AO_ORDER_LOG_EVERY 1800u /* presents between two lit-order logs */
@@ -38,11 +41,15 @@ enum {
     AO_SKIP_COUNT
 };
 
+/* The AO run's two paths: the apply into the scene colour, or the resolve into the host image before the lit draw. */
+enum { AO_RUN_APPLY, AO_RUN_PRELIT };
+
 typedef struct {
     VkImage img;
     VmaAllocation mem;
     VkFormat fmt;
     u32 w, h, levels;
+    VkImageUsageFlags usage;
     VkImageLayout layout;
     VkImageView chain;              /* every level, for sampling */
     VkImageView mips[AO_DEPTH_MIPS]; /* one level each, for storage */
@@ -92,7 +99,16 @@ static struct {
     int active;      /* images exist for the settings of the last frame */
     int support;     /* -1 not asked, 0 not supported, 1 supported */
     u32 frame;       /* the frame of the hook state (0 before the first draw) */
-    u32 ran_frame;   /* the frame the passes were recorded in */
+    u32 ran_frame;    /* the frame the passes were recorded in */
+    int prelit_tested; /* the frame's pre-lit ownership test ran */
+    u32 owned_frame;  /* the frame the pre-lit AO owns, 0 none */
+    int lit_writes;      /* the draws that write the lit colour at the G-buffer depth from the lit draw on */
+    int bls_lit_writes;  /* the BLS host lit draws among them */
+    u64 prelit_reason[AO_PRELIT_REASON_COUNT]; /* the reason of each frame's one pre-lit ownership test */
+    u64 prelit_failed;   /* the pre-lit runs that returned 0 */
+    u64 owned;           /* the frames the pre-lit AO owned */
+    u64 mixed;           /* the owned frames with a mix of BLS and other lit writes */
+    int mixed_said;      /* the one mixed-frame line of the session */
     int fired_said;
     AoLitDraw order[AO_ORDER_LOG_DRAWS]; /* the frame's draws on the lit colour, from its lit draw to the present */
     u32 order_count;          /* the draws kept in order */
@@ -110,10 +126,11 @@ static struct {
     u64 skip[AO_SKIP_COUNT];
     u64 skip_said[AO_SKIP_COUNT];
     u64 frames;
-    AoImage depth_mips, ao, edges, denoised;
+    AoImage depth_mips, ao, edges, denoised, resolved, white;
+    VkSampler white_sampler; /* the sampler of the 1 x 1 white image, made on first use and freed at vk_ao_free */
     VkDescriptorSetLayout dsl_prefilter, dsl_main, dsl_denoise, dsl_blur, dsl_apply;
     VkPipelineLayout pl_prefilter, pl_main, pl_denoise, pl_blur, pl_apply;
-    VkPipeline prefilter, main_pass, denoise, blur, apply, apply_mask;
+    VkPipeline prefilter, main_pass, denoise, blur, apply, apply_mask, resolve;
     VkFormat apply_format;
     VkSampler point;
     AoFog fog;
@@ -165,11 +182,16 @@ typedef struct {
 } AoApplyFog;
 _Static_assert(sizeof(AoApplyFog) == 144, "the apply fog uniform is 144 bytes");
 
-int vk_ao_on(void) {
-    const int mode = __atomic_load_n(&g_settings.ambient_occlusion, __ATOMIC_RELAXED);
+/* The live AO strength, read the way ao_run and vk_ao_on read it. */
+static float ao_strength_live(void) {
     float strength;
     __atomic_load((const float*)&g_settings.ao_strength, &strength, __ATOMIC_RELAXED);
-    return ao_active(mode, strength);
+    return strength;
+}
+
+int vk_ao_on(void) {
+    const int mode = __atomic_load_n(&g_settings.ambient_occlusion, __ATOMIC_RELAXED);
+    return ao_active(mode, ao_strength_live());
 }
 
 /* One line for a cause, the first time, and its count. The text is the cause's own, without a path or a log excerpt. */
@@ -239,8 +261,11 @@ static void ao_image_drop(AoImage* image) {
     *image = (AoImage){0};
 }
 
-static int ao_image_ensure(AoImage* image, VkFormat fmt, u32 w, u32 h, u32 levels, const char* what) {
-    if (image->img && image->fmt == fmt && image->w == w && image->h == h && image->levels == levels) return 1;
+static int ao_image_ensure_usage(AoImage* image, VkFormat fmt, u32 w, u32 h, u32 levels, VkImageUsageFlags usage,
+                                 const char* what) {
+    if (image->img && image->fmt == fmt && image->w == w && image->h == h && image->levels == levels &&
+        image->usage == usage)
+        return 1;
     ao_image_drop(image);
     VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                             .imageType = VK_IMAGE_TYPE_2D,
@@ -250,7 +275,7 @@ static int ao_image_ensure(AoImage* image, VkFormat fmt, u32 w, u32 h, u32 level
                             .arrayLayers = 1,
                             .samples = VK_SAMPLE_COUNT_1_BIT,
                             .tiling = VK_IMAGE_TILING_OPTIMAL,
-                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            .usage = usage,
                             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     if (!vk_image_create(&ii, &image->img, &image->mem)) {
@@ -261,6 +286,7 @@ static int ao_image_ensure(AoImage* image, VkFormat fmt, u32 w, u32 h, u32 level
     image->w = w;
     image->h = h;
     image->levels = levels;
+    image->usage = usage;
     image->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageViewCreateInfo chain = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                                    .image = image->img,
@@ -282,9 +308,15 @@ static int ao_image_ensure(AoImage* image, VkFormat fmt, u32 w, u32 h, u32 level
     return 1;
 }
 
+/* An image of the AO's own: storage and sampled, as the compute passes and the apply use it. */
+static int ao_image_ensure(AoImage* image, VkFormat fmt, u32 w, u32 h, u32 levels, const char* what) {
+    return ao_image_ensure_usage(image, fmt, w, h, levels, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                 what);
+}
+
 static void ao_images_drop(void) {
-    AoImage* images[4] = {&g_ao.depth_mips, &g_ao.ao, &g_ao.edges, &g_ao.denoised};
-    for (int i = 0; i < 4; ++i) ao_image_drop(images[i]);
+    AoImage* images[6] = {&g_ao.depth_mips, &g_ao.ao, &g_ao.edges, &g_ao.denoised, &g_ao.resolved, &g_ao.white};
+    for (int i = 0; i < 6; ++i) ao_image_drop(images[i]);
     g_ao.active = 0;
 }
 
@@ -441,10 +473,10 @@ static VkPipeline ao_compute_make(VkPipelineLayout pl, const u32* spv, u64 size)
     return pipe;
 }
 
-/* The apply's fragment pass into the scene colour: the blend multiplies the target by the fragment's value, so the
-   pass is not a reader of it (source factor ZERO, destination factor SRC_COLOR). The alpha is kept. A mask writes the
-   value in place, with no blend and into R, G and B only, so that the scene alpha is kept too. */
-static VkPipeline ao_apply_make(VkPipelineLayout pl, VkFormat fmt, int mask) {
+/* A full-screen fragment pass over a target: the apply blends the target with the fragment's value (source factor
+   ZERO, destination factor SRC_COLOR) and keeps the alpha; the mask and the resolve write in place with no blend. */
+static VkPipeline ao_frag_make(VkPipelineLayout pl, VkFormat fmt, VkBool32 blend, VkColorComponentFlags write_mask,
+                               const u32* fspv, u64 fspv_size) {
     VkPipelineShaderStageCreateInfo st[2] = {{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                               .stage = VK_SHADER_STAGE_VERTEX_BIT,
                                               .pName = "main"},
@@ -462,14 +494,14 @@ static VkPipeline ao_apply_make(VkPipelineLayout pl, VkFormat fmt, int mask) {
                                                  .lineWidth = 1};
     VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                                                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
-    VkPipelineColorBlendAttachmentState ba = {.blendEnable = mask ? VK_FALSE : VK_TRUE,
+    VkPipelineColorBlendAttachmentState ba = {.blendEnable = blend,
                                               .srcColorBlendFactor = VK_BLEND_FACTOR_ZERO,
                                               .dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR,
                                               .colorBlendOp = VK_BLEND_OP_ADD,
                                               .srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
                                               .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
                                               .alphaBlendOp = VK_BLEND_OP_ADD,
-                                              .colorWriteMask = mask ? 0x7 : 0xF};
+                                              .colorWriteMask = write_mask};
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                               .attachmentCount = 1,
                                               .pAttachments = &ba};
@@ -492,7 +524,7 @@ static VkPipeline ao_apply_make(VkPipelineLayout pl, VkFormat fmt, int mask) {
                                        .pDynamicState = &ds,
                                        .layout = pl};
     VkShaderModule vs = vk_module_spv(post_vs_spv, (size_t)(post_vs_spv_size / 4));
-    VkShaderModule fs = vk_module_spv(ao_apply_spv, (size_t)(ao_apply_spv_size / 4));
+    VkShaderModule fs = vk_module_spv(fspv, (size_t)(fspv_size / 4));
     st[0].module = vs;
     st[1].module = fs;
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -570,7 +602,9 @@ static void ao_objects_drop(void) {
     ao_pipeline_retire(g_ao.blur);
     ao_pipeline_retire(g_ao.apply);
     ao_pipeline_retire(g_ao.apply_mask);
+    ao_pipeline_retire(g_ao.resolve);
     g_ao.prefilter = g_ao.main_pass = g_ao.denoise = g_ao.blur = g_ao.apply = g_ao.apply_mask = VK_NULL_HANDLE;
+    g_ao.resolve = VK_NULL_HANDLE;
     g_ao.apply_format = VK_FORMAT_UNDEFINED;
     *hold = (AoHold){.sampler = g_ao.point,
                      .dsl = {g_ao.dsl_prefilter, g_ao.dsl_main, g_ao.dsl_denoise, g_ao.dsl_blur, g_ao.dsl_apply},
@@ -635,11 +669,17 @@ static int ao_pipelines(VkFormat scene_format) {
         made.pipe[0] = ao_compute_make(made.pl[0], xegtao_prefilter_spv, xegtao_prefilter_spv_size);
         made.pipe[1] = ao_compute_make(made.pl[1], xegtao_main_spv, xegtao_main_spv_size);
         made.pipe[2] = ao_compute_make(made.pl[2], xegtao_denoise_spv, xegtao_denoise_spv_size);
-        made.pipe[3] = ao_apply_make(made.pl[3], scene_format, 0);
-        made.pipe[4] = ao_apply_make(made.pl[3], scene_format, 1);
+        made.pipe[3] = ao_frag_make(made.pl[3], scene_format, VK_TRUE, 0xF, ao_apply_spv, ao_apply_spv_size);
+        made.pipe[4] = ao_frag_make(made.pl[3], scene_format, VK_FALSE, 0x7, ao_apply_spv, ao_apply_spv_size);
         made.pipe[5] = ao_compute_make(made.pl[4], ao_blur_spv, ao_blur_spv_size);
         if (!made.pipe[0] || !made.pipe[1] || !made.pipe[2] || !made.pipe[3] || !made.pipe[4] ||
             !made.pipe[5]) {
+            ao_pipe_set_drop(&made);
+            return 0;
+        }
+        VkPipeline resolve = ao_frag_make(made.pl[3], AO_RESOLVED_FORMAT, VK_FALSE, VK_COLOR_COMPONENT_R_BIT,
+                                          ao_resolve_spv, ao_resolve_spv_size);
+        if (!resolve) {
             ao_pipe_set_drop(&made);
             return 0;
         }
@@ -659,11 +699,13 @@ static int ao_pipelines(VkFormat scene_format) {
         g_ao.blur = made.pipe[5];
         g_ao.apply = made.pipe[3];
         g_ao.apply_mask = made.pipe[4];
+        g_ao.resolve = resolve;
         g_ao.apply_format = scene_format;
     }
     if (g_ao.apply_format != scene_format) {
-        VkPipeline apply = ao_apply_make(g_ao.pl_apply, scene_format, 0);
-        VkPipeline mask = ao_apply_make(g_ao.pl_apply, scene_format, 1);
+        VkPipeline apply = ao_frag_make(g_ao.pl_apply, scene_format, VK_TRUE, 0xF, ao_apply_spv, ao_apply_spv_size);
+        VkPipeline mask =
+            ao_frag_make(g_ao.pl_apply, scene_format, VK_FALSE, 0x7, ao_apply_spv, ao_apply_spv_size);
         if (!apply || !mask) {
             if (apply) vkDestroyPipeline(g_vk.dev, apply, NULL);
             if (mask) vkDestroyPipeline(g_vk.dev, mask, NULL);
@@ -749,6 +791,57 @@ static void ao_use_sampled(VkCommandBuffer cb, AoImage* image, VkPipelineStageFl
     image->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 }
 
+/* The resolve's target: the host image as a colour attachment. */
+static void ao_use_color_attachment(VkCommandBuffer cb, AoImage* image) {
+    if (image->layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) return;
+    vk_barrier(cb, image->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               image->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_MEMORY_WRITE_BIT, image->layout,
+               VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    image->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+}
+
+/* The 1 x 1 white image a BLS lit draw samples when the AO does not own the frame: made once, then sampled as it is.
+   Its sampler lives for the process, so that the image and its clear are made once. The clear ends any open render
+   pass first, as vk_surf_use does, so that it is recorded outside a pass. */
+static int ao_white_ensure(VkCommandBuffer cb) {
+    if (!g_ao.white_sampler) {
+        VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                                   .magFilter = VK_FILTER_NEAREST,
+                                   .minFilter = VK_FILTER_NEAREST,
+                                   .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                   .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                   .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                   .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                   .minLod = 0.0f,
+                                   .maxLod = 0.0f};
+        if (!VK_OK(vkCreateSampler(g_vk.dev, &sci, NULL, &g_ao.white_sampler))) {
+            g_ao.white_sampler = VK_NULL_HANDLE;
+            return 0;
+        }
+    }
+    if (g_ao.white.img && g_ao.white.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return 1;
+    if (!ao_image_ensure_usage(&g_ao.white, AO_RESOLVED_FORMAT, AO_WHITE_SIZE, AO_WHITE_SIZE, 1,
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "white"))
+        return 0;
+    /* The set's build is before the draw's own pass begins (render.c:3754, 3793 and 4118), but an earlier draw's pass
+       can still be open, so it ends here before the barrier and the clear like vk_surf_use (surface.c:185). */
+    vk_render_end();
+    vk_barrier(cb, g_ao.white.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
+               VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    g_ao.white.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const VkClearColorValue one = {.float32 = {1.0f, 1.0f, 1.0f, 1.0f}};
+    const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    rec_CmdClearColorImage(cb, g_ao.white.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &one, 1, &range);
+    vk_barrier(cb, g_ao.white.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+               VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    g_ao.white.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    return 1;
+}
+
 static void ao_dispatch(VkCommandBuffer cb, VkPipeline pipe, VkPipelineLayout pl, VkDescriptorSet set, const void* push,
                         u32 push_size, int w, int h) {
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
@@ -758,7 +851,8 @@ static void ao_dispatch(VkCommandBuffer cb, VkPipeline pipe, VkPipelineLayout pl
 }
 
 /* The passes, in the design's order, then the apply into the scene colour. The caller ended the game's pass. */
-static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoConstants* consts, const AoQuality* q) {
+static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoConstants* consts, const AoQuality* q,
+                     int mode) {
     Surf* scene = (Surf*)probe->scene;
     Surf* depth = (Surf*)probe->depth;
     const int debug_mask = ao_debug_mask(__atomic_load_n(&g_settings.ao_debug_view, __ATOMIC_RELAXED));
@@ -861,6 +955,73 @@ static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoC
         const AoBlurPush bp = {.direction = dir};
         ao_dispatch(cb, g_ao.blur, g_ao.pl_blur, set, &bp, sizeof bp, aw, ah);
     }
+    const VkDescriptorType apply_types[4] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
+    const VkImageView apply_views[3] = {g_ao.denoised.mips[0], depth_view, g_ao.depth_mips.mips[0]};
+    if (mode == AO_RUN_PRELIT) {
+        /* 5. the resolve into the host image at the scene's size: no blend, the area at its origin, 1 outside it */
+        ao_use_sampled(cb, &g_ao.denoised, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+        vk_barrier(cb, g_ao.depth_mips.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                   VK_ACCESS_2_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        ao_use_color_attachment(cb, &g_ao.resolved);
+        const int area_w = probe->use_area ? probe->area_w : (int)scene->sw;
+        const int area_h = probe->use_area ? probe->area_h : (int)scene->sh;
+        AoApplyPush rp = {0};
+        rp.depth[0] = consts->DepthUnpackConsts[0];
+        rp.depth[1] = consts->DepthUnpackConsts[1];
+        rp.depth[2] = consts->FinalValuePower;
+        rp.depth[3] = (float)half;
+        rp.size[0] = (float)aw;
+        rp.size[1] = (float)ah;
+        rp.size[2] = (float)scene->sw;
+        rp.size[3] = (float)scene->sh;
+        rp.viewport[0] = (float)origin_x;
+        rp.viewport[1] = (float)origin_y;
+        rp.area[0] = (float)origin_x;
+        rp.area[1] = (float)origin_y;
+        rp.area[2] = (float)area_w;
+        rp.area[3] = (float)area_h;
+        set = ao_set_make(g_ao.dsl_apply);
+        if (!set) return 0;
+        ao_set_write(set, apply_types, apply_views, 3);
+        VkBuffer rfog_buf;
+        u64 rfog_off;
+        u8* rfog_bytes = vk_stage(sizeof(AoApplyFog), vk_stage_align(), &rfog_buf, &rfog_off);
+        if (!rfog_bytes) {
+            ao_skip(AO_SKIP_SETUP, "the fog uniform buffer could not be staged");
+            return 0;
+        }
+        ao_fog_fill(probe, (AoApplyFog*)rfog_bytes);
+        vk_set_write_ubo(set, 3, rfog_buf, rfog_off, sizeof(AoApplyFog));
+        VkRenderingAttachmentInfo rat = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                         .imageView = g_ao.resolved.mips[0],
+                                         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                         .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                         .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+        VkRect2D rsc = {{0, 0}, {scene->sw, scene->sh}};
+        VkRenderingInfo rri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                               .renderArea = rsc,
+                               .layerCount = 1,
+                               .colorAttachmentCount = 1,
+                               .pColorAttachments = &rat};
+        VkViewport rvp = {0, 0, (float)scene->sw, (float)scene->sh, 0, 1};
+        rec_CmdBeginRendering(cb, &rri);
+        vk_render_forget_state();
+        rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ao.resolve);
+        rec_CmdSetViewport(cb, 0, 1, &rvp);
+        rec_CmdSetScissor(cb, 0, 1, &rsc);
+        rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ao.pl_apply, 0, 1, &set, 0, NULL);
+        rec_CmdPushConstants(cb, g_ao.pl_apply, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof rp, &rp);
+        rec_CmdDraw(cb, 3, 1, 0, 0);
+        rec_CmdEndRendering(cb);
+        vk_render_forget_state();
+        ao_use_sampled(cb, &g_ao.resolved, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+        return 1;
+    }
     /* 5. the apply into the scene colour, at the scene's size: the blur's output is read directly */
     ao_use_sampled(cb, &g_ao.denoised, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
     /* the apply reads the AO texel's view depth in the prefilter's mip 0, already shader-read */
@@ -885,11 +1046,6 @@ static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoC
     ap.area[1] = probe->use_area ? (float)probe->area_y : 0.0f;
     ap.area[2] = (float)aw;
     ap.area[3] = (float)ah;
-    const VkDescriptorType apply_types[4] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
-    const VkImageView apply_views[3] = {g_ao.denoised.mips[0], depth_view, g_ao.depth_mips.mips[0]};
     set = ao_set_make(g_ao.dsl_apply);
     if (!set) return 0;
     ao_set_write(set, apply_types, apply_views, 3);
@@ -941,6 +1097,10 @@ static void ao_frame_begin(void) {
     g_ao.fog = (AoFog){0};
     g_ao.normal = (AoNormal){0};
     g_ao.normal_why = NULL;
+    g_ao.prelit_tested = 0;
+    g_ao.owned_frame = 0;
+    g_ao.lit_writes = 0;
+    g_ao.bls_lit_writes = 0;
     ao_hook_reset(&g_ao.hook);
 }
 
@@ -1035,31 +1195,34 @@ static void ao_lit_order_say(void) {
     g_ao.order_times++;
 }
 
-/* The hook fired: the read API's numbers, the settings, the passes. A refusal writes one line and changes nothing. */
-static void ao_run(const VkSh* fs0) {
+/* One AO run: the probe's numbers, the settings and the passes, ending in the apply or the pre-lit resolve. A refusal
+   writes one line and changes nothing. */
+static int ao_run(const VkSh* fs0, const Surf* prelit_scene, int mode) {
     VkAoProbe probe;
-    if (!vk_temporal_probe_read(&probe) || !probe.scene || !probe.depth) {
+    const int have = mode == AO_RUN_PRELIT ? vk_temporal_probe_read_prelit(&probe, prelit_scene)
+                                           : vk_temporal_probe_read(&probe);
+    if (!have || !probe.scene || !probe.depth) {
         ao_skip(AO_SKIP_NO_PROBE, "the scene colour, the depth or the camera of the frame is not known");
-        return;
+        return 0;
     }
     if (probe.scene->gva != g_ao.hook.lit || probe.depth->gva != g_ao.hook.depth) {
         ao_skip_target(&probe);
-        return;
+        return 0;
     }
     if (probe.scene->layers != 1 || probe.scene->group || probe.depth->layers != 1 || probe.depth->group) {
         ao_skip(AO_SKIP_DEPTH_LAYERS, "the scene colour or the depth is layered or part of an array");
-        return;
+        return 0;
     }
     if (probe.scene->sw != probe.depth->sw || probe.scene->sh != probe.depth->sh) {
         ao_skip(AO_SKIP_NO_PROBE, "the scene colour and the depth are of different sizes");
-        return;
+        return 0;
     }
-    if (!ao_supported(probe.scene->f.vk)) return;
+    if (!ao_supported(probe.scene->f.vk)) return 0;
     const int quality_level = __atomic_load_n(&g_settings.ao_quality, __ATOMIC_RELAXED);
     const int resolution = __atomic_load_n(&g_settings.ao_resolution, __ATOMIC_RELAXED);
-    float radius, strength;
+    float radius;
     __atomic_load((const float*)&g_settings.ao_radius, &radius, __ATOMIC_RELAXED);
-    __atomic_load((const float*)&g_settings.ao_strength, &strength, __ATOMIC_RELAXED);
+    const float strength = ao_strength_live();
     const int half = resolution == 1;
     const int source_w = probe.use_area ? probe.area_w : (int)probe.scene->sw;
     const int source_h = probe.use_area ? probe.area_h : (int)probe.scene->sh;
@@ -1068,7 +1231,7 @@ static void ao_run(const VkSh* fs0) {
     const AoQuality quality = ao_quality(quality_level);
     if (aw < 1 || ah < 1 || quality.slices < 1 || quality.steps < 1) {
         ao_skip(AO_SKIP_SETUP, "the AO size or the quality has no rays");
-        return;
+        return 0;
     }
     const int temporal = probe.jitter[0] != 0.0f || probe.jitter[1] != 0.0f;
     float source_jitter[2] = {0.0f, 0.0f};
@@ -1084,7 +1247,7 @@ static void ao_run(const VkSh* fs0) {
         char why[80];
         snprintf(why, sizeof why, "the camera's projection is refused (code %d)", code);
         ao_skip(AO_SKIP_CONSTANTS, why);
-        return;
+        return 0;
     }
     if (!ao_pipelines(probe.scene->f.vk) ||
         !ao_image_ensure(&g_ao.depth_mips, AO_DEPTH_FORMAT, (u32)aw, (u32)ah, AO_DEPTH_MIPS, "depth") ||
@@ -1092,10 +1255,16 @@ static void ao_run(const VkSh* fs0) {
         !ao_image_ensure(&g_ao.edges, AO_AO_FORMAT, (u32)aw, (u32)ah, 1, "edges") ||
         !ao_image_ensure(&g_ao.denoised, AO_AO_FORMAT, (u32)aw, (u32)ah, 1, "AO")) {
         ao_skip(AO_SKIP_SETUP, "a pipeline or an image could not be made");
-        return;
+        return 0;
+    }
+    if (mode == AO_RUN_PRELIT &&
+        !ao_image_ensure_usage(&g_ao.resolved, AO_RESOLVED_FORMAT, probe.scene->sw, probe.scene->sh, 1,
+                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "resolved")) {
+        ao_skip(AO_SKIP_SETUP, "the resolved image could not be made");
+        return 0;
     }
     vk_render_end();
-    if (!ao_record(&probe, aw, ah, half, &constants, &quality)) return;
+    if (!ao_record(&probe, aw, ah, half, &constants, &quality, mode)) return 0;
     g_ao.active = 1;
     g_ao.ran_frame = g_ao.frame;
     if (!g_ao.fired_said++) {
@@ -1105,6 +1274,7 @@ static void ao_run(const VkSh* fs0) {
             (unsigned long long)probe.depth->gva, probe.depth->sw, probe.depth->sh, (int)probe.depth->f.vk, aw, ah,
             half ? "half" : "full", (unsigned long long)(fs0 ? fs0->hash : 0));
     }
+    return 1;
 }
 
 void vk_ao_before(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n, Surf* zt, const AoBlend* blends) {
@@ -1147,7 +1317,53 @@ void vk_ao_before(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n, Surf*
         LOG("ao: the lit draw's G-buffer normal is not known: %s; the AO keeps the depth normal\n",
             g_ao.normal_why ? g_ao.normal_why : "no draw on the lit colour bound the 0x2C surface");
     g_ao.ran_frame = g_ao.frame;
-    ao_run(fs0);
+    if (g_ao.owned_frame == g_ao.frame) return; /* the pre-lit run owns this frame's AO */
+    ao_run(fs0, NULL, AO_RUN_APPLY);
+}
+
+/* After the substitution: counts the frame's lit writes, and at the first draw that is a BLS host lit program on the
+   hook's lit colour and depth runs the AO before it and makes the frame BLS-owned when every condition of
+   ao_prelit_ok holds. A failed run leaves the old path. */
+void vk_ao_after_substitute(const VkSh* fs, Surf* const* rt, u32 n, Surf* zt) {
+    if (!vk_ao_on()) return;
+    const Surf* colour = n ? rt[0] : NULL;
+    const int bls_lit = vk_bls_lit_program(fs);
+    const int lit_target = colour && g_ao.hook.lit != 0 && colour->gva == g_ao.hook.lit;
+    const int depth_target = zt && g_ao.hook.depth != 0 && zt->gva == g_ao.hook.depth;
+    if (lit_target && depth_target) {
+        g_ao.lit_writes++;
+        if (bls_lit) g_ao.bls_lit_writes++;
+    }
+    if (!ao_prelit_draw(g_ao.prelit_tested, g_ao.hook.fired, bls_lit, lit_target, depth_target)) return;
+    g_ao.prelit_tested = 1;
+    if (g_ao.owned_frame == g_ao.frame) return;
+    const int ao_debug = __atomic_load_n(&g_settings.ao_debug_view, __ATOMIC_RELAXED);
+    const int reason = ao_prelit_reason(1, ao_debug, vk_bls_on(), vk_bls_session_off(), vk_bls_debug_view(),
+                                        vk_bls_ao_target(), bls_lit);
+    g_ao.prelit_reason[reason]++;
+    if (reason != AO_PRELIT_OK) return;
+    if (ao_run(fs, colour, AO_RUN_PRELIT)) {
+        g_ao.owned_frame = g_ao.frame;
+        g_ao.owned++;
+    } else {
+        g_ao.prelit_failed++;
+    }
+}
+
+/* The AO image of the lit draw's binding 47: the resolved AO in a BLS-owned frame, else the 1 x 1 white. 0 when the
+   image cannot be made. */
+int vk_ao_lit_image(VkImageView* view, VkSampler* sampler, VkImageLayout* layout) {
+    if (g_ao.owned_frame != 0 && g_ao.owned_frame == g_ao.frame && g_ao.resolved.img) {
+        *view = g_ao.resolved.mips[0];
+        *sampler = g_ao.point;
+        *layout = g_ao.resolved.layout;
+        return 1;
+    }
+    if (!ao_white_ensure(vk_cmd())) return 0;
+    *view = g_ao.white.mips[0];
+    *sampler = g_ao.white_sampler;
+    *layout = g_ao.white.layout;
+    return 1;
 }
 
 /* The probe of the lit draw's inputs (render.c ao_probe): 1 while the hook holds this frame's lit scene colour,
@@ -1165,12 +1381,52 @@ void vk_ao_present(void) {
     }
     if (vk_ao_on() && g_ao.frame && g_ao.frame == g_vk_present && g_ao.ran_frame != g_ao.frame)
         ao_skip(AO_SKIP_NO_HOOK, "no draw fired the hook in the frame");
+    if (g_ao.owned_frame != 0 && g_ao.owned_frame == g_ao.frame &&
+        ao_mixed_frame(g_ao.lit_writes, g_ao.bls_lit_writes)) {
+        g_ao.mixed++;
+        if (!g_ao.mixed_said) {
+            g_ao.mixed_said = 1;
+            LOG("ao: frame %u has %d lit writes and %d BLS lit writes: the draws that are not BLS get no AO\n",
+                g_ao.frame, g_ao.lit_writes, g_ao.bls_lit_writes);
+        }
+    }
+    /* one reason per frame: with BLS on, the lit draws had no BLS host lit program on the hook's lit colour and
+       depth. With BLS off the setting is not the frame's reason, so nothing is counted and the line stays silent. */
+    if (vk_bls_on() && !g_ao.prelit_tested && g_ao.lit_writes > 0) {
+        const int ao_debug = __atomic_load_n(&g_settings.ao_debug_view, __ATOMIC_RELAXED);
+        const int reason = ao_prelit_reason(vk_ao_on(), ao_debug, vk_bls_on(), vk_bls_session_off(),
+                                            vk_bls_debug_view(), vk_bls_ao_target(), 0);
+        g_ao.prelit_reason[reason]++;
+        g_ao.prelit_tested = 1;
+    }
     g_ao.frames++;
     if (g_ao.frames % AO_LOG_EVERY == 0) {
         for (int cause = 0; cause < AO_SKIP_COUNT; ++cause)
             if (g_ao.skip[cause])
                 LOG("ao: skip cause %d: %llu frames in %llu\n", cause, (unsigned long long)g_ao.skip[cause],
                     (unsigned long long)g_ao.frames);
+        int reasons = 0;
+        for (int r = 0; r < AO_PRELIT_REASON_COUNT; ++r)
+            if (g_ao.prelit_reason[r]) reasons = 1;
+        if (vk_bls_on() || reasons || g_ao.owned || g_ao.prelit_failed || g_ao.mixed) {
+            LOG("ao: bls owned=%llu prelit_failed=%llu mixed=%llu reasons=ok:%llu,ao_off:%llu,ao_debug:%llu,"
+                "bls_off:%llu,bls_session_off:%llu,bls_debug:%llu,target_as_before:%llu,not_bls_lit:%llu target=%d "
+                "strength=%g frames=%llu\n",
+                (unsigned long long)g_ao.owned, (unsigned long long)g_ao.prelit_failed,
+                (unsigned long long)g_ao.mixed, (unsigned long long)g_ao.prelit_reason[AO_PRELIT_OK],
+                (unsigned long long)g_ao.prelit_reason[AO_PRELIT_AO_OFF],
+                (unsigned long long)g_ao.prelit_reason[AO_PRELIT_AO_DEBUG],
+                (unsigned long long)g_ao.prelit_reason[AO_PRELIT_BLS_OFF],
+                (unsigned long long)g_ao.prelit_reason[AO_PRELIT_BLS_SESSION_OFF],
+                (unsigned long long)g_ao.prelit_reason[AO_PRELIT_BLS_DEBUG],
+                (unsigned long long)g_ao.prelit_reason[AO_PRELIT_TARGET_AS_BEFORE],
+                (unsigned long long)g_ao.prelit_reason[AO_PRELIT_NOT_BLS_LIT], vk_bls_ao_target(),
+                (double)ao_strength_live(), (unsigned long long)g_ao.frames);
+            for (int r = 0; r < AO_PRELIT_REASON_COUNT; ++r) g_ao.prelit_reason[r] = 0;
+            g_ao.owned = 0;
+            g_ao.prelit_failed = 0;
+            g_ao.mixed = 0;
+        }
     }
     ao_lit_order_say();
     ao_hook_reset(&g_ao.hook);
@@ -1178,13 +1434,42 @@ void vk_ao_present(void) {
     g_ao.frame = 0;
     g_ao.pass_count = 0;
     g_ao.last_pass.valid = 0;
+    g_ao.prelit_tested = 0;
+    g_ao.owned_frame = 0;
+    g_ao.lit_writes = 0;
+    g_ao.bls_lit_writes = 0;
+}
+
+/* Frees the white image's sampler after the frames in flight, as ao_objects_drop defers g_ao.point. A submitted
+   command buffer may still use it: vk_ao_free is called without a wait for the GPU idle. */
+static void ao_white_sampler_destroy(void* arg) {
+    VkSampler* hold = arg;
+    if (*hold) vkDestroySampler(g_vk.dev, *hold, NULL);
+    free(hold);
+}
+
+static void ao_white_sampler_drop(void) {
+    if (!g_ao.white_sampler) return;
+    VkSampler* hold = malloc(sizeof *hold);
+    if (!hold) {
+        LOG_LIMIT(1, "ao: no memory for the deferred white sampler drop, it stays until the process ends\n");
+        return;
+    }
+    *hold = g_ao.white_sampler;
+    g_ao.white_sampler = VK_NULL_HANDLE;
+    vk_defer_call(ao_white_sampler_destroy, hold);
 }
 
 void vk_ao_free(void) {
     ao_images_drop();
     ao_objects_drop();
+    ao_white_sampler_drop();
     g_ao.fog = (AoFog){0};
     g_ao.normal = (AoNormal){0};
     g_ao.hook = (AoHook){0};
     g_ao.frame = 0;
+    g_ao.owned_frame = 0;
+    g_ao.prelit_tested = 0;
+    g_ao.lit_writes = 0;
+    g_ao.bls_lit_writes = 0;
 }

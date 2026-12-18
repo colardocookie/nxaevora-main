@@ -44,6 +44,11 @@ float nearest_ao(ivec2 base, float z) {
     return sum_weight > 0.0 ? sum / sum_weight : 1.0;
 }
 
+// The AO factor of a lit pixel: mix(pow(clamp(ao, 0, 1), power), 1, k). The same function text is in ao_resolve.frag.
+float ao_factor(float ao, float power, float k) {
+    return mix(pow(clamp(ao, 0.0, 1.0), power), 1.0, k);
+}
+
 void main() {
     ivec2 pix = ivec2(gl_FragCoord.xy);
     float stored = texelFetch(u_depth, pix, 0).r;
@@ -71,5 +76,5 @@ void main() {
         float ramp_h = denom_h > 0.0 ? clamp((height - fc.e64.z) / denom_h, 0.0, 1.0) : 0.0;
         k = clamp(ramp_d + ramp_h, 0.0, 1.0) * fc.c.a;
     }
-    o_ao = vec4(mix(pow(clamp(ao, 0.0, 1.0), pc.depth.z), 1.0, k));
+    o_ao = vec4(ao_factor(ao, pc.depth.z, k));
 }

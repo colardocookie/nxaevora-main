@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "nx/gpu/vk/bls_math.h"
 #include "nx/gpu/vk/fog_math.h"
 #include "nx/gpu/vk/temporal_math.h"
 
@@ -322,6 +323,58 @@ static inline int ao_ao_pixel(int q, int origin, int half) { return (q - origin)
    the apply step's pow(0, 0) is undefined in GLSL. */
 static inline int ao_active(int mode, float strength) {
     return mode == AO_MODE_XEGTAO && isfinite(strength) && strength > 0.0f;
+}
+
+/* The reason ao_prelit_ok says no: OK, or the first false condition in its order. The names are stable for the log. */
+enum {
+    AO_PRELIT_OK = 0,
+    AO_PRELIT_AO_OFF,
+    AO_PRELIT_AO_DEBUG,
+    AO_PRELIT_BLS_OFF,
+    AO_PRELIT_BLS_SESSION_OFF,
+    AO_PRELIT_BLS_DEBUG,
+    AO_PRELIT_TARGET_AS_BEFORE,
+    AO_PRELIT_NOT_BLS_LIT,
+    AO_PRELIT_REASON_COUNT
+};
+
+/* The first false condition of ao_prelit_ok, in its order, or OK when every condition holds. */
+static inline int ao_prelit_reason(int ao_on, int ao_debug, int bls_on, int bls_off, int bls_debug, int target,
+                                   int bls_lit) {
+    if (!ao_on) return AO_PRELIT_AO_OFF;
+    if (ao_debug != 0) return AO_PRELIT_AO_DEBUG;
+    if (!bls_on) return AO_PRELIT_BLS_OFF;
+    if (bls_off) return AO_PRELIT_BLS_SESSION_OFF;
+    if (bls_debug != 0) return AO_PRELIT_BLS_DEBUG;
+    if (target != BLS_AO_TARGET_INDIRECT) return AO_PRELIT_TARGET_AS_BEFORE;
+    if (!bls_lit) return AO_PRELIT_NOT_BLS_LIT;
+    return AO_PRELIT_OK;
+}
+
+/* 1 when the pre-lit AO owns the frame: the AO is on, the AO and BLS debug views are off, BLS is on and not
+   session-off, the setting is Indirect only, and this draw is a BLS host lit program. Any false keeps the old path. */
+static inline int ao_prelit_ok(int ao_on, int ao_debug, int bls_on, int bls_off, int bls_debug, int target,
+                               int bls_lit) {
+    return ao_prelit_reason(ao_on, ao_debug, bls_on, bls_off, bls_debug, target, bls_lit) == AO_PRELIT_OK;
+}
+
+/* 1 at the first draw of the frame that owns the pre-lit AO: a BLS host lit program after the substitution, on the
+   hook's lit colour and depth, no test yet this frame, and the hook has not fired. A draw on other targets, or a game
+   program, does not consume the test. */
+static inline int ao_prelit_draw(int tested, int fired, int bls_lit, int lit_target, int depth_target) {
+    return !tested && !fired && bls_lit && lit_target && depth_target;
+}
+
+/* 1 when a BLS-owned frame has lit writes that are not all BLS host lit programs: the frame's mix needs one line. */
+static inline int ao_mixed_frame(int lit_writes, int bls_lit_writes) {
+    return lit_writes > 0 && lit_writes != bls_lit_writes;
+}
+
+/* The AO factor of a lit pixel: mix(pow(clamp(ao, 0, 1), power), 1, k). ao_apply.frag and ao_resolve.frag hold the
+   same function text (ao_factor) in GLSL. */
+static inline float ao_resolve_value(float ao, float power, float k) {
+    const float a = ao < 0.0f ? 0.0f : (ao > 1.0f ? 1.0f : ao);
+    return powf(a, power) * (1.0f - k) + k;
 }
 
 /* One draw of the frame as the hook reads it: colour target 0 (address, size, channels), the depth target (address,

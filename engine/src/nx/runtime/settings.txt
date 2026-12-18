@@ -216,6 +216,69 @@ setting Color temperature
     default 0.3
     menu Lower is cooler and higher is warmer. 0 is the game's own.
     help The colour balance: -1 cooler with more blue, 0 the game's own, 1 warmer with more red. The default is 0.3. It covers the whole picture, after the game's own colour grade.
+setting Cloud shadow distance
+    key cloud_shadow_distance
+    group Shadows
+    float 0.5 8.0
+    default 1.0
+    help Multiplies the camera distance over which the cloud shadows fade in. 1.0 is the original game.
+setting Shadow draw distance
+    key shadow_draw_distance
+    group Shadows
+    float 0.5 4.0
+    default 1.0
+    help Multiplies how far the sun shadows reach; the sharp shadows near the camera keep their size.
+setting Sharp shadow range
+    key sharp_shadow_range
+    group Shadows
+    float 0.25 2.0
+    default 1.0
+    help Multiplies the distance up to which the shadows near the camera use the sharp shadow map.
+setting Shadow map resolution
+    key shadow_map_resolution
+    group Shadows
+    int 0 2
+    default 0
+    startup
+    words 1.0x|2.0x|4.0x
+    help The size of the sun shadow map: 1.0x is the console's, higher makes the shadows sharper and needs more video memory. A change applies at the next start.
+setting Better lighting
+    key better_lighting
+    group Lighting
+    int 0 1
+    default 0
+    words Off|On
+    help Better Lighting System. Replaces the game's lit draw with our own lighting. The settings below it adjust the
+    help terrain shine, the sky ambient and the ambient occlusion.
+setting BLS debug view
+    key bls_debug_view
+    group Lighting
+    int 0 7
+    default 0
+    words Off|Material|Normal|Roughness|Metalness|Occlusion|Shadow|Terrain mask
+    help Shows one G-buffer channel in place of the lit scene. It needs Better lighting on.
+setting Terrain shine
+    key bls_terrain_shine
+    group Lighting
+    float 0.0 1.0
+    default 0.5
+    help How shiny the terrain is with Better lighting on: 0 the least, 1 the game's own. It lowers the terrain's
+    help reflection and sun highlight and raises its roughness.
+setting Sky ambient
+    key bls_sky_ambient
+    group Lighting
+    float 0.0 1.0
+    default 0.5
+    help How the sky tints the indirect light with Better lighting on: 0 the game's own, 1 the full sky hue. An
+    help up-facing surface takes the sky colour and a down-facing surface the ground colour. Only the hue changes.
+setting BLS AO target
+    key bls_ao_target
+    group Lighting
+    int 0 1
+    default 0
+    words Indirect only|As before
+    help Where the host AO darkens with Better lighting on: Indirect only darkens the ambient and reflection light,
+    help As before the whole lit colour as today. The default is Indirect only.
 setting Ambient occlusion
     key ambient_occlusion
     group Ambient occlusion
