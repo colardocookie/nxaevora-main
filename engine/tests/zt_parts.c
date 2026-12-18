@@ -4,6 +4,7 @@
    rows of each part and the error of a row larger than the limit. The expected values are from those rules. */
 #include "nx/gpu/vk/zt_parts.h"
 #include <assert.h>
+#include <stddef.h>
 
 #define MIB (1024ull * 1024ull)
 
