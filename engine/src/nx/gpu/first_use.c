@@ -68,14 +68,27 @@ size_t first_use_format_cs(const FirstUseCs* c, char* out, size_t size) {
         return 0;
     }
     const FirstUseSpan t = first_use_span(c->translate_ns), m = first_use_span(c->module_ns),
-                       mk = first_use_span(c->make_ns);
+                       mk = first_use_span(c->make_ns), w = first_use_span(c->wait_ns);
     const int n = snprintf(out, size,
         "first-use: cs code=%016llx block=%ux%ux%u shared=%u lead=%lld translate=%llu.%03llu module=%llu.%03llu "
-        "make=%llu.%03llu masks=%08x/%08x/%08x",
+        "make=%llu.%03llu masks=%08x/%08x/%08x from=%s wait=%llu.%03llu",
         (unsigned long long)c->code, (unsigned)c->lx, (unsigned)c->ly, (unsigned)c->lz, (unsigned)c->shared,
         (long long)c->lead, (unsigned long long)t.ms, (unsigned long long)t.frac, (unsigned long long)m.ms,
         (unsigned long long)m.frac, (unsigned long long)mk.ms, (unsigned long long)mk.frac, (unsigned)c->masks[0],
-        (unsigned)c->masks[1], (unsigned)c->masks[2]);
+        (unsigned)c->masks[1], (unsigned)c->masks[2], c->from_worker ? "worker" : "gpu", (unsigned long long)w.ms,
+        (unsigned long long)w.frac);
+    return format_done(out, size, n);
+}
+size_t first_use_format_cs_job(const FirstUseCsJob* j, char* out, size_t size) {
+    if (!out || !size) return 0;
+    if (!j) {
+        out[0] = 0;
+        return 0;
+    }
+    const FirstUseSpan q = first_use_span(j->queue_ns), m = first_use_span(j->make_ns);
+    const int n = snprintf(out, size, "first-use: cs-job content=%016llx ok=%d queue=%llu.%03llu make=%llu.%03llu",
+                           (unsigned long long)j->content, j->ok, (unsigned long long)q.ms,
+                           (unsigned long long)q.frac, (unsigned long long)m.ms, (unsigned long long)m.frac);
     return format_done(out, size, n);
 }
 size_t first_use_format_limit(char* out, size_t size) {

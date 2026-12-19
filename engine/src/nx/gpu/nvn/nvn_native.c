@@ -18,6 +18,7 @@
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/first_use.h"
+#include "nx/gpu/vk/cs_prepare.h"
 #include "nx/gpu/perf_sample.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/readwatch.h"
@@ -2127,6 +2128,15 @@ static int program_append_xfb_words(u64 header, uint32_t* words, uint32_t max, u
     return nvn_program_xfb_words(blob, words, max, count, reason);
 }
 
+/* after a successful compute set: queue its pipeline for the pipeline workers, with objs_lock released */
+static void program_prepare_compute(const ProgramRec* r) {
+    NvnProgramComputeIn compute;
+    if (!(r->stage_mask & (1u << NVN_PROGRAM_STAGE_COMPUTE))) return;
+    if (!nvn_program_compute_from_words(r->words, NVN_PROGRAM_COMPUTE_WORDS, &compute)) return;
+    vk_compute_prepare(NVN_SHADER_REGION_BASE + compute.code_offset, compute.block_x, compute.block_y, compute.block_z,
+                       compute.shared_bytes);
+}
+
 /* nvnProgramSetShadersExt and nvnProgramSetShaders. All entries must be valid: the host writes the new stage table only
    then, and keeps the old content on a refusal. */
 static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
@@ -2288,6 +2298,7 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
     }
     if (program_sets_total % PROGRAM_SUMMARY_INTERVAL == 0) log_program_set_summary();
     pm_unlock(&objs_lock);
+    if (ok) program_prepare_compute(&next);
 }
 static void h_program_set_shaders_ext(CPU* c, u64 entry) {
     (void)entry;

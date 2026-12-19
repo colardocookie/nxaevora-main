@@ -17,6 +17,7 @@
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/first_use.h"
 #include "nx/gpu/vk/pipeline_file.h"
+#include "nx/gpu/vk/cs_prepare.h"
 #include "nx/gpu/vk/internal_spv.h"
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/shader/shipped.h"
@@ -30,6 +31,8 @@
    its EXIT or the zero padding after it, and NVN packs programs into one pool: the window has to reach past the
    largest program's end (FINAL FANTASY RESONANCE has one of 70,728 bytes), without going on into the next program */
 #define SH_CODE 0x20000u
+/* the pipeline and file-loading threads' stack: the shader translator recurses */
+#define PIPE_THREAD_STACK ((size_t)16 << 20)
 
 /* The caches live in shader_cache/ of the game's cache folder (g_cachedir), wherever the runtime was started from */
 static char g_cache_dir[1100], g_pcache_path[1200], g_pcache_tmp[1230];
@@ -52,6 +55,8 @@ u32 g_vk_stage_sets;
 static VkPipelineCache g_pcache;
 int g_vk_ftz; /* SH_FTZ_*: how translations flush FP32 subnormals (vk_pipeline_init) */
 static void pf_start_load(void);
+static void pipe_cs_wake(void);
+static int pipe_workers(void);
 static void pf_merge(void);
 static void pf_shader_record(const VkSh* s, const u32* spv, size_t nw, const u8* code, u32 ncode, const ShXfb* xfb);
 static u32 src_bytes(u32 mlen);
@@ -90,16 +95,22 @@ static int rec_read(u32 idx, u32 off, u32* out) {
 const char* vk_corpus_dir(void) {
     static char dir[sizeof g_exedir + sizeof "captures/shaders"];
     static const char* at = (const char*)-1;
-    if (at != (const char*)-1) return at;
-    at = g_settings.shader_corpus[0] ? g_settings.shader_corpus : NULL;
-    if (!at && g_settings.shader_captures) { /* a phone's game has no environment to set */
-        snprintf(dir, sizeof dir, "%scaptures", g_exedir);
-        plat_mkdir(dir);
-        snprintf(dir, sizeof dir, "%scaptures/shaders", g_exedir);
-        plat_mkdir(dir);
-        at = dir;
+    static PMutex lock = PMUTEX_INIT;
+    const char* result;
+    pm_lock(&lock);
+    if (at == (const char*)-1) {
+        at = g_settings.shader_corpus[0] ? g_settings.shader_corpus : NULL;
+        if (!at && g_settings.shader_captures) { /* a phone's game has no environment to set */
+            snprintf(dir, sizeof dir, "%scaptures", g_exedir);
+            plat_mkdir(dir);
+            snprintf(dir, sizeof dir, "%scaptures/shaders", g_exedir);
+            plat_mkdir(dir);
+            at = dir;
+        }
     }
-    return at;
+    result = at;
+    pm_unlock(&lock);
+    return result;
 }
 
 const char* vk_spirv_unavailable(const u32* spv, size_t words) {
@@ -368,6 +379,8 @@ void vk_pipeline_init(void) {
         g_vk_ftz = SH_FTZ_EMULATE;
         WARN("vulkan: FP32 denormal flush mode unavailable; graphics shaders use per-instruction FTZ fallback\n");
     }
+    /* a compute prepare job needs the layout, the cache and the FTZ mode: all are set now */
+    cs_prepare_set_wake(pipe_cs_wake);
     pf_start_load();
 }
 
@@ -1003,22 +1016,84 @@ static PCond g_pj_work, g_pj_done;
 static Pipe *g_pj_head, *g_pj_tail; /* a draw's */
 static Pipe *g_pw_head, *g_pw_tail; /* the file's */
 static int g_pj_started, g_pj_threads;
+static int g_pj_cs_active; /* workers with a compute job now (g_pj_lock) */
+/* a compute job is queued: start the workers if needed and wake one to take it before a draw job */
+static void pipe_cs_wake(void) {
+    pm_lock(&g_pj_lock);
+    if (pipe_workers()) pc_signal(&g_pj_work);
+    pm_unlock(&g_pj_lock);
+}
+static void pipe_cs_job_log(const CsPrepareWork* work, int ok, u64 end_ns) {
+    const int take = first_use_line_take();
+    if (take == FIRST_USE_LINE_NONE) return;
+    char line[FIRST_USE_LINE_MAX];
+    if (take == FIRST_USE_LINE_LIMIT) {
+        first_use_format_limit(line, sizeof line);
+    } else {
+        const FirstUseCsJob j = {.content = work->content,
+                                 .ok = ok,
+                                 .queue_ns = work->take_ns > work->request_ns ? work->take_ns - work->request_ns : 0,
+                                 .make_ns = end_ns > work->take_ns ? end_ns - work->take_ns : 0};
+        first_use_format_cs_job(&j, line, sizeof line);
+    }
+    LOG("%s\n", line);
+}
+/* a compute job the worker took from cs_prepare; the job owns the result until the dispatch takes it */
+static void pipe_cs_job(CsPrepareJob* job, const CsPrepareWork* work) {
+    VkCsBuilt* built = malloc(sizeof *built);
+    int ok = 0;
+    if (!built) {
+        cs_prepare_failed(job);
+    } else {
+        vk_cs_pipe_build(work->code, work->lx, work->ly, work->lz, work->shared, 0, 0, 0, 0, 1, built);
+        if (built->failed) {
+            vk_cs_built_free(built);
+            cs_prepare_failed(job);
+        } else if (cs_prepare_ready(job, built->key, built)) {
+            ok = 1;
+        } else {
+            vk_cs_built_free(built);
+        }
+    }
+    if (g_perf_pipes) pipe_cs_job_log(work, ok, plat_ns());
+}
 static void pipe_worker(void* arg) {
     (void)arg;
     SNX_THREAD_NAME("Vulkan pipelines");
     for (;;) {
-        Pipe* e;
+        Pipe* e = NULL;
         VkPipeline p;
+        CsPrepareWork cw;
+        CsPrepareJob* job = NULL;
+        int cs = 0;
         pm_lock(&g_pj_lock);
-        while (!g_pj_head && !g_pw_head) pc_wait(&g_pj_work, &g_pj_lock, -1);
-        if (g_pj_head) {
-            e = g_pj_head;
-            g_pj_head = e->job;
-            if (!g_pj_head) g_pj_tail = NULL;
-        } else {
-            e = g_pw_head;
-            g_pw_head = e->job;
-            if (!g_pw_head) g_pw_tail = NULL;
+        for (;;) {
+            if (cs_prepare_compute_first(g_pj_threads, g_pj_cs_active) && cs_prepare_take_queued(&cw, &job)) {
+                g_pj_cs_active++;
+                cs = 1;
+                break;
+            }
+            if (g_pj_head) {
+                e = g_pj_head;
+                g_pj_head = e->job;
+                if (!g_pj_head) g_pj_tail = NULL;
+                break;
+            }
+            if (g_pw_head) {
+                e = g_pw_head;
+                g_pw_head = e->job;
+                if (!g_pw_head) g_pw_tail = NULL;
+                break;
+            }
+            pc_wait(&g_pj_work, &g_pj_lock, -1);
+        }
+        if (cs) {
+            pm_unlock(&g_pj_lock);
+            pipe_cs_job(job, &cw);
+            pm_lock(&g_pj_lock);
+            g_pj_cs_active--;
+            pm_unlock(&g_pj_lock);
+            continue;
         }
         e->queued = 0;
         pm_unlock(&g_pj_lock);
@@ -1050,7 +1125,7 @@ static int pipe_workers(void) {
         pc_init(&g_pj_work);
         pc_init(&g_pj_done);
         for (int i = 0; i < n; i++)
-            if (!plat_thread(pipe_worker, NULL, (size_t)1 << 20)) g_pj_threads++;
+            if (!plat_thread(pipe_worker, NULL, PIPE_THREAD_STACK)) g_pj_threads++;
     }
     return g_pj_threads;
 }
@@ -1964,8 +2039,8 @@ static void pf_start_load(void) {
     snx_path_native(g_pf.ship_path);
     snx_path_native(g_pf.scan_path);
     if (g_settings.prepare_shaders) ship_snapshot(); /* before the game's first thread writes its data */
-    /* the translator's recursion wants the GPU thread's stack */
-    if (plat_thread(pf_load_thread, &g_pf, (size_t)16 << 20)) pf_load(NULL); /* no thread: read here */
+    /* the translator's recursion needs the 16 MiB stack */
+    if (plat_thread(pf_load_thread, &g_pf, PIPE_THREAD_STACK)) pf_load(NULL); /* no thread: read here */
 }
 /* the reading thread's shaders and pipelines into the tables, waiting for it the first time a draw needs them
    (vk_lock). Not for the pass, which may run on long after */

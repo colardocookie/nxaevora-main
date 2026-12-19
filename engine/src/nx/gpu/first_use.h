@@ -29,8 +29,17 @@ typedef struct {
     uint32_t lx, ly, lz, shared;
     int64_t lead; /* whole ms from the program set to the first request, -1 when not known */
     uint64_t translate_ns, module_ns, make_ns;
+    uint64_t wait_ns; /* the GPU thread's wait for the job */
     uint32_t masks[3]; /* tex_int, tex_sint, image_sint of the dispatch */
+    int from_worker; /* made on a pipeline worker: 1, on the GPU thread: 0 */
 } FirstUseCs;
+
+typedef struct {
+    uint64_t content;  /* the content hash of the compute program */
+    int ok;            /* the pipeline was made */
+    uint64_t queue_ns; /* the request to the take */
+    uint64_t make_ns;  /* the take to the end */
+} FirstUseCsJob;
 
 enum { FIRST_USE_LINE_NONE = 0, FIRST_USE_LINE_OK = 1, FIRST_USE_LINE_LIMIT = 2 };
 
@@ -46,6 +55,7 @@ int64_t first_use_lead_ms(uint64_t set_ns, uint64_t request_ns);
 FirstUseSpan first_use_span(uint64_t ns);
 size_t first_use_format_gfx(const FirstUseGfx* g, char* out, size_t size);
 size_t first_use_format_cs(const FirstUseCs* c, char* out, size_t size);
+size_t first_use_format_cs_job(const FirstUseCsJob* j, char* out, size_t size);
 size_t first_use_format_limit(char* out, size_t size);
 int first_use_line_take(void); /* FIRST_USE_LINE_OK, once FIRST_USE_LINE_LIMIT, then FIRST_USE_LINE_NONE */
 #endif
