@@ -920,6 +920,9 @@ if(Python3_Interpreter_FOUND) # buffer.c's in-place reads (SNX_ARCEUS_PERF_INPLA
     endforeach()
 endif()
 
+add_executable(snx-test-own-defer own_defer.c)
+snx_test_target(snx-test-own-defer 11)
+add_test(NAME own_defer COMMAND snx-test-own-defer)
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME perf_draw_fast COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/perf_draw_fast.py"
              "${CMAKE_C_COMPILER}")

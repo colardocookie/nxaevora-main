@@ -124,6 +124,7 @@ static void perf_xfb(int cls, u64 size, u64 captured) {
     perf_copy_xfb(&g_perf_cp, cls, size, captured);
 }
 
+int vk_render_is_open(void) { return g_rp.open; }
 static void draw_pass_end(void);
 void vk_render_end(void) {
     draw_pass_end();

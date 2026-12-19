@@ -386,6 +386,7 @@ extern int g_vk_wsi_lock;
 /* SNX_ARCEUS_VK_VALIDATION=2: the validation layer's synchronization checks too (gpu/vk/device.c), read once */
 extern int g_vk_sync_validation;
 extern int g_perf_draw_fast;
+extern int g_perf_own_defer;
 extern int g_gpu_releases; /* the renderer holds releases waiting to happen (renderer.h release_need) */
 /* A guest CPU byte range, rounded out to 4 KiB pages by the caller */
 typedef struct {

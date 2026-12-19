@@ -277,6 +277,7 @@ The following performance settings are on by default. Unset gives the switch's d
 | `SNX_ARCEUS_PERF_INPLACE` | 4 | Reads bind pending results in place (1), a vertex stream is looked up at its exact length (2), a read skips the reuse barrier (3), and a writable composition skips `gfx_overlay` (4). Each level adds to those below, and the levels are 1 to 4. |
 | `SNX_ARCEUS_XFB_HOLD` | 1 | A transform feedback result that provably fills its whole range stays in its Vulkan buffer on the GPU when its frame ends, instead of being copied to guest memory then. It stays until a newer result replaces it, its frame is recycled and lands it, or an access needs its bytes, as [Held transform feedback results](#held-transform-feedback-results) describes. Its limit is that a direct read of a held range by the guest CPU, with no access that the renderer sees first, can get old bytes. Its counts are in the `perf-xfb-hold:` line, which [Counters of held results](#counters-of-held-results) describes. Set `SNX_ARCEUS_XFB_HOLD=0` to turn it off. |
 | `SNX_ARCEUS_PERF_DRAW_FAST` | 7 | Add 1 to skip repeated draw commands, 2 to reuse render targets and 4 to reuse the highest index. Set 0 to disable all three. |
+| `SNX_ARCEUS_PERF_OWN_DEFER` | 3 | Add 1 to avoid small copies inside a pass and 2 to keep small ranges in staging longer. Set 0 for the original policy. |
 
 The draw filter compares push constants, vertex buffer bindings and the index buffer within one command
 buffer. Ending a pass invalidates push constants because compute work can overwrite them. A draw can reuse
@@ -284,6 +285,10 @@ its targets until the channel, target registers, present, mapping, surface table
 Clears, blits and `SNX_DIRTY_CHECK=1` bypass target reuse. The highest index can be reused only if the
 range, element width, restart settings and write tracking still match. New graphics, transform feedback or
 compute results force another check. Each draw applies its own base vertex.
+
+Copying a stable range to a dedicated buffer ends the rendering pass. With bit 0 set, a range smaller
+than 256 KiB stays in staging while a pass is open. With bit 1 set, a range smaller than 4 KiB needs
+eight stable checks instead of two. Large ranges keep the existing patch path.
 
 These log and profile switches are off unless set:
 

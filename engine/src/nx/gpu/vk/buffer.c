@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/landing.h"
 #include "nx/gpu/renderer.h"
@@ -24,6 +25,7 @@
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/runtime/platform/tracy.h"
 
+int g_perf_own_defer;
 
 /* PERF-DRAW (issue #246): vk_buf_get_input's cache probe and its own miss, the GPU thread's */
 static int g_perf_input;
@@ -4072,7 +4074,8 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
             st[POS_HASH] += now - c0;
         }
         /* a big range takes its own buffer at once when writes are tracked: changes then patch it (patch_own) */
-        const int try_own = e->stable >= 2 || (len >= PATCH_MIN && g_ww > 0);
+        const int try_own =
+            vk_own_should_promote(g_perf_own_defer, e->stable, len, PATCH_MIN, g_ww > 0, vk_render_is_open());
         made = try_own && make_own(i, sb, so);
         if (ot && try_own) {
             const u64 now = plat_ns();
