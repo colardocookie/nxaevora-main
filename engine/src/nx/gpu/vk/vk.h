@@ -1126,6 +1126,10 @@ extern u64 g_vk_cs_cpu_reads; /* dispatches kept on the compute queue because th
 u64 vk_cs_skipped(char* why, size_t size);
 
 /* render.c */
+/* Under vk_lock, only between a full method barrier and the next command in the same frame buffer. */
+extern u8 g_full_barrier_clean;
+static inline void vk_barrier_mark_dirty(void) { g_full_barrier_clean = 0; }
+int vk_render_is_open(void);
 void vk_render_end(void); /* ends the dynamic rendering pass, if one is open */
 /* the clear part of the swapchain, x, y, w and h in its pixels */
 void vk_ui_clear_part(int safe[4]);

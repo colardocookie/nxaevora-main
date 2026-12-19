@@ -517,6 +517,7 @@ u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem) {
 /* the frame's commands submitted, waiting for xw and signaling xs besides the graphics timeline (one each at most) */
 static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo* xs, int land) {
     SNX_ZONE(z_submit, "vk submit");
+    vk_barrier_mark_dirty();
     const int why = __atomic_exchange_n(&g_perf_submit_why, SW_OTHER, __ATOMIC_RELAXED); /* PERF_TIMES: the site */
     vk_render_end();
     Frame* f = &g_fr[g_cur];

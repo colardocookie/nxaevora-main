@@ -743,6 +743,7 @@ void vk_imgui_swapchain_gone(void) {
 }
 
 void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h, u32 frame_no) {
+    vk_barrier_mark_dirty(); /* ImGui also records directly into the frame buffer. */
     u64 now = plat_ns();
     float dt = g_last_ns ? (float)((double)(now - g_last_ns) * 1e-9) : 0;
     VkImageView view;

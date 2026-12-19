@@ -20,6 +20,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/stats.h"
+#include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
@@ -204,6 +205,21 @@ static int vkr_samples_report(GpuChannel* ch, u64 gva, u32 len, u64 ticks) {
     vk_unlock();
     return r;
 }
+
+int g_perf_barrier_coalesce;
+enum { PRESENT_REPORT_FRAMES = 600 };
+static struct {
+    u64 kinds[3], emitted, elided;
+} g_method_barriers;
+
+static void barrier_line(void) {
+    const double frames = PRESENT_REPORT_FRAMES;
+    LOG("perf-barrier-coalesce: k0=%.2f k2=%.2f k4=%.2f emitted=%.2f elided=%.2f per frame\n",
+        g_method_barriers.kinds[0] / frames, g_method_barriers.kinds[1] / frames, g_method_barriers.kinds[2] / frames,
+        g_method_barriers.emitted / frames, g_method_barriers.elided / frames);
+    memset(&g_method_barriers, 0, sizeof g_method_barriers);
+}
+
 static void vkr_method_barrier(int kind)
 {
 	VkMemoryBarrier2 mb = {
@@ -233,9 +249,20 @@ static void vkr_method_barrier(int kind)
 		vk_unlock();
 		return;
 	}
+	const int mode = g_perf_barrier_coalesce;
+	if (mode && (kind == 0 || kind == 2 || kind == 4)) {
+		g_method_barriers.kinds[kind / 2]++;
+		if (!vk_barrier_should_emit(mode, kind, vk_render_is_open(), g_full_barrier_clean)) {
+			g_method_barriers.elided++;
+			vk_unlock();
+			return;
+		}
+		g_method_barriers.emitted++;
+	}
 	vk_render_end();
 	/* CPU-visible releases wait for completion in the release path. */
 	rec_CmdPipelineBarrier2(vk_cmd(), &di);
+	if (mode & VK_BARRIER_REPEAT) g_full_barrier_clean = 1;
 	vk_unlock();
 }
 static int vkr_blit(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
@@ -735,7 +762,8 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
         vk_tex_frame();
         vk_buf_frame();
         vk_mem_trim(0, 0);
-        if (g_vk_present % 600 == 0) {
+        if (g_vk_present % PRESENT_REPORT_FRAMES == 0) {
+            if (g_perf_barrier_coalesce) barrier_line();
             char cs_why[256];
             u64 cs_skipped = vk_cs_skipped(cs_why, sizeof cs_why);
             LOG("vulkan: %llu draws, %llu skipped; %llu dispatches in %llu batches (%llu ms waiting), %llu skipped%s; "
@@ -1063,6 +1091,7 @@ static int vkr_load_targets(struct StateIo* io) {
 }
 static void vkr_reset(void) {
     vk_lock();
+    vk_barrier_mark_dirty();
     vk_render_end();
     vk_render_forget_state();
     vk_zt_forget();
