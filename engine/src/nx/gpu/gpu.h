@@ -257,6 +257,7 @@ void gmem_need(u64 gva, u64 size);
 void gmem_read_raw(u64 gva, void* dst, u64 size);
 void gmem_before_write(u64 gva, u64 size);
 void gmem_write_raw(u64 gva, const void* src, u64 size);
+int gmem_write_raw_if_changed(u64 gva, const void* src, u64 size, int* changed);
 /* a shader program: up to size bytes, stopping at the first page with no guest memory behind it, zeros after */
 void gmem_read_code(u64 gva, void* dst, u64 size);
 /* the host address of [gva, gva + size) when it is contiguous in guest memory, after landing pending results over
@@ -318,6 +319,10 @@ void dma_snap_staged_free(DmaStaged* d);
 
 /* maxwell3d.c: the record of GPU-side writes. Each write stamps a new generation on the pages it covers, by GPU
    address and by the guest pages behind them */
+void gpu_mem_write_batch_begin(void);
+void gpu_mem_write_batch_flush(void);
+void gpu_mem_write_batch_end(void);
+extern u32 g_perf_const_fast; /* bitmask 0..7: no-change elision, write-stamp batch, plural tex runs */
 void gpu_mem_written(u64 gva, u64 size);
 extern int (*gpu_lock_mine)(void); /* the renderer's: whether this thread holds its lock (PERF-34's probe) */
 void gpu_mem_written_shader(u64 gva, u64 size); /* a shader's result landing in guest memory */

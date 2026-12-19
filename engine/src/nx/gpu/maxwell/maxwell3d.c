@@ -8,6 +8,7 @@
    buffers' data and bindings, the 2D engine's blit, a clear in memory before the renderer runs, and the record of
    GPU-side writes the renderer's caches check */
 #include "nx/gpu/maxwell/engines_int.h"
+#include "nx/gpu/maxwell/const_fast.h"
 #include "nx/gpu/maxwell/write_pages.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/hle/services/nvdrv.h"
@@ -82,6 +83,43 @@ static void mem_written(u64 gva, u64 size, int kind) {
     pm_unlock(&g_wlk);
 }
 void gpu_mem_written(u64 gva, u64 size) { mem_written(gva, size, PSK_GPU); }
+u32 g_perf_const_fast;
+static _Thread_local u64 g_const_batch_gva[GPU_CONST_BATCH_MAX], g_const_batch_sz[GPU_CONST_BATCH_MAX];
+static _Thread_local u32 g_const_batch_n;
+static _Thread_local int g_const_batch_on;
+void gpu_mem_write_batch_begin(void) {
+    g_const_batch_on = 1;
+    g_const_batch_n = 0;
+}
+void gpu_mem_write_batch_flush(void) {
+    const u32 n = g_const_batch_n;
+    if (!n) return;
+    g_const_batch_n = 0;
+    /* Publish all pages and their GMMU aliases together, using the normal stamp machinery. */
+    pm_lock(&g_wlk);
+    Stamp s = {g_wgen + 1, PSK_GPU};
+    for (u32 i = 0; i < n; ++i) {
+        stamp_gpu(g_const_batch_gva[i], g_const_batch_sz[i], &s);
+        guest_runs(g_const_batch_gva[i], g_const_batch_sz[i], stamp_run, &s);
+    }
+    __atomic_store_n(&g_wgen, s.gen, __ATOMIC_RELEASE);
+    pm_unlock(&g_wlk);
+}
+void gpu_mem_write_batch_end(void) {
+    gpu_mem_write_batch_flush();
+    g_const_batch_on = 0;
+}
+static void const_batch_record(u64 gva, u64 size) {
+    if (!size) return;
+    if (g_const_batch_n > 0 &&
+        gpu_const_batch_try_merge(&g_const_batch_gva[g_const_batch_n - 1], &g_const_batch_sz[g_const_batch_n - 1], gva,
+                                  size))
+        return;
+    if (g_const_batch_n == GPU_CONST_BATCH_MAX) gpu_mem_write_batch_flush();
+    g_const_batch_gva[g_const_batch_n] = gva;
+    g_const_batch_sz[g_const_batch_n] = size;
+    g_const_batch_n++;
+}
 int (*gpu_lock_mine)(void);
 void gpu_mem_written_shader(u64 gva, u64 size) { mem_written(gva, size, PSK_RESULT); }
 void gpu_mem_landed(u64 gva, u64 size) {
@@ -172,6 +210,7 @@ static u32 topology_of(const u32* r, u32 topology) {
 
 void r3d_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex, u32 base_instance,
               u32 instances) {
+    if (g_const_batch_n) gpu_mem_write_batch_flush();
     if (ch->render_off || !g_renderer->draw) return;
     g_renderer->draw(ch, indexed, topology_of(ch->r3d, topology), first, count, base_vertex, base_instance, instances);
 }
@@ -274,10 +313,25 @@ void r3d_const_upload(GpuChannel* ch, u32 v, int last) {
 }
 void r3d_const_flush(GpuChannel* ch) {
     if (!ch->cb_n) return;
+    const u64 addr = ch->cb_addr;
+    const u64 len = (u64)ch->cb_n * 4;
     snx_le32_array(ch->cb_words, ch->cb_n); /* guest memory's order: the words aren't read again */
     if (g_renderer->engine_write)
-        g_renderer->engine_write(ch->cb_addr, ch->cb_words, (u64)ch->cb_n * 4);
-    else
-        gmem_write(ch->cb_addr, ch->cb_words, (u64)ch->cb_n * 4);
+        g_renderer->engine_write(addr, ch->cb_words, len);
+    else if (gpu_const_fast_nochange(g_perf_const_fast)) {
+        int changed = 0;
+        gmem_write_raw_if_changed(addr, ch->cb_words, len, &changed);
+        if (changed) {
+            if (g_const_batch_on)
+                const_batch_record(addr, len);
+            else
+                gpu_mem_written(addr, len);
+        }
+    } else if (g_const_batch_on) {
+        gmem_before_write(addr, len);
+        gmem_write_raw(addr, ch->cb_words, len);
+        const_batch_record(addr, len);
+    } else
+        gmem_write(addr, ch->cb_words, len);
     ch->cb_n = 0;
 }

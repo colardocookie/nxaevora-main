@@ -15,6 +15,7 @@
 #include "nx/gpu/nvn/nvn_rt.h"
 #include "nx/gpu/nvn/diag/nvn_trace.h"
 #include "nx/gpu/maxwell/kepler_compute_regs.h"
+#include "nx/gpu/maxwell/const_fast.h"
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/first_use.h"
@@ -5245,6 +5246,14 @@ static const NvnOpList* replay_host_find_list(void* ctx, uint64_t handle) {
 }
 /* The replay thread owns the bind table; no lock is needed. A bind is state of the command buffer in the game, so the
    table is not cleared between the command lists of one frame job. */
+_Static_assert(NVN_STATE_COUNT <= 16, "NVN_STATE_COUNT exceeds dirty_groups state bits");
+#define NVN_DG_VATTRIB  (1u << 16)
+#define NVN_DG_VSTREAM  (1u << 17)
+#define NVN_DG_VERTEX   (1u << 18)
+#define NVN_DG_UNIFORMS (1u << 19)
+#define NVN_DG_STORAGES (1u << 20)
+#define NVN_DG_TEXTURES (1u << 21)
+
 static int replay_host_bind_texture_store(NvnNativeReplayHost* host, uint32_t stage, uint32_t slot, uint64_t handle,
                                           uint32_t plural) {
     if (stage > NVN_BIND_STAGE_MAX || slot >= NVN_BIND_SLOT_MAX) return 0;
@@ -5252,6 +5261,7 @@ static int replay_host_bind_texture_store(NvnNativeReplayHost* host, uint32_t st
     host->texture_bound[stage][slot] = 1;
     host->texture_plural[stage][slot] = (uint8_t)plural;
     nvn_dirty_mark(&host->texture_dirty[stage][slot], &host->texture_dirty_n[stage]);
+    if (stage < NVN_BIND_STAGE_COMPUTE) host->dirty_groups |= NVN_DG_TEXTURES;
     return 1;
 }
 static int replay_host_bind_texture(void* ctx, uint32_t stage, uint32_t slot, uint64_t handle) {
@@ -5286,18 +5296,21 @@ static int replay_host_bind_buffer(void* ctx, const NvnOpBindBuffer* op) {
         entry = &host->uniform[op->stage][op->slot];
         dirty = &host->uniform_dirty[op->stage][op->slot];
         dirty_n = &host->uniform_dirty_n[op->stage];
+        if (op->stage < NVN_BIND_STAGE_COMPUTE) host->dirty_groups |= NVN_DG_UNIFORMS;
         break;
     case NVN_BIND_STORAGE:
         if (op->stage > NVN_BIND_STAGE_MAX || op->slot >= NVN_STORAGE_SLOT_MAX) return 0;
         entry = &host->storage[op->stage][op->slot];
         dirty = &host->storage_dirty[op->stage][op->slot];
         dirty_n = &host->storage_dirty_n[op->stage];
+        if (op->stage < NVN_BIND_STAGE_COMPUTE) host->dirty_groups |= NVN_DG_STORAGES;
         break;
     case NVN_BIND_VERTEX:
         if (op->slot >= NVN_VERTEX_SLOT_MAX) return 0;
         entry = &host->vertex[op->slot];
         dirty = &host->vertex_dirty[op->slot];
         dirty_n = &host->vertex_dirty_n;
+        host->dirty_groups |= NVN_DG_VERTEX;
         break;
     case NVN_BIND_TRANSFORM_FEEDBACK:
         if (op->slot >= NVN_XFB_SLOT_MAX) return 0;
@@ -5323,6 +5336,7 @@ static int replay_host_bind_state(void* ctx, const NvnOpBindState* op) {
     for (uint32_t i = 0; i < op->words; i++) state->w[i] = op->w[i];
     state->bound = 1;
     host->state_dirty[op->kind] = NVN_BIND_DIRTY;
+    host->dirty_groups |= 1u << op->kind;
     if (g_nvn_blend_targets && op->kind == NVN_STATE_BLEND)
         nvn_blend_slots_store(&host->blend, state->w[0], state->w[1]); /* a slot per target as well */
     if (op->kind == NVN_STATE_MULTISAMPLE)
@@ -5541,15 +5555,34 @@ static void replay_bind_send_storages(NvnNativeReplayHost* host) {
     }
 }
 static void replay_bind_send_textures(NvnNativeReplayHost* host) {
+    const int tex_runs = gpu_const_fast_tex_runs(g_perf_const_fast);
     for (uint32_t stage = 0; stage < NVN_BIND_STAGE_COMPUTE; stage++) {
         for (uint32_t slot = 0; nvn_dirty_take(host->texture_dirty[stage], &host->texture_dirty_n[stage],
                                                NVN_BIND_SLOT_MAX, &slot, g_perf_replay);
              slot++) {
-            uint64_t handle = host->texture_handle[stage][slot];
             uint32_t out[NVN_BIND_TEXTURES_WORDS_MAX];
-            uint32_t words = host->texture_plural[stage][slot]
-                                 ? nvn_bind_textures_words(stage, slot, 1, &handle, NVN_TEXTURE_DESCRIPTOR_FLAG, out)
-                                 : nvn_bind_texture_words(stage, slot, handle, NVN_TEXTURE_DESCRIPTOR_FLAG, out);
+            uint32_t words;
+            if (tex_runs && host->texture_plural[stage][slot] && slot < NVN_BIND_SLOT_MAX) {
+                uint64_t handles[NVN_BIND_SLOT_MAX];
+                handles[0] = host->texture_handle[stage][slot];
+                uint32_t run = 1;
+                while (slot + run < NVN_BIND_SLOT_MAX && host->texture_dirty[stage][slot + run] &&
+                       host->texture_plural[stage][slot + run]) {
+                    host->texture_dirty[stage][slot + run] = 0;
+                    if (host->texture_dirty_n[stage]) host->texture_dirty_n[stage]--;
+                    handles[run] = host->texture_handle[stage][slot + run];
+                    run++;
+                }
+                words = nvn_bind_textures_words(stage, slot, run, handles, NVN_TEXTURE_DESCRIPTOR_FLAG, out);
+                if (!words || !replay_bind_send(host, out, words))
+                    replay_bind_refuse(host, "texture", (int32_t)stage, (int32_t)slot, (uint32_t)handles[0]);
+                slot += run - 1u;
+                continue;
+            }
+            uint64_t handle = host->texture_handle[stage][slot];
+            words = host->texture_plural[stage][slot]
+                        ? nvn_bind_textures_words(stage, slot, 1, &handle, NVN_TEXTURE_DESCRIPTOR_FLAG, out)
+                        : nvn_bind_texture_words(stage, slot, handle, NVN_TEXTURE_DESCRIPTOR_FLAG, out);
             if (!words || !replay_bind_send(host, out, words))
                 replay_bind_refuse(host, "texture", (int32_t)stage, (int32_t)slot, (uint32_t)handle);
         }
@@ -5557,6 +5590,29 @@ static void replay_bind_send_textures(NvnNativeReplayHost* host) {
 }
 /* Sends each dirty graphics group once. The compute stage stays dirty for the dispatch work. */
 static void replay_bind_send_all(NvnNativeReplayHost* host) {
+    if (gpu_const_fast_tex_runs(g_perf_const_fast)) {
+        const uint32_t dg = host->dirty_groups;
+        if (!dg) return;
+        host->dirty_groups = 0;
+        if (dg & (1u << NVN_STATE_COLOR)) replay_bind_send_state(host, NVN_STATE_COLOR);
+        if (dg & (1u << NVN_STATE_CHANNEL_MASK)) replay_bind_send_state(host, NVN_STATE_CHANNEL_MASK);
+        if (dg & (1u << NVN_STATE_DEPTH_STENCIL)) replay_bind_send_state(host, NVN_STATE_DEPTH_STENCIL);
+        if (dg & (1u << NVN_STATE_POLYGON)) replay_bind_send_state(host, NVN_STATE_POLYGON);
+        if (dg & (1u << NVN_STATE_BLEND)) replay_bind_send_state(host, NVN_STATE_BLEND);
+        if (dg & (1u << NVN_STATE_PATCH_SIZE)) replay_bind_send_state(host, NVN_STATE_PATCH_SIZE);
+        if (dg & (1u << NVN_STATE_INNER_TESSELLATION)) replay_bind_send_state(host, NVN_STATE_INNER_TESSELLATION);
+        if (dg & (1u << NVN_STATE_OUTER_TESSELLATION)) replay_bind_send_state(host, NVN_STATE_OUTER_TESSELLATION);
+        if (dg & (1u << NVN_STATE_PRIMITIVE_RESTART)) replay_bind_send_state(host, NVN_STATE_PRIMITIVE_RESTART);
+        if (dg & (1u << NVN_STATE_RENDER_ENABLE)) replay_bind_send_state(host, NVN_STATE_RENDER_ENABLE);
+        if (dg & NVN_DG_VATTRIB) replay_bind_send_vertex_attrib(host);
+        if (dg & NVN_DG_VSTREAM) replay_bind_send_vertex_stream(host);
+        if (dg & NVN_DG_VERTEX) replay_bind_send_vertex_buffers(host);
+        if (dg & NVN_DG_UNIFORMS) replay_bind_send_uniforms(host);
+        if (dg & NVN_DG_STORAGES) replay_bind_send_storages(host);
+        if (dg & NVN_DG_TEXTURES) replay_bind_send_textures(host);
+        return;
+    }
+    host->dirty_groups = 0;
     replay_bind_send_state(host, NVN_STATE_COLOR);
     replay_bind_send_state(host, NVN_STATE_CHANNEL_MASK);
     replay_bind_send_state(host, NVN_STATE_DEPTH_STENCIL);
@@ -5590,7 +5646,10 @@ static int replay_host_draw_sent(void* ctx, const NvnOpDraw* op) {
     }
     if (g_perf_probes) g_replay_part = 1;
     nvn_word_sink = sink;
+    const int batch = gpu_const_fast_batch(g_perf_const_fast);
+    if (batch) gpu_mem_write_batch_begin();
     replay_bind_send_all(host);
+    if (batch) gpu_mem_write_batch_end();
     nvn_word_sink = NULL;
     if (g_perf_probes) g_replay_part = 2; /* the draw's own words, sent below or refused */
     uint32_t words[NVN_DRAW_WORDS_MAX];
@@ -5859,6 +5918,7 @@ static int replay_host_bind_vertex_attrib(void* ctx, const NvnOpBindVertexAttrib
         host->vertex_attrib[i].enabled = (uint8_t)((w >> 6) & 1u);
     }
     host->vertex_attrib_dirty = NVN_BIND_DIRTY;
+    host->dirty_groups |= NVN_DG_VATTRIB;
     host->vattrib_binds++;
     return 1;
 }
@@ -5872,6 +5932,7 @@ static int replay_host_bind_vertex_stream(void* ctx, const NvnOpBindVertexStream
         host->vertex_stream[i].enabled = (uint8_t)(i < op->count);
     }
     host->vertex_stream_dirty = NVN_BIND_DIRTY;
+    host->dirty_groups |= NVN_DG_VSTREAM;
     host->vstream_binds++;
     return 1;
 }

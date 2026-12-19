@@ -29,6 +29,7 @@
 #include <string.h>
 #include "common/utilities/common.h"
 #include "common/utilities/endian.h"
+#include "nx/gpu/maxwell/const_fast.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/diag/nvn_measure.h"
 #include "nx/gpu/nvn/diag/nvn_trace.h"
@@ -65,7 +66,7 @@ void (*g_gpu_mapping_end)(void);
 /* the runs of guest memory behind [gva, gva + size), copied in or out: 1 when every page was mapped. An unmapped
    page, or one the guest freed after mapping it here (gmmu_run), reads as zero and takes no write. What the GPU holds
    of a run lands first (memory/own.c): the caller may hold the renderer's lock, and a trap can't be answered then */
-static int copy_runs(u64 gva, u8* in, const u8* out, u64 size) {
+static int copy_runs_checked(u64 gva, u8* in, const u8* out, u64 size, int* changed) {
     int all = 1;
     while (size) {
         u64 cpu = 0, n = gmmu_run(gva, size, &cpu);
@@ -83,13 +84,15 @@ static int copy_runs(u64 gva, u8* in, const u8* out, u64 size) {
                 memcpy(in, GP(cpu), (size_t)n);
                 readwatch_runtime_end(cpu, n);
             } else {
+                if (changed) *changed = 1; /* keep every watched write visible */
                 readwatch_copy_begin(cpu, n, 1, "gmem-write");
                 memcpy(GP(cpu), out, (size_t)n);
                 readwatch_runtime_end(cpu, n);
             }
         } else if (in) {
             memcpy(in, GP(cpu), (size_t)n);
-        } else {
+        } else if (!changed || memcmp(GP(cpu), out, (size_t)n)) {
+            if (changed) *changed = 1;
             memcpy(GP(cpu), out, (size_t)n);
         }
     next:
@@ -101,6 +104,9 @@ static int copy_runs(u64 gva, u8* in, const u8* out, u64 size) {
         size -= n;
     }
     return all;
+}
+static int copy_runs(u64 gva, u8* in, const u8* out, u64 size) {
+    return copy_runs_checked(gva, in, out, size, NULL);
 }
 void gmem_read_raw(u64 gva, void* dst, u64 size) { copy_runs(gva, (u8*)dst, NULL, size); }
 void gmem_write_raw(u64 gva, const void* src, u64 size) { copy_runs(gva, NULL, (const u8*)src, size); }
@@ -124,6 +130,7 @@ void gmem_before_write(u64 gva, u64 size) {
     if (size && g_gpu_before_write) g_gpu_before_write(gva, size);
 }
 int gmem_read(u64 gva, void* dst, u64 size) {
+    if (gpu_const_fast_batch(g_perf_const_fast)) gpu_mem_write_batch_flush();
     if ((__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_held_any ||
          g_gfx_img_any) &&
         !mem_pending(gva, size))
@@ -142,6 +149,13 @@ int gmem_read(u64 gva, void* dst, u64 size) {
     }
     gmem_need(gva, size);
     return copy_runs(gva, (u8*)dst, NULL, size) ? 0 : -1;
+}
+/* Resolve pending writes and acquire owned pages before comparing any bytes. The caller stamps changes. */
+int gmem_write_raw_if_changed(u64 gva, const void* src, u64 size, int* changed) {
+    if (changed) *changed = 0;
+    if (!size) return 0;
+    gmem_before_write(gva, size);
+    return copy_runs_checked(gva, NULL, src, size, changed) ? 0 : -1;
 }
 int gmem_write(u64 gva, const void* src, u64 size) {
     int all;

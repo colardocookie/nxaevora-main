@@ -52,6 +52,12 @@ int gmem_write(u64 gva, const void* src, u64 size) {
     gmem_write_raw(gva, src, size);
     return 0;
 }
+void gmem_before_write(u64 gva, u64 size) { (void)gva, (void)size; }
+int gmem_write_raw_if_changed(u64 gva, const void* src, u64 size, int* changed) {
+    gmem_write_raw(gva, src, size);
+    if (changed) *changed = 1;
+    return 0;
+}
 u32 gpu_color_bpp(u32 format) { return format == 0xC0 ? 16 : format == 0xCA ? 8 : 4; }
 int r3d_blit(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
              double sdy) {
