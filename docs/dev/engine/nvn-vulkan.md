@@ -281,6 +281,7 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 | `SNX_ARCEUS_PERF_CPU_FAST` | 3 | Add 1 to reuse staged data within a frame and 2 to skip clean dynamic state. Set 0 to disable. |
 | `SNX_ARCEUS_PERF_PEND_GAIN` | 3 | Add 1 to track newly covered pages and 2 to copy texture and sampler headers by word. Set 0 to disable. |
 | `SNX_ARCEUS_PERF_OUT_POOL` | 1 | Reuse allocations for graphics results up to 64 KiB. Set 0 to disable. |
+| `SNX_ARCEUS_PERF_NVN_UNREF` | 1 | Release command lists before locking the object table at frame completion. Set 0 to disable. |
 
 A submission can reuse staged bytes only in the original frame with write tracking and an unchanged
 mapping. GPU-owned data still needs a fresh copy after a submission. Changes to the viewport, raster
@@ -308,6 +309,10 @@ coverage does not look like a new write. Compute additions keep their own checks
 The renderer keeps up to 8 MiB of freed blocks in eight size classes. Reuse clears the result header.
 The producer fills the page lists and original bytes before use. Larger allocations bypass the pool.
 Renderer teardown releases the cached blocks.
+
+The release walk uses recorded call positions only when the list has a complete set of marks.
+Missing marks force a full scan. The first 32 pending handles fit on the stack and larger walks
+use heap storage. The list lock still protects reference counts.
 
 These log and profile switches are off unless set:
 

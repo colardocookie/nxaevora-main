@@ -972,6 +972,15 @@ int snx_main(int argc, char** argv) {
                 "walk and a binding's walk visit only the pending results on their pages\n");
         const char* scan = getenv("SNX_ARCEUS_PERF_SCAN"); /* on by default (gpu/nvn/nvn_cmdlist.h, PERF-33 part 2) */
         g_nvn_oplist_marks = perf_level(scan, 1, 1); /* before any list is recorded */
+        {
+            const char* nu = getenv("SNX_ARCEUS_PERF_NVN_UNREF");
+            int bad = 0;
+            g_perf_nvn_unref = nvn_perf_unref_parse(nu, &bad);
+            if (bad)
+                WARN("perf-nvn-unref: '%s' is not 0 or 1, off\n", nu ? nu : "");
+            else if (g_perf_nvn_unref)
+                LOG("perf-nvn-unref: on (marks walk, inline stack, frame_finish lock split)\n");
+        }
         if (g_nvn_oplist_marks)
             LOG("perf-scan: EXPERIMENT on, a list's fence, wait and call ops are marked as they are appended and the "
                 "submit reads them at their marks, not by walking every op\n");

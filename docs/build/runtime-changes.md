@@ -232,3 +232,4 @@ were patch files before. They are now ordinary commits in the source, and the pa
 | arceus-cpu-fast | Reuse staged buffers and clean dynamic state within a frame. Set `SNX_ARCEUS_PERF_CPU_FAST=0` to disable. Tests include `perf_cpu_fast`. |
 | arceus-pend-gain | Track when pending results first cover a page. Set `SNX_ARCEUS_PERF_PEND_GAIN=0` to disable. Tests include `pending_pages`. |
 | arceus-out-pool | Recycle small graphics result allocations. Set `SNX_ARCEUS_PERF_OUT_POOL=0` to disable. Tests include `out_pool`. |
+| arceus-nvn-unref | Release NVN command lists outside the object lock. Set `SNX_ARCEUS_PERF_NVN_UNREF=0` to disable. Tests include `nvn_unref`. |
