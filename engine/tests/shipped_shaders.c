@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* gpu/shader/shipped.c on containers built here: NVN's program wrapper and SPH, a bare NVN shader file, a SARC that
-   names its entries, and Yaz0 streams of literals and of copies that overlap what they write */
+/* gpu/shader/shipped.c on containers built here: NVN's program wrapper and SPH, a bare NVN shader file, a VFXB effect
+   file, a SARC that names its entries, and Yaz0 streams of literals and of copies that overlap what they write */
 #include "nx/gpu/shader/shipped.h"
 #include "nx/gpu/shader/shader.h"
 #include <stdio.h>
@@ -101,6 +101,22 @@ static void bare_file(void) {
     CHECK(shipped_kind(d, SHIPPED_HEAD) == SHIPPED_SCAN);
     CHECK(shipped_programs(d, sizeof d, seen, &s) == 1);
     CHECK(s.n == 1 && s.stage[0] == ST_FS && s.at[0] == 0xB50);
+}
+
+/* a VFXB effect file: a BNSH at 0x1000 with one vertex and one fragment program */
+static void effect_file(void) {
+    static u8 d[0x1400];
+    Seen s = {0};
+    memset(d, 0, sizeof d);
+    memcpy(d, "VFXB", 4);
+    memcpy(d + 0x1000, "BNSH", 4);
+    program(d, 0x1100, sph(1, 1)); /* VertexB */
+    program(d, 0x1200, sph(2, 5)); /* pixel */
+    s.base = d;
+    CHECK(shipped_kind(d, SHIPPED_HEAD) == SHIPPED_SCAN);
+    CHECK(shipped_programs(d, sizeof d, seen, &s) == 2);
+    CHECK(s.n == 2 && s.stage[0] == ST_VS && s.at[0] == 0x1130);
+    CHECK(s.stage[1] == ST_FS && s.at[1] == 0x1230);
 }
 
 /* a SARC of two entries: a.bfres (no shaders) and b.bnsh, aligned to 0x100 past the data offset */
@@ -211,6 +227,7 @@ int main(void) {
     names();
     programs();
     bare_file();
+    effect_file();
     archive();
     yaz0();
     if (failures) return 1;

@@ -15,7 +15,9 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/first_use.h"
 #include "nx/gpu/vk/pipeline_file.h"
+#include "nx/gpu/vk/cs_prepare.h"
 #include "nx/gpu/vk/internal_spv.h"
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/shader/shipped.h"
@@ -29,6 +31,8 @@
    its EXIT or the zero padding after it, and NVN packs programs into one pool: the window has to reach past the
    largest program's end (FINAL FANTASY RESONANCE has one of 70,728 bytes), without going on into the next program */
 #define SH_CODE 0x20000u
+/* the pipeline and file-loading threads' stack: the shader translator recurses */
+#define PIPE_THREAD_STACK ((size_t)16 << 20)
 
 /* The caches live in shader_cache/ of the game's cache folder (g_cachedir), wherever the runtime was started from */
 static char g_cache_dir[1100], g_pcache_path[1200], g_pcache_tmp[1230];
@@ -51,6 +55,8 @@ u32 g_vk_stage_sets;
 static VkPipelineCache g_pcache;
 int g_vk_ftz; /* SH_FTZ_*: how translations flush FP32 subnormals (vk_pipeline_init) */
 static void pf_start_load(void);
+static void pipe_cs_wake(void);
+static int pipe_workers(void);
 static void pf_merge(void);
 static void pf_shader_record(const VkSh* s, const u32* spv, size_t nw, const u8* code, u32 ncode, const ShXfb* xfb);
 static u32 src_bytes(u32 mlen);
@@ -89,16 +95,22 @@ static int rec_read(u32 idx, u32 off, u32* out) {
 const char* vk_corpus_dir(void) {
     static char dir[sizeof g_exedir + sizeof "captures/shaders"];
     static const char* at = (const char*)-1;
-    if (at != (const char*)-1) return at;
-    at = g_settings.shader_corpus[0] ? g_settings.shader_corpus : NULL;
-    if (!at && g_settings.shader_captures) { /* a phone's game has no environment to set */
-        snprintf(dir, sizeof dir, "%scaptures", g_exedir);
-        plat_mkdir(dir);
-        snprintf(dir, sizeof dir, "%scaptures/shaders", g_exedir);
-        plat_mkdir(dir);
-        at = dir;
+    static PMutex lock = PMUTEX_INIT;
+    const char* result;
+    pm_lock(&lock);
+    if (at == (const char*)-1) {
+        at = g_settings.shader_corpus[0] ? g_settings.shader_corpus : NULL;
+        if (!at && g_settings.shader_captures) { /* a phone's game has no environment to set */
+            snprintf(dir, sizeof dir, "%scaptures", g_exedir);
+            plat_mkdir(dir);
+            snprintf(dir, sizeof dir, "%scaptures/shaders", g_exedir);
+            plat_mkdir(dir);
+            at = dir;
+        }
     }
-    return at;
+    result = at;
+    pm_unlock(&lock);
+    return result;
 }
 
 const char* vk_spirv_unavailable(const u32* spv, size_t words) {
@@ -262,6 +274,7 @@ VkPipelineLayout vk_playout(u32 arrays) {
 }
 
 void vk_pipeline_init(void) {
+    first_use_init();
     pm_lock_announce(&g_playout_lock, "pipeline layout");
     pm_lock_announce(&g_xlate_lock, "shader translate");
     /* a layout per set, the same bindings, each visible to the stage that uses the set (shader_vk_set): within the
@@ -366,6 +379,8 @@ void vk_pipeline_init(void) {
         g_vk_ftz = SH_FTZ_EMULATE;
         WARN("vulkan: FP32 denormal flush mode unavailable; graphics shaders use per-instruction FTZ fallback\n");
     }
+    /* a compute prepare job needs the layout, the cache and the FTZ mode: all are set now */
+    cs_prepare_set_wake(pipe_cs_wake);
     pf_start_load();
 }
 
@@ -685,6 +700,15 @@ static VkShaderModule null_fs(void) {
     return m;
 }
 
+/* the hash of the shader whose module is m, 0 when no shader in the table has it */
+static u64 sh_hash_of_module(VkShaderModule m) {
+    if (!m) return 0;
+    for (size_t i = 0; i < sizeof g_shh / sizeof g_shh[0]; i++)
+        for (const VkSh* s = g_shh[i]; s; s = s->next)
+            if (s->mod == m) return s->hash;
+    return 0;
+}
+
 /* ------------------------------------------------------------ pipelines */
 /* A draw's new pipeline is made on the worker threads (pipeline_threads, vk_pipeline_worker_count): the GPU thread hands
    the recording thread a stand-in for it and decodes on, and the recording thread waits for the pipeline at its bind
@@ -705,6 +729,10 @@ typedef struct Pipe {
     int prewarm;       /* one of the file's, made before a draw asked for it */
     int queued;        /* in the workers' queue (g_pj_lock): 1 a draw's, 2 the file's */
     u32 standin;       /* its index + 1 in the stand-ins' table (vk_pipeline_get_deferred), 0 for none yet */
+    u64 set_ns;        /* the graphics program's set time, 0 when unknown */
+    u64 req_ns;        /* the first request's time (g_perf_pipes) */
+    u64 vs_hash, fs_hash; /* the stages' program hashes, 0 when not in reach */
+    int hit;           /* the pipeline cache had it */
     struct Pipe *next, *job;
 } Pipe;
 #define PIPEH 4096
@@ -764,7 +792,7 @@ static struct {
 } g_pf;
 static void pf_pipe_record(const PipeKey* k);
 
-static VkPipeline pipe_create(const Pipe* e) {
+static VkPipeline pipe_create(Pipe* e) {
     const PipeKey* k = &e->k;
     VkPipelineShaderStageCreateInfo st[5];
     VkShaderModule modules[5];
@@ -939,13 +967,31 @@ static VkPipeline pipe_create(const Pipe* e) {
                                        .layout = e->layout};
     VkPipeline p = VK_NULL_HANDLE;
     VK_OK(vkCreateGraphicsPipelines(g_vk.dev, g_pcache, 1, &gi, NULL, &p));
-    if (made.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT)
-        __atomic_add_fetch(e->prewarm ? &g_pf.hits : &g_pipe_hits, 1, __ATOMIC_RELAXED);
+    e->hit = (made.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
+    if (e->hit) __atomic_add_fetch(e->prewarm ? &g_pf.hits : &g_pipe_hits, 1, __ATOMIC_RELAXED);
     return p;
+}
+static void first_use_gfx_log(const Pipe* e, u64 start_ns, u64 end_ns) {
+    const int take = first_use_line_take();
+    if (take == FIRST_USE_LINE_NONE) return;
+    char line[FIRST_USE_LINE_MAX];
+    if (take == FIRST_USE_LINE_LIMIT) {
+        first_use_format_limit(line, sizeof line);
+    } else {
+        const FirstUseGfx g = {.key = e->h,
+                               .vs = e->vs_hash,
+                               .fs = e->fs_hash,
+                               .lead = first_use_lead_ms(e->set_ns, e->req_ns),
+                               .queue_ns = start_ns > e->req_ns ? start_ns - e->req_ns : 0,
+                               .make_ns = end_ns > start_ns ? end_ns - start_ns : 0,
+                               .hit = e->hit};
+        first_use_format_gfx(&g, line, sizeof line);
+    }
+    LOG("%s\n", line);
 }
 /* e's pipeline, made here. One a draw asked for is kept in the file (pf_pipe_record): once made when the GPU thread
    makes it (record), and when it queues it for a worker otherwise, as the file's tables are the GPU thread's */
-static VkPipeline pipe_make(const Pipe* e, int record) {
+static VkPipeline pipe_make(Pipe* e, int record) {
     SNX_ZONE_T(z_pipe, "pipeline make", "hash %016llx", (unsigned long long)e->h);
     u64 t0 = plat_ns();
     SNX_ZONE(z, "pipeline make");
@@ -955,8 +1001,10 @@ static VkPipeline pipe_make(const Pipe* e, int record) {
     if (e->prewarm)
         __atomic_add_fetch(&g_pf.made, 1, __ATOMIC_RELAXED);
     else {
-        __atomic_add_fetch(&g_pipe_make_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+        const u64 end_ns = plat_ns();
+        __atomic_add_fetch(&g_pipe_make_ns, end_ns - t0, __ATOMIC_RELAXED);
         if (p && record) pf_pipe_record(&e->k);
+        if (g_perf_pipes) first_use_gfx_log(e, t0, end_ns);
     }
     return p;
 }
@@ -968,22 +1016,84 @@ static PCond g_pj_work, g_pj_done;
 static Pipe *g_pj_head, *g_pj_tail; /* a draw's */
 static Pipe *g_pw_head, *g_pw_tail; /* the file's */
 static int g_pj_started, g_pj_threads;
+static int g_pj_cs_active; /* workers with a compute job now (g_pj_lock) */
+/* a compute job is queued: start the workers if needed and wake one to take it before a draw job */
+static void pipe_cs_wake(void) {
+    pm_lock(&g_pj_lock);
+    if (pipe_workers()) pc_signal(&g_pj_work);
+    pm_unlock(&g_pj_lock);
+}
+static void pipe_cs_job_log(const CsPrepareWork* work, int ok, u64 end_ns) {
+    const int take = first_use_line_take();
+    if (take == FIRST_USE_LINE_NONE) return;
+    char line[FIRST_USE_LINE_MAX];
+    if (take == FIRST_USE_LINE_LIMIT) {
+        first_use_format_limit(line, sizeof line);
+    } else {
+        const FirstUseCsJob j = {.content = work->content,
+                                 .ok = ok,
+                                 .queue_ns = work->take_ns > work->request_ns ? work->take_ns - work->request_ns : 0,
+                                 .make_ns = end_ns > work->take_ns ? end_ns - work->take_ns : 0};
+        first_use_format_cs_job(&j, line, sizeof line);
+    }
+    LOG("%s\n", line);
+}
+/* a compute job the worker took from cs_prepare; the job owns the result until the dispatch takes it */
+static void pipe_cs_job(CsPrepareJob* job, const CsPrepareWork* work) {
+    VkCsBuilt* built = malloc(sizeof *built);
+    int ok = 0;
+    if (!built) {
+        cs_prepare_failed(job);
+    } else {
+        vk_cs_pipe_build(work->code, work->lx, work->ly, work->lz, work->shared, 0, 0, 0, 0, 1, built);
+        if (built->failed) {
+            vk_cs_built_free(built);
+            cs_prepare_failed(job);
+        } else if (cs_prepare_ready(job, built->key, built)) {
+            ok = 1;
+        } else {
+            vk_cs_built_free(built);
+        }
+    }
+    if (g_perf_pipes) pipe_cs_job_log(work, ok, plat_ns());
+}
 static void pipe_worker(void* arg) {
     (void)arg;
     SNX_THREAD_NAME("Vulkan pipelines");
     for (;;) {
-        Pipe* e;
+        Pipe* e = NULL;
         VkPipeline p;
+        CsPrepareWork cw;
+        CsPrepareJob* job = NULL;
+        int cs = 0;
         pm_lock(&g_pj_lock);
-        while (!g_pj_head && !g_pw_head) pc_wait(&g_pj_work, &g_pj_lock, -1);
-        if (g_pj_head) {
-            e = g_pj_head;
-            g_pj_head = e->job;
-            if (!g_pj_head) g_pj_tail = NULL;
-        } else {
-            e = g_pw_head;
-            g_pw_head = e->job;
-            if (!g_pw_head) g_pw_tail = NULL;
+        for (;;) {
+            if (cs_prepare_compute_first(g_pj_threads, g_pj_cs_active) && cs_prepare_take_queued(&cw, &job)) {
+                g_pj_cs_active++;
+                cs = 1;
+                break;
+            }
+            if (g_pj_head) {
+                e = g_pj_head;
+                g_pj_head = e->job;
+                if (!g_pj_head) g_pj_tail = NULL;
+                break;
+            }
+            if (g_pw_head) {
+                e = g_pw_head;
+                g_pw_head = e->job;
+                if (!g_pw_head) g_pw_tail = NULL;
+                break;
+            }
+            pc_wait(&g_pj_work, &g_pj_lock, -1);
+        }
+        if (cs) {
+            pm_unlock(&g_pj_lock);
+            pipe_cs_job(job, &cw);
+            pm_lock(&g_pj_lock);
+            g_pj_cs_active--;
+            pm_unlock(&g_pj_lock);
+            continue;
         }
         e->queued = 0;
         pm_unlock(&g_pj_lock);
@@ -1015,7 +1125,7 @@ static int pipe_workers(void) {
         pc_init(&g_pj_work);
         pc_init(&g_pj_done);
         for (int i = 0; i < n; i++)
-            if (!plat_thread(pipe_worker, NULL, (size_t)1 << 20)) g_pj_threads++;
+            if (!plat_thread(pipe_worker, NULL, PIPE_THREAD_STACK)) g_pj_threads++;
     }
     return g_pj_threads;
 }
@@ -1107,6 +1217,12 @@ static Pipe* pipe_entry(const PipeKey* k, int* found) {
     p->h = h;
     p->layout = vk_playout(k->arrays);
     p->fs = k->fs ? k->fs : null_fs();
+    if (g_perf_pipes) {
+        p->set_ns = first_use_gfx_set_ns();
+        p->req_ns = plat_ns();
+        p->vs_hash = sh_hash_of_module(k->vs);
+        p->fs_hash = k->fs ? sh_hash_of_module(k->fs) : 0;
+    }
     p->next = g_pipeh[b];
     g_pipeh[b] = p;
     g_pipes_new++;
@@ -1923,8 +2039,8 @@ static void pf_start_load(void) {
     snx_path_native(g_pf.ship_path);
     snx_path_native(g_pf.scan_path);
     if (g_settings.prepare_shaders) ship_snapshot(); /* before the game's first thread writes its data */
-    /* the translator's recursion wants the GPU thread's stack */
-    if (plat_thread(pf_load_thread, &g_pf, (size_t)16 << 20)) pf_load(NULL); /* no thread: read here */
+    /* the translator's recursion needs the 16 MiB stack */
+    if (plat_thread(pf_load_thread, &g_pf, PIPE_THREAD_STACK)) pf_load(NULL); /* no thread: read here */
 }
 /* the reading thread's shaders and pipelines into the tables, waiting for it the first time a draw needs them
    (vk_lock). Not for the pass, which may run on long after */

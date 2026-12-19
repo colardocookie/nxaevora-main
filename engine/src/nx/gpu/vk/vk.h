@@ -1101,6 +1101,22 @@ void vk_pipeline_prepare(struct RendererPrepare* p);
 
 /* compute.c */
 void vk_dispatch(GpuChannel* ch, const u32* q, u64 code);
+/* one compute pipeline's translation, module and pipeline, owned by the caller; no_read fails on any constant
+   buffer read */
+typedef struct {
+    u64 key;
+    u64 code_hash;
+    VkPipeline pipe;
+    VkShaderModule mod;
+    ShaderInfo si;
+    VkCbReads cbr;
+    u64 translate_ns, module_ns, make_ns;
+    int failed;
+} VkCsBuilt;
+void vk_cs_pipe_build(const u8* code, u32 lx, u32 ly, u32 lz, u32 shm, u64 tex_int, u64 tex_sint, u32 image,
+                      u32 image_sint, int no_read, VkCsBuilt* out);
+void vk_cs_built_free(VkCsBuilt* b); /* destroys the pipeline, module and reads, then frees b */
+void vk_compute_stats(u64* pipes, u64* ms); /* compute pipelines made so far, and their GPU thread time in ms */
 void vk_compute_land(void); /* pending compute results into guest memory, now */
 /* the compute results so far, submitted and put aside to land later: the batch to wait for (0: none pending) */
 u64 vk_compute_put_aside(void);
