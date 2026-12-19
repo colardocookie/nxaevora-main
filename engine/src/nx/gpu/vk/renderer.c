@@ -798,6 +798,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
                     (unsigned long long)(upload_bytes >> 20), (unsigned long long)slow_frames,
                     (unsigned long long)(slowest_ns / 1000000), (unsigned long long)cs_pipes,
                     (unsigned long long)cs_ms);
+                if (g_vk.has_pipe_parts) vk_pipeline_parts_stats_log();
                 slow_frames = slowest_ns = 0;
                 u64 early_made, early_hits, early_left;
                 vk_pipeline_prewarm_stats(&early_made, &early_hits, &early_left);

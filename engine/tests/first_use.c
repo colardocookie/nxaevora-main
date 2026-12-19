@@ -40,10 +40,11 @@ static void test_format_gfx(void) {
                      .lead = 42,
                      .queue_ns = 1234567,
                      .make_ns = 59000000,
-                     .hit = 1};
+                     .hit = 1,
+                     .fast = 0};
     const char* want =
         "first-use: gfx key=0123456789abcdef vs=1111111122222222 fs=3333333344444444 lead=42 queue=1.234 make=59.000 "
-        "hit=1";
+        "hit=1 fast=0";
     char line[FIRST_USE_LINE_MAX];
     CHECK(first_use_format_gfx(&g, line, sizeof line) == strlen(want));
     CHECK(!strcmp(line, want));
@@ -52,10 +53,40 @@ static void test_format_gfx(void) {
     CHECK(first_use_format_gfx(&g, line, sizeof line) > 0);
     CHECK(!strcmp(line,
                   "first-use: gfx key=0123456789abcdef vs=1111111122222222 fs=3333333344444444 lead=-1 queue=1.234 "
-                  "make=59.000 hit=0"));
+                  "make=59.000 hit=0 fast=0"));
+    g.fast = 1;
+    CHECK(first_use_format_gfx(&g, line, sizeof line) > 0);
+    CHECK(!strcmp(line,
+                  "first-use: gfx key=0123456789abcdef vs=1111111122222222 fs=3333333344444444 lead=-1 queue=1.234 "
+                  "make=59.000 hit=0 fast=1"));
     CHECK(first_use_format_gfx(NULL, line, sizeof line) == 0 && line[0] == 0);
     CHECK(first_use_format_gfx(&g, NULL, sizeof line) == 0);
     CHECK(first_use_format_gfx(&g, line, 0) == 0);
+}
+
+static void test_format_gfx_link(void) {
+    FirstUseGfxLink l = {.key = 0x0123456789abcdefull,
+                         .vs = 0x1111111122222222ull,
+                         .fs = 0x3333333344444444ull,
+                         .vi_ns = 1234567,
+                         .out_ns = 0,
+                         .link_ns = 59000000};
+    const char* want =
+        "first-use: gfx-link key=0123456789abcdef vs=1111111122222222 fs=3333333344444444 vi_ms=1.234 out_ms=0.000 "
+        "link_ms=59.000";
+    char line[FIRST_USE_LINE_MAX];
+    CHECK(first_use_format_gfx_link(&l, line, sizeof line) == strlen(want));
+    CHECK(!strcmp(line, want));
+    l.vi_ns = 0;
+    l.out_ns = 2345678;
+    l.link_ns = 0;
+    CHECK(first_use_format_gfx_link(&l, line, sizeof line) > 0);
+    CHECK(!strcmp(line,
+                  "first-use: gfx-link key=0123456789abcdef vs=1111111122222222 fs=3333333344444444 vi_ms=0.000 "
+                  "out_ms=2.345 link_ms=0.000"));
+    CHECK(first_use_format_gfx_link(NULL, line, sizeof line) == 0 && line[0] == 0);
+    CHECK(first_use_format_gfx_link(&l, NULL, sizeof line) == 0);
+    CHECK(first_use_format_gfx_link(&l, line, 0) == 0);
 }
 
 static void test_format_cs(void) {
@@ -129,6 +160,7 @@ int main(void) {
     test_lead();
     test_span();
     test_format_gfx();
+    test_format_gfx_link();
     test_format_cs();
     test_format_cs_job();
     test_limit();

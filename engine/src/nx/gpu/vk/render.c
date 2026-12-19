@@ -433,6 +433,7 @@ static void plain_state(VkCommandBuffer cb, VkRect2D sc) {
     rec_CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
     rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
     if (g_vk.has_feedback_dynamic) rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, VK_IMAGE_ASPECT_NONE);
+    if (g_vk.has_pipe_parts) rec_CmdSetDepthClampEnableEXT(cb, VK_FALSE);
 }
 
 /* a channel's render enable predicate (gpu.h render_pred, 0 none) around one of its draws or clears, inside the
@@ -2403,7 +2404,7 @@ static struct {
     VkPipeline pipe;
     VkPipelineLayout layout; /* the one sets were bound through: another may disturb them */
     VkDescriptorSet sets[5];
-    u32 fb, cull, front, topo, restart, discard, bias_on, dt, dw, dcmp, dbounds, st;
+    u32 fb, cull, front, topo, restart, discard, bias_on, clamp, dt, dw, dcmp, dbounds, st;
     VkViewport vp[GUEST_VIEWPORTS];
     VkRect2D sc[GUEST_VIEWPORTS];
     u32 viewports;
@@ -4177,6 +4178,7 @@ retry:
     if (g_vk.has_feedback_dynamic)
         DYN(fb, fb ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_NONE,
             rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, fb ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_NONE));
+    if (g_vk.has_pipe_parts) DYN(clamp, k->depth_clamp, rec_CmdSetDepthClampEnableEXT(cb, k->depth_clamp));
     VkDescriptorSet sets[2] = {vset, fset};
     VkPipelineLayout layout = vk_playout(k->arrays);
     if (g_dyn.layout != layout) { /* the sets bound through another layout are bound again */
@@ -4571,6 +4573,7 @@ retry:
                 rec_CmdBindVertexBuffers2(cb, k->nbind, 1, &skin.before, &before_offset, &before_size,
                                           g_vk.has_dynamic_stride ? &stride : NULL);
                 if (g_vk.has_feedback_dynamic) rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, VK_IMAGE_ASPECT_NONE);
+                if (g_vk.has_pipe_parts) rec_CmdSetDepthClampEnableEXT(cb, sk.depth_clamp);
                 rec_CmdSetDepthTestEnable(cb, 0);
                 rec_CmdSetDepthWriteEnable(cb, 0);
                 rec_CmdSetStencilTestEnable(cb, 0);
@@ -4631,6 +4634,7 @@ retry:
                     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, (u32)fset_index, 1, &oset, 0,
                                               NULL);
                     if (g_vk.has_feedback_dynamic) rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, VK_IMAGE_ASPECT_NONE);
+                    if (g_vk.has_pipe_parts) rec_CmdSetDepthClampEnableEXT(cb, ok.depth_clamp);
                     rec_CmdSetDepthTestEnable(cb, 1);
                     rec_CmdSetDepthWriteEnable(cb, 0);
                     rec_CmdSetDepthCompareOp(cb, VK_COMPARE_OP_EQUAL);

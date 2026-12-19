@@ -55,10 +55,25 @@ size_t first_use_format_gfx(const FirstUseGfx* g, char* out, size_t size) {
     }
     const FirstUseSpan q = first_use_span(g->queue_ns), m = first_use_span(g->make_ns);
     const int n = snprintf(out, size,
-        "first-use: gfx key=%016llx vs=%016llx fs=%016llx lead=%lld queue=%llu.%03llu make=%llu.%03llu hit=%d",
+        "first-use: gfx key=%016llx vs=%016llx fs=%016llx lead=%lld queue=%llu.%03llu make=%llu.%03llu hit=%d fast=%d",
         (unsigned long long)g->key, (unsigned long long)g->vs, (unsigned long long)g->fs, (long long)g->lead,
         (unsigned long long)q.ms, (unsigned long long)q.frac, (unsigned long long)m.ms,
-        (unsigned long long)m.frac, g->hit);
+        (unsigned long long)m.frac, g->hit, g->fast);
+    return format_done(out, size, n);
+}
+size_t first_use_format_gfx_link(const FirstUseGfxLink* l, char* out, size_t size) {
+    if (!out || !size) return 0;
+    if (!l) {
+        out[0] = 0;
+        return 0;
+    }
+    const FirstUseSpan vi = first_use_span(l->vi_ns), o = first_use_span(l->out_ns),
+                       lk = first_use_span(l->link_ns);
+    const int n = snprintf(out, size,
+        "first-use: gfx-link key=%016llx vs=%016llx fs=%016llx vi_ms=%llu.%03llu out_ms=%llu.%03llu link_ms=%llu.%03llu",
+        (unsigned long long)l->key, (unsigned long long)l->vs, (unsigned long long)l->fs, (unsigned long long)vi.ms,
+        (unsigned long long)vi.frac, (unsigned long long)o.ms, (unsigned long long)o.frac, (unsigned long long)lk.ms,
+        (unsigned long long)lk.frac);
     return format_done(out, size, n);
 }
 size_t first_use_format_cs(const FirstUseCs* c, char* out, size_t size) {

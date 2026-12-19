@@ -943,6 +943,12 @@ add_executable(snx-test-cs-prepare cs_prepare.c "${PROJECT_SOURCE_DIR}/src/nx/gp
 snx_test_target(snx-test-cs-prepare 11)
 add_test(NAME cs_prepare COMMAND snx-test-cs-prepare)
 
+# The graphics pipeline libraries' key checks, sub keys and state fills (gpu/vk/pipe_parts.c), with Vulkan stubs
+add_executable(snx-test-pipe-parts pipe_parts.c)
+snx_test_target(snx-test-pipe-parts 11)
+target_link_libraries(snx-test-pipe-parts PRIVATE snx_nx_flags)
+add_test(NAME pipe_parts COMMAND snx-test-pipe-parts)
+
 add_executable(snx-test-frame-log frame_log.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/frame_log.c")
 snx_test_target(snx-test-frame-log 11)
 add_test(NAME frame_log COMMAND snx-test-frame-log)
