@@ -252,7 +252,8 @@ static void vkr_method_barrier(int kind)
 	const int mode = g_perf_barrier_coalesce;
 	if (mode && (kind == 0 || kind == 2 || kind == 4)) {
 		g_method_barriers.kinds[kind / 2]++;
-		if (!vk_barrier_should_emit(mode, kind, vk_render_is_open(), g_full_barrier_clean)) {
+		if (!vk_barrier_should_emit(mode, kind, vk_render_is_open(), vk_render_has_feedback(),
+					    g_full_barrier_clean)) {
 			g_method_barriers.elided++;
 			vk_unlock();
 			return;

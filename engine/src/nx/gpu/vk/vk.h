@@ -1146,6 +1146,7 @@ u64 vk_cs_skipped(char* why, size_t size);
 extern u8 g_full_barrier_clean;
 static inline void vk_barrier_mark_dirty(void) { g_full_barrier_clean = 0; }
 int vk_render_is_open(void);
+int vk_render_has_feedback(void); /* the open pass has targets that its draws sample */
 void vk_render_end(void); /* ends the dynamic rendering pass, if one is open */
 /* the clear part of the swapchain, x, y, w and h in its pixels */
 void vk_ui_clear_part(int safe[4]);

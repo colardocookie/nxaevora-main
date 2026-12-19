@@ -43,15 +43,16 @@ enum { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 = 1, VK_STRUCTURE_TYPE_DEPENDENCY_INFO
        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT = 8, VK_ACCESS_2_MEMORY_WRITE_BIT = 1, VK_ACCESS_2_MEMORY_READ_BIT = 2 };
 static int g_rec, g_rec_cb = 1, locked, ends, emitted;
 static struct { int shader_generation; } g_vk;
-static struct { int open; } g_rp;
+static struct { int open, fb; } g_rp;
 #define LOG printf
 static void vk_lock(void) { assert(!locked); locked = 1; }
 static void vk_unlock(void) { assert(locked); locked = 0; }
-static void vk_render_end(void) { assert(locked); ends++; g_rp.open = 0; }
+static void vk_render_end(void) { assert(locked); ends++; g_rp.open = g_rp.fb = 0; }
 static int vk_cmd(void) { return g_rec_cb; }
 """
 head += section("vk.h", "extern u8 g_full_barrier_clean;", "int vk_render_is_open(")
-head += section("render.c", "int vk_render_is_open(void)", "\n") + "\n"
+for first in ("int vk_render_is_open(void)", "int vk_render_has_feedback(void)"):
+    head += section("render.c", first, "\n") + "\n"
 head += section("record.c", "u8 g_full_barrier_clean;", "static void wake(")
 head += r"""
 typedef unsigned u32, VkBuffer, VkIndexType, VkDeviceSize, VkQueryPool, VkQueryResultFlags;
@@ -119,6 +120,10 @@ int main(void) {
             method(2, !(mode & 2));
             g_rp.open = 1;
             method(4, !(mode & 4));
+            g_rp.open = g_rp.fb = 1;
+            method(2, 1);
+            g_rp.open = g_rp.fb = 1;
+            method(4, 1);
             g_rp.open = 1;
             method(0, 1);
             int gen = g_vk.shader_generation;
@@ -130,10 +135,10 @@ int main(void) {
             vk_barrier_mark_dirty();
             method(0, 1);
             assert(g_method_barriers.kinds[0] == (mode ? 6 : 0));
-            assert(g_method_barriers.kinds[1] == (mode ? 2 : 0));
-            assert(g_method_barriers.kinds[2] == (mode ? 2 : 0));
+            assert(g_method_barriers.kinds[1] == (mode ? 3 : 0));
+            assert(g_method_barriers.kinds[2] == (mode ? 3 : 0));
             assert(g_method_barriers.emitted == (mode ? (u64)(emitted - start) : 0));
-            assert(g_method_barriers.emitted + g_method_barriers.elided == (mode ? 10 : 0));
+            assert(g_method_barriers.emitted + g_method_barriers.elided == (mode ? 12 : 0));
             barrier_line();
             assert(!g_method_barriers.emitted && !g_method_barriers.elided);
         }

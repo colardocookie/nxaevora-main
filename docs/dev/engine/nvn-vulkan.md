@@ -283,7 +283,8 @@ A full method barrier orders earlier writes before subsequent reads and writes. 
 barrier can reuse that dependency outside a rendering pass if the frame command buffer has recorded nothing
 since. A command on either recording path, a submission, a new command buffer or a renderer reset ends reuse.
 Bits 1 and 2 rely on resource tracking for texture data cache invalidations and idle waits, even inside a pass.
-They can change ordering. CPU releases still wait for completion. With any bit set, `perf-barrier-coalesce`
+A pass whose draws sample its own targets keeps all barriers, because the order inside it covers only the same
+pixel. Bits 1 and 2 can change ordering. CPU releases still wait for completion. With any bit set, `perf-barrier-coalesce`
 reports the average counts per frame every 600 presents. The fields `k0`, `k2` and `k4` count fragment barriers,
 texture data cache invalidations and idle waits.
 
