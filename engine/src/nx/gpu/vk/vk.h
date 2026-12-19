@@ -62,7 +62,7 @@ typedef struct {
        asks for it (experimental): FFmpeg's Vulkan decoder decodes on it (vk/nvdec.c), told of the device by the
        extensions and features enabled */
     u32 video_family;
-    const char* dev_ext[24];
+    const char* dev_ext[30]; /* 22 enabled names at most, and 8 from an upscaler adapter */
     u32 dev_ext_n;
     VkPhysicalDeviceFeatures2 feat2; /* feat, with the 1.1 to 1.3 features enabled chained */
     VkPhysicalDeviceVulkan11Features feat11;
@@ -104,6 +104,9 @@ typedef struct {
        pipeline flag, and ordered within the pass by a barrier there (dynamicRenderingLocalRead) or else by beginning
        the pass again */
     int has_feedback, has_feedback_dynamic, has_local_read;
+    /* VK_EXT_graphics_pipeline_library with VK_KHR_pipeline_library, fast linking and dynamic depth clamp
+       (SNX_ARCEUS_PIPE_PARTS=1): the guest pipelines keep depth clamp as dynamic state */
+    int has_pipe_parts;
     /* VK_EXT_conditional_rendering: a render enable comparing a samples-passed count not known yet with zero
        predicates its draws on the GPU (gpu/vk/query.c) instead of waiting for the count */
     int has_cond_render;
@@ -340,6 +343,7 @@ void rec_CmdSetPrimitiveRestartEnable(VkCommandBuffer cb, VkBool32 on);
 void rec_CmdSetRasterizerDiscardEnable(VkCommandBuffer cb, VkBool32 on);
 void rec_CmdSetLineWidth(VkCommandBuffer cb, float width);
 void rec_CmdSetDepthBiasEnable(VkCommandBuffer cb, VkBool32 on);
+void rec_CmdSetDepthClampEnableEXT(VkCommandBuffer cb, VkBool32 on);
 void rec_CmdSetDepthBias(VkCommandBuffer cb, float constant, float clamp, float slope);
 void rec_CmdSetDepthTestEnable(VkCommandBuffer cb, VkBool32 on);
 void rec_CmdSetDepthWriteEnable(VkCommandBuffer cb, VkBool32 on);
@@ -1087,6 +1091,8 @@ VkPipeline vk_pipeline_now(VkPipeline h, int* pending);
 /* so far: pipelines made, how many of them the pipeline cache had, ms the workers took making them, ms the GPU thread
    waited for new ones, shaders translated, ms translating them */
 void vk_pipeline_stats(u64* pipes, u64* hits, u64* make_ms, u64* wait_ms, u64* shaders, u64* shader_ms);
+/* with has_pipe_parts: the fast links made, their mean and largest time, and the no-link reasons */
+void vk_pipeline_parts_stats_log(void);
 void vk_tex_stats(u64* uploads, u64* bytes); /* texture uploads from guest memory so far, and their bytes */
 u64 vk_rt_made(void);                         /* render targets made so far */
 VkPipelineCache vk_pipeline_cache(void); /* for pipelines made elsewhere (compute) */

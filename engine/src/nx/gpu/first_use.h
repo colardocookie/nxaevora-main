@@ -22,7 +22,14 @@ typedef struct {
     uint64_t queue_ns;    /* first request to the start of the make */
     uint64_t make_ns;     /* start of the make to its end */
     int hit;              /* the pipeline cache had the pipeline */
+    int fast;             /* the entry had a fast link */
 } FirstUseGfx;
+
+typedef struct {
+    uint64_t key, vs, fs; /* the pipeline key and the shader hashes */
+    uint64_t vi_ns, out_ns; /* the vertex input and fragment output library makes, 0 when they were there */
+    uint64_t link_ns;       /* the link call */
+} FirstUseGfxLink;
 
 typedef struct {
     uint64_t code; /* the code hash of the compute program */
@@ -54,6 +61,7 @@ uint64_t first_use_cs_set_ns(void);
 int64_t first_use_lead_ms(uint64_t set_ns, uint64_t request_ns);
 FirstUseSpan first_use_span(uint64_t ns);
 size_t first_use_format_gfx(const FirstUseGfx* g, char* out, size_t size);
+size_t first_use_format_gfx_link(const FirstUseGfxLink* l, char* out, size_t size);
 size_t first_use_format_cs(const FirstUseCs* c, char* out, size_t size);
 size_t first_use_format_cs_job(const FirstUseCsJob* j, char* out, size_t size);
 size_t first_use_format_limit(char* out, size_t size);
