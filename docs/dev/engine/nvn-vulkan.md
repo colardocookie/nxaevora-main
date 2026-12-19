@@ -280,6 +280,7 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 | `SNX_ARCEUS_PERF_COMPUTE_SUBMIT` | 0 | Deferred dispatches share the next submission. Set 1 to submit each deferred dispatch immediately. |
 | `SNX_ARCEUS_PERF_CPU_FAST` | 3 | Add 1 to reuse staged data within a frame and 2 to skip clean dynamic state. Set 0 to disable. |
 | `SNX_ARCEUS_PERF_PEND_GAIN` | 3 | Add 1 to track newly covered pages and 2 to copy texture and sampler headers by word. Set 0 to disable. |
+| `SNX_ARCEUS_PERF_OUT_POOL` | 1 | Reuse allocations for graphics results up to 64 KiB. Set 0 to disable. |
 
 A submission can reuse staged bytes only in the original frame with write tracking and an unchanged
 mapping. GPU-owned data still needs a fresh copy after a submission. Changes to the viewport, raster
@@ -303,6 +304,10 @@ A cached range that shares a page with a pending result still checks every addit
 checks for newly covered pages, including aliases and remapped pages. Held transform feedback results
 count toward coverage. A replacement registers its pages before the old result retires so continuous
 coverage does not look like a new write. Compute additions keep their own checks.
+
+The renderer keeps up to 8 MiB of freed blocks in eight size classes. Reuse clears the result header.
+The producer fills the page lists and original bytes before use. Larger allocations bypass the pool.
+Renderer teardown releases the cached blocks.
 
 These log and profile switches are off unless set:
 

@@ -40,6 +40,9 @@ def between(text, first, last):
 HEAD = r'''
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/readwatch.h"
+#include "nx/gpu/vk/out_pool.h"
+static int g_perf_out_pool;
+static OutPool g_out_pool;
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,6 +64,7 @@ static u32 vk_mem_flags(VmaAllocation mem) { (void)mem; return 0; }
 #define LOG(...) do { if (0) printf(__VA_ARGS__); } while (0)
 typedef int RangePages;
 typedef struct GfxOut {
+    u32 pool_cap;
     u64 addr, size, off, frame, frame_id, seq;
     VkBuffer buf;
     int ok, alias, alias_bytes, composed, passed_held;
@@ -557,7 +561,7 @@ int main(void) {
 
 def main():
     buffer = (SRC / "nx/gpu/vk/buffer.c").read_text()
-    code = HEAD
+    code = HEAD + function(buffer, "static void gfx_out_release(")
     code += between(buffer, "/* SNX_ARCEUS_XFB_HOLD: a capture copy passes over", "/* SNX_ARCEUS_PERF_TIMES (PERF-11)")
     code += between(buffer, "static u64 g_out_write_work;", "void vk_buf_writable_commit(void) {")
     for sig in ["void vk_buf_writable_abort(void) {", "void vk_buf_writable_commit(void) {", "static void src_walked(", "static void wr_step(", "static int out_any_meets(",

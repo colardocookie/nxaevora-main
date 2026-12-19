@@ -45,6 +45,9 @@ HEAD = r'''
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/landing.h"
 #include "nx/gpu/vk/readwatch.h"
+#include "nx/gpu/vk/out_pool.h"
+static int g_perf_out_pool;
+static OutPool g_out_pool;
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -3155,6 +3158,7 @@ def main():
     body += "static u64 g_held_count;\nstatic u64 g_held_landed_total;\n"
     body += between(buffer, "/* SNX_ARCEUS_XFB_HOLD: a capture copy passes over", "/* SNX_ARCEUS_PERF_TIMES (PERF-11)")
     body += function(buffer, "static u64 out_block(")
+    body += function(buffer, "static void gfx_out_release(")
     body += STUBS
     body += between(buffer, "/* SNX_ARCEUS_PERF_COMPARE=2 (PERF-28 3): the results not landed yet",
                     "/* e has landed")

@@ -20,6 +20,7 @@
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/tracy.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/out_pool.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/runtime/platform/tracy.h"
@@ -272,6 +273,7 @@ typedef struct GfxOut {
     u64 hmark_closure; /* the closure HeldSet that last marked this held result */
     u8 in_out; /* ordinary result in g_out (from its commit until a landing takes it out): gfx_gpu_src walks it */
     u8 held;   /* SNX_ARCEUS_XFB_HOLD: an XFB result that stays on the GPU until an access or its end needs it */
+    u32 pool_cap; /* SNX_ARCEUS_PERF_OUT_POOL: bucket capacity in bytes, 0 when allocated directly */
     struct GfxOut *next, *hprev; /* next in its list; hprev in g_held */
 } GfxOut;
 static GfxOut *g_prep, *g_prep_tail, *g_out, *g_out_tail;
@@ -363,11 +365,44 @@ static u64 out_block(u32 npages, u32 len) { return sizeof(GfxOut) + 2 * (u64)npa
 static void unlocked_note(int k) {
     if (g_perf_probes && !vk_lock_depth()) __atomic_fetch_add(&g_perf_vkx.unlocked[k], 1, __ATOMIC_RELAXED);
 }
+/* SNX_ARCEUS_PERF_OUT_POOL: GfxOut freelist pool under vk_lock (default 1). */
+static int g_perf_out_pool = -1;
+static OutPool g_out_pool;
+static int perf_out_pool_on(void) {
+    if (g_perf_out_pool < 0) {
+        const char* raw = getenv("SNX_ARCEUS_PERF_OUT_POOL");
+        int k = out_pool_key(raw);
+        if (k < 0) {
+            LOG("vulkan: SNX_ARCEUS_PERF_OUT_POOL is not 0 or 1 (%s): off\n", raw);
+            k = 0;
+        }
+        g_perf_out_pool = k;
+        if (g_perf_out_pool)
+            LOG("vulkan: SNX_ARCEUS_PERF_OUT_POOL=1: 8-bucket GfxOut freelist pool on (<=64 KiB, 8 MiB cap)\n");
+    }
+    return g_perf_out_pool;
+}
+static void gfx_out_release(GfxOut* o) {
+    if (!o) return;
+    if (g_perf_out_pool == 1 && o->pool_cap)
+        out_pool_free(&g_out_pool, o, o->pool_cap);
+    else
+        free(o);
+}
 static GfxOut* gfx_out_new(u32 npages, u32 len) {
     unlocked_note(VKU_OUT_NEW);
     const u64 a0 = g_perf_probes ? plat_ns() : 0;
-    GfxOut* o = calloc(1, (size_t)out_block(npages, len));
-    if (!o) return NULL;
+    const u64 need = out_block(npages, len);
+    GfxOut* o;
+    if (perf_out_pool_on()) {
+        u32 cap = 0;
+        o = out_pool_alloc(&g_out_pool, (size_t)need, sizeof *o, &cap);
+        if (!o) return NULL;
+        o->pool_cap = cap;
+    } else {
+        o = calloc(1, (size_t)need);
+        if (!o) return NULL;
+    }
     if (a0) perf_wait_note(PW_ALLOC, NULL, plat_ns() - a0); /* PERF-34: the block made */
     if (g_perf_probes) perf_mem_alloc(&g_perf_mem, out_block(npages, len) >= 4096 ? PMA_RESULT : PMA_RESULT_SMALL,
                                       out_block(npages, len));
@@ -456,7 +491,7 @@ void vk_buf_writable_abort(void) {
         g_prep = o->next;
         walk_remove(o);
         if (g_perf_probes) perf_mem_free(&g_perf_mem, g_perf_release_thread, out_block(o->npages, o->size));
-        free(o);
+        gfx_out_release(o);
     }
     g_prep_tail = NULL;
 }
@@ -1106,7 +1141,7 @@ static void held_remove(GfxOut* o) {
 /* Frees a result that ends without a landing (supersede or drop). Under vk_lock. */
 static void result_free(GfxOut* o) {
     if (g_perf_probes) perf_mem_free(&g_perf_mem, g_perf_release_thread, out_block(o->npages, o->size));
-    free(o);
+    gfx_out_release(o);
 }
 /* The body of one landing: o has left its list and index; its bytes land, later composed results rebase, and it
    frees. pages_pending: its page records still count and leave after the write. Under vk_lock. */
@@ -1174,7 +1209,7 @@ static void out_land_body(GfxOut* o, int pages_pending, u64* xl) {
         perf_sub_landed(&g_perf, o->frame, plat_ns()); /* PERF-33: a result of that submission */
     }
     if (xl) xl_t = plat_ns();
-    free(o);
+    gfx_out_release(o);
     if (xl) xl_step(&xl_t, xl, XL_FREE);
     if (loop0) __atomic_fetch_add(&g_perf_handoff.land_loop_ns, plat_ns() - loop0, __ATOMIC_RELAXED);
     g_out_landing--;
@@ -3079,7 +3114,7 @@ static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     if (align < g_vk.props.limits.nonCoherentAtomSize) align = g_vk.props.limits.nonCoherentAtomSize;
     o->ptr = vk_stage_output(len, align, buf, off, &o->mem);
     if (!o->ptr) {
-        free(o);
+        gfx_out_release(o);
         return 0;
     }
     wr_step(&wr_t, st, PWS_STAGE);
@@ -3089,7 +3124,7 @@ static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     } else if (!owned) {
         const u8* src = guest_bytes(gva, len);
         if (!src) {
-            free(o);
+            gfx_out_release(o);
             return 0;
         }
         readwatch_gpu_bracket(gva, len, 0);
@@ -3101,7 +3136,7 @@ static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     wr_step(&wr_t, st, PWS_MAP);
     if (owned) {
         if (!writable_owned(o, gva, len, *buf, *off)) {
-            free(o);
+            gfx_out_release(o);
             return 0;
         }
     } else
@@ -4328,4 +4363,5 @@ void vk_buf_forget_all(void) {
             vb_free(i);
         }
     vk_buf_mapping_changed();
+    out_pool_drain(&g_out_pool);
 }
