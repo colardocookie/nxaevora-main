@@ -21,6 +21,7 @@ See [arceus-timing.md](arceus-timing.md).
 | `SNX_ARCEUS_SCENE_SCALE` | `1/2`, `3/5`, `2/3`, `3/4`, `4/5` | unset | Sets a scene scale below native size. The rectangle is the render size. With an active upscaler, the Upscaling quality row sets it to the scale of its value, when that value fits the render resolution (see [engine-menu.md](engine-menu.md)). See `docs/records/game/arceus-timing.md`, "Scene scale". |
 | `SNX_ARCEUS_TARGET_FPS` | a number | unset | Sets the nominal frame time. It is 1 divided by the number, when that is at most 0.25 second. Otherwise, and when the switch is unset, it is a sixtieth of a second (`temporal.c:3929`, `temporal_math.h:1449`). |
 | `SNX_ARCEUS_XESS_OUTPUT=b10g11r11` | `b10g11r11` | four 32 bit floats | A test override for the XeSS output format. No run uses it. |
+| `SNX_ARCEUS_PERF_UPSCALER_FAST` | `0`, `1` | 1 | Reuse the motion format limits and batch the four image barriers after evaluation. Set 0 for individual barriers and a fresh query. |
 
 ## How it works
 
@@ -417,6 +418,17 @@ The second part is a response table. It changes one axis at a time, with the rep
 unchanged, and the edge errors of each run are printed. The table only looks at the results. The lowest error on one picture does not show which factor is wanted.
 
 The record [upscaler-selftest-runs.md](../../records/graphics/upscaler-selftest-runs.md) gives the history of single runs. It says what each run gave, and what was built but not run.
+
+## Motion format and image barriers
+
+The fast path caches the two-channel motion format capabilities for DLSS and XeSS. Each call
+still checks the requested extent against the image and framebuffer limits. The two-channel copy
+transitions directly from attachment writes to compute reads. Other motion images keep their
+existing barrier before evaluation.
+
+When the library runs, the renderer orders scene colour, depth, motion and output together in
+one command, including when evaluation returns a refusal. Each image keeps its own access masks,
+layouts and layer range. This switch does not select or load an upscaler.
 
 ## Log lines
 
