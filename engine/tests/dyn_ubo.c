@@ -16,7 +16,7 @@ static void modes(void) {
         CHECK(bad == (i > 5));
     }
     const unsigned masks[] = {0, 0x40, 0x60, 0x61};
-    CHECK(VK_POOL_TYPES_MAX == 6 && VK_DYN_UBO_MAX_PER_STAGE == 3);
+    CHECK(VK_POOL_TYPES_MAX == 6 && VK_DYN_UBO_MAX_PER_STAGE == 4);
     for (int mode = 0; mode <= 3; mode++) {
         CHECK(vk_dyn_ubo_mask(mode) == masks[mode]);
         CHECK(vk_dyn_ubo_count(mode) == (unsigned)mode);

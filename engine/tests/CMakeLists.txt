@@ -920,14 +920,14 @@ if(Python3_Interpreter_FOUND) # buffer.c's in-place reads (SNX_ARCEUS_PERF_INPLA
     endforeach()
 endif()
 
-foreach(t dyn_ubo)
+foreach(t dyn_ubo own_arena)
     string(REPLACE "_" "-" suffix "${t}")
     add_executable(snx-test-${suffix} ${t}.c)
     snx_test_target(snx-test-${suffix} 11)
     add_test(NAME ${t} COMMAND snx-test-${suffix})
 endforeach()
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
-    foreach(t dyn_ubo_bind)
+    foreach(t dyn_ubo_bind own_arena_cache)
         add_test(NAME ${t} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/${t}.py"
                  "${CMAKE_C_COMPILER}")
     endforeach()

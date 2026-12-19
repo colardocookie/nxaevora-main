@@ -196,6 +196,7 @@ void vk_finish(void); /* submits and waits until the GPU has done everything, an
 /* a save state's load (Renderer.reset): every surface, buffer and sample counter kept of the old guest memory goes */
 void vk_surf_forget_all(void);
 void vk_buf_forget_all(void);
+void vk_buf_arena_destroy(void);
 void vk_query_forget_all(void);
 u32 vk_rt_flush_all(void); /* a save: every render target's pixels written back where it can be, the count */
 /* a save state's depth targets (surface.c): every live one's pixels into io, read back (0, or -1); a load's, kept for

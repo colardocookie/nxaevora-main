@@ -1100,7 +1100,8 @@ rebind:
     u64 bufimg_off[8] = {0};
     u32 nw = 0;
     u32 cs_dyn[VK_DYN_UBO_MAX_PER_STAGE] = {0};
-    const u32 nd = vk_dyn_ubo_count(g_perf_dyn_ubo);
+    const int set_index = shader_vk_set(ST_CS);
+    const u32 nd = vk_dyn_ubo_count_stage(g_perf_dyn_ubo, set_index, g_perf_own_arena);
     for (int i = 0; i < 8; i++)
         if (p->si.cbuf_mask & (1u << i)) {
             /* only the bytes the shader reads (robust buffer access keeps reads past them in bounds, of undefined
@@ -1126,7 +1127,8 @@ rebind:
             }
             memcpy(dst, g_cb[i], n);
             memset(dst + n, 0, range - n);
-            const int dynamic = vk_dyn_ubo_offset(g_perf_dyn_ubo, (u32)i, &o, cs_dyn);
+            const int dynamic =
+                vk_dyn_ubo_offset_stage(g_perf_dyn_ubo, set_index, g_perf_own_arena, (u32)i, &o, cs_dyn);
             bi[nw] = (VkDescriptorBufferInfo){cbuf, o, range};
             w[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                            .dstSet = set,
