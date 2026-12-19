@@ -924,6 +924,10 @@ add_executable(snx-test-perf-times perf_times.c "${PROJECT_SOURCE_DIR}/src/nx/gp
 snx_test_target(snx-test-perf-times 11)
 add_test(NAME perf_times COMMAND snx-test-perf-times)
 
+add_executable(snx-test-first-use first_use.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/first_use.c")
+snx_test_target(snx-test-first-use 11)
+add_test(NAME first_use COMMAND snx-test-first-use)
+
 add_executable(snx-test-frame-log frame_log.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/frame_log.c")
 snx_test_target(snx-test-frame-log 11)
 add_test(NAME frame_log COMMAND snx-test-frame-log)

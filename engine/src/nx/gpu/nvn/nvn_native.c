@@ -17,6 +17,7 @@
 #include "nx/gpu/maxwell/kepler_compute_regs.h"
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/first_use.h"
 #include "nx/gpu/perf_sample.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/readwatch.h"
@@ -152,6 +153,7 @@ typedef struct {
 } ProgramStageRec;
 typedef struct {
     uint64_t device;
+    uint64_t set_ns; /* host time of the last successful program_set_shaders, 0 when not known */
     uint32_t device_generation;
     uint32_t stage_mask;
     ProgramStageRec stage[NVN_PROGRAM_STAGES];
@@ -2273,6 +2275,7 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
     }
     program_sets_total++;
     if (ok) {
+        next.set_ns = plat_ns();
         *r = next;
         /* The first set of each stage mask is logged in full, the rest only counts in the summary. */
         if (program_sets_by_mask[next.stage_mask]++ == 0)
@@ -4354,6 +4357,7 @@ static void h_command_buffer_bind_program(CPU* c, u64 entry) {
                 command_dropped(cb, name, "unknown program", op.program);
             else {
                 op.program_mask = program->stage_mask;
+                op.set_ns = program->set_ns;
                 op.word_count = nvn_bind_program_words(program->stage_mask, program->words, program->word_count,
                                                        op.words);
                 command_record(cb, c->x[0], name, NVN_OP_BIND_PROGRAM, &op, sizeof op);
@@ -5803,19 +5807,35 @@ static void replay_host_disable_stages(NvnNativeReplayHost* host, const NvnOpBin
 }
 static int replay_host_bind_program(void* ctx, const NvnOpBindProgram* op) {
     NvnNativeReplayHost* host = ctx;
-    if (op->stage_mask > NVN_PROGRAM_STAGE_MASK_ALL) return 0;
-    if (op->word_count > NVN_PROGRAM_WORDS_MAX) return 0;
+    if (op->stage_mask > NVN_PROGRAM_STAGE_MASK_ALL || op->word_count > NVN_PROGRAM_WORDS_MAX) {
+        first_use_set_gfx(0);
+        first_use_set_cs(0);
+        return 0;
+    }
     for (uint32_t stage = 0; stage < NVN_PROGRAM_STAGE_COUNT; stage++)
         if (op->stage_mask & (1u << stage)) host->program[stage] = op->program;
     if (op->stage_mask & (1u << NVN_PROGRAM_STAGE_COMPUTE)) {
-        if (op->word_count != NVN_PROGRAM_COMPUTE_WORDS) return 0;
+        if (op->word_count != NVN_PROGRAM_COMPUTE_WORDS) {
+            first_use_set_cs(0);
+            return 0;
+        }
         memcpy(host->compute_words, op->words, sizeof host->compute_words);
         host->compute_valid = 1;
+        first_use_set_cs(op->set_ns);
         return 1;
     }
     replay_host_region_base(host);
-    if (!replay_host_program_words(host, op)) return 0;
+    if (!replay_host_program_words(host, op)) {
+        first_use_set_gfx(0);
+        return 0;
+    }
     replay_host_disable_stages(host, op);
+    if (op->stage_mask)
+        first_use_set_gfx(op->set_ns);
+    else {
+        first_use_set_gfx(0);
+        first_use_set_cs(0);
+    }
     return 1;
 }
 /* The raw attribute word stays for the pipeline stage; enabled is the format-set bit. Unused entries go back to zero. */

@@ -15,6 +15,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/first_use.h"
 #include "nx/gpu/vk/pipeline_file.h"
 #include "nx/gpu/vk/internal_spv.h"
 #include "nx/gpu/renderer.h"
@@ -262,6 +263,7 @@ VkPipelineLayout vk_playout(u32 arrays) {
 }
 
 void vk_pipeline_init(void) {
+    first_use_init();
     pm_lock_announce(&g_playout_lock, "pipeline layout");
     pm_lock_announce(&g_xlate_lock, "shader translate");
     /* a layout per set, the same bindings, each visible to the stage that uses the set (shader_vk_set): within the
@@ -685,6 +687,15 @@ static VkShaderModule null_fs(void) {
     return m;
 }
 
+/* the hash of the shader whose module is m, 0 when no shader in the table has it */
+static u64 sh_hash_of_module(VkShaderModule m) {
+    if (!m) return 0;
+    for (size_t i = 0; i < sizeof g_shh / sizeof g_shh[0]; i++)
+        for (const VkSh* s = g_shh[i]; s; s = s->next)
+            if (s->mod == m) return s->hash;
+    return 0;
+}
+
 /* ------------------------------------------------------------ pipelines */
 /* A draw's new pipeline is made on the worker threads (pipeline_threads, vk_pipeline_worker_count): the GPU thread hands
    the recording thread a stand-in for it and decodes on, and the recording thread waits for the pipeline at its bind
@@ -705,6 +716,10 @@ typedef struct Pipe {
     int prewarm;       /* one of the file's, made before a draw asked for it */
     int queued;        /* in the workers' queue (g_pj_lock): 1 a draw's, 2 the file's */
     u32 standin;       /* its index + 1 in the stand-ins' table (vk_pipeline_get_deferred), 0 for none yet */
+    u64 set_ns;        /* the graphics program's set time, 0 when unknown */
+    u64 req_ns;        /* the first request's time (g_perf_pipes) */
+    u64 vs_hash, fs_hash; /* the stages' program hashes, 0 when not in reach */
+    int hit;           /* the pipeline cache had it */
     struct Pipe *next, *job;
 } Pipe;
 #define PIPEH 4096
@@ -764,7 +779,7 @@ static struct {
 } g_pf;
 static void pf_pipe_record(const PipeKey* k);
 
-static VkPipeline pipe_create(const Pipe* e) {
+static VkPipeline pipe_create(Pipe* e) {
     const PipeKey* k = &e->k;
     VkPipelineShaderStageCreateInfo st[5];
     VkShaderModule modules[5];
@@ -939,13 +954,31 @@ static VkPipeline pipe_create(const Pipe* e) {
                                        .layout = e->layout};
     VkPipeline p = VK_NULL_HANDLE;
     VK_OK(vkCreateGraphicsPipelines(g_vk.dev, g_pcache, 1, &gi, NULL, &p));
-    if (made.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT)
-        __atomic_add_fetch(e->prewarm ? &g_pf.hits : &g_pipe_hits, 1, __ATOMIC_RELAXED);
+    e->hit = (made.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
+    if (e->hit) __atomic_add_fetch(e->prewarm ? &g_pf.hits : &g_pipe_hits, 1, __ATOMIC_RELAXED);
     return p;
+}
+static void first_use_gfx_log(const Pipe* e, u64 start_ns, u64 end_ns) {
+    const int take = first_use_line_take();
+    if (take == FIRST_USE_LINE_NONE) return;
+    char line[FIRST_USE_LINE_MAX];
+    if (take == FIRST_USE_LINE_LIMIT) {
+        first_use_format_limit(line, sizeof line);
+    } else {
+        const FirstUseGfx g = {.key = e->h,
+                               .vs = e->vs_hash,
+                               .fs = e->fs_hash,
+                               .lead = first_use_lead_ms(e->set_ns, e->req_ns),
+                               .queue_ns = start_ns > e->req_ns ? start_ns - e->req_ns : 0,
+                               .make_ns = end_ns > start_ns ? end_ns - start_ns : 0,
+                               .hit = e->hit};
+        first_use_format_gfx(&g, line, sizeof line);
+    }
+    LOG("%s\n", line);
 }
 /* e's pipeline, made here. One a draw asked for is kept in the file (pf_pipe_record): once made when the GPU thread
    makes it (record), and when it queues it for a worker otherwise, as the file's tables are the GPU thread's */
-static VkPipeline pipe_make(const Pipe* e, int record) {
+static VkPipeline pipe_make(Pipe* e, int record) {
     SNX_ZONE_T(z_pipe, "pipeline make", "hash %016llx", (unsigned long long)e->h);
     u64 t0 = plat_ns();
     SNX_ZONE(z, "pipeline make");
@@ -955,8 +988,10 @@ static VkPipeline pipe_make(const Pipe* e, int record) {
     if (e->prewarm)
         __atomic_add_fetch(&g_pf.made, 1, __ATOMIC_RELAXED);
     else {
-        __atomic_add_fetch(&g_pipe_make_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+        const u64 end_ns = plat_ns();
+        __atomic_add_fetch(&g_pipe_make_ns, end_ns - t0, __ATOMIC_RELAXED);
         if (p && record) pf_pipe_record(&e->k);
+        if (g_perf_pipes) first_use_gfx_log(e, t0, end_ns);
     }
     return p;
 }
@@ -1107,6 +1142,12 @@ static Pipe* pipe_entry(const PipeKey* k, int* found) {
     p->h = h;
     p->layout = vk_playout(k->arrays);
     p->fs = k->fs ? k->fs : null_fs();
+    if (g_perf_pipes) {
+        p->set_ns = first_use_gfx_set_ns();
+        p->req_ns = plat_ns();
+        p->vs_hash = sh_hash_of_module(k->vs);
+        p->fs_hash = k->fs ? sh_hash_of_module(k->fs) : 0;
+    }
     p->next = g_pipeh[b];
     g_pipeh[b] = p;
     g_pipes_new++;
