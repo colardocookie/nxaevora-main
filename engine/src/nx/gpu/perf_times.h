@@ -855,6 +855,8 @@ static inline int perf_level(const char* v, int lo, int top) {
 }
 /* A method barrier can be redundant when the command buffer has not changed or a resource tracks the hazard. */
 extern int g_perf_barrier_coalesce;
+/* Deferred compute results share the next submission unless SNX_ARCEUS_PERF_COMPUTE_SUBMIT=1. */
+extern int g_perf_compute_submit;
 
 /* SNX_ARCEUS_PERF_INPLACE=1 to 4 (PERF-17, research 02:42), each level with the ones below: 1 a read binds in place
    the newest pending result sharing a byte with its range when it covers it, 2 a vertex stream with pending results

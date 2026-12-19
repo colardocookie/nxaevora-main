@@ -924,7 +924,7 @@ add_executable(snx-test-barrier-coalesce barrier_coalesce.c)
 snx_test_target(snx-test-barrier-coalesce 11)
 add_test(NAME barrier_coalesce COMMAND snx-test-barrier-coalesce)
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
-    foreach(t barrier_record)
+    foreach(t barrier_record compute_submit)
         add_test(NAME ${t} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/${t}.py"
                  "${CMAKE_C_COMPILER}")
     endforeach()
