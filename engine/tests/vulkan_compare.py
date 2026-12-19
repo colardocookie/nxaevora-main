@@ -43,6 +43,8 @@ def between(text, first, last):
 
 HEAD = r'''
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/hold_walk.h"
+static uint32_t g_perf_hold_walk;
 #include "nx/gpu/vk/landing.h"
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/vk/out_pool.h"
@@ -3030,7 +3032,8 @@ int main(void) {
     check_u2_t13();
     check_u2_t14();
     check_u2_t15();
-    check_u2_t16();
+    for (g_perf_hold_walk = 0; g_perf_hold_walk <= 7; g_perf_hold_walk++) check_u2_t16();
+    g_perf_hold_walk = 0;
     check_u2_t17();
     check_u2_t18();
     check_u2_t19();
@@ -3152,7 +3155,7 @@ def main():
     body = HEAD + "#define malloc test_malloc\n#define realloc test_realloc\n"
     body += between(buffer, "typedef struct GfxOut {", "} GfxOut;") + "} GfxOut;\n"
     body += "typedef struct { GfxOut* o; u8 need; } HeldPick;\n"
-    body += "typedef struct { HeldPick* v; u32 n, cap, direct; u64 mark; u8 closure; } HeldSet;\n"
+    body += "typedef struct { HeldPick* v; u32 n, cap, direct; u64 mark; u8 closure; HeldPick local[VK_HOLD_WALK_INLINE_CAP]; } HeldSet;\n"
     body += "typedef struct { u64 gva, len; const GuestSpan* cpu; int ncpu; } HeldStart;\n"
     body += "static GfxOut *g_prep, *g_prep_tail, *g_out, *g_out_tail, *g_held, *g_held_tail;\n"
     body += "static u64 g_held_count;\nstatic u64 g_held_landed_total;\n"
@@ -3184,10 +3187,13 @@ def main():
     body += between(buffer, "static GfxOut** g_wcand;", "/* the composed results recorded after e")
     body += function(buffer, "static u64* range_map(")
     body += between(buffer, "typedef struct {\n    u64 page[16];", "static void range_pages(")
-    for sig in ("static void range_pages(", "static int backing_overlap(", "static void any_span(",
+    for sig in ("static void range_pages(", "static u64* range_pages_map(", "static int out_has_unmapped(",
+                "static int held_has_unmapped(", "static int backing_overlap(", "static void any_span(",
                 "static int out_meets(const GfxOut* o,", "static int out_meets_range("):
         body += function(buffer, sig)
-    for sig in ("static int held_meeting(u64 gva, u64 len, HeldSet* s) {",
+    for sig in ("static int held_meeting_q(",
+                "static int held_meeting(u64 gva, u64 len, HeldSet* s) {",
+                "static int held_any_meets(",
                 "static int held_pages_hit(const GfxOut* o, const GuestSpan* cpu, int ncpu) {",
                 "static int held_on_cpu(const GuestSpan* cpu, int ncpu, HeldSet* s) {",
                 "static int held_start_seeds(const HeldStart* st, HeldSet* seeds) {",
@@ -3214,6 +3220,7 @@ def main():
                 "static int held_land_closure(u64 gva, u64 len, int reason) {",
                 "int vk_buf_pending_landing(", "static void host_barrier_held(", "void vk_buf_host_barrier("):
         body += function(buffer, sig)
+    body += function(buffer, "static int held_pending_q(")
     body += function(buffer, "static int held_pending(")
     body += function(buffer, "static int xfb_hold_reason(")
     body += function(buffer, "static void land_reason(")

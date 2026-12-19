@@ -388,6 +388,7 @@ extern int g_vk_wsi_lock;
 /* SNX_ARCEUS_VK_VALIDATION=2: the validation layer's synchronization checks too (gpu/vk/device.c), read once */
 extern int g_vk_sync_validation;
 extern int g_perf_cpu_fast; /* bit 0 reuses staged bytes, bit 1 skips clean dynamic state */
+extern u32 g_perf_hold_walk; /* bitmask 0..7: inline HeldSet, disjoint side skip, shared rmap/held-only walk */
 extern int g_perf_pend_gain; /* bit 0 checks newly pending pages, bit 1 copies texture headers by word */
 extern int g_gpu_releases; /* the renderer holds releases waiting to happen (renderer.h release_need) */
 /* A guest CPU byte range, rounded out to 4 KiB pages by the caller */

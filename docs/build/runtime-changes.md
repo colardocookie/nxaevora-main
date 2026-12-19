@@ -233,3 +233,4 @@ were patch files before. They are now ordinary commits in the source, and the pa
 | arceus-pend-gain | Track when pending results first cover a page. Set `SNX_ARCEUS_PERF_PEND_GAIN=0` to disable. Tests include `pending_pages`. |
 | arceus-out-pool | Recycle small graphics result allocations. Set `SNX_ARCEUS_PERF_OUT_POOL=0` to disable. Tests include `out_pool`. |
 | arceus-nvn-unref | Release NVN command lists outside the object lock. Set `SNX_ARCEUS_PERF_NVN_UNREF=0` to disable. Tests include `nvn_unref`. |
+| arceus-hold-walk | Reuse page translations when searching held graphics results. Set `SNX_ARCEUS_PERF_HOLD_WALK=0` to disable. Tests include `hold_walk`. |

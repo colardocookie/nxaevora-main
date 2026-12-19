@@ -41,6 +41,8 @@ HEAD = r'''
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/vk/out_pool.h"
+#include "nx/gpu/vk/hold_walk.h"
+static uint32_t g_perf_hold_walk;
 static int g_perf_out_pool;
 static OutPool g_out_pool;
 #include <assert.h>
@@ -76,7 +78,7 @@ typedef struct GfxOut {
     struct GfxOut *next, *hprev;
 } GfxOut;
 typedef struct { GfxOut* o; u8 need; } HeldPick;
-typedef struct { HeldPick* v; u32 n, cap, direct; u64 mark; u8 closure; } HeldSet;
+typedef struct { HeldPick* v; u32 n, cap, direct; u64 mark; u8 closure; HeldPick local[VK_HOLD_WALK_INLINE_CAP]; } HeldSet;
 typedef struct {
     u64 addr;
     u32 size;
@@ -225,9 +227,21 @@ static int atlas_fill(const DrawPage* p, size_t n, u8* ptr, VkBuffer b, u64 off)
    buffer.c's src_first and src_next walk g_out in order and walk_add and walk_remove find nothing to do */
 static void walk_add(GfxOut* o) { (void)o; }
 static void walk_remove(GfxOut* o) { (void)o; }
-static void src_index(const RangePages* q) { (void)q; }
-static GfxOut* src_first(u32* at) { return *at = 0, g_out; }
+static int g_src_indexed;
+static u32 g_nscand;
+static void src_index(const RangePages* q) { (void)q; g_src_indexed = 0; }
+static GfxOut* src_first(u32* at) { return *at = 0, (g_src_indexed && !g_nscand) ? NULL : g_out; }
 static GfxOut* src_next(const GfxOut* o, u32* at) { return (void)at, o->next; }
+static int out_has_unmapped(void) { return 0; }
+static int held_has_unmapped(void) { return 0; }
+static u64* range_pages_map(u64 a, u64 an, RangePages* q, u64 local[16], u64* out_pages) {
+    const u64 pages = ((a + an - 1) >> 12) - (a >> 12) + 1;
+    if (out_pages) *out_pages = pages;
+    range_pages(a, an, q);
+    if (pages > 16) return NULL;
+    for (u64 i = 0; i < pages; i++) local[i] = (a >> 12) + i;
+    return local;
+}
 static int g_perf_pend_gain;
 static void held_pages(GfxOut* o, int d) { (void)o, (void)d; }
 static void held_index_add(GfxOut* o) { (void)o; }
@@ -251,6 +265,17 @@ static int held_meeting(u64 a, u64 n, HeldSet* s) {
         s->v[j] = k;
     }
     return 1;
+}
+static int held_meeting_q(u64 a, u64 n, const RangePages* q, u64** rmap, u64 local[16], u64 pages, HeldSet* s) {
+    (void)q, (void)rmap, (void)local, (void)pages;
+    return held_meeting(a, n, s);
+}
+static int out_passed_over(const GfxOut* o);
+static int held_any_meets(u64 a, u64 n, const RangePages* q, u64** rmap, u64 local[16], u64 pages) {
+    (void)q, (void)rmap, (void)local, (void)pages;
+    for (GfxOut* o = g_held; o; o = o->next)
+        if (out_meets_range(o, a, n, NULL) && !out_passed_over(o)) return 1;
+    return 0;
 }
 static void held_set_init(HeldSet* s, int closure) { (void)closure, s->v = NULL, s->n = s->cap = s->direct = 0; }
 static void held_set_free(HeldSet* s) { free(s->v), s->v = NULL, s->n = s->cap = s->direct = 0; }
@@ -320,7 +345,9 @@ static void reset(int level) {
     g_perf_inplace = level;
     g_out_write_work = 0;
     g_vk_drawn = g_vk_dispatches = 0;
-    g_submit = g_frame = 10;
+    g_frame = 10;
+    g_submit = 10 + 2 * g_perf_hold_walk; /* distinct submissions for the static reuse barrier */
+    cap_notes = cap_last = 0;
     g_log[0] = 0;
     g_map_fail = lands = holds = composes = classes = 0;
     perf_copies_reset(&g_perf_cp);
@@ -546,12 +573,15 @@ static void test_capture_held_compose(void) {
     printf("vulkan_inplace: T9-8 a capture composes over the held result; the writable path lands it\n");
 }
 int main(void) {
-    test_level4();
-    test_level3();
-    test_level0();
-    test_level1();
-    test_capture_held_skip();
-    test_capture_held_compose();
+    for (g_perf_hold_walk = 0; g_perf_hold_walk <= 7; g_perf_hold_walk++) {
+        test_level4();
+        test_level3();
+        test_level0();
+        test_level1();
+        test_capture_held_skip();
+        test_capture_held_compose();
+    }
+    g_perf_hold_walk = 0;
     reset(0);
     puts("vulkan_inplace: ok");
     return 0;

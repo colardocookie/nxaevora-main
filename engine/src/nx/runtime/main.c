@@ -17,6 +17,7 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
+#include "nx/gpu/vk/hold_walk.h"
 #include "nx/gpu/vk/pend_gain.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
@@ -942,6 +943,9 @@ int snx_main(int argc, char** argv) {
         g_perf_cpu_fast = vk_perf_cpu_fast_parse(cpu_fast);
         if (!g_perf_cpu_fast && cpu_fast && *cpu_fast && strcmp(cpu_fast, "0"))
             WARN("SNX_ARCEUS_PERF_CPU_FAST expects 0, 1, 2 or 3, using 0\n");
+        int hold_walk_bad;
+        g_perf_hold_walk = vk_hold_walk_parse(getenv("SNX_ARCEUS_PERF_HOLD_WALK"), &hold_walk_bad);
+        if (hold_walk_bad) WARN("SNX_ARCEUS_PERF_HOLD_WALK expects 0 through 7, using 0\n");
         const char* pend_gain = getenv("SNX_ARCEUS_PERF_PEND_GAIN");
         g_perf_pend_gain = vk_pend_gain_parse(pend_gain);
         if (!g_perf_pend_gain && pend_gain && *pend_gain && strcmp(pend_gain, "0"))
