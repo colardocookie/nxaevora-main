@@ -920,6 +920,16 @@ if(Python3_Interpreter_FOUND) # buffer.c's in-place reads (SNX_ARCEUS_PERF_INPLA
     endforeach()
 endif()
 
+add_executable(snx-test-barrier-coalesce barrier_coalesce.c)
+snx_test_target(snx-test-barrier-coalesce 11)
+add_test(NAME barrier_coalesce COMMAND snx-test-barrier-coalesce)
+if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+    foreach(t barrier_record compute_submit)
+        add_test(NAME ${t} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/${t}.py"
+                 "${CMAKE_C_COMPILER}")
+    endforeach()
+endif()
+
 add_executable(snx-test-perf-times perf_times.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/perf_times.c")
 snx_test_target(snx-test-perf-times 11)
 add_test(NAME perf_times COMMAND snx-test-perf-times)

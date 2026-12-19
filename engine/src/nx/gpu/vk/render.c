@@ -43,6 +43,9 @@ static struct {
        since the pass began or its last barrier, and those sampled since then */
     u32 fb, fb_written, fb_read;
 } g_rp;
+
+int vk_render_is_open(void) { return g_rp.open; }
+int vk_render_has_feedback(void) { return g_rp.open && g_rp.fb; }
 u64 g_vk_fb_draws, g_vk_fb_barriers, g_vk_fb_restarts, g_vk_rt_copies;
 
 /* SNX_ARCEUS_PERF_TIMES (PERF-16): the copies, passes and draws by a pass's first target, as gpuprof names it. The
