@@ -10,6 +10,7 @@
 #include <string.h>
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/own_defer.h"
+#include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/landing.h"
 #include "nx/gpu/renderer.h"
@@ -26,6 +27,7 @@
 #include "nx/runtime/platform/tracy.h"
 
 int g_perf_own_defer;
+int g_perf_src_fast;
 
 /* PERF-DRAW (issue #246): vk_buf_get_input's cache probe and its own miss, the GPU thread's */
 static int g_perf_input;
@@ -2391,6 +2393,14 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
         src_merge_begin(&m);
         for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m)) {
             if (out_meets(o, gva, len, &q, &rmap, local)) nb = o; /* conservative by page without a map */
+        }
+        /* Every ordinary and held candidate must have missed the byte test. */
+        if (vk_src_fast_empty_miss(g_perf_src_fast, nb != NULL)) {
+            if (rmap && rmap != local) free(rmap);
+            src_walked(&walk_t0, walked);
+            src_merge_end(&m);
+            held_set_free(&hs);
+            return 0;
         }
         if (nb && gva >= nb->addr && gva + len <= nb->addr + nb->size) newest = nb;
     }

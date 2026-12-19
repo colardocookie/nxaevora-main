@@ -16,6 +16,7 @@
 #include "nx/gpu/nvn/nvn_cmdlist.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/own_defer.h"
+#include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/landing.h"
@@ -939,6 +940,9 @@ int snx_main(int argc, char** argv) {
         int defer_bad;
         g_perf_own_defer = vk_own_defer_parse(getenv("SNX_ARCEUS_PERF_OWN_DEFER"), &defer_bad);
         if (defer_bad) WARN("SNX_ARCEUS_PERF_OWN_DEFER expects 0, 1, 2 or 3, using 0\n");
+        int src_fast_bad;
+        g_perf_src_fast = vk_src_fast_parse(getenv("SNX_ARCEUS_PERF_SRC_FAST"), &src_fast_bad);
+        if (src_fast_bad) WARN("SNX_ARCEUS_PERF_SRC_FAST expects 0 or 1, using 0\n");
         const char* inplace = getenv("SNX_ARCEUS_PERF_INPLACE"); /* 4 by default (gpu/perf_times.h, PERF-17) */
         g_perf_inplace = perf_level(inplace, 1, 4);
         if (g_perf_inplace) {

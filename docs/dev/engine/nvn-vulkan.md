@@ -278,6 +278,7 @@ The following performance settings are on by default. Unset gives the switch's d
 | `SNX_ARCEUS_XFB_HOLD` | 1 | A transform feedback result that provably fills its whole range stays in its Vulkan buffer on the GPU when its frame ends, instead of being copied to guest memory then. It stays until a newer result replaces it, its frame is recycled and lands it, or an access needs its bytes, as [Held transform feedback results](#held-transform-feedback-results) describes. Its limit is that a direct read of a held range by the guest CPU, with no access that the renderer sees first, can get old bytes. Its counts are in the `perf-xfb-hold:` line, which [Counters of held results](#counters-of-held-results) describes. Set `SNX_ARCEUS_XFB_HOLD=0` to turn it off. |
 | `SNX_ARCEUS_PERF_DRAW_FAST` | 7 | Add 1 to skip repeated draw commands, 2 to reuse render targets and 4 to reuse the highest index. Set 0 to disable all three. |
 | `SNX_ARCEUS_PERF_OWN_DEFER` | 3 | Add 1 to avoid small copies inside a pass and 2 to keep small ranges in staging longer. Set 0 for the original policy. |
+| `SNX_ARCEUS_PERF_SRC_FAST` | 1 | Stop after a byte range check rules out every pending graphics result. Set 0 to continue the search. |
 
 The draw filter compares push constants, vertex buffer bindings and the index buffer within one command
 buffer. Ending a pass invalidates push constants because compute work can overwrite them. A draw can reuse
@@ -289,6 +290,11 @@ compute results force another check. Each draw applies its own base vertex.
 Copying a stable range to a dedicated buffer ends the rendering pass. With bit 0 set, a range smaller
 than 256 KiB stays in staging while a pass is open. With bit 1 set, a range smaller than 4 KiB needs
 eight stable checks instead of two. Large ranges keep the existing patch path.
+
+A page can hold both a pending result and unrelated bytes. When an in-place read checks the bytes of
+the candidates on its pages, the renderer searches ordinary and held transform feedback results together.
+A miss releases the temporary mapping and both search lists. An alias or an incomplete mapping keeps
+the conservative overlap check.
 
 These log and profile switches are off unless set:
 
