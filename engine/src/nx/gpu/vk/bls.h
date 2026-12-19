@@ -54,6 +54,10 @@ float vk_bls_contact_shadows(void);
 int vk_bls_session_off(void);
 /* 1 when s is one of the two host lit programs (not a debug view). */
 int vk_bls_lit_program(const VkSh* s);
+/* 1 when mod is one of the two host lit fragment VkShaderModules. */
+int vk_bls_is_lit_mod(VkShaderModule mod);
+/* SNX_ARCEUS_BLS_FAST_4K specialization bitmask (0..3, default 1), parsed once. */
+uint32_t vk_bls_fast_4k_flags(void);
 /* The AO target of this frame held to Indirect only or As before. Read atomically, so it applies at the next frame. */
 int vk_bls_ao_target(void);
 /* The program a lit draw is drawn by: a host program (a debug view, or the lit program when the view is Off) when it

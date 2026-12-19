@@ -71,6 +71,14 @@ The program `0xfddd1ce88da11da0` (`BLS_LIT_HASH_SECOND`) lights the base ground 
 
 If the first lit module cannot be made, the substitution is off for the rest of the run, so the game's program is drawn. One line says so: `bls: the lit program cannot make its fragment module: the game's lit program is drawn`. If the second lit module cannot be made, only the second lit draw keeps the game's program, and the line is `bls: the second lit program cannot make its fragment module: the game's lit program is drawn`.
 
+`SNX_ARCEUS_BLS_FAST_4K` defaults to 1. Both host lit programs reuse the projected endpoints of
+the contact shadow ray and calculations shared by the shadow taps. This preserves the sample count.
+Reordering floating point operations can change rounding. Debug shaders keep their existing programs.
+
+Set 0 to disable the optimizations. Value 2 scales only the contact shadow step count to guest
+pixels. Value 3 combines both options. Empty and invalid values select 0. This setting leaves the
+Better Lighting System itself under the existing lighting setting.
+
 ## The lighting settings
 
 Four settings in the Lighting card adjust the host lit programs while `better_lighting` is On.

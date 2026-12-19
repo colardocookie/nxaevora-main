@@ -911,6 +911,11 @@ snx_test_target(snx-test-perf-shaders-4k 11)
 target_link_libraries(snx-test-perf-shaders-4k PRIVATE Vulkan::Headers m)
 add_test(NAME perf_shaders_4k COMMAND snx-test-perf-shaders-4k)
 
+add_executable(snx-test-bls-fast-4k bls_fast_4k.c)
+snx_test_target(snx-test-bls-fast-4k 11)
+target_link_libraries(snx-test-bls-fast-4k PRIVATE m)
+add_test(NAME bls_fast_4k COMMAND snx-test-bls-fast-4k)
+
 add_executable(snx-test-land-sections land_sections.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/land_sections.c")
 snx_test_target(snx-test-land-sections 11)
 add_test(NAME land_sections COMMAND snx-test-land-sections)
