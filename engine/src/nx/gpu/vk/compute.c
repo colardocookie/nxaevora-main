@@ -21,7 +21,9 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/cs_prepare.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/first_use.h"
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/vk/backing.h"
 #include "nx/gpu/vk/pending_pages.h"
@@ -643,56 +645,117 @@ typedef struct {
     u64 tex_int, tex_sint;
     u32 image, image_sint;
 } CsKey;
+#define CS_CODE_MAX_BYTES     0x10000u /* the compute program code window, without the header stand-in */
+#define CS_CODE_PREFIX_BYTES  80u      /* compute programs have no header: 80 zero bytes stand in for one */
+#define CS_CODE_WINDOW_BYTES  (CS_CODE_MAX_BYTES + CS_CODE_PREFIX_BYTES)
+#define CS_CODE_HEADER_OFFSET 0x100u
+#define CS_CODE_HEADER_MAGIC  0x12345679u
+#define CS_CODE_DECLARED_MIN  0x80u
+#define CS_CODE_DECLARED_MASK 7u
 static CsPipe g_cs_alloc_failed = {.failed = 1}; /* out of memory: not cached, retried */
-static CsPipe* cs_pipe(const u8* code, u32 lx, u32 ly, u32 lz, u32 shm, CsKey k) {
+static _Thread_local int t_cs_cb_asked;
+static int cs_cb_none(u32 idx, u32 off, u32* out) {
+    (void)idx;
+    (void)off;
+    (void)out;
+    t_cs_cb_asked = 1;
+    return 0;
+}
+static u64 cs_pipe_key(u64 code_hash, u32 lx, u32 ly, u32 lz, u32 shm, const CsKey* k) {
+    return code_hash ^ ((u64)lx << 40) ^ ((u64)ly << 48) ^ ((u64)lz << 56) ^ ((u64)shm << 20) ^
+           ((u64)k->image << 32) ^ (u64)k->tex_int * 0x9E3779B97F4A7C15ull ^
+           (u64)k->tex_sint * 0xC2B2AE3D27D4EB4Full ^ (u64)k->image_sint * 0xA24BAED4963EE407ull;
+}
+/* the bytes cs_read_code and the prepare copy read from the guest program at pa */
+static u32 cs_code_size(u64 pa) {
+    u32 code_size = CS_CODE_MAX_BYTES;
+    /* NVN puts a header with its program size 0x100 bytes before compute code. Bounded by it, a BRX whose
+       targets aren't resolved can't scan into the unrelated programs that follow in the same window. Other
+       clients keep the whole window. */
+    if (pa >= CS_CODE_HEADER_OFFSET) {
+        const u8* header = gmem_ptr_untracked(pa - CS_CODE_HEADER_OFFSET, 8);
+        if (header) {
+            u32 magic = snx_ld_le32(header), declared = snx_ld_le32(header + 4);
+            if (magic == CS_CODE_HEADER_MAGIC && declared >= CS_CODE_DECLARED_MIN &&
+                declared <= CS_CODE_MAX_BYTES && !(declared & CS_CODE_DECLARED_MASK) &&
+                gmem_ptr_untracked(pa, declared))
+                code_size = declared;
+        }
+    }
+    return code_size;
+}
+/* translate, make the module and the compute pipeline, with its result in out (caller owns it). no_read uses no
+   constant buffer reader and fails when the code walk asks for one. */
+void vk_cs_pipe_build(const u8* code, u32 lx, u32 ly, u32 lz, u32 shm, u64 tex_int, u64 tex_sint, u32 image,
+                      u32 image_sint, int no_read, VkCsBuilt* out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!code) {
+        out->failed = 1;
+        return;
+    }
+    const CsKey k = {.tex_int = tex_int, .tex_sint = tex_sint, .image = image, .image_sint = image_sint};
+    const VkCbReader read = no_read ? cs_cb_none : cs_cb_read;
+    if (no_read) t_cs_cb_asked = 0;
     u32 blen;
-    u64 key = vk_shader_hash(code, 0x10000 + 80, &blen, cs_cb_read) ^ ((u64)lx << 40) ^ ((u64)ly << 48) ^
-              ((u64)lz << 56) ^ ((u64)shm << 20) ^ ((u64)k.image << 32) ^ (u64)k.tex_int * 0x9E3779B97F4A7C15ull ^
-              (u64)k.tex_sint * 0xC2B2AE3D27D4EB4Full ^ (u64)k.image_sint * 0xA24BAED4963EE407ull;
-    CsPipe* p = g_csp[key & 255];
-    while (p && (p->key != key || !vk_cb_reads_hold(&p->cbr, cs_cb_read))) p = p->next;
-    if (p) return p;
-    p = calloc(1, sizeof *p);
-    if (!p) return &g_cs_alloc_failed;
-    p->key = key;
-    p->next = g_csp[key & 255];
-    g_csp[key & 255] = p;
-    p->si.cs_local[0] = lx;
-    p->si.cs_local[1] = ly;
-    p->si.cs_local[2] = lz;
-    p->si.shared_size = (int)shm;
-    p->si.rt_int_mask = k.image << 8;
-    p->si.rt_sint_mask = k.image_sint << 8;
-    p->si.tex_int_mask = k.tex_int;
-    p->si.tex_sint_mask = k.tex_sint;
+    out->code_hash = vk_shader_hash(code, CS_CODE_WINDOW_BYTES, &blen, read);
+    out->key = cs_pipe_key(out->code_hash, lx, ly, lz, shm, &k);
+    out->si.cs_local[0] = lx;
+    out->si.cs_local[1] = ly;
+    out->si.cs_local[2] = lz;
+    out->si.shared_size = (int)shm;
+    out->si.rt_int_mask = image << 8;
+    out->si.rt_sint_mask = image_sint << 8;
+    out->si.tex_int_mask = tex_int;
+    out->si.tex_sint_mask = tex_sint;
+    if (no_read && t_cs_cb_asked) {
+        out->failed = 1;
+        return;
+    }
     const char* corpus = vk_corpus_dir();
-    if (corpus) shader_corpus_save(corpus, code, blen, 0x10000 + 80, ST_CS, &p->si, key);
+    if (corpus) shader_corpus_save(corpus, code, blen, CS_CODE_WINDOW_BYTES, ST_CS, &out->si, out->key);
+    u64 stage_ns = g_perf_pipes ? plat_ns() : 0;
     size_t nw = 0;
-    u32* spv = vk_translate_spirv(code, 0x10000 + 80, ST_CS, &p->si, &nw, cs_cb_read, &p->cbr);
-    if (!spv || p->si.unsupported) {
-        p->failed = 1;
-        LOG("vulkan: compute %016llx not translated: %s\n", (unsigned long long)key,
-            p->si.first_unsupported[0] ? p->si.first_unsupported : "unsupported feature or shader");
-        return p;
+    u32* spv = vk_translate_spirv(code, CS_CODE_WINDOW_BYTES, ST_CS, &out->si, &nw, read, &out->cbr);
+    if (g_perf_pipes) {
+        const u64 now = plat_ns();
+        out->translate_ns = now > stage_ns ? now - stage_ns : 0;
+        stage_ns = now;
+    }
+    if (no_read && t_cs_cb_asked) {
+        free(spv);
+        out->failed = 1;
+        return;
+    }
+    if (!spv || out->si.unsupported) {
+        out->failed = 1;
+        LOG("vulkan: compute %016llx not translated: %s\n", (unsigned long long)out->key,
+            out->si.first_unsupported[0] ? out->si.first_unsupported : "unsupported feature or shader");
+        return;
     }
     u32 image_slots = g_vk.props.limits.maxPerStageDescriptorStorageImages;
     if (image_slots > g_vk.props.limits.maxDescriptorSetStorageImages)
         image_slots = g_vk.props.limits.maxDescriptorSetStorageImages;
     /* compared unsigned: a driver with no limit reports 0xFFFFFFFF, which as an int is -1 and refused every program */
-    if ((u32)p->si.nimg > image_slots) {
+    if ((u32)out->si.nimg > image_slots) {
         LOG_LIMIT(4, "vulkan: compute image count exceeds this GPU's descriptor limit (skipped)\n");
         free(spv);
-        p->failed = 1;
-        return p;
+        out->failed = 1;
+        return;
     }
     VkShaderModuleCreateInfo mi = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = spv};
-    VkShaderModule m;
+    VkShaderModule m = VK_NULL_HANDLE;
     int ok = VK_OK(vkCreateShaderModule(g_vk.dev, &mi, NULL, &m));
+    if (g_perf_pipes) {
+        const u64 now = plat_ns();
+        out->module_ns = now > stage_ns ? now - stage_ns : 0;
+        stage_ns = now;
+    }
     free(spv);
     if (!ok) {
-        p->failed = 1;
-        return p;
+        out->failed = 1;
+        return;
     }
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -700,11 +763,113 @@ static CsPipe* cs_pipe(const u8* code, u32 lx, u32 ly, u32 lz, u32 shm, CsKey k)
                                                 .module = m,
                                                 .pName = "main"},
                                       .layout = g_vk_playout};
-    if (!VK_OK(vkCreateComputePipelines(g_vk.dev, vk_pipeline_cache(), 1, &ci, NULL, &p->p))) p->failed = 1;
-    vkDestroyShaderModule(g_vk.dev, m, NULL);
-    if (!p->failed)
-        LOG_LIMIT(12, "vulkan: compute %016llx ready: block %ux%ux%u, %d global buffers, %d textures, %d images\n",
-                  (unsigned long long)key, lx, ly, lz, p->si.ngbuf, p->si.ntex, p->si.nimg);
+    if (!VK_OK(vkCreateComputePipelines(g_vk.dev, vk_pipeline_cache(), 1, &ci, NULL, &out->pipe))) out->failed = 1;
+    if (g_perf_pipes) {
+        const u64 now = plat_ns();
+        out->make_ns = now > stage_ns ? now - stage_ns : 0;
+    }
+    if (out->failed) {
+        out->pipe = VK_NULL_HANDLE;
+        vkDestroyShaderModule(g_vk.dev, m, NULL);
+        return;
+    }
+    out->mod = m;
+    LOG_LIMIT(12, "vulkan: compute %016llx ready: block %ux%ux%u, %d global buffers, %d textures, %d images\n",
+              (unsigned long long)out->key, lx, ly, lz, out->si.ngbuf, out->si.ntex, out->si.nimg);
+}
+static void cs_built_release(VkCsBuilt* b) {
+    if (b->pipe) vkDestroyPipeline(g_vk.dev, b->pipe, NULL);
+    if (b->mod) vkDestroyShaderModule(g_vk.dev, b->mod, NULL);
+    free(b->cbr.r);
+}
+void vk_cs_built_free(VkCsBuilt* b) {
+    if (!b) return;
+    cs_built_release(b);
+    free(b);
+}
+static CsPipe* cs_pipe(const u8* code, u64 content, u32 lx, u32 ly, u32 lz, u32 shm, CsKey k) {
+    const u64 req_ns = g_perf_pipes ? plat_ns() : 0;
+    u32 blen;
+    const u64 code_hash = vk_shader_hash(code, CS_CODE_WINDOW_BYTES, &blen, cs_cb_read);
+    const u64 key = cs_pipe_key(code_hash, lx, ly, lz, shm, &k);
+    CsPipe* p = g_csp[key & 255];
+    while (p && (p->key != key || !vk_cb_reads_hold(&p->cbr, cs_cb_read))) p = p->next;
+    if (p) return p;
+    const u64 t0 = plat_ns();
+    int from_worker = 0;
+    u64 wait_ns = 0;
+    VkCsBuilt built;
+    int have_built = 0;
+    memset(&built, 0, sizeof built);
+    if (!k.tex_int && !k.tex_sint && !k.image && !k.image_sint) {
+        for (;;) {
+            void* ready = NULL;
+            CsPrepareJob* job = NULL;
+            const CsPrepareTake take = cs_prepare_take(content, lx, ly, lz, shm, key, &ready, &job);
+            if (take == CS_PREPARE_TAKE_MAKING) {
+                const u64 w0 = g_perf_pipes ? plat_ns() : 0;
+                gpu_wait_note("a compute pipeline being made", key);
+                cs_prepare_wait(job);
+                gpu_wait_note(NULL, 0);
+                if (g_perf_pipes) wait_ns += plat_ns() - w0;
+                continue;
+            }
+            if (take == CS_PREPARE_TAKE_READY && ready) {
+                built = *(VkCsBuilt*)ready;
+                free(ready);
+                have_built = 1;
+                from_worker = 1;
+            }
+            break;
+        }
+    }
+    p = calloc(1, sizeof *p);
+    if (!p) {
+        if (have_built) cs_built_release(&built);
+        return &g_cs_alloc_failed;
+    }
+    g_cs_new++;
+    if (!have_built) {
+        vk_cs_pipe_build(code, lx, ly, lz, shm, k.tex_int, k.tex_sint, k.image, k.image_sint, 0, &built);
+        have_built = 1;
+    }
+    p->key = key;
+    p->p = built.pipe;
+    p->si = built.si;
+    p->cbr = built.cbr;
+    p->failed = built.failed;
+    p->next = g_csp[key & 255];
+    g_csp[key & 255] = p;
+    if (built.mod) vkDestroyShaderModule(g_vk.dev, built.mod, NULL);
+    const u64 translate_ns = built.translate_ns, module_ns = built.module_ns, make_ns = built.make_ns;
+    {
+        const u64 end_ns = plat_ns();
+        g_cs_ns += end_ns > t0 ? end_ns - t0 : 0;
+    }
+    if (g_perf_pipes) {
+        const int take = first_use_line_take();
+        if (take != FIRST_USE_LINE_NONE) {
+            char line[FIRST_USE_LINE_MAX];
+            if (take == FIRST_USE_LINE_LIMIT) {
+                first_use_format_limit(line, sizeof line);
+            } else {
+                const FirstUseCs c = {.code = code_hash,
+                                      .lx = lx,
+                                      .ly = ly,
+                                      .lz = lz,
+                                      .shared = shm,
+                                      .lead = first_use_lead_ms(first_use_cs_set_ns(), req_ns),
+                                      .translate_ns = translate_ns,
+                                      .module_ns = module_ns,
+                                      .make_ns = make_ns,
+                                      .wait_ns = wait_ns,
+                                      .masks = {(u32)k.tex_int, (u32)k.tex_sint, k.image_sint},
+                                      .from_worker = from_worker};
+                first_use_format_cs(&c, line, sizeof line);
+            }
+            LOG("%s\n", line);
+        }
+    }
     return p;
 }
 
@@ -767,23 +932,28 @@ static int cs_buffer_image(const u32* tic, int kind, CsBufImg* out) {
     return 1;
 }
 
-/* Both the initial translation and format specialization use the same bounded program. */
+/* The initial translation, format specialization and prepare use the same bounded program. */
 static void cs_read_code(u64 pa, u8* dst) {
-    u32 code_size = 0x10000;
-    /* NVN puts a header with its program size 0x100 bytes before compute code. Bounded by it, a BRX whose
-       targets aren't resolved can't scan into the unrelated programs that follow in the same window. Other
-       clients keep the whole window. */
-    if (pa >= 0x100) {
-        const u8* header = gmem_ptr_untracked(pa - 0x100, 8);
-        if (header) {
-            u32 magic = snx_ld_le32(header), declared = snx_ld_le32(header + 4);
-            if (magic == 0x12345679 && declared >= 0x80 && declared <= 0x10000 && !(declared & 7) &&
-                gmem_ptr_untracked(pa, declared))
-                code_size = declared;
-        }
-    }
-    memset(dst, 0, 0x10000 + 80);
-    gmem_read_code(pa, dst + 80, code_size);
+    const u32 code_size = cs_code_size(pa);
+    memset(dst, 0, CS_CODE_WINDOW_BYTES);
+    gmem_read_code(pa, dst + CS_CODE_PREFIX_BYTES, code_size);
+}
+/* Thread-local because a window does not fit a safe stack frame and a known key needs no malloc. */
+static _Thread_local u8 t_prepare_code[CS_CODE_WINDOW_BYTES];
+/* The game thread's copy at ProgramSetShaders: hash the window, look the key up, and copy it only for a new key. */
+void vk_compute_prepare(u64 code_pa, u32 lx, u32 ly, u32 lz, u32 shared_bytes) {
+    /* corpus recording translates on the GPU thread: two threads must not save the same shader file */
+    if (vk_corpus_dir()) return;
+    u8* code;
+    cs_read_code(code_pa, t_prepare_code);
+    const u64 content = vk_hash(t_prepare_code, CS_CODE_WINDOW_BYTES);
+    if (cs_prepare_query(content, lx, ly, lz, shared_bytes) != CS_PREPARE_FREE) return;
+    code = malloc(CS_CODE_WINDOW_BYTES);
+    if (!code) return;
+    memcpy(code, t_prepare_code, CS_CODE_WINDOW_BYTES);
+    if (cs_prepare_request(content, lx, ly, lz, shared_bytes, code, CS_CODE_WINDOW_BYTES) == CS_PREPARE_ADD_REFUSED)
+        LOG_LIMIT(1, "vulkan: compute prepare table is full; content %016llx was not queued\n",
+                  (unsigned long long)content);
 }
 
 /* Storage buffers kept on the GPU (the model of Citron Neo's buffer cache, buffer_cache.h's
@@ -895,13 +1065,13 @@ void vk_dispatch(GpuChannel* ch, const u32* q, u64 code) {
     int same = p && fe->addr == pa && fe->lx == lx && fe->ly == ly && fe->lz == lz && fe->shm == shm &&
                vk_cb_reads_hold(&p->cbr, cs_cb_read);
     if (!same || fe->shader_generation != g_vk.shader_generation || fe->epoch != g_vk_epoch) {
-        static u8 code_buf[0x10000 + 80]; /* compute programs have no header: 80 zero bytes stand in for one */
+        static u8 code_buf[CS_CODE_WINDOW_BYTES];
         CsKey unkeyed = {0};
         cs_read_code(pa, code_buf);
         /* same window and cbuf reads: same program, so skip vk_shader_hash's walk (5% of one game's GPU thread) */
         u64 h = vk_hash(code_buf, sizeof code_buf);
         if (!same || h != fe->code_hash) {
-            p = cs_pipe(code_buf, lx, ly, lz, shm, unkeyed);
+            p = cs_pipe(code_buf, h, lx, ly, lz, shm, unkeyed);
             fe->code_hash = h;
         }
         fe->addr = pa;
@@ -946,9 +1116,9 @@ void vk_dispatch(GpuChannel* ch, const u32* q, u64 code) {
     if (ck.tex_int || ck.image || ck.image_sint) {
         if (!p->keyed || (p->keyed->si.rt_int_mask >> 8) != ck.image || p->keyed->si.tex_int_mask != ck.tex_int ||
             p->keyed->si.tex_sint_mask != ck.tex_sint || (p->keyed->si.rt_sint_mask >> 8) != ck.image_sint) {
-            static u8 keyed_code[0x10000 + 80];
+            static u8 keyed_code[CS_CODE_WINDOW_BYTES];
             cs_read_code(pa, keyed_code);
-            p->keyed = cs_pipe(keyed_code, lx, ly, lz, shm, ck);
+            p->keyed = cs_pipe(keyed_code, 0, lx, ly, lz, shm, ck);
         }
         p = p->keyed;
     }

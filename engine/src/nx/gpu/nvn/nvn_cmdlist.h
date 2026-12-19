@@ -102,6 +102,7 @@ typedef struct { uint32_t x, y, z, reserved; } NvnOpDispatch;
    program_mask is the stage mask of the program itself. A compute program copies its 18 plain data words. */
 typedef struct {
     uint64_t program;
+    uint64_t set_ns; /* host time of the program's last successful SetShaders, 0 when not known */
     uint32_t stage_mask, program_mask, word_count, reserved;
     uint32_t words[NVN_PROGRAM_WORDS_MAX];
 } NvnOpBindProgram;
