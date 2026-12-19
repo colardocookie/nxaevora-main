@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "nx/gpu/vk/ao.h"
+#include "nx/gpu/vk/perf_shaders_4k.h"
 #include "nx/gpu/vk/ao_math.h"
 #include "nx/gpu/vk/bls.h"
 #include "nx/gpu/vk/ao_spv.h"
@@ -468,6 +469,9 @@ static VkPipeline ao_compute_make(VkPipelineLayout pl, const u32* spv, u64 size)
                                                 .pName = "main"},
                                       .layout = pl};
     VkPipeline pipe = VK_NULL_HANDLE;
+    if (spv == xegtao_main_spv) ci.stage.pSpecializationInfo = vk_shaders_4k(PERF_4K_MAIN);
+    if (spv == xegtao_denoise_spv || spv == ao_blur_spv)
+        ci.stage.pSpecializationInfo = vk_shaders_4k(PERF_4K_FILTER);
     if (!VK_OK(vkCreateComputePipelines(g_vk.dev, vk_pipeline_cache(), 1, &ci, NULL, &pipe))) pipe = VK_NULL_HANDLE;
     vkDestroyShaderModule(g_vk.dev, module, NULL);
     return pipe;
@@ -527,6 +531,7 @@ static VkPipeline ao_frag_make(VkPipelineLayout pl, VkFormat fmt, VkBool32 blend
     VkShaderModule fs = vk_module_spv(fspv, (size_t)(fspv_size / 4));
     st[0].module = vs;
     st[1].module = fs;
+    st[1].pSpecializationInfo = vk_shaders_4k(PERF_4K_FRAGMENT);
     VkPipeline pipe = VK_NULL_HANDLE;
     if (vs && fs && !VK_OK(vkCreateGraphicsPipelines(g_vk.dev, vk_pipeline_cache(), 1, &ci, NULL, &pipe)))
         pipe = VK_NULL_HANDLE;

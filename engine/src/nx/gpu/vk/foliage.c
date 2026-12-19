@@ -11,6 +11,7 @@
 
 #include "nx/gpu/vk/ao_math.h"
 #include "nx/gpu/vk/foliage.h"
+#include "nx/gpu/vk/perf_shaders_4k.h"
 #include "nx/gpu/vk/foliage_math.h"
 #include "nx/gpu/vk/post_spv.h"
 #include "nx/runtime/options.h"
@@ -371,6 +372,7 @@ static VkPipeline foliage_pipe_make(VkFormat fmt, int debug) {
     VkShaderModule fs = vk_module_spv(foliage_apply_spv, (size_t)(foliage_apply_spv_size / 4));
     st[0].module = vs;
     st[1].module = fs;
+    st[1].pSpecializationInfo = vk_shaders_4k(PERF_4K_FRAGMENT);
     VkPipeline pipe = VK_NULL_HANDLE;
     if (vs && fs && !VK_OK(vkCreateGraphicsPipelines(g_vk.dev, vk_pipeline_cache(), 1, &ci, NULL, &pipe)))
         pipe = VK_NULL_HANDLE;

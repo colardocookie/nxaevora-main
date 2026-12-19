@@ -905,6 +905,12 @@ add_executable(snx-test-vulkan-landing vulkan_landing.c "${PROJECT_SOURCE_DIR}/s
 snx_test_target(snx-test-vulkan-landing 11)
 add_test(NAME vulkan_landing COMMAND snx-test-vulkan-landing)
 add_test(NAME vulkan_landing_timing COMMAND snx-test-vulkan-landing timing) # research 14:37: prints, always passes
+# Shader specialization masks, shared tile indexing and early exits.
+add_executable(snx-test-perf-shaders-4k perf_shaders_4k.c)
+snx_test_target(snx-test-perf-shaders-4k 11)
+target_link_libraries(snx-test-perf-shaders-4k PRIVATE Vulkan::Headers m)
+add_test(NAME perf_shaders_4k COMMAND snx-test-perf-shaders-4k)
+
 add_executable(snx-test-land-sections land_sections.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/land_sections.c")
 snx_test_target(snx-test-land-sections 11)
 add_test(NAME land_sections COMMAND snx-test-land-sections)

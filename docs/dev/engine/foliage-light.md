@@ -19,6 +19,10 @@ The settings are in `engine/src/nx/runtime/settings.txt`. The pass reads them at
 | `foliage_light_strength` | `0.0` to `2.0` | `0.80` | The scale of the back light. A strength of `0` adds no light. |
 | `foliage_debug_view` | `0` Off, `1` Mask, `2` Back light, `3` Shadow, `4` Light | `0` (Off) | Shows a grey value in place of the scene. See the views below. |
 
+With bit 3 of the [4K shader mask](ambient-occlusion.md) enabled, the foliage pass discards
+pixels with no positive contribution before reconstructing their position and normal. Debug views
+still evaluate those pixels. Set `SNX_ARCEUS_PERF_SHADERS_4K=0` to disable the shortcut.
+
 ## The frame and the pass
 
 The hook sees each draw of the frame, after the AO hook. When a draw uses the game's lit fragment program, the hook captures its inputs: the albedo, the normal and the sun shadow mask surfaces, the depth, the sun direction, colour and intensity, the world matrix, and the camera point. The constant banks must be long enough for these values. Bank 1 needs 4 bytes, bank 3 needs 2400 bytes, and bank 4 needs 320 bytes.

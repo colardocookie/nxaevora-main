@@ -23,6 +23,11 @@ The settings are in the section Visuals of `engine/src/nx/runtime/settings.txt`.
 | `volumetric_fog_temperature` | `-1.0` to `1.0` | `0.0` | The balance of the fog colour. A negative value gives more blue, and a positive value gives more red. It changes the fog only. |
 | `volumetric_fog_brightness` | `0.5` to `2.0` | `1.0` | The brightness of the fog colour. It changes the fog only. |
 
+The [4K shader mask](ambient-occlusion.md) defaults to 15. Its value 1 skips work outside the
+visible shaft band. Value 8 also lets the fog pass reuse the logarithmic slice scale calculated
+on the CPU, which can round differently from the shader calculation. Set
+`SNX_ARCEUS_PERF_SHADERS_4K=0` for the original calculations.
+
 ## The capture and the mute
 
 The pass runs at the same hook as the ambient occlusion and the foliage light, and it runs after both. The hook works as the foliage light hook does, see [foliage-light.md](foliage-light.md). The pass uses the lit draw that writes the lit scene colour and the depth, and only the four lit fragment programs of the game count as lit draws.

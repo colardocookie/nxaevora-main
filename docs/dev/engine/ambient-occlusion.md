@@ -22,6 +22,16 @@ The settings are in `engine/src/nx/runtime/settings.txt`. The pass reads them at
 | `ao_radius` | `0.1` to `10.0` | `5.0` | The distance over which the occlusion reaches, in the game's world units. |
 | `ao_debug_view` | `0` Off, `1` AO mask | `0` (Off) | Shows the AO value as grey in place of the scene. White means no occlusion. The effects, the water, and the menus are still drawn over it, and the strength still applies. |
 
+`SNX_ARCEUS_PERF_SHADERS_4K` defaults to 15 and applies at any resolution. The renderer reads
+a decimal mask at Vulkan startup. Add 1 for the [sun shaft pass](volumetric-fog.md), 2 to share
+depth and normal samples in XeGTAO, 4 to share samples during denoising and blur, and 8 for the
+fragment shortcuts in AO, fog and [foliage lighting](foliage-light.md). Set 0 to disable all four.
+Empty and invalid values also select 0.
+
+The compute passes load a tile before any invocation exits for an image edge. The blur omits taps
+outside the image. The AO fragment programs skip sampling only when the fog factor equals 1.
+Larger values still need the sample because the final blend can extrapolate past white.
+
 ## The frame and the passes
 
 The hook decides when a frame has AO. It finds the frame's G-buffer draw, which writes the depth. Then it finds the lit draw, which writes the lit scene colour with that same depth. The passes run at the first later draw that uses the same lit colour and depth. This happens once in each frame. A frame without this sequence has no AO, and each cause of a skipped frame is logged once.

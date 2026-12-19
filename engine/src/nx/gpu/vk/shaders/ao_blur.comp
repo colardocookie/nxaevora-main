@@ -3,6 +3,7 @@
 // The wide edge-stopped blur of the ambient occlusion: a separable 7-tap Gaussian, stopped at a depth edge. The host
 // runs it horizontally then vertically after the XeGTAO denoise.
 #version 450
+layout(constant_id = 0) const uint PERF_4K_ON = 0u;
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(set = 0, binding = 0) uniform sampler2D u_ao;    // the denoised AO
 layout(set = 0, binding = 1) uniform sampler2D u_depth; // the prefilter's mip 0: the AO texel's view depth
@@ -28,22 +29,42 @@ float ao_blur_depth(float zc, float zi, int i) {
     return w > 0.0 ? w : 0.0;
 }
 
+shared float s_ao[352];
+shared float s_z[352];
+const float W[4] = float[4](1.0, 0.88249690, 0.60653066, 0.32465247);
+
 void main() {
     ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = textureSize(u_ao, 0);
-    if (pix.x >= size.x || pix.y >= size.y) return;
     ivec2 dir = pc.Direction == 0 ? ivec2(1, 0) : ivec2(0, 1);
-    float zc = texelFetch(u_depth, pix, 0).r;
+    // The halo extends three texels on each side along the filter direction only.
+    int pitch = pc.Direction == 0 ? 22 : 16;
+    int step_size = pc.Direction == 0 ? 1 : pitch;
+    ivec2 local = ivec2(gl_LocalInvocationID.xy) + dir * AO_BLUR_RADIUS;
+    int center = local.y * pitch + local.x;
+    if (PERF_4K_ON != 0u) {
+        ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - dir * AO_BLUR_RADIUS;
+        for (int k = int(gl_LocalInvocationIndex); k < 352; k += 256) {
+            ivec2 q = clamp(origin + ivec2(k % pitch, k / pitch), ivec2(0), size - 1);
+            s_ao[k] = texelFetch(u_ao, q, 0).r;
+            s_z[k] = texelFetch(u_depth, q, 0).r;
+        }
+        barrier();
+    }
+    if (pix.x >= size.x || pix.y >= size.y) return;
+    float zc = PERF_4K_ON != 0u ? s_z[center] : texelFetch(u_depth, pix, 0).r;
     float sum = 0.0;
     float sum_weight = 0.0;
     for (int i = -AO_BLUR_RADIUS; i <= AO_BLUR_RADIUS; ++i) {
         ivec2 at = pix + dir * i;
         if (at.x < 0 || at.y < 0 || at.x >= size.x || at.y >= size.y) continue;
-        float ws = ao_blur_spatial(i);
-        float wd = ao_blur_depth(zc, texelFetch(u_depth, at, 0).r, i);
-        sum += ws * wd * texelFetch(u_ao, at, 0).r;
+        int slot = center + i * step_size;
+        float ws = PERF_4K_ON != 0u ? W[abs(i)] : ao_blur_spatial(i);
+        float zi = PERF_4K_ON != 0u ? (i == 0 ? zc : s_z[slot]) : texelFetch(u_depth, at, 0).r;
+        float wd = ao_blur_depth(zc, zi, i);
+        sum += ws * wd * (PERF_4K_ON != 0u ? s_ao[slot] : texelFetch(u_ao, at, 0).r);
         sum_weight += ws * wd;
     }
-    float value = sum_weight > 0.0 ? sum / sum_weight : texelFetch(u_ao, pix, 0).r;
+    float value = sum_weight > 0.0 ? sum / sum_weight : (PERF_4K_ON != 0u ? s_ao[center] : texelFetch(u_ao, pix, 0).r);
     imageStore(u_out, pix, vec4(clamp(value, 0.0, 1.0)));
 }

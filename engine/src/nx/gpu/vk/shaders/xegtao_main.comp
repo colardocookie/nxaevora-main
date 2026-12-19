@@ -5,6 +5,7 @@
 // Source/Rendering/Shaders/XeGTAO.hlsli: XeGTAO_MainPass with XE_GTAO_GENERATE_NORMALS_INPLACE.
 #version 450
 #extension GL_GOOGLE_include_directive : require
+layout(constant_id = 0) const uint PERF_4K_ON = 0u;
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(set = 0, binding = 0) uniform sampler2D u_mips; // the prefilter's 5 levels
 layout(set = 0, binding = 1, r8) uniform image2D u_ao;
@@ -73,42 +74,61 @@ vec2 local_noise(ivec2 pix) {
     return fract(vec2(0.5) + vec2(float(index)) * vec2(AO_NOISE_R2_X, AO_NOISE_R2_Y));
 }
 
+// One texel of halo around the group. Even inactive lanes must help fill it.
+shared float s_z[324];
+shared vec3 s_n[324];
+
 void main() {
+    float stride = pc.Size.x != 0 ? 2.0 : 1.0;
+    vec2 scene_size = vec2(pc.Size.y, pc.Size.z);
+    int center = (int(gl_LocalInvocationID.y) + 1) * 18 + int(gl_LocalInvocationID.x) + 1;
+    if (PERF_4K_ON != 0u) {
+        for (uint k = gl_LocalInvocationIndex; k < 324u; k += 256u) {
+            ivec2 q = ivec2(gl_WorkGroupID.xy) * 16 - 1 + ivec2(int(k % 18u), int(k / 18u));
+            vec2 quv = (vec2(q) + 0.5) * pc.ViewportPixelSize;
+            s_z[k] = textureLod(u_mips, quv, 0.0).r;
+            if (nrm.Info.w != 0.0) {
+                vec2 nuv = (vec2(pc.Quality.z, pc.Quality.w) + (vec2(q) + 0.5) * stride) / scene_size;
+                s_n[k] = xe_gbuffer_normal(textureLod(u_normal, nuv, 0.0).rgb, nrm.Info.x);
+            }
+        }
+        barrier();
+    }
     ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
     if (pix.x >= pc.ViewportSize.x || pix.y >= pc.ViewportSize.y) return;
     vec2 uv = (vec2(pix) + 0.5) * pc.ViewportPixelSize;
     vec2 texel = pc.ViewportPixelSize;
-    float z_center = textureLod(u_mips, uv, 0.0).r;
+    float z_center = PERF_4K_ON != 0u ? s_z[center] : textureLod(u_mips, uv, 0.0).r;
     if (!(z_center > 0.0)) { // the far plane: no geometry, no occlusion
         imageStore(u_ao, pix, vec4(1.0));
         imageStore(u_edges, pix, vec4(1.0));
         return;
     }
-    float z_left = textureLod(u_mips, uv + vec2(-texel.x, 0.0), 0.0).r;
-    float z_right = textureLod(u_mips, uv + vec2(texel.x, 0.0), 0.0).r;
-    float z_top = textureLod(u_mips, uv + vec2(0.0, -texel.y), 0.0).r;
-    float z_bottom = textureLod(u_mips, uv + vec2(0.0, texel.y), 0.0).r;
+    float z_left = PERF_4K_ON != 0u ? s_z[center - 1] : textureLod(u_mips, uv + vec2(-texel.x, 0.0), 0.0).r;
+    float z_right = PERF_4K_ON != 0u ? s_z[center + 1] : textureLod(u_mips, uv + vec2(texel.x, 0.0), 0.0).r;
+    float z_top = PERF_4K_ON != 0u ? s_z[center - 18] : textureLod(u_mips, uv + vec2(0.0, -texel.y), 0.0).r;
+    float z_bottom = PERF_4K_ON != 0u ? s_z[center + 18] : textureLod(u_mips, uv + vec2(0.0, texel.y), 0.0).r;
     vec4 edges = xe_edges(z_center, z_left, z_right, z_top, z_bottom);
     imageStore(u_edges, pix, vec4(xe_pack_edges(edges)));
     vec3 normal;
     if (nrm.Info.w != 0.0) {
-        float stride = pc.Size.x != 0 ? 2.0 : 1.0;
-        vec2 scene_size = vec2(pc.Size.y, pc.Size.z);
         vec2 scene_pix = vec2(pc.Quality.z, pc.Quality.w) + (vec2(pix) + 0.5) * stride;
         vec3 sum = vec3(0.0);
         float weight = 0.0;
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
                 vec2 tap = uv + vec2(float(dx), float(dy)) * pc.ViewportPixelSize;
-                float tz = textureLod(u_mips, tap, 0.0).r;
+                int slot = center + dy * 18 + dx;
+                float tz = PERF_4K_ON != 0u ? s_z[slot] : textureLod(u_mips, tap, 0.0).r;
                 float w = xe_normal_blur_weight(z_center, tz);
                 vec2 nuv = (scene_pix + vec2(float(dx), float(dy)) * stride) / scene_size;
-                sum += w * xe_gbuffer_normal(textureLod(u_normal, nuv, 0.0).rgb, nrm.Info.x);
+                sum += w * (PERF_4K_ON != 0u ? s_n[slot] : xe_gbuffer_normal(textureLod(u_normal, nuv, 0.0).rgb, nrm.Info.x));
                 weight += w;
             }
         }
         vec3 world_normal =
-            weight > 0.0 ? sum / weight : xe_gbuffer_normal(textureLod(u_normal, scene_pix / scene_size, 0.0).rgb, nrm.Info.x);
+            weight > 0.0 ? sum / weight :
+            PERF_4K_ON != 0u ? s_n[center] : xe_gbuffer_normal(textureLod(u_normal, scene_pix / scene_size, 0.0).rgb, nrm.Info.x);
         vec3 nv = nrm.View * world_normal;
         normal = normalize(vec3(nv.xy, -nv.z));
     } else {
