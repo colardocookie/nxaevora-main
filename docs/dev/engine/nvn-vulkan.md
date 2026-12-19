@@ -278,6 +278,12 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 | `SNX_ARCEUS_XFB_HOLD` | 1 | A transform feedback result that provably fills its whole range stays in its Vulkan buffer on the GPU when its frame ends, instead of being copied to guest memory then. It stays until a newer result replaces it, its frame is recycled and lands it, or an access needs its bytes, as [Held transform feedback results](#held-transform-feedback-results) describes. Its limit is that a direct read of a held range by the guest CPU, with no access that the renderer sees first, can get old bytes. Its counts are in the `perf-xfb-hold:` line, which [Counters of held results](#counters-of-held-results) describes. Set `SNX_ARCEUS_XFB_HOLD=0` to turn it off. |
 | `SNX_ARCEUS_PERF_BARRIER_COALESCE` | 7 | Add 1 to combine repeated full barriers, 2 to skip texture data cache barriers and 4 to skip idle waits. Use 0 to keep all three. |
 | `SNX_ARCEUS_PERF_COMPUTE_SUBMIT` | 0 | Deferred dispatches share the next submission. Set 1 to submit each deferred dispatch immediately. |
+| `SNX_ARCEUS_PERF_CPU_FAST` | 3 | Add 1 to reuse staged data within a frame and 2 to skip clean dynamic state. Set 0 to disable. |
+
+A submission can reuse staged bytes only in the original frame with write tracking and an unchanged
+mapping. GPU-owned data still needs a fresh copy after a submission. Changes to the viewport, raster
+or stencil registers invalidate their own groups. A fresh command buffer sets the state again and
+temporal rendering still records the viewport and scissor on every draw.
 
 A full method barrier orders earlier writes before subsequent reads and writes. With bit 0 set, a second full
 barrier can reuse that dependency outside a rendering pass if the frame command buffer has recorded nothing

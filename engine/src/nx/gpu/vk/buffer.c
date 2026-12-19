@@ -33,10 +33,13 @@ typedef struct {
     u32 epoch, strict_epoch, chk_epoch, schk, stable, used;
     u64 gw;    /* GPU-side write generation at the last check */
     u64 cs_adds, gfx_adds; /* vk_compute_adds and vk_buf_adds when pending results were last checked for */
-    u64 frame; /* the staging frame buf/off point into, when not own */
-    int own;   /* buf is this entry's own buffer */
+    u64 frame;       /* the submit that last validated the staged bytes */
+    u64 stage_frame; /* the frame whose staging ring holds buf/off */
+    u32 stage_map_gen; /* a remap can change the backing without a write to the new pages */
     u32 wseen; /* write-tracking clock when it last matched memory */
     u32 host_gen; /* g_vb_map_gen when host_cpu was found: 0 never */
+    u8 own;         /* buf is this entry's own buffer */
+    u8 owned_stage; /* includes GPU-owned bytes, valid only within the original submit */
     u8 sskip;     /* SNX_ARCEUS_PERF_SAMPLE: the last full check took no sample, shash is older (never set at 0) */
     u8 patched;   /* SNX_ARCEUS_PATCH_HASH: a patch copied bytes since the hash, so hash is older (never set unset) */
     u64 host_cpu; /* the guest memory the range shows, ~0 for none (entry_host) */
@@ -46,8 +49,8 @@ typedef struct {
     u32 own_prev, own_next; /* own buffers, from the least recently used to the most (vk_buf_reclaim); a free entry's
                                next free one in own_next */
 } Vb;
-/* sskip and patched sit in the padding after host_gen, so the cache's array does not grow (PERF-24, PATCH-HASH) */
-_Static_assert(sizeof(void*) != 8 || sizeof(Vb) == 144, "Vb's flags must fill the hole after host_gen");
+/* The four byte flags fit after host_gen. Only the 64-bit stage frame extends the entry. */
+_Static_assert(sizeof(void*) != 8 || sizeof(Vb) == 152, "Vb's flags must fill the hole after host_gen");
 /* The cache of guest ranges as buffers: its entries in one array by index (0 is none), and an index of them by range,
    open addressed. Entries live twenty seconds after their last use, and draws make new ranges all the time (constant
    buffers streamed through a ring, vertices at new offsets): chained buckets of separately allocated entries grew
@@ -3763,6 +3766,8 @@ static int buf_get_owned(u32 i, Vb* e, u64 gva, u64 len, int strict, VkBuffer* b
     e->buf = sb;
     e->off = so;
     e->frame = vk_submit_number();
+    e->stage_frame = 0;
+    e->owned_stage = 1;
     e->epoch = e->chk_epoch = g_vk_epoch;
     if (strict) e->strict_epoch = g_vk_epoch;
     e->gw = gpu_mem_generation();
@@ -3869,11 +3874,27 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
         }
     }
     /* valid: the data is where draws can read it this frame */
-    int valid = e && e->buf && (e->own || e->frame == vk_submit_number());
+    const u64 cur_sub = e && e->buf && !e->own ? vk_submit_number() : 0;
+    const int same_submit = e && e->frame == cur_sub;
+    const int same_frame_stage = (g_perf_cpu_fast & 1) && e && e->buf && e->stage_map_gen == g_vb_map_gen &&
+        vk_staged_frame_can_reuse(g_perf_cpu_fast, e->own, e->owned_stage, g_ww, e->stage_frame, vk_frame_id());
+    int valid = e && e->buf && (e->own || same_submit || same_frame_stage);
     if (valid && !gpu_mem_dirty_since(e->gw, gva, len)) {
-        if (e->epoch == g_vk_epoch && (!strict || e->strict_epoch == g_vk_epoch)) {
+        if ((e->own || same_submit) && e->epoch == g_vk_epoch && (!strict || e->strict_epoch == g_vk_epoch)) {
             use(i, buf, off);
             return 1;
+        }
+        /* Across submits even a matching epoch needs both write checks. Never patch a staged snapshot. */
+        if (same_frame_stage && !range_owned(gva, len)) {
+            const u8* host = entry_host(e, gva, len);
+            int written = host ? vk_written_since(host, len, e->wseen) : written_since_gva(gva, len, e->wseen);
+            if (!written) {
+                e->frame = cur_sub;
+                e->epoch = g_vk_epoch;
+                if (strict) e->strict_epoch = g_vk_epoch;
+                use(i, buf, off);
+                return 1;
+            }
         }
         /* with write tracking, an own buffer is checked only when its memory was written */
         const u64 wt0 = g_perf_times && e->own ? plat_ns() : 0;
@@ -3990,6 +4011,8 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
         }
         return r;
     }
+    /* A write published while copying must remain newer than a reusable staged snapshot. */
+    const u64 stage_gw = (g_perf_cpu_fast & 1) ? gpu_mem_generation() : 0;
     u32 wnow = vk_ww_now();
     const u8* src = guest_bytes(gva, len);
     if (!src) return 0;
@@ -4081,6 +4104,10 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
                 stage_note(why, changed, gva, len);
             }
             e->frame = vk_submit_number();
+            if (g_perf_cpu_fast & 1) e->gw = stage_gw;
+            e->stage_frame = vk_frame_id();
+            e->stage_map_gen = g_ww > 0 ? g_vb_map_gen : 0;
+            e->owned_stage = 0;
         }
     }
     const u64 u0 = ot0 ? plat_ns() : 0;

@@ -43,6 +43,7 @@ def between(text, first, last):
 
 HEAD = r'''
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/perf_cpu_fast.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,6 +73,10 @@ static int g_ww = 1; /* as buffer.c's: -1 not tried, 0 not available, 1 on */
 static u32 g_vk_epoch = 100, g_wclock = 1, g_lose;
 static u32 g_pagew[LEN_MAX >> 12];      /* the write clock each page was last written at */
 static u64 g_gpu_gen, g_pageg[LEN_MAX >> 12]; /* GPU-side writes: their generation, and each page's */
+static int g_perf_cpu_fast, owned, no_host, pending_write;
+static u32 g_vb_map_gen = 1;
+static u64 stage_frame = 5;
+static u64 vk_frame_id(void) { return stage_frame; }
 static u64 g_submit = 7, g_uploads, g_upload_bytes;
 static unsigned g_stage_fail; /* the next this many vk_stage_upload calls fail */
 static u8 g_guest[LEN_MAX], g_stage[LEN_MAX], g_own[LEN_MAX];
@@ -103,12 +108,13 @@ static void vk_compute_mem_need(u64 a, u64 n) { (void)a, (void)n; }
 static int g_cs_any;
 static u64 vk_submit_number(void) { return g_submit; }
 static int gpu_mem_dirty_since(u64 gw, u64 a, u64 n) {
+    if (pending_write) return 1;
     for (u64 pg = (a - GVA) >> 12; pg <= (a - GVA + n - 1) >> 12; pg++)
         if (g_pageg[pg] > gw) return 1;
     return 0;
 }
 static u64 gpu_mem_generation(void) { return g_gpu_gen; }
-static const u8* entry_host(Vb* e, u64 gva, u64 len) { return (void)e, (void)len, g_guest + (gva - GVA); }
+static const u8* entry_host(Vb* e, u64 gva, u64 len) { return (void)e, (void)len, no_host ? NULL : g_guest + (gva - GVA); }
 /* write tracking: a write the test made after since, or -1 once tracking is lost, as vk_written_since gives it */
 static int vk_written_since(const u8* host, u64 len, u32 since) {
     if (!g_ww) return -1;
@@ -121,7 +127,10 @@ static int vk_written_since(const u8* host, u64 len, u32 since) {
     return 0;
 }
 static int page_written(u64 pg, u32 since) { return g_pagew[pg] > since; }
-static int written_since_gva(u64 gva, u64 len, u32 since) { return (void)gva, (void)len, (void)since, assert(0), -1; }
+static int written_since_gva(u64 gva, u64 len, u32 since) {
+    assert(no_host);
+    return vk_written_since(g_guest + (gva - GVA), len, since);
+}
 static u32 vk_ww_now(void) { return g_wclock; }
 /* a patch's copy from staging into the own buffer */
 static int vk_cmd(void) { return 1; }
@@ -158,9 +167,12 @@ static u64 perf_step(u64* st, u8* ran, int k, u64 since) { return (void)st, (voi
 static int copy_stats_on(void) { return 0; }
 static u64 g_copy_stage;
 static void stage_note(int why, int changed, u64 gva, u64 len) { (void)why, (void)changed, (void)gva, (void)len; }
-static int range_owned(u64 a, u64 n) { return (void)a, (void)n, 0; }
+static int range_owned(u64 a, u64 n) { return (void)a, (void)n, owned; }
 static int buf_get_owned(u32 i, Vb* e, u64 a, u64 n, int s, VkBuffer* b, u64* o) {
-    return (void)i, (void)e, (void)a, (void)n, (void)s, (void)b, (void)o, assert(0), 0;
+    (void)i, (void)e, (void)a, (void)n, (void)s;
+    assert(owned);
+    *b = 77, *o = 0;
+    return 1;
 }
 static const u8* guest_bytes(u64 gva, u64 len) { return (void)len, g_guest + (gva - GVA); }
 static u64 vk_stage_align(void) { return 4; }
@@ -176,7 +188,17 @@ static u64 fnv(const u8* p, u64 n) {
     return h;
 }
 static u64 vk_hash(const void* p, u64 n) { return g_hashes++, fnv(p, n); }
-static u64 vk_hash_copy(void* d, const void* s, u64 n) { return memcpy(d, s, n), vk_hash(s, n); }
+static int write_during_copy;
+static u64 vk_hash_copy(void* d, const void* s, u64 n) {
+    memcpy(d, s, n);
+    const u64 hash = vk_hash(s, n);
+    if (write_during_copy) {
+        write_during_copy = 0;
+        g_guest[0] = 9;
+        g_pageg[0] = ++g_gpu_gen;
+    }
+    return hash;
+}
 static void readwatch_gpu_bracket(u64 gva, u64 len, int end) { (void)gva, (void)len, (void)end; }
 /* 64 pieces of the range, as cmd.c samples it */
 static u64 vk_sample_hash(u64 gva, u64 len) {
@@ -232,7 +254,52 @@ static void settle(u64 len, u8 v, unsigned n) {
         assert(!memcmp(draw(len, 1), g_guest, len));
     }
 }
+static void staged_reuse(void) {
+    for (int mode = 0; mode <= 3; mode++) {
+        g_perf_cpu_fast = mode;
+        for (int scenario = 0; scenario < 14; scenario++) {
+            reset(0, 1);
+            fill(64, 1);
+            write_during_copy = scenario == 13;
+            assert(draw(64, 1) == g_stage);
+            u64 uploads = g_uploads;
+            switch (scenario) {
+            case 0: break; /* unchanged */
+            case 1: fill(64, 2); break;
+            case 2: g_guest[0] = 3; g_pageg[0] = ++g_gpu_gen; break;
+            case 3: pending_write = 1; break;
+            case 4: stage_frame++; break;
+            case 5: g_lose = 1; break;
+            case 6: g_vb[1].owned_stage = 1; break;
+            case 7: owned = 1; break;
+            case 8: no_host = 1; break;
+            case 9: no_host = 1; fill(64, 4); break;
+            case 10: g_ww = 0; break;
+            case 11: g_vb_map_gen++; g_guest[0] = 5; break;
+            case 12: g_vb[1].buf = 0; break;
+            }
+            const u8* bytes = draw(64, 0); /* another submit, even with the same epoch */
+            if (owned) assert(bytes == g_own);
+            else {
+                int reuse = (mode & 1) && (scenario == 0 || scenario == 8);
+                assert(g_uploads == uploads + !reuse && !memcmp(bytes, g_guest, 64));
+                assert(g_vb[1].frame == g_submit);
+            }
+            owned = no_host = pending_write = 0;
+        }
+    }
+    reset(0, 1);
+    draw(64, 1);
+    u64 uploads = g_uploads, off = 0;
+    VkBuffer b;
+    g_submit++;
+    g_vk_epoch++;
+    assert(buf_get(GVA, 64, &b, &off, 1, 4));
+    assert(g_uploads == uploads && g_vb[1].strict_epoch == g_vk_epoch && g_vb[1].epoch == g_vk_epoch);
+    g_perf_cpu_fast = 0;
+}
 int main(void) {
+    staged_reuse();
     const Vb* e = &g_vb[1];
     /* at 0, write tracking on: the first check makes the entry, 62 more bring it to 63, and from there every full
        check takes the sample (today's sequence) */

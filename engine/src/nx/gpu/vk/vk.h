@@ -33,6 +33,7 @@
 #define SNX_VK_H
 #include "common/cpu/aarch64/cpu.h"
 #include "common/utilities/endian.h"
+#include "nx/gpu/vk/perf_cpu_fast.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/aa_label.h"
 #include "nx/runtime/platform/tracy.h"

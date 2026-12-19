@@ -2407,10 +2407,15 @@ static struct {
     u32 fb, cull, front, topo, restart, discard, bias_on, clamp, dt, dw, dcmp, dbounds, st;
     VkViewport vp[GUEST_VIEWPORTS];
     VkRect2D sc[GUEST_VIEWPORTS];
-    u32 viewports;
+    u32 viewports, polygon;
+    VkExtent2D rp_ext;
+    float vp0_height;
+    u8 point_nudge, zt_stencil, vpsc_valid, rast_valid, stencil_valid;
     float lw, bias[3], bc[4];
     u32 sfront[7], sback[7];
 } g_dyn;
+
+int g_perf_cpu_fast;
 #define DYN(field, value, call)                                                                                        \
     do {                                                                                                               \
         if (fresh || g_dyn.field != (value)) {                                                                         \
@@ -4198,56 +4203,70 @@ retry:
     if (k->nbind)
         rec_CmdBindVertexBuffers2(cb, 0, k->nbind, vbuf, voff, vsize, g_vk.has_dynamic_stride ? pl->stride : NULL);
 
-    VkViewport vp = vk_render_viewport(r);
+    const int dyn_fast = vk_dyn_fast(g_perf_cpu_fast, g_draw.check);
     u32 viewports = last->si.writes_viewport ? GUEST_VIEWPORTS : 1;
-    if (viewports == 1 && !(vp.width > 0 && vp.height != 0)) {
-        draw_images_discard(&images);
-        PERF_DRAW_RETURN(); /* its one viewport has no area: nothing is drawn, so nothing is recorded */
-    }
-    VkViewport viewport[GUEST_VIEWPORTS] = {{0}};
-    VkRect2D scissor[GUEST_VIEWPORTS] = {{{0}}};
     u32 sub = g_vk.props.limits.viewportSubPixelBits < g_vk.props.limits.subPixelPrecisionBits
                   ? g_vk.props.limits.viewportSubPixelBits
                   : g_vk.props.limits.subPixelPrecisionBits; /* the points' nudge below */
-    for (u32 i = 0; i < viewports; i++) {
-        viewport[i] = vk_render_viewport_at(r, i);
-        /* A point a pixel wide covers the pixel its window position falls in on the console (OpenGL's aliased point
-           rule), so one exactly on a pixel border goes to the pixel after it. Vulkan covers the pixels whose center is
-           in the point's square, and leaves a center on its edge to the device: RADV takes the pixel before. One game
-           projects a cube map onto spherical harmonics by drawing every sample as a point at the middle of an 8x8
-           target, window (4, 4), and reads texel (4, 4) back on the CPU: its ambient light came out zero, and rooms
-           lit by it black. Points move up the guest's window axes (down a lower-left window's y) by 1/128 pixel, too
-           little to see, or by a step of the coarser of the device's viewport and rasterizer subpixel grids when that
-           is larger (Vulkan only requires 4 bits of the rasterizer's and none of the viewport's): a smaller move
-           rounds away. Not at all on a viewport without subpixel bits. Only in the modes that game draws them in,
-           the OpenGL point center (0x597) and half-integer pixel centers (0x649): the others' rules aren't known */
-        if (topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !gs && !tes && !r[0x597] && !r[0x649] && sub) {
-            float e = vk_scf(1.0f / (float)(1u << (sub < 7 ? sub : 7)));
-            viewport[i].x += e;
-            viewport[i].y += (r[0x4EB] & 1) ? -e : e;
+    const u8 point_nudge = topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !gs && !tes && sub;
+    if (vk_dyn_vpsc_need(dyn_fast, fresh, g_dyn.vpsc_valid, g_draw.pend & R3D_VPSC, viewports, g_dyn.viewports,
+                         g_rp.ext.width, g_rp.ext.height, g_dyn.rp_ext.width, g_dyn.rp_ext.height,
+                         point_nudge, g_dyn.point_nudge)) {
+        VkViewport vp = vk_render_viewport(r);
+        if (viewports == 1 && !(vp.width > 0 && vp.height != 0)) {
+            g_dyn.vpsc_valid = 0;
+            /* A fresh command buffer has no raster or stencil commands yet, even for zero-valued state. */
+            if (dyn_fast && fresh) vk_render_forget_state();
+            draw_images_discard(&images);
+            PERF_DRAW_RETURN(); /* its one viewport has no area: nothing is drawn, so nothing is recorded */
         }
-        int area = viewport[i].width > 0 && viewport[i].height != 0;
-        if (!area) /* An empty guest viewport clips everything. Vulkan still needs a valid transform. */
-            viewport[i] = (VkViewport){0, 0, 1, 1, 0, 1};
-        scissor[i] = draw_scissor(r, i, area, g_rp.ext);
+        VkViewport viewport[GUEST_VIEWPORTS] = {{0}};
+        VkRect2D scissor[GUEST_VIEWPORTS] = {0};
+        for (u32 i = 0; i < viewports; i++) {
+            viewport[i] = vk_render_viewport_at(r, i);
+            /* A point a pixel wide covers the pixel its window position falls in on the console (OpenGL's aliased point
+               rule), so one exactly on a pixel border goes to the pixel after it. Vulkan covers the pixels whose center is
+               in the point's square, and leaves a center on its edge to the device: RADV takes the pixel before. One game
+               projects a cube map onto spherical harmonics by drawing every sample as a point at the middle of an 8x8
+               target, window (4, 4), and reads texel (4, 4) back on the CPU: its ambient light came out zero, and rooms
+               lit by it black. Points move up the guest's window axes (down a lower-left window's y) by 1/128 pixel, too
+               little to see, or by a step of the coarser of the device's viewport and rasterizer subpixel grids when that
+               is larger (Vulkan only requires 4 bits of the rasterizer's and none of the viewport's): a smaller move
+               rounds away. Not at all on a viewport without subpixel bits. Only in the modes that game draws them in,
+               the OpenGL point center (0x597) and half-integer pixel centers (0x649): the others' rules aren't known */
+            if (point_nudge && !r[0x597] && !r[0x649]) {
+                float e = vk_scf(1.0f / (float)(1u << (sub < 7 ? sub : 7)));
+                viewport[i].x += e;
+                viewport[i].y += (r[0x4EB] & 1) ? -e : e;
+            }
+            int area = viewport[i].width > 0 && viewport[i].height != 0;
+            if (!area) /* An empty guest viewport clips everything. Vulkan still needs a valid transform. */
+                viewport[i] = (VkViewport){0, 0, 1, 1, 0, 1};
+            scissor[i] = draw_scissor(r, i, area, g_rp.ext);
+        }
+        if (fresh || g_dyn.viewports != viewports || memcmp(g_dyn.vp, viewport, viewports * sizeof *viewport)) {
+            memcpy(g_dyn.vp, viewport, viewports * sizeof *viewport);
+            rec_CmdSetViewportWithCount(cb, viewports, viewport);
+        }
+        if (fresh || g_dyn.viewports != viewports || memcmp(g_dyn.sc, scissor, viewports * sizeof *scissor)) {
+            memcpy(g_dyn.sc, scissor, viewports * sizeof *scissor);
+            rec_CmdSetScissorWithCount(cb, viewports, scissor);
+        }
+        g_dyn.viewports = viewports;
+        g_dyn.vp0_height = vp.height;
+        g_dyn.rp_ext = g_rp.ext;
+        g_dyn.point_nudge = point_nudge;
+        g_dyn.vpsc_valid = 1;
+        g_draw.pend &= ~R3D_VPSC;
     }
-    if (vk_temporal_enabled()) vk_temporal_recorded(&viewport[0], &scissor[0]); /* read only, for the log */
-    if (fresh || g_dyn.viewports != viewports || memcmp(g_dyn.vp, viewport, viewports * sizeof *viewport)) {
-        memcpy(g_dyn.vp, viewport, viewports * sizeof *viewport);
-        rec_CmdSetViewportWithCount(cb, viewports, viewport);
-    }
-    if (fresh || g_dyn.viewports != viewports || memcmp(g_dyn.sc, scissor, viewports * sizeof *scissor)) {
-        memcpy(g_dyn.sc, scissor, viewports * sizeof *scissor);
-        rec_CmdSetScissorWithCount(cb, viewports, scissor);
-    }
-    g_dyn.viewports = viewports;
+    if (vk_temporal_enabled()) vk_temporal_recorded(&g_dyn.vp[0], &g_dyn.sc[0]);
     /* Triangle facing has its own window-origin control, independent of viewport scale and swizzle. */
     {
         VkCullModeFlags cull = !r[0x646]           ? VK_CULL_MODE_NONE
                                : r[0x648] == 0x404 ? VK_CULL_MODE_FRONT_BIT
                                : r[0x648] == 0x408 ? VK_CULL_MODE_FRONT_AND_BACK
                                                    : VK_CULL_MODE_BACK_BIT;
-        VkFrontFace front = front_face_at_viewport(r, vp.height);
+        VkFrontFace front = front_face_at_viewport(r, g_dyn.vp0_height);
         u32 prim_restart = restart && (indexed == 1 || indexed == 3);
         DYN(cull, cull, rec_CmdSetCullMode(cb, cull));
         DYN(front, front, rec_CmdSetFrontFace(cb, front));
@@ -4260,35 +4279,41 @@ retry:
         u32 discard = !r[0xDF] ? 2 : 1;
         DYN(discard, discard, rec_CmdSetRasterizerDiscardEnable(cb, discard == 2));
     }
-    {
-        float lw; /* smooth lines (0x55C) have a width of their own */
-        memcpy(&lw, &r[r[0x55C] ? 0x4EC : 0x4ED], 4);
-        lw = g_vk.feat.wideLines && lw > 0 && lw < 64 ? lw : 1.0f;
-        DYNV(lw, lw, rec_CmdSetLineWidth(cb, lw));
-    }
-    /* depth bias: enabled per polygon mode (0x370 points, 0x371 lines, 0x372 filled), clamped by 0x61F. The units
-       are passed as they are (Ryujinx halves them: a run decides) */
-    {
-        u32 bias_on = r[k->polygon == VK_POLYGON_MODE_POINT  ? 0x370
-                        : k->polygon == VK_POLYGON_MODE_LINE ? 0x371
-                                                            : 0x372] != 0;
-        DYN(bias_on, bias_on, rec_CmdSetDepthBiasEnable(cb, bias_on));
-    }
-    {
-        float fac, un, clamp;
-        memcpy(&fac, &r[0x55B], 4);
-        memcpy(&un, &r[0x56F], 4);
-        memcpy(&clamp, &r[0x61F], 4);
-        float bias[3] = {un, g_vk.feat.depthBiasClamp ? clamp : 0.0f, fac};
-        DYNV(bias, bias, rec_CmdSetDepthBias(cb, bias[0], bias[1], bias[2]));
+    if (vk_dyn_rast_need(dyn_fast, fresh, g_dyn.rast_valid, g_draw.pend & R3D_RAST,
+                         (u32)k->polygon, g_dyn.polygon)) {
+        {
+            float lw; /* smooth lines (0x55C) have a width of their own */
+            memcpy(&lw, &r[r[0x55C] ? 0x4EC : 0x4ED], 4);
+            lw = g_vk.feat.wideLines && lw > 0 && lw < 64 ? lw : 1.0f;
+            DYNV(lw, lw, rec_CmdSetLineWidth(cb, lw));
+        }
+        /* depth bias: enabled per polygon mode (0x370 points, 0x371 lines, 0x372 filled), clamped by 0x61F. The units
+           are passed as they are (Ryujinx halves them: a run decides) */
+        {
+            u32 bias_on = r[k->polygon == VK_POLYGON_MODE_POINT  ? 0x370
+                            : k->polygon == VK_POLYGON_MODE_LINE ? 0x371
+                                                                : 0x372] != 0;
+            DYN(bias_on, bias_on, rec_CmdSetDepthBiasEnable(cb, bias_on));
+        }
+        {
+            float fac, un, clamp;
+            memcpy(&fac, &r[0x55B], 4);
+            memcpy(&un, &r[0x56F], 4);
+            memcpy(&clamp, &r[0x61F], 4);
+            float bias[3] = {un, g_vk.feat.depthBiasClamp ? clamp : 0.0f, fac};
+            DYNV(bias, bias, rec_CmdSetDepthBias(cb, bias[0], bias[1], bias[2]));
+        }
+        {
+            float bc[4];
+            memcpy(bc, &r[0x4C7], 16);
+            DYNV(bc, bc, rec_CmdSetBlendConstants(cb, bc));
+        }
+        g_dyn.polygon = (u32)k->polygon;
+        g_dyn.rast_valid = 1;
+        g_draw.pend &= ~R3D_RAST;
     }
     if (!g_vk.feat.depthClamp && vk_render_depth_clamp(r))
         LOG_LIMIT(1, "vulkan: depth clamp requested but unavailable on this device\n");
-    {
-        float bc[4];
-        memcpy(bc, &r[0x4C7], 16);
-        DYNV(bc, bc, rec_CmdSetBlendConstants(cb, bc));
-    }
     /* depth and stencil */
     {
         u32 dt = zt && r[0x4B3], dw = zt && r[0x4BA];
@@ -4298,36 +4323,43 @@ retry:
         DYN(dcmp, dcmp, rec_CmdSetDepthCompareOp(cb, dcmp));
         DYN(dbounds, 1, (rec_CmdSetDepthBoundsTestEnable(cb, VK_FALSE), rec_CmdSetDepthBounds(cb, 0.0f, 1.0f)));
     }
-    int stencil = zt && zt->f.stencil && r[0x4E0];
-    DYN(st, (u32)stencil, rec_CmdSetStencilTestEnable(cb, stencil));
-    /* GL order in the registers: fail, depth fail, pass */
-    int two = r[0x565] != 0;
-    {
-        /* per face: fail, depth fail and pass operations, the compare op, reference, compare and write masks */
-        u32 sf[7] = {stencil_op(r[0x4E1]),
-                     stencil_op(r[0x4E3]),
-                     stencil_op(r[0x4E2]),
-                     cmp_op(r[0x4E4]),
-                     r[0x4E5],
-                     r[0x4E6],
-                     r[0x4E7]};
-        u32 sb[7] = {stencil_op(r[two ? 0x566 : 0x4E1]),
-                     stencil_op(r[two ? 0x568 : 0x4E3]),
-                     stencil_op(r[two ? 0x567 : 0x4E2]),
-                     cmp_op(r[two ? 0x569 : 0x4E4]),
-                     r[two ? 0x3D5 : 0x4E5],
-                     r[two ? 0x3D7 : 0x4E6],
-                     r[two ? 0x3D6 : 0x4E7]};
-        DYNV(sfront, sf,
-             (rec_CmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, sf[0], sf[1], sf[2], sf[3]),
-              rec_CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, sf[4]),
-              rec_CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, sf[5]),
-              rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, sf[6])));
-        DYNV(sback, sb,
-             (rec_CmdSetStencilOp(cb, VK_STENCIL_FACE_BACK_BIT, sb[0], sb[1], sb[2], sb[3]),
-              rec_CmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, sb[4]),
-              rec_CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, sb[5]),
-              rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, sb[6])));
+    const u8 zt_stencil = zt && zt->f.stencil;
+    if (vk_dyn_stencil_need(dyn_fast, fresh, g_dyn.stencil_valid, g_draw.pend & R3D_STENCIL,
+                            zt_stencil, g_dyn.zt_stencil)) {
+        int stencil = zt_stencil && r[0x4E0];
+        DYN(st, (u32)stencil, rec_CmdSetStencilTestEnable(cb, stencil));
+        /* GL order in the registers: fail, depth fail, pass */
+        int two = r[0x565] != 0;
+        {
+            /* per face: fail, depth fail and pass operations, the compare op, reference, compare and write masks */
+            u32 sf[7] = {stencil_op(r[0x4E1]),
+                         stencil_op(r[0x4E3]),
+                         stencil_op(r[0x4E2]),
+                         cmp_op(r[0x4E4]),
+                         r[0x4E5],
+                         r[0x4E6],
+                         r[0x4E7]};
+            u32 sb[7] = {stencil_op(r[two ? 0x566 : 0x4E1]),
+                         stencil_op(r[two ? 0x568 : 0x4E3]),
+                         stencil_op(r[two ? 0x567 : 0x4E2]),
+                         cmp_op(r[two ? 0x569 : 0x4E4]),
+                         r[two ? 0x3D5 : 0x4E5],
+                         r[two ? 0x3D7 : 0x4E6],
+                         r[two ? 0x3D6 : 0x4E7]};
+            DYNV(sfront, sf,
+                 (rec_CmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, sf[0], sf[1], sf[2], sf[3]),
+                  rec_CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, sf[4]),
+                  rec_CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, sf[5]),
+                  rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, sf[6])));
+            DYNV(sback, sb,
+                 (rec_CmdSetStencilOp(cb, VK_STENCIL_FACE_BACK_BIT, sb[0], sb[1], sb[2], sb[3]),
+                  rec_CmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, sb[4]),
+                  rec_CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, sb[5]),
+                  rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, sb[6])));
+        }
+        g_dyn.zt_stencil = zt_stencil;
+        g_dyn.stencil_valid = 1;
+        g_draw.pend &= ~R3D_STENCIL;
     }
     /* push constants: the depth mode (snx_vp.y) for the vertex stage, the alpha test (0x4BB on, 0x4C4 reference,
        0x4C5 function) and the point sprite's T flip for the fragment stage. PointCoord's T is 0 at row 0, which is a
