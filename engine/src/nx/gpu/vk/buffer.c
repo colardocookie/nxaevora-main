@@ -24,6 +24,7 @@
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/runtime/platform/tracy.h"
 
+
 /* PERF-DRAW (issue #246): vk_buf_get_input's cache probe and its own miss, the GPU thread's */
 static int g_perf_input;
 static int g_perf_input_missed;
@@ -2898,6 +2899,11 @@ int vk_written_since(const u8* host, u64 len, u32 since) {
     return 0;
 }
 u32 vk_ww_now(void) { return g_wclock; }
+/* A reported write can be waiting for vk_written_since to advance the clock. */
+int vk_ww_current(void) {
+    return g_ww > 0 && g_wclock != UINT32_MAX && !__atomic_load_n(&g_wscan_failed, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&g_wchg_n, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_wres_n, __ATOMIC_ACQUIRE);
+}
 /* fn(user, at, n) for each run of [host, host + len) on pages written after since, at the range's byte offset at: for
    a range vk_written_since(host, len, since) has just found written, so its pages are marked */
 static int page_written(u64 pg, u32 since) {
@@ -3684,6 +3690,7 @@ static int make_own_(u32 i, VkBuffer sb, u64 so) {
 }
 
 static u32 g_vb_map_gen = 1;
+u32 vk_buf_map_gen(void) { return g_vb_map_gen; }
 void vk_buf_mapping_changed(void) {
     if (!++g_vb_map_gen) g_vb_map_gen = 1;
 }

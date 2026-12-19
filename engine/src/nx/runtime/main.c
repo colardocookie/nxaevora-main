@@ -930,6 +930,11 @@ int snx_main(int argc, char** argv) {
             LOG("perf-probes: on, a perf-p29 line with the hash callers, the replay's draws, the releases by kind and "
                 "the page index's lookups, a perf-mem line, a perf-waits line and a perf-vklock line\n");
         }
+        const char* draw_fast = getenv("SNX_ARCEUS_PERF_DRAW_FAST");
+        g_perf_draw_fast = !draw_fast ? 7 :
+                           *draw_fast >= '0' && *draw_fast <= '7' && !draw_fast[1] ? *draw_fast - '0' : 0;
+        if (!g_perf_draw_fast && draw_fast && *draw_fast && strcmp(draw_fast, "0"))
+            WARN("SNX_ARCEUS_PERF_DRAW_FAST expects 0 through 7, disabling draw shortcuts\n");
         const char* inplace = getenv("SNX_ARCEUS_PERF_INPLACE"); /* 4 by default (gpu/perf_times.h, PERF-17) */
         g_perf_inplace = perf_level(inplace, 1, 4);
         if (g_perf_inplace) {
