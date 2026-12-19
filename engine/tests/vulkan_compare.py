@@ -218,7 +218,11 @@ static void page_rec_change(void** recs, int* n, void* o, int d) {
         }
 }
 static void out_pages(void* o, int d) { page_rec_change(out_page_recs, &n_out_page_recs, o, d); }
-static void held_pages(void* o, int d) { page_rec_change(held_page_recs, &n_held_page_recs, o, d); }
+static int g_perf_pend_gain, held_gains;
+static void held_pages(void* o, int d) {
+    if (d > 0 && !n_held_page_recs) held_gains++;
+    page_rec_change(held_page_recs, &n_held_page_recs, o, d);
+}
 /* GPU addresses are guest addresses, but for the pages check_src unmaps */
 static u8 unmapped[GUEST >> 12];
 #define ALIAS_PAGES 4u
@@ -1326,6 +1330,25 @@ static void check_u2_t4(void) {
 }
 /* T5: supersede takes only the exact range of an older frame_id; same frame, other size and ordinary stay */
 static void check_xfb_supersede(void) {
+    /* Single-range replacements gain the page only once with PEND_GAIN bit 0. */
+    for (int mode = 0; mode < 4; mode++) {
+        xfb_setup();
+        g_perf_pend_gain = mode;
+        held_gains = 0;
+        for (u64 frame = 1; frame <= 8; frame++) {
+            GfxOut* o = half_result(0x3000, 64, 3);
+            o->held = 1;
+            o->frame_id = g_frame_id = frame;
+            xfb_commit(o);
+            assert(g_held_count == 1 && g_held == o && g_held_tail == o);
+            assert(n_held_page_recs == 1 && held_page_recs[0] == o);
+        }
+        assert(held_gains == (mode & 1 ? 1 : 8));
+        assert(g_perf_xfb_hold.v[XH_SUPERSEDED] == 7);
+        xfb_clear_lists();
+        free_owned();
+    }
+    g_perf_pend_gain = 0;
     xfb_setup();
     GfxOut* old = half_result(0x3000, 64, 3);
     old->held = 1, old->frame_id = 0, old->ptr[0] = 0x77;

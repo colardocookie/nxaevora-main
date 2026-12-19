@@ -97,9 +97,15 @@ static u32 vb_new(u64 start, u32 len) {
     g_vbi[0].idx = 1;
     return 1;
 }
-static u64 vk_compute_adds(void) { return 0; }
-static u64 vk_buf_adds(void) { return 0; }
+static int g_perf_pend_gain, shared_page, probes;
+static u64 compute_adds, gfx_adds, gfx_gain;
+static u64 vk_compute_adds(void) { return compute_adds; }
+static u64 vk_buf_adds(void) { return gfx_adds; }
+static u64 vk_buf_gain_gen(void) { return gfx_gain; }
+static int vk_buf_pending_pages_hit(u64 a, u64 n) { assert(a == GVA && n); return shared_page; }
+PENDING_HELPERS
 static int gfx_gpu_src(u64 a, u64 n, VkBuffer* b, u64* o, int w, u64 al, int k) {
+    probes++;
     return (void)a, (void)n, (void)b, (void)o, (void)w, (void)al, (void)k, 0;
 }
 static int gfx_composed(u64 a, u64 n, VkBuffer* b, u64* o) { return (void)a, (void)n, (void)b, (void)o, assert(0), 0; }
@@ -168,11 +174,9 @@ static int copy_stats_on(void) { return 0; }
 static u64 g_copy_stage;
 static void stage_note(int why, int changed, u64 gva, u64 len) { (void)why, (void)changed, (void)gva, (void)len; }
 static int range_owned(u64 a, u64 n) { return (void)a, (void)n, owned; }
-static int buf_get_owned(u32 i, Vb* e, u64 a, u64 n, int s, VkBuffer* b, u64* o) {
-    (void)i, (void)e, (void)a, (void)n, (void)s;
-    assert(owned);
-    *b = 77, *o = 0;
-    return 1;
+static void vk_guest_read(u64 a, u64 n, u8* out, VkBuffer b, u64 off) {
+    assert(owned && b == 50 && !off);
+    memcpy(out, g_guest + (a - GVA), n);
 }
 static const u8* guest_bytes(u64 gva, u64 len) { return (void)len, g_guest + (gva - GVA); }
 static u64 vk_stage_align(void) { return 4; }
@@ -279,7 +283,7 @@ static void staged_reuse(void) {
             case 12: g_vb[1].buf = 0; break;
             }
             const u8* bytes = draw(64, 0); /* another submit, even with the same epoch */
-            if (owned) assert(bytes == g_own);
+            if (owned) assert(bytes == g_stage && g_vb[1].owned_stage && g_uploads == uploads + 1);
             else {
                 int reuse = (mode & 1) && (scenario == 0 || scenario == 8);
                 assert(g_uploads == uploads + !reuse && !memcmp(bytes, g_guest, 64));
@@ -298,7 +302,47 @@ static void staged_reuse(void) {
     assert(g_uploads == uploads && g_vb[1].strict_epoch == g_vk_epoch && g_vb[1].epoch == g_vk_epoch);
     g_perf_cpu_fast = 0;
 }
+static void pending_reuse(void) {
+    for (int mode = 0; mode < 4; mode++) {
+        g_perf_pend_gain = mode;
+        reset(0, 1);
+        owned = 1;
+        shared_page = 0;
+        gfx_gain++;
+        gfx_adds++;
+        draw(64, 1);
+        assert(g_vb[1].owned_stage && g_vb[1].gfx.adds == gfx_adds);
+        if (mode & 1) assert(g_vb[1].gfx.disjoint && g_vb[1].gfx.gain_gen == gfx_gain);
+        owned = 0;
+        reset(0, 1);
+        probes = shared_page = 0;
+        fill(64, 1);
+        draw(64, 1);
+        assert(probes == 1);
+        gfx_adds++;
+        draw(64, 1);
+        assert(probes == (mode & 1 ? 1 : 2));
+        int before = probes;
+        shared_page = 1;
+        gfx_gain++;
+        gfx_adds++;
+        draw(64, 1);
+        assert(probes == before + 1);
+        gfx_adds++;
+        draw(64, 1);
+        assert(probes == before + 2); /* a second pending output on a shared page */
+        shared_page = 0;
+        compute_adds++;
+        draw(64, 1);
+        assert(probes == before + 3);
+        gfx_gain++; /* a remap, without a new result */
+        draw(64, 1);
+        assert(probes == before + 3 + (mode & 1));
+    }
+    g_perf_pend_gain = 0;
+}
 int main(void) {
+    pending_reuse();
     staged_reuse();
     const Vb* e = &g_vb[1];
     /* at 0, write tracking on: the first check makes the entry, 62 more bring it to 63, and from there every full
@@ -463,7 +507,13 @@ def main():
     vb = between(text, "typedef struct {\n    u64 start, len, hash, shash;", "} Vb;")
     patches = text[text.index("#define PATCH_MIN"):text.index("/* An own buffer is device memory")]
     runs = function(text, "static void written_runs(")
-    body = HEAD + vb + STUBS + runs + patches + function(text, "static int buf_get(u64 gva, u64 len") + TESTS
+    vk = (SRC / "nx/gpu/vk/vk.h").read_text()
+    stamp = between(vk, "typedef struct {\n    u64 adds, gain_gen;", "} VkBufPending;")
+    helpers = function(vk, "static inline int vk_buf_pending_valid(")
+    helpers += function(vk, "static inline void vk_buf_pending_stamp(")
+    body = HEAD + stamp + vb + STUBS.replace("PENDING_HELPERS", helpers) + runs + patches
+    body += function(text, "static int buf_get_owned(")
+    body += function(text, "static int buf_get(u64 gva, u64 len") + TESTS
     with tempfile.TemporaryDirectory() as d:
         c = pathlib.Path(d) / "sample.c"
         c.write_text(body)

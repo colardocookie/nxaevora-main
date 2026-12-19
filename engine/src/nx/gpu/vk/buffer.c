@@ -32,7 +32,8 @@ typedef struct {
     u64 start, len, hash, shash;
     u32 epoch, strict_epoch, chk_epoch, schk, stable, used;
     u64 gw;    /* GPU-side write generation at the last check */
-    u64 cs_adds, gfx_adds; /* vk_compute_adds and vk_buf_adds when pending results were last checked for */
+    u64 cs_adds;
+    VkBufPending gfx; /* graphics and compute clocks at the last pending check */
     u64 frame;       /* the submit that last validated the staged bytes */
     u64 stage_frame; /* the frame whose staging ring holds buf/off */
     u32 stage_map_gen; /* a remap can change the backing without a write to the new pages */
@@ -49,8 +50,8 @@ typedef struct {
     u32 own_prev, own_next; /* own buffers, from the least recently used to the most (vk_buf_reclaim); a free entry's
                                next free one in own_next */
 } Vb;
-/* The four byte flags fit after host_gen. Only the 64-bit stage frame extends the entry. */
-_Static_assert(sizeof(void*) != 8 || sizeof(Vb) == 152, "Vb's flags must fill the hole after host_gen");
+/* The four byte flags fit after host_gen. */
+_Static_assert(sizeof(void*) != 8 || sizeof(Vb) == 168, "Vb's flags must fill the hole after host_gen");
 /* The cache of guest ranges as buffers: its entries in one array by index (0 is none), and an index of them by range,
    open addressed. Entries live twenty seconds after their last use, and draws make new ranges all the time (constant
    buffers streamed through a ring, vertices at new offsets): chained buckets of separately allocated entries grew
@@ -578,9 +579,12 @@ void vk_buf_writable_commit(void) {
         o->next = NULL;
         o->seq = ++g_walk_seq; /* every result's order, ordinary or held, and also without PERF_COMPARE */
         if (o->held) {
+            /* Under vk_lock an exact replacement keeps its pages covered. Count it before retiring the
+               old result so a sole owner does not create a spurious empty-to-pending transition. */
+            if (g_perf_pend_gain & 1) held_pages(o, 1);
             xfb_supersede(o->addr, (u32)o->size, o->frame_id);
             walk_remove(o); /* a held result is never in g_out's walk index */
-            held_pages(o, 1);
+            if (!(g_perf_pend_gain & 1)) held_pages(o, 1);
             held_index_add(o);
             readwatch_hold_result(o);
             o->hprev = g_held_tail;
@@ -1825,7 +1829,14 @@ void vk_buf_mem_need(u64 gva, u64 len) { mem_need_reason(gva, len, WB_READ); }
 int vk_buf_pending_any(void) { return g_gfx_any || g_gfx_held_any; }
 int vk_buf_pending_landing(void) { return g_out != NULL; }
 u64 vk_buf_adds(void) { return g_out_pages.adds + g_held_pages.adds; }
+u64 vk_buf_gain_gen(void) {
+    return __atomic_load_n(&g_out_pages.gain_gen, __ATOMIC_RELAXED) +
+           __atomic_load_n(&g_held_pages.gain_gen, __ATOMIC_RELAXED);
+}
 int vk_buf_pages_hit(u64 gva, u64 len) { return len && pend_hit(&g_out_pages, gva, len); } /* PERF-37 */
+int vk_buf_pending_pages_hit(u64 gva, u64 len) {
+    return len && (pend_hit(&g_out_pages, gva, len) || pend_hit(&g_held_pages, gva, len));
+}
 int vk_buf_pending_unsubmitted(void) {
     unlocked_note(VKU_UNSUBMITTED);
     /* every result appends to the tail with its submit number, so the tail is the newest */
@@ -3751,7 +3762,7 @@ static int buf_get_owned(u32 i, Vb* e, u64 gva, u64 len, int strict, VkBuffer* b
         if (!(i = vb_new(gva, (u32)len))) return 0;
         e = &g_vb[i];
         e->cs_adds = vk_compute_adds(); /* checked for pending results above */
-        e->gfx_adds = vk_buf_adds();
+        vk_buf_pending_stamp(&e->gfx, gva, len);
     }
     drop_own(i);
     e->hash = 0;
@@ -3860,7 +3871,7 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     }
     /* Pending results over the range, unless none was added since they were last checked for here (only the sweep in
        vk_buf_frame frees entries, and only this function adds them, so e stays good meanwhile) */
-    if (!e || e->cs_adds != vk_compute_adds() || e->gfx_adds != vk_buf_adds()) {
+    if (!e || e->cs_adds != vk_compute_adds() || !vk_buf_pending_valid(&e->gfx)) {
         pending = gfx_gpu_src(gva, len, buf, off, 0, align, PB_INPUT);
         if (pending == 1) return 1;
         if (pending == 2) return gfx_composed(gva, len, buf, off); /* newer than any cached copy */
@@ -3870,7 +3881,7 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
         if (g_cs_any) vk_compute_mem_need(gva, len);
         if (e) {
             e->cs_adds = vk_compute_adds();
-            e->gfx_adds = vk_buf_adds();
+            vk_buf_pending_stamp(&e->gfx, gva, len);
         }
     }
     /* valid: the data is where draws can read it this frame */
@@ -4044,7 +4055,7 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
         e = &g_vb[i];
         e->hash = h ^ 1;
         e->cs_adds = vk_compute_adds(); /* checked for pending results above */
-        e->gfx_adds = vk_buf_adds();
+        vk_buf_pending_stamp(&e->gfx, gva, len);
     }
     /* PATCH-HASH: after a patch a matching hash says nothing of the own buffer: the entry is taken as changed */
     const int patched = e->patched;

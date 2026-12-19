@@ -26,6 +26,7 @@
 #include "nx/gpu/vk/temporal_spatial.h"
 #include "nx/gpu/vk/scale.h"
 #include "nx/gpu/vk/pass_guest.h"
+#include "nx/gpu/vk/pend_gain.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/internal_spv.h"
 #include "nx/runtime/platform/tracy.h"
@@ -1113,8 +1114,8 @@ void vk_pass_census_present(const Surf* shown) {
 }
 /* What a texture handle resolved to, kept while nothing it came from can have changed: the pools' addresses, the
    surface table (g_vk_surf_epoch), the CPU's writes the stream can see (vk_ww_epoch), the results pending over guest
-   memory (none was added: g_pend_any.adds) and the GPU's writes to the two headers. A draw resolved each of its
-   textures again, reading both headers and finding the texture by them: a tenth of the GPU thread in one game, for
+   memory (all additions, or newly pending pages for a clear range) and GPU writes to the two headers. A draw
+   resolved each texture again, reading both headers and finding the texture by them: a tenth of the GPU thread, for
    the same few hundred handles every draw. A kept texture is still checked against its memory
    (vk_tex_recheck). A render target read whole as the texture is kept too (rt): its Surf stays the target while the
    surface table doesn't change, and a hit does what tex_from_tic does for it each draw, the read check
@@ -1123,12 +1124,19 @@ void vk_pass_census_present(const Surf* shown) {
    isn't kept (their contents change with drawing) */
 typedef struct {
     const GpuChannel* ch;
-    u64 tic_base, tsc_base, gw, adds;
+    u64 tic_base, tsc_base, gw, adds, gain_gen;
     u32 handle, surf_epoch, ww_epoch;
     u32 tic[8], tsc[8];
     Surf* t;
+    u8 disjoint;
     int rt; /* t is the render target itself, read whole */
 } TexMemo;
+int g_perf_pend_gain;
+static int tex_pending_valid(const TexMemo* m) {
+    return (g_perf_pend_gain & 1) && m->disjoint
+               ? m->gain_gen == __atomic_load_n(&g_pend_any.gain_gen, __ATOMIC_RELAXED)
+               : m->adds == __atomic_load_n(&g_pend_any.adds, __ATOMIC_RELAXED);
+}
 #define TEX_MEMO 1024
 static TexMemo g_tex_memo[TEX_MEMO];
 static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
@@ -1165,11 +1173,11 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
     }
     if (m->t && m->ch == ch && m->handle == handle && m->tic_base == tic_base && m->tsc_base == tsc_base &&
         m->surf_epoch == g_vk_surf_epoch && m->ww_epoch == vk_ww_epoch() && !g_gfx_img_any &&
-        m->adds == __atomic_load_n(&g_pend_any.adds, __ATOMIC_RELAXED) &&
+        tex_pending_valid(m) &&
         (m->gw == gw || (!gpu_mem_dirty_since(m->gw, tic_at, 32) && !gpu_mem_dirty_since(m->gw, tsc_at, 32)))) {
         m->gw = gw;
-        memcpy(x->tic, m->tic, sizeof x->tic);
-        memcpy(x->tsc, m->tsc, sizeof x->tsc);
+        vk_pend_copy_header(g_perf_pend_gain, x->tic, m->tic);
+        vk_pend_copy_header(g_perf_pend_gain, x->tsc, m->tsc);
         if (m->rt) {
             if (m->t->layout != VK_IMAGE_LAYOUT_UNDEFINED) vk_rt_note_read(m->t);
             if (m->t->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -1201,9 +1209,14 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
         m->adds = __atomic_load_n(&g_pend_any.adds, __ATOMIC_RELAXED);
         m->surf_epoch = g_vk_surf_epoch;
         m->ww_epoch = vk_ww_epoch();
-        memcpy(m->tic, x->tic, sizeof m->tic);
-        memcpy(m->tsc, x->tsc, sizeof m->tsc);
+        vk_pend_copy_header(g_perf_pend_gain, m->tic, x->tic);
+        vk_pend_copy_header(g_perf_pend_gain, m->tsc, x->tsc);
         m->t = x->t;
+        if (g_perf_pend_gain & 1) {
+            m->gain_gen = __atomic_load_n(&g_pend_any.gain_gen, __ATOMIC_RELAXED);
+            m->disjoint = !pend_hit(&g_pend_any, tic_at, 32) && !pend_hit(&g_pend_any, tsc_at, 32) &&
+                          (m->rt || !pend_hit(&g_pend_any, m->t->gva, m->t->size));
+        }
     }
 }
 /* The surface of the first fragment texture slot whose constant-buffer word is `word`, resolved as the draw's own
@@ -1530,7 +1543,8 @@ VkSampler vk_tex_bind_sampler(const u32* tsc, const u32* tic, const ShTex* st, i
 /* a constant buffer's bytes for this draw, reused while the guest can't have changed them */
 static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
     static struct {
-        u64 a, gw, frame, cs_adds, gfx_adds;
+        u64 a, gw, frame, cs_adds;
+        VkBufPending gfx;
         u32 sz, epoch;
         VkBuffer buf;
         u64 off;
@@ -1540,7 +1554,7 @@ static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf,
     /* checked as it is cached, with no compute or graphics result added since: none can cover it, and only a write of
        its memory leaves the copy stale. The pending checks were the most of cb_get's time in one game */
     if (a && c[stage][i].a == a && c[stage][i].epoch == g_vk_epoch && c[stage][i].frame == vk_submit_number() &&
-        c[stage][i].sz >= sz && c[stage][i].cs_adds == vk_compute_adds() && c[stage][i].gfx_adds == vk_buf_adds() &&
+        c[stage][i].sz >= sz && c[stage][i].cs_adds == vk_compute_adds() && vk_buf_pending_valid(&c[stage][i].gfx) &&
         !gpu_mem_dirty_since(c[stage][i].gw, a, sz)) {
         *buf = c[stage][i].buf;
         *off = c[stage][i].off;
@@ -1553,6 +1567,8 @@ static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf,
     if (!pending && a && c[stage][i].a == a && c[stage][i].epoch == g_vk_epoch &&
         c[stage][i].frame == vk_submit_number() && c[stage][i].sz >= sz &&
         !gpu_mem_dirty_since(c[stage][i].gw, a, sz)) {
+        /* A shorter request has not checked the tail of the cached binding. */
+        if ((g_perf_pend_gain & 1) && c[stage][i].sz == sz) vk_buf_pending_stamp(&c[stage][i].gfx, a, sz);
         *buf = c[stage][i].buf;
         *off = c[stage][i].off;
         return 1;
@@ -1567,7 +1583,7 @@ static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf,
     }
     c[stage][i].a = a;
     c[stage][i].cs_adds = vk_compute_adds();
-    c[stage][i].gfx_adds = vk_buf_adds();
+    vk_buf_pending_stamp(&c[stage][i].gfx, a, sz);
     c[stage][i].gw = gpu_mem_generation();
     c[stage][i].frame = vk_submit_number();
     c[stage][i].sz = sz;

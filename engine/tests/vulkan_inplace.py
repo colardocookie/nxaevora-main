@@ -58,7 +58,7 @@ typedef void* VmaAllocation;
 #define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT 0x00000004u
 #define VK_MEMORY_PROPERTY_HOST_CACHED_BIT 0x00000008u
 static u32 vk_mem_flags(VmaAllocation mem) { (void)mem; return 0; }
-#define LOG(...) ((void)0)
+#define LOG(...) do { if (0) printf(__VA_ARGS__); } while (0)
 typedef int RangePages;
 typedef struct GfxOut {
     u64 addr, size, off, frame, frame_id, seq;
@@ -224,6 +224,7 @@ static void walk_remove(GfxOut* o) { (void)o; }
 static void src_index(const RangePages* q) { (void)q; }
 static GfxOut* src_first(u32* at) { return *at = 0, g_out; }
 static GfxOut* src_next(const GfxOut* o, u32* at) { return (void)at, o->next; }
+static int g_perf_pend_gain;
 static void held_pages(GfxOut* o, int d) { (void)o, (void)d; }
 static void held_index_add(GfxOut* o) { (void)o; }
 static int held_meeting(u64 a, u64 n, HeldSet* s) {

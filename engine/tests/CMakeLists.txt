@@ -914,6 +914,8 @@ add_test(NAME perf_cpu_fast COMMAND snx-test-perf-cpu-fast)
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME perf_cpu_draw COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/perf_cpu_draw.py"
              "${CMAKE_C_COMPILER}")
+    add_test(NAME pend_gain COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/pend_gain.py"
+             "${CMAKE_C_COMPILER}")
 endif()
 
 
