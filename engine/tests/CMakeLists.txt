@@ -920,6 +920,12 @@ if(Python3_Interpreter_FOUND) # buffer.c's in-place reads (SNX_ARCEUS_PERF_INPLA
     endforeach()
 endif()
 
+add_executable(snx-test-own-defer own_defer.c)
+snx_test_target(snx-test-own-defer 11)
+add_test(NAME own_defer COMMAND snx-test-own-defer)
+add_executable(snx-test-src-fast src_fast.c)
+snx_test_target(snx-test-src-fast 11)
+add_test(NAME src_fast COMMAND snx-test-src-fast)
 add_executable(snx-test-barrier-coalesce barrier_coalesce.c)
 snx_test_target(snx-test-barrier-coalesce 11)
 add_test(NAME barrier_coalesce COMMAND snx-test-barrier-coalesce)
@@ -930,6 +936,8 @@ foreach(t dyn_ubo own_arena)
     add_test(NAME ${t} COMMAND snx-test-${suffix})
 endforeach()
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME perf_draw_fast COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/perf_draw_fast.py"
+             "${CMAKE_C_COMPILER}")
     foreach(t barrier_record compute_submit dyn_ubo_bind own_arena_cache)
         add_test(NAME ${t} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/${t}.py"
                  "${CMAKE_C_COMPILER}")
