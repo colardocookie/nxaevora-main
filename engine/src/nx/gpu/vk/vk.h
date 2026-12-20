@@ -547,6 +547,7 @@ typedef struct Surf {
     int pred_undefined;
     u8 pending_clear; /* bitmask: VK_PC_COLOR (1), VK_PC_DEPTH (2), VK_PC_STENCIL (4) */
     VkClearValue pending_clear_val;
+    VkRect2D pending_clear_rect;
 } Surf;
 /* A first clear can define the pixels before the image's first layout transition. */
 static inline int vk_surf_defined(const Surf* s) {
@@ -929,6 +930,7 @@ void vk_release_samples(u64 gva, u32 len, u32 counter, u64 first, u64 end, u64 t
 void vk_release_queued(u64* n, u64* gate, u64* cgate); /* the queue's length and its oldest's gates (any thread) */
 void vk_defer_clear_line(u32 frames);
 void vk_defer_clear_flush(void);
+void vk_render_flush_subrect(VkCommandBuffer cb, Surf* s, u8 kind, VkClearValue value, VkRect2D rect);
 void vk_release_submit(void); /* the GPFIFO submission ended or waits: a release gated on the recording submits */
 void vk_release_need(u64 gva, u64 len);
 int vk_release_read(u64 gva, void* dst, u64 len);

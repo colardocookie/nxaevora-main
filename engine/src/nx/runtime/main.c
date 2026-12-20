@@ -942,7 +942,7 @@ int snx_main(int argc, char** argv) {
         }
         int defer_clear_bad;
         g_perf_defer_clear = vk_defer_clear_parse(getenv("SNX_ARCEUS_PERF_DEFER_CLEAR"), &defer_clear_bad);
-        if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1 or 2, keeping off\n");
+        if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1, 2 or 3, keeping off\n");
         int blit2d_bad;
         g_perf_blit2d_copy = vk_blit2d_copy_parse(getenv("SNX_ARCEUS_PERF_BLIT2D_COPY"), &blit2d_bad);
         if (blit2d_bad) WARN("SNX_ARCEUS_PERF_BLIT2D_COPY expects 0 or 1, keeping off\n");

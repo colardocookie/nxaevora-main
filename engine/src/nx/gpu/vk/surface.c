@@ -151,21 +151,27 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
     if (s->pending_clear) {
         const u8 kind = s->pending_clear;
         const VkClearValue value = s->pending_clear_val;
+        const VkRect2D rect = s->pending_clear_rect;
         s->pending_clear = 0;
         vk_render_end();
-        vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_CLEAR_BIT,
-                    VK_ACCESS_2_TRANSFER_WRITE_BIT);
         vk_defer_clear_flush();
-        if (kind & VK_PC_COLOR) {
-            VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            rec_CmdClearColorImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.color, 1, &range);
+        VkDcRect r = {rect.offset.x, rect.offset.y, rect.extent.width, rect.extent.height};
+        if (!vk_dc_rect_is_full(r, s->sw, s->sh)) {
+            vk_render_flush_subrect(cb, s, kind, value, rect);
         } else {
-            VkImageAspectFlags aspect = ((kind & VK_PC_DEPTH) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
-                                        ((kind & VK_PC_STENCIL) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
-            if (aspect) {
-                VkImageSubresourceRange range = {aspect, 0, 1, 0, 1};
-                rec_CmdClearDepthStencilImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.depthStencil,
-                                              1, &range);
+            vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            if (kind & VK_PC_COLOR) {
+                VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                rec_CmdClearColorImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.color, 1, &range);
+            } else {
+                VkImageAspectFlags aspect = ((kind & VK_PC_DEPTH) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+                                            ((kind & VK_PC_STENCIL) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+                if (aspect) {
+                    VkImageSubresourceRange range = {aspect, 0, 1, 0, 1};
+                    rec_CmdClearDepthStencilImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.depthStencil,
+                                                  1, &range);
+                }
             }
         }
     }

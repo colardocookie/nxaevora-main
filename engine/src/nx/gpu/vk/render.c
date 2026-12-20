@@ -212,7 +212,7 @@ static VkExtent2D render_extent(Surf** rt, Surf* zt, u32 n) {
 }
 
 static struct {
-    u32 deferred, loads, flushes, reject[DC_REJ_COUNT];
+    u32 deferred, loads, inpass, flushes, noops, reject[DC_REJ_COUNT];
 } g_dc_stats;
 
 void vk_defer_clear_flush(void) {
@@ -223,16 +223,22 @@ void vk_defer_clear_line(u32 frames) {
     if (!g_perf_times || !g_perf_defer_clear) return;
     const double f = 1.0 / frames;
     const u32* r = g_dc_stats.reject;
-    LOG("perf-defer-clear: def=%.1f load=%.1f flush=%.1f rej(pred=%.1f part=%.1f lay=%.1f mask=%.1f "
-        "bnd=%.1f srgb=%.1f ext=%.1f grp=%.1f ds=%.1f undef=%.1f)\n",
-        g_dc_stats.deferred * f, g_dc_stats.loads * f, g_dc_stats.flushes * f, r[DC_REJ_PRED] * f,
-        r[DC_REJ_PARTIAL] * f, r[DC_REJ_LAYER] * f, r[DC_REJ_MASK] * f, r[DC_REJ_BOUND] * f, r[DC_REJ_SRGB] * f,
-        r[DC_REJ_EXTENT] * f, r[DC_REJ_GROUP] * f, r[DC_REJ_DS_PARTIAL] * f, r[DC_REJ_DS_UNDEF] * f);
+    LOG("perf-defer-clear: def=%.1f load=%.1f inpass=%.1f flush=%.1f noop=%.1f rej(pred=%.1f part=%.1f "
+        "lay=%.1f mask=%.1f bnd=%.1f srgb=%.1f null=%.1f ext=%.1f grp=%.1f ds=%.1f undef=%.1f ovl=%.1f)\n",
+        g_dc_stats.deferred * f, g_dc_stats.loads * f, g_dc_stats.inpass * f, g_dc_stats.flushes * f,
+        g_dc_stats.noops * f, r[DC_REJ_PRED] * f, r[DC_REJ_PARTIAL] * f, r[DC_REJ_LAYER] * f, r[DC_REJ_MASK] * f,
+        r[DC_REJ_BOUND] * f, r[DC_REJ_SRGB] * f, r[DC_REJ_NULL] * f, r[DC_REJ_EXTENT] * f, r[DC_REJ_GROUP] * f,
+        r[DC_REJ_DS_PARTIAL] * f, (r[DC_REJ_DS_UNDEF] + r[DC_REJ_SUB_UNDEF]) * f, r[DC_REJ_OVERLAP] * f);
     memset(&g_dc_stats, 0, sizeof g_dc_stats);
+}
+
+static VkDcRect dc_rect(VkRect2D r) {
+    return (VkDcRect){r.offset.x, r.offset.y, r.extent.width, r.extent.height};
 }
 
 static void clear_load(Surf* s, VkExtent2D ext, u8 kind, VkRenderingAttachmentInfo* a) {
     if (!(s->pending_clear & kind) || s->sw != ext.width || s->sh != ext.height) return;
+    if (!vk_dc_rect_is_full(dc_rect(s->pending_clear_rect), s->sw, s->sh)) return;
     a->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     if (kind == VK_PC_COLOR)
         a->clearValue = s->pending_clear_val;
@@ -242,6 +248,61 @@ static void clear_load(Surf* s, VkExtent2D ext, u8 kind, VkRenderingAttachmentIn
         a->clearValue.depthStencil.stencil = s->pending_clear_val.depthStencil.stencil;
     s->pending_clear &= ~kind;
     if (g_perf_times && g_perf_defer_clear) g_dc_stats.loads++;
+}
+
+typedef struct {
+    VkClearAttachment att;
+    VkClearRect rect;
+} InPassClear;
+
+static VkImageAspectFlags clear_aspects(const Surf* s, u8 kind) {
+    if (kind & VK_PC_COLOR) return VK_IMAGE_ASPECT_COLOR_BIT;
+    return ((kind & VK_PC_DEPTH) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+           ((kind & VK_PC_STENCIL) && s->f.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+}
+
+/* Consume only after the load-op path has had first choice, before vk_surf_use can flush. */
+static void clear_inpass(Surf* s, VkExtent2D ext, u8 bits, u32 slot, InPassClear* ic, u32* nic) {
+    const u8 kind = s->pending_clear & bits;
+    if (!kind || g_perf_defer_clear < 3 || !vk_dc_rect_fits(dc_rect(s->pending_clear_rect), ext.width, ext.height))
+        return;
+    ic[(*nic)++] = (InPassClear){.att = {clear_aspects(s, kind), slot, s->pending_clear_val},
+                                .rect = {s->pending_clear_rect, 0, 1}};
+    s->pending_clear &= ~kind;
+}
+
+/* The caller ended the tracked pass and detached the clear. Leave g_rp closed for the consumer. */
+void vk_render_flush_subrect(VkCommandBuffer cb, Surf* s, u8 kind, VkClearValue value, VkRect2D rect) {
+    const int color = kind & VK_PC_COLOR;
+    const VkImageAspectFlags aspect = clear_aspects(s, kind);
+    VkImageView view = color ? vk_rt_attachment(s, 0) : s->att;
+    if (!aspect || !view) return;
+    VkImageLayout layout = color ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                 : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if (color)
+        vk_surf_use(cb, s, layout, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    else
+        vk_surf_use(cb, s, layout,
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    VkRenderingAttachmentInfo a = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                   .imageView = view,
+                                   .imageLayout = layout,
+                                   .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                   .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                          .renderArea = {{0, 0}, {s->sw, s->sh}},
+                          .layerCount = 1,
+                          .colorAttachmentCount = color,
+                          .pColorAttachments = color ? &a : NULL,
+                          .pDepthAttachment = color ? NULL : &a,
+                          .pStencilAttachment = !color && s->f.stencil ? &a : NULL};
+    VkClearAttachment att = {aspect, 0, value};
+    VkClearRect cr = {.rect = rect, .baseArrayLayer = 0, .layerCount = 1};
+    rec_CmdBeginRendering(cb, &ri);
+    rec_CmdClearAttachments(cb, 1, &att, 1, &cr);
+    rec_CmdEndRendering(cb);
 }
 
 /* opens a rendering pass on these targets, or keeps the open one if it is the same set. zt_ro: the depth target is
@@ -260,6 +321,8 @@ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u
     const u64 perf_t0 = g_perf_times ? plat_ns() : 0;
     VkCommandBuffer cb = vk_cmd();
     u32 loops = 0;
+    InPassClear ic[9]; /* eight color slots and one combined depth/stencil clear */
+    u32 nic = 0;
     VkRenderingAttachmentInfo ca[8];
     VkExtent2D ext = render_extent(rt, zt, n);
     for (u32 i = 0; i < n; i++) {
@@ -274,6 +337,7 @@ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u
     for (u32 i = 0; i < n; i++) {
         if (!rt[i]) continue;
         clear_load(rt[i], ext, VK_PC_COLOR, &ca[i]);
+        if (!((fb >> i) & 1)) clear_inpass(rt[i], ext, VK_PC_COLOR, i, ic, &nic);
         /* a target left in the feedback-loop layout stays in it: draws keep sampling the same targets pass after pass,
            and moving it back would end the next such pass at its first feedback draw */
         int loop = g_vk.has_feedback &&
@@ -303,6 +367,7 @@ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u
         if (!zt_ro) {
             clear_load(zt, ext, VK_PC_DEPTH, &za);
             if (zt->f.stencil) clear_load(zt, ext, VK_PC_STENCIL, &sa);
+            clear_inpass(zt, ext, VK_PC_DEPTH | VK_PC_STENCIL, 0, ic, &nic);
         }
         if (zt_ro)
             vk_surf_use(cb, zt, zl,
@@ -330,6 +395,10 @@ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u
                           .pStencilAttachment = zt && zt->f.stencil ? &sa : NULL};
     vk_gpuprof_pass_begin(cb, n ? rt[0] : NULL, zt);
     rec_CmdBeginRendering(cb, &ri);
+    for (u32 k = 0; k < nic; k++) {
+        rec_CmdClearAttachments(cb, 1, &ic[k].att, 1, &ic[k].rect);
+        if (g_perf_times && g_perf_defer_clear) g_dc_stats.inpass++;
+    }
     memcpy(g_rp.rt, rt, sizeof g_rp.rt);
     g_rp.zt = zt;
     g_rp.n = n;
@@ -588,10 +657,22 @@ static int clear_reject(int reason) {
     return 0;
 }
 
-static int clear_target_ok(Surf* s, VkExtent2D ext) {
-    if (!s || s->sw != ext.width || s->sh != ext.height) return clear_reject(DC_REJ_EXTENT);
-    if (s->group || s->member || s->volume) return clear_reject(DC_REJ_GROUP);
+static int clear_noop(void) {
+    if (g_perf_times && g_perf_defer_clear) g_dc_stats.noops++;
     return 1;
+}
+
+static int clear_target_ok(Surf* s, VkDcRect rect) {
+    if (!s) return clear_reject(DC_REJ_NULL);
+    if (g_perf_defer_clear < 3 && !vk_dc_rect_is_full(rect, s->sw, s->sh)) return clear_reject(DC_REJ_EXTENT);
+    if (s->group || s->member || s->volume) return clear_reject(DC_REJ_GROUP);
+    if (!vk_dc_rect_fits(rect, s->sw, s->sh)) return clear_reject(DC_REJ_EXTENT);
+    return 1;
+}
+
+static int clear_conflict(const Surf* s, u8 bits, VkDcRect rect) {
+    return g_perf_defer_clear >= 3 && s->pending_clear &&
+           !vk_defer_clear_rect_compat(s->pending_clear, dc_rect(s->pending_clear_rect), bits, rect);
 }
 
 static int clear_bound(Surf* s) {
@@ -623,40 +704,52 @@ static VkRect2D clear_rect(const u32* r, VkExtent2D ext) {
 }
 
 static int defer_clear(GpuChannel* ch, Surf** rt, Surf* zt, u32 n, u32 slot, u32 mask, u32 layer, u32 v, float dz) {
-    const VkExtent2D ext = render_extent(rt, zt, n);
-    const VkRect2D rect = clear_rect(ch->r3d, ext);
-    const int partial = rect.offset.x || rect.offset.y || rect.extent.width != ext.width ||
-                        rect.extent.height != ext.height;
-    Surf* c = mask && slot < n ? rt[slot] : NULL;
     const int mode = g_perf_defer_clear;
     if (!mode) return 0;
+    Surf* c = mask && slot < n ? rt[slot] : NULL;
+    const int do_depth = (v & 1) && zt;
+    const int do_stencil = (v & 2) && zt && zt->f.stencil;
+    const u8 zbits = (do_depth ? VK_PC_DEPTH : 0) | (do_stencil ? VK_PC_STENCIL : 0);
+    if (mode >= 3 && !c && !zbits) return clear_noop();
+    const VkExtent2D ext = render_extent(rt, zt, n);
+    const VkRect2D rect = clear_rect(ch->r3d, ext);
+    const VkDcRect r = dc_rect(rect);
+    if (mode >= 3 && (!r.w || !r.h)) return clear_noop();
+    const int partial = !vk_dc_rect_is_full(r, ext.width, ext.height);
     if (ch->render_pred) return clear_reject(DC_REJ_PRED);
-    if (partial) return clear_reject(DC_REJ_PARTIAL);
+    if (mode < 3 && partial) return clear_reject(DC_REJ_PARTIAL);
     if (layer) return clear_reject(DC_REJ_LAYER);
     int bound = 0;
-    if (mask) {
-        if (!clear_target_ok(c, ext)) return 0;
+    if (c || (mode < 3 && mask)) {
+        if (!clear_target_ok(c, r)) return 0;
         bound = clear_bound(c);
+        const int full = vk_dc_rect_is_full(r, c->sw, c->sh);
         const int srgb = vk_srgb_as(c->f.vk, 0) != c->f.vk;
         float cc[4];
         memcpy(cc, &ch->r3d[0x360], sizeof cc);
         const int rgb_ok = srgb && mode >= 2 && vk_defer_clear_srgb_rgb_ok(cc[0], cc[1], cc[2]);
-        if (!vk_defer_clear_color_ok_v2(mode, ch->render_pred, partial, layer, c->layers, mask, bound, srgb, rgb_ok)) {
+        if (!vk_defer_clear_color_ok_v3(mode, ch->render_pred, partial, full, layer, c->layers, mask, bound,
+                                        srgb, rgb_ok, c->layout != VK_IMAGE_LAYOUT_UNDEFINED)) {
             if (c->layers != 1) return clear_reject(DC_REJ_LAYER);
             if (mask != 15) return clear_reject(DC_REJ_MASK);
+            if (!full && c->layout == VK_IMAGE_LAYOUT_UNDEFINED) return clear_reject(DC_REJ_SUB_UNDEF);
             return clear_reject(mode == 1 && bound ? DC_REJ_BOUND : DC_REJ_SRGB);
         }
+        if (clear_conflict(c, VK_PC_COLOR, r)) return clear_reject(DC_REJ_OVERLAP);
     }
-    if (v & 3) {
-        if (!clear_target_ok(zt, ext)) return 0;
+    if (zbits || (mode < 3 && (v & 3))) {
+        if (!clear_target_ok(zt, r)) return 0;
         const int zbound = clear_bound(zt);
+        const int full = vk_dc_rect_is_full(r, zt->sw, zt->sh);
         /* A pending full clear alone does not establish the untouched aspect's layout. */
-        if (!vk_defer_clear_depth_ok_v2(mode, ch->render_pred, partial, layer, zt->layers, v, zt->f.stencil,
+        if (!vk_defer_clear_depth_ok_v3(mode, ch->render_pred, partial, full, layer, zt->layers, v, zt->f.stencil,
                                         zbound, zt->layout != VK_IMAGE_LAYOUT_UNDEFINED)) {
             if (zt->layers != 1) return clear_reject(DC_REJ_LAYER);
             if (mode == 1 && zbound) return clear_reject(DC_REJ_BOUND);
+            if (!full) return clear_reject(DC_REJ_SUB_UNDEF);
             return clear_reject(mode >= 2 && zt->f.stencil ? DC_REJ_DS_UNDEF : DC_REJ_DS_PARTIAL);
         }
+        if (clear_conflict(zt, zbits, r)) return clear_reject(DC_REJ_OVERLAP);
         bound |= zbound;
     }
     /* Validate both targets before closing a pass or replacing either clear. */
@@ -669,22 +762,27 @@ static int defer_clear(GpuChannel* ch, Surf** rt, Surf* zt, u32 n, u32 slot, u32
         vk_bls_diag4_clear(slot, c->gva, &ch->r3d[0x360]);
         /* The same register bits represent integer and floating point clears. */
         memcpy(&c->pending_clear_val.color, &ch->r3d[0x360], 16);
+        c->pending_clear_rect = rect;
         c->pending_clear = VK_PC_COLOR;
         vk_surf_wrote(c);
-        vk_rt_drawn_full(c);
+        if (vk_dc_rect_is_full(r, c->sw, c->sh))
+            vk_rt_drawn_full(c);
+        else
+            vk_rt_drawn(c);
     }
-    if (v & 3) {
-        if (v & 1) {
+    if (zbits) {
+        zt->pending_clear_rect = rect;
+        if (do_depth) {
             zt->pending_clear_val.depthStencil.depth = dz;
             zt->pending_clear |= VK_PC_DEPTH;
         }
-        if ((v & 2) && zt->f.stencil) {
+        if (do_stencil) {
             zt->pending_clear_val.depthStencil.stencil = ch->r3d[0x368] & 0xff;
             zt->pending_clear |= VK_PC_STENCIL;
         }
         zt->pred_undefined = 0;
         vk_surf_wrote(zt);
-        if ((v & 1) && (!zt->f.stencil || (v & 2)))
+        if (vk_dc_rect_is_full(r, zt->sw, zt->sh) && do_depth && (!zt->f.stencil || do_stencil))
             vk_rt_drawn_full(zt);
         else
             vk_rt_drawn(zt);
