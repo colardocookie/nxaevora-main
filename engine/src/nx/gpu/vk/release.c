@@ -306,6 +306,7 @@ static void release(Release* r) {
     pm_lock(&g_rlock);
     if (g_rhead - g_rtail == RQ_N) { /* full: the oldest goes now, held or not */
         g_rheld = g_rhead;
+        if (g_rthread) pc_broadcast(&g_rcv);
         u64 oldest = g_rq[g_rtail % RQ_N].gate, coldest = g_rq[g_rtail % RQ_N].cgate;
         pm_unlock(&g_rlock);
         submit_through(oldest);
@@ -343,7 +344,8 @@ static void release(Release* r) {
             fatal("could not start the GPU release thread: %s", snx_os_error(why, sizeof why));
         }
     }
-    pc_broadcast(&g_rcv);
+    /* Every move of g_rheld broadcasts g_rcv under g_rlock directly after it; a queued release moves nothing and
+       does not wake the release thread. */
     pm_unlock(&g_rlock);
     vk_unlock();
 }
