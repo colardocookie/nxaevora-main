@@ -100,7 +100,7 @@ static int blit(const GpuBlit* b) {
                 vk_own_publish(cpu, k, d, off);
             off += k;
         }
-        gpu_mem_written(b->dst.addr, dspan);
+        gpu_mem_written_by(b->dst.addr, dspan, GPU_WRITER_COPY);
     } else
         LOG_LIMIT(4, "gpu: a 2D blit of %ux%u pixels exceeds the device's limits: skipped\n", n, rows);
     vk_own_res_unref(d);

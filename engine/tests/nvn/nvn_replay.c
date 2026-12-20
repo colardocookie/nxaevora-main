@@ -966,11 +966,12 @@ static void test_bind_program(void) {
     NvnReplayEnv env = make_env(&k);
     NvnOpList l = {0};
     NvnReplayStats st = {0};
-    NvnOpBindProgram op = {.program = 0x400002000ull, .stage_mask = 0x21u};
+    NvnOpBindProgram op = {.program = 0x400002000ull, .stage_mask = 0x21u, .set_ns = 0x123456789abcdef0ull};
     k.bind_program_ok = 1;
     CHECK(nvn_oplist_append(&l, NVN_OP_BIND_PROGRAM, &op, sizeof op));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.bind_program_calls == 1 && k.bind_program_op.program == 0x400002000ull);
+    CHECK(k.bind_program_op.set_ns == 0x123456789abcdef0ull);
     CHECK(k.bind_program_op.stage_mask == 0x21u && st.replayed[NVN_OP_BIND_PROGRAM] == 1 && st.faults == 0);
     nvn_oplist_free(&l);
 

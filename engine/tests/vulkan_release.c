@@ -53,7 +53,7 @@ static u64 g_vk_drawn; /* vk.h is stood in: release.c reads the draw count with 
 #include "nx/gpu/vk/writeback.c"
 
 int g_gpu_releases;
-static unsigned lock_depth, landing_calls, payload_writes, submits, query_reads, events_signaled;
+static unsigned lock_depth, landing_calls, payload_writes, submits, query_reads, events_signaled, broadcasts;
 static int events_due;
 static u64 next_compute, next_graphics = 1, waited_compute, waited_graphics;
 static int pending, unsubmitted, landing_probe, other_pending;
@@ -68,7 +68,10 @@ void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }
 u64 plat_ns(void) { return 0; } /* release.c times its holds only with SNX_ARCEUS_PERF_TIMES */
 void pc_init(PCond* c) { (void)c; }
-void pc_broadcast(PCond* c) { (void)c; }
+void pc_broadcast(PCond* c) {
+    (void)c;
+    broadcasts++;
+}
 int pc_wait(PCond* c, PMutex* m, i64 n) {
     (void)c;
     (void)m;
@@ -166,11 +169,19 @@ void gpu_mem_written(u64 address, u64 size) {
     (void)address, (void)size;
     written_calls++;
 }
+void gpu_mem_written_by(u64 address, u64 size, GpuWriter who) {
+    (void)who;
+    gpu_mem_written(address, size);
+}
 int gmem_write(u64 address, const void* data, u64 size) {
     gmem_before_write(address, size);
     gmem_write_raw(address, data, size);
     gpu_mem_written(address, size);
     return 1;
+}
+int gmem_write_by(u64 address, const void* data, u64 size, GpuWriter who) {
+    (void)who;
+    return gmem_write(address, data, size);
 }
 u8* gmem_ptr(u64 address, u64 size) {
     (void)size;
@@ -610,6 +621,31 @@ int main(void) {
     check_landed_record();
     check_release_walks();
     check_tail();
+    /* the release thread wakes only when g_rheld moves: a queued release does not wake it */
+    pending = 0;
+    unsigned wakes = broadcasts;
+    vk_release_incr(7);
+    assert(g_rthread && g_rhead == g_rtail + 1 && broadcasts == wakes);
+    vk_release_submit();
+    assert(g_rhead == g_rtail && broadcasts == wakes + 1);
+    vk_release_incr(7);
+    vk_release_drain();
+    assert(g_rhead == g_rtail && broadcasts == wakes + 2);
+    /* a release into a full queue moves the hold: its broadcast lets go even the later gates the oldest perform leaves */
+    pending = 1;
+    u64 oldest_gate = vk_last_submit();
+    vk_release_incr(7);
+    vk_submit(0, 0, 0);
+    for (unsigned i = 1; i < RQ_N; i++) vk_release_incr(7);
+    u64 head0 = g_rhead, tail0 = g_rtail;
+    assert(head0 - tail0 == RQ_N && g_rq[tail0 % RQ_N].gate == oldest_gate);
+    vk_release_incr(7);
+    assert(broadcasts == wakes + 3);
+    assert(g_rheld == head0 && g_rhead == head0 + 1 && g_rtail == tail0 + 1);
+    assert(g_rtail < g_rheld && g_rq[g_rtail % RQ_N].gate > oldest_gate);
+    pending = 0;
+    vk_release_drain();
+    assert(g_rhead == g_rtail);
     assert(hook_calls == payload_writes && written_calls == payload_writes); /* each copy has both, split or not */
     if (g_perf_probes) { /* each payload write noted its three steps once each, and the samples reports' sums */
         char line[PERF_COPIES_LINE];

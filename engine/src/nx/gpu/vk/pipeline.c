@@ -15,7 +15,10 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/pipe_parts.h"
+#include "nx/gpu/first_use.h"
 #include "nx/gpu/vk/pipeline_file.h"
+#include "nx/gpu/vk/cs_prepare.h"
 #include "nx/gpu/vk/internal_spv.h"
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/shader/shipped.h"
@@ -29,6 +32,8 @@
    its EXIT or the zero padding after it, and NVN packs programs into one pool: the window has to reach past the
    largest program's end (FINAL FANTASY RESONANCE has one of 70,728 bytes), without going on into the next program */
 #define SH_CODE 0x20000u
+/* the pipeline and file-loading threads' stack: the shader translator recurses */
+#define PIPE_THREAD_STACK ((size_t)16 << 20)
 
 /* The caches live in shader_cache/ of the game's cache folder (g_cachedir), wherever the runtime was started from */
 static char g_cache_dir[1100], g_pcache_path[1200], g_pcache_tmp[1230];
@@ -53,11 +58,14 @@ int g_perf_dyn_ubo;
 static VkPipelineCache g_pcache;
 int g_vk_ftz; /* SH_FTZ_*: how translations flush FP32 subnormals (vk_pipeline_init) */
 static void pf_start_load(void);
+static void pipe_cs_wake(void);
+static int pipe_workers(void);
 static void pf_merge(void);
 static void pf_shader_record(const VkSh* s, const u32* spv, size_t nw, const u8* code, u32 ncode, const ShXfb* xfb);
 static u32 src_bytes(u32 mlen);
 static void pf_ship_found(VkSh* s);
 static VkSh* pf_ship_take(u64 h, int stage, const u32 mask[20], u32 len, u64 qh, u32 len_a, u64 qh_a);
+static void parts_library(ShipIdx* e);
 /* the channel and stage whose bound constant buffers the translator reads, for the vk_shader_get call running */
 static const GpuChannel* g_sh_ch;
 static int g_sh_bind;
@@ -91,16 +99,22 @@ static int rec_read(u32 idx, u32 off, u32* out) {
 const char* vk_corpus_dir(void) {
     static char dir[sizeof g_exedir + sizeof "captures/shaders"];
     static const char* at = (const char*)-1;
-    if (at != (const char*)-1) return at;
-    at = g_settings.shader_corpus[0] ? g_settings.shader_corpus : NULL;
-    if (!at && g_settings.shader_captures) { /* a phone's game has no environment to set */
-        snprintf(dir, sizeof dir, "%scaptures", g_exedir);
-        plat_mkdir(dir);
-        snprintf(dir, sizeof dir, "%scaptures/shaders", g_exedir);
-        plat_mkdir(dir);
-        at = dir;
+    static PMutex lock = PMUTEX_INIT;
+    const char* result;
+    pm_lock(&lock);
+    if (at == (const char*)-1) {
+        at = g_settings.shader_corpus[0] ? g_settings.shader_corpus : NULL;
+        if (!at && g_settings.shader_captures) { /* a phone's game has no environment to set */
+            snprintf(dir, sizeof dir, "%scaptures", g_exedir);
+            plat_mkdir(dir);
+            snprintf(dir, sizeof dir, "%scaptures/shaders", g_exedir);
+            plat_mkdir(dir);
+            at = dir;
+        }
     }
-    return at;
+    result = at;
+    pm_unlock(&lock);
+    return result;
 }
 
 const char* vk_spirv_unavailable(const u32* spv, size_t words) {
@@ -269,6 +283,7 @@ VkPipelineLayout vk_playout(u32 arrays) {
 }
 
 void vk_pipeline_init(void) {
+    first_use_init();
     pm_lock_announce(&g_playout_lock, "pipeline layout");
     pm_lock_announce(&g_xlate_lock, "shader translate");
     /* a layout per set, the same bindings, each visible to the stage that uses the set (shader_vk_set): within the
@@ -382,6 +397,8 @@ void vk_pipeline_init(void) {
         g_vk_ftz = SH_FTZ_EMULATE;
         WARN("vulkan: FP32 denormal flush mode unavailable; graphics shaders use per-instruction FTZ fallback\n");
     }
+    /* a compute prepare job needs the layout, the cache and the FTZ mode: all are set now */
+    cs_prepare_set_wake(pipe_cs_wake);
     pf_start_load();
 }
 
@@ -701,7 +718,44 @@ static VkShaderModule null_fs(void) {
     return m;
 }
 
+/* the shader whose module is m, or NULL when no shader in the table has it */
+static const VkSh* sh_of_module(VkShaderModule m) {
+    if (!m) return NULL;
+    for (size_t i = 0; i < sizeof g_shh / sizeof g_shh[0]; i++)
+        for (const VkSh* s = g_shh[i]; s; s = s->next)
+            if (s->mod == m) return s;
+    return NULL;
+}
+/* the hash of the shader whose module is m, 0 when no shader in the table has it */
+static u64 sh_hash_of_module(VkShaderModule m) {
+    const VkSh* s = sh_of_module(m);
+    return s ? s->hash : 0;
+}
+
 /* ------------------------------------------------------------ pipelines */
+#define PARTS_HEAP_MAX VK_MAX_MEMORY_HEAPS
+static PipePartsLibTable g_parts_vi, g_parts_out; /* the GPU thread's (vk_lock) */
+typedef struct {
+    /* the reading thread sets these before ship_ready, the workers read them */
+    VkPipeline null_fs;
+    u32 null_fs_state; /* atomic: PIPE_PARTS_LIB_* */
+    u32 total;         /* atomic: work entries of the shipped index */
+    u32 done;          /* atomic: finished work (made, failed, not usable) */
+    u32 made, failed, unusable; /* atomic: work results */
+    u64 make_ns;       /* atomic: the sum of the work makes */
+    u64 open_ns;       /* the list open */
+    u32 workers;       /* atomic: pipeline workers at the open */
+    u64 open_heap_use[PARTS_HEAP_MAX];
+    u32 heap_count;
+    u8 heap_local[PARTS_HEAP_MAX];
+    int open;          /* atomic: the work list is open (release), g_pf.idx no longer changes */
+    int finished;      /* atomic: the end line was written */
+    u32 cursor;        /* the next index entry of the work list (g_pj_lock) */
+    /* the fast links: GPU thread under vk_lock, atomic for the renderer's line */
+    u64 links_made, link_ns_sum, link_ns_max;
+    u64 reasons[PIPE_PARTS_LINK_REASONS];
+} PartsState;
+static PartsState g_parts;
 /* A draw's new pipeline is made on the worker threads (pipeline_threads, vk_pipeline_worker_count): the GPU thread hands
    the recording thread a stand-in for it and decodes on, and the recording thread waits for the pipeline at its bind
    (vk_pipeline_resolve; without that thread, vk_record=0, the draw waits on the GPU thread). The shader file's
@@ -716,15 +770,23 @@ typedef struct Pipe {
     u64 h;
     VkPipeline p;      /* once ready */
     int ready;         /* set by the worker after p, with release order */
+    VkPipeline fast;   /* the linked pipeline from the libraries, with release order */
+    int fast_state;    /* PIPE_FAST_*, written by the GPU thread under vk_lock */
     VkPipelineLayout layout;
     VkShaderModule fs; /* k.fs, or the empty fragment shader */
     int prewarm;       /* one of the file's, made before a draw asked for it */
     int queued;        /* in the workers' queue (g_pj_lock): 1 a draw's, 2 the file's */
     u32 standin;       /* its index + 1 in the stand-ins' table (vk_pipeline_get_deferred), 0 for none yet */
+    u64 set_ns;        /* the graphics program's set time, 0 when unknown */
+    u64 req_ns;        /* the first request's time (g_perf_pipes) */
+    u64 vs_hash, fs_hash; /* the stages' program hashes, 0 when not in reach */
+    int hit;           /* the pipeline cache had it */
     struct Pipe *next, *job;
 } Pipe;
 #define PIPEH 4096
+enum { PIPE_FAST_NOT_TRIED = 0, PIPE_FAST_MADE = 1, PIPE_FAST_REFUSED = 2 };
 static Pipe* g_pipeh[PIPEH];
+static void pipe_link_try(Pipe* p);
 
 /* The shaders and pipelines of earlier runs (pipeline_file.c), so that each run doesn't translate the same shaders
    and make the same pipelines again as views come into sight: one game made 440 pipelines and 500 shaders
@@ -732,12 +794,8 @@ static Pipe* g_pipeh[PIPEH];
    meanwhile. A thread of its own reads the file at startup, makes the modules and queues the pipelines to the workers
    behind any draw's; the first draw puts what it made in the tables (pf_merge), where vk_shader_get finds a shader
    only as it finds one made this run, by its code hashed in guest memory, its key and its constant buffer reads */
-/* a shader of the shipped file: its key's words, the clip word of the key the pass gave it (ship_clip), and where its
-   record starts (at 0: a free slot) */
-typedef struct {
-    u64 hash, qh, qh_a, at;
-    u32 clen, clen_a, stage, clip;
-} ShipIdx;
+/* a shader of the shipped file (ShipIdx, pipe_parts.h): its key's words, the clip word of the key the pass gave it
+   (ship_clip), where its record starts (at 0: a free slot), and the library a worker makes of it */
 static struct {
     PFile file;
     char path[1400];
@@ -780,146 +838,14 @@ static struct {
 } g_pf;
 static void pf_pipe_record(const PipeKey* k);
 
-static VkPipeline pipe_create(const Pipe* e) {
+/* The structures of a complete pipeline, shared with the four pipeline libraries (pipe_parts.c). */
+static VkPipeline pipe_create(Pipe* e) {
     const PipeKey* k = &e->k;
+    PipePartsState parts;
+    pipe_parts_fill(k, &parts);
     VkPipelineShaderStageCreateInfo st[5];
-    VkShaderModule modules[5];
-    static const VkShaderStageFlagBits bits[5] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
-                                                  VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
-                                                  VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
-    VkPipelineTessellationStateCreateInfo ts;
-    u32 nst = 0, s;
-    modules[0] = k->vs;
-    modules[1] = k->tcs;
-    modules[2] = k->tes;
-    modules[3] = k->gs;
-    modules[4] = e->fs;
-    for (s = 0; s < 5; s++) {
-        if (!modules[s]) continue;
-        memset(&st[nst], 0, sizeof st[nst]);
-        st[nst].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        st[nst].stage = bits[s];
-        st[nst].module = modules[s];
-        st[nst].pName = "main";
-        nst++;
-    }
-    memset(&ts, 0, sizeof ts);
-    ts.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
-    ts.patchControlPoints = k->patch;
-    VkVertexInputBindingDescription vb[33];
-    VkVertexInputBindingDivisorDescriptionEXT dv[33];
-    u32 ndv = 0;
-    for (u32 i = 0; i < k->nbind; i++) {
-        vb[i] = (VkVertexInputBindingDescription){.binding = i,
-                                                  .stride = k->bind[i].stride, /* 0: dynamic */
-                                                  .inputRate = k->bind[i].divisor ? VK_VERTEX_INPUT_RATE_INSTANCE
-                                                                                  : VK_VERTEX_INPUT_RATE_VERTEX};
-        if (k->bind[i].divisor > 1 && g_vk.has_divisor)
-            dv[ndv++] = (VkVertexInputBindingDivisorDescriptionEXT){i, k->bind[i].divisor};
-    }
-    VkVertexInputAttributeDescription va[32];
-    for (u32 i = 0; i < k->nattr; i++)
-        va[i] = (VkVertexInputAttributeDescription){k->attr[i].loc, k->attr[i].binding, (VkFormat)k->attr[i].format,
-                                                    k->attr[i].offset};
-    VkPipelineVertexInputDivisorStateCreateInfoEXT dvi = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,
-        .vertexBindingDivisorCount = ndv,
-        .pVertexBindingDivisors = dv};
-    VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-                                               .pNext = ndv ? &dvi : NULL,
-                                               .vertexBindingDescriptionCount = k->nbind,
-                                               .pVertexBindingDescriptions = vb,
-                                               .vertexAttributeDescriptionCount = k->nattr,
-                                               .pVertexAttributeDescriptions = va};
-    VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-                                                 .topology = (VkPrimitiveTopology)k->topo_class};
-    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    VkPipelineRasterizationProvokingVertexStateCreateInfoEXT provoking = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
-        .provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT};
-    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-                                                 .pNext = k->provoking_last ? &provoking : NULL,
-                                                 .depthClampEnable = k->depth_clamp,
-                                                 .polygonMode = (VkPolygonMode)k->polygon,
-                                                 .lineWidth = 1.0f};
-    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-                                               .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
-                                               .alphaToCoverageEnable = k->alpha_to_coverage ? VK_TRUE : VK_FALSE};
-    VkPipelineDepthStencilStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    VkPipelineColorBlendAttachmentState cba[8];
-    int changed = 0;
-    for (u32 i = 0; i < k->ncolor; i++) {
-        cba[i] = (VkPipelineColorBlendAttachmentState){.blendEnable = k->blend[i].en,
-                                                       .srcColorBlendFactor = (VkBlendFactor)k->blend[i].sc,
-                                                       .dstColorBlendFactor = (VkBlendFactor)k->blend[i].dc,
-                                                       .colorBlendOp = (VkBlendOp)k->blend[i].cop,
-                                                       .srcAlphaBlendFactor = (VkBlendFactor)k->blend[i].sa,
-                                                       .dstAlphaBlendFactor = (VkBlendFactor)k->blend[i].da,
-                                                       .alphaBlendOp = (VkBlendOp)k->blend[i].aop,
-                                                       /* no fragment shader: its outputs would be undefined */
-                                                       .colorWriteMask = k->fs ? k->blend[i].mask : 0};
-        if (!g_vk.feat.dualSrcBlend) { /* the second source's factors become the first's */
-            VkBlendFactor* f[4] = {&cba[i].srcColorBlendFactor, &cba[i].dstColorBlendFactor,
-                                   &cba[i].srcAlphaBlendFactor, &cba[i].dstAlphaBlendFactor};
-            for (int j = 0; j < 4; j++) {
-                VkBlendFactor o = *f[j];
-                *f[j] = o == VK_BLEND_FACTOR_SRC1_COLOR             ? VK_BLEND_FACTOR_SRC_COLOR
-                        : o == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR ? VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR
-                        : o == VK_BLEND_FACTOR_SRC1_ALPHA           ? VK_BLEND_FACTOR_SRC_ALPHA
-                        : o == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
-                                                                    : o;
-                changed |= *f[j] != o;
-            }
-        }
-    }
-    if (!g_vk.feat.independentBlend) /* every attachment blends as the first */
-        for (u32 i = 1; i < k->ncolor; i++) {
-            changed |= memcmp(&cba[i], &cba[0], sizeof cba[0]) != 0;
-            cba[i] = cba[0];
-        }
-    if (changed) {
-        LOG_LIMIT(
-            1, "vulkan: blending that needs dual-source or independent blend, which this GPU lacks, is simplified\n");
-    }
-    /* a logic operation takes the place of blending on integer and normalized targets; float and sRGB ones pass
-       their color through, as the 3D engine's LOGIC_OP does */
-    VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-                                              .logicOpEnable = k->logic_op != 0,
-                                              .logicOp = k->logic_op ? (VkLogicOp)(k->logic_op - 1) : VK_LOGIC_OP_COPY,
-                                              .attachmentCount = k->ncolor,
-                                              .pAttachments = cba};
-    VkDynamicState dyn[21 + 2] = {VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT,
-                                  VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT,
-                                  VK_DYNAMIC_STATE_CULL_MODE,
-                                  VK_DYNAMIC_STATE_FRONT_FACE,
-                                  VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
-                                  VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
-                                  VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
-                                  VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
-                                  VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE,
-                                  VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
-                                  VK_DYNAMIC_STATE_STENCIL_OP,
-                                  VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
-                                  VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
-                                  VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
-                                  VK_DYNAMIC_STATE_LINE_WIDTH,
-                                  VK_DYNAMIC_STATE_DEPTH_BIAS,
-                                  VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-                                  VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
-                                  VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-                                  VK_DYNAMIC_STATE_STENCIL_REFERENCE,
-                                  VK_DYNAMIC_STATE_DEPTH_BOUNDS};
-    u32 ndyn = 21; /* the states above, which every pipeline has */
-    /* without the feedback loop's dynamic state, a pipeline enables the loop with a flag (k->feedback) instead */
-    if (g_vk.has_feedback_dynamic) dyn[ndyn++] = VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT;
-    /* the stride is set by vkCmdBindVertexBuffers2, which a draw without vertex buffers never calls: a pipeline without
-       bindings leaves it out */
-    if (k->nbind && g_vk.has_dynamic_stride) dyn[ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
-    VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-                                           .dynamicStateCount = ndyn,
-                                           .pDynamicStates = dyn};
-    VkFormat cf[8];
-    for (u32 i = 0; i < k->ncolor; i++) cf[i] = (VkFormat)k->color[i];
+    u32 nst = 0;
+    pipe_parts_fill_stages(k, e->fs, st, &nst);
     /* whether the pipeline cache had it, for the stats line (core in Vulkan 1.3) */
     VkPipelineCreationFeedback made = {0};
     VkPipelineCreationFeedbackCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
@@ -927,41 +853,70 @@ static VkPipeline pipe_create(const Pipe* e) {
     /* Select strict vertex bounds without enabling robustness2 globally for
        storage/uniform buffers or compute pipelines. Per-pipeline selection
        requires the feature to be supported, not enabled device-wide. */
-    VkPipelineRobustnessCreateInfoEXT robustness = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT,
-        .pNext = &fi,
-        .vertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT};
-    VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-                                        .pNext = g_vk.has_vertex_robustness2 ? (void*)&robustness : (void*)&fi,
-                                        .colorAttachmentCount = k->ncolor,
-                                        .pColorAttachmentFormats = cf,
-                                        .depthAttachmentFormat = (VkFormat)k->depth,
-                                        .stencilAttachmentFormat = (VkFormat)k->stencil};
+    VkPipelineRobustnessCreateInfoEXT robustness;
+    pipe_parts_fill_robustness(&robustness);
+    robustness.pNext = &fi;
+    VkPipelineRenderingCreateInfo ri = parts.out.ri;
+    ri.pNext = g_vk.has_vertex_robustness2 ? (void*)&robustness : (void*)&fi;
     VkGraphicsPipelineCreateInfo gi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
                                        .pNext = &ri,
                                        .flags =
                                            k->feedback ? VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0,
                                        .stageCount = nst,
                                        .pStages = st,
-                                       .pVertexInputState = &vi,
-                                       .pInputAssemblyState = &ia,
-                                       .pTessellationState = k->tes ? &ts : NULL,
-                                       .pViewportState = &vp,
-                                       .pRasterizationState = &rs,
-                                       .pMultisampleState = &ms,
-                                       .pDepthStencilState = &ds,
-                                       .pColorBlendState = &cb,
-                                       .pDynamicState = &dy,
+                                       .pVertexInputState = &parts.vi.vi,
+                                       .pInputAssemblyState = &parts.vi.ia,
+                                       .pTessellationState = k->tes ? &parts.pre.ts : NULL,
+                                       .pViewportState = &parts.pre.vp,
+                                       .pRasterizationState = &parts.pre.rs,
+                                       .pMultisampleState = &parts.pre.ms,
+                                       .pDepthStencilState = &parts.frag.ds,
+                                       .pColorBlendState = &parts.out.cb,
+                                       .pDynamicState = &parts.dy,
                                        .layout = e->layout};
     VkPipeline p = VK_NULL_HANDLE;
     VK_OK(vkCreateGraphicsPipelines(g_vk.dev, g_pcache, 1, &gi, NULL, &p));
-    if (made.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT)
-        __atomic_add_fetch(e->prewarm ? &g_pf.hits : &g_pipe_hits, 1, __ATOMIC_RELAXED);
+    e->hit = (made.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
+    if (e->hit) __atomic_add_fetch(e->prewarm ? &g_pf.hits : &g_pipe_hits, 1, __ATOMIC_RELAXED);
     return p;
+}
+static void first_use_gfx_log(const Pipe* e, u64 start_ns, u64 end_ns) {
+    const int take = first_use_line_take();
+    if (take == FIRST_USE_LINE_NONE) return;
+    char line[FIRST_USE_LINE_MAX];
+    if (take == FIRST_USE_LINE_LIMIT) {
+        first_use_format_limit(line, sizeof line);
+    } else {
+        const int fast = __atomic_load_n(&e->fast, __ATOMIC_ACQUIRE) != VK_NULL_HANDLE;
+        const FirstUseGfx g = {.key = e->h,
+                               .vs = e->vs_hash,
+                               .fs = e->fs_hash,
+                               .lead = first_use_lead_ms(e->set_ns, e->req_ns),
+                               .queue_ns = start_ns > e->req_ns ? start_ns - e->req_ns : 0,
+                               .make_ns = end_ns > start_ns ? end_ns - start_ns : 0,
+                               .hit = e->hit,
+                               .fast = fast};
+        first_use_format_gfx(&g, line, sizeof line);
+    }
+    LOG("%s\n", line);
+}
+static void first_use_gfx_link_log(const Pipe* e, u64 vi_ns, u64 out_ns, u64 link_ns) {
+    if (!g_perf_pipes) return;
+    const int take = first_use_line_take();
+    if (take == FIRST_USE_LINE_NONE) return;
+    char line[FIRST_USE_LINE_MAX];
+    if (take == FIRST_USE_LINE_LIMIT) {
+        first_use_format_limit(line, sizeof line);
+    } else {
+        /* looked up here: an entry of the file has its own hashes only once it is promoted */
+        const FirstUseGfxLink l = {e->h, sh_hash_of_module(e->k.vs), sh_hash_of_module(e->k.fs), vi_ns, out_ns, link_ns};
+        first_use_format_gfx_link(&l, line, sizeof line);
+    }
+    LOG("%s\n", line);
 }
 /* e's pipeline, made here. One a draw asked for is kept in the file (pf_pipe_record): once made when the GPU thread
    makes it (record), and when it queues it for a worker otherwise, as the file's tables are the GPU thread's */
-static VkPipeline pipe_make(const Pipe* e, int record) {
+static VkPipeline pipe_make(Pipe* e, int record) {
     SNX_ZONE_T(z_pipe, "pipeline make", "hash %016llx", (unsigned long long)e->h);
     u64 t0 = plat_ns();
     SNX_ZONE(z, "pipeline make");
@@ -971,8 +926,10 @@ static VkPipeline pipe_make(const Pipe* e, int record) {
     if (e->prewarm)
         __atomic_add_fetch(&g_pf.made, 1, __ATOMIC_RELAXED);
     else {
-        __atomic_add_fetch(&g_pipe_make_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+        const u64 end_ns = plat_ns();
+        __atomic_add_fetch(&g_pipe_make_ns, end_ns - t0, __ATOMIC_RELAXED);
         if (p && record) pf_pipe_record(&e->k);
+        if (g_perf_pipes) first_use_gfx_log(e, t0, end_ns);
     }
     return p;
 }
@@ -984,22 +941,95 @@ static PCond g_pj_work, g_pj_done;
 static Pipe *g_pj_head, *g_pj_tail; /* a draw's */
 static Pipe *g_pw_head, *g_pw_tail; /* the file's */
 static int g_pj_started, g_pj_threads;
+static int g_pj_cs_active; /* workers with a compute job now (g_pj_lock) */
+/* a compute job is queued: start the workers if needed and wake one to take it before a draw job */
+static void pipe_cs_wake(void) {
+    pm_lock(&g_pj_lock);
+    if (pipe_workers()) pc_signal(&g_pj_work);
+    pm_unlock(&g_pj_lock);
+}
+static void pipe_cs_job_log(const CsPrepareWork* work, int ok, u64 end_ns) {
+    const int take = first_use_line_take();
+    if (take == FIRST_USE_LINE_NONE) return;
+    char line[FIRST_USE_LINE_MAX];
+    if (take == FIRST_USE_LINE_LIMIT) {
+        first_use_format_limit(line, sizeof line);
+    } else {
+        const FirstUseCsJob j = {.content = work->content,
+                                 .ok = ok,
+                                 .queue_ns = work->take_ns > work->request_ns ? work->take_ns - work->request_ns : 0,
+                                 .make_ns = end_ns > work->take_ns ? end_ns - work->take_ns : 0};
+        first_use_format_cs_job(&j, line, sizeof line);
+    }
+    LOG("%s\n", line);
+}
+/* a compute job the worker took from cs_prepare; the job owns the result until the dispatch takes it */
+static void pipe_cs_job(CsPrepareJob* job, const CsPrepareWork* work) {
+    VkCsBuilt* built = malloc(sizeof *built);
+    int ok = 0;
+    if (!built) {
+        cs_prepare_failed(job);
+    } else {
+        vk_cs_pipe_build(work->code, work->lx, work->ly, work->lz, work->shared, 0, 0, 0, 0, 1, built);
+        if (built->failed) {
+            vk_cs_built_free(built);
+            cs_prepare_failed(job);
+        } else if (cs_prepare_ready(job, built->key, built)) {
+            ok = 1;
+        } else {
+            vk_cs_built_free(built);
+        }
+    }
+    if (g_perf_pipes) pipe_cs_job_log(work, ok, plat_ns());
+}
 static void pipe_worker(void* arg) {
     (void)arg;
     SNX_THREAD_NAME("Vulkan pipelines");
     for (;;) {
-        Pipe* e;
+        Pipe* e = NULL;
         VkPipeline p;
+        CsPrepareWork cw;
+        CsPrepareJob* job = NULL;
+        int cs = 0, parts = 0;
+        u32 parts_i = 0;
         pm_lock(&g_pj_lock);
-        while (!g_pj_head && !g_pw_head) pc_wait(&g_pj_work, &g_pj_lock, -1);
-        if (g_pj_head) {
-            e = g_pj_head;
-            g_pj_head = e->job;
-            if (!g_pj_head) g_pj_tail = NULL;
-        } else {
-            e = g_pw_head;
-            g_pw_head = e->job;
-            if (!g_pw_head) g_pw_tail = NULL;
+        for (;;) {
+            if (cs_prepare_compute_first(g_pj_threads, g_pj_cs_active) && cs_prepare_take_queued(&cw, &job)) {
+                g_pj_cs_active++;
+                cs = 1;
+                break;
+            }
+            if (g_pj_head) {
+                e = g_pj_head;
+                g_pj_head = e->job;
+                if (!g_pj_head) g_pj_tail = NULL;
+                break;
+            }
+            if (g_pw_head) {
+                e = g_pw_head;
+                g_pw_head = e->job;
+                if (!g_pw_head) g_pw_tail = NULL;
+                break;
+            }
+            if (__atomic_load_n(&g_parts.open, __ATOMIC_ACQUIRE) &&
+                pipe_parts_work_next(g_pf.idx, g_pf.icap, &g_parts.cursor, &parts_i)) {
+                parts = 1;
+                break;
+            }
+            pc_wait(&g_pj_work, &g_pj_lock, -1);
+        }
+        if (cs) {
+            pm_unlock(&g_pj_lock);
+            pipe_cs_job(job, &cw);
+            pm_lock(&g_pj_lock);
+            g_pj_cs_active--;
+            pm_unlock(&g_pj_lock);
+            continue;
+        }
+        if (parts) {
+            pm_unlock(&g_pj_lock);
+            parts_library(&g_pf.idx[parts_i]);
+            continue;
         }
         e->queued = 0;
         pm_unlock(&g_pj_lock);
@@ -1031,7 +1061,7 @@ static int pipe_workers(void) {
         pc_init(&g_pj_work);
         pc_init(&g_pj_done);
         for (int i = 0; i < n; i++)
-            if (!plat_thread(pipe_worker, NULL, (size_t)1 << 20)) g_pj_threads++;
+            if (!plat_thread(pipe_worker, NULL, PIPE_THREAD_STACK)) g_pj_threads++;
     }
     return g_pj_threads;
 }
@@ -1123,6 +1153,12 @@ static Pipe* pipe_entry(const PipeKey* k, int* found) {
     p->h = h;
     p->layout = vk_playout(k->arrays);
     p->fs = k->fs ? k->fs : null_fs();
+    if (g_perf_pipes) {
+        p->set_ns = first_use_gfx_set_ns();
+        p->req_ns = plat_ns();
+        p->vs_hash = sh_hash_of_module(k->vs);
+        p->fs_hash = k->fs ? sh_hash_of_module(k->fs) : 0;
+    }
     p->next = g_pipeh[b];
     g_pipeh[b] = p;
     g_pipes_new++;
@@ -1158,8 +1194,10 @@ VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
     if (found) {
         if (__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE)) return p->p;
         if (p->prewarm) pipe_promote(p);
+        if (g_vk.has_pipe_parts && p->fast_state == PIPE_FAST_NOT_TRIED) pipe_link_try(p);
     } else {
         int queued = 0;
+        if (g_vk.has_pipe_parts) pipe_link_try(p);
         pf_pipe_record(&p->k);
         pm_lock(&g_pj_lock);
         if (pipe_workers()) {
@@ -1178,6 +1216,16 @@ VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
     VkPipeline s = pipe_standin(p);
     return s ? s : pipe_wait_here(p);
 }
+/* 1 with the pipeline a stand-in names now in *out: the complete one once ready (VK_NULL_HANDLE when it couldn't be
+   made), else its fast link. 0 while there is neither */
+static int pipe_now(Pipe* p, VkPipeline* out) {
+    if (__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE)) {
+        *out = p->p;
+        return 1;
+    }
+    *out = __atomic_load_n(&p->fast, __ATOMIC_ACQUIRE);
+    return *out != VK_NULL_HANDLE;
+}
 /* on the recording thread: the pipeline a handle from vk_pipeline_get_deferred names, waited for while a worker makes
    it. VK_NULL_HANDLE when it couldn't be made */
 VkPipeline vk_pipeline_resolve(VkPipeline h) {
@@ -1185,7 +1233,8 @@ VkPipeline vk_pipeline_resolve(VkPipeline h) {
     if ((v & ~(u64)0xFFFFFFFFull) != PIPE_STANDIN) return h;
     u32 i = (u32)v - 1;
     Pipe* p = g_pstand[i / PSTAND_PAGE][i % PSTAND_PAGE];
-    if (__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE)) return p->p;
+    VkPipeline now;
+    if (pipe_now(p, &now)) return now;
     u64 t0 = plat_ns();
     VkPipeline got = pipe_wait(p, -1);
     __atomic_add_fetch(&g_pipe_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
@@ -1202,9 +1251,14 @@ VkPipeline vk_pipeline_ready(VkPipeline h) {
 /* the pipeline h names without waiting for it: VK_NULL_HANDLE with *pending set while a worker still makes it, and
    VK_NULL_HANDLE alone when it couldn't be made */
 VkPipeline vk_pipeline_now(VkPipeline h, int* pending) {
-    VkPipeline p = vk_pipeline_ready(h);
-    *pending = (((u64)(uintptr_t)p) & ~(u64)0xFFFFFFFFull) == PIPE_STANDIN;
-    return *pending ? VK_NULL_HANDLE : p;
+    u64 v = (u64)(uintptr_t)h;
+    *pending = 0;
+    if ((v & ~(u64)0xFFFFFFFFull) != PIPE_STANDIN) return h;
+    u32 i = (u32)v - 1;
+    Pipe* p = g_pstand[i / PSTAND_PAGE][i % PSTAND_PAGE];
+    VkPipeline now;
+    *pending = !pipe_now(p, &now);
+    return now;
 }
 void vk_pipeline_stats(u64* pipes, u64* hits, u64* make_ms, u64* wait_ms, u64* shaders, u64* shader_ms) {
     *pipes = g_pipes_new;
@@ -1213,6 +1267,31 @@ void vk_pipeline_stats(u64* pipes, u64* hits, u64* make_ms, u64* wait_ms, u64* s
     *wait_ms = __atomic_load_n(&g_pipe_wait_ns, __ATOMIC_RELAXED) / 1000000;
     *shaders = g_sh_new;
     *shader_ms = g_sh_ns / 1000000;
+}
+void vk_pipeline_parts_stats_log(void) {
+    if (!g_vk.has_pipe_parts) return;
+    u64 links = __atomic_load_n(&g_parts.links_made, __ATOMIC_RELAXED);
+    u64 sum = __atomic_load_n(&g_parts.link_ns_sum, __ATOMIC_RELAXED);
+    u64 max = __atomic_load_n(&g_parts.link_ns_max, __ATOMIC_RELAXED);
+    FirstUseSpan mean = first_use_span(links ? sum / links : 0), largest = first_use_span(max);
+    u64* r = g_parts.reasons;
+    LOG("vulkan: pipeline parts: %llu links made (mean %llu.%03llu ms, largest %llu.%03llu ms); no link: key-null %llu, "
+        "tess-geom %llu, polygon %llu, patch %llu, provoking %llu, alpha-to-coverage %llu, feedback %llu, arrays %llu, "
+        "no-index %llu, not-made %llu, lib-failed %llu, link-failed %llu\n",
+        (unsigned long long)links, (unsigned long long)mean.ms, (unsigned long long)mean.frac,
+        (unsigned long long)largest.ms, (unsigned long long)largest.frac,
+        (unsigned long long)__atomic_load_n(&r[PIPE_PARTS_LINK_KEY_NULL], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r[PIPE_PARTS_LINK_KEY_TESS_GEOM], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r[PIPE_PARTS_LINK_KEY_POLYGON], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r[PIPE_PARTS_LINK_KEY_PATCH], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r[PIPE_PARTS_LINK_KEY_PROVOKING], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r[PIPE_PARTS_LINK_KEY_ALPHA_TO_COVERAGE], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r[PIPE_PARTS_LINK_KEY_FEEDBACK], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r[PIPE_PARTS_LINK_KEY_ARRAYS], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r[PIPE_PARTS_LINK_NO_INDEX], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r[PIPE_PARTS_LINK_NOT_MADE], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r[PIPE_PARTS_LINK_LIB_BAD], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r[PIPE_PARTS_LINK_FAILED], __ATOMIC_RELAXED));
 }
 
 VkPipelineCache vk_pipeline_cache(void) {
@@ -1643,6 +1722,98 @@ static int ship_key_only_clip(const u32 mask[20]) {
         if (i != 6 && mask[i]) return 0;
     return 1;
 }
+static void parts_reason(u32 reason) {
+    if (reason >= PIPE_PARTS_LINK_REASONS) reason = PIPE_PARTS_LINK_FAILED;
+    __atomic_add_fetch(&g_parts.reasons[reason], 1, __ATOMIC_RELAXED);
+}
+/* the shipped index entry of the shader s: its library state, and its library when made */
+static int parts_shader_library(const VkSh* s, int stage, VkPipeline* lib, u32* state) {
+    *lib = VK_NULL_HANDLE;
+    *state = PIPE_PARTS_LIB_NONE;
+    if (!s || s->stage != stage || !ship_key_only_clip(s->mask)) return 0;
+    const ShipIdx* e = idx_slot(s->hash, s->stage, s->mask[6], s->clen, s->qh, s->clen_a, s->qh_a);
+    if (!e || !e->at) return 0;
+    u32 st = __atomic_load_n(&e->lib_state, __ATOMIC_ACQUIRE);
+    *state = st;
+    if (st == PIPE_PARTS_LIB_MADE) *lib = e->lib;
+    return 1;
+}
+/* the fast link of p at a draw: makes or finds the vertex input and output libraries and the shaders' libraries */
+static void pipe_link_try(Pipe* p) {
+    if (!g_vk.has_pipe_parts || !g_pf.on || !p || p->fast_state != PIPE_FAST_NOT_TRIED) return;
+    int ready = __atomic_load_n(&g_pf.ship_ready, __ATOMIC_ACQUIRE) != 0;
+    PipePartsLinkInput in = {.k = &p->k, .has_provoking_last = g_vk.has_provoking_last, .ship_ready = ready};
+    VkPipeline vs_lib = VK_NULL_HANDLE, fs_lib = VK_NULL_HANDLE;
+    if (ready) {
+        in.vs_found = parts_shader_library(sh_of_module(p->k.vs), ST_VS, &vs_lib, &in.vs_state);
+        if (p->k.fs) {
+            in.fs_found = parts_shader_library(sh_of_module(p->k.fs), ST_FS, &fs_lib, &in.fs_state);
+        } else {
+            in.fs_found = 1;
+            in.fs_state = __atomic_load_n(&g_parts.null_fs_state, __ATOMIC_ACQUIRE);
+            if (in.fs_state == PIPE_PARTS_LIB_MADE) fs_lib = g_parts.null_fs;
+        }
+    }
+    PipePartsLinkDecision d = pipe_parts_link_decide(&in);
+    if (d.action == PIPE_PARTS_LINK_WAIT) {
+        parts_reason(d.reason);
+        return;
+    }
+    if (d.action == PIPE_PARTS_LINK_REFUSE) {
+        parts_reason(d.reason);
+        p->fast_state = PIPE_FAST_REFUSED;
+        return;
+    }
+    VkPipeline vi = VK_NULL_HANDLE, out = VK_NULL_HANDLE;
+    u64 vi_ns = 0, out_ns = 0;
+    int is_new = 0;
+    PipePartsViKey vi_key = pipe_parts_vi_key(&p->k);
+    PipePartsLibSlot* vis = pipe_parts_vi_slot(&g_parts_vi, &vi_key, &is_new);
+    if (vis && is_new) {
+        u64 t0 = plat_ns();
+        VkPipeline made = pipe_parts_vi_create(&p->k, g_pcache);
+        pcache_note();
+        vis->lib = made;
+        vis->state = made ? PIPE_PARTS_LIB_MADE : PIPE_PARTS_LIB_FAILED;
+        vi_ns = plat_ns() - t0;
+    }
+    if (vis && vis->state == PIPE_PARTS_LIB_MADE) vi = vis->lib;
+    PipePartsOutKey out_key = pipe_parts_out_key(&p->k);
+    is_new = 0;
+    PipePartsLibSlot* outs = pipe_parts_out_slot(&g_parts_out, &out_key, &is_new);
+    if (outs && is_new) {
+        u64 t0 = plat_ns();
+        VkPipeline made = pipe_parts_out_create(&p->k, g_pcache);
+        pcache_note();
+        outs->lib = made;
+        outs->state = made ? PIPE_PARTS_LIB_MADE : PIPE_PARTS_LIB_FAILED;
+        out_ns = plat_ns() - t0;
+    }
+    if (outs && outs->state == PIPE_PARTS_LIB_MADE) out = outs->lib;
+    if (!vi || !out) {
+        parts_reason(PIPE_PARTS_LINK_LIB_BAD);
+        p->fast_state = PIPE_FAST_REFUSED;
+        return;
+    }
+    u64 t0 = plat_ns();
+    VkPipeline fast = pipe_parts_link(vi, vs_lib, fs_lib, out, vk_playout(0), g_pcache);
+    pcache_note();
+    u64 link_ns = plat_ns() - t0;
+    if (!fast) {
+        parts_reason(PIPE_PARTS_LINK_FAILED);
+        p->fast_state = PIPE_FAST_REFUSED;
+        return;
+    }
+    first_use_gfx_link_log(p, vi_ns, out_ns, link_ns);
+    __atomic_store_n(&p->fast, fast, __ATOMIC_RELEASE);
+    p->fast_state = PIPE_FAST_MADE;
+    __atomic_add_fetch(&g_parts.links_made, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_parts.link_ns_sum, link_ns, __ATOMIC_RELAXED);
+    u64 old = __atomic_load_n(&g_parts.link_ns_max, __ATOMIC_RELAXED);
+    while (link_ns > old &&
+           !__atomic_compare_exchange_n(&g_parts.link_ns_max, &old, link_ns, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
 /* a shader record of the shipped file (len bytes at p) into r, and its SPIR-V: NULL unless sh_from_record can make it
    (no constant buffer reads, a stage a draw binds, its words within it). They are 8-byte aligned in the view: a
    record, its header and its fixed part are multiples of 8 */
@@ -1677,6 +1848,128 @@ static const u32* ship_payload(u64 at, PfShader* r, u64* check) {
     u32 n = 0;
     const u8* p = pf_payload(&g_pf.ship, at, &n, check);
     return ship_record(p, n, r);
+}
+#define PARTS_MB_SHIFT 20u
+#define PARTS_MS_NS    1000000ull
+/* why a shipped shader makes no library: indexed textures, too many textures, or a missing device capability */
+static int ship_lib_unusable(const PfShader* r, const u32* spv) {
+    if (r->si.ntex < 0 || r->si.ntex > SH_MAXTEX) return 1;
+    for (int i = 0; i < r->si.ntex; i++)
+        if (r->si.tex[i].flags & SNX_TEX_INDEXED) return 1;
+    return vk_spirv_unavailable(spv, r->nspv) != NULL;
+}
+static void parts_heap_sample(u64 use[PARTS_HEAP_MAX], u32* count, u8* local) {
+    VmaBudget b[PARTS_HEAP_MAX];
+    const VkPhysicalDeviceMemoryProperties* mp = NULL;
+    if (count) *count = 0;
+    if (!g_vk.vma) return;
+    vmaGetHeapBudgets(g_vk.vma, b);
+    vmaGetMemoryProperties(g_vk.vma, &mp);
+    if (!mp) return;
+    u32 n = mp->memoryHeapCount < PARTS_HEAP_MAX ? mp->memoryHeapCount : PARTS_HEAP_MAX;
+    if (count) *count = n;
+    for (u32 h = 0; h < n; h++) {
+        int dl = 0;
+        for (u32 t = 0; t < mp->memoryTypeCount; t++)
+            if (mp->memoryTypes[t].heapIndex == h &&
+                (mp->memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                dl = 1;
+        if (local) local[h] = (u8)dl;
+        if (use) use[h] = dl ? b[h].usage : 0;
+    }
+}
+static void parts_work_log(void) {
+    if (__atomic_exchange_n(&g_parts.finished, 1, __ATOMIC_RELAXED)) return;
+    u64 end_use[PARTS_HEAP_MAX] = {0};
+    u32 nend = 0;
+    u8 end_local[PARTS_HEAP_MAX] = {0};
+    parts_heap_sample(end_use, &nend, end_local);
+    char heaps[512];
+    size_t at = 0;
+    for (u32 h = 0; h < g_parts.heap_count && at < sizeof heaps; h++) {
+        if (!g_parts.heap_local[h]) continue;
+        u64 now = h < nend && end_local[h] ? end_use[h] : 0;
+        int n = snprintf(heaps + at, sizeof heaps - at, "%s%u:%llu->%llu MB", at ? ", " : "", h,
+                         (unsigned long long)(g_parts.open_heap_use[h] >> PARTS_MB_SHIFT),
+                         (unsigned long long)(now >> PARTS_MB_SHIFT));
+        if (n > 0) at += (size_t)n < sizeof heaps - at ? (size_t)n : sizeof heaps - at - 1;
+    }
+    if (!at) snprintf(heaps, sizeof heaps, "none");
+    u64 end_ns = plat_ns(), open_ns = g_parts.open_ns;
+    LOG("vulkan: pipe-parts: %u libraries made, %u failed, %u not usable, %llu ms open to end, %llu ms making, "
+        "%u workers; device-local heaps %s\n",
+        (unsigned)__atomic_load_n(&g_parts.made, __ATOMIC_RELAXED),
+        (unsigned)__atomic_load_n(&g_parts.failed, __ATOMIC_RELAXED),
+        (unsigned)__atomic_load_n(&g_parts.unusable, __ATOMIC_RELAXED),
+        (unsigned long long)(end_ns > open_ns ? (end_ns - open_ns) / PARTS_MS_NS : 0),
+        (unsigned long long)(__atomic_load_n(&g_parts.make_ns, __ATOMIC_RELAXED) / PARTS_MS_NS),
+        (unsigned)__atomic_load_n(&g_parts.workers, __ATOMIC_RELAXED), heaps);
+}
+/* a worker: one library of a shipped vertex or fragment shader, with the constant key, published with release order */
+static void parts_library(ShipIdx* e) {
+    u64 t0 = plat_ns();
+    PfShader r;
+    u64 check = 0;
+    VkPipeline lib = VK_NULL_HANDLE;
+    u32 state;
+    const u32* spv = ship_payload(e->at, &r, &check);
+    if (!spv)
+        state = PIPE_PARTS_LIB_FAILED;
+    else if (ship_lib_unusable(&r, spv))
+        state = PIPE_PARTS_LIB_UNUSABLE;
+    else {
+        PipeKey key = pipe_parts_key();
+        if (e->stage == ST_VS)
+            lib = pipe_parts_prerast_create(&key, spv, r.nspv, g_pcache);
+        else
+            lib = pipe_parts_frag_create(&key, spv, r.nspv, g_pcache);
+        pcache_note();
+        state = lib ? PIPE_PARTS_LIB_MADE : PIPE_PARTS_LIB_FAILED;
+    }
+    e->lib = lib;
+    __atomic_store_n(&e->lib_state, state, __ATOMIC_RELEASE);
+    if (state == PIPE_PARTS_LIB_MADE)
+        __atomic_add_fetch(&g_parts.made, 1, __ATOMIC_RELAXED);
+    else if (state == PIPE_PARTS_LIB_FAILED)
+        __atomic_add_fetch(&g_parts.failed, 1, __ATOMIC_RELAXED);
+    else
+        __atomic_add_fetch(&g_parts.unusable, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_parts.make_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+    u32 done = __atomic_add_fetch(&g_parts.done, 1, __ATOMIC_ACQ_REL);
+    if (done == __atomic_load_n(&g_parts.total, __ATOMIC_ACQUIRE)) parts_work_log();
+}
+/* on the reading thread before ship_ready: the null fragment library, then the work list opens and the workers wake */
+static void parts_open(void) {
+    if (!g_vk.has_pipe_parts || __atomic_load_n(&g_parts.open, __ATOMIC_ACQUIRE)) return;
+    PipeKey key = pipe_parts_key();
+    VkPipeline nf = pipe_parts_frag_create(&key, snx_null_fs_spv,
+                                           sizeof snx_null_fs_spv / sizeof *snx_null_fs_spv, g_pcache);
+    pcache_note();
+    g_parts.null_fs = nf;
+    __atomic_store_n(&g_parts.null_fs_state, nf ? PIPE_PARTS_LIB_MADE : PIPE_PARTS_LIB_FAILED, __ATOMIC_RELEASE);
+    u32 total = pipe_parts_work_total(g_pf.idx, g_pf.icap);
+    g_parts.cursor = 0;
+    g_parts.open_ns = plat_ns();
+    parts_heap_sample(g_parts.open_heap_use, &g_parts.heap_count, g_parts.heap_local);
+    __atomic_store_n(&g_parts.total, total, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_parts.done, 0, __ATOMIC_RELAXED);
+    pm_lock(&g_pj_lock);
+    int nw = pipe_workers();
+    __atomic_store_n(&g_parts.workers, (u32)(nw > 0 ? nw : 0), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_parts.open, 1, __ATOMIC_RELEASE);
+    pc_broadcast(&g_pj_work);
+    pm_unlock(&g_pj_lock);
+    if (!nw) { /* no worker thread: the reading thread finishes the work list */
+        for (;;) {
+            u32 i = 0;
+            pm_lock(&g_pj_lock);
+            int got = pipe_parts_work_next(g_pf.idx, g_pf.icap, &g_parts.cursor, &i);
+            pm_unlock(&g_pj_lock);
+            if (!got) break;
+            parts_library(&g_pf.idx[i]);
+        }
+    }
+    if (!total) parts_work_log();
 }
 /* on the reading thread: a PF_SHIPREF of the main file, a shader of the shipped file that an earlier run's draw found,
    made into a module as the main file's own shaders are */
@@ -1877,8 +2170,14 @@ void vk_pipeline_prepare(RendererPrepare* p) {
     p->shaders = __atomic_load_n(&g_pf.shaders_total, __ATOMIC_RELAXED);
     p->pipes = __atomic_load_n(&g_pf.pipes_total, __ATOMIC_RELAXED);
     p->pipes_made = (u32)__atomic_load_n(&g_pf.made, __ATOMIC_RELAXED);
+    /* before the libraries' counts: their total is set before ship_ready, so a done that sees it counts them */
+    const int ship_ready = __atomic_load_n(&g_pf.ship_ready, __ATOMIC_ACQUIRE);
+    if (g_vk.has_pipe_parts) {
+        p->pipes += __atomic_load_n(&g_parts.total, __ATOMIC_ACQUIRE);
+        p->pipes_made += __atomic_load_n(&g_parts.done, __ATOMIC_ACQUIRE);
+    }
     p->loaded = loaded;
-    p->done = loaded && __atomic_load_n(&g_pf.ship_ready, __ATOMIC_ACQUIRE) && p->pipes_made >= p->pipes;
+    p->done = loaded && ship_ready && p->pipes_made >= p->pipes;
     pm_lock(&g_pf.note_lock);
     p->notes = g_pf.nnote < RENDERER_NOTES ? (int)g_pf.nnote : RENDERER_NOTES;
     for (int i = 0; i < p->notes; i++) /* oldest first */
@@ -1911,6 +2210,7 @@ static void pf_load(void* arg) {
     pm_unlock(&g_pf.lock);
     if (arg && g_settings.prepare_shaders) pf_ship_pass(); /* translating needs this thread's stack */
     ship_release();
+    if (g_vk.has_pipe_parts) parts_open();
     __atomic_store_n(&g_pf.ship_ready, 1, __ATOMIC_RELEASE); /* the index and the view no longer change */
 }
 static void pf_load_thread(void* arg) {
@@ -1939,8 +2239,8 @@ static void pf_start_load(void) {
     snx_path_native(g_pf.ship_path);
     snx_path_native(g_pf.scan_path);
     if (g_settings.prepare_shaders) ship_snapshot(); /* before the game's first thread writes its data */
-    /* the translator's recursion wants the GPU thread's stack */
-    if (plat_thread(pf_load_thread, &g_pf, (size_t)16 << 20)) pf_load(NULL); /* no thread: read here */
+    /* the translator's recursion needs the 16 MiB stack */
+    if (plat_thread(pf_load_thread, &g_pf, PIPE_THREAD_STACK)) pf_load(NULL); /* no thread: read here */
 }
 /* the reading thread's shaders and pipelines into the tables, waiting for it the first time a draw needs them
    (vk_lock). Not for the pass, which may run on long after */

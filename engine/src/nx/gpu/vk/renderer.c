@@ -20,6 +20,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/stats.h"
+#include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
@@ -37,6 +38,7 @@
 #include "nx/memory/own.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/readwatch.h"
+#include "nx/gpu/vk/xfb_order.h"
 #include "nx/gpu/renderer.h"
 
 _Static_assert(MAP_SITE_N == PERF_MAP_SITE_N, "MapSite and PerfMapSite site counts differ");
@@ -204,6 +206,21 @@ static int vkr_samples_report(GpuChannel* ch, u64 gva, u32 len, u64 ticks) {
     vk_unlock();
     return r;
 }
+
+int g_perf_barrier_coalesce;
+enum { PRESENT_REPORT_FRAMES = 600 };
+static struct {
+    u64 kinds[3], emitted, elided;
+} g_method_barriers;
+
+static void barrier_line(void) {
+    const double frames = PRESENT_REPORT_FRAMES;
+    LOG("perf-barrier-coalesce: k0=%.2f k2=%.2f k4=%.2f emitted=%.2f elided=%.2f per frame\n",
+        g_method_barriers.kinds[0] / frames, g_method_barriers.kinds[1] / frames, g_method_barriers.kinds[2] / frames,
+        g_method_barriers.emitted / frames, g_method_barriers.elided / frames);
+    memset(&g_method_barriers, 0, sizeof g_method_barriers);
+}
+
 static void vkr_method_barrier(int kind)
 {
 	VkMemoryBarrier2 mb = {
@@ -233,9 +250,21 @@ static void vkr_method_barrier(int kind)
 		vk_unlock();
 		return;
 	}
+	const int mode = g_perf_barrier_coalesce;
+	if (mode && (kind == 0 || kind == 2 || kind == 4)) {
+		g_method_barriers.kinds[kind / 2]++;
+		if (!vk_barrier_should_emit(mode, kind, vk_render_is_open(), vk_render_has_feedback(),
+					    g_full_barrier_clean)) {
+			g_method_barriers.elided++;
+			vk_unlock();
+			return;
+		}
+		g_method_barriers.emitted++;
+	}
 	vk_render_end();
 	/* CPU-visible releases wait for completion in the release path. */
 	rec_CmdPipelineBarrier2(vk_cmd(), &di);
+	if (mode & VK_BARRIER_REPEAT) g_full_barrier_clean = 1;
 	vk_unlock();
 }
 static int vkr_blit(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
@@ -676,12 +705,14 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
         /* the time from the last present, for the stats line: frames slower than 50 ms (a hitch at any pace a game
            runs at) and the slowest, since the last line */
         static u64 last_present_ns, slow_frames, slowest_ns;
+        static u64 cs_pipes_was, cs_ms_was;
         static u64 was_drawn __attribute__((unused)); /* the draws plot's base; only the profiler reads it */
         /* the counters as of the last present: a slow frame says what it did, which names what a hitch waited for */
         static u64 was[12];
-        u64 now_ns = plat_ns(), is[11];
+        u64 now_ns = plat_ns(), is[11], cs_pipes, cs_ms;
         vk_pipeline_stats(&is[0], &is[1], &is[2], &is[3], &is[4], &is[5]);
         vk_tex_stats(&is[6], &is[7]);
+        vk_compute_stats(&cs_pipes, &cs_ms);
         is[8] = vk_rt_made();
         is[9] = g_vk_finish_ns / 1000000;
         if (last_present_ns) {
@@ -715,16 +746,20 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
                 slow_frames++;
                 LOG_LIMIT(200,
                           "vulkan: a %llu ms frame: %llu shaders translated (%llu ms), %llu pipelines made (%llu ms waited "
-                          "for), %llu render targets made, %llu texture uploads (%llu KB), %llu ms in finishes\n",
+                          "for), %llu render targets made, %llu texture uploads (%llu KB), %llu ms in finishes, %llu "
+                          "compute pipelines made (%llu ms)\n",
                           (unsigned long long)(d / 1000000), (unsigned long long)(is[4] - was[4]),
                           (unsigned long long)(is[5] - was[5]), (unsigned long long)(is[0] - was[0]),
                           (unsigned long long)(is[3] - was[3]), (unsigned long long)(is[8] - was[8]),
                           (unsigned long long)(is[6] - was[6]), (unsigned long long)((is[7] - was[7]) >> 10),
-                          (unsigned long long)(is[9] - was[9]));
+                          (unsigned long long)(is[9] - was[9]), (unsigned long long)(cs_pipes - cs_pipes_was),
+                          (unsigned long long)(cs_ms - cs_ms_was));
             }
             if (d > slowest_ns) slowest_ns = d;
         }
         memcpy(was, is, sizeof was);
+        cs_pipes_was = cs_pipes;
+        cs_ms_was = cs_ms;
         last_present_ns = now_ns;
         g_vk_present++;
         vk_temporal_gputime_present(); /* SNX_ARCEUS_TEMPORAL_GPUTIME: its window is counted in presents, here */
@@ -735,7 +770,8 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
         vk_tex_frame();
         vk_buf_frame();
         vk_mem_trim(0, 0);
-        if (g_vk_present % 600 == 0) {
+        if (g_vk_present % PRESENT_REPORT_FRAMES == 0) {
+            if (g_perf_barrier_coalesce) barrier_line();
             char cs_why[256];
             u64 cs_skipped = vk_cs_skipped(cs_why, sizeof cs_why);
             LOG("vulkan: %llu draws, %llu skipped; %llu dispatches in %llu batches (%llu ms waiting), %llu skipped%s; "
@@ -750,17 +786,20 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
                 (unsigned long long)g_vk_dset_new, (unsigned long long)g_vk_dset_reused,
                 (unsigned long long)g_vk_draw_kept, (unsigned long long)g_vk_draw_checked);
             {
-                u64 pipes, hits, make_ms, pipe_ms, shaders, shader_ms, uploads, upload_bytes;
+                u64 pipes, hits, make_ms, pipe_ms, shaders, shader_ms, uploads, upload_bytes, cs_pipes, cs_ms;
                 vk_pipeline_stats(&pipes, &hits, &make_ms, &pipe_ms, &shaders, &shader_ms);
                 vk_tex_stats(&uploads, &upload_bytes);
+                vk_compute_stats(&cs_pipes, &cs_ms);
                 LOG("vulkan: %llu shaders translated (%llu ms), %llu pipelines made (%llu from the cache, %llu ms "
                     "making, %llu ms waited for), %llu render targets made, %llu texture uploads (%llu MB); %llu "
-                    "frames over 50 ms in the last 600, the slowest %llu ms\n",
+                    "frames over 50 ms in the last 600, the slowest %llu ms, %llu compute pipelines made (%llu ms)\n",
                     (unsigned long long)shaders, (unsigned long long)shader_ms, (unsigned long long)pipes,
                     (unsigned long long)hits, (unsigned long long)make_ms, (unsigned long long)pipe_ms,
                     (unsigned long long)vk_rt_made(), (unsigned long long)uploads,
                     (unsigned long long)(upload_bytes >> 20), (unsigned long long)slow_frames,
-                    (unsigned long long)(slowest_ns / 1000000));
+                    (unsigned long long)(slowest_ns / 1000000), (unsigned long long)cs_pipes,
+                    (unsigned long long)cs_ms);
+                if (g_vk.has_pipe_parts) vk_pipeline_parts_stats_log();
                 slow_frames = slowest_ns = 0;
                 u64 early_made, early_hits, early_left;
                 vk_pipeline_prewarm_stats(&early_made, &early_hits, &early_left);
@@ -883,6 +922,7 @@ static void vkr_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout
     }
     show(src, x1 - x0, y1 - y0, transform, 1);
     vk_pass_census_present(src);
+    xfb_order_present(g_vk_present);
     __atomic_store_n(&g_shown_ns, plat_ns(), __ATOMIC_RELAXED);
     vk_unlock();
 }
@@ -1063,6 +1103,7 @@ static int vkr_load_targets(struct StateIo* io) {
 }
 static void vkr_reset(void) {
     vk_lock();
+    vk_barrier_mark_dirty();
     vk_render_end();
     vk_render_forget_state();
     vk_zt_forget();

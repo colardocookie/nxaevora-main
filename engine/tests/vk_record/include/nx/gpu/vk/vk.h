@@ -325,6 +325,7 @@ void fake_command(VkCommandBuffer cb, const char* name, ...);
 #define vkCmdWriteTimestamp2(cb, ...) fake_command((cb), "vkCmdWriteTimestamp2", ##__VA_ARGS__)
 #define vkCmdSetAttachmentFeedbackLoopEnableEXT(cb, ...) \
     fake_command((cb), "vkCmdSetAttachmentFeedbackLoopEnableEXT", ##__VA_ARGS__)
+#define vkCmdSetDepthClampEnableEXT(cb, ...) fake_command((cb), "vkCmdSetDepthClampEnableEXT", ##__VA_ARGS__)
 #define vkCmdSetBlendConstants(cb, ...) fake_command((cb), "vkCmdSetBlendConstants", ##__VA_ARGS__)
 #define vkCmdSetCullMode(cb, ...) fake_command((cb), "vkCmdSetCullMode", ##__VA_ARGS__)
 #define vkCmdSetDepthBias(cb, ...) fake_command((cb), "vkCmdSetDepthBias", ##__VA_ARGS__)

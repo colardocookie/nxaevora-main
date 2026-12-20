@@ -30,6 +30,13 @@
 #include "nx/gpu/vk/internal_spv.h"
 #include "nx/runtime/platform/tracy.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/xfb_order.h"
+
+/* a GPU write to a target's guest range; an unknown size stays as len 0 */
+static void xfb_order_target_write(const Surf* s, uint8_t src) {
+    if (__atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) <= 0 || !s) return;
+    xfb_order_write(s->gva, s->gva ? vk_surf_guest_size(s) : 0, src);
+}
 
 static struct {
     Surf* rt[8];
@@ -43,6 +50,9 @@ static struct {
        since the pass began or its last barrier, and those sampled since then */
     u32 fb, fb_written, fb_read;
 } g_rp;
+
+int vk_render_is_open(void) { return g_rp.open; }
+int vk_render_has_feedback(void) { return g_rp.open && g_rp.fb; }
 u64 g_vk_fb_draws, g_vk_fb_barriers, g_vk_fb_restarts, g_vk_rt_copies;
 
 /* SNX_ARCEUS_PERF_TIMES (PERF-16): the copies, passes and draws by a pass's first target, as gpuprof names it. The
@@ -430,6 +440,7 @@ static void plain_state(VkCommandBuffer cb, VkRect2D sc) {
     rec_CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
     rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
     if (g_vk.has_feedback_dynamic) rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, VK_IMAGE_ASPECT_NONE);
+    if (g_vk.has_pipe_parts) rec_CmdSetDepthClampEnableEXT(cb, VK_FALSE);
 }
 
 /* a channel's render enable predicate (gpu.h render_pred, 0 none) around one of its draws or clears, inside the
@@ -585,7 +596,10 @@ void vk_render_clear(GpuChannel* ch, u32 v) {
                 memcpy(at[na].clearValue.color.float32, cc, 16);
             na++;
         } else {
-            if (clear_masked(slot, mask, cc, rect.rect, layer, ch->render_pred)) target_written(g_rp.rt[slot]);
+            if (clear_masked(slot, mask, cc, rect.rect, layer, ch->render_pred)) {
+                target_written(g_rp.rt[slot]);
+                xfb_order_target_write(g_rp.rt[slot], XFB_ORDER_SRC_CLEAR);
+            }
         }
     }
     if ((v & 3) && zt) {
@@ -607,6 +621,7 @@ void vk_render_clear(GpuChannel* ch, u32 v) {
         if (color_clear) {
             Surf* s = g_rp.rt[slot];
             vk_surf_wrote(s);
+            xfb_order_target_write(s, XFB_ORDER_SRC_CLEAR);
             if (!ch->render_pred && s->layers == 1 && rect.rect.offset.x == 0 && rect.rect.offset.y == 0 &&
                 rect.rect.extent.width == s->sw && rect.rect.extent.height == s->sh)
                 vk_rt_drawn_full(s);
@@ -615,6 +630,7 @@ void vk_render_clear(GpuChannel* ch, u32 v) {
         }
         if (na > (u32)color_clear && zt && zt_written(zt, ch->render_pred, zt_undefined)) {
             vk_surf_wrote(zt);
+            xfb_order_target_write(zt, XFB_ORDER_SRC_CLEAR);
             int all_aspects = (v & 1) && (!zt->f.stencil || (v & 2));
             if (!ch->render_pred && all_aspects && zt->layers == 1 && rect.rect.offset.x == 0 &&
                 rect.rect.offset.y == 0 && rect.rect.extent.width == zt->sw && rect.rect.extent.height == zt->sh)
@@ -2412,7 +2428,7 @@ static struct {
     VkDescriptorSet sets[5];
     u32 dyn_offs[2 * VK_DYN_UBO_MAX_PER_STAGE];
     u32 b_dyn_offs[3][VK_DYN_UBO_MAX_PER_STAGE];
-    u32 fb, cull, front, topo, restart, discard, bias_on, dt, dw, dcmp, dbounds, st;
+    u32 fb, cull, front, topo, restart, discard, bias_on, clamp, dt, dw, dcmp, dbounds, st;
     VkViewport vp[GUEST_VIEWPORTS];
     VkRect2D sc[GUEST_VIEWPORTS];
     u32 viewports;
@@ -3376,6 +3392,102 @@ static void bls_lit_diag(const u32* r, const VkSh* fs0, const TexRes* fres, cons
     do {                                                                                                               \
         if (perf_sub) perf_draw_sub_mark(&g_perf, perf_sub, (next), plat_ns());                                        \
     } while (0)
+
+/* the target set id of a draw for the xfb order diagnostic: 0 when it has no render target */
+static u64 xfb_target_id(Surf* const* rt, u32 n, const Surf* zt) {
+    u64 h = 0;
+    int any = 0;
+    for (u32 i = 0; i < n; i++)
+        if (rt[i]) {
+            h += (rt[i]->gva ^ 0x9E3779B97F4A7C15ull) * 0xBF58476D1CE4E5B9ull;
+            any = 1;
+        }
+    if (zt) {
+        h += (zt->gva ^ 0xD6E8FEB86659FD93ull) * 0x94D049BB133111EBull;
+        any = 1;
+    }
+    return any ? (h ? h : 1) : 0;
+}
+
+/* one vertex stream of a draw, as the xfb order hook reads it */
+typedef struct {
+    u64 gva, len, exact;
+    u32 b, base;
+} XfbOrderStream;
+
+/* one guest range that a draw writes, collected before draw_images_commit clears the image list */
+typedef struct {
+    u64 gva, len;
+} XfbOrderWriteRange;
+
+/* the draw tail hook of the xfb order diagnostic, one call from render_draw */
+static void xfb_order_draw(int capture, u64 prog, const VkSh* vs, const VkSh* tcs, const VkSh* tes, const VkSh* gs,
+                           const VkSh* fs, Surf* const* rt, u32 n, const Surf* zt, const GpuChannel* ch, u32 nvq,
+                           const XfbOrderStream* vq, int indexed, u64 ia, u32 first, u32 count, u32 isz,
+                           const TexRes* fres, const VkDrawStorage* storage, u32 xbound, const u32* r,
+                           const VkDeviceSize* xsize, const XfbOrderWriteRange* img_wr, u32 n_img_wr) {
+    if (__atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) <= 0) return;
+    const VkSh* const stages[5] = {vs, tcs, tes, gs, fs};
+    const u64 target = xfb_target_id(rt, n, zt);
+    if (!xfb_order_draw_begin(capture, prog, target)) return;
+    for (u32 q = 0; q < nvq; q++)
+        if (vq[q].len > vq[q].base)
+            xfb_order_input(XFB_ORDER_SRC_VERTEX, vq[q].gva + vq[q].base, vq[q].len - vq[q].base);
+    if (indexed && indexed != 3)
+        xfb_order_input(XFB_ORDER_SRC_INDEX, ia + (u64)first * isz, (u64)count * isz);
+    for (int st = 0; st < 5; st++) {
+        if (!stages[st]) continue;
+        const u32 used = stages[st]->si.cbuf_mask & 0x3FFFF;
+        for (u32 b = 0; b < 18; b++)
+            if ((used >> b & 1) && ch->cbind[st][b] && ch->cbind_size[st][b])
+                xfb_order_input(XFB_ORDER_SRC_UNIFORM, ch->cbind[st][b], ch->cbind_size[st][b]);
+    }
+    if (capture) { /* the hook reads only the fragment textures: an earlier stage's reads are unknown */
+        int stage_tex = 0;
+        for (int st = 0; st < 4 && !stage_tex; st++)
+            if (stages[st] && stages[st]->si.ntex > 0) stage_tex = 1;
+        if (stage_tex) xfb_order_input(XFB_ORDER_SRC_TEXTURE, 0, 0);
+    }
+    const int nt = fs ? (fs->si.ntex > SH_MAXTEX ? SH_MAXTEX : fs->si.ntex) : 0;
+    for (int i = 0; i < nt; i++) {
+        const Surf* t = fres[i].t;
+        const u64 sz = t ? (t->is_rt ? t->rt_size : t->size) : 0;
+        if (t && t->gva && sz)
+            xfb_order_input(XFB_ORDER_SRC_TEXTURE, t->gva, sz);
+        else if (t)
+            xfb_order_input(XFB_ORDER_SRC_TEXTURE, 0, 0);
+    }
+    for (int st = 0; st < 2; st++) {
+        const int ns = storage->n[st] < 16 ? storage->n[st] : 16;
+        for (int i = 0; i < ns; i++) {
+            const VkDrawGbuf* b = &storage->b[st][i];
+            if (b->addr && b->size && !b->bare)
+                xfb_order_input(XFB_ORDER_SRC_STORAGE, b->addr, b->size);
+            else if (b->addr && (!b->size || b->bare))
+                xfb_order_input(XFB_ORDER_SRC_STORAGE, 0, 0);
+        }
+    }
+    if (capture)
+        for (u32 i = 0; i < 4; i++) {
+            if (!(xbound >> i & 1)) continue;
+            const u32* t = &r[0xE0 + 8 * i];
+            const u64 a = (((u64)(t[1] & 0xFF) << 32) | t[2]) + t[4];
+            xfb_order_output(a, xsize[i]);
+        }
+    /* the GPU writes of this draw go after its inputs and outputs */
+    for (u32 i = 0; i < n_img_wr; i++) xfb_order_write(img_wr[i].gva, img_wr[i].len, XFB_ORDER_SRC_DRAW);
+    for (int st = 0; st < 2; st++) {
+        const int ns = storage->n[st] < 16 ? storage->n[st] : 16;
+        for (int i = 0; i < ns; i++) {
+            const VkDrawGbuf* b = &storage->b[st][i];
+            if (!b->writable || !b->addr) continue;
+            xfb_order_write(b->addr, b->size && !b->bare ? b->size : 0, XFB_ORDER_SRC_DRAW);
+        }
+    }
+    for (u32 i = 0; i < n; i++) xfb_order_target_write(rt[i], XFB_ORDER_SRC_DRAW);
+    xfb_order_target_write(zt, XFB_ORDER_SRC_DRAW);
+    xfb_order_draw_end();
+}
 static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,
                         u32 base_instance, u32 instances, PerfDrawSubOpen* perf_sub) {
     u32* r = ch->r3d;
@@ -3647,6 +3759,7 @@ retry:
                 a.clearValue.depthStencil = (VkClearDepthStencilValue){1.0f, 0};
                 VkClearRect cr = {{{0, 0}, g_rp.ext}, 0, 1};
                 rec_CmdClearAttachments(vk_cmd(), 1, &a, 1, &cr);
+                xfb_order_target_write(zt, XFB_ORDER_SRC_CLEAR);
                 target_written(zt);
             }
         }
@@ -3690,10 +3803,7 @@ retry:
     /* each binding's buffer: all of them prefetched first (vk_buf_prefetch), then looked up */
     VkBuffer vbuf[33];
     VkDeviceSize voff[33], vsize[33];
-    struct {
-        u64 gva, len, exact; /* exact: the bytes it reads, when shorter than len (else 0) */
-        u32 b, base;
-    } vq[33];
+    XfbOrderStream vq[33];
     u32 nvq = 0;
     PERF_DRAW_BEGIN(PD_BUFS);
     PERF_SUB(PDS_BUFS_VTX);
@@ -4194,6 +4304,7 @@ retry:
     if (g_vk.has_feedback_dynamic)
         DYN(fb, fb ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_NONE,
             rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, fb ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_NONE));
+    if (g_vk.has_pipe_parts) DYN(clamp, k->depth_clamp, rec_CmdSetDepthClampEnableEXT(cb, k->depth_clamp));
     VkDescriptorSet sets[2] = {vset, fset};
     VkPipelineLayout layout = vk_playout(k->arrays);
     if (g_dyn.layout != layout) { /* the sets bound through another layout are bound again */
@@ -4597,6 +4708,7 @@ retry:
                 rec_CmdBindVertexBuffers2(cb, k->nbind, 1, &skin.before, &before_offset, &before_size,
                                           g_vk.has_dynamic_stride ? &stride : NULL);
                 if (g_vk.has_feedback_dynamic) rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, VK_IMAGE_ASPECT_NONE);
+                if (g_vk.has_pipe_parts) rec_CmdSetDepthClampEnableEXT(cb, sk.depth_clamp);
                 rec_CmdSetDepthTestEnable(cb, 0);
                 rec_CmdSetDepthWriteEnable(cb, 0);
                 rec_CmdSetStencilTestEnable(cb, 0);
@@ -4657,6 +4769,7 @@ retry:
                     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, (u32)fset_index, 1, &oset, nd_fs,
                                               nd_fs ? object_dyn : NULL);
                     if (g_vk.has_feedback_dynamic) rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, VK_IMAGE_ASPECT_NONE);
+                    if (g_vk.has_pipe_parts) rec_CmdSetDepthClampEnableEXT(cb, ok.depth_clamp);
                     rec_CmdSetDepthTestEnable(cb, 1);
                     rec_CmdSetDepthWriteEnable(cb, 0);
                     rec_CmdSetDepthCompareOp(cb, VK_COMPARE_OP_EQUAL);
@@ -4672,6 +4785,13 @@ retry:
     }
     PERF_SUB(PDS_GAP_DONE);
     vk_buf_writable_commit();
+    XfbOrderWriteRange img_wr[16];
+    u32 n_img_wr = 0;
+    if (__atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) > 0)
+        for (int i = 0; i < images.n && n_img_wr < (u32)(sizeof img_wr / sizeof img_wr[0]); i++) {
+            const Surf* s = images.surf[i];
+            if (s) img_wr[n_img_wr++] = (XfbOrderWriteRange){s->gva, s->gva ? images.size[i] : 0};
+        }
     draw_images_commit(&images);
     feedback_done(fb, writes);
     if (fb) g_vk_fb_draws++;
@@ -4688,6 +4808,10 @@ retry:
         census_draw(ch, g_rp.rt, n, writes, zt, zt_ro, census_z, vs, fs, fres, &census_vp, 0);
         census_feedback(ch, xbound, vs);
     }
+    if (__atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) > 0)
+        xfb_order_draw(xcount != 0, vs->hash, vs, tcs, tes, gs, fs, rt, n, zt, ch, nvq, vq,
+                       indexed == 2 ? quads_indexed : indexed, ia, first, count, isz, fres, &storage, xbound, r,
+                       xsize, img_wr, n_img_wr);
     g_vk_drawn++;
     if (g_perf_draw) g_perf.drawn_draws++;
     PERF_SUB(PDS_TAIL_EXIT);
@@ -4705,6 +4829,18 @@ static int format_has(VkFormat f, VkFormatFeatureFlags need) {
     VkFormatProperties p;
     vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
     return (p.optimalTilingFeatures & need) == need;
+}
+/* DRAW_TEXTURE is another draw: its source texture is a read and its target a write */
+static void xfb_order_draw_texture(const Surf* t, const Surf* d, Surf* const* rt, u32 n, const Surf* zt) {
+    if (__atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) <= 0) return;
+    if (!xfb_order_draw_begin(0, 0, xfb_target_id(rt, n, zt))) return;
+    const u64 sz = t->is_rt ? t->rt_size : t->size;
+    if (t->gva && sz)
+        xfb_order_input(XFB_ORDER_SRC_TEXTURE, t->gva, sz);
+    else
+        xfb_order_input(XFB_ORDER_SRC_TEXTURE, 0, 0);
+    xfb_order_target_write(d, XFB_ORDER_SRC_DRAW);
+    xfb_order_draw_end();
 }
 void vk_render_draw_texture(GpuChannel* ch) {
     u32* r = ch->r3d;
@@ -4765,6 +4901,7 @@ void vk_render_draw_texture(GpuChannel* ch) {
                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
     rec_CmdBlitImage(cb, t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                    &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+    xfb_order_draw_texture(t, d, rt, n, zt);
     vk_surf_wrote(d);
     vk_rt_drawn(d);
     vk_surf_touch(d);
