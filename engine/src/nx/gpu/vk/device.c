@@ -835,6 +835,7 @@ static int create_device(void) {
         g_vk.compute_family != g_vk.gfx_family ? " (separate family)"
         : second                               ? " (a second queue)"
                                                : " (the graphics queue)");
+    vk_xfb_store_init(); /* XS-1: the capture by stores, decided now that the features are known */
     if (g_vk.has_feedback)
         LOG("vulkan: draws sample the color targets they render to in place (attachment feedback loops, %s, %s)\n",
             g_vk.has_feedback_dynamic ? "enabled by dynamic state" : "enabled per pipeline",

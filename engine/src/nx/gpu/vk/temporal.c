@@ -2660,9 +2660,13 @@ void vk_temporal_skin_keep(VkCommandBuffer cb, u64 address, u32 size, VkBuffer s
         s->capacity = size;
     }
     /* the capture's writes before the copy reads them, the copy's before a draw reads the vertices */
+    /* XS-1: with the stores on, a capture is also the vertex program's own stores (and transform feedback's flags are
+       invalid on a device without it) */
     VkMemoryBarrier2 before = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                               .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
-                               .srcAccessMask = VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT,
+                               .srcStageMask = (g_vk.has_xfb ? VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT : 0) |
+                                               (g_xfb_store ? VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT : 0),
+                               .srcAccessMask = (g_vk.has_xfb ? VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT : 0) |
+                                                (g_xfb_store ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT : 0),
                                .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
                                .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT};
     VkMemoryBarrier2 after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,

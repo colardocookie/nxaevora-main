@@ -89,7 +89,8 @@ static int check_targetless_stores(void) {
     channel->r3d_dirty = ~0u;
     targetless_draw(channel, &drawn, &skipped);
     CHECK(!drawn && skipped);
-    puts("targetless draws: a fragment program's store runs, a program with no store is skipped");
+    printf("targetless draws: fragment store landed 0x%x; no-store draw recorded %d, skipped %d\n",
+           snx_ld_le32(word), drawn, skipped);
     free(channel);
     return 0;
 }

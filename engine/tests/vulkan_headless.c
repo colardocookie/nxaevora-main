@@ -1328,6 +1328,7 @@ static int check_rt_overlap(void) {
 #include "vulkan_surface_loads.inc"
 #include "vulkan_owned_readback.inc"
 #include "vulkan_mesh_inputs.inc"
+#include "vulkan_xs1_pose.inc"
 #include "vulkan_targetless_stores.inc"
 
 /* Compare the contiguous sampler with the original slice walk. On fallback, also check the
@@ -1423,6 +1424,12 @@ int main(int argc, char** argv) {
     g_settings.vulkan_video_decode = 1; /* a Vulkan Video decode queue where the device has one (lavapipe has none) */
     video_init("Headless Vulkan fixture", "");
     CHECK(g_opt_headless && g_renderer_up && g_vk.dev && !g_vk.surface && !g_vk.swapchain && !g_vk.sc_count);
+    if (getenv("SNX_TEST_XS1_POSE")) return check_xs1_pose();
+    if (getenv("SNX_TEST_XS1_EMPTY_CONTROLS")) {
+        if (!g_vk.feat.vertexPipelineStoresAndAtomics) return 77;
+        CHECK(g_xfb_store == 1);
+        return check_targetless_stores();
+    }
     if (getenv("SNX_TEST_VIC_ONLY")) { /* the validation test: VIC's bindings, none of the other checks' traffic */
         CHECK(!check_vic());
         CHECK(!check_vic_chain(shot));
