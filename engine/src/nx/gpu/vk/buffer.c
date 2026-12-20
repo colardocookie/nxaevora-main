@@ -25,6 +25,7 @@
 #include "nx/runtime/platform/tracy.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/hold_walk.h"
+#include "nx/gpu/vk/copyable_fast.h"
 #include "nx/gpu/vk/out_pool.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/readwatch.h"
@@ -257,6 +258,8 @@ static void copy_note(u64 gva, u64 len) {
     if (!gva) g_copy_zero += len;
 }
 
+int g_perf_copyable_fast;
+
 typedef struct GfxOut {
     u64 addr, frame, frame_id; /* the submit that recorded it, and its frame (whose staging holds buf) */
     u32 size;
@@ -278,6 +281,9 @@ typedef struct GfxOut {
     int composed;
     /* the result passed over a held result of the same range, so its base must follow later landings */
     int passed_held;
+    u32 map_gen, copyable_present, copyable_epoch, copyable_wseen;
+    u64 copyable_gw;
+    u8 dup_pages, copyable_valid;
     u32 wseen; /* the write tracking clock before org was read (vk_ww_now): copyable_span skips comparing pages since */
     /* SNX_ARCEUS_PERF_COMPARE=2 (PERF-28 3): a composed result's places in the walk's index (walk_add), its order
        among the results and the stamp of the last landing that found it there */
@@ -435,11 +441,18 @@ static GfxOut* gfx_out_new(u32 npages, u32 len) {
 static int page_cmp(const void* a, const void* b);
 /* o's page lists for its range at gva, as the GMMU maps it now */
 static void out_map(GfxOut* o, u64 gva) {
+    o->map_gen = vk_buf_map_gen();
+    o->dup_pages = o->copyable_valid = 0;
     for (u32 i = 0; i < o->npages; i++) {
         u64 cpu = gmmu_translate((gva & ~0xFFFull) + (u64)i * 0x1000);
         o->vmap[i] = o->pages[i] = cpu ? cpu >> 12 : ~0ull;
     }
     qsort(o->pages, o->npages, sizeof *o->pages, page_cmp);
+    for (u32 i = 1; i < o->npages; i++)
+        if (o->pages[i] != ~0ull && o->pages[i] == o->pages[i - 1]) {
+            o->dup_pages = 1;
+            break;
+        }
 }
 /* The bytes of [gva, gva + len) that are bytes of o: the same guest memory, through the same GPU address or another
    one mapping the same pages (an unmapped page only through the same address). rmap is the range's pages
@@ -460,6 +473,10 @@ static void out_spans(const GfxOut* o, u64 gva, u64 len, const u64* rmap, SpanFn
         const u64* hit;
         if (page == ~0ull) { /* unmapped: only o's page at the same address, if that is unmapped too */
             if (same < n && o->vmap[same] == ~0ull) out_span_page(o, same, gva, gr, ra, rb, fn, user);
+            continue;
+        }
+        if (!o->dup_pages && same < n && o->vmap[same] == page) {
+            out_span_page(o, same, gva, gr, ra, rb, fn, user);
             continue;
         }
         hit = bsearch(&page, o->pages, n, sizeof page, page_cmp);
@@ -904,6 +921,10 @@ static void rebase_span(void* user, u64 at, u64 from, u64 n) {
     }
 }
 static void out_rebase(const GfxOut* e, GfxOut* o) {
+    /* Only some bytes change. Keep the original page baseline for untouched
+       bytes and stamp the new comparison epoch separately. */
+    o->copyable_valid = 0;
+    o->copyable_wseen = vk_ww_now();
     Rebase r = {e, o};
     out_spans(e, o->addr, o->size, o->vmap, rebase_span, &r);
 }
@@ -2384,11 +2405,47 @@ static int out_meets_range(const GfxOut* o, u64 gva, u64 len, const RangePages* 
     u64 lo = gva > o->addr ? gva : o->addr, hi = gva + len < o->addr + o->size ? gva + len : o->addr + o->size;
     return lo < hi || backing_overlap(q, o);
 }
+/* -1 leaves non-contiguous ranges to the page walk. A successful subrange
+   comparison alone must never certify bytes outside that range. */
+static int copyable_contiguous(GfxOut* o, u64 gva, u64 len) {
+    if (o->initial || o->dup_pages || o->map_gen != vk_buf_map_gen() ||
+        gva < o->addr || len > o->size || gva - o->addr > o->size - len)
+        return -1;
+    const u32 present = g_vk_present, epoch = vk_ww_epoch(), wseen = vk_ww_now();
+    const u64 gw = gpu_mem_generation();
+    if (o->copyable_valid && o->copyable_present == present && o->copyable_epoch == epoch &&
+        o->copyable_gw == gw && o->copyable_wseen == wseen)
+        return 1;
+    o->copyable_valid = 0;
+    const u8* host = gmem_host(o->addr, o->size);
+    if (!host) return -1;
+    if (vk_written_since(host, o->size, o->wseen) != 0) {
+        readwatch_gpu_bracket(o->addr, o->size, 0);
+        host = gmem_ptr_untracked(o->addr, o->size);
+        const u64 offset = gva - o->addr;
+        const int full = host && !memcmp(host, o->org, o->size);
+        const int part = !full && host && len < o->size && !memcmp(host + offset, o->org + offset, len);
+        readwatch_gpu_bracket(o->addr, o->size, 1);
+        if (!host) return -1;
+        if (!full) return part;
+    }
+    o->copyable_present = present;
+    o->copyable_epoch = epoch;
+    o->copyable_gw = gw;
+    o->copyable_wseen = wseen;
+    o->copyable_valid = 1;
+    return 1;
+}
 /* whether the guest still holds o's original bytes in [gva, gva + len) (rmap: made on first use) */
-static int out_still_copyable(const GfxOut* o, u64 gva, u64 len, u64** rmap, u64 local[16]) {
-    Copyable c = {o, gva, o->frame_id + 1 >= vk_frame_id()};
-    if (c.ok && !*rmap && !(*rmap = range_map(gva, len, local))) c.ok = 0;
-    if (c.ok) out_spans(o, gva, len, *rmap, copyable_span, &c);
+static int out_still_copyable(GfxOut* o, u64 gva, u64 len, u64** rmap, u64 local[16]) {
+    if (o->frame_id + 1 < vk_frame_id()) return 0;
+    if (vk_copyable_fast_check(g_perf_copyable_fast)) {
+        int ok = copyable_contiguous(o, gva, len);
+        if (ok >= 0) return ok;
+    }
+    Copyable c = {o, gva, 1};
+    if (!*rmap && !(*rmap = range_map(gva, len, local))) return 0;
+    out_spans(o, gva, len, *rmap, copyable_span, &c);
     return c.ok;
 }
 /* SNX_ARCEUS_PERF_TIMES (PERF-17): whether o shares a byte with [gva, gva + len), as out_meets, without allocating:
@@ -3382,7 +3439,7 @@ static void cap_note(u64 gva, u32 len) {
     (void)gpu_mem_written_ask(gen[1], 0, gva, len, &outside, &kinds);
     perf_caps_add(&g_perf_caps, frame, gva, len, kinds & (1u << PSK_GPU | 1u << PSK_PUBLISH));
 }
-static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off) {
+static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off, int overwrite) {
     GfxOut* o;
     unlocked_note(VKU_COPY_WRITABLE);
     out_wrote(); /* every way out that hands a buffer is a write (SNX_ARCEUS_PERF_INPLACE=3), the zero one too */
@@ -3437,7 +3494,7 @@ static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off) {
             gfx_out_release(o);
             return 0;
         }
-    } else
+    } else if (!overwrite || pending == 2)
         memcpy(o->ptr, o->org, len);
     wr_step(&wr_t, st, PWS_COPY);
     if (pending == 2 && (g_perf_inplace < 4 || out_any_meets(gva, len))) {
@@ -3479,7 +3536,10 @@ static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     return 1;
 }
 int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
-    return buf_copy_writable_body(gva, len, buf, off);
+    return buf_copy_writable_body(gva, len, buf, off, 0);
+}
+int vk_buf_copy_writable_overwrite(u64 gva, u32 len, VkBuffer* buf, u64* off) {
+    return buf_copy_writable_body(gva, len, buf, off, 1);
 }
 int vk_buf_copy_capture(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     vk_lock();
@@ -3488,7 +3548,7 @@ int vk_buf_copy_capture(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     g_pass_over.frame_id = vk_frame_id();
     g_pass_over.passed = 0;
     g_pass_over.on = 1;
-    const int ok = buf_copy_writable_body(gva, len, buf, off);
+    const int ok = buf_copy_writable_body(gva, len, buf, off, 0);
     memset(&g_pass_over, 0, sizeof g_pass_over);
     vk_unlock();
     return ok;
@@ -4277,6 +4337,11 @@ int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
                 if (o->frame_id + 1 < vk_frame_id()) reason = PH_OLD;
                 else if (!rmap) reason = PH_OOM;
             }
+            break;
+        }
+        /* A contiguous check can succeed without building the hash walk's map. */
+        if (!rmap && !(rmap = range_map(gva, len, local))) {
+            reason = PH_OOM;
             break;
         }
         c.added = 0;

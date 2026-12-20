@@ -1001,6 +1001,21 @@ static int check_guest_read_gpu(void) {
     vk_readback_ready();
     for (unsigned i = 0; i < 320; ++i)
         CHECK(result[i] == (i < 64 || (i >= 128 && i < 256) ? 0xa5 : 0x33));
+    /* A contiguous hit skips the page walk. A hash covering more than the
+       inline map still needs those pages when it records the covered spans. */
+    const u32 bytes = 17 * 4096;
+    input = vk_stage(bytes, vk_stage_align(), &upload, &uoff);
+    CHECK(input);
+    memset(input, 0x91, bytes);
+    CHECK(vk_buf_copy_writable(addr, bytes, &output, &ooff));
+    write = (VkBufferCopy){uoff, ooff, bytes};
+    rec_CmdCopyBuffer(vk_cmd(), upload, output, 1, &write);
+    vk_all_barrier(vk_cmd());
+    vk_buf_writable_commit();
+    gpu_mem_written(addr, bytes);
+    CHECK(vk_buf_pending_hash(addr, bytes, &stamp));
+    CHECK(vk_sample_hash(addr, bytes) == stamp);
+    vk_finish();
     g_perf_guest_read_gpu = 0;
     vk_unlock();
     return 0;
@@ -1332,10 +1347,21 @@ int main(int argc, char** argv) {
     if (!own_traps()) {
         g_perf_blit_async = 1;
         CHECK(!check_blit());
+        g_perf_copyable_fast = 3;
+        CHECK(!check_blit());
+        /* Whole rows with and without GOB padding, then a tight pitch destination. */
+        GpuDmaSide src = pitch_plane(0x3000, 64, 64, 16);
+        CHECK(!blit_case(src, bl_side(0x80000, 64, 16, 1, 0, 0), 4, 0, 0, 16, 16, 16, 16, 0));
+        CHECK(!blit_case(src, bl_side(0x80000, 60, 15, 1, 0, 0), 4, 0, 0, 15, 15, 16, 16, 0));
+        CHECK(!blit_case(src, pitch_plane(0x80000, 64, 64, 16), 4, 0, 0, 16, 16, 16, 16, 0));
+        g_perf_copyable_fast = 0;
         g_perf_blit_async = 0;
         puts("headless Vulkan: deferred memory blits match the CPU reference");
     }
     CHECK(!check_guest_read_gpu());
+    g_perf_copyable_fast = 1;
+    CHECK(!check_guest_read_gpu());
+    g_perf_copyable_fast = 0;
     CHECK(!check_rt_overlap());
     /* the pipeline workers: pipeline_threads when given, else a quarter of the CPUs, two to six */
     CHECK(vk_pipeline_worker_count(0, 8) == 6 && vk_pipeline_worker_count(0, 12) == 10 &&

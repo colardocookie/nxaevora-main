@@ -148,6 +148,7 @@ static int out_meets(const GfxOut* o, u64 a, u64 n, const RangePages* q, u64** r
     if (!out_meets_range(o, a, n, q)) return 0;
     return g_map_fail ? 1 : o->alias_bytes;
 }
+static u64* range_map(u64 a, u64 n, u64 local[16]) { return (void)a, (void)n, g_map_fail ? NULL : local; }
 static int out_still_copyable(const GfxOut* o, u64 a, u64 n, u64** rmap, u64 local[16]) {
     (void)a, (void)n, *rmap = local;
     return o->ok && o->frame_id + 1 >= g_frame;
@@ -538,6 +539,23 @@ static int overlay_entered(int level, int bytes, int map_fail) {
     g_perf_times = 0;
     return composes;
 }
+static void test_overwrite(void) {
+    VkBuffer b;
+    u64 off;
+    for (int compose = 0; compose <= 1; compose++) {
+        reset(3);
+        memset(g_guest, 0x61, 256);
+        memset(g_stage, 0xe5, 256);
+        if (compose) result(0x10400, 0x400, 6)->alias = 1;
+        assert(vk_buf_copy_writable_overwrite(0x10000, 256, &b, &off));
+        assert(g_prep && g_prep->composed == compose);
+        for (int i = 0; i < 256; i++)
+            assert(g_prep->org[i] == 0x61 && g_stage[i] == (compose ? 0x61 : 0xe5));
+    }
+    memset(g_guest, 0, 256);
+    memset(g_stage, 0, 256);
+    reset(3);
+}
 static void test_level4(void) {
     assert(overlay_entered(3, 0, 0) == 1); /* level 3: always entered */
     assert(overlay_entered(4, 0, 0) == 0); /* page neighbours only: skipped */
@@ -763,6 +781,7 @@ int main(void) {
     for (g_perf_hold_walk = 0; g_perf_hold_walk <= 7; g_perf_hold_walk++) {
         test_level4();
         test_level3();
+        test_overwrite();
         test_level0();
         test_level1();
         test_src_fast_held();
@@ -794,7 +813,7 @@ def main():
     code += between(buffer, "typedef struct {\n    Covered cov;", "int vk_buf_pending_hash(")
     for sig in ["void vk_buf_writable_abort(void) {", "void vk_buf_writable_commit(void) {", "static void src_walked(", "static void wr_step(", "static int out_any_meets(",
                 "static int gfx_gpu_src(u64 gva", "int vk_buf_guest_read_prep(", "int vk_buf_pending_hash(",
-                "static int buf_copy_writable_body(", "int vk_buf_copy_writable(u64 gva",
+                "static int buf_copy_writable_body(", "int vk_buf_copy_writable(u64 gva", "int vk_buf_copy_writable_overwrite(",
                 "int vk_buf_copy_capture(u64 gva",
                 "static int draw_output_page(", "int vk_buf_draw_prepare(VkDrawStorage* draw) {"]:
         code += function(buffer, sig)

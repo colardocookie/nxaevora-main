@@ -10,7 +10,8 @@
 #define BUF(i) ((VkBuffer)(uintptr_t)(i))
 enum { SRC = 1024, DST = 2048, OFFSET = 4096, LO = 128 };
 VkState g_vk;
-int g_perf_times, g_perf_pass_why;
+int g_perf_times, g_perf_pass_why, g_perf_copyable_fast;
+static int cached, rt_hit, full_rect;
 static VkOwnRes stock;
 static int traps, refuse, fail, pending, tiled, stages;
 static u32 table[8];
@@ -26,7 +27,7 @@ void vk_unlock(void) { assert(!pending); mark('U'); }
 int own_traps(void) { return traps; }
 void vk_render_end(void) { mark('E'); }
 void vk_rt_before_write(u64 a, u64 n) {
-    assert(!pending && a == DST && n == (tiled ? 512 : 64));
+    assert(!pending && a == DST && n == (tiled ? 512 : full_rect ? 16 : 64));
     mark('F');
 }
 VkBuffer vk_bl_scratch(u64 size, u64* cap) { *cap = size; return BUF(9); }
@@ -47,9 +48,24 @@ int vk_rt_overlay(u64 a, u64 n, VkBuffer b, u64 at) {
     mark('O');
     return 1;
 }
+int vk_rt_pages_hit(u64 a, u64 n) {
+    assert(a == SRC && n == 64);
+    return rt_hit;
+}
+int vk_buf_get_input(u64 a, u64 n, u64 align, VkBuffer* buf, u64* at) {
+    assert(!rt_hit && a == SRC && n == 64 && align == 16);
+    mark('Q');
+    *buf = BUF(6);
+    *at = 0;
+    return cached;
+}
+int vk_buf_copy_writable_overwrite(u64 a, u32 n, VkBuffer* buf, u64* at) {
+    mark('H');
+    return vk_buf_copy_writable(a, n, buf, at);
+}
 void vk_buf_writable_abort(void) { pending = 0; mark('A'); }
 int vk_buf_copy_writable(u64 a, u32 n, VkBuffer* b, u64* at) {
-    assert(!pending && a == DST && n == (tiled ? 512 : 64));
+    assert(!pending && a == DST && n == (tiled ? 512 : full_rect ? 16 : 64));
     mark('W');
     *b = BUF(8);
     *at = OFFSET;
@@ -71,7 +87,7 @@ void vk_own_publish(u64 a, u64 n, VkOwnRes* o, u64 off) {
     mark('P');
 }
 void gpu_mem_written_by(u64 a, u64 n, GpuWriter who) {
-    assert(who == GPU_WRITER_COPY && !pending && a == DST && n == (tiled ? 512 : 64));
+    assert(who == GPU_WRITER_COPY && !pending && a == DST && n == (tiled ? 512 : full_rect ? 16 : 64));
     mark('G');
 }
 VkCommandBuffer vk_cmd(void) { return (VkCommandBuffer)(uintptr_t)1; }
@@ -83,10 +99,10 @@ void rec_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u32 n, co
     }
 }
 void vk_all_barrier(VkCommandBuffer cb) { assert(cb); }
-void vk_bl_range(const VkBlMove* m, u64* lo, u64* hi) { assert(m); *lo = LO; *hi = 512; }
+void vk_bl_range(const VkBlMove* m, u64* lo, u64* hi) { assert(m); *lo = full_rect ? 0 : LO; *hi = 512; }
 int vk_bl_move(VkCommandBuffer cb, const VkBlMove* m, int to, VkBuffer b, u64 at, VkBuffer lin, u64 start) {
     assert(cb && m && lin == BUF(9) && start && b == (pending ? BUF(8) : stock.buf));
-    assert(at == (pending ? OFFSET : 0) + LO);
+    assert(at == (pending ? OFFSET : 0) + (full_rect ? 0 : LO));
     mark(to ? 'B' : 'T');
     return fail != (to ? 6 : 5);
 }
@@ -99,11 +115,11 @@ int vk_tc_blit(VkCommandBuffer cb, u32 bpp, u32 fmt, u32 nb, u32 rows, VkBuffer 
 }
 void vk_copy_rows(VkCommandBuffer cb, VkBuffer src, u64 at, u32 pitch, VkBuffer dst, u64 off,
                   u32 stride, u32 bytes, u32 rows) {
-    assert(cb && src == BUF(9) && at && pitch && stride == 16 && bytes == 8 && rows == 2);
+    assert(cb && src == BUF(9) && at && pitch && stride == (full_rect && !tiled ? 8 : 16) && bytes == 8 && rows == 2);
     if (tiled) assert(dst == src);
     else {
         assert(dst == (pending ? BUF(8) : stock.buf));
-        assert(off == (pending ? OFFSET : 0) + 20);
+        assert(off == (pending ? OFFSET : 0) + (full_rect ? 0 : 20));
     }
     mark('M');
 }
@@ -114,6 +130,11 @@ static void run(const char* value, int trap, int fallback, int bl, int failure, 
     b.dst.addr = DST;
     b.src.pitch = b.src.wb = b.dst.pitch = b.dst.wb = 16;
     b.src.h = b.dst.h = 4;
+    if (full_rect) {
+        b.x0 = b.y0 = 0;
+        b.x1 = b.y1 = b.dst.h = 2;
+        b.dst.pitch = b.dst.wb = 8;
+    }
     b.dst.bl = bl;
     tiled = bl;
     pos = stages = 0;
@@ -150,6 +171,16 @@ int main(void) {
     run("1", 0, 0, 1, 6, "LEFSSROAWTKMBAU");
     run("1", 0, 0, 0, 7, "LEFSSROAWKAU");
     run("0", 0, 0, 0, 7, "LESSRONSDOIKXU");
+    g_perf_copyable_fast = 2;
+    run("1", 0, 0, 0, 0, "LEFSQSROAWKMCGU");
+    cached = 1;
+    run("1", 0, 0, 0, 0, "LEFSQAWKMCGU");
+    rt_hit = 1;
+    run("1", 0, 0, 1, 0, "LEFSSROAWTKMBCGU");
+    full_rect = 1;
+    run("1", 0, 0, 0, 0, "LEFSSROAHWKMCGU"); /* tight pitch skips initialization */
+    run("1", 0, 0, 1, 0, "LEFSSROAWKMBCGU"); /* padded GOB keeps the baseline but skips deswizzle */
+    run("1", 0, 1, 1, 0, "LEFSSROAWNSDOITKMBPGXU"); /* rejected async output restores both steps */
     puts("blit_async passed");
     return 0;
 }

@@ -11,6 +11,7 @@
 #include <string.h>
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/blit_async.h"
+#include "nx/gpu/vk/copyable_fast.h"
 #include "nx/memory/own.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/hle/services/nvdrv.h"
@@ -59,14 +60,42 @@ static int blit(const GpuBlit* b) {
     if (async_want) vk_rt_before_write(b->dst.addr, dspan);
     if (!(scr = vk_bl_scratch(used, &cap))) return 0;
     u32* t = (u32*)vk_stage(4ull * (n + rows), vk_stage_align(), &tb, &tat);
-    if (!t || !stage_range(b->src.addr, sspan, &sb, &sat)) return 0;
+    if (!t) return 0;
     memcpy(t, b->scol, 4ull * n);
     memcpy(t + n, b->srow, 4ull * rows);
     snx_le32_array(t, (size_t)n + rows); /* the device reads the tables' words little-endian */
+    VkBlMove ms = {b->src.wb, b->src.h, b->src.bh, b->src.bd, 0, b->src.h, b->src.z, 1, pa};
+    VkBlMove md = {b->dst.wb, b->dst.h, b->dst.bh, b->dst.bd, b->y0, rows, b->dst.z, 1, pc};
+    u64 slo = 0, shi, dlo = 0, dhi;
+    const int fast = vk_copyable_fast_blit(g_perf_copyable_fast);
+    const int cached = fast && b->src.addr && sspan && !vk_rt_pages_hit(b->src.addr, sspan) &&
+                       vk_buf_get_input(b->src.addr, sspan, vk_stage_align(), &sb, &sat);
+    if (cached) {
+        /* Input bindings last until the next submit. Snapshot into scratch before
+           destination preparation can submit or reuse an overlapping result. */
+        cb = vk_cmd();
+        vk_all_barrier(cb);
+        if (b->src.bl) {
+            vk_bl_range(&ms, &slo, &shi);
+            if (!vk_bl_move(cb, &ms, 0, sb, sat + slo, scr, at_a)) return 0;
+        } else {
+            VkBufferCopy src = {sat, at_a, sspan};
+            rec_CmdCopyBuffer(cb, sb, scr, 1, &src);
+        }
+        vk_all_barrier(cb);
+    } else if (!stage_range(b->src.addr, sspan, &sb, &sat))
+        return 0;
+    dhi = dspan;
+    if (b->dst.bl) vk_bl_range(&md, &dlo, &dhi);
+    const int full = vk_blit_full_overwrite(fast && async_want, b->dst.bl, b->x0, b->y0, nb, rows, b->dst.wb,
+                                             b->dst.pitch, b->dst.h, dlo, dhi, dspan);
     int async_dst = 0;
     if (async_want) {
         vk_buf_writable_abort();
-        async_dst = vk_buf_copy_writable(b->dst.addr, (u32)dspan, &dst, &dst_off);
+        if (full && (!b->dst.bl || vk_blit_no_padding(b->dst.wb, b->dst.h, b->dst.bh, b->dst.bd, b->dst.z)))
+            async_dst = vk_buf_copy_writable_overwrite(b->dst.addr, (u32)dspan, &dst, &dst_off);
+        else
+            async_dst = vk_buf_copy_writable(b->dst.addr, (u32)dspan, &dst, &dst_off);
     }
     if (!async_dst) {
         d = vk_own_res_new(dspan);
@@ -84,22 +113,17 @@ static int blit(const GpuBlit* b) {
     }
     VkBufferCopy table = {tat, at_t, 4ull * (n + rows)};
     rec_CmdCopyBuffer(cb, tb, scr, 1, &table);
-    if (!b->src.bl) {
+    if (!cached && !b->src.bl) {
         VkBufferCopy src = {sat, at_a, sspan};
         rec_CmdCopyBuffer(cb, sb, scr, 1, &src);
     }
     vk_all_barrier(cb);
-    VkBlMove ms = {b->src.wb, b->src.h, b->src.bh, b->src.bd, 0, b->src.h, b->src.z, 1, pa};
-    VkBlMove md = {b->dst.wb, b->dst.h, b->dst.bh, b->dst.bd, b->y0, rows, b->dst.z, 1, pc};
-    u64 slo = 0, shi, dlo = 0, dhi;
-    if (b->src.bl) {
+    if (!cached && b->src.bl) {
         vk_bl_range(&ms, &slo, &shi);
         ok = vk_bl_move(cb, &ms, 0, sb, sat + slo, scr, at_a);
     }
-    if (ok && b->dst.bl) {
-        vk_bl_range(&md, &dlo, &dhi);
+    if (ok && b->dst.bl && !(async_dst && full))
         ok = vk_bl_move(cb, &md, 0, dst, dst_off + dlo, scr, at_c);
-    }
     vk_all_barrier(cb);
     ok = ok && vk_tc_blit(cb, b->bpp, b->fmt, nb, rows, scr, used, at_a, pa, at_t, at_t + 4ull * n, scr, at_b, pb);
     vk_all_barrier(cb);
