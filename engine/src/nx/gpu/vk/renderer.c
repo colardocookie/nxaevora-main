@@ -255,6 +255,7 @@ static void vkr_method_barrier(int kind)
 		g_method_barriers.kinds[kind / 2]++;
 		if (!vk_barrier_should_emit(mode, kind, vk_render_is_open(), vk_render_has_feedback(),
 					    g_full_barrier_clean)) {
+			/* Skipping a fragment barrier preserves the pass and does not establish a full barrier. */
 			g_method_barriers.elided++;
 			vk_unlock();
 			return;

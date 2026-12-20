@@ -959,7 +959,7 @@ int snx_main(int argc, char** argv) {
         if (src_fast_bad) WARN("SNX_ARCEUS_PERF_SRC_FAST expects 0 or 1, using 0\n");
         int barrier_bad;
         g_perf_barrier_coalesce = vk_barrier_coalesce_parse(getenv("SNX_ARCEUS_PERF_BARRIER_COALESCE"), &barrier_bad);
-        if (barrier_bad) WARN("SNX_ARCEUS_PERF_BARRIER_COALESCE expects 0 through 7, keeping all barriers\n");
+        if (barrier_bad) WARN("SNX_ARCEUS_PERF_BARRIER_COALESCE expects 0 through 15, keeping all barriers\n");
         const char* compute_submit = getenv("SNX_ARCEUS_PERF_COMPUTE_SUBMIT");
         g_perf_compute_submit = compute_submit && !strcmp(compute_submit, "1");
         int const_fast_bad;
