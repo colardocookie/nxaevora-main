@@ -553,7 +553,17 @@ static void test_link_decide(void) {
     CHECK(d.action == PIPE_PARTS_LINK_TRY && d.reason == PIPE_PARTS_LINK_OK);
 }
 
+static void test_enabled(void) {
+    CHECK(pipe_parts_enabled(NULL) == 1);
+    CHECK(pipe_parts_enabled("") == 1);
+    CHECK(pipe_parts_enabled("1") == 1);
+    CHECK(pipe_parts_enabled("0") == 0);
+    CHECK(pipe_parts_enabled("00") == 1);
+    CHECK(pipe_parts_enabled("off") == 1);
+}
+
 int main(void) {
+    test_enabled();
     test_key_ok();
     test_parts_key();
     test_vi_key();
