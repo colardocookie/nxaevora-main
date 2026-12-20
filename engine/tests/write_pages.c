@@ -35,8 +35,18 @@ int main(void) {
     check(!write_pages_since(t, 5000, tex, 0x1000), "an unwritten page of a written leaf is clean");
     check(!write_pages_since(t, 5001, 0, ~0ull), "the whole address space after the latest write is clean");
     check(write_pages_since(t, 5000, 0, ~0ull), "the whole address space sees the latest write");
-    write_pages_stamp(t, 1ull << 40, 0x1000, 5002);
-    check(write_pages_since(t, 5001, tex, 1), "a write past 2^40 reads as covering every page");
+    /* Partial first and last groups, with a whole leaf between them. */
+    u64 base = tex - 65 * 4096;
+    write_pages_stamp(t, base + 4095, (4096 + 130) * 4096ull - 4095, 5002);
+    for (int i = -1; i <= 4096 + 130; ++i) {
+        u64 page = base + i * 4096;
+        check(write_pages_since(t, 5001, page, 1) == (i >= 0 && i < 4096 + 130), "stamp bounds");
+        check(!write_pages_since(t, 5002, page, 4096), "equal generation");
+    }
+    write_pages_stamp(t, ~0ull - 8, 10, 5003);
+    check(write_pages_since(t, 5002, 0, 1) && !write_pages_since(t, 5003, 0, 1), "wrapped address");
+    write_pages_stamp(t, 1ull << 40, 0x1000, 5004);
+    check(write_pages_since(t, 5003, tex, 1), "a write past 2^40 reads as covering every page");
     if (!failures) puts("Write generations are kept per page");
     return failures ? 1 : 0;
 }

@@ -52,6 +52,10 @@ int vk_rt_pages_hit(u64 a, u64 n) {
     assert(a == SRC && n == 64);
     return rt_hit;
 }
+int vk_rt_blit_src(const GpuDmaSide* src, u64 span, VkBuffer scr, u64 at, u32 pitch) {
+    (void)src, (void)span, (void)scr, (void)at, (void)pitch;
+    return rt_hit ? -1 : 0;
+}
 int vk_buf_get_input(u64 a, u64 n, u64 align, VkBuffer* buf, u64* at) {
     assert(!rt_hit && a == SRC && n == 64 && align == 16);
     mark('Q');
@@ -61,6 +65,10 @@ int vk_buf_get_input(u64 a, u64 n, u64 align, VkBuffer* buf, u64* at) {
 }
 int vk_buf_copy_writable_overwrite(u64 a, u32 n, VkBuffer* buf, u64* at) {
     mark('H');
+    return vk_buf_copy_writable(a, n, buf, at);
+}
+int vk_buf_copy_writable_skip(u64 a, u32 n, u32 skip_bytes, VkBuffer* buf, u64* at) {
+    (void)skip_bytes;
     return vk_buf_copy_writable(a, n, buf, at);
 }
 void vk_buf_writable_abort(void) { pending = 0; mark('A'); }

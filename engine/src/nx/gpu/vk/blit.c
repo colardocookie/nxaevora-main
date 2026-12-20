@@ -68,9 +68,11 @@ static int blit(const GpuBlit* b) {
     VkBlMove md = {b->dst.wb, b->dst.h, b->dst.bh, b->dst.bd, b->y0, rows, b->dst.z, 1, pc};
     u64 slo = 0, shi, dlo = 0, dhi;
     const int fast = vk_copyable_fast_blit(g_perf_copyable_fast);
-    const int cached = fast && b->src.addr && sspan && !vk_rt_pages_hit(b->src.addr, sspan) &&
-                       vk_buf_get_input(b->src.addr, sspan, vk_stage_align(), &sb, &sat);
-    if (cached) {
+    const int try_src = fast && b->src.addr && sspan;
+    const int rt_src = try_src ? vk_rt_blit_src(&b->src, sspan, scr, at_a, pa) : 0;
+    const int cached = rt_src > 0 || (try_src && !rt_src &&
+                                      vk_buf_get_input(b->src.addr, sspan, vk_stage_align(), &sb, &sat));
+    if (cached && !rt_src) {
         /* Input bindings last until the next submit. Snapshot into scratch before
            destination preparation can submit or reuse an overlapping result. */
         cb = vk_cmd();
@@ -83,7 +85,7 @@ static int blit(const GpuBlit* b) {
             rec_CmdCopyBuffer(cb, sb, scr, 1, &src);
         }
         vk_all_barrier(cb);
-    } else if (!stage_range(b->src.addr, sspan, &sb, &sat))
+    } else if (!cached && !stage_range(b->src.addr, sspan, &sb, &sat))
         return 0;
     dhi = dspan;
     if (b->dst.bl) vk_bl_range(&md, &dlo, &dhi);
@@ -92,9 +94,12 @@ static int blit(const GpuBlit* b) {
     int async_dst = 0;
     if (async_want) {
         vk_buf_writable_abort();
-        if (full && (!b->dst.bl || vk_blit_no_padding(b->dst.wb, b->dst.h, b->dst.bh, b->dst.bd, b->dst.z)))
+        if (full && !b->dst.bl)
             async_dst = vk_buf_copy_writable_overwrite(b->dst.addr, (u32)dspan, &dst, &dst_off);
-        else
+        else if (full) {
+            u64 skip = vk_blit_full_gob_bytes(b->dst.wb, b->dst.h, b->dst.bh, b->dst.bd, b->dst.z, dspan);
+            async_dst = vk_buf_copy_writable_skip(b->dst.addr, (u32)dspan, (u32)skip, &dst, &dst_off);
+        } else
             async_dst = vk_buf_copy_writable(b->dst.addr, (u32)dspan, &dst, &dst_off);
     }
     if (!async_dst) {

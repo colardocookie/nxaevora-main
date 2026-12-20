@@ -23,3 +23,10 @@ static inline int vk_blit_full_overwrite(int enabled, int bl, uint32_t x0, uint3
 static inline int vk_blit_no_padding(uint32_t wb, uint32_t h, uint32_t bh, uint32_t bd, uint32_t z) {
     return !(wb & 63) && bh < 29 && !(h & ((8u << bh) - 1)) && !bd && !z;
 }
+/* Only complete block rows are padding-free in a single slice with whole GOBs across. */
+static inline uint64_t vk_blit_full_gob_bytes(uint32_t wb, uint32_t h, uint32_t bh, uint32_t bd, uint32_t z,
+                                              uint64_t span) {
+    if ((wb & 63u) || bh >= 29 || bd || z) return 0;
+    uint64_t bytes = (uint64_t)wb * (h & ~((8u << bh) - 1));
+    return bytes <= span ? bytes : 0;
+}

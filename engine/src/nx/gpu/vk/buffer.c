@@ -3440,7 +3440,7 @@ static void cap_note(u64 gva, u32 len) {
     (void)gpu_mem_written_ask(gen[1], 0, gva, len, &outside, &kinds);
     perf_caps_add(&g_perf_caps, frame, gva, len, kinds & (1u << PSK_GPU | 1u << PSK_PUBLISH));
 }
-static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off, int overwrite) {
+static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off, u32 skip_bytes) {
     GfxOut* o;
     unlocked_note(VKU_COPY_WRITABLE);
     out_wrote(); /* every way out that hands a buffer is a write (SNX_ARCEUS_PERF_INPLACE=3), the zero one too */
@@ -3495,8 +3495,11 @@ static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off, int
             gfx_out_release(o);
             return 0;
         }
-    } else if (!overwrite || pending == 2)
-        memcpy(o->ptr, o->org, len);
+    } else {
+        /* Composition needs the complete original, including bytes the blit will replace. */
+        u32 keep = pending == 2 ? 0 : (skip_bytes < len ? skip_bytes : len);
+        if (keep < len) memcpy((u8*)o->ptr + keep, o->org + keep, len - keep);
+    }
     wr_step(&wr_t, st, PWS_COPY);
     if (pending == 2 && (g_perf_inplace < 4 || out_any_meets(gva, len))) {
         if (g_perf_times) vk_perf_extra(PX_OVERLAY_ENTERED);
@@ -3540,7 +3543,10 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     return buf_copy_writable_body(gva, len, buf, off, 0);
 }
 int vk_buf_copy_writable_overwrite(u64 gva, u32 len, VkBuffer* buf, u64* off) {
-    return buf_copy_writable_body(gva, len, buf, off, 1);
+    return buf_copy_writable_body(gva, len, buf, off, len);
+}
+int vk_buf_copy_writable_skip(u64 gva, u32 len, u32 skip_bytes, VkBuffer* buf, u64* off) {
+    return buf_copy_writable_body(gva, len, buf, off, skip_bytes);
 }
 int vk_buf_copy_capture(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     vk_lock();

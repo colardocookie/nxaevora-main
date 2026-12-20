@@ -927,6 +927,34 @@ static u32 rt_pending_over(u64 gva, u64 size, Surf** local, u32 nlocal, Surf*** 
     *out = list;
     return n;
 }
+
+/* The last overlay wins only if no earlier target needs a writeback outside this range. */
+int vk_rt_blit_src(const GpuDmaSide* src, u64 span, VkBuffer scr, u64 at, u32 pitch) {
+    Surf *local[16], **list;
+    if (!src->addr || !span || !pend_hit_va(&g_rt_pages, src->addr, span)) return 0;
+    u32 count = rt_pending_over(src->addr, span, local, 16, &list);
+    Surf* s = count ? list[count - 1] : NULL;
+    int result = count ? -1 : 0;
+    for (u32 i = 0; i < count; i++) {
+        Surf* t = list[i];
+        if (t->gva < src->addr || rt_bytes(t) > span || t->gva - src->addr > span - rt_bytes(t)) goto done;
+    }
+    if (s && s->gva == src->addr && rt_bytes(s) == span && flush_bytes(s) && s->layers == 1 && !surf_volume(s) &&
+        s->f.bpp && (u64)s->w * s->f.bpp == src->wb && s->h == src->h && s->bl == src->bl &&
+        pitch >= src->wb && !(pitch % s->f.bpp) &&
+        (src->bl ? s->bh == src->bh && s->bd == src->bd && !src->z
+                 : src->pitch == src->wb && (u64)pitch * s->h <= span)) {
+        vk_render_end();
+        VkCommandBuffer cb = vk_cmd();
+        vk_all_barrier(cb);
+        flush_copy(cb, s, scr, at, pitch);
+        vk_all_barrier(cb);
+        result = 1;
+    }
+done:
+    if (list != local) free(list);
+    return result;
+}
 static void surf_flush(Surf* s, const u8* original);
 /* the targets over s's bytes whose images are older than s's and not written back yet go to guest memory first,
    oldest first, so s's bytes land over theirs as the console's GPU wrote them; newer ones stay pending, on top */

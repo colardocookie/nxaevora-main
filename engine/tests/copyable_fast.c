@@ -28,4 +28,13 @@ int main(void) {
     assert(!vk_blit_no_padding(64, 8, 0, 1, 0));
     assert(!vk_blit_no_padding(64, 8, 0, 0, 1));
     assert(!vk_blit_no_padding(64, 8, 32, 0, 0));
+    assert(vk_blit_full_gob_bytes(7680, 1080, 4, 0, 0, 7680 * 1152) == 7680 * 1024);
+    assert(vk_blit_full_gob_bytes(5120, 720, 4, 0, 0, 5120 * 768) == 5120 * 640);
+    assert(vk_blit_full_gob_bytes(4096, 1024, 4, 0, 0, 4194304) == 4194304);
+    assert(!vk_blit_full_gob_bytes(4096, 1024, 4, 0, 0, 4194303));
+    assert(!vk_blit_full_gob_bytes(63, 128, 4, 0, 0, 8192));
+    assert(!vk_blit_full_gob_bytes(64, 128, 4, 1, 0, 8192));
+    assert(!vk_blit_full_gob_bytes(64, 128, 4, 0, 1, 8192));
+    assert(!vk_blit_full_gob_bytes(64, 128, 29, 0, 0, UINT64_MAX));
+    assert(!vk_blit_full_gob_bytes(65536, 65544, 0, 0, 0, UINT32_MAX));
 }

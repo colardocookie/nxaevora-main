@@ -620,6 +620,8 @@ u32 vk_surf_gen(void);       /* a write generation no image has held yet */
    them out, the oldest image first so the newest is on top; a target reaching past the range is written back to guest
    memory instead (g_vk_rt_readbacks counts those). How many were recorded: the caller orders their writes (a barrier)
    before what reads buf */
+/* 1 copied to scratch, 0 no pending target, -1 requires the staged overlay. */
+int vk_rt_blit_src(const GpuDmaSide* src, u64 span, VkBuffer scr, u64 at, u32 pitch);
 int vk_rt_overlay(u64 gva, u64 size, VkBuffer buf, u64 at);
 extern u64 g_vk_rt_readbacks;
 u64 vk_surf_flush_size(const Surf* s);
@@ -855,6 +857,7 @@ int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off); /* no delayed 
 /* a copy of len bytes made now (data that changes within a frame), or of zeros when gva is 0 */
 int vk_buf_copy(u64 gva, u64 len, VkBuffer* buf, u64* off);
 int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off);
+int vk_buf_copy_writable_skip(u64 gva, u32 len, u32 skip_bytes, VkBuffer* buf, u64* off);
 int vk_buf_copy_writable_overwrite(u64 gva, u32 len, VkBuffer* buf, u64* off);
 /* SNX_ARCEUS_XFB_HOLD: a whole capture: its copy passes over held results of the same range and an older frame_id */
 int vk_buf_copy_capture(u64 gva, u32 len, VkBuffer* buf, u64* off);

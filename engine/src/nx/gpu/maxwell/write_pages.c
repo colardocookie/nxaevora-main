@@ -20,7 +20,8 @@ void write_pages_stamp(WritePages* t, u64 a, u64 size, u64 gen) {
         __atomic_store_n(&t->overflow, gen, __ATOMIC_RELEASE);
         return;
     }
-    for (p = a >> 12, e = (a + size - 1) >> 12; p <= e; p++) {
+    for (p = a >> 12, e = (a + size - 1) >> 12; p <= e;) {
+        u64 end = (p | (LEAF_PAGES - 1)) < e ? p | (LEAF_PAGES - 1) : e;
         WritePageLeaf** slot = &t->leaf[(p >> 12) & 0xFFFF];
         WritePageLeaf* l = p >> 28 ? NULL : __atomic_load_n(slot, __ATOMIC_ACQUIRE);
         if (!l && !(p >> 28) && (l = calloc(1, sizeof(WritePageLeaf)))) __atomic_store_n(slot, l, __ATOMIC_RELEASE);
@@ -28,9 +29,15 @@ void write_pages_stamp(WritePages* t, u64 a, u64 size, u64 gen) {
             __atomic_store_n(&t->overflow, gen, __ATOMIC_RELEASE);
             return;
         }
-        __atomic_store_n(&l->gen[p & (LEAF_PAGES - 1)], gen, __ATOMIC_RELAXED);
-        __atomic_store_n(&l->group_max[(p & (LEAF_PAGES - 1)) / GROUP_PAGES], gen, __ATOMIC_RELEASE);
+        for (u64 group = p; group <= end;) {
+            u64 last = (group | (GROUP_PAGES - 1)) < end ? group | (GROUP_PAGES - 1) : end;
+            for (u64 q = group; q <= last; q++)
+                __atomic_store_n(&l->gen[q & (LEAF_PAGES - 1)], gen, __ATOMIC_RELAXED);
+            __atomic_store_n(&l->group_max[(group & (LEAF_PAGES - 1)) / GROUP_PAGES], gen, __ATOMIC_RELEASE);
+            group = last + 1;
+        }
         __atomic_store_n(&l->max, gen, __ATOMIC_RELEASE);
+        p = end + 1;
     }
 }
 int write_pages_since(const WritePages* t, u64 since, u64 a, u64 size) {

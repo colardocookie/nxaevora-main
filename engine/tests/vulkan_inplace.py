@@ -552,6 +552,16 @@ static void test_overwrite(void) {
         for (int i = 0; i < 256; i++)
             assert(g_prep->org[i] == 0x61 && g_stage[i] == (compose ? 0x61 : 0xe5));
     }
+    for (int compose = 0; compose <= 1; compose++) {
+        reset(3);
+        memset(g_guest, 0x61, 256);
+        memset(g_stage, 0xe5, 256);
+        if (compose) result(0x10400, 0x400, 6)->alias = 1;
+        assert(vk_buf_copy_writable_skip(0x10000, 256, 192, &b, &off));
+        assert(g_prep && g_prep->composed == compose);
+        for (int i = 0; i < 256; i++)
+            assert(g_prep->org[i] == 0x61 && g_stage[i] == (compose || i >= 192 ? 0x61 : 0xe5));
+    }
     memset(g_guest, 0, 256);
     memset(g_stage, 0, 256);
     reset(3);
@@ -814,6 +824,7 @@ def main():
     for sig in ["void vk_buf_writable_abort(void) {", "void vk_buf_writable_commit(void) {", "static void src_walked(", "static void wr_step(", "static int out_any_meets(",
                 "static int gfx_gpu_src(u64 gva", "int vk_buf_guest_read_prep(", "int vk_buf_pending_hash(",
                 "static int buf_copy_writable_body(", "int vk_buf_copy_writable(u64 gva", "int vk_buf_copy_writable_overwrite(",
+                "int vk_buf_copy_writable_skip(",
                 "int vk_buf_copy_capture(u64 gva",
                 "static int draw_output_page(", "int vk_buf_draw_prepare(VkDrawStorage* draw) {"]:
         code += function(buffer, sig)
