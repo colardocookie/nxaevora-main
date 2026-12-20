@@ -132,7 +132,7 @@ static void write_timed(u64 gva, const void* src, u64 size) {
     const u64 t1 = plat_ns();
     gmem_write_raw(gva, src, size);
     const u64 t2 = plat_ns();
-    gpu_mem_written(gva, size);
+    gpu_mem_written_by(gva, size, GPU_WRITER_RELEASE);
     const u64 t3 = plat_ns();
     perf_wait_note(PW_HOOKS, NULL, t1 - t0);
     perf_wait_note(PW_COPY, NULL, t2 - t1);
@@ -155,7 +155,7 @@ static void perform(Release* r) {
     if (r->gva && g_perf_probes)
         write_timed(r->gva, r->data, r->len);
     else if (r->gva)
-        gmem_write(r->gva, r->data, r->len);
+        gmem_write_by(r->gva, r->data, r->len, GPU_WRITER_RELEASE);
     else
         syncpt_add_quiet(r->id, 1); /* under vk_lock: the events it reaches are signaled as it is let go */
     vk_result_end();

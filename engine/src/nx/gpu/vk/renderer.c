@@ -38,6 +38,7 @@
 #include "nx/memory/own.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/readwatch.h"
+#include "nx/gpu/vk/xfb_order.h"
 #include "nx/gpu/renderer.h"
 
 _Static_assert(MAP_SITE_N == PERF_MAP_SITE_N, "MapSite and PerfMapSite site counts differ");
@@ -921,6 +922,7 @@ static void vkr_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout
     }
     show(src, x1 - x0, y1 - y0, transform, 1);
     vk_pass_census_present(src);
+    xfb_order_present(g_vk_present);
     __atomic_store_n(&g_shown_ns, plat_ns(), __ATOMIC_RELAXED);
     vk_unlock();
 }

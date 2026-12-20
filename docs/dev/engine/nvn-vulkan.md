@@ -246,6 +246,48 @@ How to judge a run:
 2. Take `(blind + blind_rt) / asked` over the full run. This blind share is the part of the requested guards that was lost. At level 1, a ratio of 1 percent or more proves nothing about the absence of reads. At level 2, a run with `blind` and `blind_rt` at 0 has no lost guard, and then `r`, `w`, `os_r` and `os_w` at 0 show that nothing that the probe can see touched held bytes in that run.
 3. Zero reads is strong evidence, but not full proof, because a game read in a runtime bracket is not counted.
 
+### Order of the transform feedback draws
+
+This diagnostic checks which transform feedback draws could move to the front of the frame. It is off by default, and `SNX_ARCEUS_XFB_ORDER=1` enables it. It changes no draw, barrier or order.
+
+It records one full frame of every 120 presents. A recorded frame that has a draw with transform feedback logs an `xfb-order:` line with these fields:
+
+- `frame`: the present number of the recorded frame.
+- `skinned`: the draws with transform feedback in the frame.
+- `before_other`: the draws with transform feedback that come before any change of the render targets in the frame.
+- `runs`: the contiguous groups of draws with transform feedback.
+- `in_written`: the draws with transform feedback whose input was written earlier in the frame.
+- `in_captured`: the draws with transform feedback whose input was captured by an earlier draw with transform feedback.
+- `out_read`: the draws with transform feedback whose output was read earlier in the frame.
+- `out_written`: the draws with transform feedback whose output was written earlier in the frame.
+- `unknown`: the draws with transform feedback that have an input range that is not known.
+- `unknown_writes`: the GPU write events with an unknown range, which are counted and have no effect on `movable`.
+- `movable`: the draws with transform feedback that could move to the front of the frame. They do not count in `in_written`, `in_captured`, `out_read`, `out_written` or `unknown`.
+- `movable_front`: the draws with transform feedback that could move to the place directly before the first draw without transform feedback. Every movable draw counts. A draw with a conflict counts too when all its inputs are known and each conflicting event is already before that place.
+- `with_target`: the draws with transform feedback that have a render target or depth target.
+- `landed`: the landing events (`PSK_RESULT` and target flushes) in the frame.
+- `landed_bytes`: the total bytes of those landing events.
+- `foreign`: the write and draw hooks from threads other than the thread that owns the recorder.
+- `foreign_bytes`: the total bytes of those foreign events.
+- `incomplete`: `1` when the frame exceeded 131,072 events and stayed out of the averages, or `0` otherwise.
+- `lost`: the events that the recorder could not keep.
+- `analyze_us`: the time in microseconds that the analysis took on the thread that draws.
+- `in_src`: the counts of `in_written` draws by input source (`vertex`, `index`, `uniform`, `texture` and `storage`).
+- `by`: the counts of `in_written` draws by writer source (`copy`, `dispatch`, `inline`, `clear`, `release`, `draw` and `other`).
+- `frames`: the number of complete recorded frames in the running averages.
+- `avg`: the 11 running averages over `frames`, in order: `skinned`, `before_other`, `runs`, `in_written`, `in_captured`, `out_read`, `out_written`, `unknown`, `movable`, `movable_front` and `with_target`.
+
+Up to 8 draws with a conflict or an unknown input in a frame also log a detail `xfb-order:` line with `frame`, `draw` (draw index in the frame), `vs` (program hash), `reason` (`in_written`, `in_captured`, `out_read`, `out_written` or `unknown`), `gva` (guest address of the range), `len` (byte length of the range) and `earlier` (draw index of the earlier conflicting event, or `-1` when there is none).
+
+Limits:
+
+- What copies read and what dispatches read is not recorded.
+- The video planes written by `nvdec.c` and `vic.c` are not recorded.
+- A write from a thread other than the thread that draws is only counted (`foreign` and `foreign_bytes`) and not compared, so `movable` does not cover it.
+- A write with an unknown range is only counted (`unknown_writes`).
+- A frame with more than 131,072 events is `incomplete` and stays out of the averages.
+- The analysis runs on the thread that draws, so the frame after a recorded one can be late (`analyze_us`).
+
 ### Coverage, diagnostics and tests
 
 `tools/nvn_coverage.py` writes `docs/records/graphics/nvn-coverage.md`. It reads the `nvn:` and `nvn-used:` lines of a trace log, or the `sdk` module name table and `nvn-calls.md`, and the `native_procs` table. `--check` writes nothing and exits 1 when the file would change.
@@ -301,6 +343,7 @@ These switches are off unless set, except `SNX_ARCEUS_PIPE_PARTS`, which is on b
 | `SNX_ARCEUS_PERF_DRAW` | `1` adds a `perf-draw:` line to the same 600 present window as `SNX_ARCEUS_PERF_TIMES`. The switch has no effect without `SNX_ARCEUS_PERF_TIMES`. The line times six steps of one draw (`step_kept`, `step_frag`, `step_bufs`, `step_xfb`, `step_pipe` and `step_record`) and the whole draw (`step_draw`). It counts the packets and bytes of `rec_push` (`packets` and `packet_KB`), the hit and miss counts of the texture, view, sampler, prefetch and input caches (`tex`, `view`, `sampler`, `prefetch` and `input`), and the kept and drawn draws (`kept` and `drawn`). With the switch off, each new site tests one int. The value `2` keeps the `perf-draw:` line and adds two lines to the same window. The `perf-draw-sub:` line gives the 25 parts of one draw, between and inside the steps, in milliseconds per frame and microseconds per draw that entered the part. The `perf-write-sub:` line splits `write_changed`, which lands a shader result in guest memory, into `compare`, `rt`, `ptr`, `land` and `mark`. It gives these parts for the release thread (`release`) and for all other threads (`elsewhere`), with the count of results per frame, the results without a change (`same`) per frame and the size in `KB` per frame. The extra clock reads of the value `2` cost time in the code that they time, so a frame rate measured with it is lower. The value `3` keeps the lines of the value `2` and adds the `perf-write-touch:` line to the same window. Its landing touch reads one byte of each 64-byte line of three streams before the landing reads them: the result's own bytes (`res`), the bytes that the shader started from (`org`) and the current guest bytes (`cur`). The touch reads occur in the landing code, so the landing times of the value `3` include them. The line gives, for the results that land on the release thread (`release`) and for those that land on other threads (`elsewhere`), the touched results per frame, the touched results with no host pointer to their guest memory (`nodst`) per frame, and for each of the three streams, the time per frame in milliseconds and the time per touched result in microseconds. |
 | `SNX_ARCEUS_PERF_PIPES` | Off by default, and only `1` sets it. It logs `first-use: gfx` for each new graphics pipeline and `first-use: cs` for each new compute pipeline, with the time from the program's last `ProgramSetShaders` to its first draw or dispatch and the time to make the pipeline. The `gfx` line has `fast=` (1 when the entry had a fast link). With `has_pipe_parts`, each fast link logs `first-use: gfx-link` with the vertex input, fragment output and link times (0 for a library already there). The compute line also gives `from=worker` or `from=gpu` and the GPU thread's wait. A compute prepare job made on a pipeline worker logs `first-use: cs-job` with its ok flag and queue and make times. One line after 4096 lines says the limit is reached. |
 | `SNX_ARCEUS_XFB_LAND_TIMES` | Off by default, and only `1` sets it. It logs the `perf-xfb-land:` line every 600 presents with the steps of the longest held landing in the window, and it needs held results (on by default, off with `SNX_ARCEUS_XFB_HOLD=0`), even with `SNX_ARCEUS_PERF_TIMES` off. [Counters of held results](#counters-of-held-results) describes it. |
+| `SNX_ARCEUS_XFB_ORDER` | Off by default, and only `1` sets it. It records one full frame of every 120 presents and logs which transform feedback draws could move to the front of the frame, without changing any draw, barrier or order. [Order of the transform feedback draws](#order-of-the-transform-feedback-draws) describes it. |
 | `SNX_ARCEUS_PERF_READ` | Off by default; `1` and `2` set it. It logs the direct CPU reads of held transform feedback results with the `perf-read:`, `perf-read-site:` and `perf-read-blind:` lines, and it needs held results (on by default, off with `SNX_ARCEUS_XFB_HOLD=0`). [Read probe of held results](#read-probe-of-held-results) describes it. |
 | `SNX_ARCEUS_FRAME_LOG` | Logs the interval between the game's present posts, every 600 presents. |
 | `SNX_ARCEUS_LATENCY_PROBE` | Logs a scripted press from the HID update to the presented frames. |
