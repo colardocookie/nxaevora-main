@@ -588,6 +588,7 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
 VkImageView vk_rt_attachment(Surf* s, int srgb_write);
 void vk_rt_flush(u64 gva);
 void vk_gfx_image_mem_need(u64 gva, u64 size);
+int vk_gfx_image_has_unmapped(void); /* under vk_lock */
 int vk_gfx_image_pending(u64 gva, u64 size);
 void vk_gfx_image_land(void);
 /* at a release: the storage images' write-backs recorded, to land once their submit is done (vk_lock) */

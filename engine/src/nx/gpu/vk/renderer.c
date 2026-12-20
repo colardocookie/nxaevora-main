@@ -77,13 +77,12 @@ static void vkr_before_write(u64 gva, u64 size) {
     vk_rt_before_write(gva, size);
     vk_unlock();
 }
-/* pending compute and graphics results and queued releases all count their pages in g_pend_any (pending_pages.h);
-   storage images don't, so any of them pending answers yes */
+/* All mapped results share the page index. Only images with holes need the range walk on a miss. */
 static int vkr_mem_pending(u64 gva, u64 size) {
     int hit;
-    if (g_gfx_img_any) return 1;
     vk_lock();
-    hit = pend_hit(&g_pend_any, gva, size);
+    hit = pend_hit(&g_pend_any, gva, size) ||
+          (g_gfx_img_any && vk_gfx_image_has_unmapped() && vk_gfx_image_pending(gva, size));
     vk_unlock();
     return hit;
 }
