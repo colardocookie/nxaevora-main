@@ -320,6 +320,23 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 | `SNX_ARCEUS_XFB_HOLD` | 1 | A transform feedback result that provably fills its whole range stays in its Vulkan buffer on the GPU when its frame ends, instead of being copied to guest memory then. It stays until a newer result replaces it, its frame is recycled and lands it, or an access needs its bytes, as [Held transform feedback results](#held-transform-feedback-results) describes. Its limit is that a direct read of a held range by the guest CPU, with no access that the renderer sees first, can get old bytes. Its counts are in the `perf-xfb-hold:` line, which [Counters of held results](#counters-of-held-results) describes. Set `SNX_ARCEUS_XFB_HOLD=0` to turn it off. |
 | `SNX_ARCEUS_PERF_BARRIER_COALESCE` | 7 | Add 1 to combine repeated full barriers, 2 to skip texture data cache barriers and 4 to skip idle waits. Use 0 to keep all three. |
 | `SNX_ARCEUS_PERF_COMPUTE_SUBMIT` | 0 | Deferred dispatches share the next submission. Set 1 to submit each deferred dispatch immediately. |
+| `SNX_ARCEUS_PERF_DYN_UBO` | 3 | Level 1 binds cb6 with a dynamic offset. Level 2 adds cb5 and level 3 adds cb0. Set 0 for static uniform buffers. |
+| `SNX_ARCEUS_PERF_OWN_ARENA` | 1 | Share one device buffer among small, stable guest ranges. Set 0 for dedicated buffers. |
+
+The descriptor cache keeps the buffer, the aligned 4 GiB base and the range. Each bind supplies the low
+32 bits of the offset in set and binding order. A changed offset requires a new bind even when both draws
+reuse the same descriptor set. The compute and temporal passes follow the same layout. If the layout
+would exceed `maxDescriptorSetUniformBuffersDynamic`, the renderer logs a warning and uses static uniforms.
+
+With both defaults, vertex and compute share set 0 with dynamic bindings for cb0, cb5, cb6 and cb9.
+Compute supplies zero for the unused fourth offset. The fragment set uses cb0, cb5 and cb6.
+Tessellation and geometry use static uniforms. These seven bindings fit devices that allow eight.
+The renderer limits each uniform range to 64 KiB and the device limit, even when the guest declares a larger cb9.
+
+The first eligible range allocates a 64 MiB buffer. Slots are aligned for the device and grouped by size
+from 256 bytes through 64 KiB. Larger ranges and requests that cannot get a slot use dedicated buffers.
+The cache retires a slot until the graphics timeline reaches its last possible submission. Loading a save
+state resets the slots after the renderer goes idle and keeps the allocation for reuse.
 
 A full method barrier orders earlier writes before subsequent reads and writes. With bit 0 set, a second full
 barrier can reuse that dependency outside a rendering pass if the frame command buffer has recorded nothing
