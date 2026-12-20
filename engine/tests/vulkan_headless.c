@@ -984,7 +984,12 @@ static int check_guest_read_gpu(void) {
     u8* result = vk_readback_buffer(320, &back);
     CHECK(p && result);
     const u64 finishes = g_vk_finishes;
-    CHECK(!vk_buf_pending_hash(addr, 256, &stamp));
+    CHECK(vk_buf_pending_hash(addr, 256, &stamp));
+    CHECK(vk_sample_hash(addr, 256) == stamp);
+    GP(DMA_A + 0x2000)[255] ^= 1;
+    CHECK(vk_sample_hash(addr, 256) != stamp);
+    GP(DMA_A + 0x2000)[255] ^= 1;
+    CHECK(vk_sample_hash(addr, 256) == stamp);
     CHECK(vk_buf_pending_hash(addr + 80, 64, &stamp));
     CHECK(vk_sample_hash(addr + 80, 64) == stamp);
     vk_guest_read(addr + 80, 64, p, staged, soff);

@@ -183,7 +183,22 @@ static GfxOut* gfx_out_new(u32 pages, u32 len) { /* one allocation, as buffer.c'
 }
 static u8 g_guest[1 << 16], g_stage[1 << 16];
 static u32 g_map[256];
-static void read_untracked(u64 a, u8* dst, u64 n) { (void)a, memset(dst, 0, n); }
+static u64 compute_page, release_page, gap_bytes;
+static int cover_oom;
+static int vk_compute_pages_hit(u64 a, u64 n) { return a <= compute_page && compute_page < a + n; }
+static int vk_release_pages_hit(u64 a, u64 n) { return a <= release_page && release_page < a + n; }
+static u64 vk_hash(const void* p, u64 n) { return snx_fnv1a(SNX_FNV_BASIS, p, n); }
+static void read_untracked(u64 a, u8* dst, u64 n) {
+    assert((a & 65535) + n <= sizeof g_guest);
+    memcpy(dst, g_guest + (a & 65535), n);
+    gap_bytes += n;
+}
+static void out_spans(const GfxOut* o, u64 a, u64 n, const u64* map,
+                      void (*fn)(void*, u64, u64, u64), void* user) {
+    assert(map);
+    u64 lo = o->addr > a ? o->addr : a, hi = o->addr + o->size < a + n ? o->addr + o->size : a + n;
+    if (lo < hi) fn(user, lo - a, lo - o->addr, hi - lo);
+}
 static const u8* guest_bytes(u64 a, u64 n) { return (void)a, (void)n, g_guest; }
 static const u8* gmem_ptr_untracked(u64 a, u64 n) { return (void)a, (void)n, g_guest; }
 static void out_map(GfxOut* o, u64 a) { (void)o, (void)a; }
@@ -604,9 +619,20 @@ static void test_guest_read(void) {
     u64 h = 0, off, next;
     GfxOut* o = result(0x10040, 0x80, 5);
     o->seq = 2;
-    assert(!vk_buf_pending_hash(0x10000, 0x100, &h));
-    assert(!vk_buf_pending_hash(0x10040, 0x81, &h));
-    assert(!vk_buf_pending_hash(0x1003f, 0x81, &h));
+    assert(!vk_buf_pending_hash(0x10000, 0x40, &h));
+    gap_bytes = 0;
+    assert(vk_buf_pending_hash(0x10000, 0x100, &h) && gap_bytes == 128);
+    g_guest[0] ^= 1;
+    assert(vk_buf_pending_hash(0x10000, 0x100, &next) && next != h);
+    g_guest[0] ^= 1;
+    g_guest[255] ^= 1;
+    assert(vk_buf_pending_hash(0x10000, 0x100, &next) && next != h);
+    g_guest[255] ^= 1;
+    compute_page = release_page = 0x20000;
+    g_cs_any = g_gpu_releases = 1;
+    assert(vk_buf_pending_hash(0x10000, 0x100, &next) && next == h);
+    g_cs_any = g_gpu_releases = 0;
+    compute_page = release_page = 0x10040;
     assert(vk_buf_pending_hash(0x10040, 0x80, &h));
     assert(vk_buf_guest_read_prep(0x10050, 16, &b, &off) == 1 && b == 5 && off == 16);
     assert(vk_buf_guest_read_prep(0x10000, 0x100, &b, &off) == 2);
@@ -630,6 +656,30 @@ static void test_guest_read(void) {
     r->ok = 0;
     assert(!vk_buf_pending_hash(0x10000, 0x100, &h));
 }
+static void test_guest_gaps(void) {
+    reset(4);
+    u64 h, next;
+    /* Two separated results leave a gap larger than one hash chunk. */
+    result(0x10000, 64, 5)->seq = 1;
+    held_result(0x12000, 128, 6, 9, 2);
+    gap_bytes = 0;
+    assert(vk_buf_pending_hash(0x10000, 0x2080, &h) && gap_bytes == 0x2000 - 64);
+    g_guest[0x1fff] ^= 1;
+    assert(vk_buf_pending_hash(0x10000, 0x2080, &next) && next != h);
+    g_guest[0x1fff] ^= 1;
+    /* Adjacent on the left, overlapping on the right. No gap remains. */
+    result(0x10040, 0x2000, 7)->seq = 3;
+    gap_bytes = 0;
+    assert(vk_buf_pending_hash(0x10000, 0x2080, &next) && next != h && !gap_bytes);
+    reset(4);
+    for (unsigned i = 0; i < 33; i++) result(0x10000 + i * 8, 4, 5)->seq = i + 1;
+    cover_oom = 1;
+    h = 0;
+    assert(!vk_buf_pending_hash(0x10000, 264, &h) && !h);
+    cover_oom = 0;
+    gap_bytes = 0;
+    assert(vk_buf_pending_hash(0x10000, 264, &h) && gap_bytes == 132);
+}
 int main(void) {
     for (g_perf_hold_walk = 0; g_perf_hold_walk <= 7; g_perf_hold_walk++) {
         test_level4();
@@ -640,6 +690,7 @@ int main(void) {
         test_capture_held_skip();
         test_capture_held_compose();
         test_guest_read();
+        test_guest_gaps();
     }
     g_perf_hold_walk = 0;
     reset(0);
@@ -654,6 +705,10 @@ def main():
     code = HEAD + function(buffer, "static void gfx_out_release(")
     code += between(buffer, "/* SNX_ARCEUS_XFB_HOLD: a capture copy passes over", "/* SNX_ARCEUS_PERF_TIMES (PERF-11)")
     code += between(buffer, "static u64 g_out_write_work;", "void vk_buf_writable_commit(void) {")
+    code += "#define malloc(n) (cover_oom ? NULL : malloc(n))\n"
+    code += between(buffer, "typedef struct {\n    u64 a, b;\n} CoverRun;", "static int seq_desc_cmp(")
+    code += "#undef malloc\n"
+    code += between(buffer, "typedef struct {\n    Covered cov;", "int vk_buf_pending_hash(")
     for sig in ["void vk_buf_writable_abort(void) {", "void vk_buf_writable_commit(void) {", "static void src_walked(", "static void wr_step(", "static int out_any_meets(",
                 "static int gfx_gpu_src(u64 gva", "int vk_buf_guest_read_prep(", "int vk_buf_pending_hash(",
                 "static int buf_copy_writable_body(", "int vk_buf_copy_writable(u64 gva",

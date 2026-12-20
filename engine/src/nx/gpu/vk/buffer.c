@@ -4186,12 +4186,47 @@ int vk_buf_guest_overlay(u64 gva, u64 len, VkBuffer dst, u64 off) {
     return gfx_overlay(gva, len, dst, off, PK_COMPOSE);
 }
 
-/* A sequence stamp can stand in for a content hash only when one unchanged output covers
-   the entire range. Otherwise CPU edits outside the covered bytes could go unnoticed. */
+/* Collect the same destination spans as gfx_overlay, including aliases. */
+typedef struct {
+    Covered cov;
+    int failed;
+} HashCoverage;
+
+static void cover_noop(void* user, u64 a, u64 b) {
+    (void)user;
+    (void)a;
+    (void)b;
+}
+static void hash_span(void* user, u64 at, u64 from, u64 n) {
+    HashCoverage* c = user;
+    (void)from;
+    if (!c->failed && !cover_take(&c->cov, at, at + n, cover_noop, NULL)) c->failed = 1;
+}
+
+/* The GPU results describe only the covered bytes. Include every gap from guest RAM
+   without asking the renderer to land the pending results on those pages. */
+static u64 hash_gaps(u64 h, u64 gva, const Covered* cov) {
+    u8 chunk[4096];
+    u64 pos = 0;
+    for (u32 i = 0; i <= cov->n; i++) {
+        const u64 end = i < cov->n ? cov->v[i].a : cov->len;
+        while (pos < end) {
+            const u64 n = end - pos < sizeof chunk ? end - pos : sizeof chunk;
+            read_untracked(gva + pos, chunk, n);
+            h = vk_guest_read_gpu_hash_step(h, pos, n, vk_hash(chunk, n));
+            pos += n;
+        }
+        if (i < cov->n) pos = cov->v[i].b;
+    }
+    return h;
+}
+
 int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
     if ((!g_gfx_any && !g_held_count) || g_out_landing || !gva || !len) return 0;
     if (!pend_hit(&g_out_pages, gva, len) && !pend_hit(&g_held_pages, gva, len)) return 0;
-    if (g_cs_any || g_gfx_img_any || __atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || range_owned(gva, len))
+    if ((g_cs_any && vk_compute_pages_hit(gva, len)) || g_gfx_img_any ||
+        (__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) && vk_release_pages_hit(gva, len)) ||
+        range_owned(gva, len))
         return 0;
 
     RangePages q;
@@ -4205,21 +4240,28 @@ int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
     SrcMerge m;
     src_merge_init(&m, gva, len, &q, &held, 0);
     u64 h = vk_guest_read_gpu_hash_step(0x50454e4447465831ull, 0, gva, len);
-    int covered = 0;
+    HashCoverage c;
+    cover_init(&c.cov, len);
+    c.failed = 0;
     for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m)) {
         if (out_passed_over(o) || !out_meets(o, gva, len, &q, &rmap, local)) continue;
         if (!out_still_copyable(o, gva, len, &rmap, local)) {
-            covered = 0;
+            c.failed = 1;
             break;
         }
-        if (o->addr <= gva && o->addr + o->size >= gva + len) covered = 1;
+        if (!cover_full(&c.cov)) {
+            out_spans(o, gva, len, rmap, hash_span, &c);
+            if (c.failed) break;
+        }
         h = vk_guest_read_gpu_hash_step(h, o->seq, o->addr, o->size);
     }
     src_merge_end(&m);
     held_set_free(&held);
     if (rmap && rmap != local) free(rmap);
-    if (covered) *hash = h;
-    return covered;
+    const int ok = !c.failed && c.cov.n;
+    if (ok) *hash = cover_full(&c.cov) ? h : hash_gaps(h, gva, &c.cov);
+    cover_free(&c.cov);
+    return ok;
 }
 
 /* A range over bytes the GPU holds: copied into this frame's staging ring, the CPU's bytes by the CPU and the owned
