@@ -26,8 +26,12 @@ for name in ("BeginRendering", "ClearColorImage", "ClearDepthStencilImage",
     assert "rec_on(cb)" in function("record.c", "void rec_Cmd" + name + "("), name
 for file, first in (("cmd.c", "static void submit("), ("renderer.c", "static void vkr_reset("),
                     ("record.c", "void vk_rec_begin("), ("record.c", "int vk_rec_direct("),
-                    ("imgui.c", "void vk_imgui_draw(")):
+                    ("imgui.c", "void vk_imgui_draw("), ("imgui.c", "void vk_imgui_finish_legacy(")):
     assert "vk_barrier_mark_dirty();" in function(file, first), first
+
+merged = function("renderer.c", "static void present_merged(")
+assert merged.index("vk_rec_sync();") < merged.index("vk_barrier_mark_dirty();") < merged.index("vk_ui_barrier_direct(")
+assert merged.count("vk_rec_sync();") == 1
 
 head = r"""
 #include <assert.h>

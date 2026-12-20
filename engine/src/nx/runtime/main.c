@@ -18,6 +18,7 @@
 #include "nx/gpu/vk/blit2d_copy.h"
 #include "nx/gpu/vk/defer_clear.h"
 #include "nx/gpu/vk/depth_feedback.h"
+#include "nx/gpu/vk/present_fast.h"
 #include "nx/gpu/vk/frame_ring.h"
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/src_fast.h"
@@ -948,6 +949,9 @@ int snx_main(int argc, char** argv) {
         int depth_fb_bad;
         g_perf_depth_feedback = vk_depth_fb_parse(getenv("SNX_ARCEUS_PERF_DEPTH_FEEDBACK"), &depth_fb_bad);
         if (depth_fb_bad) WARN("SNX_ARCEUS_PERF_DEPTH_FEEDBACK expects 0 through 2, keeping off\n");
+        int present_bad;
+        g_perf_present_fast = vk_present_fast_parse(getenv("SNX_ARCEUS_PERF_PRESENT_FAST"), &present_bad);
+        if (present_bad) WARN("SNX_ARCEUS_PERF_PRESENT_FAST expects 0 through 2, keeping off\n");
         int frames_bad = 0;
         g_vk_frames = vk_frames_parse(getenv("SNX_ARCEUS_PERF_FRAMES"), &g_vk_recycle_prewait, &frames_bad);
         if (frames_bad) WARN("SNX_ARCEUS_PERF_FRAMES expects 0, 2 or 3, keeping 2\n");

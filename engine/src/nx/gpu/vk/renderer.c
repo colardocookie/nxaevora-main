@@ -21,6 +21,7 @@
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/stats.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
+#include "nx/gpu/vk/present_fast.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
@@ -565,6 +566,165 @@ void vk_ui_clear_part(int safe[4]) {
     safe[3] = (int)ch;
 }
 
+int g_perf_present_fast = 0;
+
+/* Use one recording stream for the entire pass. ImGui issues direct commands, so drain first only in that case. */
+static void present_merged(VkCommandBuffer cb, VkImage sc, VkImageView view, VkDescriptorSet set, Surf* src,
+                           const float uv[4], const int rect[4], int full_cover, int direct) {
+    const VkPipelineStageFlags2 color = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const VkAccessFlags2 write = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    VkRenderingAttachmentInfo at = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                    .imageView = view,
+                                    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    .loadOp = full_cover ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                    .clearValue.color = {{0, 0, 0, 1}}};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                          .renderArea = {{0, 0}, g_vk.sc_extent},
+                          .layerCount = 1,
+                          .colorAttachmentCount = 1,
+                          .pColorAttachments = &at};
+    vk_render_end();
+    if (direct) {
+        vk_rec_sync();
+        vk_barrier_mark_dirty();
+        vk_ui_barrier_direct(cb, sc, color, 0, VK_IMAGE_LAYOUT_UNDEFINED, color, write, at.imageLayout);
+        vkCmdBeginRendering(cb, &ri);
+        vk_postfx_present_record(cb, set, src->sw, src->sh, uv, rect, 1);
+        vk_imgui_record_inpass(cb);
+        vkCmdEndRendering(cb);
+        vk_render_forget_state();
+        vk_ui_barrier_direct(cb, sc, color, write, at.imageLayout, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0,
+                             VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    } else {
+        vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, color, 0, VK_IMAGE_LAYOUT_UNDEFINED, color, write, at.imageLayout);
+        rec_CmdBeginRendering(cb, &ri);
+        vk_postfx_present_record(cb, set, src->sw, src->sh, uv, rect, 0);
+        rec_CmdEndRendering(cb);
+        vk_render_forget_state();
+        vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, color, write, at.imageLayout, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+                   0, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
+}
+
+/* Return the stage of the first swapchain barrier for the acquire semaphore wait. */
+static VkPipelineStageFlags2 present_frame(VkCommandBuffer cb, VkImage sc, Surf* src, u32 fw, u32 fh,
+                                           u32 transform, int game, int srgb) {
+    int scaling = __atomic_load_n(&g_settings.scaling_filter, __ATOMIC_RELAXED);
+    int scaled = src && game && vk_postfx_scale_ready(g_vk.sc_format, scaling);
+    int aa = src && game ? __atomic_load_n(&g_settings.anti_aliasing, __ATOMIC_RELAXED) : 0;
+    if (src && game)
+        LOG_LIMIT(3, "vulkan: the frame shown is %ux%u (guest %ux%u), AA %d, scaling %d\n", src->sw, src->sh,
+                  src->w, src->h, aa, scaling);
+
+    /* Center the largest rectangle of the frame's aspect inside the part clear of system bars. */
+    int safe[4];
+    vk_ui_clear_part(safe);
+    u32 cw = (u32)safe[2], ch = (u32)safe[3], dw = 0, dh = 0;
+    if (src && fw && fh) {
+        dw = cw;
+        dh = (u32)((u64)cw * fh / fw);
+        if (dh > ch) {
+            dh = ch;
+            dw = (u32)((u64)ch * fw / fh);
+        }
+    }
+    i32 dx = safe[0] + (i32)((cw - dw) / 2), dy = safe[1] + (i32)((ch - dh) / 2);
+    int full = vk_present_full_cover(src != NULL, fw, fh, dx, dy, dw, dh, g_vk.sc_extent.width, g_vk.sc_extent.height);
+    u32 game_w = src && game ? g_last_w : fw, game_h = src && game ? g_last_h : fh;
+    u32 frame = game ? g_vk_present + 1 : g_vk_present;
+    VkUpscalerState upscaler = {0};
+    if (src) vk_temporal_upscaler_state(&upscaler);
+    imgui_frame_upscaler(upscaler.kind, upscaler.quality, upscaler.in_w, upscaler.in_h, upscaler.out_w, upscaler.out_h);
+
+    VkImageView sc_view = VK_NULL_HANDLE, from_view = VK_NULL_HANDLE;
+    int prepared = 0, drawn = 0, menu = 0;
+    int color_ok = src && !src->f.depth && !src->f.is_int && !src->member && src->layers == 1;
+    int match = srgb == g_vk.sc_srgb;
+    if (g_perf_present_fast >= 2 && dw && dh && !scaled && match && color_ok) {
+        sc_view = vk_ui_swapchain_view(sc);
+        if (sc_view && vk_postfx_present_ready(g_vk.sc_format)) {
+            vk_render_end(); /* uploads from prepare must also be outside the game's pass */
+            drawn = vk_imgui_prepare(cb, game_w, game_h, frame, &menu);
+            prepared = 1;
+        }
+    }
+    int candidate = vk_present_fast_use_merge(g_perf_present_fast, src != NULL, fw, fh, scaled, match, color_ok,
+                                               menu, sc_view != VK_NULL_HANDLE, prepared);
+    int sampling = scaled || candidate;
+    VkImage blit_from = src && game ? vk_postfx_apply(cb, src, aa, sampling, &from_view) : VK_NULL_HANDLE;
+    if (src && !blit_from) {
+        if (sampling) {
+            vk_surf_use(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            from_view = src->att;
+        } else
+            vk_surf_use(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
+                        VK_ACCESS_2_TRANSFER_READ_BIT);
+        blit_from = src->img;
+    }
+    VkDescriptorSet set = candidate && from_view ? vk_postfx_present_set(from_view) : VK_NULL_HANDLE;
+    int use_merge = set != VK_NULL_HANDLE;
+    if (candidate && !use_merge) {
+        /* The AA output has its own layout. Restore the actual blit source before touching the swapchain. */
+        if (blit_from == src->img)
+            vk_surf_use(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
+                        VK_ACCESS_2_TRANSFER_READ_BIT);
+        else
+            vk_barrier(cb, blit_from, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
+                       VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    }
+
+    int skip = vk_present_fast_skip_clear(g_perf_present_fast, full, scaled);
+    int kind = vk_present_wait_stage_kind(use_merge, skip);
+    VkPipelineStageFlags2 stage = kind == VK_PRESENT_WAIT_COLOR ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                                  : kind == VK_PRESENT_WAIT_BLIT ? VK_PIPELINE_STAGE_2_BLIT_BIT
+                                                                 : VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    if (!use_merge) {
+        vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, stage, 0, VK_IMAGE_LAYOUT_UNDEFINED,
+                   stage, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        if (!skip) {
+            VkClearColorValue black = {{0, 0, 0, 1}};
+            VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            rec_CmdClearColorImage(cb, sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+            vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, stage, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        }
+    }
+    if (src && fw && fh && (g_perf_present_fast == 0 || (dw && dh))) {
+        VkImageBlit blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .srcOffsets = {{(i32)g_last_x, (i32)g_last_y, 0},
+                                           {(i32)(g_last_x + g_last_w), (i32)(g_last_y + g_last_h), 1}},
+                            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .dstOffsets = {{dx, dy, 0}, {dx + (i32)dw, dy + (i32)dh, 1}}};
+        flip_src(&blit, transform);
+        if (blit_from == src->img) blit.srcSubresource.baseArrayLayer = src->base_layer;
+        if (scaled || use_merge) {
+            float uv[4] = {(float)blit.srcOffsets[0].x / (float)src->sw, (float)blit.srcOffsets[0].y / (float)src->sh,
+                           (float)blit.srcOffsets[1].x / (float)src->sw, (float)blit.srcOffsets[1].y / (float)src->sh};
+            int rect[4] = {dx, dy, (int)dw, (int)dh};
+            if (use_merge) {
+                present_merged(cb, sc, sc_view, set, src, uv, rect, full, drawn);
+                return stage;
+            }
+            vk_postfx_scale(cb, sc, vk_ui_swapchain_view(sc), from_view, src->sw, src->sh, srgb, uv, rect, scaling, 0.0f);
+        } else
+            rec_CmdBlitImage(cb, blit_from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    }
+    vk_ui_draw(cb, sc);
+    if (!prepared)
+        vk_imgui_draw(cb, sc, game_w, game_h, frame);
+    else if (drawn)
+        vk_imgui_finish_legacy(cb, sc, menu);
+    vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0,
+               VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    return stage;
+}
+
 /* The window's image: src's g_last_ rectangle (a frame of fw x fh, flipped by transform) letterboxed on black, or
    black alone, with the engine's ImGui windows (the on-screen controls, the menu) over it; then the frame's commands
    are submitted and the image presented. A game's frame (game) also moves the per-present bookkeeping, and without src
@@ -594,6 +754,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
     /* the picture the game made, whether or not the swapchain has an image for it */
     LatPicture* lat = g_latency_probe && src && game ? lat_picture(src, transform) : NULL;
     VkSemaphore wait = VK_NULL_HANDLE, signal = VK_NULL_HANDLE;
+    VkPipelineStageFlags2 wait_stage = VK_PIPELINE_STAGE_2_CLEAR_BIT;
     u32 idx = 0;
     int recreate = 0;
     if (shown && (src || !game) && (g_vk.swapchain || (!tried && vk_swapchain_create(srgb)))) {
@@ -620,85 +781,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
             if (lat) lat->p.shown = 1;
             wait = acq;
             signal = g_vk.sc_done[idx];
-            VkImage sc = g_vk.sc_images[idx];
-            /* the game's frame only: the menu's own frames are drawn as they are */
-            VkImage blit_from = VK_NULL_HANDLE;
-            VkImageView from_view = VK_NULL_HANDLE;
-            int scaling = __atomic_load_n(&g_settings.scaling_filter, __ATOMIC_RELAXED);
-            int scaled = src && game && vk_postfx_scale_ready(g_vk.sc_format, scaling); /* a pass, not the blit */
-            if (src && game)
-                LOG_LIMIT(3, "vulkan: the frame shown is %ux%u (guest %ux%u), AA %d, scaling %d\n", src->sw, src->sh,
-                          src->w, src->h, __atomic_load_n(&g_settings.anti_aliasing, __ATOMIC_RELAXED), scaling);
-            if (src && game)
-                blit_from = vk_postfx_apply(cb, src, __atomic_load_n(&g_settings.anti_aliasing, __ATOMIC_RELAXED),
-                                            scaled, &from_view);
-            if (src && !blit_from) {
-                if (scaled) {
-                    vk_surf_use(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-                    from_view = src->att;
-                } else
-                    vk_surf_use(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
-                                VK_ACCESS_2_TRANSFER_READ_BIT);
-                blit_from = src->img;
-            }
-            /* the submit waits for the acquire at the clear, the image's first use */
-            vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_CLEAR_BIT, 0, VK_IMAGE_LAYOUT_UNDEFINED,
-                       VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            VkClearColorValue black = {{0, 0, 0, 1}};
-            VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            rec_CmdClearColorImage(cb, sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
-            vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
-                       VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            /* letterbox: the largest rectangle of the frame's aspect that fits the window's part clear of the system's
-               bars, centered there; the clear part scales with the extent the surface may have clamped */
-            u32 cx, cy, cw, ch, dw, dh;
-            int safe[4];
-            vk_ui_clear_part(safe);
-            cx = (u32)safe[0];
-            cy = (u32)safe[1];
-            cw = (u32)safe[2];
-            ch = (u32)safe[3];
-            if (src && fw && fh) {
-                dw = cw;
-                dh = (u32)((u64)cw * fh / fw);
-                if (dh > ch) {
-                    dh = ch;
-                    dw = (u32)((u64)ch * fw / fh);
-                }
-                i32 dx = (i32)(cx + (cw - dw) / 2), dy = (i32)(cy + (ch - dh) / 2);
-                VkImageBlit blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                    .srcOffsets = {{(i32)g_last_x, (i32)g_last_y, 0},
-                                                   {(i32)(g_last_x + g_last_w), (i32)(g_last_y + g_last_h), 1}},
-                                    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                    .dstOffsets = {{dx, dy, 0}, {dx + (i32)dw, dy + (i32)dh, 1}}};
-                flip_src(&blit, transform); /* render targets stay in guest order */
-                if (blit_from == src->img) blit.srcSubresource.baseArrayLayer = src->base_layer;
-                if (scaled) {
-                    float uv[4] = {(float)blit.srcOffsets[0].x / (float)src->sw, (float)blit.srcOffsets[0].y / (float)src->sh,
-                                   (float)blit.srcOffsets[1].x / (float)src->sw, (float)blit.srcOffsets[1].y / (float)src->sh};
-                    int rect[4] = {dx, dy, (int)dw, (int)dh};
-                    vk_postfx_scale(cb, sc, vk_ui_swapchain_view(sc), from_view, src->sw, src->sh, srgb, uv, rect,
-                                    scaling, 0.0f);
-                } else
-                    rec_CmdBlitImage(cb, blit_from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc,
-                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-            }
-            vk_ui_draw(cb, sc); /* the alpha made 1, unless the swapchain's composite alpha is opaque: no pass */
-            {
-                /* what the upscaler did for this frame (ImguiFrame), from the state of its last evaluation */
-                VkUpscalerState upscaler = {0};
-                if (src) vk_temporal_upscaler_state(&upscaler);
-                imgui_frame_upscaler(upscaler.kind, upscaler.quality, upscaler.in_w, upscaler.in_h, upscaler.out_w,
-                                     upscaler.out_h);
-            }
-            vk_imgui_draw(cb, sc, src && game ? g_last_w : fw, src && game ? g_last_h : fh,
-                          game ? g_vk_present + 1 : g_vk_present); /* the scaled size, and the frame the label reports */
-            vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0,
-                       VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+            wait_stage = present_frame(cb, g_vk.sc_images[idx], src, fw, fh, transform, game, srgb);
         } else
             VK_OK(r);
     }
@@ -857,7 +940,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
     }
     /* Offscreen frames still submit and advance the frame ring. g_last remains available for readback. */
     perf_submit_why(SW_PRESENT);
-    vk_submit(wait, VK_PIPELINE_STAGE_2_CLEAR_BIT, signal);
+    vk_submit(wait, wait_stage, signal);
     if (game) vk_renderdoc_present(g_vk_present);
     vk_frame_next(); /* every show used this frame's slot and acquire semaphore, the menu's own too */
     if (signal) {

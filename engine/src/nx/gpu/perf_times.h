@@ -857,6 +857,7 @@ static inline int perf_level(const char* v, int lo, int top) {
 extern int g_perf_barrier_coalesce;
 extern int g_perf_blit2d_copy;
 extern int g_perf_depth_feedback;
+extern int g_perf_present_fast;
 extern int g_perf_defer_clear;
 /* Deferred compute results share the next submission unless SNX_ARCEUS_PERF_COMPUTE_SUBMIT=1. */
 extern int g_perf_compute_submit;

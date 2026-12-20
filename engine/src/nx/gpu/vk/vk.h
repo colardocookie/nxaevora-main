@@ -1205,6 +1205,10 @@ VkImage vk_postfx_apply(VkCommandBuffer cb, Surf* src, int mode, int for_samplin
    uv (corners u0, v0, u1, v1: swapped for a flip) of the image `from` (in SHADER_READ_ONLY_OPTIMAL) over the pixel
    rectangle dst (x, y, width, height) */
 enum { VK_SCALE_BILINEAR = 0, VK_SCALE_BICUBIC = 1 };
+int vk_postfx_present_ready(VkFormat sc_format);
+VkDescriptorSet vk_postfx_present_set(VkImageView from);
+void vk_postfx_present_record(VkCommandBuffer cb, VkDescriptorSet set, u32 sw, u32 sh, const float uv[4],
+                              const int dst[4], int direct);
 int vk_postfx_scale_ready(VkFormat sc_format, int mode);
 void vk_postfx_scale(VkCommandBuffer cb, VkImage sc, VkImageView sc_view, VkImageView from, u32 sw, u32 sh, int srgb,
                      const float uv[4], const int dst[4], int mode, float sharpness);
@@ -1212,6 +1216,12 @@ void vk_ui_swapchain_gone(void); /* its images' views go before the swapchain do
 VkImageView vk_ui_swapchain_view(VkImage sc); /* the view of a swapchain image that ui.c made (gpu/vk/imgui.c draws on it) */
 /* gpu/vk/imgui.c: Dear ImGui's windows over the image, under vk_lock; its backend ends with the swapchain. frame is the
    presented frame the label reports (g_vk_present + 1 for the game's, g_vk_present for vkr_refresh) */
+void vk_ui_barrier_direct(VkCommandBuffer cb, VkImage img, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+                          VkImageLayout from, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access,
+                          VkImageLayout to);
+int vk_imgui_prepare(VkCommandBuffer cb, u32 game_w, u32 game_h, u32 frame_no, int* menu_active);
+void vk_imgui_record_inpass(VkCommandBuffer cb);
+void vk_imgui_finish_legacy(VkCommandBuffer cb, VkImage sc, int menu_active);
 void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h, u32 frame);
 void vk_imgui_swapchain_gone(void);
 void vk_render_clear(GpuChannel* ch, u32 v);

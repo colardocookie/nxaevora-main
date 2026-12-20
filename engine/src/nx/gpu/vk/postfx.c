@@ -62,7 +62,7 @@ typedef struct {
 static VkDescriptorSetLayout g_dsl, g_smaa_dsl;
 static VkPipelineLayout g_aa_layout, g_scale_layout, g_smaa_layout;
 static VkSampler g_sampler, g_point;
-static PipeCache g_aa_pipes, g_bicubic_pipes, g_edges_pipes, g_weights_pipes, g_blend_pipes;
+static PipeCache g_present_pipes, g_aa_pipes, g_bicubic_pipes, g_edges_pipes, g_weights_pipes, g_blend_pipes;
 static Target g_out, g_edges, g_weights, g_area, g_search;
 static int g_tables_failed; /* the lookup tables could not be made: SMAA stays off */
 
@@ -471,6 +471,43 @@ VkImage vk_postfx_apply(VkCommandBuffer cb, Surf* src, int mode, int for_samplin
     if ((mode != VK_AA_FXAA && mode != VK_AA_SMAA) || !src || src->layers != 1 || src->f.depth || !layouts_make())
         return VK_NULL_HANDLE;
     return mode == VK_AA_SMAA ? smaa_apply(cb, src, for_sampling, view) : fxaa_apply(cb, src, for_sampling, view);
+}
+
+static VkPipeline present_pipe(VkFormat format) {
+    return pipeline_for(&g_present_pipes, format, present_blit_fs_spv, present_blit_fs_spv_size,
+                        g_scale_layout, "present");
+}
+
+int vk_postfx_present_ready(VkFormat sc_format) {
+    return layouts_make() && g_sampler && present_pipe(sc_format);
+}
+
+VkDescriptorSet vk_postfx_present_set(VkImageView from) { return sampled_set(from); }
+
+/* The caller checked the cached pipeline and allocated the set before transitioning the swapchain image. */
+void vk_postfx_present_record(VkCommandBuffer cb, VkDescriptorSet set, u32 sw, u32 sh, const float uv[4],
+                              const int dst[4], int direct) {
+    VkPipeline pipe = present_pipe(g_vk.sc_format);
+    VkViewport vp = {(float)dst[0], (float)dst[1], (float)dst[2], (float)dst[3], 0.0f, 1.0f};
+    VkRect2D scissor = {{dst[0], dst[1]}, {(u32)dst[2], (u32)dst[3]}};
+    ScaleConstants pc = {.dst = {vp.x, vp.y, vp.width, vp.height},
+                         .uv = {uv[0], uv[1], uv[2], uv[3]},
+                         .size = {(float)sw, (float)sh}};
+    if (direct) {
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdSetViewport(cb, 0, 1, &vp);
+        vkCmdSetScissor(cb, 0, 1, &scissor);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_scale_layout, 0, 1, &set, 0, NULL);
+        vkCmdPushConstants(cb, g_scale_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+        vkCmdDraw(cb, 3, 1, 0, 0);
+    } else {
+        rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        rec_CmdSetViewport(cb, 0, 1, &vp);
+        rec_CmdSetScissor(cb, 0, 1, &scissor);
+        rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_scale_layout, 0, 1, &set, 0, NULL);
+        rec_CmdPushConstants(cb, g_scale_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+        rec_CmdDraw(cb, 3, 1, 0, 0);
+    }
 }
 
 int vk_postfx_scale_ready(VkFormat sc_format, int mode) {
