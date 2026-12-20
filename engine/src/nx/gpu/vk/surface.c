@@ -16,6 +16,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/rt_sample_hash.h"
 #include "nx/gpu/vk/zt_parts.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/pending_pages.h"
@@ -1373,11 +1374,10 @@ static int drawn_lower(u64 a) {
 static PendPages g_drawn_pages;
 /* Read backing memory directly: asking gmem_read to land pending output here could submit a draw mid-setup. A run of
    pages contiguous in host memory is hashed at once, eight bytes at a time (vk_hash) */
-static u64 rt_mem_hash(const Surf* s) {
-    u64 h = 1469598103934665603ull;
-    u64 size = rt_bytes(s);
+int g_perf_rt_sample_hash;
+static u64 rt_hash_range(u64 h, u64 gva, u64 size) {
     for (u64 o = 0; o < size;) {
-        u64 a = s->gva + o, cpu = gmmu_translate(a), n = 0x1000 - (a & 0xFFF);
+        u64 a = gva + o, cpu = gmmu_translate(a), n = 0x1000 - (a & 0xFFF);
         if (n > size - o) n = size - o;
         while (cpu && o + n < size && gmmu_translate(a + n) == cpu + n) /* the next page follows in host memory */
             n += size - o - n < 0x1000 ? size - o - n : 0x1000;
@@ -1393,6 +1393,21 @@ static u64 rt_mem_hash(const Surf* s) {
         o += n;
     }
     return h;
+}
+/* Sample both ends and 62 interior locations. A write between samples can
+   go unnoticed, so keep this restricted to the explicit opt-in. */
+static u64 rt_sample_hash(const Surf* s, u64 size) {
+    u64 h = 1469598103934665603ull;
+    for (u64 i = 0; i < 64; i++) {
+        u64 offset = (size - 32) * i / 63;
+        h = rt_hash_range(h, s->gva + offset, 32);
+    }
+    return h;
+}
+static u64 rt_mem_hash(const Surf* s) {
+    u64 size = rt_bytes(s);
+    if (vk_rt_sample_hash_use(g_perf_rt_sample_hash, size)) return rt_sample_hash(s, size);
+    return rt_hash_range(1469598103934665603ull, s->gva, size);
 }
 /* Pitch-linear color targets drawn since the last release. A target's pixels reach guest memory only when something
    asks for them, and the CPU can't ask. Reading back on the CPU what the GPU drew is what pitch-linear targets are
@@ -1456,7 +1471,7 @@ void vk_rt_drawn(Surf* s) {
        Keep that first baseline until the next present instead of scanning the whole target on every draw. */
     if (!s->draw_wseen || s->drawn_at != g_vk_present) {
         u64 size = rt_bytes(s);
-        /* without write tracking, a hash of the whole target: only for one a texture takes pixels from (feeds_tex),
+        /* without write tracking, a hash of the target: only for one a texture takes pixels from (feeds_tex),
            where it is the one answer vk_rt_drawn_fresh has. Hashing every target on its first draw of each present
            took most of the GPU thread (FreeBSD, Linux before 6.7) */
         /* Dirty metadata needs the mapping's address, without acquiring pixels

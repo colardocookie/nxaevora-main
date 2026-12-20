@@ -858,6 +858,7 @@ extern int g_perf_uma_own;
 extern int g_perf_blit_async;
 extern int g_perf_guest_read_gpu;
 extern int g_perf_copyable_fast;
+extern int g_perf_rt_sample_hash;
 extern int g_perf_barrier_coalesce;
 /* Deferred compute results share the next submission unless SNX_ARCEUS_PERF_COMPUTE_SUBMIT=1. */
 extern int g_perf_compute_submit;

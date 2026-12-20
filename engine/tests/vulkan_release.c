@@ -67,7 +67,9 @@ static int writeback_direct;
 void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }
 u64 plat_ns(void) { return 0; } /* release.c times its holds only with SNX_ARCEUS_PERF_TIMES */
+void plat_thread_cpu(u64* kernel_ns, u64* user_ns) { *kernel_ns = *user_ns = 0; }
 void pc_init(PCond* c) { (void)c; }
+static unsigned translations;
 void pc_broadcast(PCond* c) {
     (void)c;
     broadcasts++;
@@ -103,6 +105,7 @@ void vk_unlock(void) {
 static u64 walk_map[WALK_PAGES];
 static int walk_on;
 u64 gmmu_translate(u64 address) {
+    translations++;
     if (walk_on) {
         u64 p = (address >> 12) - 0x100;
         return address >= 0x100000 && p < WALK_PAGES && walk_map[p] ? (walk_map[p] << 12) + (address & 4095) : 0;
@@ -414,6 +417,7 @@ static void check_release_walks(void) {
     walk_on = 1;
     for (int trial = 0; trial < 4000; trial++) {
         for (int p = 0; p < WALK_PAGES; p++) walk_map[p] = walk_rand(&seed) % 4 ? 1 + walk_rand(&seed) % 7 : 0;
+        g_ractive_payloads = 0;
         u32 n = walk_rand(&seed) % 40;
         g_rtail = g_rhead = walk_rand(&seed) % (3 * RQ_N); /* a queue that wraps */
         u64 gate = 0, cgate = 0;
@@ -427,6 +431,7 @@ static void check_release_walks(void) {
             r->id = walk_rand(&seed) % 4;
             r->samples = walk_rand(&seed) % 5 == 0;
             if (walk_rand(&seed) % 6) { /* a payload, some across a page end, else a syncpoint increment */
+                g_ractive_payloads++;
                 r->len = 4 * (1 + walk_rand(&seed) % 4);
                 r->gva = 0x100000 + (walk_rand(&seed) % (WALK_PAGES * 4096 - 16));
             }
@@ -474,8 +479,53 @@ static void check_release_walks(void) {
     /* the cases the walk had to get right, each met many times */
     assert(many_one > 1000 && one_many > 1000 && latest_not_first > 300 && overflowed > 100 && matched > 3000);
     walk_on = 0;
+    g_ractive_payloads = 0;
     g_rtail = tail0;
     g_rhead = head0;
+}
+
+static void check_release_cache(void) {
+    const u32 value = 0x1234;
+    u64 gate, cgate;
+    QueryRuns q;
+    mapping = 4096;
+    assert(!g_ractive_payloads && g_rhead == g_rtail);
+    vk_release_write(0x10101, &value, 3); /* unaligned, still a single translation */
+    vk_release_write(0x10200, &value, 4);
+    assert(g_ractive_payloads == 2 && g_rodd == 1);
+    const u64 held = g_rheld;
+    const unsigned wakes = broadcasts;
+    vk_release_need(0x10300, 4);
+    assert(g_rheld == held && broadcasts == wakes);
+    translations = 0;
+    for (int i = 0; i < 100; i++)
+        assert(!release_find_runs(0x10300, 4, 0, 0, &gate, &cgate));
+    assert(translations == 100); /* only the query itself */
+    assert(release_find_runs(0x20103, 1, 0, 0, &gate, &cgate));
+    assert(!release_find_runs(0x20104, 1, 0, 0, &gate, &cgate));
+    vk_release_need(0x20101, 1);
+    assert(broadcasts > wakes && !g_ractive_payloads && !g_rodd);
+
+    /* Cached misses still match their own virtual range. A report spanning
+       two pages needs both translations, even if only the second aliases. */
+    Release r = {.gva = 0x40000, .len = 4};
+    rix_track(&r, 0, 1);
+    query_runs(0x20000, 4, &q);
+    translations = 0;
+    assert(!release_overlaps_runs(&r, &q) && !release_overlaps(&r, 0x20000, 4) && !translations);
+    assert(release_overlaps(&r, 0x40001, 1));
+    rix_track(&r, 0, -1);
+    r = (Release){.gva = 0xffff, .len = 4};
+    rix_track(&r, 0, 1);
+    assert(!r.cpu_valid && release_overlaps_runs(&r, &q) && release_overlaps(&r, 0x20000, 1));
+    rix_track(&r, 0, -1);
+
+    vk_release_incr(15);
+    translations = 0;
+    assert(!release_find_runs(0x10000, 4, 0, 0, &gate, &cgate) && !translations);
+    assert(release_find_runs(0, 0, 15, 0, &gate, &cgate));
+    vk_release_retire(15);
+    assert(!g_ractive_payloads && g_rhead == g_rtail);
 }
 
 int main(void) {
@@ -674,5 +724,7 @@ int main(void) {
     g_own_any = 0;
     assert(g_perf_probes ? g_perf_vkx.holds > holds && g_perf_vkx.holds_owned == g_perf_vkx.holds - holds
                          : !g_perf_vkx.holds && !g_perf_vkx.holds_owned);
+    check_release_cache();
+    assert(!g_ractive_payloads);
     return 0;
 }

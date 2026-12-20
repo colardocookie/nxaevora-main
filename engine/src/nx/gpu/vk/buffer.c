@@ -2413,7 +2413,8 @@ static int copyable_contiguous(GfxOut* o, u64 gva, u64 len) {
         return -1;
     const u32 present = g_vk_present, epoch = vk_ww_epoch(), wseen = vk_ww_now();
     const u64 gw = gpu_mem_generation();
-    if (o->copyable_valid && o->copyable_present == present && o->copyable_epoch == epoch &&
+    if (o->copyable_valid && o->copyable_present == present &&
+        (o->frame_id == vk_frame_id() || o->copyable_epoch == epoch) &&
         o->copyable_gw == gw && o->copyable_wseen == wseen)
         return 1;
     o->copyable_valid = 0;

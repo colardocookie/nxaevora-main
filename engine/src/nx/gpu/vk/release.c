@@ -45,7 +45,8 @@ typedef struct {
     /* a samples report's render enable predicate (query.c): 0 none made, slot + 1 while it holds one, or what the count
        is known to be without the GPU, PRED_ZERO or PRED_NONZERO, or PRED_NONE when no predicate can be had */
     int pred;
-    u64 cpu; /* the guest address of its payload, translated when it was queued, 0 when it isn't in the word index */
+    u8 cpu_valid; /* a single GPU page, including a cached translation miss */
+    u64 cpu;      /* its backing address at enqueue, zero if unmapped */
 } Release;
 enum { PRED_NONE = -3, PRED_ZERO = -2, PRED_NONZERO = -1 };
 #define RQ_N   1024 /* queued releases at most: a full queue performs its oldest at once */
@@ -54,6 +55,7 @@ enum { PRED_NONE = -3, PRED_ZERO = -2, PRED_NONZERO = -1 };
 static Release g_rq[RQ_N];
 static u64 g_rhead, g_rtail; /* releases queued, performed */
 static u64 g_rheld;          /* the first release the stream still holds: those from it on aren't performed yet */
+static u32 g_ractive_payloads; /* excludes superseded slots and syncpoint increments, under g_rlock */
 static u32 g_rincr[SYNC_N];  /* increments queued per syncpoint */
 static PMutex g_rlock = PMUTEX_INIT;
 static PCond g_rcv;
@@ -109,10 +111,11 @@ static void rix_remove(u64 word) {
 /* a payload release is queued as seq or performed (delta -1) */
 static void rix_track(Release* r, u64 seq, int delta) {
     if (delta > 0) {
-        u64 c = gmmu_translate(r->gva);
-        r->cpu = c && !(c & 3) && !(r->len & 3) && (c & 4095) + r->len <= 4096 ? c : 0;
+        r->cpu_valid = (r->gva & 4095) + r->len <= 4096;
+        r->cpu = r->cpu_valid ? gmmu_translate(r->gva) : 0;
     }
-    if (!r->cpu) {
+    g_ractive_payloads += delta;
+    if (!r->cpu || (r->cpu & 3) || (r->len & 3) || (r->cpu & 4095) + r->len > 4096) {
         g_rodd += delta;
         return;
     }
@@ -403,8 +406,9 @@ void vk_release_incr(u32 id) {
 static int release_overlaps(const Release* r, u64 gva, u64 len) {
     if (!r->gva || !r->len || !len) return 0;
     if (gva >= r->gva ? gva - r->gva < r->len : r->gva - gva < len) return 1;
+    if (r->cpu_valid && !r->cpu) return 0;
     for (u32 at = 0; at < r->len;) {
-        u64 a = r->gva + at, cpu = gmmu_translate(a);
+        u64 a = r->gva + at, cpu = r->cpu_valid ? r->cpu : gmmu_translate(a);
         u32 n = 4096 - (u32)(a & 4095);
         if (n > r->len - at) n = r->len - at;
         for (u64 off = 0; cpu && off < len;) {
@@ -468,8 +472,9 @@ static int release_overlaps_runs(const Release* r, const QueryRuns* q) {
     if (q->all) return release_overlaps(r, gva, len);
     if (!r->gva || !r->len || !len) return 0;
     if (gva >= r->gva ? gva - r->gva < r->len : r->gva - gva < len) return 1;
+    if (r->cpu_valid && !r->cpu) return 0;
     for (u32 at = 0; at < r->len;) {
-        u64 a = r->gva + at, cpu = gmmu_translate(a);
+        u64 a = r->gva + at, cpu = r->cpu_valid ? r->cpu : gmmu_translate(a);
         u32 n = 4096 - (u32)(a & 4095);
         if (n > r->len - at) n = r->len - at;
         for (u32 k = 0; cpu && k < q->n; k++) {
@@ -496,7 +501,10 @@ static int release_find(u64 gva, u64 len, u32 id, int all, u64* gate, u64* cgate
 }
 static int release_find_runs(u64 gva, u64 len, u32 id, int all, u64* gate, u64* cgate) {
     QueryRuns q;
-    if (len && !all) query_runs(gva, len, &q);
+    if (len && !all) {
+        if (!g_ractive_payloads) return 0;
+        query_runs(gva, len, &q);
+    }
     for (u64 i = g_rhead; i-- > g_rtail;) {
         const Release* r = &g_rq[i % RQ_N];
         if (all || (len ? release_overlaps_runs(r, &q) : !r->gva && r->id == id)) {
@@ -518,10 +526,13 @@ static void release_match(u64 gva, u64 len, u32 id, int all) {
         return;
     }
     pm_lock(&g_rlock);
-    g_rheld = g_rhead; /* needed now: the stream holds them no longer */
-    if (g_rthread) pc_broadcast(&g_rcv);
     found = perf_storage_walk() ? release_find_runs(gva, len, id, all, &gate, &cgate)
                                 : release_find(gva, len, id, all, &gate, &cgate);
+    /* An unrelated read on a report's page must not release the stream's hold. */
+    if (found || all) {
+        g_rheld = g_rhead;
+        if (g_rthread) pc_broadcast(&g_rcv);
+    }
     pm_unlock(&g_rlock);
     if (found) {
         submit_through(gate);

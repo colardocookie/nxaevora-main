@@ -21,6 +21,7 @@
 #include "nx/gpu/vk/blit_async.h"
 #include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/copyable_fast.h"
+#include "nx/gpu/vk/rt_sample_hash.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/maxwell/const_fast.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
@@ -965,6 +966,9 @@ int snx_main(int argc, char** argv) {
         int copyable_bad;
         g_perf_copyable_fast = vk_copyable_fast_parse(getenv("SNX_ARCEUS_PERF_COPYABLE_FAST"), &copyable_bad);
         if (copyable_bad) WARN("SNX_ARCEUS_PERF_COPYABLE_FAST expects 0 through 3, keeping off\n");
+        int rt_sample_bad;
+        g_perf_rt_sample_hash = vk_rt_sample_hash_parse(getenv("SNX_ARCEUS_PERF_RT_SAMPLE_HASH"), &rt_sample_bad);
+        if (rt_sample_bad) WARN("SNX_ARCEUS_PERF_RT_SAMPLE_HASH expects 0 or 1, keeping off\n");
         int barrier_bad;
         g_perf_barrier_coalesce = vk_barrier_coalesce_parse(getenv("SNX_ARCEUS_PERF_BARRIER_COALESCE"), &barrier_bad);
         if (barrier_bad) WARN("SNX_ARCEUS_PERF_BARRIER_COALESCE expects 0 through 7, keeping all barriers\n");

@@ -988,7 +988,7 @@ endforeach()
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME perf_draw_fast COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/perf_draw_fast.py"
              "${CMAKE_C_COMPILER}")
-    foreach(t barrier_record compute_submit dyn_ubo_bind own_arena_cache copyable_cache image_pages)
+    foreach(t barrier_record compute_submit dyn_ubo_bind own_arena_cache copyable_cache image_pages rt_sample_hash)
         add_test(NAME ${t} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/${t}.py"
                  "${CMAKE_C_COMPILER}")
     endforeach()

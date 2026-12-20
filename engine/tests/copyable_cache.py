@@ -101,7 +101,10 @@ int main(void) {
     assert(check(&o, 1, 16) && checks == 1 && o.copyable_valid && !comparisons);
     assert(check(&o, 0, 8192) && checks == 1 && maps == 1);
     watched = 1;
-    test_epoch++; assert(check(&o, 0, 8192) && comparisons == 1);
+    test_epoch++; assert(check(&o, 0, 8192) && !comparisons && checks == 1);
+    frame = 2;
+    assert(check(&o, 0, 8192) && comparisons == 1);
+    frame = 1;
     gpu += 1ull << 32; assert(check(&o, 0, 8192) && comparisons == 2);
     g_vk_present++; assert(check(&o, 0, 8192) && comparisons == 3);
     stamp++; assert(check(&o, 0, 8192) && comparisons == 4);
