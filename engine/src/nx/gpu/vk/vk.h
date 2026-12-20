@@ -545,7 +545,7 @@ typedef struct Surf {
     /* depth targets: undefined but for draws and clears predicated on the GPU, which may not have run, so they count
        as no draw (render.c zt_written) */
     int pred_undefined;
-    u8 pending_clear; /* 1 color, 2 depth and any stencil */
+    u8 pending_clear; /* bitmask: VK_PC_COLOR (1), VK_PC_DEPTH (2), VK_PC_STENCIL (4) */
     VkClearValue pending_clear_val;
 } Surf;
 /* A first clear can define the pixels before the image's first layout transition. */
@@ -927,6 +927,8 @@ void vk_release_incr(u32 id);
    segments [first, end), once the GPU has done the submit being recorded */
 void vk_release_samples(u64 gva, u32 len, u32 counter, u64 first, u64 end, u64 ticks);
 void vk_release_queued(u64* n, u64* gate, u64* cgate); /* the queue's length and its oldest's gates (any thread) */
+void vk_defer_clear_line(u32 frames);
+void vk_defer_clear_flush(void);
 void vk_release_submit(void); /* the GPFIFO submission ended or waits: a release gated on the recording submits */
 void vk_release_need(u64 gva, u64 len);
 int vk_release_read(u64 gva, void* dst, u64 len);

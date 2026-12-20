@@ -17,6 +17,7 @@
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/blit2d_copy.h"
+#include "nx/gpu/vk/defer_clear.h"
 #include "nx/gpu/vk/zt_parts.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/pending_pages.h"
@@ -154,12 +155,19 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
         vk_render_end();
         vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_CLEAR_BIT,
                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        VkImageSubresourceRange range = {vk_aspect(&s->f), 0, 1, 0, 1};
-        if (kind == 1)
+        vk_defer_clear_flush();
+        if (kind & VK_PC_COLOR) {
+            VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             rec_CmdClearColorImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.color, 1, &range);
-        else
-            rec_CmdClearDepthStencilImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.depthStencil, 1,
-                                          &range);
+        } else {
+            VkImageAspectFlags aspect = ((kind & VK_PC_DEPTH) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+                                        ((kind & VK_PC_STENCIL) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+            if (aspect) {
+                VkImageSubresourceRange range = {aspect, 0, 1, 0, 1};
+                rec_CmdClearDepthStencilImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.depthStencil,
+                                              1, &range);
+            }
+        }
     }
     /* SNX_ARCEUS_UPSCALER=spatial: every use of the scene colour after its hook, before any return (vk.h) */
     if (s == g_vk_watch)

@@ -961,6 +961,9 @@ if(Python3_Interpreter_FOUND) # buffer.c's in-place reads (SNX_ARCEUS_PERF_INPLA
     endforeach()
 endif()
 
+add_executable(snx-test-defer-clear defer_clear.c)
+snx_test_target(snx-test-defer-clear 11)
+add_test(NAME defer_clear_predicates COMMAND snx-test-defer-clear)
 add_executable(snx-test-own-defer own_defer.c)
 snx_test_target(snx-test-own-defer 11)
 add_test(NAME own_defer COMMAND snx-test-own-defer)
