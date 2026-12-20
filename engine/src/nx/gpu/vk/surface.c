@@ -248,8 +248,8 @@ static void rt_image_info(VkImageCreateInfo* ii, VkViewFormats* vf, VkFmt f, u32
     VkImageUsageFlags usage =
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (is_rt) usage |= f.depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    /* the draws rendering to a color target can sample it, in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL (gpu/vk/render.c) */
-    if (is_rt && !f.depth && g_vk.has_feedback) usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+    if (is_rt && (!f.depth || g_perf_depth_feedback >= 2) && g_vk.has_feedback)
+        usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     VkFormatProperties format_props;
     vkGetPhysicalDeviceFormatProperties(g_vk.phys, f.vk, &format_props);
     if (format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) {
@@ -293,6 +293,7 @@ static Surf* surf_create(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 b
     VkImageCreateInfo ii;
     VkViewFormats vf; /* sRGB and linear views */
     rt_image_info(&ii, &vf, f, s->sw, s->sh, layers, is_rt, &s->storage_capable);
+    s->can_feedback = (ii.usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0;
     /* a scaled target can pass the allocation cap (4x of 4K is 506 MiB in RGBA8). Room is made for it under the
        budget: the caller holds only surfaces it used this present, which stay */
     if (!vk_cache_image_create(&ii, &s->img, &s->mem, &s->bytes)) {
@@ -416,6 +417,7 @@ static void group_move(Surf* g, Surf* m, u32 i) {
     member_drop_views(m);
     if (was_member) group_leave(m);
     m->img = g->img;
+    m->can_feedback = g->can_feedback;
     m->mem = VK_NULL_HANDLE;
     m->base_layer = i;
     m->group = g;
@@ -457,6 +459,7 @@ static Surf* group_make(Surf* const* members, u32 n) {
     VkImageCreateInfo ii;
     VkViewFormats vf; /* sRGB and linear views */
     rt_image_info(&ii, &vf, g->f, g->sw, g->sh, n, 1, &g->storage_capable);
+    g->can_feedback = (ii.usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0;
     if (!vk_cache_image_create(&ii, &g->img, &g->mem, &g->bytes)) {
         LOG_LIMIT(8, "vulkan: no image for a group of %u render targets at %llx\n", n,
                   (unsigned long long)g->gva);

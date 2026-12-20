@@ -773,6 +773,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
         vk_mem_trim(0, 0);
         if (g_vk_present % PRESENT_REPORT_FRAMES == 0) {
             if (g_perf_barrier_coalesce) barrier_line();
+            if (g_perf_times) vk_depth_fb_line(PRESENT_REPORT_FRAMES);
             if (g_perf_times && g_perf_defer_clear) vk_defer_clear_line(PRESENT_REPORT_FRAMES);
             char cs_why[256];
             u64 cs_skipped = vk_cs_skipped(cs_why, sizeof cs_why);

@@ -871,10 +871,12 @@ static VkPipeline pipe_create(Pipe* e) {
     robustness.pNext = &fi;
     VkPipelineRenderingCreateInfo ri = parts.out.ri;
     ri.pNext = g_vk.has_vertex_robustness2 ? (void*)&robustness : (void*)&fi;
+    VkPipelineCreateFlags feedback = 0;
+    if (k->feedback & 1u) feedback |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+    if (k->feedback & 2u) feedback |= VK_PIPELINE_CREATE_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     VkGraphicsPipelineCreateInfo gi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
                                        .pNext = &ri,
-                                       .flags =
-                                           k->feedback ? VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0,
+                                       .flags = feedback,
                                        .stageCount = nst,
                                        .pStages = st,
                                        .pVertexInputState = &parts.vi.vi,

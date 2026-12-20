@@ -537,6 +537,7 @@ typedef struct Surf {
     struct Surf* crop;
     u32 crop_gen;
     u8 guest_copy; /* a copy at guest size (vk_rt_guest), refreshed by a blit, in padding: Surf stays its size */
+    u8 can_feedback; /* image created with VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT */
     struct Surf* next;
     /* the recency list it is in (surface.c): textures, render targets (parked ones too), or none (copies, the CPU
        frame), with the device memory its image takes. A list runs from the least recently used to the most */
@@ -930,6 +931,7 @@ void vk_release_incr(u32 id);
    segments [first, end), once the GPU has done the submit being recorded */
 void vk_release_samples(u64 gva, u32 len, u32 counter, u64 first, u64 end, u64 ticks);
 void vk_release_queued(u64* n, u64* gate, u64* cgate); /* the queue's length and its oldest's gates (any thread) */
+void vk_depth_fb_line(u32 frames);
 void vk_defer_clear_line(u32 frames);
 void vk_defer_clear_flush(void);
 void vk_render_flush_subrect(VkCommandBuffer cb, Surf* s, u8 kind, VkClearValue value, VkRect2D rect);
@@ -1103,7 +1105,7 @@ typedef struct {
     struct {
         u32 en, sc, dc, cop, sa, da, aop, mask;
     } blend[8];
-    u32 feedback; /* VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT, without the dynamic state for it */
+    u32 feedback; /* static feedback flags, bit 0 for color and bit 1 for depth/stencil */
     u32 provoking_last; /* the last vertex provokes (has_provoking_last) */
     u32 logic_op;       /* 0, or the VkLogicOp the color targets take in place of blending, plus 1 */
     u32 alpha_to_coverage; /* the 3D engine's ANTI_ALIAS_ALPHA_CONTROL bit 0: the fragment's alpha thins its coverage */

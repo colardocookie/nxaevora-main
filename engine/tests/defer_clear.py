@@ -17,6 +17,7 @@ colors = render[render.index("        clear_load(rt[i]"):render.index("        /
 emit = render[render.index("    for (u32 k = 0; k < nic;"):render.index("    memcpy(g_rp.rt, rt,")]
 code = r'''
 #include "nx/gpu/vk/defer_clear.h"
+#include "nx/gpu/vk/depth_feedback.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -120,6 +121,7 @@ static void color_begin(Surf* s, VkExtent2D ext, u32 fb, int load) {
     use(s);
     emit(ic, nic);
 }
+static u32 fb;
 static void begin(Surf* zt, VkExtent2D ext, int zt_ro, int depth, int stencil) {
     InPassClear ic[9];
     u32 nic = 0;
@@ -345,6 +347,11 @@ int main(void) {
     color_begin(&c, (VkExtent2D){480,270}, 0, 0);
     assert(commands == 6 && !flushed && g_dc_stats.inpass == 3);
     assert(vk_dc_rect_eq(dc_rect(area.rect), (VkDcRect){0,0,480,270}));
+    z.sw = 64; z.sh = 33;
+    r[0x380] = 1;
+    fb = VK_FB_DEPTH_BIT;
+    assert(Z(1,0.75f)); begin(&z, (VkExtent2D){64,33}, 0, 0, 0);
+    assert(commands == 7 && !flushed && last.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && g_dc_stats.inpass == 3);
     for (int i = 0; i < DC_REJ_COUNT; i++) assert(g_dc_stats.reject[i]);
     vk_defer_clear_line(600);
     assert(!g_dc_stats.inpass && !g_dc_stats.noops);
