@@ -22,6 +22,7 @@
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/cs_prepare.h"
+#include "nx/gpu/vk/xfb_order.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/first_use.h"
 #include "nx/gpu/renderer.h"
@@ -1015,6 +1016,33 @@ static void res_unref_all(VkOwnRes** made, int n) {
         }
 }
 
+/* SNX_ARCEUS_XFB_ORDER: record the guest ranges a dispatch writes, for both the resident and the landing paths */
+static void xfb_order_dispatch(const ShaderInfo* si, const u64* sa, const u32* ss, int ng, const CsBufImg* bimg,
+                               const VkBufferView* views, Surf* const* images) {
+    if (__atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) <= 0) return;
+    for (int i = 0; i < ng; i++) {
+        if (!((si->gbuf_wmask >> i) & 1) || !sa[i]) continue;
+        int dup = 0;
+        for (int k = 0; k < i && !dup; k++)
+            dup = ((si->gbuf_wmask >> k) & 1) && sa[k] == sa[i] && ss[k] == ss[i];
+        if (!dup) xfb_order_write(sa[i], ss[i], XFB_ORDER_SRC_DISPATCH);
+    }
+    for (int i = 0; i < si->nimg && i < 8; i++) {
+        if (si->img[i].type == 1) {
+            if (!views[i]) continue;
+            int dup = 0;
+            for (int k = 0; k < i && !dup; k++)
+                dup = views[k] && bimg[k].gva == bimg[i].gva && bimg[k].bytes == bimg[i].bytes;
+            if (!dup && bimg[i].gva) xfb_order_write(bimg[i].gva, bimg[i].bytes, XFB_ORDER_SRC_DISPATCH);
+        } else if (images[i]) {
+            int dup = 0;
+            for (int k = 0; k < i && !dup; k++) dup = images[k] == images[i];
+            if (!dup && images[i]->gva)
+                xfb_order_write(images[i]->gva, vk_surf_guest_size(images[i]), XFB_ORDER_SRC_DISPATCH);
+        }
+    }
+}
+
 void vk_dispatch(GpuChannel* ch, const u32* q, u64 code) {
     u32* rc = ch->rcomp;
     u32 gx = qmd_grid_dim_x(q), gy = qmd_grid_dim_y(q), gz = qmd_grid_dim_z(q), lx = qmd_block_dim_x(q),
@@ -1633,12 +1661,14 @@ rebind:
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->p);
     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk_playout, 0, 1, &set, 0, NULL);
     rec_CmdDispatch(cb, gx, gy, gz);
+    xfb_order_dispatch(&p->si, sa, ss, ng, bimg, bufimg_view, images);
     if (resident) {
         vk_all_barrier(cb); /* its writes before what reads them next */
         for (int i = 0; i < ng; i++) {
             if (!(((p->si.gbuf_wmask >> i) & 1) && sa[i])) continue;
             if (made[i]) res_publish(sa[i], ss[i], made[i]);
-            gpu_mem_written(sa[i], ss[i]); /* what is built from these bytes (buffers, textures) takes the new ones */
+            /* what is built from these bytes (buffers, textures) takes the new ones; the range was recorded above */
+            gpu_mem_written_by(sa[i], ss[i], GPU_WRITER_DISPATCH);
         }
         res_unref_all(made, ng);
         g_vk_dispatches++;

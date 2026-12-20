@@ -169,11 +169,19 @@ void gpu_mem_written(u64 address, u64 size) {
     (void)address, (void)size;
     written_calls++;
 }
+void gpu_mem_written_by(u64 address, u64 size, GpuWriter who) {
+    (void)who;
+    gpu_mem_written(address, size);
+}
 int gmem_write(u64 address, const void* data, u64 size) {
     gmem_before_write(address, size);
     gmem_write_raw(address, data, size);
     gpu_mem_written(address, size);
     return 1;
+}
+int gmem_write_by(u64 address, const void* data, u64 size, GpuWriter who) {
+    (void)who;
+    return gmem_write(address, data, size);
 }
 u8* gmem_ptr(u64 address, u64 size) {
     (void)size;

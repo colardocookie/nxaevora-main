@@ -143,13 +143,16 @@ int gmem_read(u64 gva, void* dst, u64 size) {
     gmem_need(gva, size);
     return copy_runs(gva, (u8*)dst, NULL, size) ? 0 : -1;
 }
-int gmem_write(u64 gva, const void* src, u64 size) {
+int gmem_write_by(u64 gva, const void* src, u64 size, GpuWriter who) {
     int all;
     if (!size) return 0;
     gmem_before_write(gva, size);
     all = copy_runs(gva, NULL, (const u8*)src, size);
-    gpu_mem_written(gva, size);
+    gpu_mem_written_by(gva, size, who);
     return all ? 0 : -1;
+}
+int gmem_write(u64 gva, const void* src, u64 size) {
+    return gmem_write_by(gva, src, size, GPU_WRITER_OTHER);
 }
 /* the host pointer of [gva, gva + size) when contiguous, what the GPU holds of it landed (memory/own.c): the caller
    reads or writes it on the CPU, maybe with the renderer's lock held */
@@ -249,7 +252,7 @@ void gpu_release_write(u64 gva, const void* data, u32 len) {
         return;
     }
     gpu_signal_point();
-    gmem_write(gva, data, len);
+    gmem_write_by(gva, data, len, GPU_WRITER_RELEASE);
 }
 void gpu_mem_changed(u64 cpu_addr, u64 len) {
     if (g_gpu_mem_changed) g_gpu_mem_changed(cpu_addr, len);
@@ -318,13 +321,14 @@ static void upload_linear(const GpuI2m* t) {
     const GpuUploadRegs* u = &t->regs;
     u32 line;
     if (u->dest.pitch == u->line_length_in || u->line_count == 1) {
-        gmem_write(u->dest.address, t->inner_buffer,
-                   (u64)u->line_length_in * (u->dest.pitch == u->line_length_in ? u->line_count : 1));
+        gmem_write_by(u->dest.address, t->inner_buffer,
+                      (u64)u->line_length_in * (u->dest.pitch == u->line_length_in ? u->line_count : 1),
+                      GPU_WRITER_INLINE);
         return;
     }
     for (line = 0; line < u->line_count; line++)
-        gmem_write(u->dest.address + (u64)line * u->dest.pitch, t->inner_buffer + (u64)line * u->line_length_in,
-                   u->line_length_in);
+        gmem_write_by(u->dest.address + (u64)line * u->dest.pitch, t->inner_buffer + (u64)line * u->line_length_in,
+                      u->line_length_in, GPU_WRITER_INLINE);
 }
 /* ProcessData's block linear destination (Eden's SwizzleSubrect): the lines into the rectangle at (x, y) of slice
    layer. The rows of blocks the lines fall in take the hooks once, then the lines go as 16 byte runs or less (none
@@ -347,7 +351,7 @@ static void upload_block_linear(const GpuI2m* t) {
             x += n;
         }
     }
-    gpu_mem_written(u->dest.address + lo, hi - lo);
+    gpu_mem_written_by(u->dest.address + lo, hi - lo, GPU_WRITER_INLINE);
 }
 /* Eden's ProcessData: a data word's bytes, low byte first, up to copy_size; the last of them writes the launch */
 void i2m_data(GpuChannel* ch, u32 v) {
