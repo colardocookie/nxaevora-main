@@ -39,6 +39,7 @@ def between(text, first, last):
 
 HEAD = r'''
 #include "nx/gpu/vk/src_fast.h"
+#include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/perf_times.h"
 static int g_perf_src_fast;
 #include "nx/gpu/vk/readwatch.h"
@@ -168,7 +169,11 @@ static void copy_barrier(int a, int b, int c, int d) { (void)a, (void)b, (void)c
 static void out_pages(GfxOut* o, int d) { (void)o, (void)d; }
 static int vk_buf_copy(u64 a, u64 n, VkBuffer* b, u64* off) { return (void)a, (void)n, *b = 99, *off = 0, 1; }
 static void gmem_need(u64 a, u64 n) { (void)a, (void)n; }
-static int range_owned(u64 a, u64 n) { return (void)a, (void)n, 0; }
+static int owned, g_gfx_img_any, g_gpu_releases, held_fail;
+static int range_owned(u64 a, u64 n) { return (void)a, (void)n, owned; }
+static void vk_gfx_image_mem_need(u64 a, u64 n) { assert(a && n); }
+static void vk_release_need(u64 a, u64 n) { assert(a && n); }
+static void vk_buf_mem_need(u64 a, u64 n) { assert(a && n); lands++; }
 static int written_since_gva(u64 a, u64 n, u32 s) { return (void)a, (void)n, (void)s, 0; }
 static GfxOut* gfx_out_new(u32 pages, u32 len) { /* one allocation, as buffer.c's: free(o) frees it all */
     (void)pages;
@@ -270,6 +275,7 @@ static int held_meeting(u64 a, u64 n, HeldSet* s) {
 }
 static int held_meeting_q(u64 a, u64 n, const RangePages* q, u64** rmap, u64 local[16], u64 pages, HeldSet* s) {
     (void)q, (void)rmap, (void)local, (void)pages;
+    if (held_fail) return 0;
     return held_meeting(a, n, s);
 }
 static int out_passed_over(const GfxOut* o);
@@ -592,6 +598,38 @@ static void test_capture_held_compose(void) {
     assert(lands == 1);
     printf("vulkan_inplace: T9-8 a capture composes over the held result; the writable path lands it\n");
 }
+static void test_guest_read(void) {
+    reset(4);
+    VkBuffer b;
+    u64 h = 0, off, next;
+    GfxOut* o = result(0x10040, 0x80, 5);
+    o->seq = 2;
+    assert(!vk_buf_pending_hash(0x10000, 0x100, &h));
+    assert(!vk_buf_pending_hash(0x10040, 0x81, &h));
+    assert(!vk_buf_pending_hash(0x1003f, 0x81, &h));
+    assert(vk_buf_pending_hash(0x10040, 0x80, &h));
+    assert(vk_buf_guest_read_prep(0x10050, 16, &b, &off) == 1 && b == 5 && off == 16);
+    assert(vk_buf_guest_read_prep(0x10000, 0x100, &b, &off) == 2);
+    int* blockers[] = {&g_cs_any, &g_gpu_releases, &g_gfx_img_any, &owned, &g_out_landing, &held_fail};
+    for (unsigned i = 0; i < sizeof blockers / sizeof *blockers; i++) {
+        *blockers[i] = 1;
+        next = 0;
+        assert(!vk_buf_pending_hash(0x10040, 0x80, &next) && !next);
+        *blockers[i] = 0;
+    }
+    owned = 1;
+    assert(!vk_buf_guest_read_prep(0x10040, 0x80, &b, &off) && lands == 1);
+    owned = 0;
+    GfxOut* r = held_result(0x10000, 0x100, 6, 9, 1);
+    assert(vk_buf_pending_hash(0x10000, 0x100, &h));
+    o->seq++;
+    assert(vk_buf_pending_hash(0x10000, 0x100, &next) && next != h);
+    o->ok = 0;
+    assert(!vk_buf_pending_hash(0x10000, 0x100, &h));
+    o->ok = 1;
+    r->ok = 0;
+    assert(!vk_buf_pending_hash(0x10000, 0x100, &h));
+}
 int main(void) {
     for (g_perf_hold_walk = 0; g_perf_hold_walk <= 7; g_perf_hold_walk++) {
         test_level4();
@@ -601,6 +639,7 @@ int main(void) {
         test_src_fast_held();
         test_capture_held_skip();
         test_capture_held_compose();
+        test_guest_read();
     }
     g_perf_hold_walk = 0;
     reset(0);
@@ -616,7 +655,8 @@ def main():
     code += between(buffer, "/* SNX_ARCEUS_XFB_HOLD: a capture copy passes over", "/* SNX_ARCEUS_PERF_TIMES (PERF-11)")
     code += between(buffer, "static u64 g_out_write_work;", "void vk_buf_writable_commit(void) {")
     for sig in ["void vk_buf_writable_abort(void) {", "void vk_buf_writable_commit(void) {", "static void src_walked(", "static void wr_step(", "static int out_any_meets(",
-                "static int gfx_gpu_src(u64 gva", "static int buf_copy_writable_body(", "int vk_buf_copy_writable(u64 gva",
+                "static int gfx_gpu_src(u64 gva", "int vk_buf_guest_read_prep(", "int vk_buf_pending_hash(",
+                "static int buf_copy_writable_body(", "int vk_buf_copy_writable(u64 gva",
                 "int vk_buf_copy_capture(u64 gva",
                 "static int draw_output_page(", "int vk_buf_draw_prepare(VkDrawStorage* draw) {"]:
         code += function(buffer, sig)

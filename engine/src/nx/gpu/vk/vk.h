@@ -876,6 +876,10 @@ int vk_buf_draw_prepare(VkDrawStorage* draw);
 void vk_buf_writable_abort(void);
 void vk_buf_writable_commit(void);
 void vk_buf_mem_need(u64 gva, u64 len);
+/* With vk_lock held. Prep returns 0 for RAM, 1 for a direct copy and 2 for a GPU overlay. */
+int vk_buf_guest_read_prep(u64 gva, u64 len, VkBuffer* src, u64* off);
+int vk_buf_guest_overlay(u64 gva, u64 len, VkBuffer dst, u64 off);
+int vk_buf_pending_hash(u64 gva, u64 len, u64* hash);
 /* own buffers last used before the present `before`, the least recently used first, dropped until `want` bytes went
    (their ranges are copied again when next read). Returns the bytes */
 u64 vk_buf_reclaim(u32 before, u64 want);

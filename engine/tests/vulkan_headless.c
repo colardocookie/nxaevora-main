@@ -962,6 +962,45 @@ static int check_nvdec_vic(void) {
 #define DMA_GA 0x200000000ull
 #define DMA_GB 0x300000000ull
 #define DMA_SPAN 0x100000u
+/* A pending draw output feeds both a fully covered slice and a wider read with
+   untouched RAM on each side. Neither read should make the producer land. */
+static int check_guest_read_gpu(void) {
+    const u64 addr = DMA_GA + 0x2000;
+    VkBuffer upload, output, staged, back;
+    u64 uoff, ooff, soff, stamp;
+    vk_lock();
+    g_perf_guest_read_gpu = 3;
+    memset(GP(DMA_A + 0x2000), 0x33, 256);
+    u8* input = vk_stage(128, vk_stage_align(), &upload, &uoff);
+    CHECK(input);
+    memset(input, 0xa5, 128);
+    CHECK(vk_buf_copy_writable(addr + 64, 128, &output, &ooff));
+    VkBufferCopy write = {uoff, ooff, 128};
+    rec_CmdCopyBuffer(vk_cmd(), upload, output, 1, &write);
+    vk_all_barrier(vk_cmd());
+    vk_buf_writable_commit();
+    gpu_mem_written(addr + 64, 128);
+    u8* p = vk_stage(320, vk_stage_align(), &staged, &soff);
+    u8* result = vk_readback_buffer(320, &back);
+    CHECK(p && result);
+    const u64 finishes = g_vk_finishes;
+    CHECK(!vk_buf_pending_hash(addr, 256, &stamp));
+    CHECK(vk_buf_pending_hash(addr + 80, 64, &stamp));
+    CHECK(vk_sample_hash(addr + 80, 64) == stamp);
+    vk_guest_read(addr + 80, 64, p, staged, soff);
+    vk_guest_read(addr, 256, p + 64, staged, soff + 64);
+    CHECK(g_vk_finishes == finishes && vk_buf_pending(addr + 64, 128));
+    VkBufferCopy read = {soff, 0, 320};
+    rec_CmdCopyBuffer(vk_cmd(), staged, back, 1, &read);
+    vk_finish();
+    vk_readback_ready();
+    for (unsigned i = 0; i < 320; ++i)
+        CHECK(result[i] == (i < 64 || (i >= 128 && i < 256) ? 0xa5 : 0x33));
+    g_perf_guest_read_gpu = 0;
+    vk_unlock();
+    return 0;
+}
+
 static int dma_case(GpuDmaOp o) {
     GpuDmaOp g = o, c = o;
     for (int k = 0; k < 2; k++) { /* the same bytes in both */
@@ -1291,6 +1330,7 @@ int main(int argc, char** argv) {
         g_perf_blit_async = 0;
         puts("headless Vulkan: deferred memory blits match the CPU reference");
     }
+    CHECK(!check_guest_read_gpu());
     CHECK(!check_rt_overlap());
     /* the pipeline workers: pipeline_threads when given, else a quarter of the CPUs, two to six */
     CHECK(vk_pipeline_worker_count(0, 8) == 6 && vk_pipeline_worker_count(0, 12) == 10 &&

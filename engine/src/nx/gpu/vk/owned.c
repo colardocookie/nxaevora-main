@@ -12,6 +12,7 @@
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
 #include "nx/hle/services/nvdrv.h"
@@ -281,7 +282,22 @@ void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
     u64 o = 0;
     int any = 0;
     if (!size) return;
-    gmem_need(gva, size); /* results the renderer has pending there land first, as gmem_read has them */
+    int source = 0;
+    if (vk_guest_read_gpu_copy(g_perf_guest_read_gpu)) {
+        VkBuffer src;
+        u64 off;
+        source = vk_buf_guest_read_prep(gva, size, &src, &off);
+        if (source == 1) {
+            vk_render_end();
+            VkCommandBuffer cb = vk_cmd();
+            read_barrier(cb, 1);
+            VkBufferCopy copy = {off, at, size};
+            rec_CmdCopyBuffer(cb, src, buf, 1, &copy);
+            read_barrier(cb, 0);
+            return;
+        }
+    } else
+        gmem_need(gva, size);
     while (o < size) {
         u64 cpu = 0, n = gmmu_run(gva + o, size - o, &cpu);
         if (!n) { /* an unmapped page reads as zero */
@@ -292,6 +308,8 @@ void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
             cpu_read(cpu, n, host + o, buf, at + o, &any);
         o += n;
     }
+    /* Overlay barriers cover shaders. The next consumer can also be a transfer. */
+    if (source == 2 && vk_buf_guest_overlay(gva, size, buf, at)) any = 1;
     if (any) read_barrier(vk_cmd(), 0);
 }
 

@@ -13,6 +13,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/vk.h"
 #include "support/astc.h"
 #include "nx/gpu/texture/blocklinear.h"
@@ -26,6 +27,7 @@
 VkState g_vk;
 VkSemaphore g_vk_csem;
 u64 g_vk_cs_wait_value;
+int g_perf_guest_read_gpu;
 static unsigned errors;
 
 /* Only the window/game and guest pipeline services are stubbed. cmd.c and
@@ -60,6 +62,12 @@ VkPipelineCache vk_pipeline_cache(void) { return VK_NULL_HANDLE; }
 /* no occlusion queries, and no guest memory for cmd.c's sampled hashes */
 void vk_query_flush(VkCommandBuffer cb) { (void)cb; }
 /* cmd.c's sampled hash reads guest memory this way: there is none here */
+int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
+    (void)gva;
+    (void)len;
+    (void)hash;
+    return 0;
+}
 void vk_guest_peek(u64 gva, void* dst, u64 size) {
     (void)gva;
     memset(dst, 0, size);

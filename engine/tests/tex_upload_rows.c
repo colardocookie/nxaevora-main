@@ -246,11 +246,29 @@ int vk_rt_drawn_in(u64 lo, u64 hi, Surf** out, int max) {
     (void)lo, (void)hi, (void)out, (void)max;
     return 0;
 }
+Surf* vk_rt_group_for(u64 gva, u64 stride, u32 layers, u32 w, u32 h, const VkFmt* f) {
+    (void)gva;
+    (void)stride;
+    (void)layers;
+    (void)w;
+    (void)h;
+    (void)f;
+    return NULL;
+}
 Surf* vk_rt_find(u64 gva) {
     (void)gva;
     return NULL;
 }
 void vk_rt_note_read(Surf* s) { (void)s; }
+static u64 pending_stamp;
+static int stamp_checks;
+int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
+    (void)gva;
+    (void)len;
+    stamp_checks++;
+    *hash = pending_stamp;
+    return pending_stamp != 0;
+}
 u64 vk_sample_hash(u64 gva, u64 len) {
     (void)gva;
     return len;
@@ -484,7 +502,16 @@ int main(void) {
        through vk_guest_peek) or not, and a byte past a page's first 64 changes it, as a row the CPU rewrites does */
     {
         const u64 at = GVA + 0x20000, size = 4 * 4096;
+        stamp_checks = 0;
         u64 plain = mem_hash(at, size), owned;
+        pending_stamp = plain ^ 1;
+        g_perf_guest_read_gpu = 1;
+        CHECK(mem_hash(at, size) == plain && !stamp_checks);
+        g_perf_guest_read_gpu = 2;
+        CHECK(mem_hash(at, size) == pending_stamp && stamp_checks == 1);
+        pending_stamp = 0;
+        CHECK(mem_hash(at, size) == plain && stamp_checks == 2);
+        g_perf_guest_read_gpu = 0;
         g_own_any = 1;
         owned = mem_hash(at, size);
         CHECK(owned == plain);

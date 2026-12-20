@@ -11,6 +11,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/uma_own.h"
 #include "nx/gpu/vk/land_sections.h"
@@ -116,6 +117,8 @@ u64 vk_hash_copy(void* dst, const void* src, u64 size) {
 }
 
 u64 vk_sample_hash(u64 gva, u64 len) {
+    u64 stamp;
+    if (vk_guest_read_gpu_hash(g_perf_guest_read_gpu) && vk_buf_pending_hash(gva, len, &stamp)) return stamp;
     u8 tmp[2048 + 128];
     if (len <= sizeof tmp) {
         vk_guest_peek(gva, tmp, len);

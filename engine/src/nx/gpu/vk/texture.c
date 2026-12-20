@@ -13,10 +13,13 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/pass_guest.h"
 #include "nx/gpu/vk/temporal_math.h"
 #include "nx/memory/own.h"
 #include "nx/runtime/platform/tracy.h"
+
+int g_perf_guest_read_gpu;
 
 /* the block height and depth (log2 GOBs) of a mip level of a block-linear texture. The hardware shrinks them for
    small levels: the height from the base level on, the depth only from level 1 on and by one step a level
@@ -432,6 +435,8 @@ static int tex_upload_(Surf* t) {
    sampled check for big long-stable textures is vk_sample_hash) */
 #define MEM_HASH_PIECE 4096u
 static u64 mem_hash(u64 gva, u64 size) {
+    u64 stamp;
+    if (vk_guest_read_gpu_hash(g_perf_guest_read_gpu) && vk_buf_pending_hash(gva, size, &stamp)) return stamp;
     u64 piece[MEM_HASH_PIECE / 8];
     u64 h = 1469598103934665603ull;
     /* bytes the GPU holds are trapped: they hash as their owner (vk_guest_peek), so the texture is read in pieces.

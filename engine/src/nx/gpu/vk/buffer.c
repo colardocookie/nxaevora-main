@@ -12,6 +12,7 @@
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/landing.h"
 #include "nx/gpu/vk/own_arena.h"
 #include "nx/gpu/renderer.h"
@@ -4166,6 +4167,61 @@ static int range_owned(u64 gva, u64 len) {
 /* the same, for a reader outside the buffer cache that must know whether guest memory holds the bytes a draw binds
    (temporal.c, SNX_ARCEUS_UPSCALER=spatial), vk_lock held */
 int vk_buf_owned(u64 gva, u64 len) { return range_owned(gva, len); }
+
+/* vk_guest_read consumes the bytes on the GPU. Resolve other producers first, then use the
+   same source and frame holds as a read-only binding. Never overlay a second GPU writer on
+   top of the owned-memory copies that cpu_read may record. */
+int vk_buf_guest_read_prep(u64 gva, u64 len, VkBuffer* src, u64* off) {
+    if (g_cs_any) vk_compute_mem_need(gva, len);
+    if (g_gfx_img_any) vk_gfx_image_mem_need(gva, len);
+    vk_release_need(gva, len);
+    if (!gva || g_out_landing || range_owned(gva, len)) {
+        vk_buf_mem_need(gva, len);
+        return 0;
+    }
+    return gfx_gpu_src(gva, len, src, off, 0, 1, PB_READ);
+}
+int vk_buf_guest_overlay(u64 gva, u64 len, VkBuffer dst, u64 off) {
+    if (g_perf_inplace >= 4 && !out_any_meets(gva, len)) return 0;
+    return gfx_overlay(gva, len, dst, off, PK_COMPOSE);
+}
+
+/* A sequence stamp can stand in for a content hash only when one unchanged output covers
+   the entire range. Otherwise CPU edits outside the covered bytes could go unnoticed. */
+int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
+    if ((!g_gfx_any && !g_held_count) || g_out_landing || !gva || !len) return 0;
+    if (!pend_hit(&g_out_pages, gva, len) && !pend_hit(&g_held_pages, gva, len)) return 0;
+    if (g_cs_any || g_gfx_img_any || __atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || range_owned(gva, len))
+        return 0;
+
+    RangePages q;
+    u64 local[16], pages, *rmap = range_pages_map(gva, len, &q, local, &pages);
+    HeldSet held;
+    if (!held_meeting_q(gva, len, &q, &rmap, local, pages, &held)) {
+        if (rmap && rmap != local) free(rmap);
+        return 0;
+    }
+    src_index(&q);
+    SrcMerge m;
+    src_merge_init(&m, gva, len, &q, &held, 0);
+    u64 h = vk_guest_read_gpu_hash_step(0x50454e4447465831ull, 0, gva, len);
+    int covered = 0;
+    for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m)) {
+        if (out_passed_over(o) || !out_meets(o, gva, len, &q, &rmap, local)) continue;
+        if (!out_still_copyable(o, gva, len, &rmap, local)) {
+            covered = 0;
+            break;
+        }
+        if (o->addr <= gva && o->addr + o->size >= gva + len) covered = 1;
+        h = vk_guest_read_gpu_hash_step(h, o->seq, o->addr, o->size);
+    }
+    src_merge_end(&m);
+    held_set_free(&held);
+    if (rmap && rmap != local) free(rmap);
+    if (covered) *hash = h;
+    return covered;
+}
+
 /* A range over bytes the GPU holds: copied into this frame's staging ring, the CPU's bytes by the CPU and the owned
    ones from their owners by the GPU (vk_guest_read), with nothing landed. It isn't hashed (the CPU's copy of the
    owned bytes is stale) or given a buffer of its own: it is copied again when the GPU writes those bytes again
