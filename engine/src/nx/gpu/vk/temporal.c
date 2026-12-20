@@ -10,6 +10,7 @@
 #include <string.h>
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/upscaler_depth.h"
 #include "nx/gpu/vk/post_spv.h"
 #include "nx/gpu/vk/temporal_spv.h"
 #include "nx/gpu/vk/temporal_math.h"
@@ -3066,7 +3067,7 @@ static int upscaler_key(const Surf* depth, const TemporalUpscalerColour* colour,
        at the gate's draw too, the colour target's are in its description */
     if (!depth || depth->layers != 1 || depth->group || depth->base_layer || colour->layers != 1) return 0;
     if ((int)depth->sw != colour->w || (int)depth->sh != colour->h) return 0;
-    if (colour->format != (unsigned)VK_FORMAT_B10G11R11_UFLOAT_PACK32 || depth->f.vk != VK_FORMAT_D24_UNORM_S8_UINT)
+    if (colour->format != (unsigned)VK_FORMAT_B10G11R11_UFLOAT_PACK32 || !is_depth_fmt(depth->f.vk))
         return 0;
     if (temporal_projection_camera(m, projection) != TEMPORAL_PROJECTION_OK) return 0;
     *flags = SNX_UPSCALER_COLOUR_LINEAR_HDR | SNX_UPSCALER_DEPTH_REVERSED | SNX_UPSCALER_VECTORS_UNJITTERED |
