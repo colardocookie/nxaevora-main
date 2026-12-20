@@ -175,6 +175,8 @@ typedef struct {
     u32 reason;  /* PipePartsLinkReason */
 } PipePartsLinkDecision;
 
+/* The SNX_ARCEUS_PIPE_PARTS switch: 0 only when the value is exactly "0". */
+int pipe_parts_enabled(const char* value);
 /* The one constant key of the shader libraries: zero, polygon fill, provoking vertex from the device. */
 PipeKey pipe_parts_key(void);
 /* The key check with each refusal reason; PIPE_PARTS_KEY_OK is 0. */
