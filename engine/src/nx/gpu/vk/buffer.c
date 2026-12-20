@@ -4189,18 +4189,18 @@ int vk_buf_guest_overlay(u64 gva, u64 len, VkBuffer dst, u64 off) {
 /* Collect the same destination spans as gfx_overlay, including aliases. */
 typedef struct {
     Covered cov;
-    int failed;
+    int failed, added;
 } HashCoverage;
 
-static void cover_noop(void* user, u64 a, u64 b) {
-    (void)user;
+static void hash_added(void* user, u64 a, u64 b) {
+    ((HashCoverage*)user)->added = 1;
     (void)a;
     (void)b;
 }
 static void hash_span(void* user, u64 at, u64 from, u64 n) {
     HashCoverage* c = user;
     (void)from;
-    if (!c->failed && !cover_take(&c->cov, at, at + n, cover_noop, NULL)) c->failed = 1;
+    if (!c->failed && !cover_take(&c->cov, at, at + n, hash_added, c)) c->failed = 1;
 }
 
 /* The GPU results describe only the covered bytes. Include every gap from guest RAM
@@ -4221,47 +4221,84 @@ static u64 hash_gaps(u64 h, u64 gva, const Covered* cov) {
     return h;
 }
 
+/* Counts under vk_lock, reported as totals for the same window as the other buffer statistics. */
+enum {
+    PH_FULL, PH_PARTIAL, PH_CS, PH_IMG, PH_REL, PH_OWN, PH_OLD, PH_MOD, PH_OOM, PH_EMPTY, PH_COUNT
+};
+static unsigned long long g_pending_hash[PH_COUNT];
+
+static int pending_hash_result(int reason) {
+    if (g_perf_times && g_perf_guest_read_gpu) g_pending_hash[reason]++;
+    return reason == PH_FULL || reason == PH_PARTIAL;
+}
+
+static void pending_hash_line(void) {
+    if (!g_perf_times || !g_perf_guest_read_gpu || g_vk_present % PERF_TIMES_WINDOW) return;
+    LOG("perf-pending-hash: hit_full=%llu hit_partial=%llu miss_cs=%llu miss_img=%llu miss_rel=%llu "
+        "miss_own=%llu miss_old=%llu miss_mod=%llu miss_oom=%llu miss_empty=%llu over %u presents\n",
+        g_pending_hash[PH_FULL], g_pending_hash[PH_PARTIAL], g_pending_hash[PH_CS], g_pending_hash[PH_IMG],
+        g_pending_hash[PH_REL], g_pending_hash[PH_OWN], g_pending_hash[PH_OLD], g_pending_hash[PH_MOD],
+        g_pending_hash[PH_OOM], g_pending_hash[PH_EMPTY], PERF_TIMES_WINDOW);
+    memset(g_pending_hash, 0, sizeof g_pending_hash);
+}
+
 int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
-    if ((!g_gfx_any && !g_held_count) || g_out_landing || !gva || !len) return 0;
-    if (!pend_hit(&g_out_pages, gva, len) && !pend_hit(&g_held_pages, gva, len)) return 0;
-    if ((g_cs_any && vk_compute_pages_hit(gva, len)) || g_gfx_img_any ||
-        (__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) && vk_release_pages_hit(gva, len)) ||
-        range_owned(gva, len))
-        return 0;
+    if ((!g_gfx_any && !g_held_count) || g_out_landing || !gva || !len) return pending_hash_result(PH_EMPTY);
+    if (!pend_hit(&g_out_pages, gva, len) && !pend_hit(&g_held_pages, gva, len)) return pending_hash_result(PH_EMPTY);
+    if (g_cs_any && vk_compute_pages_hit(gva, len)) return pending_hash_result(PH_CS);
+    if (g_gfx_img_any && vk_gfx_image_pending(gva, len)) return pending_hash_result(PH_IMG);
+    if (__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) && vk_release_pages_hit(gva, len))
+        return pending_hash_result(PH_REL);
+    if (range_owned(gva, len)) return pending_hash_result(PH_OWN);
 
     RangePages q;
     u64 local[16], pages, *rmap = range_pages_map(gva, len, &q, local, &pages);
     HeldSet held;
     if (!held_meeting_q(gva, len, &q, &rmap, local, pages, &held)) {
         if (rmap && rmap != local) free(rmap);
-        return 0;
+        return pending_hash_result(PH_OOM);
     }
-    src_index(&q);
-    SrcMerge m;
-    src_merge_init(&m, gva, len, &q, &held, 0);
+    GfxOut* nlocal[64];
+    u32 n = 0;
+    GfxOut** newest = out_newest_first(nlocal, 64, &n, &held);
     u64 h = vk_guest_read_gpu_hash_step(0x50454e4447465831ull, 0, gva, len);
     HashCoverage c;
     cover_init(&c.cov, len);
     c.failed = 0;
-    for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m)) {
+    int reason = newest ? PH_EMPTY : PH_OOM;
+    /* Match gfx_overlay. Once newer writes cover every byte, older results can no
+       longer affect this read, even if their frame has expired. */
+    for (u32 i = 0; i < n && !cover_full(&c.cov); i++) {
+        GfxOut* o = newest[i];
         if (out_passed_over(o) || !out_meets(o, gva, len, &q, &rmap, local)) continue;
         if (!out_still_copyable(o, gva, len, &rmap, local)) {
-            c.failed = 1;
+            reason = PH_MOD;
+            if (g_perf_times && g_perf_guest_read_gpu) {
+                if (o->frame_id + 1 < vk_frame_id()) reason = PH_OLD;
+                else if (!rmap) reason = PH_OOM;
+            }
             break;
         }
-        if (!cover_full(&c.cov)) {
-            out_spans(o, gva, len, rmap, hash_span, &c);
-            if (c.failed) break;
+        c.added = 0;
+        out_spans(o, gva, len, rmap, hash_span, &c);
+        if (c.failed) {
+            reason = PH_OOM;
+            break;
         }
-        h = vk_guest_read_gpu_hash_step(h, o->seq, o->addr, o->size);
+        if (c.added) {
+            h = vk_guest_read_gpu_hash_step(h, o->seq, o->addr, o->size);
+            reason = PH_PARTIAL;
+        }
     }
-    src_merge_end(&m);
+    if (newest != nlocal) free(newest);
     held_set_free(&held);
     if (rmap && rmap != local) free(rmap);
-    const int ok = !c.failed && c.cov.n;
-    if (ok) *hash = cover_full(&c.cov) ? h : hash_gaps(h, gva, &c.cov);
+    if (reason == PH_PARTIAL) {
+        if (cover_full(&c.cov)) reason = PH_FULL;
+        *hash = reason == PH_FULL ? h : hash_gaps(h, gva, &c.cov);
+    }
     cover_free(&c.cov);
-    return ok;
+    return pending_hash_result(reason);
 }
 
 /* A range over bytes the GPU holds: copied into this frame's staging ring, the CPU's bytes by the CPU and the owned
@@ -4791,6 +4828,7 @@ void vk_buf_stats(u32* count, u64* bytes) {
 void vk_buf_frame(void) {
     arena_collect();
     if (g_vk_present % 4) return;
+    pending_hash_line();
     if (copy_stats_on() && g_vk_present % 600 == 0) {
         LOG("vulkan: buffer bytes over 600 presents: uncached=%llu zero=%llu calls=%llu peak=%llu staged=%llu owned=%llu bound=%llu writeback=%llu/%llu waits=%llu/%llums reused=%llu\n",
             (unsigned long long)g_copy_uncached, (unsigned long long)g_copy_zero, (unsigned long long)g_copy_calls,
