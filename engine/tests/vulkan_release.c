@@ -528,6 +528,82 @@ static void check_release_cache(void) {
     assert(!g_ractive_payloads && g_rhead == g_rtail);
 }
 
+static void unhold_submitted(u64 submitted) {
+    vk_lock();
+    vk_release_unhold_submitted(submitted);
+    vk_unlock();
+}
+
+static void check_unhold_submitted(void) {
+    const u64 addr = 0x10100;
+    const u32 value = 42;
+    unsigned wakes = broadcasts;
+    unhold_submitted(10);
+    assert(g_rtail == g_rheld && g_rheld == g_rhead && broadcasts == wakes);
+
+    {
+        const u64 first = g_rhead;
+        wakes = broadcasts;
+        pending = unsubmitted = 0;
+        vk_release_write(addr, &value, 4);
+        pending = unsubmitted = 1;
+        vk_release_write(addr + 4, &value, 4);
+        assert(g_rheld == first && broadcasts == wakes);
+        vk_submit(0, 0, 0);
+        unhold_submitted(next_graphics);
+        assert(g_rheld == first);
+        assert(broadcasts == wakes);
+        vk_release_drain();
+        assert(g_rtail == g_rheld && g_rheld == g_rhead && !g_gpu_releases);
+    }
+
+    const u64 first = g_rhead, gate = vk_submit_number();
+    wakes = broadcasts;
+    vk_release_write(addr, &value, 4);
+    vk_submit(0, 0, 0);
+    vk_release_samples(addr + 16, 16, 3, 10, 11, 0);
+    assert(g_rheld == first && broadcasts == wakes);
+    unhold_submitted(gate - 1);
+    assert(g_rheld == first && broadcasts == wakes);
+    unhold_submitted(gate);
+    assert(g_rheld == first + 1 && broadcasts == wakes + 1);
+    vk_submit(0, 0, 0);
+    unhold_submitted(gate + 1);
+    assert(g_rtail == first && g_rheld == g_rhead && broadcasts == wakes + 1);
+    vk_release_drain();
+    assert(g_rtail == g_rheld && g_rheld == g_rhead && !g_gpu_releases);
+
+    /* Compute alone before the first graphics submit. */
+    const u64 saved = next_graphics;
+    next_graphics = 0;
+    pending = unsubmitted = 0;
+    next_compute = 5;
+    wakes = broadcasts;
+    vk_release_write(addr, &value, 4);
+    assert(!g_rq[g_rtail % RQ_N].gate && g_rq[g_rtail % RQ_N].cgate == 5);
+    unhold_submitted(0);
+    assert(g_rheld == g_rhead && broadcasts == wakes + 1);
+    vk_release_drain();
+    assert(!g_gpu_releases);
+    next_graphics = saved;
+
+    /* Overflow drains the oldest gate synchronously. Only a remaining suffix needs a wake. */
+    pending = unsubmitted = 1;
+    for (int split = 0; split <= 1; split++) {
+        wakes = broadcasts;
+        for (unsigned i = 0; i < RQ_N; i++) {
+            if (split && i == RQ_N / 2) vk_submit(0, 0, 0);
+            vk_release_write(addr, &value, 4);
+        }
+        assert(g_rheld == g_rtail && broadcasts == wakes);
+        vk_release_write(addr, &value, 4);
+        assert(g_rheld == g_rhead - 1 && g_rheld - g_rtail == (split ? RQ_N / 2 : 0));
+        assert(broadcasts == wakes + split);
+        vk_release_drain();
+        assert(g_rtail == g_rheld && g_rheld == g_rhead && !g_gpu_releases);
+    }
+}
+
 int main(void) {
     g_perf_probes = getenv("SNX_TEST_PROBES") != NULL; /* the same checks again with perform's split (PERF-32) */
     if (g_perf_probes) g_perf.sub[0].carry_v = PERF_SUBS; /* slot 0 as in a long run: a gate 0 would show (PERF-33) */
@@ -726,5 +802,6 @@ int main(void) {
                          : !g_perf_vkx.holds && !g_perf_vkx.holds_owned);
     check_release_cache();
     assert(!g_ractive_payloads);
+    check_unhold_submitted();
     return 0;
 }

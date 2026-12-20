@@ -55,7 +55,7 @@ enum { PRED_NONE = -3, PRED_ZERO = -2, PRED_NONZERO = -1 };
 static Release g_rq[RQ_N];
 static u64 g_rhead, g_rtail; /* releases queued, performed */
 static u64 g_rheld;          /* the first release the stream still holds: those from it on aren't performed yet */
-static u32 g_ractive_payloads; /* excludes superseded slots and syncpoint increments, under g_rlock */
+static u32 g_ractive_payloads; /* excludes syncpoint increments, under g_rlock */
 static u32 g_rincr[SYNC_N];  /* increments queued per syncpoint */
 static PMutex g_rlock = PMUTEX_INIT;
 static PCond g_rcv;
@@ -306,10 +306,11 @@ static void release(Release* r) {
     else
         r->gate =
             r->samples || vk_buf_pending_unsubmitted() || vk_gfx_image_in_flight(1) ? recording : vk_last_submit();
+    int full_unheld = 0;
     pm_lock(&g_rlock);
     if (g_rhead - g_rtail == RQ_N) { /* full: the oldest goes now, held or not */
         g_rheld = g_rhead;
-        if (g_rthread) pc_broadcast(&g_rcv);
+        full_unheld = 1;
         u64 oldest = g_rq[g_rtail % RQ_N].gate, coldest = g_rq[g_rtail % RQ_N].cgate;
         pm_unlock(&g_rlock);
         submit_through(oldest);
@@ -347,8 +348,7 @@ static void release(Release* r) {
             fatal("could not start the GPU release thread: %s", snx_os_error(why, sizeof why));
         }
     }
-    /* Every move of g_rheld broadcasts g_rcv under g_rlock directly after it; a queued release moves nothing and
-       does not wake the release thread. */
+    if (full_unheld && g_rtail != g_rheld) pc_broadcast(&g_rcv);
     pm_unlock(&g_rlock);
     vk_unlock();
 }
@@ -374,6 +374,26 @@ void vk_release_submit(void) {
     release_through(0, 0); /* those no GPU work holds */
     submit_through(gate);
     vk_unlock();
+}
+/* A graphics submit completed recording through submitted: let already-submitted
+   GPU-gated releases drain on release_thread while keeping ungated ones held.
+   Caller holds vk_lock and does not hold g_rlock. */
+void vk_release_unhold_submitted(u64 submitted) {
+    if (!__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE)) return;
+    pm_lock(&g_rlock);
+    u64 next = g_rheld;
+    while (next < g_rhead) {
+        const Release* r = &g_rq[next % RQ_N];
+        if (!r->gate && !r->cgate) break;
+        if (r->gate > submitted) break;
+        next++;
+    }
+    if (next > g_rheld) {
+        const int wake = g_rtail == g_rheld;
+        g_rheld = next;
+        if (wake && g_rthread) pc_broadcast(&g_rcv);
+    }
+    pm_unlock(&g_rlock);
 }
 void vk_release_samples(u64 gva, u32 len, u32 counter, u64 first, u64 end, u64 ticks) {
     Release r;

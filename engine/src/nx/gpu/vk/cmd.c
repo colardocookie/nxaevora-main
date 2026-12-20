@@ -589,6 +589,7 @@ static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo*
         if (g_perf_times) perf_sub_seen(&g_perf, done, plat_ns());
         land_through(done < g_gval ? done : g_gval, 0);
     }
+    if (land) vk_release_unhold_submitted(g_gval);
     SNX_ZONE_END(z_submit);
 }
 
