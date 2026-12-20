@@ -949,7 +949,7 @@ int snx_main(int argc, char** argv) {
         if (frames_bad) WARN("SNX_ARCEUS_PERF_FRAMES expects 0, 2 or 3, keeping 2\n");
         int blit2d_bad;
         g_perf_blit2d_copy = vk_blit2d_copy_parse(getenv("SNX_ARCEUS_PERF_BLIT2D_COPY"), &blit2d_bad);
-        if (blit2d_bad) WARN("SNX_ARCEUS_PERF_BLIT2D_COPY expects 0 or 1, keeping off\n");
+        if (blit2d_bad) WARN("SNX_ARCEUS_PERF_BLIT2D_COPY expects 0 through 2, keeping off\n");
         const char* draw_fast = getenv("SNX_ARCEUS_PERF_DRAW_FAST");
         g_perf_draw_fast = !draw_fast ? 7 :
                            *draw_fast >= '0' && *draw_fast <= '7' && !draw_fast[1] ? *draw_fast - '0' : 0;

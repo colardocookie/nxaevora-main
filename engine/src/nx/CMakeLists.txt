@@ -144,6 +144,7 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/query_predicate.comp NAME query_predicate_sp
                HEADER nx/gpu/vk/query_predicate_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/ftz_probe.comp NAME ftz_probe_spv HEADER nx/gpu/vk/ftz_probe_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/post.vert NAME post_vs_spv HEADER nx/gpu/vk/post_spv.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/depth_blit.frag NAME depth_blit_fs_spv HEADER nx/gpu/vk/post_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/fxaa.frag NAME fxaa_fs_spv HEADER nx/gpu/vk/post_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bicubic.frag NAME bicubic_fs_spv HEADER nx/gpu/vk/post_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/opaque.frag NAME opaque_fs_spv HEADER nx/gpu/vk/post_spv.h)

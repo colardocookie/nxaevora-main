@@ -6,7 +6,7 @@
 static inline int vk_blit2d_copy_parse(const char* value, int* bad) {
     if (bad) *bad = 0;
     if (!value || !*value || (value[0] == '0' && !value[1])) return 0;
-    if (value[0] == '1' && !value[1]) return 1;
+    if ((value[0] == '1' || value[0] == '2') && !value[1]) return value[0] - '0';
     if (bad) *bad = 1;
     return 0;
 }
@@ -24,4 +24,15 @@ static inline int vk_blit2d_use_depth_copy(int enabled, int unscaled, int xfer_o
 
 static inline int vk_blit2d_use_color_copy(int enabled, int unscaled, int same_or_raw_bytes, int xfer_ok) {
     return enabled && unscaled && same_or_raw_bytes && xfer_ok;
+}
+
+static inline int vk_blit2d_use_depth_shader(int mode, int unscaled, int has_blit, int sampled_ok, int ds_att_ok,
+                                             int single_layer, int full_cover, int dst_defined) {
+    return mode >= 2 && !unscaled && !has_blit && sampled_ok && ds_att_ok && single_layer &&
+           (full_cover || dst_defined);
+}
+
+/* The shader computes pixel * source + source / 2 in 32 bits on each axis. */
+static inline int vk_blit2d_depth_extents_ok(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) {
+    return sw && sh && dw && dh && sw <= UINT16_MAX && sh <= UINT16_MAX && dw <= UINT16_MAX && dh <= UINT16_MAX;
 }
