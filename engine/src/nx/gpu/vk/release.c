@@ -22,6 +22,7 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/vk/release_page_mask.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
@@ -46,6 +47,7 @@ typedef struct {
        is known to be without the GPU, PRED_ZERO or PRED_NONZERO, or PRED_NONE when no predicate can be had */
     int pred;
     u8 cpu_valid; /* a single GPU page, including a cached translation miss */
+    u8 pm_tracked; /* owns one reference in g_rpage_mask */
     u64 cpu;      /* its backing address at enqueue, zero if unmapped */
 } Release;
 enum { PRED_NONE = -3, PRED_ZERO = -2, PRED_NONZERO = -1 };
@@ -55,6 +57,8 @@ enum { PRED_NONE = -3, PRED_ZERO = -2, PRED_NONZERO = -1 };
 static Release g_rq[RQ_N];
 static u64 g_rhead, g_rtail; /* releases queued, performed */
 static u64 g_rheld;          /* the first release the stream still holds: those from it on aren't performed yet */
+int g_perf_release_mask;
+static RelPageMask g_rpage_mask; /* under g_rlock */
 static u32 g_ractive_payloads; /* excludes syncpoint increments, under g_rlock */
 static u32 g_rincr[SYNC_N];  /* increments queued per syncpoint */
 static PMutex g_rlock = PMUTEX_INIT;
@@ -113,6 +117,11 @@ static void rix_track(Release* r, u64 seq, int delta) {
     if (delta > 0) {
         r->cpu_valid = (r->gva & 4095) + r->len <= 4096;
         r->cpu = r->cpu_valid ? gmmu_translate(r->gva) : 0;
+        r->pm_tracked = (u8)(g_perf_release_mask && r->cpu_valid && r->cpu &&
+                             rel_pm_add(&g_rpage_mask, r->cpu, r->len));
+    } else if (r->pm_tracked) {
+        rel_pm_remove(&g_rpage_mask, r->cpu, r->len);
+        r->pm_tracked = 0;
     }
     g_ractive_payloads += delta;
     if (!r->cpu || (r->cpu & 3) || (r->len & 3) || (r->cpu & 4095) + r->len > 4096) {
@@ -459,10 +468,14 @@ typedef struct {
     u64 gva, len;
     u32 n;
     int all;
-    struct {
-        u64 cpu, n;
-    } run[QUERY_RUNS];
+    u64 cpu[QUERY_RUNS], span[QUERY_RUNS];
 } QueryRuns;
+/* Only a complete translation and a fully indexed queue can rule out an overlap.
+   A granule hit still needs the exact byte and alias checks. */
+static int rpage_mask_miss(const QueryRuns* q) {
+    return g_perf_release_mask && !q->all && g_rpage_mask.tracked == g_ractive_payloads &&
+           !rel_pm_hit_runs(&g_rpage_mask, q->cpu, q->span, q->n);
+}
 static void query_runs(u64 gva, u64 len, QueryRuns* q) {
     q->gva = gva;
     q->len = len;
@@ -472,14 +485,14 @@ static void query_runs(u64 gva, u64 len, QueryRuns* q) {
         u64 b = gva + off, other = gmmu_translate(b), span = 4096 - (b & 4095);
         if (span > len - off) span = len - off;
         if (other) {
-            if (q->n && q->run[q->n - 1].cpu + q->run[q->n - 1].n == other)
-                q->run[q->n - 1].n += span;
+            if (q->n && q->cpu[q->n - 1] + q->span[q->n - 1] == other)
+                q->span[q->n - 1] += span;
             else if (q->n == QUERY_RUNS) {
                 q->all = 1;
                 return;
             } else {
-                q->run[q->n].cpu = other;
-                q->run[q->n].n = span;
+                q->cpu[q->n] = other;
+                q->span[q->n] = span;
                 q->n++;
             }
         }
@@ -498,7 +511,7 @@ static int release_overlaps_runs(const Release* r, const QueryRuns* q) {
         u32 n = 4096 - (u32)(a & 4095);
         if (n > r->len - at) n = r->len - at;
         for (u32 k = 0; cpu && k < q->n; k++) {
-            u64 other = q->run[k].cpu, span = q->run[k].n;
+            u64 other = q->cpu[k], span = q->span[k];
             if (other >= cpu ? other - cpu < n : cpu - other < span) return 1;
         }
         at += n;
@@ -524,6 +537,7 @@ static int release_find_runs(u64 gva, u64 len, u32 id, int all, u64* gate, u64* 
     if (len && !all) {
         if (!g_ractive_payloads) return 0;
         query_runs(gva, len, &q);
+        if (rpage_mask_miss(&q)) return 0;
     }
     for (u64 i = g_rhead; i-- > g_rtail;) {
         const Release* r = &g_rq[i % RQ_N];
@@ -577,7 +591,9 @@ static int release_read_state(u64 gva, u64 len) {
 static int release_read_runs(u64 gva, u64 len) {
     QueryRuns runs;
     int r = 0;
+    if (!g_ractive_payloads) return 0;
     query_runs(gva, len, &runs);
+    if (rpage_mask_miss(&runs)) return 0;
     for (u64 i = g_rtail; i < g_rhead && r >= 0; i++) {
         const Release* q = &g_rq[i % RQ_N];
         if (!release_overlaps_runs(q, &runs)) continue;
