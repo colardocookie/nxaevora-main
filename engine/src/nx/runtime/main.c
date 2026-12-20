@@ -18,6 +18,7 @@
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/vk/uma_own.h"
+#include "nx/gpu/vk/blit_async.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/maxwell/const_fast.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
@@ -953,6 +954,9 @@ int snx_main(int argc, char** argv) {
         int uma_own_bad;
         g_perf_uma_own = vk_uma_own_parse(getenv("SNX_ARCEUS_PERF_UMA_OWN"), &uma_own_bad);
         if (uma_own_bad) WARN("SNX_ARCEUS_PERF_UMA_OWN expects 0 or 1, keeping off\n");
+        int blit_bad;
+        g_perf_blit_async = vk_blit_async_parse(getenv("SNX_ARCEUS_PERF_BLIT_ASYNC"), &blit_bad);
+        if (blit_bad) WARN("SNX_ARCEUS_PERF_BLIT_ASYNC expects 0 or 1, keeping off\n");
         int barrier_bad;
         g_perf_barrier_coalesce = vk_barrier_coalesce_parse(getenv("SNX_ARCEUS_PERF_BARRIER_COALESCE"), &barrier_bad);
         if (barrier_bad) WARN("SNX_ARCEUS_PERF_BARRIER_COALESCE expects 0 through 7, keeping all barriers\n");

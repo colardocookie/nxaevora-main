@@ -10,10 +10,14 @@
    Under vk_lock, in the frame's command buffer */
 #include <string.h>
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/blit_async.h"
+#include "nx/memory/own.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/memory/mem.h"
 #include "nx/runtime/platform/log.h"
+
+int g_perf_blit_async;
 
 static u64 up(u64 v, u64 a) { return (v + a - 1) / a * a; }
 
@@ -39,30 +43,50 @@ static int blit(const GpuBlit* b) {
     u64 at_a = 0, at_t = up(b->src.bl ? (u64)pa * b->src.h : sspan, 16);
     u64 at_b = up(at_t + 4ull * (n + rows), 16), at_c = up(at_b + (u64)pb * rows, 16);
     u64 used = at_c + (b->dst.bl ? (u64)pc * rows : 0) + 16;
-    VkBuffer sb, db, tb, scr;
+    VkBuffer sb, db, tb, scr, dst;
+    u64 dst_off;
     VkCommandBuffer cb;
-    VkOwnRes* d;
+    VkOwnRes* d = NULL;
     int ok = 1;
     if (!n || !rows) return 1;
     perf_pass_why(PE_IMAGE);
     vk_render_end();
-    if (sspan > g_vk.alloc_cap || dspan > g_vk.alloc_cap || !(scr = vk_bl_scratch(used, &cap))) return 0;
+    if (sspan > g_vk.alloc_cap || dspan > g_vk.alloc_cap) return 0;
+    /* A zero address is a dummy binding to vk_buf_copy_writable. A target flush can submit
+       work and change the destination bytes, so finish it before allocating or taking snapshots. */
+    const int async_want = g_perf_blit_async && b->dst.addr &&
+                           vk_blit_async_ok(g_perf_blit_async, own_traps(), dspan, g_vk.alloc_cap);
+    if (async_want) vk_rt_before_write(b->dst.addr, dspan);
+    if (!(scr = vk_bl_scratch(used, &cap))) return 0;
     u32* t = (u32*)vk_stage(4ull * (n + rows), vk_stage_align(), &tb, &tat);
     if (!t || !stage_range(b->src.addr, sspan, &sb, &sat)) return 0;
     memcpy(t, b->scol, 4ull * n);
     memcpy(t + n, b->srow, 4ull * rows);
     snx_le32_array(t, (size_t)n + rows); /* the device reads the tables' words little-endian */
-    d = vk_own_res_new(dspan);
-    if (!d || !stage_range(b->dst.addr, dspan, &db, &dat)) {
-        if (d) vk_own_res_unref(d);
-        return 0;
+    int async_dst = 0;
+    if (async_want) {
+        vk_buf_writable_abort();
+        async_dst = vk_buf_copy_writable(b->dst.addr, (u32)dspan, &dst, &dst_off);
+    }
+    if (!async_dst) {
+        d = vk_own_res_new(dspan);
+        if (!d || !stage_range(b->dst.addr, dspan, &db, &dat)) {
+            if (d) vk_own_res_unref(d);
+            return 0;
+        }
+        dst = d->buf;
+        dst_off = 0;
     }
     cb = vk_cmd();
-    {
-        VkBufferCopy c[3] = {{dat, 0, dspan}, {tat, at_t, 4ull * (n + rows)}, {sat, at_a, sspan}};
-        rec_CmdCopyBuffer(cb, db, d->buf, 1, &c[0]);
-        rec_CmdCopyBuffer(cb, tb, scr, 1, &c[1]);
-        if (!b->src.bl) rec_CmdCopyBuffer(cb, sb, scr, 1, &c[2]); /* pitch linear rows as they are */
+    if (!async_dst) {
+        VkBufferCopy init = {dat, 0, dspan};
+        rec_CmdCopyBuffer(cb, db, dst, 1, &init);
+    }
+    VkBufferCopy table = {tat, at_t, 4ull * (n + rows)};
+    rec_CmdCopyBuffer(cb, tb, scr, 1, &table);
+    if (!b->src.bl) {
+        VkBufferCopy src = {sat, at_a, sspan};
+        rec_CmdCopyBuffer(cb, sb, scr, 1, &src);
     }
     vk_all_barrier(cb);
     VkBlMove ms = {b->src.wb, b->src.h, b->src.bh, b->src.bd, 0, b->src.h, b->src.z, 1, pa};
@@ -74,7 +98,7 @@ static int blit(const GpuBlit* b) {
     }
     if (ok && b->dst.bl) {
         vk_bl_range(&md, &dlo, &dhi);
-        ok = vk_bl_move(cb, &md, 0, d->buf, dlo, scr, at_c);
+        ok = vk_bl_move(cb, &md, 0, dst, dst_off + dlo, scr, at_c);
     }
     vk_all_barrier(cb);
     ok = ok && vk_tc_blit(cb, b->bpp, b->fmt, nb, rows, scr, used, at_a, pa, at_t, at_t + 4ull * n, scr, at_b, pb);
@@ -83,27 +107,33 @@ static int blit(const GpuBlit* b) {
         if (b->dst.bl)
             vk_copy_rows(cb, scr, at_b, pb, scr, at_c + (u64)b->x0 * bd, pc, nb, rows);
         else
-            vk_copy_rows(cb, scr, at_b, pb, d->buf, (u64)b->y0 * b->dst.pitch + (u64)b->x0 * bd, b->dst.pitch, nb,
-                         rows);
+            vk_copy_rows(cb, scr, at_b, pb, dst, dst_off + (u64)b->y0 * b->dst.pitch + (u64)b->x0 * bd,
+                         b->dst.pitch, nb, rows);
         vk_all_barrier(cb);
-        if (b->dst.bl) ok = vk_bl_move(cb, &md, 1, d->buf, dlo, scr, at_c);
+        if (b->dst.bl) ok = vk_bl_move(cb, &md, 1, dst, dst_off + dlo, scr, at_c);
         vk_all_barrier(cb);
     }
     if (ok) {
-        u64 off = 0;
-        while (off < dspan) {
-            u64 cpu = 0, k = gmmu_run(b->dst.addr + off, dspan - off, &cpu);
-            if (!k) {
-                k = 0x1000 - ((b->dst.addr + off) & 0xFFF);
-                if (k > dspan - off) k = dspan - off;
-            } else
-                vk_own_publish(cpu, k, d, off);
-            off += k;
+        if (async_dst)
+            vk_buf_writable_commit();
+        else {
+            u64 off = 0;
+            while (off < dspan) {
+                u64 cpu = 0, k = gmmu_run(b->dst.addr + off, dspan - off, &cpu);
+                if (!k) {
+                    k = 0x1000 - ((b->dst.addr + off) & 0xFFF);
+                    if (k > dspan - off) k = dspan - off;
+                } else
+                    vk_own_publish(cpu, k, d, off);
+                off += k;
+            }
         }
         gpu_mem_written_by(b->dst.addr, dspan, GPU_WRITER_COPY);
-    } else
+    } else {
+        if (async_dst) vk_buf_writable_abort();
         LOG_LIMIT(4, "gpu: a 2D blit of %ux%u pixels exceeds the device's limits: skipped\n", n, rows);
-    vk_own_res_unref(d);
+    }
+    if (d) vk_own_res_unref(d);
     return ok;
 }
 int vk_blit_mem(const GpuBlit* b) {

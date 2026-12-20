@@ -5,6 +5,7 @@
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
 #include "nx/gpu/renderer.h"
+#include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/maxwell/kepler_compute_regs.h"
 #include "nx/gpu/maxwell/engines_int.h"
@@ -1064,6 +1065,14 @@ static int blit_case(GpuDmaSide src, GpuDmaSide dst, u32 bpp, u32 x0, u32 y0, u3
     g.src.addr += DMA_GA, g.dst.addr += DMA_GA;
     c.src.addr += DMA_GB, c.dst.addr += DMA_GB;
     CHECK(g_renderer->blit_mem(&g));
+    if (g_perf_blit_async) {
+        /* A read of the first byte should land the pending destination before the comparison. */
+        vk_lock();
+        int pending = vk_buf_pending(g.dst.addr, 1);
+        vk_unlock();
+        CHECK(pending);
+        gmem_need(g.dst.addr, 1);
+    }
     blit_mem_ref(&c);
     CHECK(!memcmp(GP(DMA_A), GP(DMA_B), DMA_SPAN));
     return 0;
@@ -1276,6 +1285,12 @@ int main(int argc, char** argv) {
     CHECK(!check_nvdec_vic());
     CHECK(!check_dma());
     CHECK(!check_blit());
+    if (!own_traps()) {
+        g_perf_blit_async = 1;
+        CHECK(!check_blit());
+        g_perf_blit_async = 0;
+        puts("headless Vulkan: deferred memory blits match the CPU reference");
+    }
     CHECK(!check_rt_overlap());
     /* the pipeline workers: pipeline_threads when given, else a quarter of the CPUs, two to six */
     CHECK(vk_pipeline_worker_count(0, 8) == 6 && vk_pipeline_worker_count(0, 12) == 10 &&
