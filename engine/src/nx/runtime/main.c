@@ -15,6 +15,7 @@
 #include "nx/gpu/nvn/diag/draw_record.h"
 #include "nx/gpu/nvn/nvn_cmdlist.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/blit2d_copy.h"
 #include "nx/gpu/vk/defer_clear.h"
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/src_fast.h"
@@ -942,6 +943,9 @@ int snx_main(int argc, char** argv) {
         int defer_clear_bad;
         g_perf_defer_clear = vk_defer_clear_parse(getenv("SNX_ARCEUS_PERF_DEFER_CLEAR"), &defer_clear_bad);
         if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0 or 1, keeping off\n");
+        int blit2d_bad;
+        g_perf_blit2d_copy = vk_blit2d_copy_parse(getenv("SNX_ARCEUS_PERF_BLIT2D_COPY"), &blit2d_bad);
+        if (blit2d_bad) WARN("SNX_ARCEUS_PERF_BLIT2D_COPY expects 0 or 1, keeping off\n");
         const char* draw_fast = getenv("SNX_ARCEUS_PERF_DRAW_FAST");
         g_perf_draw_fast = !draw_fast ? 7 :
                            *draw_fast >= '0' && *draw_fast <= '7' && !draw_fast[1] ? *draw_fast - '0' : 0;

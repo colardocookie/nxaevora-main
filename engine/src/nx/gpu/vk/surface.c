@@ -16,6 +16,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/blit2d_copy.h"
 #include "nx/gpu/vk/zt_parts.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/pending_pages.h"
@@ -1755,6 +1756,8 @@ int vk_cache_image_create(const VkImageCreateInfo* ii, VkImage* img, VmaAllocati
     return 0;
 }
 
+int g_perf_blit2d_copy = 0;
+
 /* A 2D blit whose source is a depth target: the game copies the depth buffer's texels as a color surface of their
    size (Pokemon Legends Z-A blits its D24S8 depth as BGRA8 into another depth buffer, which its lighting tests
    against, and halves it for half-size passes). The texels are copied whole on the console, so here the depth and
@@ -1762,12 +1765,16 @@ int vk_cache_image_create(const VkImageCreateInfo* ii, VkImage* img, VmaAllocati
    Depth targets don't reach guest memory, so a copy through memory would leave it undefined: black lighting. 0 when
    the surfaces don't describe that (another texel size, or a source of another size than the target) */
 static int blit_depth(Surf* st, const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy,
-                      double sdx, double sdy) {
+                      double sdx, double sdy, int* scaled) {
     u32 fmt = st->fkey & 0xFFFF, tile = (d->linear ? 0x1000u : 0) | (d->bh << 4);
     Surf* dt;
     if (vk_rt_format(s->format).bpp != vk_zt_format(fmt).bpp || s->format != d->format || s->width != st->w ||
-        s->height < st->h || !blit_ok(st->f.vk, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT))
+        s->height < st->h)
         return 0;
+    const int has_blit = blit_ok(st->f.vk, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT);
+    const int has_xfer = g_perf_blit2d_copy &&
+                         blit_ok(st->f.vk, VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
+    if (!has_blit && !has_xfer) return 0;
     vk_surf_touch(st); /* used now: making the destination may evict what wasn't */
     dt = vk_zt_array(d->addr, d->width, d->height, fmt, tile, 1, 0);
     if (!dt || dt == st || dt->f.vk != st->f.vk) return 0;
@@ -1782,21 +1789,37 @@ static int blit_depth(Surf* st, const Surf2D* s, const Surf2D* d, int dx, int dy
     if (X1 > (i32)dt->sw) X1 = (i32)dt->sw;
     if (Y1 > (i32)dt->sh) Y1 = (i32)dt->sh;
     if (x1 <= x0 || y1 <= y0 || X1 <= dx || Y1 <= dy || x0 < 0 || y0 < 0 || dx < 0 || dy < 0) return 0;
+    const int unscaled = vk_blit2d_rect_unscaled(x0, y0, x1, y1, dx, dy, X1, Y1);
+    *scaled = !unscaled;
+    const int use_copy = vk_blit2d_use_depth_copy(g_perf_blit2d_copy, unscaled, has_xfer);
+    if (!use_copy && !has_blit) return 0;
     vk_rt_note_read(st);
+    if (!vk_surf_defined(st)) return 0;
     VkCommandBuffer cb = vk_cmd();
-    vk_surf_use(cb, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
-                VK_ACCESS_2_TRANSFER_READ_BIT);
-    vk_surf_use(cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
-                VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    /* one aspect a region; nearest, as filtering packed depth and stencil bits as color would only mix them */
-    VkImageBlit b[2] = {{.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, st->base_layer, 1},
-                         .srcOffsets = {{x0, y0, 0}, {x1, y1, 1}},
-                         .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, dt->base_layer, 1},
-                         .dstOffsets = {{dx, dy, 0}, {X1, Y1, 1}}}};
-    b[1] = b[0];
-    b[1].srcSubresource.aspectMask = b[1].dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
-    rec_CmdBlitImage(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                     st->f.stencil ? 2 : 1, b, VK_FILTER_NEAREST);
+    VkPipelineStageFlags2 stage = use_copy ? VK_PIPELINE_STAGE_2_COPY_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT;
+    vk_surf_use(cb, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage, VK_ACCESS_2_TRANSFER_READ_BIT);
+    vk_surf_use(cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    /* Keep depth and stencil in separate regions for both commands. */
+    if (use_copy) {
+        VkImageCopy c[2] = {{.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, st->base_layer, 1},
+                             .srcOffset = {x0, y0, 0},
+                             .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, dt->base_layer, 1},
+                             .dstOffset = {dx, dy, 0},
+                             .extent = {(u32)(x1 - x0), (u32)(y1 - y0), 1}}};
+        c[1] = c[0];
+        c[1].srcSubresource.aspectMask = c[1].dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        rec_CmdCopyImage(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dt->img,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, st->f.stencil ? 2 : 1, c);
+    } else {
+        VkImageBlit b[2] = {{.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, st->base_layer, 1},
+                             .srcOffsets = {{x0, y0, 0}, {x1, y1, 1}},
+                             .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, dt->base_layer, 1},
+                             .dstOffsets = {{dx, dy, 0}, {X1, Y1, 1}}}};
+        b[1] = b[0];
+        b[1].srcSubresource.aspectMask = b[1].dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        rec_CmdBlitImage(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dt->img,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, st->f.stencil ? 2 : 1, b, VK_FILTER_NEAREST);
+    }
     xfb_order_surf_write(dt, XFB_ORDER_SRC_COPY);
     vk_surf_wrote(dt);
     if (dx == 0 && dy == 0 && X1 == (i32)dt->sw && Y1 == (i32)dt->sh)
@@ -1819,15 +1842,20 @@ static int blit_copies_bytes(const Surf* st, const Surf* dt, u32 src_format) {
 int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
               double sdy) {
     Surf* st = vk_rt_find(s->addr);
-    if (st && st->f.depth && vk_surf_defined(st) && dw > 0 && dh > 0)
-        return blit_depth(st, s, d, dx, dy, dw, dh, sx, sy, sdx, sdy);
-    if (!st || st->f.depth || !vk_surf_defined(st) || dw <= 0 || dh <= 0) return 0;
+    const int depth = st && st->f.depth;
+    int scaled = sdx != 1.0 || sdy != 1.0; /* requested scale until both image rectangles are known */
+    if (!st || !vk_surf_defined(st) || dw <= 0 || dh <= 0) goto fallback;
+    if (depth) {
+        if (blit_depth(st, s, d, dx, dy, dw, dh, sx, sy, sdx, sdy, &scaled)) return 1;
+        goto fallback;
+    }
+    const int blit_src = blit_ok(st->f.vk, VK_FORMAT_FEATURE_BLIT_SRC_BIT);
+    const int xfer_src = g_perf_blit2d_copy && blit_ok(st->f.vk, VK_FORMAT_FEATURE_TRANSFER_SRC_BIT);
+    if (!blit_src && !xfer_src) goto fallback;
     vk_surf_touch(st); /* used now: making the destination may evict what wasn't */
     u32 tile = (d->linear ? 0x1000u : 0) | (d->bh << 4);
     Surf* dt = vk_rt(d->addr, d->width, d->height, d->format, tile, 0, d->pitch);
-    if (!dt || dt == st || dt->f.depth || st->f.is_int != dt->f.is_int) return 0;
-    if (!blit_ok(st->f.vk, VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !blit_ok(dt->f.vk, VK_FORMAT_FEATURE_BLIT_DST_BIT))
-        return 0;
+    if (!dt || dt == st || dt->f.depth || st->f.is_int != dt->f.is_int) goto fallback;
     /* in the images' pixels: targets are scaled */
     float S = g_vk_scale;
     i32 x0 = (i32)(sx * S), y0 = (i32)(sy * S), x1 = (i32)((sx + sdx * dw) * S + 0.5),
@@ -1840,23 +1868,28 @@ int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, 
     if (X1 > (i32)dt->sw) X1 = (i32)dt->sw;
     if (Y1 > (i32)dt->sh) Y1 = (i32)dt->sh;
     /* a region starting outside either image (the source's corner can be negative): the front end copies it */
-    if (x1 <= x0 || y1 <= y0 || X1 <= dx || Y1 <= dy || x0 < 0 || y0 < 0 || dx < 0 || dy < 0) return 0;
-    int scaled = x1 - x0 != X1 - dx || y1 - y0 != Y1 - dy;
+    if (x1 <= x0 || y1 <= y0 || X1 <= dx || Y1 <= dy || x0 < 0 || y0 < 0 || dx < 0 || dy < 0) goto fallback;
+    scaled = !vk_blit2d_rect_unscaled(x0, y0, x1, y1, dx, dy, X1, Y1);
     /* the 2D engine reads the source in its own format, which can differ from the target's in encoding only (an sRGB
        target read as UNORM): vkCmdBlitImage would convert from the image's format. An unscaled copy between equal 2D
        formats copies the bytes, as the hardware does */
     int other_format = st->f.vk != vk_rt_format(s->format).vk;
     int bytes = other_format && !scaled && blit_copies_bytes(st, dt, s->format);
+    const int same_or_raw = (!other_format && st->f.vk == dt->f.vk) || bytes;
+    const int has_xfer = xfer_src && blit_ok(dt->f.vk, VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
+    const int use_copy = vk_blit2d_use_color_copy(g_perf_blit2d_copy, !scaled, same_or_raw, has_xfer);
+    const int has_blit = blit_src && blit_ok(dt->f.vk, VK_FORMAT_FEATURE_BLIT_DST_BIT);
+    if (!use_copy && !has_blit) goto fallback;
     if (other_format && !bytes)
         LOG_LIMIT(4, "vulkan: a 2D blit reads the target at %llx (format %x) as format %x: converted from the target's\n",
                   (unsigned long long)st->gva, st->fkey & 0xFFFF, s->format);
     vk_rt_note_read(st);
-    if (!vk_surf_defined(st)) return 0;
+    if (!vk_surf_defined(st)) goto fallback;
     VkCommandBuffer cb = vk_cmd();
-    VkPipelineStageFlags2 stage = bytes ? VK_PIPELINE_STAGE_2_COPY_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT;
+    VkPipelineStageFlags2 stage = use_copy || bytes ? VK_PIPELINE_STAGE_2_COPY_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT;
     vk_surf_use(cb, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage, VK_ACCESS_2_TRANSFER_READ_BIT);
     vk_surf_use(cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    if (bytes) {
+    if (use_copy || bytes) {
         VkImageCopy c = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, st->base_layer, 1},
                          .srcOffset = {x0, y0, 0},
                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, dt->base_layer, 1},
@@ -1882,6 +1915,14 @@ int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, 
         vk_rt_drawn(dt);
     vk_surf_touch(dt);
     return 1;
+
+fallback:
+    if (g_perf_blit2d_copy == 1)
+        LOG_LIMIT(8, "vulkan: blit2d fallback: src=%llx fmt=%x %ux%u dst=%llx fmt=%x %ux%u "
+                     "rect=%dx%d st=%d depth=%d scaled=%d\n",
+                  (unsigned long long)s->addr, s->format, s->width, s->height, (unsigned long long)d->addr,
+                  d->format, d->width, d->height, dw, dh, st != NULL, depth, scaled);
+    return 0;
 }
 
 /* a save state's load: every texture and render target goes, as guest memory under them is the state's now */
