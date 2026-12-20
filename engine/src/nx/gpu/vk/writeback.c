@@ -32,7 +32,7 @@ static void landing_put(void* ctx, u32 from, u32 n) {
     if (d->dst)
         memcpy(d->dst + from, d->res + from, n);
     else
-        gmem_write(d->addr + from, d->res + from, n);
+        gmem_write_by(d->addr + from, d->res + from, n, GPU_WRITER_LANDING);
     if (g_perf_times > 1) gpu_mem_landed(d->addr + from, n); /* PERF-23, SNX_ARCEUS_PERF_TIMES=2 */
 }
 /* SNX_ARCEUS_PERF_TIMES (PERF-23): the span a 64-byte masked store of landing_masked wrote, for the record as
@@ -138,7 +138,7 @@ static int write_changed(u64 addr, const u8* res, const u8* org, u32 size, Landi
             if (dst)
                 memcpy(dst + start, res + start, i - start);
             else
-                gmem_write(addr + start, res + start, i - start);
+                gmem_write_by(addr + start, res + start, i - start, GPU_WRITER_LANDING);
             if (g_perf_times > 1) gpu_mem_landed(addr + start, i - start); /* PERF-23, SNX_ARCEUS_PERF_TIMES=2 */
             written += i - start;
             changed = 1;

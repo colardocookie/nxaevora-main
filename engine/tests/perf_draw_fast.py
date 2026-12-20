@@ -39,7 +39,7 @@ typedef struct { u32 width, height; } VkExtent2D;
 typedef struct { u32 r3d[0x600], r3d_dirty, inline_indices[8]; } GpuChannel;
 typedef struct { u64 gw, gva; } Surf;
 static struct { u32 pend; int check; } g_draw;
-enum { R3D_TARGETS = 128 };
+enum { R3D_TARGETS = 128, VK_DYN_UBO_MAX_PER_STAGE = 4 };
 static u32 g_vk_present, g_vk_surf_epoch, map_gen, epoch, g_wclock = 1;
 static u64 gen = 1, compute, adds;
 static int g_ww = 1, g_wscan_failed, g_wchg_n, g_wres_n, pending, cs_pending;
@@ -88,6 +88,8 @@ static int vbs, pcs, ibs;
 #define rec_CmdBindVertexBuffers2(...) (++vbs)
 #define rec_CmdPushConstants(...) (++pcs)
 #define rec_CmdBindIndexBuffer(...) (++ibs)
+#define rec_CmdBindPipeline(...) ((void)0)
+static VkPipeline pipe;
 static struct { int has_dynamic_stride; } g_vk;
 static struct Plan { VkDeviceSize stride[33]; } plan;
 static struct Key { u32 nbind; } key;
@@ -100,6 +102,7 @@ static void record(int fresh) {
     const struct Plan* pl = &plan;
     if (fresh) memset(&g_dyn, 0, sizeof g_dyn);
 """
+body += section("    if (fresh || g_dyn.pipe != pipe) {", "    if (g_vk.has_feedback_dynamic)")
 body += section("    if (k->nbind) {\n        const VkDeviceSize* stride", "    VkViewport vp = vk_render_viewport(r);")
 body += section("    if (!(g_perf_draw_fast & 1) || draw_push", "    vk_query_draw(")
 body += section("        if (!(g_perf_draw_fast & 1) || draw_indices", "        /* quads made")
@@ -132,6 +135,14 @@ static void commands(void) {
         itype++; record(0); assert(ibs == 4);
         record(1); assert(ibs == 5 && pcs == 4 && vbs == 8);
         key.nbind = 0; record(0); assert(vbs == 8);
+        key.nbind = 33;
+        g_vk.has_dynamic_stride = 1;
+        pipe = 1;
+        record(1);
+        assert(vbs == 9);
+        pipe = 2;
+        record(0); /* a new pipeline binds the same vertex buffers again */
+        assert(vbs == 10);
     }
     vbs = pcs = ibs = 0;
 }

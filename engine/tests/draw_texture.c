@@ -29,6 +29,11 @@ int gmem_read(u64 gva, void* dst, u64 size) {
     return 0;
 }
 int gmem_write(u64 gva, const void* src, u64 size) { return (void)gva, (void)src, (void)size, 0; }
+int gmem_write_by(u64 gva, const void* src, u64 size, GpuWriter who) {
+    return (void)who, gmem_write(gva, src, size);
+}
+int g_xfb_order_on;
+void xfb_order_write(u64 gva, u64 len, u8 src) { (void)gva, (void)len, (void)src; }
 u32 gmem_r32(u64 gva) { return (void)gva, 0; }
 void gmem_w32(u64 gva, u32 v) { (void)gva, (void)v; }
 u64 gmmu_translate(u64 gva) { return gva; }

@@ -926,14 +926,48 @@ add_test(NAME own_defer COMMAND snx-test-own-defer)
 add_executable(snx-test-src-fast src_fast.c)
 snx_test_target(snx-test-src-fast 11)
 add_test(NAME src_fast COMMAND snx-test-src-fast)
+add_executable(snx-test-barrier-coalesce barrier_coalesce.c)
+snx_test_target(snx-test-barrier-coalesce 11)
+add_test(NAME barrier_coalesce COMMAND snx-test-barrier-coalesce)
+foreach(t dyn_ubo own_arena)
+    string(REPLACE "_" "-" suffix "${t}")
+    add_executable(snx-test-${suffix} ${t}.c)
+    snx_test_target(snx-test-${suffix} 11)
+    add_test(NAME ${t} COMMAND snx-test-${suffix})
+endforeach()
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME perf_draw_fast COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/perf_draw_fast.py"
              "${CMAKE_C_COMPILER}")
+    foreach(t barrier_record compute_submit dyn_ubo_bind own_arena_cache)
+        add_test(NAME ${t} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/${t}.py"
+                 "${CMAKE_C_COMPILER}")
+    endforeach()
 endif()
 
 add_executable(snx-test-perf-times perf_times.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/perf_times.c")
 snx_test_target(snx-test-perf-times 11)
 add_test(NAME perf_times COMMAND snx-test-perf-times)
+
+add_executable(snx-test-first-use first_use.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/first_use.c")
+snx_test_target(snx-test-first-use 11)
+add_test(NAME first_use COMMAND snx-test-first-use)
+
+add_executable(snx-test-cs-prepare cs_prepare.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/cs_prepare.c"
+                                               "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
+snx_test_target(snx-test-cs-prepare 11)
+add_test(NAME cs_prepare COMMAND snx-test-cs-prepare)
+
+# The graphics pipeline libraries' key checks, sub keys and state fills (gpu/vk/pipe_parts.c), with Vulkan stubs
+add_executable(snx-test-pipe-parts pipe_parts.c)
+snx_test_target(snx-test-pipe-parts 11)
+target_link_libraries(snx-test-pipe-parts PRIVATE snx_nx_flags)
+add_test(NAME pipe_parts COMMAND snx-test-pipe-parts)
+
+# SNX_ARCEUS_XFB_ORDER's pure frame analysis (gpu/vk/xfb_order.c), with written event lists
+add_executable(snx-test-xfb-order xfb_order.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/xfb_order.c")
+snx_test_target(snx-test-xfb-order 11)
+target_include_directories(snx-test-xfb-order PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME xfb_order COMMAND snx-test-xfb-order)
 
 add_executable(snx-test-frame-log frame_log.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/frame_log.c")
 snx_test_target(snx-test-frame-log 11)

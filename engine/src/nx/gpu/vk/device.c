@@ -11,6 +11,7 @@
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/pipe_parts.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/upscaler_needs.h"
 #include "nx/gpu/vk/validation_lines.h"
@@ -267,7 +268,30 @@ static int device_rating(VkPhysicalDevice pd, const VkPhysicalDeviceProperties* 
     return device_score(pd, p, &gf, &cf, &gq);
 }
 
+#define PIPE_PARTS_MISSING_MAX 256u
+static int pipe_parts_want(void) {
+    static int read, on;
+    if (read) return on;
+    read = 1;
+    const char* v = getenv("SNX_ARCEUS_PIPE_PARTS");
+    on = pipe_parts_enabled(v);
+    return on;
+}
+static void pipe_parts_name(char* out, size_t size, const char* name) {
+    size_t at = strlen(out);
+    if (at && at + 2 < size) {
+        out[at++] = ',';
+        out[at++] = ' ';
+        out[at] = 0;
+    }
+    if (at < size) snprintf(out + at, size - at, "%s", name);
+}
+
 static int create_device(void) {
+    const int pipe_parts_switch = pipe_parts_want();
+    if (!pipe_parts_switch)
+        LOG("vulkan: SNX_ARCEUS_PIPE_PARTS=0: graphics pipeline libraries are off\n");
+    int pipe_parts_on = 0;
     g_vk.phys = snx_vk_best_device(g_vk.instance, VK_API_VERSION_1_3, device_rating, NULL);
     if (!g_vk.phys) {
         WARN("vulkan: no Vulkan 1.3 device with a suitable %s queue\n", g_opt_headless ? "graphics" : "presentation");
@@ -385,7 +409,8 @@ static int create_device(void) {
     u32 next = 0;
     int has_shader_clock = 0, has_feedback_dynamic = 0, has_cond = 0, has_provoking = 0, video_exts = 0;
     int has_portability = 0, has_reconvergence = 0;
-    int has_calibrated = 0;
+    int has_calibrated = 0, has_pipeline_library = 0, has_graphics_pipeline_library = 0, has_extended_dynamic_state3 = 0;
+    int has_fast_linking = 0;
     if (!g_opt_headless) ext[next++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     {
         SnxVkExtensions e;
@@ -407,6 +432,9 @@ static int create_device(void) {
         has_budget = snx_vk_extensions_has(&e, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
         /* the GPU's clock next to the client's, for the profiler's GPU track (gpuprof.c's calibration) */
         has_calibrated = snx_vk_extensions_has(&e, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+        has_pipeline_library = snx_vk_extensions_has(&e, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+        has_graphics_pipeline_library = snx_vk_extensions_has(&e, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+        has_extended_dynamic_state3 = snx_vk_extensions_has(&e, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
         /* a portability driver's subset must be enabled when it has one (MoltenVK) */
         has_portability = snx_vk_extensions_has(&e, "VK_KHR_portability_subset");
         if (has_portability) ext[next++] = "VK_KHR_portability_subset";
@@ -467,6 +495,10 @@ static int create_device(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
     VkPhysicalDeviceProvokingVertexFeaturesEXT qprov = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT qgpl = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT qeds3 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     /* with the subset enabled, each of its features is off until the device asks for it: a view's swizzle, for one */
     PortabilityFeatures qport = {.sType = PORTABILITY_FEATURES_STYPE};
     int robustness = has_pipeline_robustness && has_robustness2;
@@ -485,9 +517,37 @@ static int create_device(void) {
                            has_reconvergence ? &qreconv : NULL,
                            robustness ? &qpipeline : NULL,
                            robustness ? &qrobust : NULL,
-                           has_shader_clock ? &qclock : NULL};
+                           has_shader_clock ? &qclock : NULL,
+                           pipe_parts_switch && has_graphics_pipeline_library ? &qgpl : NULL,
+                           pipe_parts_switch && has_extended_dynamic_state3 ? &qeds3 : NULL};
     snx_vk_chain(query, sizeof query / sizeof *query);
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &f2);
+    if (pipe_parts_switch && has_graphics_pipeline_library) {
+        VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gplp = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 gpp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &gplp};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &gpp);
+        has_fast_linking = gplp.graphicsPipelineLibraryFastLinking != 0;
+    }
+    if (pipe_parts_switch) {
+        char missing[PIPE_PARTS_MISSING_MAX] = "";
+        if (!has_pipeline_library) pipe_parts_name(missing, sizeof missing, "VK_KHR_pipeline_library");
+        if (!has_graphics_pipeline_library)
+            pipe_parts_name(missing, sizeof missing, "VK_EXT_graphics_pipeline_library");
+        else {
+            if (!qgpl.graphicsPipelineLibrary) pipe_parts_name(missing, sizeof missing, "graphicsPipelineLibrary");
+            if (!has_fast_linking)
+                pipe_parts_name(missing, sizeof missing, "graphicsPipelineLibraryFastLinking");
+        }
+        if (!has_extended_dynamic_state3)
+            pipe_parts_name(missing, sizeof missing, "VK_EXT_extended_dynamic_state3");
+        else if (!qeds3.extendedDynamicState3DepthClampEnable)
+            pipe_parts_name(missing, sizeof missing, "extendedDynamicState3DepthClampEnable");
+        if (missing[0])
+            LOG("vulkan: pipeline libraries are left off: the device does not have %s\n", missing);
+        else
+            pipe_parts_on = 1;
+    }
     g_vk.has_vertex_robustness2 = qpipeline.pipelineRobustness && qrobust.robustBufferAccess2;
     g_vk.has_cond_render = has_cond && qcond.conditionalRendering;
     g_vk.has_provoking_last = has_provoking && qprov.provokingVertexLast;
@@ -637,6 +697,23 @@ static int create_device(void) {
         ext[next++] = VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME;
         ext[next++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
     }
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT fgpl = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
+        .pNext = chain,
+        .graphicsPipelineLibrary = VK_TRUE};
+    if (pipe_parts_on) {
+        chain = &fgpl;
+        ext[next++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME;
+        ext[next++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
+    }
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT feds3 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
+        .pNext = chain,
+        .extendedDynamicState3DepthClampEnable = VK_TRUE};
+    if (pipe_parts_on) {
+        chain = &feds3;
+        ext[next++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
+    }
     u32 nq = g_vk.compute_family == g_vk.gfx_family ? 1 : 2;
     if (g_vk.video_family != ~0u)
         qci[nq++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -763,6 +840,10 @@ static int create_device(void) {
     else
         LOG("vulkan: draws that sample a color target they render to read a copy of it (no attachment feedback "
             "loops)\n");
+    if (pipe_parts_on) {
+        g_vk.has_pipe_parts = 1;
+        LOG("vulkan: graphics pipeline libraries are on, with dynamic depth clamp\n");
+    }
     return 1;
 }
 

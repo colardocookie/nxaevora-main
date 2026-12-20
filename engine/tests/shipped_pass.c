@@ -36,10 +36,10 @@ static void program(u8* d, size_t at) {
 }
 
 /* the RomFS: its files, each at a place of its own in the image (the n-th at n MiB) */
-#define FILES 3
+#define FILES 5
 static struct {
     const char* name;
-    u8 bytes[0x400];
+    u8 bytes[0x1400];
     u64 size;
 } g_files[FILES];
 static int g_peeks[FILES]; /* the reads of each */
@@ -124,7 +124,8 @@ static int walk(int count, int answer, int stop_after, ShipProgress* p) {
 
 int main(void) {
     ShipProgress p;
-    /* a.bnsh with two programs, b.bin of no known kind, c.bfres skipped by its name though it holds one */
+    /* a.bnsh with two programs, b.bin of no known kind, c.bfres skipped by its name though it holds one, d.ptcl
+       (VFXB) with a program in its BNSH, e.ptcl (VFXB) with no program */
     g_files[0].name = "a.bnsh";
     memcpy(g_files[0].bytes, "BNSH", 4);
     program(g_files[0].bytes, 0x100);
@@ -135,30 +136,39 @@ int main(void) {
     g_files[2].name = "c.bfres";
     program(g_files[2].bytes, 0x100);
     g_files[2].size = 0x400;
+    g_files[3].name = "d.ptcl";
+    memcpy(g_files[3].bytes, "VFXB", 4);
+    memcpy(g_files[3].bytes + 0x1000, "BNSH", 4);
+    program(g_files[3].bytes, 0x1100);
+    g_files[3].size = 0x1400;
+    g_files[4].name = "e.ptcl";
+    memcpy(g_files[4].bytes, "VFXB", 4);
+    memcpy(g_files[4].bytes + 0x1000, "BNSH", 4);
+    g_files[4].size = 0x1200;
     program(g_data, 0x100);
     ship_snapshot();
 
     /* a program not handled for want of memory: its source isn't marked, and neither is the whole */
     CHECK(walk(1, SHIP_LACKED, 0, &p) == -1);
-    CHECK(g_sink.programs == 3 && p.programs == 3 && p.programs_done == 3 && p.files == 4 && p.files_seen == 4);
+    CHECK(g_sink.programs == 4 && p.programs == 4 && p.programs_done == 4 && p.files == 6 && p.files_seen == 6);
     CHECK(marks(SHIP_FILE) == 0 && marks(SHIP_ALL) == 0);
     /* stopped by the sink: nothing more handed on, the whole not marked */
     CHECK(walk(1, SHIP_NEW, 2, &p) == 1 && g_sink.programs == 2 && marks(SHIP_ALL) == 0);
     g_sink.nmarked = 0;
     /* translated, one failing as it would on every run: the sources with programs and the whole marked read for this
-       build, b.bin for every build: nothing in it */
-    CHECK(walk(1, SHIP_FAILED, 0, &p) == 0 && g_sink.programs == 3);
-    CHECK(marks(SHIP_FILE) == 2 && marks(SHIP_ALL) == 1 && marks(SHIP_NONE) == 1);
+       build, b.bin and e.ptcl for every build: nothing in them */
+    CHECK(walk(1, SHIP_FAILED, 0, &p) == 0 && g_sink.programs == 4);
+    CHECK(marks(SHIP_FILE) == 3 && marks(SHIP_ALL) == 1 && marks(SHIP_NONE) == 2);
     /* a later walk: the whole was read, so nothing is read again */
     CHECK(walk(1, SHIP_NEW, 0, &p) == 0 && g_sink.programs == 0 && p.files == 0);
     /* another build's walk, which has the SHIP_NONE marks alone: the sources with programs read again, b.bin not */
     keep(SHIP_NONE, FILES);
     memset(g_peeks, 0, sizeof g_peeks);
-    CHECK(walk(1, SHIP_NEW, 0, &p) == 0 && g_sink.programs == 3 && marks(SHIP_ALL) == 1);
-    CHECK(g_peeks[0] > 0 && g_peeks[1] == 0 && p.files_seen == 4);
+    CHECK(walk(1, SHIP_NEW, 0, &p) == 0 && g_sink.programs == 4 && marks(SHIP_ALL) == 1);
+    CHECK(g_peeks[0] > 0 && g_peeks[1] == 0 && g_peeks[3] > 0 && g_peeks[4] == 0 && p.files_seen == 6);
     /* without counting first, a source not marked read is handed on as it is read, and the rest aren't again */
     keep(SHIP_FILE, 1); /* the segment's alone, the first marked: a.bnsh is read again */
-    CHECK(walk(0, SHIP_NEW, 0, &p) == 0 && g_sink.programs == 2 && p.programs == 0 && marks(SHIP_ALL) == 1);
+    CHECK(walk(0, SHIP_NEW, 0, &p) == 0 && g_sink.programs == 3 && p.programs == 0 && marks(SHIP_ALL) == 1);
     CHECK(g_peeks[2] == 0); /* c.bfres, by its name, on no walk */
     ship_release();
 

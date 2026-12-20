@@ -109,8 +109,14 @@ u64 vk_rec_behind(void) {
     return g_rec > 0 ? __atomic_load_n(&g_head, __ATOMIC_ACQUIRE) - __atomic_load_n(&g_tail, __ATOMIC_ACQUIRE) : 0;
 }
 
-/* a command for cb goes through the ring */
-static int rec_on(VkCommandBuffer cb) { return cb == g_rec_cb && g_rec > 0; }
+u8 g_full_barrier_clean;
+/* All rec_Cmd wrappers come here on the producer before either recording path. Count even state changes
+   conservatively: image layout transitions and commands added later must not leave a clean barrier. */
+static int rec_on(VkCommandBuffer cb) {
+    if (cb != g_rec_cb) return 0;
+    if (g_full_barrier_clean) vk_barrier_mark_dirty();
+    return g_rec > 0;
+}
 
 static void wake(void) {
     if (__atomic_load_n(&g_sleep, __ATOMIC_SEQ_CST)) {
@@ -199,6 +205,7 @@ static void begin_run(const void* p) {
     if (!VK_OK(vkBeginCommandBuffer(*(const VkCommandBuffer*)p, &bi))) vk_rec_mark_failed();
 }
 void vk_rec_begin(VkCommandBuffer cb) {
+    vk_barrier_mark_dirty();
     g_rec_cb = cb;
     if (!rec_enabled()) {
         begin_run(&cb);
@@ -299,6 +306,7 @@ int vk_rec_direct(VkCommandBuffer cb, VkRecBefore before, VkRecDirect direct, vo
         if (cb != g_rec_cb) r = VK_REC_DIRECT_NO_BUFFER;
         else if (vk_rec_submit_failed()) r = VK_REC_DIRECT_FAILED;
         else {
+            vk_barrier_mark_dirty();
             const int answer = direct(cb, user);
             if (answer == SNX_UPSCALER_UNKNOWN) __atomic_store_n(&g_rec_unknown, 1, __ATOMIC_RELEASE);
             r = answer == SNX_UPSCALER_OK        ? VK_REC_DIRECT_OK
@@ -477,6 +485,7 @@ REC1(CmdSetPrimitiveRestartEnable, VkBool32)
 REC1(CmdSetRasterizerDiscardEnable, VkBool32)
 REC1(CmdSetLineWidth, float)
 REC1(CmdSetDepthBiasEnable, VkBool32)
+REC1(CmdSetDepthClampEnableEXT, VkBool32)
 REC3(CmdSetDepthBias, float, float, float)
 REC1(CmdSetDepthTestEnable, VkBool32)
 REC1(CmdSetDepthWriteEnable, VkBool32)

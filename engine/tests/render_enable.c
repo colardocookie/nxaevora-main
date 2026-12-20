@@ -48,6 +48,11 @@ int gmem_write(u64 gva, const void* src, u64 size) {
     memcpy(vram + (gva - VA), src, size);
     return 0;
 }
+int gmem_write_by(u64 gva, const void* src, u64 size, GpuWriter who) {
+    return (void)who, gmem_write(gva, src, size);
+}
+int g_xfb_order_on;
+void xfb_order_write(u64 gva, u64 len, u8 src) { (void)gva, (void)len, (void)src; }
 u32 gmem_r32(u64 gva) {
     u8 b[4] = {0};
     gmem_read(gva, b, 4);

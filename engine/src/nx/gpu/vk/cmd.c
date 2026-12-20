@@ -517,6 +517,7 @@ u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem) {
 /* the frame's commands submitted, waiting for xw and signaling xs besides the graphics timeline (one each at most) */
 static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo* xs, int land) {
     SNX_ZONE(z_submit, "vk submit");
+    vk_barrier_mark_dirty();
     const int why = __atomic_exchange_n(&g_perf_submit_why, SW_OTHER, __ATOMIC_RELAXED); /* PERF_TIMES: the site */
     vk_render_end();
     Frame* f = &g_fr[g_cur];
@@ -670,12 +671,11 @@ int vk_frame_freed(u64 frame, u64* submit) {
 VkDescriptorPool vk_desc_pool_new(void) {
     /* a thousand sets of the stage layout (gpu/vk/pipeline.c), each with all its descriptors: a frame chains more
        pools when it needs them */
-    VkDescriptorPoolSize sz[VK_POOL_TYPES];
+    VkDescriptorPoolSize sz[VK_POOL_TYPES_MAX];
     VkDescriptorPoolCreateInfo ci = {0};
-    vk_pool_sizes(sz, 1024);
     ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     ci.maxSets = 1024;
-    ci.poolSizeCount = VK_POOL_TYPES;
+    ci.poolSizeCount = vk_pool_sizes(sz, 1024);
     ci.pPoolSizes = sz;
     VkDescriptorPool p = VK_NULL_HANDLE;
     VK_OK(vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &p));

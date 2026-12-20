@@ -135,6 +135,8 @@ static int direct = 1; /* guest memory through gmem_ptr, else gmem_read and gmem
 static u8* gmem_ptr(u64 a, u64 n) { return direct && a + n <= GUEST ? guest + a : NULL; }
 static void gmem_read(u64 a, void* p, u64 n) { memcpy(p, guest + a, n); }
 static void gmem_write(u64 a, const void* p, u64 n) { memcpy(guest + a, p, n); }
+enum { GPU_WRITER_LANDING = 6 };
+static void gmem_write_by(u64 a, const void* p, u64 n, int who) { (void)who; gmem_write(a, p, n); }
 static const u8* gmem_host(u64 a, u64 n) { return a + n <= GUEST ? guest + a : NULL; }
 static const u8* gmem_ptr_untracked(u64 a, u64 n) { return a + n <= GUEST ? guest + a : NULL; }
 static int g_guest_written;
