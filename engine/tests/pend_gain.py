@@ -49,6 +49,7 @@ static int queries, overlap, fetches, g_cs_any, g_gfx_any = 1, g_gfx_held_any;
 static struct { int tex_hit, tex_miss; } g_perf;
 #define LOG_LIMIT(...) ((void)0)
 #define VK_IMAGE_LAYOUT_UNDEFINED 0
+#define vk_surf_defined(t) ((t)->layout != VK_IMAGE_LAYOUT_UNDEFINED)
 #define vk_rt_find(a) (tex.is_rt ? &tex : NULL)
 #define vk_rt_note_read(t) rt_reads++
 #define vk_tex_recheck(t) (t)

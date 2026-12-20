@@ -146,6 +146,20 @@ static u32 surf_layer_count(const Surf* s) {
 
 void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineStageFlags2 stage,
                  VkAccessFlags2 access) {
+    if (s->pending_clear) {
+        const u8 kind = s->pending_clear;
+        const VkClearValue value = s->pending_clear_val;
+        s->pending_clear = 0;
+        vk_render_end();
+        vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkImageSubresourceRange range = {vk_aspect(&s->f), 0, 1, 0, 1};
+        if (kind == 1)
+            rec_CmdClearColorImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.color, 1, &range);
+        else
+            rec_CmdClearDepthStencilImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.depthStencil, 1,
+                                          &range);
+    }
     /* SNX_ARCEUS_UPSCALER=spatial: every use of the scene colour after its hook, before any return (vk.h) */
     if (s == g_vk_watch)
         vk_temporal_watch(s, access & (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
@@ -357,7 +371,7 @@ static void group_move(Surf* g, Surf* m, u32 i) {
     perf_pass_why(PE_IMAGE);
     vk_render_end();
     VkCommandBuffer cb = vk_cmd();
-    if (m->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+    if (vk_surf_defined(m)) {
         vk_surf_use(cb, m, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
                     VK_ACCESS_2_TRANSFER_READ_BIT);
         vk_barrier_layers(cb, g->img, vk_aspect(&g->f), i, 1, VK_PIPELINE_STAGE_2_NONE, 0,
@@ -721,6 +735,7 @@ static void rt_reload_bl(Surf* s) {
 void vk_rt_reload(u64 gva) {
     Surf* s = vk_rt_find(gva);
     if (!s) return;
+    s->pending_clear = 0;
     vk_surf_wrote(s); /* the copies of it (crops) are out of date */
     if (s->f.depth || !s->f.raw || !moves_scaled(s)) {
         /* new memory over a target we can't load as is: memory is the truth. Its contents are undefined until it is
@@ -773,7 +788,7 @@ static int depth_copies_raw(const Surf* s) {
    pixels, or not drawn to since it was last written back or loaded (memory has it already, and a CPU write since then
    is newer than the target). A block linear target comes back in its guest layout, swizzled on the GPU */
 static u64 flush_bytes(const Surf* s) {
-    if (!s || (s->f.depth ? !depth_copies_raw(s) : !s->f.raw) || s->layout == VK_IMAGE_LAYOUT_UNDEFINED) return 0;
+    if (!s || (s->f.depth ? !depth_copies_raw(s) : !s->f.raw) || !vk_surf_defined(s)) return 0;
     if (s->mem_wgen == s->wgen || !moves_scaled(s)) return 0;
     return s->bl ? rt_bytes(s) : (u64)s->w * s->f.bpp * s->h * s->layers;
 }
@@ -1148,7 +1163,7 @@ static void zt_restore(Surf* s);
    parks (fresh: newer than memory) when they are newer than its own and both images hold the guest's bytes as they
    are, in the same shape. Memory, which neither target's draws wrote, doesn't have them. 1 when it took them */
 static int rt_take_pixels(Surf* to, Surf* from, int fresh) {
-    if (!from || from == to || !fresh || from->layout == VK_IMAGE_LAYOUT_UNDEFINED || from->wseq <= to->wseq ||
+    if (!from || from == to || !fresh || !vk_surf_defined(from) || from->wseq <= to->wseq ||
         from->f.depth || to->f.depth || !from->f.raw || !to->f.raw || from->f.bpp != to->f.bpp || from->w != to->w ||
         from->h != to->h || from->sw != to->sw || from->sh != to->sh || from->bl != to->bl || from->bh != to->bh ||
         from->bd != to->bd || from->pitch != to->pitch || from->layers != to->layers ||
@@ -1321,7 +1336,7 @@ Surf* vk_rt_for_cpu(u64 cpu_addr, u32 w, u32 h) {
     if (q.n <= RT_CPU_MAX) {
         for (u32 i = 0; i < q.n; i++) {
             Surf* s = vk_rt_find(q.gva[i]);
-            if (!s || s->f.depth || s->layout == VK_IMAGE_LAYOUT_UNDEFINED || gmmu_translate(s->gva) != cpu_addr)
+            if (!s || s->f.depth || !vk_surf_defined(s) || gmmu_translate(s->gva) != cpu_addr)
                 continue;
             int exact = s->w == w && s->h == h;
             if (rt_cpu_better(s, exact, best, best_exact)) {
@@ -1330,11 +1345,11 @@ Surf* vk_rt_for_cpu(u64 cpu_addr, u32 w, u32 h) {
             }
         }
         if (best) vk_rt_note_read(best);
-        return best && best->layout != VK_IMAGE_LAYOUT_UNDEFINED ? best : NULL;
+        return best && vk_surf_defined(best) ? best : NULL;
     }
     for (int list = VK_LRU_RT + LRU_AGED; list >= VK_LRU_RT; list -= LRU_AGED)
         for (Surf* s = g_lru[list].head; s; s = s->lru_next) {
-            if (s->f.depth || (s->gva >> 63) || s->layout == VK_IMAGE_LAYOUT_UNDEFINED ||
+            if (s->f.depth || (s->gva >> 63) || !vk_surf_defined(s) ||
                 gmmu_translate(s->gva) != cpu_addr)
                 continue;
             int exact = s->w == w && s->h == h;
@@ -1347,7 +1362,7 @@ Surf* vk_rt_for_cpu(u64 cpu_addr, u32 w, u32 h) {
             }
         }
     if (best) vk_rt_note_read(best);
-    return best && best->layout != VK_IMAGE_LAYOUT_UNDEFINED ? best : NULL;
+    return best && vk_surf_defined(best) ? best : NULL;
 }
 
 /* render targets drawn since they were made, for a texture made of them (gpu/vk/texture.c), in order of the address
@@ -1489,7 +1504,7 @@ void vk_rt_drawn_full(Surf* s) {
 }
 int vk_rt_drawn_fresh(Surf* s) {
     u64 size = rt_bytes(s);
-    if (!s->draw_wseen || s->layout == VK_IMAGE_LAYOUT_UNDEFINED || gpu_mem_dirty_since(s->draw_gw, s->gva, size))
+    if (!s->draw_wseen || !vk_surf_defined(s) || gpu_mem_dirty_since(s->draw_gw, s->gva, size))
         return 0;
     if (s->draw_has_hash) return rt_mem_hash(s) == s->draw_hash;
     int written = vk_written_since(gmem_host(s->gva, size), size, s->draw_wseen);
@@ -1557,7 +1572,7 @@ static u64 surf_free(Surf* s) {
    draws aren't tracked: a depth target holds one once anything left its layout defined */
 static int keeps_drawn(Surf* s) {
     if (!s->is_rt || (s->gva >> 63)) return 0;
-    return s->f.depth ? s->layout != VK_IMAGE_LAYOUT_UNDEFINED : vk_rt_drawn_fresh(s);
+    return s->f.depth ? vk_surf_defined(s) : vk_rt_drawn_fresh(s);
 }
 /* a surface whose pixels can be had again once it goes. A texture: loaded from memory, unless it took pixels from
    render targets since. A render target: without defined contents, or with memory holding what it holds (written back
@@ -1566,7 +1581,7 @@ static int keeps_drawn(Surf* s) {
    its own pixels, which memory, written by neither target's draws, doesn't have */
 static int lossless(const Surf* s) {
     if (!s->is_rt) return !s->took_drawn;
-    if (s->layout == VK_IMAGE_LAYOUT_UNDEFINED) return 1;
+    if (!vk_surf_defined(s)) return 1;
     return (!s->f.depth && s->f.raw && s->mem_wgen == s->wgen && moves_scaled(s)) || rt_superseded(s);
 }
 /* s out of the table and freed, with its copies (gpu/vk/texture.c rt_crop): the device memory that releases */
@@ -1634,7 +1649,7 @@ u64 vk_rt_reclaim_superseded(u32 before, u64 want) {
         for (Surf *s = g_lru[lru].head, *n; s && freed < want; s = n) {
             n = s->lru_next;
             if ((i32)((u32)s->last_used - before) >= 0) break;
-            if (s->layout != VK_IMAGE_LAYOUT_UNDEFINED && rt_superseded(s) && !vk_gfx_image_holds(s))
+            if (vk_surf_defined(s) && rt_superseded(s) && !vk_gfx_image_holds(s))
                 freed += surf_evict(s);
         }
     return freed;
@@ -1804,9 +1819,9 @@ static int blit_copies_bytes(const Surf* st, const Surf* dt, u32 src_format) {
 int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
               double sdy) {
     Surf* st = vk_rt_find(s->addr);
-    if (st && st->f.depth && st->layout != VK_IMAGE_LAYOUT_UNDEFINED && dw > 0 && dh > 0)
+    if (st && st->f.depth && vk_surf_defined(st) && dw > 0 && dh > 0)
         return blit_depth(st, s, d, dx, dy, dw, dh, sx, sy, sdx, sdy);
-    if (!st || st->f.depth || st->layout == VK_IMAGE_LAYOUT_UNDEFINED || dw <= 0 || dh <= 0) return 0;
+    if (!st || st->f.depth || !vk_surf_defined(st) || dw <= 0 || dh <= 0) return 0;
     vk_surf_touch(st); /* used now: making the destination may evict what wasn't */
     u32 tile = (d->linear ? 0x1000u : 0) | (d->bh << 4);
     Surf* dt = vk_rt(d->addr, d->width, d->height, d->format, tile, 0, d->pitch);
@@ -1836,7 +1851,7 @@ int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, 
         LOG_LIMIT(4, "vulkan: a 2D blit reads the target at %llx (format %x) as format %x: converted from the target's\n",
                   (unsigned long long)st->gva, st->fkey & 0xFFFF, s->format);
     vk_rt_note_read(st);
-    if (st->layout == VK_IMAGE_LAYOUT_UNDEFINED) return 0;
+    if (!vk_surf_defined(st)) return 0;
     VkCommandBuffer cb = vk_cmd();
     VkPipelineStageFlags2 stage = bytes ? VK_PIPELINE_STAGE_2_COPY_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT;
     vk_surf_use(cb, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -1879,7 +1894,7 @@ void vk_surf_forget_all(void) {
 /* a save state's save: every render target whose pixels memory doesn't hold yet writes them back, so the state's guest
    memory has them (one a format the CPU can't take, a depth target or a scaled one, can't: it has none to write) */
 static int flush_wanted(const Surf* s) {
-    return s->is_rt && !(s->gva >> 63) && s->layout != VK_IMAGE_LAYOUT_UNDEFINED && s->mem_wgen != s->wgen &&
+    return s->is_rt && !(s->gva >> 63) && vk_surf_defined(s) && s->mem_wgen != s->wgen &&
            flush_bytes(s);
 }
 u32 vk_rt_flush_all(void) {
@@ -1919,7 +1934,7 @@ static int zt_stencil(VkFormat f) {
 #define ZT_PART_BYTES (64ull << 20)
 static u64 zt_part_limit(void) { return g_vk.alloc_cap < ZT_PART_BYTES ? g_vk.alloc_cap : ZT_PART_BYTES; }
 static int zt_saved(const Surf* s) {
-    return s->is_rt && s->f.depth && !(s->gva >> 63) && s->layout != VK_IMAGE_LAYOUT_UNDEFINED && !s->volume &&
+    return s->is_rt && s->f.depth && !(s->gva >> 63) && vk_surf_defined(s) && !s->volume &&
            s->type != VK_IMAGE_VIEW_TYPE_3D;
 }
 static void zt_drop(void) {

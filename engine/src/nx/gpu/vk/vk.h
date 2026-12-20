@@ -545,7 +545,13 @@ typedef struct Surf {
     /* depth targets: undefined but for draws and clears predicated on the GPU, which may not have run, so they count
        as no draw (render.c zt_written) */
     int pred_undefined;
+    u8 pending_clear; /* 1 color, 2 depth and any stencil */
+    VkClearValue pending_clear_val;
 } Surf;
+/* A first clear can define the pixels before the image's first layout transition. */
+static inline int vk_surf_defined(const Surf* s) {
+    return s->layout != VK_IMAGE_LAYOUT_UNDEFINED || s->pending_clear;
+}
 enum { VK_LRU_NONE, VK_LRU_TEX, VK_LRU_RT };
 /* render_resolution= in the .ini: render targets are made this much bigger (read once, at startup) */
 extern float g_vk_scale;

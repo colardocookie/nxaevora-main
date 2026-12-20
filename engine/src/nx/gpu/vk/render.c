@@ -17,6 +17,7 @@
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/defer_clear.h"
 #include "nx/gpu/vk/ao.h"
 #include "nx/gpu/vk/bls.h"
 #include "nx/gpu/vk/foliage.h"
@@ -200,6 +201,23 @@ static int read_targets(GpuChannel* ch, Surf** rt, Surf** zt, u32* n) {
     return complete;
 }
 
+static VkExtent2D render_extent(Surf** rt, Surf* zt, u32 n) {
+    VkExtent2D ext = zt ? (VkExtent2D){zt->sw, zt->sh} : (VkExtent2D){~0u, ~0u};
+    for (u32 i = 0; i < n; i++) {
+        if (!rt[i]) continue;
+        if (rt[i]->sw < ext.width) ext.width = rt[i]->sw;
+        if (rt[i]->sh < ext.height) ext.height = rt[i]->sh;
+    }
+    return ext;
+}
+
+static void clear_load(Surf* s, VkExtent2D ext, int kind, VkRenderingAttachmentInfo* a) {
+    if (s->pending_clear != kind || s->sw != ext.width || s->sh != ext.height) return;
+    a->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    a->clearValue = s->pending_clear_val;
+    s->pending_clear = 0;
+}
+
 /* opens a rendering pass on these targets, or keeps the open one if it is the same set. zt_ro: the depth target is
    bound read-only, so draws can sample it too (soft particles test against depth they also read). fb: color slots the
    draw samples, which the pass needs in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL (feedback_order) */
@@ -217,12 +235,19 @@ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u
     VkCommandBuffer cb = vk_cmd();
     u32 loops = 0;
     VkRenderingAttachmentInfo ca[8];
-    VkExtent2D ext = {~0u, ~0u};
+    VkExtent2D ext = render_extent(rt, zt, n);
     for (u32 i = 0; i < n; i++) {
         ca[i] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
                                             .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
                                             .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
         if (!rt[i]) continue;
+        ca[i].imageView = vk_rt_attachment(rt[i], srgb_write);
+        if (!ca[i].imageView) return 0;
+    }
+    /* Resolve every fallible view before consuming any pending clear. */
+    for (u32 i = 0; i < n; i++) {
+        if (!rt[i]) continue;
+        clear_load(rt[i], ext, 1, &ca[i]);
         /* a target left in the feedback-loop layout stays in it: draws keep sampling the same targets pass after pass,
            and moving it back would end the next such pass at its first feedback draw */
         int loop = g_vk.has_feedback &&
@@ -236,12 +261,8 @@ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u
                         (loop ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : 0),
                     VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
                         (loop ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0));
-        ca[i].imageView = vk_rt_attachment(rt[i], srgb_write);
-        if (!ca[i].imageView) return 0;
         ca[i].imageLayout = layout;
         if (loop) loops |= 1u << i;
-        if (rt[i]->sw < ext.width) ext.width = rt[i]->sw;
-        if (rt[i]->sh < ext.height) ext.height = rt[i]->sh;
     }
     VkRenderingAttachmentInfo za = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
                                     .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
@@ -252,6 +273,7 @@ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u
        access vk_surf_use records doesn't cover, and the next barrier wouldn't wait for it */
     if (zt_ro) za.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
     if (zt) {
+        if (!zt_ro) clear_load(zt, ext, 2, &za);
         if (zt_ro)
             vk_surf_use(cb, zt, zl,
                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
@@ -263,8 +285,6 @@ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
         za.imageView = zt->att;
         za.imageLayout = zl;
-        if (zt->sw < ext.width) ext.width = zt->sw;
-        if (zt->sh < ext.height) ext.height = zt->sh;
     }
     u32 layers = ~0u;
     for (u32 i = 0; i < n; i++)
@@ -531,6 +551,50 @@ static int trace_target(const Surf* s) {
     return bytes && s && s->gva >= lo && s->gva - lo < bytes;
 }
 
+int g_perf_defer_clear;
+
+static int clear_target_ok(Surf* s, VkExtent2D ext) {
+    return s && !s->group && !s->member && !s->volume && s->sw == ext.width && s->sh == ext.height;
+}
+
+static int clear_bound(Surf* s) {
+    if (!g_rp.open) return 0;
+    if (g_rp.zt == s) return 1;
+    for (u32 i = 0; i < g_rp.n; i++)
+        if (g_rp.rt[i] == s) return 1;
+    return 0;
+}
+
+static int defer_clear(GpuChannel* ch, Surf** rt, Surf* zt, u32 n, u32 slot, u32 mask, u32 layer, u32 v, float dz) {
+    const VkExtent2D ext = render_extent(rt, zt, n);
+    const int scissor = r3d_clear_scissored(ch->r3d);
+    Surf* c = mask && slot < n ? rt[slot] : NULL;
+    if (mask && (!clear_target_ok(c, ext) ||
+                 !vk_defer_clear_color_ok(g_perf_defer_clear, ch->render_pred, scissor, layer, c->layers, mask,
+                                          clear_bound(c), vk_srgb_as(c->f.vk, 0) != c->f.vk)))
+        return 0;
+    if ((v & 3) && (!clear_target_ok(zt, ext) ||
+                    !vk_defer_clear_depth_ok(g_perf_defer_clear, ch->render_pred, scissor, layer, zt->layers, v,
+                                             zt->f.stencil, clear_bound(zt))))
+        return 0;
+    if (c) {
+        vk_bls_diag4_clear(slot, c->gva, &ch->r3d[0x360]);
+        /* The same register bits represent integer and floating point clears. */
+        memcpy(&c->pending_clear_val.color, &ch->r3d[0x360], 16);
+        c->pending_clear = 1;
+        vk_surf_wrote(c);
+        vk_rt_drawn_full(c);
+    }
+    if (v & 3) {
+        zt->pending_clear_val.depthStencil = (VkClearDepthStencilValue){dz, ch->r3d[0x368] & 0xff};
+        zt->pending_clear = 2;
+        zt->pred_undefined = 0;
+        vk_surf_wrote(zt);
+        vk_rt_drawn_full(zt);
+    }
+    return 1;
+}
+
 /* v: bit 0 depth, 1 stencil, 2-5 the RGBA mask, 6-9 the color slot, 10-20 the layer */
 void vk_render_clear(GpuChannel* ch, u32 v) {
     u32* r = ch->r3d;
@@ -560,7 +624,8 @@ void vk_render_clear(GpuChannel* ch, u32 v) {
         if (slot >= (ctl & 15) || ((ctl >> (4 + slot * 3)) & 7) != slot)
             LOG_LIMIT(1, "vulkan: a clear of color slot %u under RT_CONTROL %08x\n", slot, ctl);
     }
-    int zt_undefined = zt && zt->layout == VK_IMAGE_LAYOUT_UNDEFINED;
+    if (g_perf_defer_clear && (mask || (v & 3)) && defer_clear(ch, rt, zt, n, slot, mask, layer, v, dz)) return;
+    int zt_undefined = zt && !vk_surf_defined(zt);
     if (!render_begin(rt, zt, n, 0, r[0x56E] & 1, 0)) return;
     u32 layers = ~0u;
     for (u32 i = 0; i < g_rp.n; i++)
@@ -1197,8 +1262,8 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
         vk_pend_copy_header(g_perf_pend_gain, x->tic, m->tic);
         vk_pend_copy_header(g_perf_pend_gain, x->tsc, m->tsc);
         if (m->rt) {
-            if (m->t->layout != VK_IMAGE_LAYOUT_UNDEFINED) vk_rt_note_read(m->t);
-            if (m->t->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            if (vk_surf_defined(m->t)) vk_rt_note_read(m->t);
+            if (vk_surf_defined(m->t)) {
                 x->t = m->t;
                 if (g_perf_draw) g_perf.tex_hit++; /* PERF-DRAW */
                 return;
@@ -2167,7 +2232,7 @@ static u32 g_pg_textures;
 static Surf* pass_guest_source(Surf* t) {
     if (!t || !t->is_rt || t->guest_copy || t->f.depth || t->f.stencil || (t->sw == t->w && t->sh == t->h)) return t;
     Surf* rt = vk_rt_find(t->gva);
-    if (!rt || rt->member || rt->group || rt->depth3d > 1 || rt->layout == VK_IMAGE_LAYOUT_UNDEFINED ||
+    if (!rt || rt->member || rt->group || rt->depth3d > 1 || !vk_surf_defined(rt) ||
         rt->f.vk != t->f.vk || t->w > rt->w || t->h > rt->h)
         return t;
     int why = 0;
@@ -2290,7 +2355,7 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
            (research 11:25). Any other texture over the scene's memory while the watch is armed goes to the watch. */
         if (!larger) vk_temporal_watch_bound(t);
         u32 slots = 0; /* the color slots t is bound to, when the fragment shader may sample it in place */
-        if (!larger && t && fb && g_vk.has_feedback && t->layout != VK_IMAGE_LAYOUT_UNDEFINED)
+        if (!larger && t && fb && g_vk.has_feedback && vk_surf_defined(t))
             for (u32 j = 0; j < n; j++)
                 if (rt[j] == t) slots |= 1u << j;
         if (larger) {
@@ -4427,7 +4492,7 @@ retry:
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
         rec_CmdPipelineBarrier2(vk_cmd(), &di);
     }
-    int zt_undefined = zt && zt->layout == VK_IMAGE_LAYOUT_UNDEFINED;
+    int zt_undefined = zt && !vk_surf_defined(zt);
     if (!n && !zt ? !render_begin_empty()
                   : !render_begin(rt, zt, n, zt_ro, r[0x56E] & 1, fb) || !feedback_order(fb, writes)) {
         draw_images_discard(&images);
@@ -5081,7 +5146,7 @@ void vk_render_draw_texture(GpuChannel* ch) {
         (x.tsc[1] & 3) == 2 && !t->f.is_int && format_has(t->f.vk, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
     vk_render_end(); /* blits happen outside rendering passes */
     vk_rt_note_read(t);
-    if (t->layout == VK_IMAGE_LAYOUT_UNDEFINED) return;
+    if (!vk_surf_defined(t)) return;
     VkCommandBuffer cb = vk_cmd();
     vk_surf_use(cb, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
                 VK_ACCESS_2_TRANSFER_READ_BIT);
