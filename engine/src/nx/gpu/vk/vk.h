@@ -105,7 +105,7 @@ typedef struct {
        the pass again */
     int has_feedback, has_feedback_dynamic, has_local_read;
     /* VK_EXT_graphics_pipeline_library with VK_KHR_pipeline_library, fast linking and dynamic depth clamp
-       (SNX_ARCEUS_PIPE_PARTS=1): the guest pipelines keep depth clamp as dynamic state */
+       (SNX_ARCEUS_PIPE_PARTS on by default, 0 turns it off): the guest pipelines keep depth clamp as dynamic state */
     int has_pipe_parts;
     /* VK_EXT_conditional_rendering: a render enable comparing a samples-passed count not known yet with zero
        predicates its draws on the GPU (gpu/vk/query.c) instead of waiting for the count */
