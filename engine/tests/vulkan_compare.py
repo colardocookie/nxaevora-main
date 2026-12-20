@@ -90,7 +90,7 @@ typedef struct {
 } DrawPage;
 #define VK_NULL_HANDLE 0
 #define VK_WHOLE_SIZE 0
-#define VK_FRAMES 2
+static u32 g_vk_frames = 2;
 #define HOST_BARRIER_REGIONS 64u
 #define VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 1
 #define VK_STRUCTURE_TYPE_DEPENDENCY_INFO 2
@@ -1860,7 +1860,7 @@ static void check_u2_t17(void) {
 }
 /* T18: wait_finish lands a held result of the range through land_old: one recycle landing and one counted call */
 static void t18_land_old_head(void) {
-    g_frame_id = 1 + VK_FRAMES; /* H1 (frame_id 1) is outside the window; H2 (frame_id 2) stays */
+    g_frame_id = 1 + g_vk_frames; /* H1 (frame_id 1) is outside the window; H2 (frame_id 2) stays */
     vk_buf_xfb_land_old();
 }
 static void check_u2_t18(void) {
@@ -2184,7 +2184,7 @@ static void check_u3_t12(void) {
 /* U5b: held results outside the frame window land in order, their bytes reach guest memory, and landed_recycle grows */
 static void check_u5b_land_recycle(void) {
     xfb_setup();
-    g_frame_id = 1 + VK_FRAMES;
+    g_frame_id = 1 + g_vk_frames;
     GfxOut* h1 = half_result(0x2000, 64, 3);
     h1->held = 1, h1->frame_id = 1;
     memset(h1->ptr, 0x11, h1->size);
@@ -2239,7 +2239,7 @@ static void check_u5b_nonwhole_keeps_held(void) {
 static void check_u5b_land_probe(void) {
     xfb_setup();
     g_readwatch_on = 1;
-    g_frame_id = 1 + VK_FRAMES;
+    g_frame_id = 1 + g_vk_frames;
     GfxOut* h = half_result(0x2000, 64, 3);
     h->held = 1, h->frame_id = 1;
     rw_ncalls = 0;
@@ -2370,7 +2370,7 @@ static void check_u6_t6_3(void) {
     assert(n_back_calls == 2 && n_copy_calls == 1 && n_copy_regions == 1);
     assert(h1->ptr == copy1 && h1->mem == (VmaAllocation)(uintptr_t)0x201 && h1->ptr != ring1);
     assert(h2->ptr == ring2 && h2->mem == (VmaAllocation)(uintptr_t)1);
-    g_frame_id = 1 + VK_FRAMES;
+    g_frame_id = 1 + g_vk_frames;
     vk_buf_xfb_land_old();
     assert(!g_held && g_held_count == 0);
     for (u32 i = 0; i < 64; i++) assert(guest[0x2000 + i] == 0x11 && guest[0x3000 + i] == 0x22);
@@ -2391,7 +2391,7 @@ static void check_u6_t6_4(void) {
     vk_buf_host_barrier(1, 10);
     assert(h->ptr == copy && h->mem == (VmaAllocation)(uintptr_t)0x201);
     assert(n_copy_regions == 1);
-    g_frame_id = 1 + VK_FRAMES;
+    g_frame_id = 1 + g_vk_frames;
     vk_buf_xfb_land_old();
     assert(!g_held && g_held_count == 0);
     for (u32 i = 0; i < 64; i++) assert(guest[0x2000 + i] == 0x11);
@@ -2907,6 +2907,22 @@ static void check_u5fix_t10_2(void) {
     u5fix_t10_2_r = NULL;
     xfb_case_end();
 }
+static void check_three_frame_window(void) {
+    xfb_setup();
+    g_vk_frames = 3;
+    GfxOut* h = half_result(0x2000, 64, 3);
+    h->held = 1, h->frame_id = 1;
+    memset(h->ptr, 0x55, h->size);
+    xfb_commit(h);
+    g_frame_id = 3;
+    vk_buf_xfb_land_old();
+    assert(g_held == h && g_held_count == 1);
+    g_frame_id++;
+    vk_buf_xfb_land_old();
+    assert(!g_held && !g_held_count && guest[0x2000] == 0x55);
+    g_vk_frames = 2;
+    xfb_case_end();
+}
 /* T-j: with the switch on one recycled held landing adds one landing of kind recycle with its size and pages; an
    ordinary landing adds nothing; with the switch off a held landing adds nothing */
 static void check_u7_t_j(void) {
@@ -2917,7 +2933,7 @@ static void check_u7_t_j(void) {
     h->held = 1, h->frame_id = 1;
     memset(h->ptr, 0x11, h->size);
     xfb_commit(h);
-    g_frame_id = 1 + VK_FRAMES;
+    g_frame_id = 1 + g_vk_frames;
     vk_buf_xfb_land_old();
     assert(g_perf_xfb_land.landings == 1 && g_perf_xfb_land.kind == XLK_RECYCLE);
     assert(g_perf_xfb_land.bytes == size && g_perf_xfb_land.pages == 2);
@@ -2935,7 +2951,7 @@ static void check_u7_t_j(void) {
     off->held = 1, off->frame_id = 1;
     memset(off->ptr, 0x33, off->size);
     xfb_commit(off);
-    g_frame_id = 1 + VK_FRAMES;
+    g_frame_id = 1 + g_vk_frames;
     vk_buf_xfb_land_old();
     assert(g_perf_xfb_land.landings == 0 && g_perf_xfb_land.ns == 0);
     printf("vulkan_compare: T-j held land times count a recycled held landing only with the switch on\n");
@@ -2990,7 +3006,7 @@ static void check_u7_t_l(void) {
     b->held = 1, b->frame_id = 1;
     memset(b->ptr, 0x22, b->size);
     xfb_commit(b);
-    g_frame_id = 1 + VK_FRAMES;
+    g_frame_id = 1 + g_vk_frames;
     g_inv_mem = NULL;
     g_inv_frame = 0;
     t_l_nested_done = 0;
@@ -3073,6 +3089,7 @@ int main(void) {
     check_u5b_t9_6();
     check_u5fix_t10_1();
     check_u5fix_t10_2();
+    check_three_frame_window();
     check_u7_t_j();
     check_u7_t_k();
     check_u7_t_l();

@@ -17,6 +17,7 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/blit2d_copy.h"
 #include "nx/gpu/vk/defer_clear.h"
+#include "nx/gpu/vk/frame_ring.h"
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
@@ -943,6 +944,9 @@ int snx_main(int argc, char** argv) {
         int defer_clear_bad;
         g_perf_defer_clear = vk_defer_clear_parse(getenv("SNX_ARCEUS_PERF_DEFER_CLEAR"), &defer_clear_bad);
         if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1, 2 or 3, keeping off\n");
+        int frames_bad = 0;
+        g_vk_frames = vk_frames_parse(getenv("SNX_ARCEUS_PERF_FRAMES"), &g_vk_recycle_prewait, &frames_bad);
+        if (frames_bad) WARN("SNX_ARCEUS_PERF_FRAMES expects 0, 2 or 3, keeping 2\n");
         int blit2d_bad;
         g_perf_blit2d_copy = vk_blit2d_copy_parse(getenv("SNX_ARCEUS_PERF_BLIT2D_COPY"), &blit2d_bad);
         if (blit2d_bad) WARN("SNX_ARCEUS_PERF_BLIT2D_COPY expects 0 or 1, keeping off\n");

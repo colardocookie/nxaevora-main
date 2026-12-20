@@ -106,7 +106,7 @@ static int ready(void) {
                          .dev = g_vk.dev,
                          .family = g_vk.gfx_family,
                          .queue = g_vk.gfx,
-                         .image_count = g_vk.sc_count > VK_FRAMES ? g_vk.sc_count : VK_FRAMES,
+                         .image_count = g_vk.sc_count > g_vk_frames ? g_vk.sc_count : g_vk_frames,
                          .format = g_vk.sc_format,
                          .latin_font = latin_font,
                          .japanese_font = japanese_font,

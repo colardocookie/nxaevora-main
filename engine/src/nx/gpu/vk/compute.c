@@ -208,9 +208,9 @@ static int org_fit(void) {
 }
 static int arena_fit(u64 need) {
     if (g_ar && g_ar_used <= g_ar_cap && need <= g_ar_cap - g_ar_used && g_ar_cap >= g_ar_want) return org_fit();
-    vk_cmd(); /* frames older than VK_FRAMES are done once the current one has started */
+    vk_cmd(); /* frames older than g_vk_frames are done once the current one has started */
     for (int i = 0; i < g_nretired; i++)
-        if (g_retired[i].frame + VK_FRAMES <= vk_frame_id() && g_retired[i].cap >= need &&
+        if (g_retired[i].frame + g_vk_frames <= vk_frame_id() && g_retired[i].cap >= need &&
             g_retired[i].cap >= g_ar_want) {
             if (g_ar) vk_defer_buffer(g_ar, g_ar_mem);
             g_ar = g_retired[i].b;
@@ -362,7 +362,7 @@ static void cs_arena_done(VkBuffer b, VmaAllocation m, u8* p, u64 cap, int gfx) 
         g_nretired--;
     }
     g_retired[g_nretired++] = (typeof(g_retired[0])){
-        b, m, p, cap, gfx || vk_frame_id() < VK_FRAMES ? vk_frame_id() : vk_frame_id() - VK_FRAMES};
+        b, m, p, cap, gfx || vk_frame_id() < g_vk_frames ? vk_frame_id() : vk_frame_id() - g_vk_frames};
 }
 static void cs_any_update(void) {
     int any = g_nout > 0;

@@ -43,7 +43,7 @@
 
 _Static_assert(MAP_SITE_N == PERF_MAP_SITE_N, "MapSite and PerfMapSite site counts differ");
 
-static VkSemaphore g_acquired[VK_FRAMES];
+static VkSemaphore g_acquired[VK_FRAMES_MAX];
 /* the CPU fallback's image, and the last presented frame for screenshots */
 static Surf* g_cpu_img;
 static Surf* g_last;
@@ -159,7 +159,7 @@ static int vkr_start(void) {
     g_gpu_mem_changed = vk_mem_changed;
     VkSemaphoreCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     if (!g_opt_headless)
-        for (int i = 0; i < VK_FRAMES; i++)
+        for (u32 i = 0; i < g_vk_frames; i++)
             if (!VK_OK(vkCreateSemaphore(g_vk.dev, &sci, NULL, &g_acquired[i]))) return 0;
     g_renderer_up = 1; /* a renderer is active */
     return 1;
@@ -598,7 +598,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
     int recreate = 0;
     if (shown && (src || !game) && (g_vk.swapchain || (!tried && vk_swapchain_create(srgb)))) {
         VkCommandBuffer cb = vk_cmd(); /* waits for this frame slot, so its acquire semaphore is free */
-        VkSemaphore acq = g_acquired[vk_frame_id() % VK_FRAMES];
+        VkSemaphore acq = g_acquired[vk_frame_slot()];
         /* no wait: vk_lock is held (guest threads mapping memory take it too), and the game's pace is present_pace's.
            Every image still on the display or queued for it (FIFO behind) leaves this frame unshown */
         VkResult r;
@@ -926,7 +926,10 @@ static void vkr_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout
     vk_pass_census_present(src);
     xfb_order_present(g_vk_present);
     __atomic_store_n(&g_shown_ns, plat_ns(), __ATOMIC_RELAXED);
+    /* Snapshot under the lock. The first command still rechecks the slot before recycling it. */
+    const u64 prewait = g_vk_recycle_prewait ? vk_frame_recycle_done() : 0;
     vk_unlock();
+    if (prewait) vk_wait_submit_recycle(prewait);
 }
 
 /* The last frame again, under the controls and the menu, while the game shows none: a game loading, stuck, or drawing

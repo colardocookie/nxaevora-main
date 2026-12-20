@@ -953,7 +953,7 @@ int vk_swapchain_create(int srgb) {
 
     /* an image for each frame in flight beyond what the driver keeps: a frame's present waits in the recording ring
        (vk_rec_present) while the next frame acquires, which takes no wait, so with one image fewer it found none */
-    u32 count = snx_vk_swap_image_count(&caps, VK_FRAMES, VK_SC_MAX);
+    u32 count = snx_vk_swap_image_count(&caps, g_vk_frames, VK_SC_MAX);
     VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     if (!(caps.supportedCompositeAlpha & alpha)) /* the lowest one it has */
         alpha = (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha & -caps.supportedCompositeAlpha);

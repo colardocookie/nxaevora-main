@@ -1013,7 +1013,7 @@ void rec_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) {
    pointer or a small offset, and the validation layer's are counters), and the recording thread keeps which set it
    stands for until the commands binding it are recorded. The sets come from the recording thread's own pools for
    each frame slot, reset in order with the commands when the slot is reused (vk_rec_frame_reset). Stand-ins count up
-   and are reused after REC_SETS, more sets than two frames ever make before vk_frame_check ends one */
+   and are reused after REC_SETS, more than the live slots can use before vk_frame_check advances them */
 #define REC_SETS        (1u << 17)
 /* not merely odd: half of the validation layer's handles are odd, and a real set taken for a stand-in went unbound,
    its dispatch reading no descriptors until the GPU hung */
@@ -1031,8 +1031,9 @@ typedef struct {
         u32 n;
     } spare[REC_SPARE_KINDS];
 } RecPools;
-static RecPools g_rpools[VK_FRAMES];
-static u32 g_frame_sets[VK_FRAMES]; /* stand-ins handed out in each slot since its reset (the GPU thread's count) */
+_Static_assert(VK_FRAMES_MAX * 32768u < REC_SETS, "stand-in descriptor ring too small for VK_FRAMES_MAX");
+static RecPools g_rpools[VK_FRAMES_MAX];
+static u32 g_frame_sets[VK_FRAMES_MAX]; /* stand-ins handed out in each slot since its reset (the GPU thread's count) */
 
 static int rec_set_standin(VkDescriptorSet s) { return ((u64)(uintptr_t)s & ~(u64)(REC_SETS - 1)) == REC_STANDIN; }
 static VkDescriptorSet rec_set_real(VkDescriptorSet s) {

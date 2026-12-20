@@ -36,6 +36,7 @@
 #include "nx/gpu/vk/perf_cpu_fast.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/dyn_ubo.h"
+#include "nx/gpu/vk/frame_ring.h"
 #include "nx/gpu/vk/aa_label.h"
 #include "nx/runtime/platform/tracy.h"
 #include "volk.h"
@@ -43,7 +44,6 @@
 #include "nx/gpu/shader/shader.h"
 #include <string.h>
 
-#define VK_FRAMES 2  /* frames in flight */
 #define VK_SC_MAX 16 /* swapchain images */
 
 typedef struct {
@@ -228,7 +228,7 @@ void vk_defer_call(void (*fn)(void*), void* arg); /* fn(arg) then */
    VK_NULL_HANDLE) and freed */
 void vk_defer_pipeline_destroy(void* arg);
 /* the submission being recorded (a number that grows at every submit: what a submit may have changed, results landed,
-   is checked against it), and the frame (grows at vk_frame_next: frame f's work is done once f + VK_FRAMES started) */
+   is checked against it), and the frame (grows at vk_frame_next: frame f's work is done once f + g_vk_frames started) */
 u64 vk_submit_number(void);
 u64 vk_submit_done(void); /* the newest submission the GPU has finished, read without a wait */
 /* iOS takes the GPU from an app in the background: a submit then loses the device ("Insufficient Permission (to submit
@@ -240,8 +240,10 @@ u64 vk_frame_id(void);
 /* SNX_ARCEUS_PERF_TIMES (PERF-25): 1 when frame's staging rings were reused, at the submission in *submit */
 int vk_frame_freed(u64 frame, u64* submit);
 /* the submission being recorded reads buffers in frame frame_id's rings: that frame's slot isn't reused until it is
-   done. Only the frame before the current one can be held: older slots were reused already */
+   done. Any prior frame still in the ring can be held */
 void vk_frame_hold(u64 frame_id);
+u64 vk_frame_recycle_done(void);         /* snapshot the fresh slot under vk_lock */
+void vk_wait_submit_recycle(u64 value); /* wait for that snapshot after dropping vk_lock */
 u64 vk_last_submit(void);        /* the last submission's number, which its completion signals */
 void vk_submit_progress(u64* submitted, u64* done); /* the last submission and the last done (any thread) */
 int vk_submit_completed(u64* done); /* the last done, 0 when the timeline could not be read */

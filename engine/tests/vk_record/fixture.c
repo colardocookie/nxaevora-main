@@ -33,6 +33,7 @@ void vk_unlock(void) {
 }
 void pc_init(PCond* c) { pthread_cond_init(&c->c, NULL); }
 void pc_signal(PCond* c) { pthread_cond_signal(&c->c); }
+void pc_broadcast(PCond* c) { pthread_cond_broadcast(&c->c); }
 int pc_wait(PCond* c, PMutex* m, i64 timeout_ns) {
     assert(timeout_ns < 0);
     pthread_cond_wait(&c->c, &m->l);

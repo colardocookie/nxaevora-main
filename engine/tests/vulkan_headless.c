@@ -88,11 +88,11 @@ static int check_buffer_texture_rows(void) {
 /* Overflow blocks remain live through submission, then return with their slot. */
 static int check_staging_overflow(void)
 {
-	VkBuffer seen[VK_FRAMES][3] = {{0}};
+	VkBuffer seen[VK_FRAMES_MAX][3] = {{0}};
 	u64 saved_cap = g_vk.alloc_cap;
 
 	g_vk.alloc_cap = 1u << 20;
-	for (u32 frame = 0; frame < VK_FRAMES * 3; frame++) {
+	for (u32 frame = 0; frame < g_vk_frames * 3; frame++) {
 		VkBuffer rb, output, next_output;
 		VmaAllocation memory;
 		VkBufferCopy output_copy;
@@ -114,7 +114,7 @@ static int check_staging_overflow(void)
 			CHECK(data);
 			CHECK(buffer != output);
 			memset(data, frame * 3 + block + 1, 16);
-			if (frame < VK_FRAMES) {
+			if (frame < g_vk_frames) {
 				for (u32 before = 0; before < block; before++)
 					CHECK(seen[slot][before] != buffer);
 				seen[slot][block] = buffer;
