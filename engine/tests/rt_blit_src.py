@@ -23,7 +23,7 @@ typedef uint32_t u32;
 typedef int VkBuffer, VkCommandBuffer;
 typedef struct { u64 a, b, n; } VkBufferCopy;
 typedef struct { u64 addr; u32 wb, h, bl, bh, bd, z, pitch; } GpuDmaSide;
-typedef struct { GpuDmaSide src; } Blit;
+typedef struct { GpuDmaSide src, dst; } Blit;
 typedef struct {
     u64 gva, size;
     u32 w, h, bl, bh, bd, layers, volume;
@@ -31,6 +31,12 @@ typedef struct {
 } Surf;
 static Surf targets[20];
 static u32 count;
+static int async_want, dst_hit, dst_checks;
+static int vk_rt_pages_hit(u64 addr, u64 span) {
+    assert(addr == 32768 && span == 16384);
+    dst_checks++;
+    return dst_hit;
+}
 static int hit, available, events, lookups, inputs, staged, copies, g_perf_copyable_fast;
 #define pend_hit_va(p,a,n) (++lookups, hit)
 #define rt_bytes(s) ((s)->size)
@@ -57,19 +63,30 @@ static void flush_copy(int cb, Surf* s, int scr, u64 at, u32 pitch) {
 #define rec_CmdCopyBuffer(cb,sb,scr,num,p) (assert((p)->n == 8192), ++copies)
 static int run(Blit* b, int mode) {
     int cb, scr = 9;
-    u64 sspan = 8192, at_a = 0, sat = 0;
+    u64 dspan = 16384, sspan = 8192, at_a = 0, sat = 0;
     u32 pa = 64;
     g_perf_copyable_fast = mode;
-    events = lookups = inputs = staged = copies = 0;
+    dst_checks = events = lookups = inputs = staged = copies = 0;
 ''' + select + r'''
     return cached;
 }
 int main(void) {
-    Blit b = {{4096, 64, 128, 1, 4, 0, 0, 64}};
+    Blit b = {.src = {4096, 64, 128, 1, 4, 0, 0, 64}, .dst = {.addr = 32768}};
     Surf exact = {4096, 8192, 16, 128, 1, 4, 0, 1, 0, {4}};
     hit = available = 1;
     for (int mode = 0; mode < 2; mode++)
         assert(!run(&b, mode) && staged == 1 && !lookups && !inputs && !events);
+    /* Both cached inputs and direct RT copies would be clobbered by a destination overlay. */
+    targets[0] = exact;
+    dst_hit = 1;
+    for (count = 0; count <= 1; ++count) {
+        async_want = 0;
+        assert(!run(&b, 2) && dst_checks == 1 && staged == 1 && !lookups && !inputs && !copies && !events);
+        async_want = 1;
+        assert(run(&b, 2) && !dst_checks && !staged && events == (count ? 1232 : 22));
+    }
+    count = 0;
+    dst_hit = async_want = 0;
     assert(run(&b, 2) && inputs == 1 && copies == 1 && events == 22 && !staged);
     available = 0;
     assert(!run(&b, 3) && inputs && staged && !events);

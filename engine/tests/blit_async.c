@@ -49,8 +49,8 @@ int vk_rt_overlay(u64 a, u64 n, VkBuffer b, u64 at) {
     return 1;
 }
 int vk_rt_pages_hit(u64 a, u64 n) {
-    assert(a == SRC && n == 64);
-    return rt_hit;
+    assert(a == DST && n == (tiled ? 512 : full_rect ? 16 : 64));
+    return 0;
 }
 int vk_rt_blit_src(const GpuDmaSide* src, u64 span, VkBuffer scr, u64 at, u32 pitch) {
     (void)src, (void)span, (void)scr, (void)at, (void)pitch;

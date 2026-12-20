@@ -68,7 +68,9 @@ static int blit(const GpuBlit* b) {
     VkBlMove md = {b->dst.wb, b->dst.h, b->dst.bh, b->dst.bd, b->y0, rows, b->dst.z, 1, pc};
     u64 slo = 0, shi, dlo = 0, dhi;
     const int fast = vk_copyable_fast_blit(g_perf_copyable_fast);
-    const int try_src = fast && b->src.addr && sspan;
+    /* A staged destination overlay can reuse scratch at offset zero. Only snapshot early
+       if the destination was flushed above or cannot have a pending target. */
+    const int try_src = fast && b->src.addr && sspan && (async_want || !vk_rt_pages_hit(b->dst.addr, dspan));
     const int rt_src = try_src ? vk_rt_blit_src(&b->src, sspan, scr, at_a, pa) : 0;
     const int cached = rt_src > 0 || (try_src && !rt_src &&
                                       vk_buf_get_input(b->src.addr, sspan, vk_stage_align(), &sb, &sat));
