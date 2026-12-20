@@ -429,8 +429,8 @@ static int check_multisample_shader_gate(void) {
     ShaderInfo info = {0};
     size_t words = 0;
     guest[10] = 0x001f8000fc0007e0ull; /* scheduler */
-    guest[11] = 0xd000000000000000ull | 6ull << 53 | 1ull << 57 | 0x10ull << 36 | 0xffull << 28 | 4ull << 20 |
-                7ull << 16 | 2ull << 8; /* TLDS.MS */
+    guest[11] = 0xd800000000000000ull | 6ull << 53 | 1ull << 57 | 0x10ull << 36 | 0xffull << 28 | 4ull << 20 |
+                7ull << 16 | 2ull << 8; /* TLDS.MS, FP32 so the Float16 capability gate cannot reject it first */
     guest[12] = 0xe30000000007000full;  /* EXIT */
     u32* spirv = vk_translate_spirv((const u8*)guest, sizeof guest, ST_FS, &info, &words, NULL, NULL);
     CHECK(!spirv && info.unsupported);
