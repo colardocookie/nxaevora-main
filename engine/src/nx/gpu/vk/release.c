@@ -47,13 +47,14 @@ typedef struct {
        is known to be without the GPU, PRED_ZERO or PRED_NONZERO, or PRED_NONE when no predicate can be had */
     int pred;
     u8 cpu_valid; /* a single GPU page, including a cached translation miss */
-    u8 pm_tracked; /* owns one reference in g_rpage_mask */
+    u8 pm_state; /* owns one reference in g_rpage_mask */
     u64 cpu;      /* its backing address at enqueue, zero if unmapped */
 } Release;
 enum { PRED_NONE = -3, PRED_ZERO = -2, PRED_NONZERO = -1 };
 #define RQ_N   1024 /* queued releases at most: a full queue performs its oldest at once */
 #define SYNC_N 128  /* nvdrv's syncpoint ids */
 
+_Static_assert(RQ_N == REL_PM_RQ_N && RQ_N == REL_PM_SLOTS, "one release bucket per possible queue slot");
 static Release g_rq[RQ_N];
 static u64 g_rhead, g_rtail; /* releases queued, performed */
 static u64 g_rheld;          /* the first release the stream still holds: those from it on aren't performed yet */
@@ -117,11 +118,12 @@ static void rix_track(Release* r, u64 seq, int delta) {
     if (delta > 0) {
         r->cpu_valid = (r->gva & 4095) + r->len <= 4096;
         r->cpu = r->cpu_valid ? gmmu_translate(r->gva) : 0;
-        r->pm_tracked = (u8)(g_perf_release_mask && r->cpu_valid && r->cpu &&
-                             rel_pm_add(&g_rpage_mask, r->cpu, r->len));
-    } else if (r->pm_tracked) {
-        rel_pm_remove(&g_rpage_mask, r->cpu, r->len);
-        r->pm_tracked = 0;
+        r->pm_state = g_perf_release_mask
+                          ? rel_pm_add_slot(&g_rpage_mask, (uint16_t)(seq % RQ_N), seq, r->cpu_valid, r->cpu, r->len)
+                          : 0;
+    } else if (r->pm_state) {
+        rel_pm_remove_slot(&g_rpage_mask, (uint16_t)(seq % RQ_N), r->pm_state, r->cpu, r->len);
+        r->pm_state = 0;
     }
     g_ractive_payloads += delta;
     if (!r->cpu || (r->cpu & 3) || (r->len & 3) || (r->cpu & 4095) + r->len > 4096) {
@@ -470,12 +472,6 @@ typedef struct {
     int all;
     u64 cpu[QUERY_RUNS], span[QUERY_RUNS];
 } QueryRuns;
-/* Only a complete translation and a fully indexed queue can rule out an overlap.
-   A granule hit still needs the exact byte and alias checks. */
-static int rpage_mask_miss(const QueryRuns* q) {
-    return g_perf_release_mask && !q->all && g_rpage_mask.tracked == g_ractive_payloads &&
-           !rel_pm_hit_runs(&g_rpage_mask, q->cpu, q->span, q->n);
-}
 static void query_runs(u64 gva, u64 len, QueryRuns* q) {
     q->gva = gva;
     q->len = len;
@@ -518,6 +514,69 @@ static int release_overlaps_runs(const Release* r, const QueryRuns* q) {
     }
     return 0;
 }
+typedef struct {
+    uint16_t best; /* ring slot or REL_PM_NONE, so sequence zero is a valid match */
+    int any;
+} ReleaseSearch;
+
+/* The mask selected a candidate range. Check bytes within this page, newest first.
+   Compare full sequence numbers because the queue can wrap between two matches. */
+static int release_search_page(void* ctx, const RelPmEntry* e, u32 off, u32 end) {
+    ReleaseSearch* search = ctx;
+    const RelPageMask* m = &g_rpage_mask;
+    for (uint16_t s = e->head; s != REL_PM_NONE; s = m->slot_next[s]) {
+        if (search->best != REL_PM_NONE && m->slot_seq[s] <= m->slot_seq[search->best]) break;
+        const Release* r = &g_rq[s];
+        const u32 r_off = (u32)(r->cpu & 4095u);
+        if (r_off < end && off < r_off + r->len) {
+            search->best = s;
+            return search->any;
+        }
+    }
+    return 0;
+}
+
+static int release_index_ready(const QueryRuns* q) {
+    return g_perf_release_mask && !q->all && g_rpage_mask.total == g_ractive_payloads;
+}
+
+/* Unmapped and cross-page payloads still need the virtual and alias checks.
+   Only reads can stop at any match. A wait needs the newest match across all lists. */
+static const Release* release_index_find(const QueryRuns* q, int any) {
+    RelPageMask* m = &g_rpage_mask;
+    ReleaseSearch search = {REL_PM_NONE, any};
+    if (m->untracked_count) {
+        for (uint16_t s = m->untracked_head; s != REL_PM_NONE; s = m->slot_next[s]) {
+            if (release_overlaps_runs(&g_rq[s], q)) {
+                search.best = s;
+                break;
+            }
+        }
+    }
+    if (!any || search.best == REL_PM_NONE)
+        rel_pm_visit_runs(m, q->cpu, q->span, q->n, release_search_page, &search);
+    if (search.best == REL_PM_NONE) {
+        m->stat_miss++;
+        return NULL;
+    }
+    m->stat_hit++;
+    return &g_rq[search.best];
+}
+
+void vk_release_mask_line(u32 frames) {
+    if (!g_perf_times || !g_perf_release_mask) return;
+    RelPageMask* m = &g_rpage_mask;
+    pm_lock(&g_rlock);
+    const u64 miss = m->stat_miss, hit = m->stat_hit;
+    const u32 pages = m->pages_max, untracked = m->untracked_max;
+    m->stat_miss = m->stat_hit = 0;
+    m->pages_max = m->used;
+    m->untracked_max = m->untracked_count;
+    pm_unlock(&g_rlock);
+    LOG("perf-release-mask: miss=%.1f hit=%.1f pages_max=%u untracked_max=%u per frame\n",
+        (double)miss / frames, (double)hit / frames, pages, untracked);
+}
+
 /* the latest queued release over [gva, gva + len), or of syncpoint id when len is 0, or the latest at all: its gate and
    cgate, 0 when none. With g_rlock held */
 static int release_find(u64 gva, u64 len, u32 id, int all, u64* gate, u64* cgate) {
@@ -537,7 +596,13 @@ static int release_find_runs(u64 gva, u64 len, u32 id, int all, u64* gate, u64* 
     if (len && !all) {
         if (!g_ractive_payloads) return 0;
         query_runs(gva, len, &q);
-        if (rpage_mask_miss(&q)) return 0;
+        if (release_index_ready(&q)) {
+            const Release* r = release_index_find(&q, 0);
+            if (!r) return 0;
+            *gate = r->gate;
+            *cgate = r->cgate;
+            return 1;
+        }
     }
     for (u64 i = g_rhead; i-- > g_rtail;) {
         const Release* r = &g_rq[i % RQ_N];
@@ -593,7 +658,7 @@ static int release_read_runs(u64 gva, u64 len) {
     int r = 0;
     if (!g_ractive_payloads) return 0;
     query_runs(gva, len, &runs);
-    if (rpage_mask_miss(&runs)) return 0;
+    if (release_index_ready(&runs) && !release_index_find(&runs, 1)) return 0;
     for (u64 i = g_rtail; i < g_rhead && r >= 0; i++) {
         const Release* q = &g_rq[i % RQ_N];
         if (!release_overlaps_runs(q, &runs)) continue;

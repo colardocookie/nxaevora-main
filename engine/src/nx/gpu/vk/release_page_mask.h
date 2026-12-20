@@ -1,23 +1,34 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
 #pragma once
+#include <assert.h>
 #include <stdint.h>
 #include <string.h>
 
-#define REL_PM_SLOTS 128u /* max distinct active 4 KiB guest pages tracked */
-#define REL_PM_HT_N  256u /* open-addressing table (>= 2 * REL_PM_SLOTS, power of 2) */
+#define REL_PM_RQ_N  1024u
+#define REL_PM_SLOTS 1024u
+#define REL_PM_HT_N  2048u /* twice the page capacity, indexed by the top 11 hash bits */
+#define REL_PM_NONE  0xFFFFu
+enum { REL_PM_MAPPED = 1, REL_PM_UNTRACKED = 2 };
 
 typedef struct {
-    uint64_t page;    /* guest CPU page number (cpu >> 12) */
-    uint64_t mask[4]; /* bit g (0..255) set iff any tracked payload covers [g*16, g*16+15] */
+    uint64_t page;
+    uint64_t mask[4]; /* one bit per 16-byte granule */
+    uint16_t head, count;
 } RelPmEntry;
 
 typedef struct {
-    RelPmEntry live[REL_PM_SLOTS];   /* compact active pages [0..used): hot lookup scans this */
-    uint16_t cnt[REL_PM_SLOTS][256]; /* per-16B-granule refcounts parallel to live[] (RQ_N=1024 << 65535) */
-    uint16_t ht[REL_PM_HT_N];        /* 0 = empty, else (live index + 1) */
-    uint32_t used;                   /* active page count in live[0..used) */
-    uint32_t tracked;                /* active payloads currently represented in live[] */
+    RelPmEntry live[REL_PM_SLOTS];
+    uint16_t cnt[REL_PM_SLOTS][256]; /* granule references parallel to live[] */
+    uint16_t ht[REL_PM_HT_N];        /* 0 = empty, else live index + 1 */
+    /* Links name queue slots, so moving a bucket never changes its list. */
+    uint16_t slot_next[REL_PM_RQ_N], slot_prev[REL_PM_RQ_N];
+    uint64_t slot_seq[REL_PM_RQ_N];
+    uint16_t untracked_head, untracked_count;
+    uint32_t used, total; /* active pages and all linked payloads, respectively */
+    uint32_t pages_max, untracked_max;
+    uint64_t stat_miss, stat_hit;
+    uint8_t inited;
 } RelPageMask;
 
 static inline int vk_release_mask_parse(const char* value, int* bad) {
@@ -29,7 +40,7 @@ static inline int vk_release_mask_parse(const char* value, int* bad) {
 }
 
 static inline uint32_t rel_pm_home(uint64_t page) {
-    return (uint32_t)((page * 0x9E3779B97F4A7C15ull) >> 56) & (REL_PM_HT_N - 1u);
+    return (uint32_t)((page * 0x9E3779B97F4A7C15ull) >> 53) & (REL_PM_HT_N - 1u);
 }
 
 static inline uint32_t rel_pm_ht_find(const RelPageMask* m, uint64_t page) {
@@ -52,44 +63,79 @@ static inline void rel_pm_ht_remove(RelPageMask* m, uint64_t page) {
     }
 }
 
-/* Track a single-page mapped payload [cpu, cpu + len). Returns 1 if tracked, 0 on overflow/ineligible. */
-static inline int rel_pm_add(RelPageMask* m, uint64_t cpu, uint32_t len) {
-    if (!cpu || !len || (cpu & 4095u) + len > 4096u) return 0;
+/* The index starts in zeroed storage. Initialize its sentinels on first use. */
+static inline void rel_pm_init(RelPageMask* m) {
+    m->untracked_head = REL_PM_NONE;
+    memset(m->slot_next, 0xff, sizeof m->slot_next);
+    memset(m->slot_prev, 0xff, sizeof m->slot_prev);
+    m->inited = 1;
+}
+
+static inline void rel_pm_prepend(RelPageMask* m, uint16_t* head, uint16_t slot) {
+    m->slot_next[slot] = *head;
+    m->slot_prev[slot] = REL_PM_NONE;
+    if (*head != REL_PM_NONE) m->slot_prev[*head] = slot;
+    *head = slot;
+}
+
+static inline void rel_pm_unlink(RelPageMask* m, uint16_t* head, uint16_t slot) {
+    const uint16_t prev = m->slot_prev[slot], next = m->slot_next[slot];
+    if (prev == REL_PM_NONE)
+        *head = next;
+    else
+        m->slot_next[prev] = next;
+    if (next != REL_PM_NONE) m->slot_prev[next] = prev;
+    m->slot_next[slot] = m->slot_prev[slot] = REL_PM_NONE;
+}
+
+static inline uint8_t rel_pm_add_slot(RelPageMask* m, uint16_t slot, uint64_t seq, int cpu_valid,
+                                      uint64_t cpu, uint32_t len) {
+    if (!m->inited) rel_pm_init(m);
+    m->slot_seq[slot] = seq;
+    m->total++;
+    if (!cpu_valid || !cpu || !len || (cpu & 4095u) + len > 4096u || m->used == REL_PM_SLOTS) {
+        rel_pm_prepend(m, &m->untracked_head, slot);
+        if (++m->untracked_count > m->untracked_max) m->untracked_max = m->untracked_count;
+        return REL_PM_UNTRACKED;
+    }
     const uint64_t page = cpu >> 12;
     const uint32_t h = rel_pm_ht_find(m, page);
-    uint32_t idx;
-    if (m->ht[h]) {
-        idx = (uint32_t)m->ht[h] - 1u;
-    } else {
-        if (m->used == REL_PM_SLOTS) return 0;
-        idx = m->used++;
-        m->live[idx].page = page;
-        memset(m->live[idx].mask, 0, sizeof m->live[idx].mask);
+    if (!m->ht[h]) {
+        const uint32_t idx = m->used++;
+        m->live[idx] = (RelPmEntry){.page = page, .head = REL_PM_NONE, .count = 0};
         memset(m->cnt[idx], 0, sizeof m->cnt[idx]);
         m->ht[h] = (uint16_t)(idx + 1u);
+        if (m->used > m->pages_max) m->pages_max = m->used;
     }
+    const uint32_t idx = m->ht[h] - 1u;
+    rel_pm_prepend(m, &m->live[idx].head, slot);
+    m->live[idx].count++;
     const uint32_t g0 = (uint32_t)(cpu & 4095u) >> 4;
     const uint32_t g1 = (uint32_t)((cpu & 4095u) + len - 1u) >> 4;
     for (uint32_t g = g0; g <= g1; g++) {
         if (m->cnt[idx][g]++ == 0) m->live[idx].mask[g >> 6] |= 1ull << (g & 63u);
     }
-    m->tracked++;
-    return 1;
+    return REL_PM_MAPPED;
 }
 
-/* Untrack a previously tracked payload [cpu, cpu + len). */
-static inline void rel_pm_remove(RelPageMask* m, uint64_t cpu, uint32_t len) {
+static inline void rel_pm_remove_slot(RelPageMask* m, uint16_t slot, uint8_t state, uint64_t cpu, uint32_t len) {
+    m->total--;
+    if (state == REL_PM_UNTRACKED) {
+        rel_pm_unlink(m, &m->untracked_head, slot);
+        m->untracked_count--;
+        return;
+    }
     const uint64_t page = cpu >> 12;
-    const uint32_t h = rel_pm_ht_find(m, page);
-    if (!m->ht[h]) return;
-    const uint32_t idx = (uint32_t)m->ht[h] - 1u;
+    const uint32_t idx = m->ht[rel_pm_ht_find(m, page)] - 1u;
+    rel_pm_unlink(m, &m->live[idx].head, slot);
     const uint32_t g0 = (uint32_t)(cpu & 4095u) >> 4;
     const uint32_t g1 = (uint32_t)((cpu & 4095u) + len - 1u) >> 4;
     for (uint32_t g = g0; g <= g1; g++) {
-        if (m->cnt[idx][g] && --m->cnt[idx][g] == 0) m->live[idx].mask[g >> 6] &= ~(1ull << (g & 63u));
+        if (--m->cnt[idx][g] == 0) m->live[idx].mask[g >> 6] &= ~(1ull << (g & 63u));
     }
-    m->tracked--;
-    if ((m->live[idx].mask[0] | m->live[idx].mask[1] | m->live[idx].mask[2] | m->live[idx].mask[3]) == 0) {
+    if (--m->live[idx].count == 0) {
+        assert(m->live[idx].head == REL_PM_NONE);
+        assert(!(m->live[idx].mask[0] | m->live[idx].mask[1] | m->live[idx].mask[2] | m->live[idx].mask[3]));
         const uint32_t last = m->used - 1u;
         rel_pm_ht_remove(m, page);
         if (idx != last) {
@@ -115,10 +161,12 @@ static inline int rel_pm_hit_page_range(const RelPmEntry* e, uint32_t off, uint3
     return 0;
 }
 
-/* Nonzero if any run [run_cpu[k], run_cpu[k] + run_len[k]) hits a tracked 16B granule.
-   O(min(active_pages, query_pages)) across both tiny 32B probes and 1 MB VBOs. */
-static inline int rel_pm_hit_runs(const RelPageMask* m, const uint64_t* run_cpu, const uint64_t* run_len,
-                                  uint32_t nruns) {
+/* Visit only candidate page ranges. A nonzero callback result ends the search
+   when any overlap suffices. A newest-match search can keep visiting pages. */
+typedef int (*RelPmVisit)(void* ctx, const RelPmEntry* e, uint32_t off, uint32_t end);
+
+static inline int rel_pm_visit_runs(const RelPageMask* m, const uint64_t* run_cpu, const uint64_t* run_len,
+                                    uint32_t nruns, RelPmVisit visit, void* ctx) {
     if (!m->used || !nruns) return 0;
     if (m->used > 16u) {
         uint64_t qpages = 0;
@@ -141,7 +189,10 @@ static inline int rel_pm_hit_runs(const RelPageMask* m, const uint64_t* run_cpu,
                     uint32_t chunk = 4096u - off;
                     if ((uint64_t)chunk > rem) chunk = (uint32_t)rem;
                     const uint32_t h = rel_pm_ht_find(m, at >> 12);
-                    if (m->ht[h] && rel_pm_hit_page_range(&m->live[m->ht[h] - 1u], off, off + chunk)) return 1;
+                    if (m->ht[h]) {
+                        const RelPmEntry* e = &m->live[m->ht[h] - 1u];
+                        if (rel_pm_hit_page_range(e, off, off + chunk) && visit(ctx, e, off, off + chunk)) return 1;
+                    }
                     at += chunk;
                     rem -= chunk;
                 }
@@ -159,7 +210,7 @@ static inline int rel_pm_hit_runs(const RelPageMask* m, const uint64_t* run_cpu,
             const uint32_t off = r0 > pbase ? (uint32_t)(r0 - pbase) : 0u;
             const uint64_t avail = r0 > pbase ? rlen : rlen - (pbase - r0);
             const uint32_t end = avail >= 4096ull - off ? 4096u : off + (uint32_t)avail;
-            if (rel_pm_hit_page_range(e, off, end)) return 1;
+            if (rel_pm_hit_page_range(e, off, end) && visit(ctx, e, off, end)) return 1;
         }
     }
     return 0;
