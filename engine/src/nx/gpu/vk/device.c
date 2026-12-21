@@ -10,6 +10,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/perf_shaders_4k.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pipe_parts.h"
 #include "nx/gpu/perf_times.h"
@@ -18,6 +19,7 @@
 #include "common/gpu/vk/swapchain.h"
 #include "common/gpu/vk/vk_common.h"
 
+int g_perf_shaders_4k;
 int g_vk_preserve_infnan;
 int g_vk_preserve_infnan64;
 int g_vk_flush_denorm;
@@ -1023,6 +1025,10 @@ int vk_swapchain_create(int srgb) {
 }
 
 int vk_init(void) {
+    const char* shaders = getenv("SNX_ARCEUS_PERF_SHADERS_4K");
+    g_perf_shaders_4k = vk_shaders_4k_parse(shaders);
+    if (!g_perf_shaders_4k && shaders && *shaders && strcmp(shaders, "0"))
+        WARN("SNX_ARCEUS_PERF_SHADERS_4K expects 0 through 15, using 0\n");
     gpu_lock_mine = vk_lock_mine;
     pm_init(&g_vklock);
     pm_init(&g_vkhand);

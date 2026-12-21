@@ -242,3 +242,6 @@ were patch files before. They are now ordinary commits in the source, and the pa
 | arceus-out-pool | Recycle small graphics result allocations. Set `SNX_ARCEUS_PERF_OUT_POOL=0` to disable. Tests include `out_pool`. |
 | arceus-nvn-unref | Release NVN command lists outside the object lock. Set `SNX_ARCEUS_PERF_NVN_UNREF=0` to disable. Tests include `nvn_unref`. |
 | arceus-hold-walk | Reuse page translations when searching held graphics results. Set `SNX_ARCEUS_PERF_HOLD_WALK=0` to disable. Tests include `hold_walk`. |
+| arceus-shaders-4k | Share AO samples and skip work in fog and foliage passes. `SNX_ARCEUS_PERF_SHADERS_4K` defaults to 15. Set 0 to disable. See [the mask](../dev/engine/ambient-occlusion.md) and `perf_shaders_4k`. |
+| arceus-bls-fast-4k | Reuse calculations in both [lit programs](../dev/engine/better-lighting.md). `SNX_ARCEUS_BLS_FAST_4K` defaults to 1. Set 0 to disable. See `bls_fast_4k`. |
+| arceus-upscaler-fast | Cache motion format limits and batch [upscaler barriers](../dev/engine/ai-upscaling.md). `SNX_ARCEUS_PERF_UPSCALER_FAST` defaults to 1. Set 0 to disable. See `upscaler_fast`. |

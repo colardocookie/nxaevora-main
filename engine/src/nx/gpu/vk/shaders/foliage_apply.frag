@@ -5,6 +5,7 @@
 // its light with a ONE/ONE blend. It never reads the colour target, and it changes only the pixels whose material id is
 // in the mask.
 #version 450
+layout(constant_id = 0) const uint PERF_4K_ON = 0u;
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 o_light;
 layout(set = 0, binding = 0) uniform sampler2D u_albedo; // tex 4: RGB albedo, linear after the view's sRGB decode when the surface is sRGB; A the material byte
@@ -60,6 +61,7 @@ void main() {
     bool debug = mode >= 1u && mode <= 4u;
     if (!debug && !selected) discard;
     float raw = texelFetch(u_depth, pix, 0).r;
+    if (PERF_4K_ON != 0u && !debug && !(raw > 0.0)) discard;
     vec2 ndc = 2.0 * (gl_FragCoord.xy - pc.viewport.xy) / pc.viewport.zw - 1.0;
     vec4 p = scene.world * vec4(ndc, raw, 1.0);
     bool has_world = raw > 0.0 && abs(p.w) > FOLIAGE_W_EPSILON;
@@ -96,7 +98,7 @@ void main() {
         o_light = vec4(vec3(grey), 1.0);
         return;
     }
-    if (!(raw > 0.0)) discard;
+    if (PERF_4K_ON == 0u && !(raw > 0.0)) discard;
     if (!(abs(p.w) > FOLIAGE_W_EPSILON)) discard;
     if (!(to_camera_length > FOLIAGE_DIR_EPSILON)) discard;
     if (!(half_length > FOLIAGE_DIR_EPSILON)) discard;

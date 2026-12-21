@@ -11,6 +11,9 @@
 #define BLS_LIT_SECOND 0
 #endif
 
+// SNX_ARCEUS_BLS_FAST_4K defaults to 1. Bit 0 reuses calculations. Bit 1 scales the sample count.
+layout(constant_id = 0) const uint BLS_FAST_FLAGS = 0u;
+
 layout(location = 0) in vec4 v_attr0; // the game program's fragment input
 layout(location = 0) out vec4 o_colour;
 
@@ -296,13 +299,36 @@ vec2 bls_contact_sample(uint slot, vec3 start, vec3 end, vec2 ndc_pixel, vec2 nd
     return vec2(bls_contact_weight(clip.w, scene_w), 0.0);
 }
 
+// Fast sample using pre-projected clip endpoints and hoisted invariants (BLS_FAST_FLAGS bit 0).
+vec2 bls_contact_sample_fast(uint slot, vec4 clip_start, vec4 clip_end, vec2 ndc_pixel, vec2 inv_ndc_grad,
+                             ivec2 depth_size, vec4 depth_proj, bool fast_px, float t) {
+    const vec4 clip = mix(clip_start, clip_end, t);
+    if (!(clip.w > 0.0)) return vec2(0.0, 0.0);
+    const vec2 ndc_step = clip.xy / clip.w;
+    if (any(lessThan(ndc_step, vec2(-1.0))) || any(greaterThan(ndc_step, vec2(1.0)))) return vec2(0.0, 1.0);
+    const vec2 frag = gl_FragCoord.xy + (ndc_step - ndc_pixel) * inv_ndc_grad;
+    const ivec2 at = (fast_px && all(greaterThanEqual(frag, vec2(0.0))) && all(lessThan(frag, vec2(depth_size))))
+                         ? ivec2(floor(frag))
+                         : fetch_pixel(slot, floor(frag) + 0.5);
+    if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, depth_size))) return vec2(0.0, 1.0);
+    const float d = texelFetch(u_depth, at, 0).r;
+    const float denom = dot(depth_proj, vec4(ndc_step, d, 1.0));
+    const float scene_w = denom > 0.0 ? 1.0 / denom : 0.0;
+    return vec2(bls_contact_weight(clip.w, scene_w), 0.0);
+}
+
 // The contact visibility in 0..1: a short depth-buffer march from world toward the sun; 1 when the strength is 0,
 // the sun is below the horizon, the surface faces away, the depth or gradient is not valid, or the fade is at its end.
-float bls_contact(uint slot, vec3 world, vec3 N, vec3 L, vec2 ndc_pixel, vec2 ndc_grad, float strength) {
+float bls_contact(uint slot, vec3 world, vec3 N, vec3 L, vec2 ndc_pixel, vec2 ndc_grad, float strength, float w_pixel) {
     if (!(strength > 0.0) || !(L.y > 0.0) || !(dot(N, L) > 0.0)) return 1.0;
     if (!(abs(ndc_grad.x) > 0.0) || !(abs(ndc_grad.y) > 0.0)) return 1.0;
-    const float d_pixel = texelFetch(u_depth, fetch_pixel(slot), 0).r;
-    const float w = b4f(0xCCu) * ndc_pixel.x + b4f(0xDCu) * ndc_pixel.y + b4f(0xECu) * d_pixel + b4f(0xFCu);
+    float w;
+    if ((BLS_FAST_FLAGS & 1u) != 0u) {
+        w = w_pixel;
+    } else {
+        const float d_pixel = texelFetch(u_depth, fetch_pixel(slot), 0).r;
+        w = b4f(0xCCu) * ndc_pixel.x + b4f(0xDCu) * ndc_pixel.y + b4f(0xECu) * d_pixel + b4f(0xFCu);
+    }
     if (!(w > 0.0)) return 1.0;
     const float view_depth = 1.0 / w;
     if (!(view_depth < BLS_CONTACT_FADE_END)) return 1.0;
@@ -312,19 +338,41 @@ float bls_contact(uint slot, vec3 world, vec3 N, vec3 L, vec2 ndc_pixel, vec2 nd
     const ivec2 depth_size = textureSize(u_depth, 0);
     int steps = BLS_CONTACT_STEPS_MAX;
     const vec4 clip_end = bls_contact_project(end);
-    if (clip_end.w > 0.0) {
-        const vec4 clip_start = bls_contact_project(start);
+    vec4 clip_start = vec4(0.0);
+    if ((BLS_FAST_FLAGS & 1u) != 0u) {
+        clip_start = bls_contact_project(start);
+        if (clip_end.w > 0.0) {
+            const vec2 ndc_start = clip_start.xy / clip_start.w;
+            const vec2 ndc_end = clip_end.xy / clip_end.w;
+            float ray_px = length((ndc_end - ndc_start) / ndc_grad);
+            if ((BLS_FAST_FLAGS & 2u) != 0u) ray_px *= render_scale.scale[0].x;
+            steps = bls_contact_steps(ray_px);
+        }
+    } else if (clip_end.w > 0.0) {
+        clip_start = bls_contact_project(start);
         const vec2 ndc_start = clip_start.xy / clip_start.w;
         const vec2 ndc_end = clip_end.xy / clip_end.w;
-        steps = bls_contact_steps(length((ndc_end - ndc_start) / ndc_grad));
+        float ray_px = length((ndc_end - ndc_start) / ndc_grad);
+        if ((BLS_FAST_FLAGS & 2u) != 0u) ray_px *= render_scale.scale[0].x;
+        steps = bls_contact_steps(ray_px);
     }
+    const vec2 inv_ndc_grad = ((BLS_FAST_FLAGS & 1u) != 0u) ? (vec2(1.0) / ndc_grad) : vec2(0.0);
+    const vec4 depth_proj = ((BLS_FAST_FLAGS & 1u) != 0u)
+                                ? vec4(b4f(0xCCu), b4f(0xDCu), b4f(0xECu), b4f(0xFCu))
+                                : vec4(0.0);
+    const float sc = render_scale.scale[0].z;
+    const bool fast_px = ((BLS_FAST_FLAGS & 1u) != 0u) && (((pc.texel.x >> slot) & 1u) != 0u) &&
+                         (((pc.texel.z >> slot) & 1u) != 0u) && sc > 0.0 && floor(sc) == sc;
     float best = 0.0;
     float entry_t = 0.0;
     float previous_t = 0.0;
     float previous_weight = 0.0;
     for (int i = 0; i < steps; ++i) {
         const float t = bls_contact_step(i, steps);
-        const vec2 sampled = bls_contact_sample(slot, start, end, ndc_pixel, ndc_grad, depth_size, t);
+        const vec2 sampled = ((BLS_FAST_FLAGS & 1u) != 0u)
+                                 ? bls_contact_sample_fast(slot, clip_start, clip_end, ndc_pixel, inv_ndc_grad,
+                                                           depth_size, depth_proj, fast_px, t)
+                                 : bls_contact_sample(slot, start, end, ndc_pixel, ndc_grad, depth_size, t);
         if (sampled.y > 0.0) break;
         const float weight = sampled.x;
         if (weight > 0.0 && !(previous_weight > 0.0)) {
@@ -333,7 +381,10 @@ float bls_contact(uint slot, vec3 world, vec3 N, vec3 L, vec2 ndc_pixel, vec2 nd
             for (int r = 0; r < BLS_CONTACT_REFINE; ++r) {
                 const float middle_t = 0.5 * (lower_t + upper_t);
                 const float middle_weight =
-                    bls_contact_sample(slot, start, end, ndc_pixel, ndc_grad, depth_size, middle_t).x;
+                    ((BLS_FAST_FLAGS & 1u) != 0u)
+                        ? bls_contact_sample_fast(slot, clip_start, clip_end, ndc_pixel, inv_ndc_grad, depth_size,
+                                                  depth_proj, fast_px, middle_t).x
+                        : bls_contact_sample(slot, start, end, ndc_pixel, ndc_grad, depth_size, middle_t).x;
                 if (middle_weight > 0.0) upper_t = middle_t;
                 else lower_t = middle_t;
             }
@@ -460,10 +511,12 @@ void main() {
                          diffuse_vol.rgb / (diffuse_vol.a + 1e-5), nmin(diffuse_vol.a, 1.0));
     // Unit C, the sky ambient: the hue of the sky on an up-facing surface and of the ground on a down-facing one. Only
     // the hue changes; s = 0 keeps the term exactly (mix(vec3(1), hemi, 0) is vec3(1)).
-    const vec3 sky_amb_tint = bls_tint(b3c(0x590u));
-    const vec3 ground_amb_tint = bls_tint(textureLod(u_diffuse, vec3(0.0, -1.0, 0.0), 0.0).rgb);
-    const vec3 hemi = lerp3(ground_amb_tint, sky_amb_tint, bls_hemi_weight(N.y));
-    amb = amb * lerp3(vec3(1.0), hemi, render_scale.scale[1].y);
+    if ((BLS_FAST_FLAGS & 1u) == 0u || render_scale.scale[1].y > 0.0) {
+        const vec3 sky_amb_tint = bls_tint(b3c(0x590u));
+        const vec3 ground_amb_tint = bls_tint(textureLod(u_diffuse, vec3(0.0, -1.0, 0.0), 0.0).rgb);
+        const vec3 hemi = lerp3(ground_amb_tint, sky_amb_tint, bls_hemi_weight(N.y));
+        amb = amb * lerp3(vec3(1.0), hemi, render_scale.scale[1].y);
+    }
     float one_minus_r = 1.0 - r;
     float tbrdf = nmin(one_minus_r * one_minus_r, exp2(-9.28 * nv));
 #if BLS_LIT_SECOND
@@ -505,9 +558,13 @@ void main() {
     recv = max(recv, 0.0);
     vec2 cascade_size = vec2(textureSize(u_cascade, 0).xy);
     float tap_lit = 0.0;
+    const vec2 tap_scale =
+        ((BLS_FAST_FLAGS & 1u) != 0u) ? (vec2(b3f(BLS_CASCADE_TAP_SCALE)) / cascade_size) : vec2(0.0);
     for (int t = 0; t < 16; ++t) {
-        vec2 tap_uv = cascade_uv + vec2(b1f(BLS_TAP_X[t]), b1f(BLS_TAP_Y[t])) * b3f(BLS_CASCADE_TAP_SCALE) /
-                                  cascade_size;
+        vec2 tap_uv = ((BLS_FAST_FLAGS & 1u) != 0u)
+                          ? (cascade_uv + vec2(b1f(BLS_TAP_X[t]), b1f(BLS_TAP_Y[t])) * tap_scale)
+                          : (cascade_uv +
+                             vec2(b1f(BLS_TAP_X[t]), b1f(BLS_TAP_Y[t])) * b3f(BLS_CASCADE_TAP_SCALE) / cascade_size);
         float tap = texture(u_cascade, vec3(tap_uv, float(cascade_k)), float(cascade_k)).r;
         tap_lit += recv >= tap ? 1.0 : 0.0;
     }
@@ -529,7 +586,7 @@ void main() {
     float shadow_f = 1.0 + b3f(BLS_SUN_SHADOW) * (nlr * cascade_cloud - 1.0);
     float contact = 1.0;
     if (render_scale.scale[1].z > 0.0 && L.y > 0.0 && NdotL > 0.0 && bls_contact_lit(nlr * cascade_cloud))
-        contact = bls_contact(0u, world, N, L, vec2(ndcx, ndcy), ndc_grad, render_scale.scale[1].z);
+        contact = bls_contact(0u, world, N, L, vec2(ndcx, ndcy), ndc_grad, render_scale.scale[1].z, w);
     float shadow_direct = 1.0 + b3f(BLS_SUN_SHADOW) * (nlr * cascade_cloud * contact - 1.0);
 #else
     // spec 18-19: the occlusion and the fade.
@@ -550,7 +607,7 @@ void main() {
     float shadow_f = 1.0 + fade * b3f(0x678u) * (nlr * mask - 1.0);
     float contact = 1.0;
     if (render_scale.scale[1].z > 0.0 && L.y > 0.0 && NdotL > 0.0 && bit1 != 0u && bls_contact_lit(nlr * mask))
-        contact = bls_contact(1u, world, N, L, vec2(ndcx, ndcy), ndc_grad, render_scale.scale[1].z);
+        contact = bls_contact(1u, world, N, L, vec2(ndcx, ndcy), ndc_grad, render_scale.scale[1].z, w);
     float shadow_direct = 1.0 + fade * b3f(0x678u) * (nlr * mask * contact - 1.0);
 #endif
 

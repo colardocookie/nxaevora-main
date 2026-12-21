@@ -15,6 +15,7 @@
 #include "nx/gpu/vk/foliage_math.h"
 #include "nx/gpu/vk/post_spv.h"
 #include "nx/gpu/vk/vfog.h"
+#include "nx/gpu/vk/perf_shaders_4k.h"
 #include "nx/gpu/vk/vfog_math.h"
 #include "nx/gpu/vk/vfog_shaft_math.h"
 #include "nx/runtime/options.h"
@@ -65,7 +66,7 @@ typedef struct {
     float e19[4];     /* bank 4 element 19: xyz the reference point */
     float m[16];      /* bank 4 elements 12-15: the four columns of M */
     float viewport[4]; /* x, y, width, height of the lit draw's scene viewport */
-    float floorv[4];  /* x: the floor of both normalisers; y: 1 when the values are valid */
+    float floorv[4];  /* x: the floor of both normalisers; y: valid, z: haze and shaft sigma, w: log slice scale */
 } VfogScene;
 _Static_assert(sizeof(VfogScene) == 144, "the volumetric fog scene uniform is 144 bytes");
 
@@ -856,6 +857,7 @@ static VkPipeline vfog_compute_pipe_make(const u32* spv, u64 spv_size, VkPipelin
                                                 .pName = "main"},
                                       .layout = pl};
     VkPipeline pipe = VK_NULL_HANDLE;
+    if (spv == vfog_shaft_spv) ci.stage.pSpecializationInfo = vk_shaders_4k(PERF_4K_SHAFT);
     if (!VK_OK(vkCreateComputePipelines(g_vk.dev, vk_pipeline_cache(), 1, &ci, NULL, &pipe))) pipe = VK_NULL_HANDLE;
     vkDestroyShaderModule(g_vk.dev, module, NULL);
     return pipe;
@@ -986,6 +988,7 @@ static VkPipeline vfog_pipe_make(VkFormat fmt, const u32* fs_spv, u64 fs_spv_siz
     VkShaderModule fs = vk_module_spv(fs_spv, (size_t)(fs_spv_size / 4));
     st[0].module = vs;
     st[1].module = fs;
+    if (fs_spv == vfog_apply_spv) st[1].pSpecializationInfo = vk_shaders_4k(PERF_4K_FRAGMENT);
     VkPipeline pipe = VK_NULL_HANDLE;
     if (vs && fs && !VK_OK(vkCreateGraphicsPipelines(g_vk.dev, vk_pipeline_cache(), 1, &ci, NULL, &pipe)))
         pipe = VK_NULL_HANDLE;
@@ -1794,6 +1797,10 @@ static int vfog_record(Surf* scene, Surf* depth, int debug) {
     uniform.floorv[1] = 1.0f;
     /* the Density view removes the haze and the shaft medium to show the game fog only */
     uniform.floorv[2] = g_vfog.haze_sigma + g_vfog.shaft_sigma;
+    if (g_perf_shaders_4k & PERF_4K_FRAGMENT) {
+        const float far_dist = vfog_far(uniform.e64[1]);
+        if (far_dist > VFOG_NEAR) uniform.floorv[3] = VFOG_SLICES / logf(far_dist / VFOG_NEAR);
+    }
     memcpy(scene_bytes, &uniform, sizeof uniform);
     vfog_set_write_sampled(set, VFOG_SAMPLER_BINDING, g_vfog.sampler, depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     vk_set_write_ubo(set, VFOG_SCENE_BINDING, scene_buf, scene_off, sizeof uniform);

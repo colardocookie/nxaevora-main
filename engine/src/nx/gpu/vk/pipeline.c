@@ -16,6 +16,7 @@
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pipe_parts.h"
+#include "nx/gpu/vk/bls.h"
 #include "nx/gpu/first_use.h"
 #include "nx/gpu/vk/pipeline_file.h"
 #include "nx/gpu/vk/cs_prepare.h"
@@ -838,6 +839,10 @@ static struct {
 } g_pf;
 static void pf_pipe_record(const PipeKey* k);
 
+static u32 bls_specialization(VkShaderModule fs) {
+    return vk_bls_is_lit_mod(fs) ? vk_bls_fast_4k_flags() : 0;
+}
+
 /* The structures of a complete pipeline, shared with the four pipeline libraries (pipe_parts.c). */
 static VkPipeline pipe_create(Pipe* e) {
     const PipeKey* k = &e->k;
@@ -846,6 +851,14 @@ static VkPipeline pipe_create(Pipe* e) {
     VkPipelineShaderStageCreateInfo st[5];
     u32 nst = 0;
     pipe_parts_fill_stages(k, e->fs, st, &nst);
+    const u32 bls_fast = bls_specialization(e->fs);
+    static const VkSpecializationMapEntry entry = {0, 0, sizeof(u32)};
+    const VkSpecializationInfo spec = {
+        .mapEntryCount = 1, .pMapEntries = &entry, .dataSize = sizeof(bls_fast), .pData = &bls_fast};
+    if (bls_fast) {
+        for (u32 i = 0; i < nst; i++)
+            if (st[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT) st[i].pSpecializationInfo = &spec;
+    }
     /* whether the pipeline cache had it, for the stats line (core in Vulkan 1.3) */
     VkPipelineCreationFeedback made = {0};
     VkPipelineCreationFeedbackCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
@@ -1747,7 +1760,10 @@ static void pipe_link_try(Pipe* p) {
     if (ready) {
         in.vs_found = parts_shader_library(sh_of_module(p->k.vs), ST_VS, &vs_lib, &in.vs_state);
         if (p->k.fs) {
-            in.fs_found = parts_shader_library(sh_of_module(p->k.fs), ST_FS, &fs_lib, &in.fs_state);
+            /* Shipped libraries contain guest shaders and cannot carry a host BLS specialization.
+               Leave fs_found clear so the draw waits for the complete pipeline in that case. */
+            if (!bls_specialization(p->k.fs))
+                in.fs_found = parts_shader_library(sh_of_module(p->k.fs), ST_FS, &fs_lib, &in.fs_state);
         } else {
             in.fs_found = 1;
             in.fs_state = __atomic_load_n(&g_parts.null_fs_state, __ATOMIC_ACQUIRE);
