@@ -7,7 +7,7 @@ Read `common.md` first. This file gives the items that the brief must contain, t
 
 ## Items of the brief: code debugger
 
-Use it for each writer patch and each fix of review findings (`CLAUDE.md`, "Verification"). The debugger works in the
+Use it for each writer patch and each fix of review findings (`AGENTS.md`, "Verification"). The debugger works in the
 writer's worktree after the writer ended, or in a new one with the patch applied. It builds and tests there
 only with `C:/msys64/tmp/wt-build.sh` (MSYS2 CLANG64 shell, its own `build/default` in the worktree, a CPM cache copy on
 C:) and runs the mutants with `C:/msys64/tmp/mutant-run.py`. The brief uses `.agents/brief-template.md` section 5a and
@@ -15,7 +15,7 @@ must contain these items:
 
 1. The goal of the patch in 1 to 3 sentences, and the decisions of the caller that the fixes must keep (from the
    writer's brief).
-2. The target tests (ctest regex), the mutant spec file, and the failure that Opus saw, if any (command, test name,
+2. The target tests (ctest regex), the mutant spec file, and the failure that the orchestrator saw, if any (command, test name,
    the failing lines).
 3. The loop: build, target tests, mutants, full `ctest`, each stage only after the stage before it passed. Find the
    cause of the first failure (what the code or the test expects, what it gets instead), fix it, then run again from
@@ -39,7 +39,7 @@ must contain these items:
 
 Use section 5 with these changes. Agent: code debugger (Orca worker, `antigravity`, `gemini-4-hydrogen-medium`;
 skill `orca-agents`, "Antigravity worker: code debugger"). Keep the `worker_done` line of section 5, and add "Do not run
-`git commit` or `git push`." to the limits. Rule: `CLAUDE.md`,
+`git commit` or `git push`." to the limits. Rule: `AGENTS.md`,
 "Verification". Replace the line "<Do not build and do not run ctest. ...>" of section 5
 with: "Build and test only in the worktree, only with the shared scripts (from PowerShell):
 `$env:MSYSTEM='CLANG64'; $env:CHERE_INVOKING='1'; & C:/msys64/usr/bin/bash.exe -l /tmp/wt-build.sh <worktree>
@@ -93,7 +93,7 @@ names the base commit and the patches of the verified state.
 
 ## Mutant Notes
 
-- Mutants: Opus names each mutant (file, unique old text, new text, target test). The code debugger runs them with
+- Mutants: the orchestrator names each mutant (file, unique old text, new text, target test). The code debugger runs them with
   `C:/msys64/tmp/mutant-run.py` (it keeps the line ends, restores and checks each file, and counts a build failure or
   zero tests as invalid, not as killed). `mutant-run.py` runs ctest tests only: for a Python change in `tools/`, the debugger runs each mutant by hand (sha256 before, replace once with a bytes script, `python -B -m unittest discover -s tools -p "test_*.py"` with `PYTHONDONTWRITEBYTECODE=1`, restore, compare the sha256). Without `-B`, a stale `__pycache__` can give a wrong result.
 - Mutant spec text: write a line break in "old" and "new" as `\n` only, also for a CRLF file. `mutant-run.py` changes each `\n` to the line end of the file, so `\r\n` becomes CR CR LF and gives `matches=0` (INVALID). A mutant must keep each parameter used: for example `if (menu_open)` to `if (true)` leaves `menu_open` unused, and `-Werror` stops the build (INVALID).

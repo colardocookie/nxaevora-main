@@ -10,7 +10,7 @@ How to use:
 
 1. Copy the common header (section 1) and the block of the role (section 3, 4, 5, 5b, 6 or 7). For the analyser, the
    investigator and the game explorer, also copy section 1a. For each task on the game, also copy section 1b
-   (`CLAUDE.md`, "Shared board", "Board first"). For the investigator, the analyser, the game explorer, the library
+   (`AGENTS.md`, "Shared board", "Board first"). For the investigator, the analyser, the game explorer, the library
    analyst, the code writer, the handler writer and the code debugger, also copy section 1c.
 2. Replace each `<...>` field. Delete a line that does not apply. Do not change the fixed text without a reason.
 3. Write the brief to `<S>/reports/brief-<name>.md` and start the worker with `--spec-file <that path>` (skill

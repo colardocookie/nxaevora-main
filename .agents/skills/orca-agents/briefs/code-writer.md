@@ -29,7 +29,7 @@ The brief must contain these items:
    worktree (`git worktree add --detach`). The worktree is at the base commit that the brief names. The agent does not
    edit the files of the working folder. The caller names the files that the agent can change and the files that it
    must not change. If the task needs another file, the agent does not change it: it writes the reason in the report.
-3. The rules: `CLAUDE.md` section "Code" (one job for each function, named constants, errors keep their context,
+3. The rules: `AGENTS.md` section "Code" (one job for each function, named constants, errors keep their context,
    comments of 4 lines at most, English), the SPDX line and the copyright line in a new file, the line ends of the file
    (many files are CRLF: keep them), and the rule of the user: the host owns the objects, no compatibility word goes into
    the memory of the game, and an unknown part stops with a log line. No faked success. No delay, no retry and no special
@@ -40,6 +40,8 @@ The brief must contain these items:
 5. The tests: a host test for each part that has no side effect, in the style of the test files of the project. The
    agent builds and runs `ctest` only if the caller allows it in the brief, with the commands of `.agents/WORK_PLAN.md`
    ("How to work"; the MSYS2 CLANG64 shell only). Otherwise it only writes the patch and says that nothing was built.
+   The brief also says whether the agent can run a standalone host test script (not the engine build, not `ctest`) to
+   check a new test. The official verification stays with the code debugger.
 6. The result: one patch file `<scratchpad>/patches/<name>-<n>.patch` (first submission: the full change against the
    base commit; follow-up: the change against the last submitted state, see "Follow-up work"), and a report of at most
    20 lines: what is done, what is left out and why, the open questions, the tests added, and
@@ -56,7 +58,7 @@ repository. The brief must contain these items:
 2. The place to work: a copy of the files `gpu/nvn_native.c`, `gpu/nvn_params.c`, `gpu/nvn_params.h` and the test
    `tests/nvn_params.c` in the scratchpad, or a new worktree that the caller makes. The agent does not edit the files of
    the working folder.
-3. The rules: `CLAUDE.md` section "Code", the pattern of the handlers in `gpu/nvn_native.c` (the lock, the record in the
+3. The rules: `AGENTS.md` section "Code", the pattern of the handlers in `gpu/nvn_native.c` (the lock, the record in the
    side table, the entry in `native_procs`), no change of `c->pc` or x30 in a handler (`native_call` does it), a named
    constant for each value from the table, and a pure function in `gpu/nvn_params.c` with a test for each part that has no
    side effect. A handler follows its row. If a row is unclear, the agent does not guess: it writes the question in the
@@ -94,6 +96,7 @@ Allowed paths outside the worktree: `C:/msys64/clang64/bin`, `C:/msys64/tmp`, `<
 `<S>/mock-ui`. Use absolute paths. Put each helper script and log in `<S>/analysis/<name>/`. If a step needs another
 path, do not ask for permission: write the need in the report and continue with the other steps.
 <Do not build and do not run ctest. Say in the report that nothing was built.>
+<You can run the standalone host test script `<path>` to check the new test. / Do not run a standalone test script.>
 
 ## Decisions of the caller (do not change them)
 
@@ -129,7 +132,7 @@ it, and if it is missing, write the question in the report.
 
 ## Rules
 
-`CLAUDE.md` section "Code": one job for each function, named constants for each limit and size, errors keep their
+`AGENTS.md` section "Code": one job for each function, named constants for each limit and size, errors keep their
 context, comments of at most 4 lines, English. A new file starts with the SPDX line and the copyright line of the
 project. The host owns the objects: no word is added to the memory of the game. A refused call writes one log line with
 the reason and changes nothing: no faked success. No delay, no retry, no special case without a cause. Check every

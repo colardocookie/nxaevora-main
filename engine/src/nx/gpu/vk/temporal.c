@@ -18,6 +18,7 @@
 #include "nx/gpu/vk/upscaler_needs.h"
 #include "nx/gpu/vk/upscaler_protocol.h"
 #include "nx/gpu/vk/upscaler_state.h"
+#include "nx/gpu/vk/upscaler_fast.h"
 #include "nx/runtime/arceus_graphics.h"
 #include "nx/runtime/platform/log.h"
 
@@ -283,6 +284,7 @@ static struct {
     uint32_t render_preset; /* SNX_ARCEUS_DLSS_PRESET as the contract's value: K, M or L */
     Image motion2;
     VkPipeline motion2_pipe;
+    VkUpscalerFmtCache motion2_fmt;
     TemporalUpscalerHanded handed; /* for the log: the four images as last said */
     /* D3-3 and D3-4: FSR or DLSS below native on D3-2's hand-over, with the fixed resolution; the scene scale is
        the opt-in */
@@ -2870,6 +2872,19 @@ int vk_temporal_skinned_line(void) {
    sharpen, history, numbers and views never run, also after it has stopped: a stopped upscaler leaves every
    frame as the game draws it and does not fall back to our resolve. */
 static int upscaler_on(void) { return g_u.asked == 1; }
+static int upscaler_fast_on(void) {
+    static int mode = -1;
+    if (mode >= 0) return mode;
+    const char* text = getenv("SNX_ARCEUS_PERF_UPSCALER_FAST");
+    int bad = 0;
+    mode = vk_upscaler_fast_parse(text, &bad);
+    if (bad)
+        LOG("temporal: upscaler fast off: switch: SNX_ARCEUS_PERF_UPSCALER_FAST=%s is not 0 or 1\n",
+            text ? text : "");
+    else if (mode)
+        LOG("temporal: upscaler fast on\n");
+    return mode;
+}
 /* this frame is drawn with jitter for the upscaler: decided so at its first draw with the camera's block */
 static int upscaler_jittered(u32 frame) {
     return g_u.decided_at == frame && g_u.decision == TEMPORAL_UPSCALER_JITTER;
@@ -3143,10 +3158,11 @@ static void upscaler_before(VkCommandBuffer cb, void* user) {
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     vk_surf_use(cb, c->depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    vk_barrier(cb, upscaler_motion()->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!vk_upscaler_skip_before_motion_barrier(upscaler_fast_on(), g_u.two_channel))
+        vk_barrier(cb, upscaler_motion()->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     /* The private output: what it held is not kept. Its last use is whatever a library recorded in an earlier
        frame, also one whose evaluate failed, so the barrier's source is every command, reading and writing. */
     vk_barrier(cb, g_u.output.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, UPSCALER_WROTE,
@@ -3423,14 +3439,29 @@ static void upscaler_resolve(u32 frame, VkCommandBuffer cb, Surf* scene, Surf* d
     }
     /* DL2 point 3: the two-channel copy, after the vectors and before the evaluate. Its format's uses and extents
        are asked before it is made; the motion image itself is not changed. */
+    const int ufast = upscaler_fast_on();
     if (g_u.two_channel) {
-        VkImageFormatProperties has;
         const VkImageUsageFlags uses = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        const int fits = VK_OK(vkGetPhysicalDeviceImageFormatProperties(g_vk.phys, MOTION2_FORMAT, VK_IMAGE_TYPE_2D,
-                                                                        VK_IMAGE_TILING_OPTIMAL, uses, 0, &has)) &&
-                         g_t.motion.w <= has.maxExtent.width && g_t.motion.h <= has.maxExtent.height &&
-                         g_t.motion.w <= g_vk.props.limits.maxFramebufferWidth &&
-                         g_t.motion.h <= g_vk.props.limits.maxFramebufferHeight;
+        int fits;
+        if (ufast) {
+            if (!g_u.motion2_fmt.checked) {
+                VkImageFormatProperties has;
+                const int ok = VK_OK(vkGetPhysicalDeviceImageFormatProperties(
+                    g_vk.phys, MOTION2_FORMAT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, uses, 0, &has));
+                vk_upscaler_fmt_cache_store(&g_u.motion2_fmt, ok, ok ? has.maxExtent.width : 0u,
+                                            ok ? has.maxExtent.height : 0u);
+            }
+            fits = vk_upscaler_fmt_cache_fits(&g_u.motion2_fmt, g_t.motion.w, g_t.motion.h,
+                                              g_vk.props.limits.maxFramebufferWidth,
+                                              g_vk.props.limits.maxFramebufferHeight);
+        } else {
+            VkImageFormatProperties has;
+            fits = VK_OK(vkGetPhysicalDeviceImageFormatProperties(g_vk.phys, MOTION2_FORMAT, VK_IMAGE_TYPE_2D,
+                                                                  VK_IMAGE_TILING_OPTIMAL, uses, 0, &has)) &&
+                   g_t.motion.w <= has.maxExtent.width && g_t.motion.h <= has.maxExtent.height &&
+                   g_t.motion.w <= g_vk.props.limits.maxFramebufferWidth &&
+                   g_t.motion.h <= g_vk.props.limits.maxFramebufferHeight;
+        }
         if (fits && !g_u.motion2_pipe)
             g_u.motion2_pipe = pipeline_make(MOTION2_FORMAT, temporal_motion2_fs_spv, temporal_motion2_fs_spv_size,
                                              "two-channel vectors");
@@ -3451,10 +3482,16 @@ static void upscaler_resolve(u32 frame, VkCommandBuffer cb, Surf* scene, Surf* d
                    VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         fullscreen(cb, g_u.motion2.view, g_u.motion2.w, g_u.motion2.h, g_u.motion2_pipe, copy, pc, NULL);
-        vk_barrier(cb, g_u.motion2.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                   VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (ufast)
+            vk_barrier(cb, g_u.motion2.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        else
+            vk_barrier(cb, g_u.motion2.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
     const Image* motion = upscaler_motion();
     const SnxUpscalerFrame handed = {
@@ -3484,14 +3521,73 @@ static void upscaler_resolve(u32 frame, VkCommandBuffer cb, Surf* scene, Surf* d
        barrier of its own from "written by any command", so that whatever the library wrote is available to
        what comes next: the scene colour, the scene depth, the motion image and the private output. */
     if (recorded == VK_REC_DIRECT_OK || recorded == VK_REC_DIRECT_REFUSED) {
-        upscaler_took(cb, scene);
-        upscaler_took(cb, depth);
-        vk_barrier(cb, motion->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, UPSCALER_WROTE,
-                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, UPSCALER_ANY_ACCESS,
-                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        vk_barrier(cb, g_u.output.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, UPSCALER_WROTE,
-                   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                   VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (ufast) {
+            const VkImageMemoryBarrier2 b[4] = {
+                {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                 .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                 .srcAccessMask = UPSCALER_WROTE,
+                 .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                 .dstAccessMask = UPSCALER_ANY_ACCESS,
+                 .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                 .image = scene->img,
+                 .subresourceRange = {vk_aspect(&scene->f), 0, VK_REMAINING_MIP_LEVELS, scene->base_layer,
+                                      VK_REMAINING_ARRAY_LAYERS}},
+                {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                 .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                 .srcAccessMask = UPSCALER_WROTE,
+                 .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                 .dstAccessMask = UPSCALER_ANY_ACCESS,
+                 .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                 .image = depth->img,
+                 .subresourceRange = {vk_aspect(&depth->f), 0, VK_REMAINING_MIP_LEVELS, depth->base_layer,
+                                      VK_REMAINING_ARRAY_LAYERS}},
+                {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                 .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                 .srcAccessMask = UPSCALER_WROTE,
+                 .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                 .dstAccessMask = UPSCALER_ANY_ACCESS,
+                 .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                 .image = motion->img,
+                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0,
+                                      VK_REMAINING_ARRAY_LAYERS}},
+                {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                 .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                 .srcAccessMask = UPSCALER_WROTE,
+                 .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                 .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                 .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                 .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                 .image = g_u.output.img,
+                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0,
+                                      VK_REMAINING_ARRAY_LAYERS}},
+            };
+            const VkDependencyInfo dep = {
+                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 4, .pImageMemoryBarriers = b};
+            rec_CmdPipelineBarrier2(cb, &dep);
+            scene->layout = depth->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            scene->stage = depth->stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            scene->access = depth->access = UPSCALER_ANY_ACCESS;
+        } else {
+            upscaler_took(cb, scene);
+            upscaler_took(cb, depth);
+            vk_barrier(cb, motion->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, UPSCALER_WROTE,
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                       UPSCALER_ANY_ACCESS, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            vk_barrier(cb, g_u.output.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                       UPSCALER_WROTE, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
     }
     if (recorded != VK_REC_DIRECT_OK) {
         g_evaluated = (VkUpscalerState){0};

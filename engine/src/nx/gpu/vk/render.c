@@ -26,10 +26,18 @@
 #include "nx/gpu/vk/temporal_spatial.h"
 #include "nx/gpu/vk/scale.h"
 #include "nx/gpu/vk/pass_guest.h"
+#include "nx/gpu/vk/pend_gain.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/internal_spv.h"
 #include "nx/runtime/platform/tracy.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/xfb_order.h"
+
+/* a GPU write to a target's guest range; an unknown size stays as len 0 */
+static void xfb_order_target_write(const Surf* s, uint8_t src) {
+    if (__atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) <= 0 || !s) return;
+    xfb_order_write(s->gva, s->gva ? vk_surf_guest_size(s) : 0, src);
+}
 
 static struct {
     Surf* rt[8];
@@ -127,7 +135,9 @@ static void perf_xfb(int cls, u64 size, u64 captured) {
     perf_copy_xfb(&g_perf_cp, cls, size, captured);
 }
 
+static void draw_pass_end(void);
 void vk_render_end(void) {
+    draw_pass_end();
     const int why = g_perf_pass_why; /* SNX_ARCEUS_PERF_TIMES: the caller's reason, used once */
     g_perf_pass_why = PE_OTHER;
     if (!g_rp.open) return;
@@ -148,7 +158,8 @@ void vk_render_end(void) {
 }
 
 /* the targets the registers name, without opening anything */
-static void read_targets(GpuChannel* ch, Surf** rt, Surf** zt, u32* n) {
+static int read_targets(GpuChannel* ch, Surf** rt, Surf** zt, u32* n) {
+    int complete = 1;
     u32* r = ch->r3d;
     u32 ctl = r[0x487], count = ctl & 15;
     if (count > 8) count = 8;
@@ -172,6 +183,7 @@ static void read_targets(GpuChannel* ch, Surf** rt, Surf** zt, u32* n) {
                 rt[i] = vk_rt_array(a, w, t[3], t[4], t[5], linear ? t[2] : w * bpp, layers, (u64)t[7] * 4,
                                     (t[5] >> 16) & 1);
             if (rt[i]) *n = i + 1;
+            else complete = 0;
         }
     }
     *zt = NULL;
@@ -182,8 +194,10 @@ static void read_targets(GpuChannel* ch, Surf** rt, Surf** zt, u32* n) {
             u32 layers = r[0x48C] & (1u << 16) ? 1 : r[0x48C] & 0xffff;
             if (!layers || layers > g_vk.props.limits.maxImageArrayLayers) layers = 1;
             *zt = vk_zt_array(za, r[0x48A], r[0x48B], r[0x3FA], r[0x3FB], layers, (u64)r[0x3FC] * 4);
+            if (!*zt) complete = 0;
         }
     }
+    return complete;
 }
 
 /* opens a rendering pass on these targets, or keeps the open one if it is the same set. zt_ro: the depth target is
@@ -589,7 +603,10 @@ void vk_render_clear(GpuChannel* ch, u32 v) {
                 memcpy(at[na].clearValue.color.float32, cc, 16);
             na++;
         } else {
-            if (clear_masked(slot, mask, cc, rect.rect, layer, ch->render_pred)) target_written(g_rp.rt[slot]);
+            if (clear_masked(slot, mask, cc, rect.rect, layer, ch->render_pred)) {
+                target_written(g_rp.rt[slot]);
+                xfb_order_target_write(g_rp.rt[slot], XFB_ORDER_SRC_CLEAR);
+            }
         }
     }
     if ((v & 3) && zt) {
@@ -611,6 +628,7 @@ void vk_render_clear(GpuChannel* ch, u32 v) {
         if (color_clear) {
             Surf* s = g_rp.rt[slot];
             vk_surf_wrote(s);
+            xfb_order_target_write(s, XFB_ORDER_SRC_CLEAR);
             if (!ch->render_pred && s->layers == 1 && rect.rect.offset.x == 0 && rect.rect.offset.y == 0 &&
                 rect.rect.extent.width == s->sw && rect.rect.extent.height == s->sh)
                 vk_rt_drawn_full(s);
@@ -619,6 +637,7 @@ void vk_render_clear(GpuChannel* ch, u32 v) {
         }
         if (na > (u32)color_clear && zt && zt_written(zt, ch->render_pred, zt_undefined)) {
             vk_surf_wrote(zt);
+            xfb_order_target_write(zt, XFB_ORDER_SRC_CLEAR);
             int all_aspects = (v & 1) && (!zt->f.stencil || (v & 2));
             if (!ch->render_pred && all_aspects && zt->layers == 1 && rect.rect.offset.x == 0 &&
                 rect.rect.offset.y == 0 && rect.rect.extent.width == zt->sw && rect.rect.extent.height == zt->sh)
@@ -1113,8 +1132,8 @@ void vk_pass_census_present(const Surf* shown) {
 }
 /* What a texture handle resolved to, kept while nothing it came from can have changed: the pools' addresses, the
    surface table (g_vk_surf_epoch), the CPU's writes the stream can see (vk_ww_epoch), the results pending over guest
-   memory (none was added: g_pend_any.adds) and the GPU's writes to the two headers. A draw resolved each of its
-   textures again, reading both headers and finding the texture by them: a tenth of the GPU thread in one game, for
+   memory (all additions, or newly pending pages for a clear range) and GPU writes to the two headers. A draw
+   resolved each texture again, reading both headers and finding the texture by them: a tenth of the GPU thread, for
    the same few hundred handles every draw. A kept texture is still checked against its memory
    (vk_tex_recheck). A render target read whole as the texture is kept too (rt): its Surf stays the target while the
    surface table doesn't change, and a hit does what tex_from_tic does for it each draw, the read check
@@ -1123,12 +1142,19 @@ void vk_pass_census_present(const Surf* shown) {
    isn't kept (their contents change with drawing) */
 typedef struct {
     const GpuChannel* ch;
-    u64 tic_base, tsc_base, gw, adds;
+    u64 tic_base, tsc_base, gw, adds, gain_gen;
     u32 handle, surf_epoch, ww_epoch;
     u32 tic[8], tsc[8];
     Surf* t;
+    u8 disjoint;
     int rt; /* t is the render target itself, read whole */
 } TexMemo;
+int g_perf_pend_gain;
+static int tex_pending_valid(const TexMemo* m) {
+    return (g_perf_pend_gain & 1) && m->disjoint
+               ? m->gain_gen == __atomic_load_n(&g_pend_any.gain_gen, __ATOMIC_RELAXED)
+               : m->adds == __atomic_load_n(&g_pend_any.adds, __ATOMIC_RELAXED);
+}
 #define TEX_MEMO 1024
 static TexMemo g_tex_memo[TEX_MEMO];
 static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
@@ -1165,11 +1191,11 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
     }
     if (m->t && m->ch == ch && m->handle == handle && m->tic_base == tic_base && m->tsc_base == tsc_base &&
         m->surf_epoch == g_vk_surf_epoch && m->ww_epoch == vk_ww_epoch() && !g_gfx_img_any &&
-        m->adds == __atomic_load_n(&g_pend_any.adds, __ATOMIC_RELAXED) &&
+        tex_pending_valid(m) &&
         (m->gw == gw || (!gpu_mem_dirty_since(m->gw, tic_at, 32) && !gpu_mem_dirty_since(m->gw, tsc_at, 32)))) {
         m->gw = gw;
-        memcpy(x->tic, m->tic, sizeof x->tic);
-        memcpy(x->tsc, m->tsc, sizeof x->tsc);
+        vk_pend_copy_header(g_perf_pend_gain, x->tic, m->tic);
+        vk_pend_copy_header(g_perf_pend_gain, x->tsc, m->tsc);
         if (m->rt) {
             if (m->t->layout != VK_IMAGE_LAYOUT_UNDEFINED) vk_rt_note_read(m->t);
             if (m->t->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -1201,9 +1227,14 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
         m->adds = __atomic_load_n(&g_pend_any.adds, __ATOMIC_RELAXED);
         m->surf_epoch = g_vk_surf_epoch;
         m->ww_epoch = vk_ww_epoch();
-        memcpy(m->tic, x->tic, sizeof m->tic);
-        memcpy(m->tsc, x->tsc, sizeof m->tsc);
+        vk_pend_copy_header(g_perf_pend_gain, m->tic, x->tic);
+        vk_pend_copy_header(g_perf_pend_gain, m->tsc, x->tsc);
         m->t = x->t;
+        if (g_perf_pend_gain & 1) {
+            m->gain_gen = __atomic_load_n(&g_pend_any.gain_gen, __ATOMIC_RELAXED);
+            m->disjoint = !pend_hit(&g_pend_any, tic_at, 32) && !pend_hit(&g_pend_any, tsc_at, 32) &&
+                          (m->rt || !pend_hit(&g_pend_any, m->t->gva, m->t->size));
+        }
     }
 }
 /* The surface of the first fragment texture slot whose constant-buffer word is `word`, resolved as the draw's own
@@ -1530,7 +1561,8 @@ VkSampler vk_tex_bind_sampler(const u32* tsc, const u32* tic, const ShTex* st, i
 /* a constant buffer's bytes for this draw, reused while the guest can't have changed them */
 static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
     static struct {
-        u64 a, gw, frame, cs_adds, gfx_adds;
+        u64 a, gw, frame, cs_adds;
+        VkBufPending gfx;
         u32 sz, epoch;
         VkBuffer buf;
         u64 off;
@@ -1540,7 +1572,7 @@ static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf,
     /* checked as it is cached, with no compute or graphics result added since: none can cover it, and only a write of
        its memory leaves the copy stale. The pending checks were the most of cb_get's time in one game */
     if (a && c[stage][i].a == a && c[stage][i].epoch == g_vk_epoch && c[stage][i].frame == vk_submit_number() &&
-        c[stage][i].sz >= sz && c[stage][i].cs_adds == vk_compute_adds() && c[stage][i].gfx_adds == vk_buf_adds() &&
+        c[stage][i].sz >= sz && c[stage][i].cs_adds == vk_compute_adds() && vk_buf_pending_valid(&c[stage][i].gfx) &&
         !gpu_mem_dirty_since(c[stage][i].gw, a, sz)) {
         *buf = c[stage][i].buf;
         *off = c[stage][i].off;
@@ -1553,6 +1585,8 @@ static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf,
     if (!pending && a && c[stage][i].a == a && c[stage][i].epoch == g_vk_epoch &&
         c[stage][i].frame == vk_submit_number() && c[stage][i].sz >= sz &&
         !gpu_mem_dirty_since(c[stage][i].gw, a, sz)) {
+        /* A shorter request has not checked the tail of the cached binding. */
+        if ((g_perf_pend_gain & 1) && c[stage][i].sz == sz) vk_buf_pending_stamp(&c[stage][i].gfx, a, sz);
         *buf = c[stage][i].buf;
         *off = c[stage][i].off;
         return 1;
@@ -1567,7 +1601,7 @@ static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf,
     }
     c[stage][i].a = a;
     c[stage][i].cs_adds = vk_compute_adds();
-    c[stage][i].gfx_adds = vk_buf_adds();
+    vk_buf_pending_stamp(&c[stage][i].gfx, a, sz);
     c[stage][i].gw = gpu_mem_generation();
     c[stage][i].frame = vk_submit_number();
     c[stage][i].sz = sz;
@@ -1858,6 +1892,14 @@ static void dw_buffer(DescWrites* d, VkDescriptorSet set, u32 binding, VkDescrip
                                           .pBufferInfo = &d->bi[binding]};
 }
 
+/* Cache the descriptor base and range. The low offset travels with the bind, outside the set cache key. */
+static void dw_cbuf(DescWrites* d, VkDescriptorSet set, int set_index, u32 slot, VkBuffer b, u64 off, u64 size,
+                    u32* dyn) {
+    const int dynamic = vk_dyn_ubo_offset_stage(g_perf_dyn_ubo, set_index, g_perf_own_arena, slot, &off, dyn);
+    dw_buffer(d, set, SNX_VKB_CB + slot, dynamic ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                                                : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, b, off, size);
+}
+
 static int is_target(Surf* s, Surf** rt, Surf* zt, u32 n) {
     if (s == zt) return 1;
     for (u32 i = 0; i < n; i++)
@@ -2105,14 +2147,15 @@ static VkDescriptorSet desc_set_cached(VkDescriptorSetLayout layout, DescWrites*
 }
 static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
-                                  DrawImages* images, u64 base_fs);
+                                  DrawImages* images, u64 base_fs, u32* dyn_offs);
 /* scaled: a bit for each texture slot bound to a scaled render target; aspect: the same for the slots at the
    target's aspect ratio (scaled_coords in spirv_translate.c) */
 static VkDescriptorSet stage_set(GpuChannel* ch, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro, u32* fb,
                                  u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
-                                 DrawImages* images, u64 base_fs) {
+                                 DrawImages* images, u64 base_fs, u32* dyn_offs) {
     SNX_ZONE(z, "stage set");
-    VkDescriptorSet set = stage_set_(ch, stage, s, rt, zt, n, zt_ro, fb, scaled, aspect, res, draw, images, base_fs);
+    VkDescriptorSet set =
+        stage_set_(ch, stage, s, rt, zt, n, zt_ro, fb, scaled, aspect, res, draw, images, base_fs, dyn_offs);
     SNX_ZONE_END(z);
     return set;
 }
@@ -2138,9 +2181,10 @@ static Surf* pass_guest_source(Surf* t) {
 }
 static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
-                                  DrawImages* images, u64 base_fs) {
+                                  DrawImages* images, u64 base_fs, u32* dyn_offs) {
     u32* r = ch->r3d;
-    VkDescriptorSetLayout layout = g_vk_dslayout[s->indexed][shader_vk_set(stage)];
+    const int set_index = shader_vk_set(stage);
+    VkDescriptorSetLayout layout = g_vk_dslayout[s->indexed][set_index];
     VkDescriptorSet set = VK_NULL_HANDLE; /* the writes take it once their contents are known (desc_set_cached) */
     DescWrites d;
     d.n = 0;
@@ -2159,7 +2203,7 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
         /* the lit draw's fog bank with its alpha removed, so that the pass rebuilds the game fog itself */
         if (stage == 4 && i == 3 && vk_vfog_on() && vfog_lit_program(base_fs))
             vfog_bank_mute_block(ch->cbind[stage][i], ch->cbind_size[stage][i], sz, &b, &o);
-        dw_buffer(&d, set, SNX_VKB_CB + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, b, o, sz);
+        dw_cbuf(&d, set, set_index, (u32)i, b, o, sz, dyn_offs);
     }
     for (int i = 0; i < s->si.ngbuf && i < 16; i++) {
         const VkDrawGbuf* gb = &draw->b[stage ? 1 : 0][i];
@@ -2390,6 +2434,15 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
 }
 
 /* ------------------------------------------------------------ draws */
+static struct {
+    const GpuChannel* ch;
+    Surf* rt[8];
+    Surf* zt;
+    u64 gw;
+    u32 n, surf_epoch, map_gen, present;
+    int valid;
+} g_rt_memo;
+
 /* The dynamic state, pipeline and descriptor sets the previous draw recorded in the command buffer g_dyn.cb names
    (vk_cb_begun): a draw records only what differs, where every draw set about 30 states again (one game: 6,700 draws a
    frame). Every draw pipeline has these states dynamic, so binding another one keeps them. The clear path and the
@@ -2404,13 +2457,27 @@ static struct {
     VkPipeline pipe;
     VkPipelineLayout layout; /* the one sets were bound through: another may disturb them */
     VkDescriptorSet sets[5];
+    u32 dyn_offs[2 * VK_DYN_UBO_MAX_PER_STAGE];
+    u32 b_dyn_offs[3][VK_DYN_UBO_MAX_PER_STAGE];
     u32 fb, cull, front, topo, restart, discard, bias_on, clamp, dt, dw, dcmp, dbounds, st;
     VkViewport vp[GUEST_VIEWPORTS];
     VkRect2D sc[GUEST_VIEWPORTS];
-    u32 viewports;
+    u32 viewports, polygon;
+    VkExtent2D rp_ext;
+    float vp0_height;
+    u8 point_nudge, zt_stencil, vpsc_valid, rast_valid, stencil_valid;
     float lw, bias[3], bc[4];
     u32 sfront[7], sback[7];
+    u8 pc_valid, vb_valid, ib_valid, has_stride;
+    float pc[12];
+    u32 vb_n;
+    VkBuffer vbuf[33], ibuf;
+    VkDeviceSize voff[33], vsize[33], vstride[33], ioff;
+    VkIndexType itype;
 } g_dyn;
+
+int g_perf_cpu_fast;
+int g_perf_draw_fast;
 #define DYN(field, value, call)                                                                                        \
     do {                                                                                                               \
         if (fresh || g_dyn.field != (value)) {                                                                         \
@@ -2425,8 +2492,46 @@ static struct {
             call;                                                                                                      \
         }                                                                                                              \
     } while (0)
-void vk_render_forget_state(void) { g_dyn.cb = 0; }
+void vk_render_forget_state(void) {
+    g_dyn.cb = 0;
+    g_rt_memo.valid = 0;
+}
 u64 g_vk_drawn, g_vk_skipped;
+
+/* Compute work between rendering passes can replace graphics push constants. */
+static void draw_pass_end(void) { g_dyn.pc_valid = 0; }
+
+static int draw_push(const float* pc) {
+    if (g_dyn.pc_valid && !memcmp(g_dyn.pc, pc, sizeof g_dyn.pc)) return 0;
+    memcpy(g_dyn.pc, pc, sizeof g_dyn.pc);
+    g_dyn.pc_valid = 1;
+    return 1;
+}
+
+static int draw_vertices(u32 n, const VkBuffer* buf, const VkDeviceSize* off, const VkDeviceSize* size,
+                         const VkDeviceSize* stride) {
+    if (g_dyn.vb_valid && n == g_dyn.vb_n && g_dyn.has_stride == !!stride &&
+        !memcmp(g_dyn.vbuf, buf, n * sizeof *buf) && !memcmp(g_dyn.voff, off, n * sizeof *off) &&
+        !memcmp(g_dyn.vsize, size, n * sizeof *size) && (!stride || !memcmp(g_dyn.vstride, stride, n * sizeof *stride)))
+        return 0;
+    g_dyn.vb_valid = 1;
+    g_dyn.vb_n = n;
+    g_dyn.has_stride = !!stride;
+    memcpy(g_dyn.vbuf, buf, n * sizeof *buf);
+    memcpy(g_dyn.voff, off, n * sizeof *off);
+    memcpy(g_dyn.vsize, size, n * sizeof *size);
+    if (stride) memcpy(g_dyn.vstride, stride, n * sizeof *stride);
+    return 1;
+}
+
+static int draw_indices(VkBuffer buf, VkDeviceSize off, VkIndexType type) {
+    if (g_dyn.ib_valid && buf == g_dyn.ibuf && off == g_dyn.ioff && type == g_dyn.itype) return 0;
+    g_dyn.ib_valid = 1;
+    g_dyn.ibuf = buf;
+    g_dyn.ioff = off;
+    g_dyn.itype = type;
+    return 1;
+}
 
 /* NVB197_SET_VIEWPORT_COORDINATE_SWIZZLE (0x0A18) can negate Y before the scale and offset. A negative Vulkan
    height implements the same mapping without changing texture coordinates or guest render-target contents.
@@ -2592,6 +2697,41 @@ static struct {
     int check;          /* SNX_DIRTY_CHECK, -1 until read */
 } g_draw = {.pend = ~0u, .check = -1};
 u64 g_vk_draw_kept, g_vk_draw_checked;
+
+/* Only draws drain r3d_dirty. Clears and blits must still read the registers directly.
+   The first use each present also performs the surface LRU touches. */
+static void draw_targets(GpuChannel* ch, Surf** rt, Surf** zt, u32* n) {
+    if (!(g_perf_draw_fast & 2) || g_draw.check) {
+        read_targets(ch, rt, zt, n);
+        return;
+    }
+    const u64 gw = gpu_mem_generation();
+    if (g_rt_memo.valid && g_rt_memo.ch == ch && !((g_draw.pend | ch->r3d_dirty) & R3D_TARGETS) &&
+        g_rt_memo.present == g_vk_present && g_rt_memo.surf_epoch == g_vk_surf_epoch &&
+        g_rt_memo.map_gen == vk_buf_map_gen() && g_rt_memo.gw == gw) {
+        memcpy(rt, g_rt_memo.rt, sizeof g_rt_memo.rt);
+        *zt = g_rt_memo.zt;
+        *n = g_rt_memo.n;
+        return;
+    }
+    g_rt_memo.valid = 0;
+    int complete = read_targets(ch, rt, zt, n);
+    g_draw.pend &= ~R3D_TARGETS;
+    if (!complete || gw != gpu_mem_generation()) return;
+    /* A failed reload or an alias parked by a later slot must be looked up again. */
+    for (u32 i = 0; i < *n; i++)
+        if (rt[i] && (rt[i]->gw != gw || (rt[i]->gva >> 63))) return;
+    if (*zt && ((*zt)->gw != gw || ((*zt)->gva >> 63))) return;
+    memcpy(g_rt_memo.rt, rt, sizeof g_rt_memo.rt);
+    g_rt_memo.zt = *zt;
+    g_rt_memo.n = *n;
+    g_rt_memo.ch = ch;
+    g_rt_memo.present = g_vk_present;
+    g_rt_memo.surf_epoch = g_vk_surf_epoch;
+    g_rt_memo.map_gen = vk_buf_map_gen();
+    g_rt_memo.gw = gw;
+    g_rt_memo.valid = 1;
+}
 
 static void draw_differs(const char* what) {
     WARN_LIMIT(32, "vulkan: SNX_DIRTY_CHECK: a draw that kept the last draw's state has another %s when it is made "
@@ -2976,6 +3116,10 @@ static int draw_key(const GpuChannel* ch, const DrawShaders* sh, const VkSh* fs,
 static struct {
     u64 a, n, gw;
     u32 ws, isz, ri, skip, top;
+    u32 ww_epoch, surf_epoch, map_gen;
+    int ww_ok;
+    u64 cs_adds;
+    u64 gfx_adds;
 } g_top_memo[4096];
 static u32 top_memo_slot(u64 a) { return (u32)((a * 0x9E3779B97F4A7C15ull) >> 52); }
 /* A draw's entry above and its indices' range in the buffer cache, fetched when the draw starts: each was a cache miss
@@ -3016,6 +3160,10 @@ static int copy_restrided(u64 gva, u64 len, u32 gstride, u32 stride, VkBuffer* b
    vertices through, so its range from the draw's start to the limit was megabytes for a few hundred vertices: one
    game copied 100 to 360 MB a frame that way */
 static int g_last_pending; /* SNX_ARCEUS_PERF_TIMES: draw_last_vertex's unknown came from a pending result */
+static u64 last_with_base(u64 top, u32 base_vertex) {
+    i64 last = (i64)top + (i32)base_vertex;
+    return last < 0 ? 0 : (u64)last;
+}
 static u64 draw_last_vertex(GpuChannel* ch, int indexed, u32 first, u32 count, u32 base_vertex) {
     const u32* r = ch->r3d;
     u64 top = 0;
@@ -3032,24 +3180,34 @@ static u64 draw_last_vertex(GpuChannel* ch, int indexed, u32 first, u32 count, u
         VkBuffer tb;
         u64 to;
         if (n > count) n = count;
+        /* the restart index, and all ones where Vulkan restarts instead, mark no vertex */
+        u32 ones = isz == 1 ? 0xFFu : isz == 2 ? 0xFFFFu : 0xFFFFFFFFu, ri = r[0x591] ? r[0x592] & ones : ones;
+        u32 skip = r[0x591] ? ones : 0;
+        typeof(g_top_memo[0])* entry = &g_top_memo[top_memo_slot(a)];
+        const int fast = g_perf_draw_fast & 4;
+        const u32 map_gen = fast ? vk_buf_map_gen() : 0;
+        const int same = entry->a == a && entry->n == n && entry->isz == isz && entry->ri == ri && entry->skip == skip &&
+                         (!fast || entry->map_gen == map_gen);
+        if (fast && same && entry->ww_ok && entry->ww_epoch == vk_ww_epoch() && entry->ws == vk_ww_now() &&
+            entry->surf_epoch == g_vk_surf_epoch && entry->gw == gpu_mem_generation() &&
+            entry->cs_adds == vk_compute_adds() && entry->gfx_adds == vk_buf_adds() && vk_ww_current())
+            return last_with_base(entry->top, base_vertex);
+        if (fast) entry->ww_ok = 0;
         if (vk_buf_pending(a, n * isz)) {
             g_last_pending = 1;
             return ~0ull;
         }
         if (vk_compute_gpu_src(a, n * isz, &tb, &to)) return ~0ull;
         vk_compute_mem_need(a, n * isz);
-        /* the restart index, and all ones where Vulkan restarts instead, mark no vertex */
-        u32 ones = isz == 1 ? 0xFFu : isz == 2 ? 0xFFFFu : 0xFFFFFFFFu, ri = r[0x591] ? r[0x592] & ones : ones;
-        u32 skip = r[0x591] ? ones : 0;
-        typeof(g_top_memo[0])* memo = g_top_memo;
-        u32 slot = top_memo_slot(a), ws = vk_ww_now();
+        u32 ws = vk_ww_now();
+        u32 epoch = fast ? vk_ww_epoch() : 0;
         u64 gw = gpu_mem_generation();
         const u8* p = gmem_ptr(a, n * isz);
         if (!p) return ~0ull;
-        if (memo[slot].a == a && memo[slot].n == n && memo[slot].isz == isz && memo[slot].ri == ri &&
-            memo[slot].skip == skip && !gpu_mem_dirty_since(memo[slot].gw, a, n * isz) &&
-            vk_written_since(p, n * isz, memo[slot].ws) == 0)
-            top = memo[slot].top;
+        const int reuse = same && !gpu_mem_dirty_since(entry->gw, a, n * isz) &&
+                          vk_written_since(p, n * isz, entry->ws) == 0;
+        if (reuse)
+            top = entry->top;
         else {
             /* a loop for each size, in signed arithmetic where the indices fit it, which SSE2 makes vector maxima of */
             if (isz == 4) {
@@ -3076,18 +3234,28 @@ static u64 draw_last_vertex(GpuChannel* ch, int indexed, u32 first, u32 count, u
                     }
                 top = (u32)m;
             }
-            memo[slot].a = a;
-            memo[slot].n = n;
-            memo[slot].gw = gw;
-            memo[slot].ws = ws;
-            memo[slot].isz = isz;
-            memo[slot].ri = ri;
-            memo[slot].skip = skip;
-            memo[slot].top = (u32)top;
+            entry->a = a;
+            entry->n = n;
+            entry->isz = isz;
+            entry->ri = ri;
+            entry->skip = skip;
+            entry->top = (u32)top;
+        }
+        if (!reuse || fast) {
+            entry->gw = gw;
+            entry->ws = ws;
+        }
+        if (fast) {
+            /* Stamp scans and verified cross-epoch hits with the baselines taken before reading. */
+            entry->map_gen = map_gen;
+            entry->ww_epoch = epoch;
+            entry->surf_epoch = g_vk_surf_epoch;
+            entry->cs_adds = vk_compute_adds();
+            entry->gfx_adds = vk_buf_adds();
+            entry->ww_ok = ws && vk_written_since(p, 1, ws) == 0;
         }
     }
-    i64 last = (i64)top + (i32)base_vertex;
-    return last < 0 ? 0 : (u64)last;
+    return last_with_base(top, base_vertex);
 }
 
 /* SNX_ARCEUS_UPSCALER=spatial, while the hand-over's watch is armed (vk.h g_vk_watch): each binding of the scene
@@ -3224,7 +3392,8 @@ static void record_draw_call(VkCommandBuffer cb, int indexed, VkBuffer ibuf, VkD
                              int quads_indexed, u32 pred) {
     pred_begin(cb, pred);
     if (indexed) {
-        rec_CmdBindIndexBuffer(cb, ibuf, ioff, itype);
+        if (!(g_perf_draw_fast & 1) || draw_indices(ibuf, ioff, itype))
+            rec_CmdBindIndexBuffer(cb, ibuf, ioff, itype);
         /* quads made from guest indices keep the base vertex, quads made from vertex numbers have it in them */
         rec_CmdDrawIndexed(cb, icount, instances, 0, indexed == 2 && !quads_indexed ? 0 : (i32)base_vertex,
                            base_instance);
@@ -3368,6 +3537,102 @@ static void bls_lit_diag(const u32* r, const VkSh* fs0, const TexRes* fres, cons
     do {                                                                                                               \
         if (perf_sub) perf_draw_sub_mark(&g_perf, perf_sub, (next), plat_ns());                                        \
     } while (0)
+
+/* the target set id of a draw for the xfb order diagnostic: 0 when it has no render target */
+static u64 xfb_target_id(Surf* const* rt, u32 n, const Surf* zt) {
+    u64 h = 0;
+    int any = 0;
+    for (u32 i = 0; i < n; i++)
+        if (rt[i]) {
+            h += (rt[i]->gva ^ 0x9E3779B97F4A7C15ull) * 0xBF58476D1CE4E5B9ull;
+            any = 1;
+        }
+    if (zt) {
+        h += (zt->gva ^ 0xD6E8FEB86659FD93ull) * 0x94D049BB133111EBull;
+        any = 1;
+    }
+    return any ? (h ? h : 1) : 0;
+}
+
+/* one vertex stream of a draw, as the xfb order hook reads it */
+typedef struct {
+    u64 gva, len, exact;
+    u32 b, base;
+} XfbOrderStream;
+
+/* one guest range that a draw writes, collected before draw_images_commit clears the image list */
+typedef struct {
+    u64 gva, len;
+} XfbOrderWriteRange;
+
+/* the draw tail hook of the xfb order diagnostic, one call from render_draw */
+static void xfb_order_draw(int capture, u64 prog, const VkSh* vs, const VkSh* tcs, const VkSh* tes, const VkSh* gs,
+                           const VkSh* fs, Surf* const* rt, u32 n, const Surf* zt, const GpuChannel* ch, u32 nvq,
+                           const XfbOrderStream* vq, int indexed, u64 ia, u32 first, u32 count, u32 isz,
+                           const TexRes* fres, const VkDrawStorage* storage, u32 xbound, const u32* r,
+                           const VkDeviceSize* xsize, const XfbOrderWriteRange* img_wr, u32 n_img_wr) {
+    if (__atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) <= 0) return;
+    const VkSh* const stages[5] = {vs, tcs, tes, gs, fs};
+    const u64 target = xfb_target_id(rt, n, zt);
+    if (!xfb_order_draw_begin(capture, prog, target)) return;
+    for (u32 q = 0; q < nvq; q++)
+        if (vq[q].len > vq[q].base)
+            xfb_order_input(XFB_ORDER_SRC_VERTEX, vq[q].gva + vq[q].base, vq[q].len - vq[q].base);
+    if (indexed && indexed != 3)
+        xfb_order_input(XFB_ORDER_SRC_INDEX, ia + (u64)first * isz, (u64)count * isz);
+    for (int st = 0; st < 5; st++) {
+        if (!stages[st]) continue;
+        const u32 used = stages[st]->si.cbuf_mask & 0x3FFFF;
+        for (u32 b = 0; b < 18; b++)
+            if ((used >> b & 1) && ch->cbind[st][b] && ch->cbind_size[st][b])
+                xfb_order_input(XFB_ORDER_SRC_UNIFORM, ch->cbind[st][b], ch->cbind_size[st][b]);
+    }
+    if (capture) { /* the hook reads only the fragment textures: an earlier stage's reads are unknown */
+        int stage_tex = 0;
+        for (int st = 0; st < 4 && !stage_tex; st++)
+            if (stages[st] && stages[st]->si.ntex > 0) stage_tex = 1;
+        if (stage_tex) xfb_order_input(XFB_ORDER_SRC_TEXTURE, 0, 0);
+    }
+    const int nt = fs ? (fs->si.ntex > SH_MAXTEX ? SH_MAXTEX : fs->si.ntex) : 0;
+    for (int i = 0; i < nt; i++) {
+        const Surf* t = fres[i].t;
+        const u64 sz = t ? (t->is_rt ? t->rt_size : t->size) : 0;
+        if (t && t->gva && sz)
+            xfb_order_input(XFB_ORDER_SRC_TEXTURE, t->gva, sz);
+        else if (t)
+            xfb_order_input(XFB_ORDER_SRC_TEXTURE, 0, 0);
+    }
+    for (int st = 0; st < 2; st++) {
+        const int ns = storage->n[st] < 16 ? storage->n[st] : 16;
+        for (int i = 0; i < ns; i++) {
+            const VkDrawGbuf* b = &storage->b[st][i];
+            if (b->addr && b->size && !b->bare)
+                xfb_order_input(XFB_ORDER_SRC_STORAGE, b->addr, b->size);
+            else if (b->addr && (!b->size || b->bare))
+                xfb_order_input(XFB_ORDER_SRC_STORAGE, 0, 0);
+        }
+    }
+    if (capture)
+        for (u32 i = 0; i < 4; i++) {
+            if (!(xbound >> i & 1)) continue;
+            const u32* t = &r[0xE0 + 8 * i];
+            const u64 a = (((u64)(t[1] & 0xFF) << 32) | t[2]) + t[4];
+            xfb_order_output(a, xsize[i]);
+        }
+    /* the GPU writes of this draw go after its inputs and outputs */
+    for (u32 i = 0; i < n_img_wr; i++) xfb_order_write(img_wr[i].gva, img_wr[i].len, XFB_ORDER_SRC_DRAW);
+    for (int st = 0; st < 2; st++) {
+        const int ns = storage->n[st] < 16 ? storage->n[st] : 16;
+        for (int i = 0; i < ns; i++) {
+            const VkDrawGbuf* b = &storage->b[st][i];
+            if (!b->writable || !b->addr) continue;
+            xfb_order_write(b->addr, b->size && !b->bare ? b->size : 0, XFB_ORDER_SRC_DRAW);
+        }
+    }
+    for (u32 i = 0; i < n; i++) xfb_order_target_write(rt[i], XFB_ORDER_SRC_DRAW);
+    xfb_order_target_write(zt, XFB_ORDER_SRC_DRAW);
+    xfb_order_draw_end();
+}
 static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,
                         u32 base_instance, u32 instances, PerfDrawSubOpen* perf_sub) {
     u32* r = ch->r3d;
@@ -3478,7 +3743,7 @@ retry:
     const int vfog_on = vk_vfog_on();
     const int bls_on = vk_bls_on();
     const int targets_early = g_vk_watch != NULL || ao_on || foliage_on || vfog_on || bls_on;
-    if (targets_early) read_targets(ch, rt, &zt, &n);
+    if (targets_early) draw_targets(ch, rt, &zt, &n);
     /* the AO hook: the draw's targets, before its textures are resolved. It records the AO passes before this draw. */
     if (ao_on) {
         AoBlend blends[8] = {{0}};
@@ -3571,7 +3836,7 @@ retry:
     PERF_DRAW_END();
     PERF_SUB(PDS_GAP_TGT);
     draw_indices_prefetch(ch, indexed, first, count, 0);
-    if (!targets_early) read_targets(ch, rt, &zt, &n);
+    if (!targets_early) draw_targets(ch, rt, &zt, &n);
     PERF_SUB(PDS_GAP_CPERF);
     if (g_perf_times && perf_here()) { /* a draw set up again (retry) counts again */
         const PerfTarget t = perf_target(n ? rt[0] : NULL, zt);
@@ -3639,6 +3904,7 @@ retry:
                 a.clearValue.depthStencil = (VkClearDepthStencilValue){1.0f, 0};
                 VkClearRect cr = {{{0, 0}, g_rp.ext}, 0, 1};
                 rec_CmdClearAttachments(vk_cmd(), 1, &a, 1, &cr);
+                xfb_order_target_write(zt, XFB_ORDER_SRC_CLEAR);
                 target_written(zt);
             }
         }
@@ -3682,10 +3948,7 @@ retry:
     /* each binding's buffer: all of them prefetched first (vk_buf_prefetch), then looked up */
     VkBuffer vbuf[33];
     VkDeviceSize voff[33], vsize[33];
-    struct {
-        u64 gva, len, exact; /* exact: the bytes it reads, when shorter than len (else 0) */
-        u32 b, base;
-    } vq[33];
+    XfbOrderStream vq[33];
     u32 nvq = 0;
     PERF_DRAW_BEGIN(PD_BUFS);
     PERF_SUB(PDS_BUFS_VTX);
@@ -3801,7 +4064,14 @@ retry:
                                         stages[st]->hash);
     }
     g_scene_shift = vk_temporal_enabled() ? vk_temporal_mip_bias(zt) : 0.0f;
-    VkDescriptorSet vset = stage_set(ch, 0, vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, NULL, &storage, &images, 0);
+    /* Pack VS then FS without padding. Each retry starts with zero offsets for unused bindings. */
+    const u32 nd_vs = vk_dyn_ubo_count_stage(g_perf_dyn_ubo, shader_vk_set(ST_VS), g_perf_own_arena);
+    const u32 nd_fs = vk_dyn_ubo_count_stage(g_perf_dyn_ubo, shader_vk_set(ST_FS), g_perf_own_arena);
+    const u32 nd_b = vk_dyn_ubo_count_stage(g_perf_dyn_ubo, shader_vk_set(ST_TCS), g_perf_own_arena);
+    u32 all_dyn[2 * VK_DYN_UBO_MAX_PER_STAGE] = {0};
+    u32 b_dyn[3][VK_DYN_UBO_MAX_PER_STAGE] = {0};
+    VkDescriptorSet vset =
+        stage_set(ch, 0, vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, NULL, &storage, &images, 0, all_dyn);
     /* SNX_ARCEUS_PASS_GUEST: a reduced pass reads the scaled color targets it samples through guest-size copies */
     if (fs && g_pass_guest && pass_guest_on(g_vk_scale) > 0) {
         u32 tw[8] = {0}, th[8] = {0};
@@ -3814,7 +4084,7 @@ retry:
     PERF_SUB(PDS_BUFS_SETFS);
     VkDescriptorSet fset =
         fs ? stage_set(ch, 4, fs, rt, zt, n, &zt_ro, &fb, &scaled, &aspect, fres, &storage, &images,
-                       sh.fs0 ? sh.fs0->hash : 0)
+                       sh.fs0 ? sh.fs0->hash : 0, all_dyn + nd_vs)
            : VK_NULL_HANDLE;
     if (g_pg_draw && g_pg_textures) pass_guest_served(fs->hash, g_pg_textures);
     g_pg_draw = 0;
@@ -3831,7 +4101,8 @@ retry:
             bset_ok = 0;
             break;
         }
-        bset[b] = stage_set(ch, b + 1, between[b], rt, zt, n, &zt_ro, NULL, NULL, NULL, NULL, &storage, NULL, 0);
+        bset[b] = stage_set(ch, b + 1, between[b], rt, zt, n, &zt_ro, NULL, NULL, NULL, NULL, &storage, NULL,
+                            0, b_dyn[b]);
         if (!bset[b]) bset_ok = 0;
     }
     g_scene_shift = 0.0f; /* the draw's textures are bound */
@@ -4174,6 +4445,9 @@ retry:
     if (fresh || g_dyn.pipe != pipe) {
         g_dyn.pipe = pipe;
         rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
+           (VUID-vkCmdDrawIndexed-pStrides-04913). */
+        g_dyn.vb_valid = 0;
     }
     if (g_vk.has_feedback_dynamic)
         DYN(fb, fb ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_NONE,
@@ -4183,71 +4457,98 @@ retry:
     VkPipelineLayout layout = vk_playout(k->arrays);
     if (g_dyn.layout != layout) { /* the sets bound through another layout are bound again */
         memset(g_dyn.sets, 0, sizeof g_dyn.sets);
+        memset(g_dyn.dyn_offs, 0, sizeof g_dyn.dyn_offs);
+        memset(g_dyn.b_dyn_offs, 0, sizeof g_dyn.b_dyn_offs);
         g_dyn.layout = layout;
     }
-    if (fresh || g_dyn.sets[0] != vset || (fs && g_dyn.sets[1] != fset)) {
+    const u32 nsets = fs ? 2u : 1u;
+    const u32 nall = nd_vs + (fs ? nd_fs : 0u);
+    if (fresh || g_dyn.sets[0] != vset || (fs && g_dyn.sets[1] != fset) ||
+        vk_dyn_ubo_changed(g_dyn.dyn_offs, all_dyn, nall)) {
         g_dyn.sets[0] = vset;
         g_dyn.sets[1] = fs ? fset : VK_NULL_HANDLE;
-        rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, fs ? 2 : 1, sets, 0, NULL);
+        if (nall) memcpy(g_dyn.dyn_offs, all_dyn, nall * sizeof *all_dyn);
+        rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, nsets, sets, nall,
+                                  nall ? all_dyn : NULL);
     }
     for (b = 0; b < 3; b++)
-        if (bset[b] && (fresh || g_dyn.sets[2 + b] != bset[b])) {
+        if (bset[b] && (fresh || g_dyn.sets[2 + b] != bset[b] ||
+                        vk_dyn_ubo_changed(g_dyn.b_dyn_offs[b], b_dyn[b], nd_b))) {
             g_dyn.sets[2 + b] = bset[b];
-            rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, (u32)b + 2, 1, &bset[b], 0, NULL);
+            if (nd_b) memcpy(g_dyn.b_dyn_offs[b], b_dyn[b], nd_b * sizeof *b_dyn[b]);
+            rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, (u32)b + 2, 1, &bset[b], nd_b,
+                                      nd_b ? b_dyn[b] : NULL);
         }
-    if (k->nbind)
-        rec_CmdBindVertexBuffers2(cb, 0, k->nbind, vbuf, voff, vsize, g_vk.has_dynamic_stride ? pl->stride : NULL);
-
-    VkViewport vp = vk_render_viewport(r);
-    u32 viewports = last->si.writes_viewport ? GUEST_VIEWPORTS : 1;
-    if (viewports == 1 && !(vp.width > 0 && vp.height != 0)) {
-        draw_images_discard(&images);
-        PERF_DRAW_RETURN(); /* its one viewport has no area: nothing is drawn, so nothing is recorded */
+    if (k->nbind) {
+        const VkDeviceSize* stride = g_vk.has_dynamic_stride ? pl->stride : NULL;
+        if (!(g_perf_draw_fast & 1) || draw_vertices(k->nbind, vbuf, voff, vsize, stride))
+            rec_CmdBindVertexBuffers2(cb, 0, k->nbind, vbuf, voff, vsize, stride);
     }
-    VkViewport viewport[GUEST_VIEWPORTS] = {{0}};
-    VkRect2D scissor[GUEST_VIEWPORTS] = {{{0}}};
+
+    const int dyn_fast = vk_dyn_fast(g_perf_cpu_fast, g_draw.check);
+    u32 viewports = last->si.writes_viewport ? GUEST_VIEWPORTS : 1;
     u32 sub = g_vk.props.limits.viewportSubPixelBits < g_vk.props.limits.subPixelPrecisionBits
                   ? g_vk.props.limits.viewportSubPixelBits
                   : g_vk.props.limits.subPixelPrecisionBits; /* the points' nudge below */
-    for (u32 i = 0; i < viewports; i++) {
-        viewport[i] = vk_render_viewport_at(r, i);
-        /* A point a pixel wide covers the pixel its window position falls in on the console (OpenGL's aliased point
-           rule), so one exactly on a pixel border goes to the pixel after it. Vulkan covers the pixels whose center is
-           in the point's square, and leaves a center on its edge to the device: RADV takes the pixel before. One game
-           projects a cube map onto spherical harmonics by drawing every sample as a point at the middle of an 8x8
-           target, window (4, 4), and reads texel (4, 4) back on the CPU: its ambient light came out zero, and rooms
-           lit by it black. Points move up the guest's window axes (down a lower-left window's y) by 1/128 pixel, too
-           little to see, or by a step of the coarser of the device's viewport and rasterizer subpixel grids when that
-           is larger (Vulkan only requires 4 bits of the rasterizer's and none of the viewport's): a smaller move
-           rounds away. Not at all on a viewport without subpixel bits. Only in the modes that game draws them in,
-           the OpenGL point center (0x597) and half-integer pixel centers (0x649): the others' rules aren't known */
-        if (topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !gs && !tes && !r[0x597] && !r[0x649] && sub) {
-            float e = vk_scf(1.0f / (float)(1u << (sub < 7 ? sub : 7)));
-            viewport[i].x += e;
-            viewport[i].y += (r[0x4EB] & 1) ? -e : e;
+    const u8 point_nudge = topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !gs && !tes && sub;
+    if (vk_dyn_vpsc_need(dyn_fast, fresh, g_dyn.vpsc_valid, g_draw.pend & R3D_VPSC, viewports, g_dyn.viewports,
+                         g_rp.ext.width, g_rp.ext.height, g_dyn.rp_ext.width, g_dyn.rp_ext.height,
+                         point_nudge, g_dyn.point_nudge)) {
+        VkViewport vp = vk_render_viewport(r);
+        if (viewports == 1 && !(vp.width > 0 && vp.height != 0)) {
+            g_dyn.vpsc_valid = 0;
+            /* A fresh command buffer has no raster or stencil commands yet, even for zero-valued state. */
+            if (dyn_fast && fresh) vk_render_forget_state();
+            draw_images_discard(&images);
+            PERF_DRAW_RETURN(); /* its one viewport has no area: nothing is drawn, so nothing is recorded */
         }
-        int area = viewport[i].width > 0 && viewport[i].height != 0;
-        if (!area) /* An empty guest viewport clips everything. Vulkan still needs a valid transform. */
-            viewport[i] = (VkViewport){0, 0, 1, 1, 0, 1};
-        scissor[i] = draw_scissor(r, i, area, g_rp.ext);
+        VkViewport viewport[GUEST_VIEWPORTS] = {{0}};
+        VkRect2D scissor[GUEST_VIEWPORTS] = {0};
+        for (u32 i = 0; i < viewports; i++) {
+            viewport[i] = vk_render_viewport_at(r, i);
+            /* A point a pixel wide covers the pixel its window position falls in on the console (OpenGL's aliased point
+               rule), so one exactly on a pixel border goes to the pixel after it. Vulkan covers the pixels whose center is
+               in the point's square, and leaves a center on its edge to the device: RADV takes the pixel before. One game
+               projects a cube map onto spherical harmonics by drawing every sample as a point at the middle of an 8x8
+               target, window (4, 4), and reads texel (4, 4) back on the CPU: its ambient light came out zero, and rooms
+               lit by it black. Points move up the guest's window axes (down a lower-left window's y) by 1/128 pixel, too
+               little to see, or by a step of the coarser of the device's viewport and rasterizer subpixel grids when that
+               is larger (Vulkan only requires 4 bits of the rasterizer's and none of the viewport's): a smaller move
+               rounds away. Not at all on a viewport without subpixel bits. Only in the modes that game draws them in,
+               the OpenGL point center (0x597) and half-integer pixel centers (0x649): the others' rules aren't known */
+            if (point_nudge && !r[0x597] && !r[0x649]) {
+                float e = vk_scf(1.0f / (float)(1u << (sub < 7 ? sub : 7)));
+                viewport[i].x += e;
+                viewport[i].y += (r[0x4EB] & 1) ? -e : e;
+            }
+            int area = viewport[i].width > 0 && viewport[i].height != 0;
+            if (!area) /* An empty guest viewport clips everything. Vulkan still needs a valid transform. */
+                viewport[i] = (VkViewport){0, 0, 1, 1, 0, 1};
+            scissor[i] = draw_scissor(r, i, area, g_rp.ext);
+        }
+        if (fresh || g_dyn.viewports != viewports || memcmp(g_dyn.vp, viewport, viewports * sizeof *viewport)) {
+            memcpy(g_dyn.vp, viewport, viewports * sizeof *viewport);
+            rec_CmdSetViewportWithCount(cb, viewports, viewport);
+        }
+        if (fresh || g_dyn.viewports != viewports || memcmp(g_dyn.sc, scissor, viewports * sizeof *scissor)) {
+            memcpy(g_dyn.sc, scissor, viewports * sizeof *scissor);
+            rec_CmdSetScissorWithCount(cb, viewports, scissor);
+        }
+        g_dyn.viewports = viewports;
+        g_dyn.vp0_height = vp.height;
+        g_dyn.rp_ext = g_rp.ext;
+        g_dyn.point_nudge = point_nudge;
+        g_dyn.vpsc_valid = 1;
+        g_draw.pend &= ~R3D_VPSC;
     }
-    if (vk_temporal_enabled()) vk_temporal_recorded(&viewport[0], &scissor[0]); /* read only, for the log */
-    if (fresh || g_dyn.viewports != viewports || memcmp(g_dyn.vp, viewport, viewports * sizeof *viewport)) {
-        memcpy(g_dyn.vp, viewport, viewports * sizeof *viewport);
-        rec_CmdSetViewportWithCount(cb, viewports, viewport);
-    }
-    if (fresh || g_dyn.viewports != viewports || memcmp(g_dyn.sc, scissor, viewports * sizeof *scissor)) {
-        memcpy(g_dyn.sc, scissor, viewports * sizeof *scissor);
-        rec_CmdSetScissorWithCount(cb, viewports, scissor);
-    }
-    g_dyn.viewports = viewports;
+    if (vk_temporal_enabled()) vk_temporal_recorded(&g_dyn.vp[0], &g_dyn.sc[0]);
     /* Triangle facing has its own window-origin control, independent of viewport scale and swizzle. */
     {
         VkCullModeFlags cull = !r[0x646]           ? VK_CULL_MODE_NONE
                                : r[0x648] == 0x404 ? VK_CULL_MODE_FRONT_BIT
                                : r[0x648] == 0x408 ? VK_CULL_MODE_FRONT_AND_BACK
                                                    : VK_CULL_MODE_BACK_BIT;
-        VkFrontFace front = front_face_at_viewport(r, vp.height);
+        VkFrontFace front = front_face_at_viewport(r, g_dyn.vp0_height);
         u32 prim_restart = restart && (indexed == 1 || indexed == 3);
         DYN(cull, cull, rec_CmdSetCullMode(cb, cull));
         DYN(front, front, rec_CmdSetFrontFace(cb, front));
@@ -4260,35 +4561,41 @@ retry:
         u32 discard = !r[0xDF] ? 2 : 1;
         DYN(discard, discard, rec_CmdSetRasterizerDiscardEnable(cb, discard == 2));
     }
-    {
-        float lw; /* smooth lines (0x55C) have a width of their own */
-        memcpy(&lw, &r[r[0x55C] ? 0x4EC : 0x4ED], 4);
-        lw = g_vk.feat.wideLines && lw > 0 && lw < 64 ? lw : 1.0f;
-        DYNV(lw, lw, rec_CmdSetLineWidth(cb, lw));
-    }
-    /* depth bias: enabled per polygon mode (0x370 points, 0x371 lines, 0x372 filled), clamped by 0x61F. The units
-       are passed as they are (Ryujinx halves them: a run decides) */
-    {
-        u32 bias_on = r[k->polygon == VK_POLYGON_MODE_POINT  ? 0x370
-                        : k->polygon == VK_POLYGON_MODE_LINE ? 0x371
-                                                            : 0x372] != 0;
-        DYN(bias_on, bias_on, rec_CmdSetDepthBiasEnable(cb, bias_on));
-    }
-    {
-        float fac, un, clamp;
-        memcpy(&fac, &r[0x55B], 4);
-        memcpy(&un, &r[0x56F], 4);
-        memcpy(&clamp, &r[0x61F], 4);
-        float bias[3] = {un, g_vk.feat.depthBiasClamp ? clamp : 0.0f, fac};
-        DYNV(bias, bias, rec_CmdSetDepthBias(cb, bias[0], bias[1], bias[2]));
+    if (vk_dyn_rast_need(dyn_fast, fresh, g_dyn.rast_valid, g_draw.pend & R3D_RAST,
+                         (u32)k->polygon, g_dyn.polygon)) {
+        {
+            float lw; /* smooth lines (0x55C) have a width of their own */
+            memcpy(&lw, &r[r[0x55C] ? 0x4EC : 0x4ED], 4);
+            lw = g_vk.feat.wideLines && lw > 0 && lw < 64 ? lw : 1.0f;
+            DYNV(lw, lw, rec_CmdSetLineWidth(cb, lw));
+        }
+        /* depth bias: enabled per polygon mode (0x370 points, 0x371 lines, 0x372 filled), clamped by 0x61F. The units
+           are passed as they are (Ryujinx halves them: a run decides) */
+        {
+            u32 bias_on = r[k->polygon == VK_POLYGON_MODE_POINT  ? 0x370
+                            : k->polygon == VK_POLYGON_MODE_LINE ? 0x371
+                                                                : 0x372] != 0;
+            DYN(bias_on, bias_on, rec_CmdSetDepthBiasEnable(cb, bias_on));
+        }
+        {
+            float fac, un, clamp;
+            memcpy(&fac, &r[0x55B], 4);
+            memcpy(&un, &r[0x56F], 4);
+            memcpy(&clamp, &r[0x61F], 4);
+            float bias[3] = {un, g_vk.feat.depthBiasClamp ? clamp : 0.0f, fac};
+            DYNV(bias, bias, rec_CmdSetDepthBias(cb, bias[0], bias[1], bias[2]));
+        }
+        {
+            float bc[4];
+            memcpy(bc, &r[0x4C7], 16);
+            DYNV(bc, bc, rec_CmdSetBlendConstants(cb, bc));
+        }
+        g_dyn.polygon = (u32)k->polygon;
+        g_dyn.rast_valid = 1;
+        g_draw.pend &= ~R3D_RAST;
     }
     if (!g_vk.feat.depthClamp && vk_render_depth_clamp(r))
         LOG_LIMIT(1, "vulkan: depth clamp requested but unavailable on this device\n");
-    {
-        float bc[4];
-        memcpy(bc, &r[0x4C7], 16);
-        DYNV(bc, bc, rec_CmdSetBlendConstants(cb, bc));
-    }
     /* depth and stencil */
     {
         u32 dt = zt && r[0x4B3], dw = zt && r[0x4BA];
@@ -4298,36 +4605,43 @@ retry:
         DYN(dcmp, dcmp, rec_CmdSetDepthCompareOp(cb, dcmp));
         DYN(dbounds, 1, (rec_CmdSetDepthBoundsTestEnable(cb, VK_FALSE), rec_CmdSetDepthBounds(cb, 0.0f, 1.0f)));
     }
-    int stencil = zt && zt->f.stencil && r[0x4E0];
-    DYN(st, (u32)stencil, rec_CmdSetStencilTestEnable(cb, stencil));
-    /* GL order in the registers: fail, depth fail, pass */
-    int two = r[0x565] != 0;
-    {
-        /* per face: fail, depth fail and pass operations, the compare op, reference, compare and write masks */
-        u32 sf[7] = {stencil_op(r[0x4E1]),
-                     stencil_op(r[0x4E3]),
-                     stencil_op(r[0x4E2]),
-                     cmp_op(r[0x4E4]),
-                     r[0x4E5],
-                     r[0x4E6],
-                     r[0x4E7]};
-        u32 sb[7] = {stencil_op(r[two ? 0x566 : 0x4E1]),
-                     stencil_op(r[two ? 0x568 : 0x4E3]),
-                     stencil_op(r[two ? 0x567 : 0x4E2]),
-                     cmp_op(r[two ? 0x569 : 0x4E4]),
-                     r[two ? 0x3D5 : 0x4E5],
-                     r[two ? 0x3D7 : 0x4E6],
-                     r[two ? 0x3D6 : 0x4E7]};
-        DYNV(sfront, sf,
-             (rec_CmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, sf[0], sf[1], sf[2], sf[3]),
-              rec_CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, sf[4]),
-              rec_CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, sf[5]),
-              rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, sf[6])));
-        DYNV(sback, sb,
-             (rec_CmdSetStencilOp(cb, VK_STENCIL_FACE_BACK_BIT, sb[0], sb[1], sb[2], sb[3]),
-              rec_CmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, sb[4]),
-              rec_CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, sb[5]),
-              rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, sb[6])));
+    const u8 zt_stencil = zt && zt->f.stencil;
+    if (vk_dyn_stencil_need(dyn_fast, fresh, g_dyn.stencil_valid, g_draw.pend & R3D_STENCIL,
+                            zt_stencil, g_dyn.zt_stencil)) {
+        int stencil = zt_stencil && r[0x4E0];
+        DYN(st, (u32)stencil, rec_CmdSetStencilTestEnable(cb, stencil));
+        /* GL order in the registers: fail, depth fail, pass */
+        int two = r[0x565] != 0;
+        {
+            /* per face: fail, depth fail and pass operations, the compare op, reference, compare and write masks */
+            u32 sf[7] = {stencil_op(r[0x4E1]),
+                         stencil_op(r[0x4E3]),
+                         stencil_op(r[0x4E2]),
+                         cmp_op(r[0x4E4]),
+                         r[0x4E5],
+                         r[0x4E6],
+                         r[0x4E7]};
+            u32 sb[7] = {stencil_op(r[two ? 0x566 : 0x4E1]),
+                         stencil_op(r[two ? 0x568 : 0x4E3]),
+                         stencil_op(r[two ? 0x567 : 0x4E2]),
+                         cmp_op(r[two ? 0x569 : 0x4E4]),
+                         r[two ? 0x3D5 : 0x4E5],
+                         r[two ? 0x3D7 : 0x4E6],
+                         r[two ? 0x3D6 : 0x4E7]};
+            DYNV(sfront, sf,
+                 (rec_CmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, sf[0], sf[1], sf[2], sf[3]),
+                  rec_CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, sf[4]),
+                  rec_CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, sf[5]),
+                  rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, sf[6])));
+            DYNV(sback, sb,
+                 (rec_CmdSetStencilOp(cb, VK_STENCIL_FACE_BACK_BIT, sb[0], sb[1], sb[2], sb[3]),
+                  rec_CmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, sb[4]),
+                  rec_CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, sb[5]),
+                  rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, sb[6])));
+        }
+        g_dyn.zt_stencil = zt_stencil;
+        g_dyn.stencil_valid = 1;
+        g_draw.pend &= ~R3D_STENCIL;
     }
     /* push constants: the depth mode (snx_vp.y) for the vertex stage, the alpha test (0x4BB on, 0x4C4 reference,
        0x4C5 function) and the point sprite's T flip for the fragment stage. PointCoord's T is 0 at row 0, which is a
@@ -4347,7 +4661,8 @@ retry:
     memcpy(&pc[8], scaled_words, sizeof scaled_words);
     u32 aspect_words[2] = {(u32)aspect, (u32)(aspect >> 32)};
     memcpy(&pc[10], aspect_words, sizeof aspect_words);
-    rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof pc, pc);
+    if (!(g_perf_draw_fast & 1) || draw_push(pc))
+        rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof pc, pc);
 
     vk_query_draw(cb, ch->id, r[0x574]); /* counted by the channel's samples-passed counter when it runs */
     VkBuffer counters[4] = {g_xfb.buf, g_xfb.buf, g_xfb.buf, g_xfb.buf};
@@ -4391,6 +4706,9 @@ retry:
         if (g_dyn.pipe != bls_game_pipe) {
             g_dyn.pipe = bls_game_pipe;
             rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bls_game_pipe);
+            /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
+               (VUID-vkCmdDrawIndexed-pStrides-04913). */
+            g_dyn.vb_valid = 0;
         }
         record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex, base_instance,
                          quads_indexed, ch->render_pred);
@@ -4407,6 +4725,9 @@ retry:
             if (g_dyn.pipe != pipe) {
                 g_dyn.pipe = pipe;
                 rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+                /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
+                   (VUID-vkCmdDrawIndexed-pStrides-04913). */
+                g_dyn.vb_valid = 0;
             }
             record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex,
                              base_instance, quads_indexed, ch->render_pred);
@@ -4416,6 +4737,9 @@ retry:
             if (g_dyn.pipe != bls_second) {
                 g_dyn.pipe = bls_second;
                 rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bls_second);
+                /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
+                   (VUID-vkCmdDrawIndexed-pStrides-04913). */
+                g_dyn.vb_valid = 0;
             }
             record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex,
                              base_instance, quads_indexed, ch->render_pred);
@@ -4541,10 +4865,9 @@ retry:
             const int fset_index = shader_vk_set(ST_FS), vset_index = shader_vk_set(ST_VS);
             DescWrites sv, sf;
             sv.n = sf.n = 0;
-            dw_buffer(&sv, VK_NULL_HANDLE, SNX_VKB_CB, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, skin.block, skin.offset,
-                      skin.size);
-            dw_buffer(&sf, VK_NULL_HANDLE, SNX_VKB_CB, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, skin.block, skin.offset,
-                      skin.size);
+            u32 skin_dyn_v[VK_DYN_UBO_MAX_PER_STAGE] = {0}, skin_dyn_f[VK_DYN_UBO_MAX_PER_STAGE] = {0};
+            dw_cbuf(&sv, VK_NULL_HANDLE, vset_index, 0, skin.block, skin.offset, skin.size, skin_dyn_v);
+            dw_cbuf(&sf, VK_NULL_HANDLE, fset_index, 0, skin.block, skin.offset, skin.size, skin_dyn_f);
             sf.ii[0] = (VkDescriptorImageInfo){skin.sampler, skin.depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             sf.w[sf.n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                                   .dstBinding = SNX_VKB_TEX,
@@ -4567,9 +4890,9 @@ retry:
                 const VkDeviceSize before_offset = skin.before_offset, before_size = skin.before_size, stride = 12;
                 rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, spipe);
                 rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, (u32)vset_index, 1, &sets2[0],
-                                          0, NULL);
+                                          nd_vs, nd_vs ? skin_dyn_v : NULL);
                 rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, (u32)fset_index, 1, &sets2[1],
-                                          0, NULL);
+                                          nd_fs, nd_fs ? skin_dyn_f : NULL);
                 rec_CmdBindVertexBuffers2(cb, k->nbind, 1, &skin.before, &before_offset, &before_size,
                                           g_vk.has_dynamic_stride ? &stride : NULL);
                 if (g_vk.has_feedback_dynamic) rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, VK_IMAGE_ASPECT_NONE);
@@ -4612,8 +4935,8 @@ retry:
             const int fset_index = shader_vk_set(ST_FS);
             DescWrites od;
             od.n = 0;
-            dw_buffer(&od, VK_NULL_HANDLE, SNX_VKB_CB, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, object.block, object.offset,
-                      object.size);
+            u32 object_dyn[VK_DYN_UBO_MAX_PER_STAGE] = {0};
+            dw_cbuf(&od, VK_NULL_HANDLE, fset_index, 0, object.block, object.offset, object.size, object_dyn);
             VkDescriptorSet oset =
                 opipe ? desc_set_cached(g_vk_dslayout[(k->arrays >> fset_index) & 1][fset_index], &od)
                       : VK_NULL_HANDLE;
@@ -4631,8 +4954,8 @@ retry:
                                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
                 if (vk_temporal_object_begin(cb, &oz, zt->f.stencil)) {
                     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, opipe);
-                    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, (u32)fset_index, 1, &oset, 0,
-                                              NULL);
+                    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, (u32)fset_index, 1, &oset, nd_fs,
+                                              nd_fs ? object_dyn : NULL);
                     if (g_vk.has_feedback_dynamic) rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, VK_IMAGE_ASPECT_NONE);
                     if (g_vk.has_pipe_parts) rec_CmdSetDepthClampEnableEXT(cb, ok.depth_clamp);
                     rec_CmdSetDepthTestEnable(cb, 1);
@@ -4650,6 +4973,13 @@ retry:
     }
     PERF_SUB(PDS_GAP_DONE);
     vk_buf_writable_commit();
+    XfbOrderWriteRange img_wr[16];
+    u32 n_img_wr = 0;
+    if (__atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) > 0)
+        for (int i = 0; i < images.n && n_img_wr < (u32)(sizeof img_wr / sizeof img_wr[0]); i++) {
+            const Surf* s = images.surf[i];
+            if (s) img_wr[n_img_wr++] = (XfbOrderWriteRange){s->gva, s->gva ? images.size[i] : 0};
+        }
     draw_images_commit(&images);
     feedback_done(fb, writes);
     if (fb) g_vk_fb_draws++;
@@ -4666,6 +4996,10 @@ retry:
         census_draw(ch, g_rp.rt, n, writes, zt, zt_ro, census_z, vs, fs, fres, &census_vp, 0);
         census_feedback(ch, xbound, vs);
     }
+    if (__atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) > 0)
+        xfb_order_draw(xcount != 0, vs->hash, vs, tcs, tes, gs, fs, rt, n, zt, ch, nvq, vq,
+                       indexed == 2 ? quads_indexed : indexed, ia, first, count, isz, fres, &storage, xbound, r,
+                       xsize, img_wr, n_img_wr);
     g_vk_drawn++;
     if (g_perf_draw) g_perf.drawn_draws++;
     PERF_SUB(PDS_TAIL_EXIT);
@@ -4683,6 +5017,18 @@ static int format_has(VkFormat f, VkFormatFeatureFlags need) {
     VkFormatProperties p;
     vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
     return (p.optimalTilingFeatures & need) == need;
+}
+/* DRAW_TEXTURE is another draw: its source texture is a read and its target a write */
+static void xfb_order_draw_texture(const Surf* t, const Surf* d, Surf* const* rt, u32 n, const Surf* zt) {
+    if (__atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) <= 0) return;
+    if (!xfb_order_draw_begin(0, 0, xfb_target_id(rt, n, zt))) return;
+    const u64 sz = t->is_rt ? t->rt_size : t->size;
+    if (t->gva && sz)
+        xfb_order_input(XFB_ORDER_SRC_TEXTURE, t->gva, sz);
+    else
+        xfb_order_input(XFB_ORDER_SRC_TEXTURE, 0, 0);
+    xfb_order_target_write(d, XFB_ORDER_SRC_DRAW);
+    xfb_order_draw_end();
 }
 void vk_render_draw_texture(GpuChannel* ch) {
     u32* r = ch->r3d;
@@ -4743,6 +5089,7 @@ void vk_render_draw_texture(GpuChannel* ch) {
                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
     rec_CmdBlitImage(cb, t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                    &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+    xfb_order_draw_texture(t, d, rt, n, zt);
     vk_surf_wrote(d);
     vk_rt_drawn(d);
     vk_surf_touch(d);

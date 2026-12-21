@@ -5,6 +5,7 @@
 // and writes the normalised sky visibility times a stylized ray pattern in red. Geometry is no source; it only blocks the
 // sky. The constants are vfog_shaft_math.h's.
 #version 450
+layout(constant_id = 0) const uint PERF_4K_ON = 0u;
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 1) uniform sampler2D u_depth; // the scene depth, the raw value in R
 layout(set = 0, binding = 2, rgba16f) uniform image2D u_shaft; // the half-res shafts, the value in R
@@ -86,6 +87,14 @@ void main() {
     if (pix.x >= size.x || pix.y >= size.y) return;
     vec2 texel = (vec2(pix) + 0.5) / vec2(size);
     vec2 sun = pc.p.xy;
+    // The stylized ray pattern from the unclamped sun position: theta around the sun, d in screen heights.
+    vec2 delta = texel - pc.sun.xy;
+    vec2 sd = vec2(delta.x * pc.p.w, delta.y);
+    float d = length(sd);
+    if (PERF_4K_ON != 0u && (d >= VFOG_SHAFT_RAY_REACH || d <= VFOG_SHAFT_RAY_CORE_INNER)) {
+        imageStore(u_shaft, pix, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
     float jitter = shaft_ign(vec2(pix));
     float sum = 0.0;
     float weight = 1.0;
@@ -96,10 +105,6 @@ void main() {
         sum += shaft_source(stored) * weight;
         weight *= VFOG_SHAFT_DECAY;
     }
-    // The stylized ray pattern from the unclamped sun position: theta around the sun, d in screen heights.
-    vec2 delta = texel - pc.sun.xy;
-    vec2 sd = vec2(delta.x * pc.p.w, delta.y);
-    float d = length(sd);
     float theta = atan(sd.y, sd.x);
     if (theta < 0.0) theta += VFOG_SHAFT_TWO_PI;
     float pattern = shaft_ray(theta) * shaft_ray_falloff(d) * shaft_ray_core(d);

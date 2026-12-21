@@ -219,6 +219,18 @@ typedef struct {
 } NvnOpList;
 /* the marks are taken, set once at start before any list is recorded (main.c), and read by the submit's scan */
 extern int g_nvn_oplist_marks;
+/* SNX_ARCEUS_PERF_NVN_UNREF: fast marks[] walk, inline_stack[32], and frame_finish lock split (default 1). */
+extern int g_perf_nvn_unref;
+/* Strict fail-closed parser for SNX_ARCEUS_PERF_NVN_UNREF: ""/"0" -> 0, NULL/"1" -> 1, invalid -> 0 (*bad = 1). */
+static inline int nvn_perf_unref_parse(const char* text, int* bad) {
+    if (bad) *bad = 0;
+    if (!text) return 1;
+    if (!*text) return 0;
+    if (text[0] == '0' && text[1] == '\0') return 0;
+    if (text[0] == '1' && text[1] == '\0') return 1;
+    if (bad) *bad = 1;
+    return 0;
+}
 /* 1 when the list's marks hold every FENCE_SYNC, WAIT_SYNC and CALL op: with the marks on and none lost */
 static inline int nvn_oplist_marked(const NvnOpList* list) { return g_nvn_oplist_marks && !list->marks_lost; }
 

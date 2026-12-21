@@ -6971,6 +6971,13 @@ static int frame_show(const FrameJob* job, const FrameParts* parts) {
     return 1;
 }
 static void frame_finish(FrameJob* job) {
+    if (g_perf_nvn_unref) {
+        pm_lock(&lists_lock);
+        const uint64_t u0 = g_perf_probes ? plat_ns() : 0; /* PERF-34: the lists' unref walk, on this thread */
+        nvn_frame_release(&job->frame, &lists);
+        if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
+        pm_unlock(&lists_lock);
+    }
     objs_lock_take();
     if (job->kind == NVN_FRAME_PRESENT) {
         NvnObj* wo = nvn_objtab_valid(&objs, job->window, job->window_generation)
@@ -6979,11 +6986,13 @@ static void frame_finish(FrameJob* job) {
         if (window && job->index < window->texture_count && window->states[job->index] == NVN_IMAGE_PRESENTED)
             window->states[job->index] = NVN_IMAGE_FREE;
     }
-    pm_lock(&lists_lock);
-    const uint64_t u0 = g_perf_probes ? plat_ns() : 0; /* PERF-34: the lists' unref walk, on this thread */
-    nvn_frame_release(&job->frame, &lists);
-    if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
-    pm_unlock(&lists_lock);
+    if (!g_perf_nvn_unref) {
+        pm_lock(&lists_lock);
+        const uint64_t u0 = g_perf_probes ? plat_ns() : 0; /* PERF-34: the lists' unref walk, on this thread */
+        nvn_frame_release(&job->frame, &lists);
+        if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
+        pm_unlock(&lists_lock);
+    }
     frames_in_flight--;
     pc_broadcast(&frame_done_cv); /* the image and the syncs are up to date */
     pm_unlock(&objs_lock);

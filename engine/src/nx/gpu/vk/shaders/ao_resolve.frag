@@ -4,6 +4,7 @@
 // strength's power and faded by the fog factor k), written with no blend into an R8 image of the scene's size. The AO
 // area's origin and size come in the push block; every pixel outside the area is white (1).
 #version 450
+layout(constant_id = 0) const uint PERF_4K_ON = 0u;
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 o_ao;
 layout(set = 0, binding = 0) uniform sampler2D u_ao;       // the denoised AO, red
@@ -63,10 +64,6 @@ void main() {
         o_ao = vec4(1.0);
         return;
     }
-    // Scene pixel q is AO pixel (q - origin) / (half ? 2 : 1).
-    ivec2 ao_pix = (pix - ivec2(pc.viewport.xy)) / (pc.depth.w > 0.5 ? 2 : 1);
-    float z = view_depth(stored);
-    float ao = pc.depth.w > 0.5 ? nearest_ao(ao_pix, z) : texelFetch(u_ao, ao_pix, 0).r;
     // The lit draw's fog factor k: the two ramps of D and H, their sum clamped, times the fog alpha. A missing or
     // short constant bank leaves b1.y at 0, so the fade is off and the AO keeps its value.
     float k = 0.0;
@@ -82,5 +79,14 @@ void main() {
         float ramp_h = denom_h > 0.0 ? clamp((height - fc.e64.z) / denom_h, 0.0, 1.0) : 0.0;
         k = clamp(ramp_d + ramp_h, 0.0, 1.0) * fc.c.a;
     }
+    // The guest alpha is unbounded. Above one, mix extrapolates past white.
+    if (PERF_4K_ON != 0u && k == 1.0) {
+        o_ao = vec4(1.0);
+        return;
+    }
+    // Scene pixel q is AO pixel (q - origin) / (half ? 2 : 1).
+    ivec2 ao_pix = (pix - ivec2(pc.viewport.xy)) / (pc.depth.w > 0.5 ? 2 : 1);
+    float z = view_depth(stored);
+    float ao = pc.depth.w > 0.5 ? nearest_ao(ao_pix, z) : texelFetch(u_ao, ao_pix, 0).r;
     o_ao = vec4(ao_factor(ao, pc.depth.z, k));
 }

@@ -912,9 +912,43 @@ if(NOT WIN32)
 endif()
 add_test(NAME const_fast COMMAND snx-test-const-fast)
 
+# Shader specialization masks, shared tile indexing and early exits.
+add_executable(snx-test-perf-shaders-4k perf_shaders_4k.c)
+snx_test_target(snx-test-perf-shaders-4k 11)
+target_link_libraries(snx-test-perf-shaders-4k PRIVATE Vulkan::Headers m)
+add_test(NAME perf_shaders_4k COMMAND snx-test-perf-shaders-4k)
+
+add_executable(snx-test-bls-fast-4k bls_fast_4k.c)
+snx_test_target(snx-test-bls-fast-4k 11)
+target_link_libraries(snx-test-bls-fast-4k PRIVATE m)
+add_test(NAME bls_fast_4k COMMAND snx-test-bls-fast-4k)
+
+add_executable(snx-test-upscaler-fast upscaler_fast.c)
+snx_test_target(snx-test-upscaler-fast 11)
+add_test(NAME upscaler_fast COMMAND snx-test-upscaler-fast)
+
 add_executable(snx-test-land-sections land_sections.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/land_sections.c")
 snx_test_target(snx-test-land-sections 11)
 add_test(NAME land_sections COMMAND snx-test-land-sections)
+add_executable(snx-test-perf-cpu-fast perf_cpu_fast.c)
+snx_test_target(snx-test-perf-cpu-fast 11)
+add_test(NAME perf_cpu_fast COMMAND snx-test-perf-cpu-fast)
+add_executable(snx-test-out-pool out_pool.c)
+snx_test_target(snx-test-out-pool 11)
+add_test(NAME out_pool COMMAND snx-test-out-pool)
+add_executable(snx-test-nvn-unref nvn/nvn_unref.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmdlist.c")
+snx_test_target(snx-test-nvn-unref 11)
+add_test(NAME nvn_unref COMMAND snx-test-nvn-unref)
+add_executable(snx-test-hold-walk hold_walk.c)
+snx_test_target(snx-test-hold-walk 11)
+add_test(NAME hold_walk COMMAND snx-test-hold-walk)
+if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME perf_cpu_draw COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/perf_cpu_draw.py"
+             "${CMAKE_C_COMPILER}")
+    add_test(NAME pend_gain COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/pend_gain.py"
+             "${CMAKE_C_COMPILER}")
+endif()
+
 
 if(Python3_Interpreter_FOUND) # buffer.c's in-place reads (SNX_ARCEUS_PERF_INPLACE), its own code copied out and run
     add_test(NAME vulkan_inplace COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_inplace.py"
@@ -927,11 +961,25 @@ if(Python3_Interpreter_FOUND) # buffer.c's in-place reads (SNX_ARCEUS_PERF_INPLA
     endforeach()
 endif()
 
+add_executable(snx-test-own-defer own_defer.c)
+snx_test_target(snx-test-own-defer 11)
+add_test(NAME own_defer COMMAND snx-test-own-defer)
+add_executable(snx-test-src-fast src_fast.c)
+snx_test_target(snx-test-src-fast 11)
+add_test(NAME src_fast COMMAND snx-test-src-fast)
 add_executable(snx-test-barrier-coalesce barrier_coalesce.c)
 snx_test_target(snx-test-barrier-coalesce 11)
 add_test(NAME barrier_coalesce COMMAND snx-test-barrier-coalesce)
+foreach(t dyn_ubo own_arena)
+    string(REPLACE "_" "-" suffix "${t}")
+    add_executable(snx-test-${suffix} ${t}.c)
+    snx_test_target(snx-test-${suffix} 11)
+    add_test(NAME ${t} COMMAND snx-test-${suffix})
+endforeach()
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
-    foreach(t barrier_record compute_submit)
+    add_test(NAME perf_draw_fast COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/perf_draw_fast.py"
+             "${CMAKE_C_COMPILER}")
+    foreach(t barrier_record compute_submit dyn_ubo_bind own_arena_cache)
         add_test(NAME ${t} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/${t}.py"
                  "${CMAKE_C_COMPILER}")
     endforeach()
@@ -955,6 +1003,12 @@ add_executable(snx-test-pipe-parts pipe_parts.c)
 snx_test_target(snx-test-pipe-parts 11)
 target_link_libraries(snx-test-pipe-parts PRIVATE snx_nx_flags)
 add_test(NAME pipe_parts COMMAND snx-test-pipe-parts)
+
+# SNX_ARCEUS_XFB_ORDER's pure frame analysis (gpu/vk/xfb_order.c), with written event lists
+add_executable(snx-test-xfb-order xfb_order.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/xfb_order.c")
+snx_test_target(snx-test-xfb-order 11)
+target_include_directories(snx-test-xfb-order PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME xfb_order COMMAND snx-test-xfb-order)
 
 add_executable(snx-test-frame-log frame_log.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/frame_log.c")
 snx_test_target(snx-test-frame-log 11)

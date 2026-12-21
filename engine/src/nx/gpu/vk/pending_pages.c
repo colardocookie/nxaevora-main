@@ -44,8 +44,18 @@ static void leaf_set(PendLeaf** leaf, u64 p, u32 v) {
     }
 }
 /* pages [first, last], below TABLE_PAGES, gain delta each */
-static void leaves_add(PendLeaf** leaf, u64 first, u64 last, int delta) {
-    for (u64 p = first; p <= last; p++) leaf_set(leaf, p, (u32)((i64)leaf_count(leaf, p) + delta));
+static int leaves_add(PendLeaf** leaf, u64 first, u64 last, int delta) {
+    int gained = 0;
+    for (u64 p = first; p <= last; p++) {
+        u32 prev = leaf_count(leaf, p);
+        u32 next = (u32)((i64)prev + delta);
+        gained |= delta > 0 && !prev && next;
+        leaf_set(leaf, p, next);
+    }
+    return gained;
+}
+static void gain(PendPages* t) {
+    __atomic_store_n(&t->gain_gen, t->gain_gen + 1, __ATOMIC_RELAXED);
 }
 /* whether a page of [first, last], below TABLE_PAGES, has a count, skipping leaves and groups that have none */
 static int leaves_hit(PendLeaf* const* leaf, u64 first, u64 last) {
@@ -69,13 +79,15 @@ static int leaves_hit(PendLeaf* const* leaf, u64 first, u64 last) {
 }
 /* pages [first, last] of one table gain delta each: those past TABLE_PAGES in its overflow */
 static void count_pages(PendPages* t, u64 first, u64 last, int delta) {
+    int gained = 0;
     t->total += (last - first + 1) * (u64)(i64)delta;
     if (last >= TABLE_PAGES) {
         t->overflow += (last - (first > TABLE_PAGES ? first : TABLE_PAGES) + 1) * (u64)(i64)delta;
-        if (first >= TABLE_PAGES) return;
+        gained = delta > 0;
         last = TABLE_PAGES - 1;
     }
-    leaves_add(t->leaf, first, last, delta);
+    if (first < TABLE_PAGES) gained |= leaves_add(t->leaf, first, last, delta);
+    if (gained) gain(t);
 }
 /* GPU pages that show guest pages a result gained or lost: they gain or lose it in its table and in the ones counting
    it as well */
@@ -180,12 +192,20 @@ int pend_hit(const PendPages* t, u64 gva, u64 size) {
     return 0;
 }
 /* GPU pages from gva on show guest pages from cpu on now: each takes their count */
+typedef struct {
+    PendPages* t;
+    int gained;
+} Remap;
 static void remap_piece(void* ctx, u64 gva, u64 cpu, u64 n) {
-    PendPages* t = ctx;
+    Remap* remap = ctx;
+    PendPages* t = remap->t;
     for (u64 k = 0; k < n >> 12; k++) {
         u64 c = (cpu >> 12) + k;
         u32 v = c < TABLE_PAGES ? leaf_count(t->leaf, c) : 0;
-        if (v) leaf_set(t->gpu, (gva >> 12) + k, v);
+        if (v) {
+            leaf_set(t->gpu, (gva >> 12) + k, v);
+            remap->gained = 1;
+        }
     }
 }
 void pend_remap(u64 gva, u64 size) {
@@ -196,6 +216,7 @@ void pend_remap(u64 gva, u64 size) {
     for (u32 k = 0; k < g_pending_pages.n; k++) {
         PendPages* t = g_pending_pages.table[k];
         if (!t->total) continue; /* no guest page counted, so no GPU page either */
+        Remap remap = {t, 0};
         for (i = 0; i < n; i++) {
             u64 first = r[2 * i], last = r[2 * i + 1];
             for (u64 p = first; p <= last; p++) { /* what the pages showed before is gone */
@@ -205,8 +226,9 @@ void pend_remap(u64 gva, u64 size) {
                 else
                     leaf_set(t->gpu, p, 0);
             }
-            gmmu_pieces(first << 12, (last - first + 1) << 12, remap_piece, t);
+            gmmu_pieces(first << 12, (last - first + 1) << 12, remap_piece, &remap);
         }
+        if (remap.gained) gain(t);
     }
 }
 void pend_add_pages(PendPages* t, u64 first, u64 last, int delta) {

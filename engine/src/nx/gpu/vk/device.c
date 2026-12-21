@@ -10,13 +10,16 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/perf_shaders_4k.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/pipe_parts.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/upscaler_needs.h"
 #include "nx/gpu/vk/validation_lines.h"
 #include "common/gpu/vk/swapchain.h"
 #include "common/gpu/vk/vk_common.h"
 
+int g_perf_shaders_4k;
 int g_vk_preserve_infnan;
 int g_vk_preserve_infnan64;
 int g_vk_flush_denorm;
@@ -273,7 +276,7 @@ static int pipe_parts_want(void) {
     if (read) return on;
     read = 1;
     const char* v = getenv("SNX_ARCEUS_PIPE_PARTS");
-    on = v && !strcmp(v, "1");
+    on = pipe_parts_enabled(v);
     return on;
 }
 static void pipe_parts_name(char* out, size_t size, const char* name) {
@@ -288,6 +291,8 @@ static void pipe_parts_name(char* out, size_t size, const char* name) {
 
 static int create_device(void) {
     const int pipe_parts_switch = pipe_parts_want();
+    if (!pipe_parts_switch)
+        LOG("vulkan: SNX_ARCEUS_PIPE_PARTS=0: graphics pipeline libraries are off\n");
     int pipe_parts_on = 0;
     g_vk.phys = snx_vk_best_device(g_vk.instance, VK_API_VERSION_1_3, device_rating, NULL);
     if (!g_vk.phys) {
@@ -541,7 +546,7 @@ static int create_device(void) {
         else if (!qeds3.extendedDynamicState3DepthClampEnable)
             pipe_parts_name(missing, sizeof missing, "extendedDynamicState3DepthClampEnable");
         if (missing[0])
-            LOG("vulkan: SNX_ARCEUS_PIPE_PARTS=1 needs %s: pipeline libraries are left off\n", missing);
+            LOG("vulkan: pipeline libraries are left off: the device does not have %s\n", missing);
         else
             pipe_parts_on = 1;
     }
@@ -839,7 +844,7 @@ static int create_device(void) {
             "loops)\n");
     if (pipe_parts_on) {
         g_vk.has_pipe_parts = 1;
-        LOG("vulkan: SNX_ARCEUS_PIPE_PARTS=1: graphics pipeline libraries are on, with dynamic depth clamp\n");
+        LOG("vulkan: graphics pipeline libraries are on, with dynamic depth clamp\n");
     }
     return 1;
 }
@@ -1020,6 +1025,10 @@ int vk_swapchain_create(int srgb) {
 }
 
 int vk_init(void) {
+    const char* shaders = getenv("SNX_ARCEUS_PERF_SHADERS_4K");
+    g_perf_shaders_4k = vk_shaders_4k_parse(shaders);
+    if (!g_perf_shaders_4k && shaders && *shaders && strcmp(shaders, "0"))
+        WARN("SNX_ARCEUS_PERF_SHADERS_4K expects 0 through 15, using 0\n");
     gpu_lock_mine = vk_lock_mine;
     pm_init(&g_vklock);
     pm_init(&g_vkhand);

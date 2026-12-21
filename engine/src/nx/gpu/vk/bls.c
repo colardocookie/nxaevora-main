@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "nx/gpu/vk/bls.h"
+#include "nx/gpu/vk/bls_fast_4k.h"
 #include "nx/gpu/vk/bls_math.h"
 #include "nx/gpu/vk/vfog_math.h"
 #include "nx/gpu/vk/vk.h"
@@ -101,6 +102,32 @@ int vk_bls_lit_program(const VkSh* s) {
     return s != NULL && (s == &g_bls_lit.sh || s == &g_bls_lit_second.sh);
 }
 
+int vk_bls_is_lit_mod(VkShaderModule mod) {
+    if (mod == VK_NULL_HANDLE) return 0;
+    const VkShaderModule m0 = __atomic_load_n(&g_bls_lit.mod, __ATOMIC_ACQUIRE);
+    const VkShaderModule m1 = __atomic_load_n(&g_bls_lit_second.mod, __ATOMIC_ACQUIRE);
+    return mod == m0 || mod == m1;
+}
+
+static int g_bls_fast_4k = -1; /* -1 unread, 0..3 parsed bitmask */
+
+uint32_t vk_bls_fast_4k_flags(void) {
+    const int cur = __atomic_load_n(&g_bls_fast_4k, __ATOMIC_ACQUIRE);
+    if (cur >= 0) return (uint32_t)cur;
+    const char* text = getenv("SNX_ARCEUS_BLS_FAST_4K");
+    int bad = 0;
+    const int parsed = (int)bls_fast_4k_parse(text, &bad);
+    int expected = -1;
+    if (__atomic_compare_exchange_n(&g_bls_fast_4k, &expected, parsed, 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        if (bad)
+            LOG("bls: fast 4k off: switch: SNX_ARCEUS_BLS_FAST_4K=%s is not 0..3\n", text ? text : "");
+        else if (parsed)
+            LOG("bls: fast 4k on: flags=%d\n", parsed);
+        return (uint32_t)parsed;
+    }
+    return (uint32_t)expected;
+}
+
 int vk_bls_ao_target(void) {
     return bls_ao_target_clamp(__atomic_load_n(&g_settings.bls_ao_target, __ATOMIC_RELAXED));
 }
@@ -177,7 +204,7 @@ static int bls_made_from_spv(BlsView* v, const u32* spv, u64 bytes, const VkSh* 
         if (off_on_failure) g_bls_off = 1;
         return 0;
     }
-    v->mod = mod;
+    __atomic_store_n(&v->mod, mod, __ATOMIC_RELEASE);
     memset(&v->sh, 0, sizeof v->sh);
     v->sh.hash = game->hash;
     v->sh.stage = ST_FS;
