@@ -45,7 +45,8 @@ description: Required before a commit, a push, a PR (`gh pr create`) and a merge
   - `[Game]`: fixes for the game only (Arceus timing layer, patches). `[UI]`: in-game UI. `[Launcher]`: launcher.
   - `[Tests]`: tests only. `[Build]`: CMake, CI, build files. `[Tools]`: `tools/`.
 - Keep the commit body short: what changed and why, in a few lines. Details go in the docs.
-- Each commit message ends with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Below it, add one line
+- Each commit message ends with the line of the orchestrator: `Co-Authored-By: Mistral Vibe <vibe@mistral.ai>` (for a
+  change that Claude Opus 5.5 made: `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`). Below it, add one line
   for each `orca-agents` model that did work for the change (a review or a research that the change uses), and name
   that work in one line of the body. No such work, no extra line.
   - Code reviewer: `Co-Authored-By: Gemini 4 Neon (Antigravity) <noreply@google.com>`
@@ -62,7 +63,7 @@ description: Required before a commit, a push, a PR (`gh pr create`) and a merge
   the task branch (no rebase of a pushed branch), build and `ctest` again. `docs/build/runtime-changes.md` is edited
   by both sides (small conflicts).
 - Flow of a contributor PR merge: `OLD-WORK_PLAN.md`, section "Moved from the work plan before PR #90 (2026-11-24)".
-- Branch: `git switch -c <name> origin/main --no-track`. Push from the Bash tool with the `gh` credential helper (`CLAUDE.md`, "Git"), `timeout` 600000. A tracked file
+- Branch: `git switch -c <name> origin/main --no-track`. Push from the Bash tool with the `gh` credential helper (`AGENTS.md`, "Git"), `timeout` 600000. A tracked file
   below a folder named `game` (for example `docs/records/game/`) matches the `game/` ignore rule: stage it with `git add -u -- <path>`. After the merge: `git fetch`, `git switch main`, `git merge --ff-only`, delete
   the local branch. The check `Windows build and test` takes about 7 min.
 - PR: one unit the user can test alone. Body from `.github/pull_request_template.md`. A small PR can skip CodeRabbit
