@@ -13,6 +13,9 @@ text = (src / "nx/gpu/vk/buffer.c").read_text()
 head = r"""
 #include <assert.h>
 #include <stdlib.h>
+#include "nx/gpu/vk/uma_own.h"
+#include "nx/gpu/vk/out_pool.h"
+static OutPool g_out_pool;
 #include "nx/gpu/vk/own_arena.h"
 typedef uint64_t u64, VkBuffer, VmaAllocation;
 typedef uint32_t u32;
@@ -21,9 +24,17 @@ typedef uint8_t u8;
 typedef struct { u64 adds, gain_gen; u8 disjoint; } VkBufPending;
 typedef struct { u64 srcOffset, dstOffset, size; } VkBufferCopy;
 typedef struct { u64 sType, size, usage, sharingMode; } VkBufferCreateInfo;
-typedef struct { int usage; } VmaAllocationCreateInfo;
+typedef struct { int usage, flags, requiredFlags; } VmaAllocationCreateInfo;
+typedef struct { void* pMappedData; } VmaAllocationInfo;
+static u8 mapped_bytes[512];
+static int g_perf_uma_own, map_fail;
+#define vk_is_uma() 1
 enum {
-    VK_SUCCESS, VK_NULL_HANDLE = 0, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+    VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT = 1, VMA_ALLOCATION_CREATE_MAPPED_BIT = 2,
+    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 1, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 2,
+    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 4,
+
+    VK_SUCCESS = 0, VK_NULL_HANDLE = 0, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
     VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
     VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
     VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE
@@ -43,20 +54,24 @@ static u8* vk_stage_upload(u64 n, u64 al, VkBuffer* b, u64* o) {
     *o = 64;
     return stage;
 }
-static int create(const VkBufferCreateInfo* info, VkBuffer* buf, VmaAllocation* mem) {
+static int create(const VkBufferCreateInfo* info, VkBuffer* buf, VmaAllocation* mem, const VmaAllocationCreateInfo* aci,
+                  VmaAllocationInfo* mapping) {
+    if (mapping) {
+        assert(aci->requiredFlags == 7 && aci->flags == 3);
+        if (map_fail) return -1;
+        mapping->pMappedData = mapped_bytes;
+    }
     if (fail && info->size == OWN_BYTES) return -1;
     *buf = *mem = ++allocated;
     return 0;
 }
-#define vmaCreateBuffer(v,b,a,h,m,p) ((void)(v), (void)(a), create(b,h,m))
-#define vmaDestroyBuffer(v,b,m) do { assert((b) == (m) && (b) == 3); ++destroyed; } while (0)
+#define vmaCreateBuffer(v,b,a,h,m,p) ((void)(v), (void)(a), create(b,h,m,a,p))
+#define vmaDestroyBuffer(v,b,m) do { assert((b) == (m) && (b)); ++destroyed; } while (0)
 #define vk_mem_track(m) do { assert(m); ++tracked; } while (0)
 #define vk_mem_untrack(m) do { assert(m); --tracked; } while (0)
 #define vk_defer_buffer(b,m) do { assert((b) == (m) && (b) != 3); ++deferred; } while (0)
 #define vk_defer_bytes(n) (bytes += (n))
 #define vk_buf_mapping_changed() ((void)0)
-#define out_pool_drain(p) ((void)(p))
-static int g_out_pool;
 #define vb_free(i) (g_vb[i].len = 0)
 #define own_uses(i) NULL
 #define vk_perf_own_drop(n) ((void)(n))
@@ -73,7 +88,7 @@ cases = r"""
 static Vb* make(u32 i, u64 len) {
     Vb* e = &g_vb[i];
     e->len = len;
-    assert(make_own_(i, 99, 512));
+    assert(make_own_(i, 99, 512, NULL));
     assert(e->own && copy.dstOffset == e->off && copy.srcOffset == 512 && copy.size == len);
     return e;
 }
@@ -106,6 +121,24 @@ int main(void) {
     vk_buf_arena_destroy();
     vk_buf_arena_destroy();
     assert(!g_own_arena.slots && destroyed == 1 && tracked == deferred);
+    g_perf_uma_own = 1;
+    copy.size = 0;
+    for (u32 i = 1; i <= 2; ++i) {
+        u8 payload[64];
+        memset(payload, i, sizeof payload);
+        g_vb[i].len = sizeof payload;
+        assert(make_own_(i, 99, 512, payload));
+        assert(g_vb[i].own_arena && g_vb[i].off == (i - 1) * 256);
+        assert(!memcmp(mapped_bytes + g_vb[i].off, payload, sizeof payload) && !copy.size);
+    }
+    assert(mapped_bytes[0] == 1);
+    vk_buf_forget_all();
+    vk_buf_arena_destroy();
+    map_fail = 1;
+    g_vb[1].len = sizeof src;
+    assert(make_own_(1, 99, 512, src) && copy.size == sizeof src);
+    vk_buf_forget_all();
+    vk_buf_arena_destroy();
     return 0;
 }
 """
@@ -114,11 +147,12 @@ parts = [
     "static Vb g_vb[9];", between(text, "static struct {\n    u32 head, tail;\n    u32 n;", "} g_own;"),
     function(text, "static void own_link("), function(text, "static void own_unlink("),
     between(text, "static struct {\n    VkBuffer buf;\n    VmaAllocation mem;\n    OwnArena*", "} g_own_arena;"),
+    function(text, "static int own_mapped("),
     function(text, "static void arena_collect("), function(text, "static int arena_take("),
     function(text, "void vk_buf_arena_destroy("), function(text, "static void drop_own("),
     between(text, "#define PATCH_RUNS", "} Patch;"),
     function(text, "static int patch_apply(Vb* e, Patch* pt0) {"),
-    function(text, "static int make_own_(u32 i, VkBuffer sb, u64 so) {"),
+    function(text, "static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged) {"),
     function(text, "u64 vk_buf_reclaim("), function(text, "void vk_buf_forget_all("), cases,
 ]
 with tempfile.TemporaryDirectory() as directory:

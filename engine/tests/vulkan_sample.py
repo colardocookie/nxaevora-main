@@ -216,8 +216,8 @@ static u64 vk_sample_hash(u64 gva, u64 len) {
 }
 static void drop_own(u32 i) { g_vb[i].own = 0, g_vb[i].buf = 0; }
 /* the staged bytes become the entry's own buffer */
-static int make_own(u32 i, VkBuffer sb, u64 so) {
-    (void)sb, (void)so;
+static int make_own(u32 i, VkBuffer sb, u64 so, const u8* staged) {
+    (void)sb, (void)so, (void)staged;
     memcpy(g_own, g_stage, g_vb[i].len);
     g_vb[i].own = 1, g_vb[i].buf = 77, g_vb[i].off = 0;
     return 1;

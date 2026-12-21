@@ -27,11 +27,13 @@
 #include "nx/gpu/vk/out_pool.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/readwatch.h"
+#include "nx/gpu/vk/uma_own.h"
 #include "nx/runtime/platform/tracy.h"
 
 u32 g_perf_hold_walk;
 int g_perf_own_defer;
 int g_perf_src_fast;
+int g_perf_uma_own;
 
 /* PERF-DRAW (issue #246): vk_buf_get_input's cache probe and its own miss, the GPU thread's */
 static int g_perf_input;
@@ -3871,7 +3873,24 @@ static struct {
     VkBuffer buf;
     VmaAllocation mem;
     OwnArena* slots;
+    u8* mapped;
 } g_own_arena;
+
+static int own_mapped(const VkBufferCreateInfo* info, VkBuffer* buf, VmaAllocation* mem, u8** mapped) {
+    VmaAllocationCreateInfo aci = {
+        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT};
+    VmaAllocationInfo ai = {0};
+    if (vmaCreateBuffer(g_vk.vma, info, &aci, buf, mem, &ai) != VK_SUCCESS) return 0;
+    if (!ai.pMappedData) {
+        vmaDestroyBuffer(g_vk.vma, *buf, *mem);
+        return 0;
+    }
+    *mapped = ai.pMappedData;
+    return 1;
+}
 
 static void arena_collect(void) {
     if (g_own_arena.slots && g_own_arena.slots->head) own_collect(g_own_arena.slots, vk_submit_done());
@@ -3882,7 +3901,9 @@ static int arena_take(VkBufferCreateInfo info, const VmaAllocationCreateInfo* al
         OwnArena* slots = calloc(1, sizeof *slots);
         if (!slots) return 0;
         info.size = OWN_BYTES;
-        if (vmaCreateBuffer(g_vk.vma, &info, alloc, &g_own_arena.buf, &g_own_arena.mem, NULL) != VK_SUCCESS) {
+        if (!(g_perf_uma_own && vk_is_uma() &&
+              own_mapped(&info, &g_own_arena.buf, &g_own_arena.mem, &g_own_arena.mapped)) &&
+            vmaCreateBuffer(g_vk.vma, &info, alloc, &g_own_arena.buf, &g_own_arena.mem, NULL) != VK_SUCCESS) {
             free(slots);
             return 0;
         }
@@ -4025,15 +4046,15 @@ static int patch_dirty(u32 i, u64 gva, const u8* host, u64 gw, u32 ws) {
    buffers there crowded out the staging rings: one game's rings, made again in the window as they grew after loading,
    took writes at a twentieth of their speed for minutes (18 to 25 fps against 43). sb at so is the entry's bytes, in
    the staging ring already */
-static int make_own_(u32 i, VkBuffer sb, u64 so);
+static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged);
 /* a buffer of its own being made, as a profiler zone (SNX_TRACY builds) */
-static int make_own(u32 i, VkBuffer sb, u64 so) {
+static int make_own(u32 i, VkBuffer sb, u64 so, const u8* staged) {
     SNX_ZONE_V(z, "own buffer", g_vb[i].len);
-    int r = make_own_(i, sb, so);
+    int r = make_own_(i, sb, so, staged);
     SNX_ZONE_END(z);
     return r;
 }
-static int make_own_(u32 i, VkBuffer sb, u64 so) {
+static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged) {
     Vb* e = &g_vb[i];
     u64 len = e->len;
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -4049,21 +4070,30 @@ static int make_own_(u32 i, VkBuffer sb, u64 so) {
     u32 dst_off = 0;
     const u32 cap = g_perf_own_arena ? own_capacity(len, vk_stage_align()) : 0;
     const int shared = cap && arena_take(bci, &aci, cap, &dst_off);
+    const int direct = vk_uma_own_should_direct(g_perf_uma_own, vk_is_uma(), staged, len);
+    u8* mapped = NULL;
     if (shared) {
         b = g_own_arena.buf;
+        mapped = g_own_arena.mapped;
     } else {
-        if (vmaCreateBuffer(g_vk.vma, &bci, &aci, &b, &m, NULL) != VK_SUCCESS) return 0;
+        if (!(direct && own_mapped(&bci, &b, &m, &mapped)) &&
+            vmaCreateBuffer(g_vk.vma, &bci, &aci, &b, &m, NULL) != VK_SUCCESS) return 0;
         if (g_perf_probes && len >= 4096) perf_mem_alloc(&g_perf_mem, PMA_OWN, len);
         vk_mem_track(m);
     }
     if (copy_stats_on()) g_copy_owned += len;
     vk_perf_copy(PK_OWN);
-    vk_render_end(); /* copies happen outside rendering passes */
-    if (g_perf_times) vk_perf_copy_bytes(len);
-    VkBufferCopy r = {so, dst_off, len};
-    rec_CmdCopyBuffer(vk_cmd(), sb, b, 1, &r);
-    copy_barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                 VK_ACCESS_2_MEMORY_READ_BIT);
+    if (direct && mapped) {
+        /* Only fresh or timeline-retired slots can be returned by arena_take. */
+        memcpy(mapped + dst_off, staged, len);
+    } else {
+        vk_render_end(); /* copies happen outside rendering passes */
+        if (g_perf_times) vk_perf_copy_bytes(len);
+        VkBufferCopy r = {so, dst_off, len};
+        rec_CmdCopyBuffer(vk_cmd(), sb, b, 1, &r);
+        copy_barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     VK_ACCESS_2_MEMORY_READ_BIT);
+    }
     drop_own(i);
     if (g_perf_times) {
         u32* u = own_uses(i);
@@ -4487,7 +4517,7 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
         /* a big range takes its own buffer at once when writes are tracked: changes then patch it (patch_own) */
         const int try_own =
             vk_own_should_promote(g_perf_own_defer, e->stable, len, PATCH_MIN, g_ww > 0, vk_render_is_open());
-        made = try_own && make_own(i, sb, so);
+        made = try_own && make_own(i, sb, so, staged);
         if (ot && try_own) {
             const u64 now = plat_ns();
             ons[POT_CREATE] += now - ot;

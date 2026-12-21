@@ -12,6 +12,7 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/uma_own.h"
 #include "nx/gpu/vk/land_sections.h"
 #include "nx/runtime/platform/plat.h"
 #include "common/utilities/common.h"
@@ -223,6 +224,28 @@ static int bar_heap(void) {
     for (u32 t = 0; t < mp->memoryTypeCount && g_bar_heap < 0; t++)
         if ((mp->memoryTypes[t].propertyFlags & want) == want) g_bar_heap = (int)mp->memoryTypes[t].heapIndex;
     return g_bar_heap;
+}
+static int g_is_uma = -1;
+/* True only on integrated UMA GPUs whose main heap exposes DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT. */
+int vk_is_uma(void) {
+    if (g_is_uma >= 0) return g_is_uma;
+    const int bh = bar_heap();
+    const int mh = vk_mem_heap();
+    const int integrated = g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    int coherent = 0;
+    if (integrated && bh >= 0 && bh == mh) {
+        const VkPhysicalDeviceMemoryProperties* mp;
+        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        vmaGetMemoryProperties(g_vk.vma, &mp);
+        for (u32 t = 0; t < mp->memoryTypeCount; t++)
+            if ((int)mp->memoryTypes[t].heapIndex == bh && (mp->memoryTypes[t].propertyFlags & want) == want) {
+                coherent = 1;
+                break;
+            }
+    }
+    g_is_uma = vk_uma_own_device_ok(integrated, bh, mh, coherent);
+    return g_is_uma;
 }
 /* whether that heap has room for a ring of add more bytes (0: keeping the ones there), back: one coming back from
    host memory, after it went there for want of room */
