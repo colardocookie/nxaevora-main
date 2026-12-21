@@ -15,7 +15,13 @@
 #include "nx/gpu/nvn/diag/draw_record.h"
 #include "nx/gpu/nvn/nvn_cmdlist.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/own_defer.h"
+#include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
+#include "nx/gpu/vk/perf_cpu_fast.h"
+#include "nx/gpu/vk/hold_walk.h"
+#include "nx/gpu/vk/pend_gain.h"
+#include "nx/gpu/vk/dyn_ubo.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/landing.h"
@@ -931,11 +937,40 @@ int snx_main(int argc, char** argv) {
             LOG("perf-probes: on, a perf-p29 line with the hash callers, the replay's draws, the releases by kind and "
                 "the page index's lookups, a perf-mem line, a perf-waits line and a perf-vklock line\n");
         }
+        const char* draw_fast = getenv("SNX_ARCEUS_PERF_DRAW_FAST");
+        g_perf_draw_fast = !draw_fast ? 7 :
+                           *draw_fast >= '0' && *draw_fast <= '7' && !draw_fast[1] ? *draw_fast - '0' : 0;
+        if (!g_perf_draw_fast && draw_fast && *draw_fast && strcmp(draw_fast, "0"))
+            WARN("SNX_ARCEUS_PERF_DRAW_FAST expects 0 through 7, disabling draw shortcuts\n");
+        int defer_bad;
+        g_perf_own_defer = vk_own_defer_parse(getenv("SNX_ARCEUS_PERF_OWN_DEFER"), &defer_bad);
+        if (defer_bad) WARN("SNX_ARCEUS_PERF_OWN_DEFER expects 0, 1, 2 or 3, using 0\n");
+        int src_fast_bad;
+        g_perf_src_fast = vk_src_fast_parse(getenv("SNX_ARCEUS_PERF_SRC_FAST"), &src_fast_bad);
+        if (src_fast_bad) WARN("SNX_ARCEUS_PERF_SRC_FAST expects 0 or 1, using 0\n");
         int barrier_bad;
         g_perf_barrier_coalesce = vk_barrier_coalesce_parse(getenv("SNX_ARCEUS_PERF_BARRIER_COALESCE"), &barrier_bad);
         if (barrier_bad) WARN("SNX_ARCEUS_PERF_BARRIER_COALESCE expects 0 through 7, keeping all barriers\n");
         const char* compute_submit = getenv("SNX_ARCEUS_PERF_COMPUTE_SUBMIT");
         g_perf_compute_submit = compute_submit && !strcmp(compute_submit, "1");
+        const char* cpu_fast = getenv("SNX_ARCEUS_PERF_CPU_FAST");
+        g_perf_cpu_fast = vk_perf_cpu_fast_parse(cpu_fast);
+        if (!g_perf_cpu_fast && cpu_fast && *cpu_fast && strcmp(cpu_fast, "0"))
+            WARN("SNX_ARCEUS_PERF_CPU_FAST expects 0, 1, 2 or 3, using 0\n");
+        int hold_walk_bad;
+        g_perf_hold_walk = vk_hold_walk_parse(getenv("SNX_ARCEUS_PERF_HOLD_WALK"), &hold_walk_bad);
+        if (hold_walk_bad) WARN("SNX_ARCEUS_PERF_HOLD_WALK expects 0 through 7, using 0\n");
+        const char* pend_gain = getenv("SNX_ARCEUS_PERF_PEND_GAIN");
+        g_perf_pend_gain = vk_pend_gain_parse(pend_gain);
+        if (!g_perf_pend_gain && pend_gain && *pend_gain && strcmp(pend_gain, "0"))
+            WARN("SNX_ARCEUS_PERF_PEND_GAIN expects 0, 1, 2 or 3, using 0\n");
+        const char* arena = getenv("SNX_ARCEUS_PERF_OWN_ARENA");
+        g_perf_own_arena = !arena || !strcmp(arena, "1");
+        if (!g_perf_own_arena && arena && *arena && strcmp(arena, "0"))
+            WARN("SNX_ARCEUS_PERF_OWN_ARENA expects 0 or 1, using dedicated buffers\n");
+        int dyn_bad;
+        g_perf_dyn_ubo = vk_dyn_ubo_parse(getenv("SNX_ARCEUS_PERF_DYN_UBO"), &dyn_bad);
+        if (dyn_bad) WARN("SNX_ARCEUS_PERF_DYN_UBO expects 0, 1, 2 or 3, using static uniforms\n");
         const char* inplace = getenv("SNX_ARCEUS_PERF_INPLACE"); /* 4 by default (gpu/perf_times.h, PERF-17) */
         g_perf_inplace = perf_level(inplace, 1, 4);
         if (g_perf_inplace) {
@@ -962,6 +997,15 @@ int snx_main(int argc, char** argv) {
                 "walk and a binding's walk visit only the pending results on their pages\n");
         const char* scan = getenv("SNX_ARCEUS_PERF_SCAN"); /* on by default (gpu/nvn/nvn_cmdlist.h, PERF-33 part 2) */
         g_nvn_oplist_marks = perf_level(scan, 1, 1); /* before any list is recorded */
+        {
+            const char* nu = getenv("SNX_ARCEUS_PERF_NVN_UNREF");
+            int bad = 0;
+            g_perf_nvn_unref = nvn_perf_unref_parse(nu, &bad);
+            if (bad)
+                WARN("perf-nvn-unref: '%s' is not 0 or 1, off\n", nu ? nu : "");
+            else if (g_perf_nvn_unref)
+                LOG("perf-nvn-unref: on (marks walk, inline stack, frame_finish lock split)\n");
+        }
         if (g_nvn_oplist_marks)
             LOG("perf-scan: EXPERIMENT on, a list's fence, wait and call ops are marked as they are appended and the "
                 "submit reads them at their marks, not by walking every op\n");

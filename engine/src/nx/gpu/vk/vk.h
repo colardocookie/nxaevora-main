@@ -33,7 +33,9 @@
 #define SNX_VK_H
 #include "common/cpu/aarch64/cpu.h"
 #include "common/utilities/endian.h"
+#include "nx/gpu/vk/perf_cpu_fast.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/dyn_ubo.h"
 #include "nx/gpu/vk/aa_label.h"
 #include "nx/runtime/platform/tracy.h"
 #include "volk.h"
@@ -105,7 +107,7 @@ typedef struct {
        the pass again */
     int has_feedback, has_feedback_dynamic, has_local_read;
     /* VK_EXT_graphics_pipeline_library with VK_KHR_pipeline_library, fast linking and dynamic depth clamp
-       (SNX_ARCEUS_PIPE_PARTS=1): the guest pipelines keep depth clamp as dynamic state */
+       (SNX_ARCEUS_PIPE_PARTS on by default, 0 turns it off): the guest pipelines keep depth clamp as dynamic state */
     int has_pipe_parts;
     /* VK_EXT_conditional_rendering: a render enable comparing a samples-passed count not known yet with zero
        predicates its draws on the GPU (gpu/vk/query.c) instead of waiting for the count */
@@ -198,6 +200,7 @@ void vk_finish(void); /* submits and waits until the GPU has done everything, an
 /* a save state's load (Renderer.reset): every surface, buffer and sample counter kept of the old guest memory goes */
 void vk_surf_forget_all(void);
 void vk_buf_forget_all(void);
+void vk_buf_arena_destroy(void);
 void vk_query_forget_all(void);
 u32 vk_rt_flush_all(void); /* a save: every render target's pixels written back where it can be, the count */
 /* a save state's depth targets (surface.c): every live one's pixels into io, read back (0, or -1); a load's, kept for
@@ -276,9 +279,8 @@ static inline void vk_set_write_ubo(VkDescriptorSet set, u32 binding, VkBuffer b
     vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
 }
 u32 vk_frame_slot(void);                 /* the frame slot being recorded */
-/* a descriptor pool's sizes (VK_POOL_TYPES entries) for `sets` sets of the stage layouts (gpu/vk/pipeline.c) */
-#define VK_POOL_TYPES 5 /* descriptor types in a set: uniform, storage buffers, textures, images, texel buffers */
-void vk_pool_sizes(VkDescriptorPoolSize* sz, u32 sets);
+/* Fill up to VK_POOL_TYPES_MAX entries for stage sets and return the number of nonempty types. */
+u32 vk_pool_sizes(VkDescriptorPoolSize* sz, u32 sets);
 extern u32 g_vk_buffer_image_slots; /* storage texel buffer bindings in the compute set, from SNX_VKB_IMGBUF */
 /* the staging alignment that suits every use: uniform, storage, vertex and index buffers */
 u64 vk_stage_align(void);
@@ -844,6 +846,8 @@ int vk_buf_get_window(u64 gva, u64 len, VkBuffer* buf, u64* off);
 /* the cache lines vk_buf_get(gva, len) will read, fetched ahead: step 0 its index slot, step 1 (after step 0 for every
    range) its entry. For a caller with several ranges to look up, so their misses overlap */
 void vk_buf_prefetch(u64 gva, u64 len, int step);
+u32 vk_buf_map_gen(void);
+int vk_ww_current(void); /* tracking is active and has no unconsumed writes */
 void vk_buf_mapping_changed(void); /* the GPU mappings or the guest memory under them changed: translations go */
 int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off); /* no delayed content checks */
 /* a copy of len bytes made now (data that changes within a frame), or of zeros when gva is 0 */
@@ -878,6 +882,24 @@ void vk_buf_stats(u32* count, u64* bytes);
 int vk_buf_pending(u64 gva, u64 len); /* a pending graphics result overlaps the range */
 int vk_buf_owned(u64 gva, u64 len);   /* GPU-owned bytes are on the range's pages: guest memory is stale there */
 u64 vk_buf_adds(void);                /* graphics results committed so far: as vk_compute_adds */
+int vk_buf_pending_pages_hit(u64 gva, u64 len); /* ordinary and held results for cache validation */
+u64 vk_buf_gain_gen(void); /* newly covered pages of ordinary and held graphics results */
+/* Only an entirely clear page range can ignore additions on already occupied pages. A disjoint byte
+   range on a shared page still needs the full additions counter. Compute additions are checked separately. */
+typedef struct {
+    u64 adds, gain_gen;
+    u8 disjoint;
+} VkBufPending;
+static inline int vk_buf_pending_valid(const VkBufPending* p) {
+    return (g_perf_pend_gain & 1) && p->disjoint ? p->gain_gen == vk_buf_gain_gen() : p->adds == vk_buf_adds();
+}
+static inline void vk_buf_pending_stamp(VkBufPending* p, u64 gva, u64 len) {
+    p->adds = vk_buf_adds();
+    if (g_perf_pend_gain & 1) {
+        p->gain_gen = vk_buf_gain_gen();
+        p->disjoint = !vk_buf_pending_pages_hit(gva, len);
+    }
+}
 int vk_buf_pending_any(void);         /* any graphics result is pending */
 int vk_buf_pending_landing(void);     /* a pending graphics result is not held */
 int vk_buf_pending_unsubmitted(void); /* one is in the commands recorded since the last submit */

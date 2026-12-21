@@ -86,10 +86,10 @@ build with it as it is. To put disassembled code into the engine exactly as it i
   has the change already, use `same`, not a new forward `git apply --check`. Read the whole patch (for a follow-up,
   the delta and the parts that it touches).
 - A change of comments or explanatory text only, with the verified code the same: no new code verification
-  (`CLAUDE.md`, "Verification"). Look for a zero divisor, a NULL pointer, a missing refusal, and wrong float constants and masks.
+  (`AGENTS.md`, "Verification"). Look for a zero divisor, a NULL pointer, a missing refusal, and wrong float constants and masks.
 - Before verification: name the target tests and one mutant for each new test (file, unique old text, new text, test).
   Send the patch to the code debugger (section 5a). Do not build or run the tests of the patch yourself.
 - After verification: read the report and the diff of the debugger. Check only the parts that are missing, contradict
   or have no evidence. Check each expected value of a test against the facts or the register layout, not the code.
 - Report, table or investigator list: check the evidence that a decision uses, and the parts that are missing,
-  contradict or have no evidence. Do not do the research of a complete report again (`CLAUDE.md`, "Reports").
+  contradict or have no evidence. Do not do the research of a complete report again (`AGENTS.md`, "Reports").

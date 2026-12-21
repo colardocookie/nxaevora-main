@@ -246,6 +246,48 @@ How to judge a run:
 2. Take `(blind + blind_rt) / asked` over the full run. This blind share is the part of the requested guards that was lost. At level 1, a ratio of 1 percent or more proves nothing about the absence of reads. At level 2, a run with `blind` and `blind_rt` at 0 has no lost guard, and then `r`, `w`, `os_r` and `os_w` at 0 show that nothing that the probe can see touched held bytes in that run.
 3. Zero reads is strong evidence, but not full proof, because a game read in a runtime bracket is not counted.
 
+### Order of the transform feedback draws
+
+This diagnostic checks which transform feedback draws could move to the front of the frame. It is off by default, and `SNX_ARCEUS_XFB_ORDER=1` enables it. It changes no draw, barrier or order.
+
+It records one full frame of every 120 presents. A recorded frame that has a draw with transform feedback logs an `xfb-order:` line with these fields:
+
+- `frame`: the present number of the recorded frame.
+- `skinned`: the draws with transform feedback in the frame.
+- `before_other`: the draws with transform feedback that come before any change of the render targets in the frame.
+- `runs`: the contiguous groups of draws with transform feedback.
+- `in_written`: the draws with transform feedback whose input was written earlier in the frame.
+- `in_captured`: the draws with transform feedback whose input was captured by an earlier draw with transform feedback.
+- `out_read`: the draws with transform feedback whose output was read earlier in the frame.
+- `out_written`: the draws with transform feedback whose output was written earlier in the frame.
+- `unknown`: the draws with transform feedback that have an input range that is not known.
+- `unknown_writes`: the GPU write events with an unknown range, which are counted and have no effect on `movable`.
+- `movable`: the draws with transform feedback that could move to the front of the frame. They do not count in `in_written`, `in_captured`, `out_read`, `out_written` or `unknown`.
+- `movable_front`: the draws with transform feedback that could move to the place directly before the first draw without transform feedback. Every movable draw counts. A draw with a conflict counts too when all its inputs are known and each conflicting event is already before that place.
+- `with_target`: the draws with transform feedback that have a render target or depth target.
+- `landed`: the landing events (`PSK_RESULT` and target flushes) in the frame.
+- `landed_bytes`: the total bytes of those landing events.
+- `foreign`: the write and draw hooks from threads other than the thread that owns the recorder.
+- `foreign_bytes`: the total bytes of those foreign events.
+- `incomplete`: `1` when the frame exceeded 131,072 events and stayed out of the averages, or `0` otherwise.
+- `lost`: the events that the recorder could not keep.
+- `analyze_us`: the time in microseconds that the analysis took on the thread that draws.
+- `in_src`: the counts of `in_written` draws by input source (`vertex`, `index`, `uniform`, `texture` and `storage`).
+- `by`: the counts of `in_written` draws by writer source (`copy`, `dispatch`, `inline`, `clear`, `release`, `draw` and `other`).
+- `frames`: the number of complete recorded frames in the running averages.
+- `avg`: the 11 running averages over `frames`, in order: `skinned`, `before_other`, `runs`, `in_written`, `in_captured`, `out_read`, `out_written`, `unknown`, `movable`, `movable_front` and `with_target`.
+
+Up to 8 draws with a conflict or an unknown input in a frame also log a detail `xfb-order:` line with `frame`, `draw` (draw index in the frame), `vs` (program hash), `reason` (`in_written`, `in_captured`, `out_read`, `out_written` or `unknown`), `gva` (guest address of the range), `len` (byte length of the range) and `earlier` (draw index of the earlier conflicting event, or `-1` when there is none).
+
+Limits:
+
+- What copies read and what dispatches read is not recorded.
+- The video planes written by `nvdec.c` and `vic.c` are not recorded.
+- A write from a thread other than the thread that draws is only counted (`foreign` and `foreign_bytes`) and not compared, so `movable` does not cover it.
+- A write with an unknown range is only counted (`unknown_writes`).
+- A frame with more than 131,072 events is `incomplete` and stays out of the averages.
+- The analysis runs on the thread that draws, so the frame after a recorded one can be late (`analyze_us`).
+
 ### Coverage, diagnostics and tests
 
 `tools/nvn_coverage.py` writes `docs/records/graphics/nvn-coverage.md`. It reads the `nvn:` and `nvn-used:` lines of a trace log, or the `sdk` module name table and `nvn-calls.md`, and the `native_procs` table. `--check` writes nothing and exits 1 when the file would change.
@@ -276,8 +318,54 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 | `SNX_ARCEUS_PERF_STORAGE` | 1 | The release queue walks translate the range they look for once. The only level is 1. |
 | `SNX_ARCEUS_PERF_INPLACE` | 4 | Reads bind pending results in place (1), a vertex stream is looked up at its exact length (2), a read skips the reuse barrier (3), and a writable composition skips `gfx_overlay` (4). Each level adds to those below, and the levels are 1 to 4. |
 | `SNX_ARCEUS_XFB_HOLD` | 1 | A transform feedback result that provably fills its whole range stays in its Vulkan buffer on the GPU when its frame ends, instead of being copied to guest memory then. It stays until a newer result replaces it, its frame is recycled and lands it, or an access needs its bytes, as [Held transform feedback results](#held-transform-feedback-results) describes. Its limit is that a direct read of a held range by the guest CPU, with no access that the renderer sees first, can get old bytes. Its counts are in the `perf-xfb-hold:` line, which [Counters of held results](#counters-of-held-results) describes. Set `SNX_ARCEUS_XFB_HOLD=0` to turn it off. |
+| `SNX_ARCEUS_PERF_DRAW_FAST` | 7 | Add 1 to skip repeated draw commands, 2 to reuse render targets and 4 to reuse the highest index. Set 0 to disable all three. |
+| `SNX_ARCEUS_PERF_OWN_DEFER` | 3 | Add 1 to avoid small copies inside a pass and 2 to keep small ranges in staging longer. Set 0 for the original policy. |
+| `SNX_ARCEUS_PERF_SRC_FAST` | 1 | Stop after a byte range check rules out every pending graphics result. Set 0 to continue the search. |
 | `SNX_ARCEUS_PERF_BARRIER_COALESCE` | 7 | Add 1 to combine repeated full barriers, 2 to skip texture data cache barriers and 4 to skip idle waits. Use 0 to keep all three. |
 | `SNX_ARCEUS_PERF_COMPUTE_SUBMIT` | 0 | Deferred dispatches share the next submission. Set 1 to submit each deferred dispatch immediately. |
+| `SNX_ARCEUS_PERF_DYN_UBO` | 3 | Level 1 binds cb6 with a dynamic offset. Level 2 adds cb5 and level 3 adds cb0. Set 0 for static uniform buffers. |
+| `SNX_ARCEUS_PERF_OWN_ARENA` | 1 | Share one device buffer among small, stable guest ranges. Set 0 for dedicated buffers. |
+| `SNX_ARCEUS_PERF_CPU_FAST` | 3 | Add 1 to reuse staged data within a frame and 2 to skip clean dynamic state. Set 0 to disable. |
+| `SNX_ARCEUS_PERF_PEND_GAIN` | 3 | Add 1 to track newly covered pages and 2 to copy texture and sampler headers by word. Set 0 to disable. |
+| `SNX_ARCEUS_PERF_OUT_POOL` | 1 | Reuse allocations for graphics results up to 64 KiB. Set 0 to disable. |
+| `SNX_ARCEUS_PERF_NVN_UNREF` | 1 | Release command lists before locking the object table at frame completion. Set 0 to disable. |
+| `SNX_ARCEUS_PERF_HOLD_WALK` | 7 | Add 1 for inline storage, 2 to skip disjoint lists and 4 to share page translations. Set 0 to disable. |
+
+The draw filter compares push constants, vertex buffer bindings and the index buffer within one command
+buffer. Ending a pass invalidates push constants because compute work can overwrite them. A draw can reuse
+its targets until the channel, target registers, present, mapping, surface table or guest writes change.
+Clears, blits and `SNX_DIRTY_CHECK=1` bypass target reuse. The highest index can be reused only if the
+range, element width, restart settings and write tracking still match. New graphics, transform feedback or
+compute results force another check. Each draw applies its own base vertex.
+
+Copying a stable range to a dedicated buffer ends the rendering pass. With bit 0 set, a range smaller
+than 256 KiB stays in staging while a pass is open. With bit 1 set, a range smaller than 4 KiB needs
+eight stable checks instead of two. Large ranges keep the existing patch path.
+
+A page can hold both a pending result and unrelated bytes. When an in-place read checks the bytes of
+the candidates on its pages, the renderer searches ordinary and held transform feedback results together.
+A miss releases the temporary mapping and both search lists. An alias or an incomplete mapping keeps
+the conservative overlap check.
+
+The descriptor cache keeps the buffer, the aligned 4 GiB base and the range. Each bind supplies the low
+32 bits of the offset in set and binding order. A changed offset requires a new bind even when both draws
+reuse the same descriptor set. The compute and temporal passes follow the same layout. If the layout
+would exceed `maxDescriptorSetUniformBuffersDynamic`, the renderer logs a warning and uses static uniforms.
+
+With both defaults, vertex and compute share set 0 with dynamic bindings for cb0, cb5, cb6 and cb9.
+Compute supplies zero for the unused fourth offset. The fragment set uses cb0, cb5 and cb6.
+Tessellation and geometry use static uniforms. These seven bindings fit devices that allow eight.
+The renderer limits each uniform range to 64 KiB and the device limit, even when the guest declares a larger cb9.
+
+The first eligible range allocates a 64 MiB buffer. Slots are aligned for the device and grouped by size
+from 256 bytes through 64 KiB. Larger ranges and requests that cannot get a slot use dedicated buffers.
+The cache retires a slot until the graphics timeline reaches its last possible submission. Loading a save
+state resets the slots after the renderer goes idle and keeps the allocation for reuse.
+
+A submission can reuse staged bytes only in the original frame with write tracking and an unchanged
+mapping. GPU-owned data still needs a fresh copy after a submission. Changes to the viewport, raster
+or stencil registers invalidate their own groups. A fresh command buffer sets the state again and
+temporal rendering still records the viewport and scissor on every draw.
 
 A full method barrier orders earlier writes before subsequent reads and writes. With bit 0 set, a second full
 barrier can reuse that dependency outside a rendering pass if the frame command buffer has recorded nothing
@@ -292,7 +380,24 @@ A deferred dispatch records pending writes. A reader that needs them submits bef
 immediately can shorten the wait for a command list generated by compute, at the cost of an extra submission.
 Dispatches that already return results directly to the host keep their existing synchronization.
 
-These log and profile switches are off unless set:
+A cached range that shares a page with a pending result still checks every addition. A clear range
+checks for newly covered pages, including aliases and remapped pages. Held transform feedback results
+count toward coverage. A replacement registers its pages before the old result retires so continuous
+coverage does not look like a new write. Compute additions keep their own checks.
+
+The renderer keeps up to 8 MiB of freed blocks in eight size classes. Reuse clears the result header.
+The producer fills the page lists and original bytes before use. Larger allocations bypass the pool.
+Renderer teardown releases the cached blocks.
+
+The release walk uses recorded call positions only when the list has a complete set of marks.
+Missing marks force a full scan. The first 32 pending handles fit on the stack and larger walks
+use heap storage. The list lock still protects reference counts.
+
+The lookup keeps up to 16 held results on the stack and sorts them in submission order. It can skip
+a list only when its page check rules out an overlap and unmapped pages cannot hide one. Short ranges
+share a page map between searches. A lost index or a long range keeps the conservative list walk.
+
+These switches are off unless set, except `SNX_ARCEUS_PIPE_PARTS`, which is on by default:
 
 | Switch | What it does |
 | --- | --- |
@@ -301,6 +406,7 @@ These log and profile switches are off unless set:
 | `SNX_ARCEUS_PERF_DRAW` | `1` adds a `perf-draw:` line to the same 600 present window as `SNX_ARCEUS_PERF_TIMES`. The switch has no effect without `SNX_ARCEUS_PERF_TIMES`. The line times six steps of one draw (`step_kept`, `step_frag`, `step_bufs`, `step_xfb`, `step_pipe` and `step_record`) and the whole draw (`step_draw`). It counts the packets and bytes of `rec_push` (`packets` and `packet_KB`), the hit and miss counts of the texture, view, sampler, prefetch and input caches (`tex`, `view`, `sampler`, `prefetch` and `input`), and the kept and drawn draws (`kept` and `drawn`). With the switch off, each new site tests one int. The value `2` keeps the `perf-draw:` line and adds two lines to the same window. The `perf-draw-sub:` line gives the 25 parts of one draw, between and inside the steps, in milliseconds per frame and microseconds per draw that entered the part. The `perf-write-sub:` line splits `write_changed`, which lands a shader result in guest memory, into `compare`, `rt`, `ptr`, `land` and `mark`. It gives these parts for the release thread (`release`) and for all other threads (`elsewhere`), with the count of results per frame, the results without a change (`same`) per frame and the size in `KB` per frame. The extra clock reads of the value `2` cost time in the code that they time, so a frame rate measured with it is lower. The value `3` keeps the lines of the value `2` and adds the `perf-write-touch:` line to the same window. Its landing touch reads one byte of each 64-byte line of three streams before the landing reads them: the result's own bytes (`res`), the bytes that the shader started from (`org`) and the current guest bytes (`cur`). The touch reads occur in the landing code, so the landing times of the value `3` include them. The line gives, for the results that land on the release thread (`release`) and for those that land on other threads (`elsewhere`), the touched results per frame, the touched results with no host pointer to their guest memory (`nodst`) per frame, and for each of the three streams, the time per frame in milliseconds and the time per touched result in microseconds. |
 | `SNX_ARCEUS_PERF_PIPES` | Off by default, and only `1` sets it. It logs `first-use: gfx` for each new graphics pipeline and `first-use: cs` for each new compute pipeline, with the time from the program's last `ProgramSetShaders` to its first draw or dispatch and the time to make the pipeline. The `gfx` line has `fast=` (1 when the entry had a fast link). With `has_pipe_parts`, each fast link logs `first-use: gfx-link` with the vertex input, fragment output and link times (0 for a library already there). The compute line also gives `from=worker` or `from=gpu` and the GPU thread's wait. A compute prepare job made on a pipeline worker logs `first-use: cs-job` with its ok flag and queue and make times. One line after 4096 lines says the limit is reached. |
 | `SNX_ARCEUS_XFB_LAND_TIMES` | Off by default, and only `1` sets it. It logs the `perf-xfb-land:` line every 600 presents with the steps of the longest held landing in the window, and it needs held results (on by default, off with `SNX_ARCEUS_XFB_HOLD=0`), even with `SNX_ARCEUS_PERF_TIMES` off. [Counters of held results](#counters-of-held-results) describes it. |
+| `SNX_ARCEUS_XFB_ORDER` | Off by default, and only `1` sets it. It records one full frame of every 120 presents and logs which transform feedback draws could move to the front of the frame, without changing any draw, barrier or order. [Order of the transform feedback draws](#order-of-the-transform-feedback-draws) describes it. |
 | `SNX_ARCEUS_PERF_READ` | Off by default; `1` and `2` set it. It logs the direct CPU reads of held transform feedback results with the `perf-read:`, `perf-read-site:` and `perf-read-blind:` lines, and it needs held results (on by default, off with `SNX_ARCEUS_XFB_HOLD=0`). [Read probe of held results](#read-probe-of-held-results) describes it. |
 | `SNX_ARCEUS_FRAME_LOG` | Logs the interval between the game's present posts, every 600 presents. |
 | `SNX_ARCEUS_LATENCY_PROBE` | Logs a scripted press from the HID update to the presented frames. |
@@ -308,7 +414,7 @@ These log and profile switches are off unless set:
 | `SNX_ARCEUS_GPU_PROFILE` | `1` sets the `vk_gpu_profile` option. |
 | `SNX_ARCEUS_VK_VALIDATION` | `1` turns on the validation layer and its synchronisation checks; `2` does the same. See [A run under the validation layer](#a-run-under-the-validation-layer). |
 | `SNX_ARCEUS_PATCH_HASH` | `1` takes a buffer patched in place as changed at its next full check. |
-| `SNX_ARCEUS_PIPE_PARTS` | Off by default, and only `1` sets it. With it, `g_vk.has_pipe_parts` is 1 when the device has `VK_KHR_pipeline_library`, `VK_EXT_graphics_pipeline_library` with the `graphicsPipelineLibrary` feature and `graphicsPipelineLibraryFastLinking` property, and `VK_EXT_extended_dynamic_state3` with the `extendedDynamicState3DepthClampEnable` feature. When one is missing, one line names it and the three extensions stay off. With `has_pipe_parts`, every guest pipeline of `pipe_create` has dynamic depth clamp and each guest draw sets it from `k->depth_clamp`. Before play the reading thread makes the empty fragment shader library, then workers make one pre-rasterization or fragment shader library for each shipped VS or FS shader that is usable; a draw links the four libraries into a fast pipeline (`Pipe.fast`) while the complete pipeline is still made by a worker. `gpu/vk/pipe_parts.{c,h}` holds the libraries, the sub key tables and the link; the work list end and each 600-frame stats line log their counts. |
+| `SNX_ARCEUS_PIPE_PARTS` | On by default, and only `0` turns it off. With `0`, one log line says that the libraries are off. When it is on, `g_vk.has_pipe_parts` is 1 when the device has `VK_KHR_pipeline_library`, `VK_EXT_graphics_pipeline_library` with the `graphicsPipelineLibrary` feature and `graphicsPipelineLibraryFastLinking` property, and `VK_EXT_extended_dynamic_state3` with the `extendedDynamicState3DepthClampEnable` feature. When one is missing, one line names it and the three extensions stay off. With `has_pipe_parts`, every guest pipeline of `pipe_create` has dynamic depth clamp and each guest draw sets it from `k->depth_clamp`. Before play the reading thread makes the empty fragment shader library, then workers make one pre-rasterization or fragment shader library for each shipped VS or FS shader that is usable; a draw links the four libraries into a fast pipeline (`Pipe.fast`) while the complete pipeline is still made by a worker. `gpu/vk/pipe_parts.{c,h}` holds the libraries, the sub key tables and the link; the work list end and each 600-frame stats line log their counts. Measured on one machine for 8597 shaders, the preparation before play took 27.0 seconds with an empty shader cache (16.5 seconds before the libraries) and 1.2 seconds at a later start (about 0.15 seconds before). On that machine, `vk_pipelines.bin` was 153 MB (about 20 MB before). |
 
 The in-game tests are in `engine/src/nx/gpu/nvn/test/`. `nvn_selftest.c` needs `nvn_trace=1` and `nvn_legacy=1`. `nvn_exectest.c` needs `nvn_trace=1` and `nvn_legacy=0`. Both are diagnostics and draw nothing. The host tests are in `engine/tests/nvn/`: `nvn_objtab`, `nvn_cmdlist`, `nvn_frame`, `nvn_replay`, `nvn_rt`, `nvn_dirty`, `nvn_marks`, `nvn_sink`, `nvn_blend_slots`, `draw_record`, `nvn_measure`, `nvn_params`, `nvn_exectest`, `nvn_enum_trace`, `nvn_command_gap` and `nvn_control`, with the selftest parts `nvn_selftest_cmp`, `nvn_selftest_mem`, `nvn_selftest_rec`, `nvn_selftest_dec` and `nvn_selftest_regdiff`. `engine/tests/CMakeLists.txt` adds them to `ctest`.
 

@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
 /* A model of gpu/vk/release.c's wake with real threads: the release thread's one wait (release_thread, "while
-   (g_rtail == g_rheld)"), release() (a release queued, g_rheld moved only when the queue was full, and a wake) and
-   the wakers that let go (vk_release_submit, release_match: g_rheld = g_rhead and a wake). Producers race the waiter,
-   and a lost wake would leave it asleep past the alarm. Run under the thread sanitizer too. */
+   (g_rtail == g_rheld)"), release() (a release queued with no wake, g_rheld moved with a wake only when the queue was
+   full) and the wakers that let go (vk_release_submit, release_match: g_rheld = g_rhead and a wake). Producers race
+   the waiter, and a lost wake would leave it asleep past the alarm. Run under the thread sanitizer too. */
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -25,9 +25,11 @@ static void release_wake(void) { /* release.c's pc_broadcast(&g_rcv), counted */
 static void* producer(void* arg) {
     for (unsigned i = 0; i < EACH; i++) {
         pthread_mutex_lock(&g_rlock);
-        if (arg && !(i % 97)) g_rheld = g_rhead; /* release()'s full queue: the oldest goes */
-        g_rhead++;
-        release_wake(); /* release(): queued, let go by a later call */
+        if (arg && !(i % 97)) { /* release()'s full queue: the oldest goes, and the move wakes */
+            g_rheld = g_rhead;
+            release_wake();
+        }
+        g_rhead++; /* a queued release moves nothing and does not wake */
         pthread_mutex_unlock(&g_rlock);
         if (i % 5 == 4) { /* vk_release_submit or release_match: everything so far goes */
             pthread_mutex_lock(&g_rlock);

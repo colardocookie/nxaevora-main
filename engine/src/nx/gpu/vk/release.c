@@ -132,7 +132,7 @@ static void write_timed(u64 gva, const void* src, u64 size) {
     const u64 t1 = plat_ns();
     gmem_write_raw(gva, src, size);
     const u64 t2 = plat_ns();
-    gpu_mem_written(gva, size);
+    gpu_mem_written_by(gva, size, GPU_WRITER_RELEASE);
     const u64 t3 = plat_ns();
     perf_wait_note(PW_HOOKS, NULL, t1 - t0);
     perf_wait_note(PW_COPY, NULL, t2 - t1);
@@ -155,7 +155,7 @@ static void perform(Release* r) {
     if (r->gva && g_perf_probes)
         write_timed(r->gva, r->data, r->len);
     else if (r->gva)
-        gmem_write(r->gva, r->data, r->len);
+        gmem_write_by(r->gva, r->data, r->len, GPU_WRITER_RELEASE);
     else
         syncpt_add_quiet(r->id, 1); /* under vk_lock: the events it reaches are signaled as it is let go */
     vk_result_end();
@@ -306,6 +306,7 @@ static void release(Release* r) {
     pm_lock(&g_rlock);
     if (g_rhead - g_rtail == RQ_N) { /* full: the oldest goes now, held or not */
         g_rheld = g_rhead;
+        if (g_rthread) pc_broadcast(&g_rcv);
         u64 oldest = g_rq[g_rtail % RQ_N].gate, coldest = g_rq[g_rtail % RQ_N].cgate;
         pm_unlock(&g_rlock);
         submit_through(oldest);
@@ -343,7 +344,8 @@ static void release(Release* r) {
             fatal("could not start the GPU release thread: %s", snx_os_error(why, sizeof why));
         }
     }
-    pc_broadcast(&g_rcv);
+    /* Every move of g_rheld broadcasts g_rcv under g_rlock directly after it; a queued release moves nothing and
+       does not wake the release thread. */
     pm_unlock(&g_rlock);
     vk_unlock();
 }

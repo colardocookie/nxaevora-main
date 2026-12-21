@@ -10,9 +10,9 @@ description: Required before a commit, a push, a PR (`gh pr create`) and a merge
 - `engine` is vendored (upstream commit 8efbf9c4, no submodule, no patch files). Edit it like other
   source and list the changes in `docs/build/runtime-changes.md`. The upstream `CLAUDE.md`, `.claude/`, `.github/`
   and `.mcp.json` are not in the copy.
-- `CLAUDE.md`, `AGENTS.md`, `.claude` (a local junction to `.agents/`) and the local parts of `.agents/` (`.gitignore`) are local only. Never stage them. A branch
-  made before `c58007f` (for example `origin/ci/windows-build-test`) still tracks them and its checkout overwrites
-  them: use a worktree for it.
+- `AGENTS.md` and the local parts of `.agents/` (`.gitignore`) are local only. Never stage them. A commit
+  before `c58007f` tracks old agent files (`CLAUDE.md`, `.claude/`), and its checkout writes them into the folder: use a
+  worktree for it, not the main folder.
 - `main` is protected. Never push to it. Each change goes through a branch and a PR that passes the check
   `Windows build and test`, is up to date with `main`, and has all conversations resolved.
 - **The user checks the CI**. Do not wait for a CI run with a shell command (for
@@ -45,13 +45,13 @@ description: Required before a commit, a push, a PR (`gh pr create`) and a merge
   - `[Game]`: fixes for the game only (Arceus timing layer, patches). `[UI]`: in-game UI. `[Launcher]`: launcher.
   - `[Tests]`: tests only. `[Build]`: CMake, CI, build files. `[Tools]`: `tools/`.
 - Keep the commit body short: what changed and why, in a few lines. Details go in the docs.
-- Each commit message ends with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Below it, add one line
+- Each commit message ends with the line of the orchestrator: `Co-Authored-By: Mistral Vibe <vibe@mistral.ai>`.
+  Below it, add one line
   for each `orca-agents` model that did work for the change (a review or a research that the change uses), and name
   that work in one line of the body. No such work, no extra line.
   - Code reviewer: `Co-Authored-By: Gemini 4 Neon (Antigravity) <noreply@google.com>`
   - Code debugger: `Co-Authored-By: Gemini 4 Hydrogen (Antigravity) <noreply@google.com>`
-  - Docs writer: `Co-Authored-By: Gemini 4 Hydrogen (Antigravity) <noreply@google.com>` (runs before 2026-12-17:
-    `Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>`)
+  - Docs writer: `Co-Authored-By: Gemini 4 Hydrogen (Antigravity) <noreply@google.com>`
   - Investigator, analyser, game explorer, library analyst, handler writer, code writer:
     `Co-Authored-By: OpenCode (DeepSeek V4.1 Flash) <noreply@opencode.ai>`
 
@@ -62,7 +62,7 @@ description: Required before a commit, a push, a PR (`gh pr create`) and a merge
   the task branch (no rebase of a pushed branch), build and `ctest` again. `docs/build/runtime-changes.md` is edited
   by both sides (small conflicts).
 - Flow of a contributor PR merge: `OLD-WORK_PLAN.md`, section "Moved from the work plan before PR #90 (2026-11-24)".
-- Branch: `git switch -c <name> origin/main --no-track`. Push from the Bash tool with the `gh` credential helper (`CLAUDE.md`, "Git"), `timeout` 600000. A tracked file
+- Branch: `git switch -c <name> origin/main --no-track`. Push from the Bash tool with the `gh` credential helper (`AGENTS.md`, "Git"), `timeout` 600000. A tracked file
   below a folder named `game` (for example `docs/records/game/`) matches the `game/` ignore rule: stage it with `git add -u -- <path>`. After the merge: `git fetch`, `git switch main`, `git merge --ff-only`, delete
   the local branch. The check `Windows build and test` takes about 7 min.
 - PR: one unit the user can test alone. Body from `.github/pull_request_template.md`. A small PR can skip CodeRabbit
