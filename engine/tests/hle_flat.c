@@ -169,7 +169,7 @@ static const char* const KNOWN[] = {
     "nvdrv.gmaps",
     "nvdrv.gruns",
     "nvdrv.alias.bound",
-    "nvdrv.alias.first",
+    "nvdrv.alias.aliased",
     "nvdrv.alias.cover",
     "nvdrv.alias.seen",
     "nvdrv.vafree",

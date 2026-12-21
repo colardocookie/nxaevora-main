@@ -337,6 +337,7 @@ void dma_snap_staged_free(DmaStaged* d);
 
 /* maxwell3d.c: the record of GPU-side writes. Each write stamps a new generation on the pages it covers, by GPU
    address and by the guest pages behind them */
+extern int g_perf_alias_skip;
 void gpu_mem_written(u64 gva, u64 size);
 extern u32 g_perf_const_fast; /* bitmask 0..5: bit 0 no-change elision, bit 2 plural tex runs */
 /* the same stamp (PSK_GPU) and effect as gpu_mem_written, naming the writer */
