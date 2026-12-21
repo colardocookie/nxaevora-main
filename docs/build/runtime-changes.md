@@ -245,3 +245,4 @@ were patch files before. They are now ordinary commits in the source, and the pa
 | arceus-shaders-4k | Share AO samples and skip work in fog and foliage passes. `SNX_ARCEUS_PERF_SHADERS_4K` defaults to 15. Set 0 to disable. See [the mask](../dev/engine/ambient-occlusion.md) and `perf_shaders_4k`. |
 | arceus-bls-fast-4k | Reuse calculations in both [lit programs](../dev/engine/better-lighting.md). `SNX_ARCEUS_BLS_FAST_4K` defaults to 1. Set 0 to disable. See `bls_fast_4k`. |
 | arceus-upscaler-fast | Cache motion format limits and batch [upscaler barriers](../dev/engine/ai-upscaling.md). `SNX_ARCEUS_PERF_UPSCALER_FAST` defaults to 1. Set 0 to disable. See `upscaler_fast`. |
+| arceus-const-fast | Skip redundant constant writes and combine adjacent texture binds. [NVN and Vulkan](../dev/engine/nvn-vulkan.md) describes `SNX_ARCEUS_PERF_CONST_FAST`, default 5. Set 0 to disable. Tests include `const_fast` and `render_enable`. |

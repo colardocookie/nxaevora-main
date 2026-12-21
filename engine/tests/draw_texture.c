@@ -29,6 +29,12 @@ int gmem_read(u64 gva, void* dst, u64 size) {
     return 0;
 }
 int gmem_write(u64 gva, const void* src, u64 size) { return (void)gva, (void)src, (void)size, 0; }
+void gmem_before_write(u64 gva, u64 size) { (void)gva, (void)size; }
+void gmem_write_raw(u64 gva, const void* src, u64 size) { (void)gva, (void)src, (void)size; }
+int gmem_write_raw_if_changed(u64 gva, const void* src, u64 size, int* changed) {
+    if (changed) *changed = 1;
+    return (void)gva, (void)src, (void)size, 0;
+}
 int gmem_write_by(u64 gva, const void* src, u64 size, GpuWriter who) {
     return (void)who, gmem_write(gva, src, size);
 }

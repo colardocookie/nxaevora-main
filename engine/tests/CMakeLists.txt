@@ -905,6 +905,13 @@ add_executable(snx-test-vulkan-landing vulkan_landing.c "${PROJECT_SOURCE_DIR}/s
 snx_test_target(snx-test-vulkan-landing 11)
 add_test(NAME vulkan_landing COMMAND snx-test-vulkan-landing)
 add_test(NAME vulkan_landing_timing COMMAND snx-test-vulkan-landing timing) # research 14:37: prints, always passes
+add_executable(snx-test-const-fast const_fast.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c")
+snx_test_target(snx-test-const-fast 11)
+if(NOT WIN32)
+    target_link_libraries(snx-test-const-fast PRIVATE m)
+endif()
+add_test(NAME const_fast COMMAND snx-test-const-fast)
+
 # Shader specialization masks, shared tile indexing and early exits.
 add_executable(snx-test-perf-shaders-4k perf_shaders_4k.c)
 snx_test_target(snx-test-perf-shaders-4k 11)

@@ -8,6 +8,7 @@
    buffers' data and bindings, the 2D engine's blit, a clear in memory before the renderer runs, and the record of
    GPU-side writes the renderer's caches check */
 #include "nx/gpu/maxwell/engines_int.h"
+#include "nx/gpu/maxwell/const_fast.h"
 #include "nx/gpu/maxwell/write_pages.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/xfb_order.h"
@@ -101,6 +102,7 @@ static void mem_written(u64 gva, u64 size, int kind, GpuWriter who) {
 }
 void gpu_mem_written_by(u64 gva, u64 size, GpuWriter who) { mem_written(gva, size, PSK_GPU, who); }
 void gpu_mem_written(u64 gva, u64 size) { gpu_mem_written_by(gva, size, GPU_WRITER_OTHER); }
+u32 g_perf_const_fast;
 int (*gpu_lock_mine)(void);
 void gpu_mem_written_shader(u64 gva, u64 size) { mem_written(gva, size, PSK_RESULT, GPU_WRITER_LANDING); }
 void gpu_mem_landed(u64 gva, u64 size) {
@@ -294,10 +296,16 @@ void r3d_const_upload(GpuChannel* ch, u32 v, int last) {
 }
 void r3d_const_flush(GpuChannel* ch) {
     if (!ch->cb_n) return;
+    const u64 addr = ch->cb_addr;
+    const u64 len = (u64)ch->cb_n * 4;
     snx_le32_array(ch->cb_words, ch->cb_n); /* guest memory's order: the words aren't read again */
     if (g_renderer->engine_write)
-        g_renderer->engine_write(ch->cb_addr, ch->cb_words, (u64)ch->cb_n * 4);
-    else
-        gmem_write_by(ch->cb_addr, ch->cb_words, (u64)ch->cb_n * 4, GPU_WRITER_INLINE);
+        g_renderer->engine_write(addr, ch->cb_words, len);
+    else if (gpu_const_fast_nochange(g_perf_const_fast)) {
+        int changed = 0;
+        gmem_write_raw_if_changed(addr, ch->cb_words, len, &changed);
+        if (changed) gpu_mem_written_by(addr, len, GPU_WRITER_INLINE);
+    } else
+        gmem_write_by(addr, ch->cb_words, len, GPU_WRITER_INLINE);
     ch->cb_n = 0;
 }

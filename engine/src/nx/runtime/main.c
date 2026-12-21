@@ -18,6 +18,7 @@
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
+#include "nx/gpu/maxwell/const_fast.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
 #include "nx/gpu/vk/hold_walk.h"
 #include "nx/gpu/vk/pend_gain.h"
@@ -953,6 +954,9 @@ int snx_main(int argc, char** argv) {
         if (barrier_bad) WARN("SNX_ARCEUS_PERF_BARRIER_COALESCE expects 0 through 7, keeping all barriers\n");
         const char* compute_submit = getenv("SNX_ARCEUS_PERF_COMPUTE_SUBMIT");
         g_perf_compute_submit = compute_submit && !strcmp(compute_submit, "1");
+        int const_fast_bad;
+        g_perf_const_fast = gpu_const_fast_parse(getenv("SNX_ARCEUS_PERF_CONST_FAST"), &const_fast_bad);
+        if (const_fast_bad) WARN("SNX_ARCEUS_PERF_CONST_FAST expects 0 through 5, using 0\n");
         const char* cpu_fast = getenv("SNX_ARCEUS_PERF_CPU_FAST");
         g_perf_cpu_fast = vk_perf_cpu_fast_parse(cpu_fast);
         if (!g_perf_cpu_fast && cpu_fast && *cpu_fast && strcmp(cpu_fast, "0"))

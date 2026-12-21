@@ -10,6 +10,7 @@
 #include "nx/runtime/clock.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
+#include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -34,7 +35,7 @@ static const Renderer counting = {.name = "counting", .clear = count_clear, .dra
 const Renderer* g_renderer = &counting;
 
 #define VA 0x100000ull
-static u8 vram[64];
+static u8 vram[4096 + 64];
 int gmem_read(u64 gva, void* dst, u64 size) {
     if (gva < VA || gva - VA + size > sizeof vram) {
         memset(dst, 0, size);
@@ -43,9 +44,26 @@ int gmem_read(u64 gva, void* dst, u64 size) {
     memcpy(dst, vram + (gva - VA), size);
     return 0;
 }
+static unsigned before_writes;
+void gmem_before_write(u64 gva, u64 size) { (void)gva, (void)size, before_writes++; }
+void gmem_write_raw(u64 gva, const void* src, u64 size) {
+    if (gva >= VA && gva - VA + size <= sizeof vram) memcpy(vram + (gva - VA), src, size);
+}
 int gmem_write(u64 gva, const void* src, u64 size) {
     if (gva < VA || gva - VA + size > sizeof vram) return -1;
-    memcpy(vram + (gva - VA), src, size);
+    gmem_before_write(gva, size);
+    gmem_write_raw(gva, src, size);
+    gpu_mem_written(gva, size);
+    return 0;
+}
+int gmem_write_raw_if_changed(u64 gva, const void* src, u64 size, int* changed) {
+    gmem_before_write(gva, size);
+    *changed = 0;
+    if (gva < VA || gva - VA + size > sizeof vram) return -1;
+    if (memcmp(vram + (gva - VA), src, size)) {
+        gmem_write_raw(gva, src, size);
+        *changed = 1;
+    }
     return 0;
 }
 int gmem_write_by(u64 gva, const void* src, u64 size, GpuWriter who) {
@@ -74,7 +92,10 @@ u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
     return n < max ? n : max;
 }
 /* nvdrv.c's index of mappings by guest address, for the translation above */
-void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) { fn(ctx, cpu, size); }
+void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
+    fn(ctx, cpu, size);
+    if (cpu >= VA && cpu < VA + sizeof vram) fn(ctx, cpu + 0x4000, size);
+}
 u32 gpu_color_bpp(u32 format) {
     (void)format;
     return 4;
@@ -148,6 +169,37 @@ static void expect(int want, const char* what) {
     }
 }
 
+static void constant_word(u32 off, u32 value) {
+    ch.cb_addr = VA + off;
+    ch.cb_words[0] = value;
+    ch.cb_n = 1;
+    r3d_const_flush(&ch);
+    assert(!ch.cb_n && gmem_r32(VA + off) == value);
+}
+
+static void check_constants(void) {
+    for (u32 mode = 0; mode <= 5; mode++) {
+        g_perf_const_fast = mode;
+        memset(vram, 0, sizeof vram);
+        before_writes = 0;
+        u64 start = gpu_mem_generation();
+        constant_word(0, 3);
+        constant_word(8, 7);
+        assert(gpu_mem_generation() == start + 2);
+        r3d_pending_flush(); /* make writes visible even if there is no held draw */
+        assert(gpu_mem_generation() == start + 2);
+        assert(gpu_mem_dirty_since(start, VA, 4));
+        assert(gpu_mem_dirty_since(start, VA + 0x4000, 4));
+        assert(!gpu_mem_dirty_since(start, VA + 0x2000, 4));
+        start = gpu_mem_generation();
+        constant_word(0, 3);
+        assert(gpu_mem_generation() == start + !(mode & 1));
+        assert(before_writes == 3);
+    }
+    g_perf_const_fast = 0;
+    memset(vram, 0, sizeof vram);
+}
+
 /* Each dynamic group survives the actual method dispatch, including the window origin action.
    Rewriting the same word does not mark the group a second time. */
 static void dynamic_groups(void) {
@@ -201,6 +253,7 @@ static void target_groups(void) {
 int main(void) {
     dynamic_groups();
     target_groups();
+    check_constants();
     expect(1, "a fresh channel draws");
     render_enable(0, 0);
     expect(0, "FALSE skips");
