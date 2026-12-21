@@ -33,6 +33,7 @@
 #define SNX_VK_H
 #include "common/cpu/aarch64/cpu.h"
 #include "common/utilities/endian.h"
+#include "nx/gpu/vk/perf_cpu_fast.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/dyn_ubo.h"
 #include "nx/gpu/vk/aa_label.h"
@@ -881,6 +882,24 @@ void vk_buf_stats(u32* count, u64* bytes);
 int vk_buf_pending(u64 gva, u64 len); /* a pending graphics result overlaps the range */
 int vk_buf_owned(u64 gva, u64 len);   /* GPU-owned bytes are on the range's pages: guest memory is stale there */
 u64 vk_buf_adds(void);                /* graphics results committed so far: as vk_compute_adds */
+int vk_buf_pending_pages_hit(u64 gva, u64 len); /* ordinary and held results for cache validation */
+u64 vk_buf_gain_gen(void); /* newly covered pages of ordinary and held graphics results */
+/* Only an entirely clear page range can ignore additions on already occupied pages. A disjoint byte
+   range on a shared page still needs the full additions counter. Compute additions are checked separately. */
+typedef struct {
+    u64 adds, gain_gen;
+    u8 disjoint;
+} VkBufPending;
+static inline int vk_buf_pending_valid(const VkBufPending* p) {
+    return (g_perf_pend_gain & 1) && p->disjoint ? p->gain_gen == vk_buf_gain_gen() : p->adds == vk_buf_adds();
+}
+static inline void vk_buf_pending_stamp(VkBufPending* p, u64 gva, u64 len) {
+    p->adds = vk_buf_adds();
+    if (g_perf_pend_gain & 1) {
+        p->gain_gen = vk_buf_gain_gen();
+        p->disjoint = !vk_buf_pending_pages_hit(gva, len);
+    }
+}
 int vk_buf_pending_any(void);         /* any graphics result is pending */
 int vk_buf_pending_landing(void);     /* a pending graphics result is not held */
 int vk_buf_pending_unsubmitted(void); /* one is in the commands recorded since the last submit */

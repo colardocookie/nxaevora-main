@@ -104,7 +104,7 @@ static void record(int fresh) {
     if (fresh) memset(&g_dyn, 0, sizeof g_dyn);
 """
 body += section("    if (fresh || g_dyn.pipe != pipe) {", "    if (g_vk.has_feedback_dynamic)")
-body += section("    if (k->nbind) {\n        const VkDeviceSize* stride", "    VkViewport vp = vk_render_viewport(r);")
+body += section("    if (k->nbind) {\n        const VkDeviceSize* stride", "    const int dyn_fast =")
 body += section("    if (!(g_perf_draw_fast & 1) || draw_push", "    vk_query_draw(")
 body += section("        if (!(g_perf_draw_fast & 1) || draw_indices", "        /* quads made")
 diff_a = section('        if (g_dyn.pipe != bls_game_pipe) {',

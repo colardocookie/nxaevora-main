@@ -908,6 +908,25 @@ add_test(NAME vulkan_landing_timing COMMAND snx-test-vulkan-landing timing) # re
 add_executable(snx-test-land-sections land_sections.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/land_sections.c")
 snx_test_target(snx-test-land-sections 11)
 add_test(NAME land_sections COMMAND snx-test-land-sections)
+add_executable(snx-test-perf-cpu-fast perf_cpu_fast.c)
+snx_test_target(snx-test-perf-cpu-fast 11)
+add_test(NAME perf_cpu_fast COMMAND snx-test-perf-cpu-fast)
+add_executable(snx-test-out-pool out_pool.c)
+snx_test_target(snx-test-out-pool 11)
+add_test(NAME out_pool COMMAND snx-test-out-pool)
+add_executable(snx-test-nvn-unref nvn/nvn_unref.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmdlist.c")
+snx_test_target(snx-test-nvn-unref 11)
+add_test(NAME nvn_unref COMMAND snx-test-nvn-unref)
+add_executable(snx-test-hold-walk hold_walk.c)
+snx_test_target(snx-test-hold-walk 11)
+add_test(NAME hold_walk COMMAND snx-test-hold-walk)
+if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME perf_cpu_draw COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/perf_cpu_draw.py"
+             "${CMAKE_C_COMPILER}")
+    add_test(NAME pend_gain COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/pend_gain.py"
+             "${CMAKE_C_COMPILER}")
+endif()
+
 
 if(Python3_Interpreter_FOUND) # buffer.c's in-place reads (SNX_ARCEUS_PERF_INPLACE), its own code copied out and run
     add_test(NAME vulkan_inplace COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_inplace.py"

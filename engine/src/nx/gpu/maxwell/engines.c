@@ -416,8 +416,8 @@ static void macro_call(GpuChannel* ch, u32 m, u32 v, int last) {
    shadowed), and in the low bits the register groups (R3D_*, gpu.h) the method's register is in. Every other method,
    most of a stream, is a plain register: maxwell3d_method stores it without the switch, a call per method word that
    was the GPU thread's biggest single cost. The groups are the bits themselves, not an index into a table of masks,
-   as this runs for nearly every method word: eight groups and the action bit need a 16-bit entry */
-enum { G_ACTS = 0x100 };
+   as this runs for nearly every method word: the groups use bits 0 to 10 and the action bit; the entry is u16 */
+enum { G_ACTS = 0x8000u };
 _Static_assert(R3D_TARGETS < G_ACTS, "the 3D register groups fit below G_ACTS");
 /* a vertex stream's stride and enable word and its frequency (divisor), around its address */
 #define M3D_STREAM(i)                                                                     \
@@ -431,6 +431,12 @@ _Static_assert(R3D_TARGETS < G_ACTS, "the 3D register groups fit below G_ACTS");
     [M3D_RT_BASE(i) + MAXWELL3D_RT_FORMAT] = R3D_RTFORMAT | R3D_TARGETS,                  \
     [M3D_RT_BASE(i) + 5 ... M3D_RT_BASE(i) + 15] = R3D_TARGETS
 static const u16 g_m3d_group[MAXWELL3D_MACRO_REGISTERS_START] = {
+    [0x280 ... 0x2FF] = R3D_VPSC, [0x300 ... 0x33F] = R3D_VPSC, [0x35F] = R3D_VPSC,
+    [0x380 ... 0x3BF] = R3D_VPSC, [0x3FE] = R3D_VPSC, [0x597] = R3D_VPSC,
+    [0x649] = R3D_VPSC, [0x64B] = R3D_VPSC,
+    [0x370 ... 0x372] = R3D_RAST, [0x4C7 ... 0x4CA] = R3D_RAST, [0x4EC ... 0x4ED] = R3D_RAST,
+    [0x55B] = R3D_RAST, [0x55C] = R3D_RAST, [0x56F] = R3D_RAST, [0x61F] = R3D_RAST,
+    [0x3D5 ... 0x3D7] = R3D_STENCIL, [0x4E0 ... 0x4E7] = R3D_STENCIL, [0x565 ... 0x569] = R3D_STENCIL,
     [MAXWELL3D_INVALIDATE_SHADER_CACHE] = G_ACTS, [MAXWELL3D_INVALIDATE_SHADER_CACHE_NO_WFI] = G_ACTS,
     [MAXWELL3D_WAIT_FOR_IDLE] = G_ACTS, [MAXWELL3D_LOAD_MME_INSTRUCTION_PTR] = G_ACTS,
     [MAXWELL3D_LOAD_MME_INSTRUCTION] = G_ACTS, [MAXWELL3D_LOAD_MME_START_ADDRESS_PTR] = G_ACTS,
@@ -442,7 +448,7 @@ static const u16 g_m3d_group[MAXWELL3D_MACRO_REGISTERS_START] = {
     [MAXWELL3D_FRAGMENT_BARRIER] = G_ACTS, [MAXWELL3D_INVALIDATE_TEXTURE_DATA_CACHE] = G_ACTS,
     [MAXWELL3D_TILED_CACHE_BARRIER] = G_ACTS, [MAXWELL3D_DRAW_TEXTURE_SRC_Y0] = G_ACTS,
     [MAXWELL3D_VERTEX_ARRAY_INSTANCE_FIRST] = G_ACTS, [MAXWELL3D_VERTEX_ARRAY_INSTANCE_SUBSEQUENT] = G_ACTS,
-    [MAXWELL3D_INLINE_INDEX_4X8_INDEX0] = G_ACTS, [MAXWELL3D_WINDOW_ORIGIN] = G_ACTS,
+    [MAXWELL3D_INLINE_INDEX_4X8_INDEX0] = G_ACTS, [MAXWELL3D_WINDOW_ORIGIN] = G_ACTS | R3D_VPSC,
     [MAXWELL3D_INVALIDATE_SAMPLER_CACHE_NO_WFI] = G_ACTS, [MAXWELL3D_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI] = G_ACTS,
     [MAXWELL3D_ZPASS_PIXEL_COUNT_ENABLE] = G_ACTS, [MAXWELL3D_CLEAR_REPORT_VALUE] = G_ACTS,
     [MAXWELL3D_RENDER_ENABLE_MODE] = G_ACTS, [MAXWELL3D_DRAW_INLINE_INDEX] = G_ACTS,

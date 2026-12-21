@@ -83,7 +83,10 @@ enum {
                                0x373, tessellation parameters 0xC8, user clip enable 0x544, the geometry passthrough
                                mask 0x490-0x497, the provoking vertex 0x5A1, the clip mode 0x64F */
     R3D_XFB = 1u << 6,      /* transform feedback: enable 0x1D1, buffer controls 0x1C0-0x1CF, layouts 0xA00-0xA7F */
-    R3D_TARGETS = 1u << 7   /* color and depth target addresses, dimensions and layouts */
+    R3D_VPSC = 1u << 7,    /* viewport transforms, scissors, clip, window origin and point centers */
+    R3D_RAST = 1u << 8,    /* line width, polygon offset and blend constants */
+    R3D_STENCIL = 1u << 9, /* stencil enable, face operations, references and masks */
+    R3D_TARGETS = 1u << 10   /* color and depth target addresses, dimensions and layouts */
 };
 
 /* A GPU channel: an nvhost-gpu fd's state, named by its syncpoint id. It is made at the channel's first submission
@@ -401,6 +404,9 @@ extern void (*g_gpu_before_write)(u64 gva, u64 size);
 extern int g_vk_wsi_lock;
 /* SNX_ARCEUS_VK_VALIDATION=2: the validation layer's synchronization checks too (gpu/vk/device.c), read once */
 extern int g_vk_sync_validation;
+extern int g_perf_cpu_fast; /* bit 0 reuses staged bytes, bit 1 skips clean dynamic state */
+extern u32 g_perf_hold_walk; /* bitmask 0..7: inline HeldSet, disjoint side skip, shared rmap/held-only walk */
+extern int g_perf_pend_gain; /* bit 0 checks newly pending pages, bit 1 copies texture headers by word */
 extern int g_perf_draw_fast;
 extern int g_perf_own_defer;
 extern int g_perf_src_fast;

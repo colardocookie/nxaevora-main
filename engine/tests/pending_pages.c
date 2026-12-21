@@ -84,6 +84,14 @@ int main(void) {
     check(!pend_hit(t, 0x100000, 0x10000) && pend_empty(t), "an empty table covers nothing");
 
     pend_add(t, 0x104000, 0x2000, 1);
+    check(t->gain_gen == 1, "two new pages in a single run advance once");
+    pend_add(t, 0x400020, 4, 1);
+    check(t->gain_gen == 1 && t->adds == 2, "a second result on a pending page only advances adds");
+    pend_add(t, 0x400020, 4, -1);
+    pend_add(t, 0x104000, 0x2000, -1);
+    check(t->gain_gen == 1 && pend_empty(t), "removal keeps the last gain generation");
+    pend_add(t, 0x104000, 0x2000, 1);
+    check(t->gain_gen == 2, "a page that emptied can become pending again");
     check(pend_hit(t, 0x105FFF, 1), "the last byte of a result's range");
     check(!pend_hit(t, 0x106000, 0x1000) && !pend_hit(t, 0x100000, 0x4000), "the pages beside it");
     check(pend_hit(t, 0x401000, 4), "a GPU range that aliases its guest pages");
@@ -94,6 +102,13 @@ int main(void) {
     check(pend_hit(t, 0x104000, 1) && !pend_hit(t, 0x105000, 1), "removing one result leaves another's page");
     pend_add(t, 0x400000, 0x1000, -1);
     check(pend_empty(t) && !pend_hit(t, 0x100000, 0x10000), "every result removed leaves nothing");
+
+    pend_add(t, 0x105000, 0x1000, 1);
+    u64 mixed = t->gain_gen;
+    pend_add(t, 0x104000, 0x2000, 1);
+    check(t->gain_gen == mixed + 1, "a new first page counts even when the last page was occupied");
+    pend_add(t, 0x104000, 0x2000, -1);
+    pend_add(t, 0x105000, 0x1000, -1);
 
     /* a hole in the GPU range: the unmapped page covers nothing, the pages after it do */
     unmap(0x108000, 0x1000);
@@ -112,7 +127,12 @@ int main(void) {
 
     /* past the table's 2^40 bytes of guest pages: read as everywhere until removed */
     map(0x200000, 0x20000000000ull, 0x1000);
+    u64 before = t->gain_gen;
     pend_add(t, 0x200000, 0x1000, 1);
+    check(t->gain_gen == before + 1, "overflow advances gain generation");
+    pend_add(t, 0x200000, 0x1000, 1);
+    check(t->gain_gen == before + 2, "each overflow addition is conservative");
+    pend_add(t, 0x200000, 0x1000, -1);
     check(pend_hit(t, 0x600000, 0x1000), "a page past 2^40 covers every page");
     pend_add(t, 0x200000, 0x1000, -1);
     check(pend_empty(t) && !pend_hit(t, 0x600000, 0x1000), "until it is removed");
@@ -128,7 +148,17 @@ int main(void) {
     {
         PendPages *u = &tables[1], *a = &tables[2];
         a->also = u;
+        pend_add(u, 0x104000, 4, 1);
+        pend_add(a, 0x400040, 4, 1);
+        check(a->gain_gen == 1 && u->gain_gen == 1 && u->adds == 2, "the aggregate already covered this page");
+        map(0x800000, 0x80004000ull, 0x1000);
+        check(a->gain_gen == 2 && u->gain_gen == 2, "remap invalidates both tables independently");
+        unmap(0x800000, 0x1000);
+        check(a->gain_gen == 2 && u->gain_gen == 2, "removing an alias adds no pending pages");
+        pend_add(a, 0x400040, 4, -1);
+        pend_add(u, 0x104000, 4, -1);
         pend_add(a, 0x104000, 0x1000, 1);
+        check(u->gain_gen == 3 && u->total == 1, "a first child result also advances the empty aggregate");
         pend_add(u, 0x109000, 0x1000, 1);
         check(pend_hit(u, 0x104000, 1) && pend_hit(u, 0x109000, 1) && !pend_hit(a, 0x109000, 1),
               "a table's pages in the one it is counted in too");
@@ -141,11 +171,15 @@ int main(void) {
     /* a mapping made while a result is pending shows it too, and loses it when the result is removed; the result's
        own pages stay until then, as the renderer lands a result before a change over its pages */
     pend_add(t, 0x104000, 0x2000, 1);
+    before = t->gain_gen;
     map(0x800000, 0x80005000ull, 0x3000); /* its second page, and two beside it */
+    check(t->gain_gen == before + 1, "remapping a covered page advances the generation");
     check(pend_hit(t, 0x800000, 1) && !pend_hit(t, 0x801000, 0x2000), "a new mapping of a pending page");
     unmap(0x400000, 0x2000);
     check(!pend_hit(t, 0x400000, 0x2000) && pend_hit(t, 0x105000, 1), "an alias unmapped");
+    before = t->gain_gen;
     map(0x400000, 0x80004000ull, 0x2000);
+    check(t->gain_gen == before + 1, "several remapped pieces advance the table once");
     check(pend_hit(t, 0x400000, 1) && pend_hit(t, 0x401000, 1), "and mapped again");
     pend_add(t, 0x104000, 0x2000, -1);
     check(pend_empty(t) && !pend_hit(t, 0x800000, 0x3000) && !pend_hit(t, 0x400000, 0x2000), "every alias empty");

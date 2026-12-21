@@ -55,6 +55,8 @@ static int create(const VkBufferCreateInfo* info, VkBuffer* buf, VmaAllocation* 
 #define vk_defer_buffer(b,m) do { assert((b) == (m) && (b) != 3); ++deferred; } while (0)
 #define vk_defer_bytes(n) (bytes += (n))
 #define vk_buf_mapping_changed() ((void)0)
+#define out_pool_drain(p) ((void)(p))
+static int g_out_pool;
 #define vb_free(i) (g_vb[i].len = 0)
 #define own_uses(i) NULL
 #define vk_perf_own_drop(n) ((void)(n))

@@ -10,7 +10,7 @@
 
 static uint32_t padded(uint32_t bytes) { return (bytes + NVN_OP_ALIGN - 1) & ~(NVN_OP_ALIGN - 1); }
 
-int g_nvn_oplist_marks;
+int g_nvn_oplist_marks, g_perf_nvn_unref;
 /* the op stored at pos is marked. One that cannot be (no memory, or past 32 bits) loses the list's marks, never
    the op */
 static void mark(NvnOpList* list, size_t pos) {
@@ -47,8 +47,12 @@ int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint
     memcpy(list->data + list->used, &header, sizeof header);
     if (bytes) memcpy(list->data + list->used + sizeof header, payload, bytes); /* NULL with 0 bytes */
     memset(list->data + list->used + sizeof header + bytes, 0, body - bytes);
-    if (g_nvn_oplist_marks && (code == NVN_OP_FENCE_SYNC || code == NVN_OP_WAIT_SYNC || code == NVN_OP_CALL))
-        mark(list, list->used);
+    if (code == NVN_OP_FENCE_SYNC || code == NVN_OP_WAIT_SYNC || code == NVN_OP_CALL) {
+        if (g_nvn_oplist_marks)
+            mark(list, list->used);
+        else
+            list->marks_lost = 1;
+    }
     list->used = need;
     list->ops++;
     return 1;
@@ -164,19 +168,34 @@ static int free_slot_remember(NvnListStore* s, uint32_t index) {
 
 /* one reference of the handle goes; the CALL targets of a freed list go on the stack, so a deep chain does not recurse */
 void nvn_list_unref(NvnListStore* s, uint64_t handle) {
-    uint64_t* stack = NULL;
-    size_t depth = 0, cap = 0;
+    const int fast = g_perf_nvn_unref != 0;
+    uint64_t inline_stack[32];
+    uint64_t* stack = fast ? inline_stack : NULL;
+    size_t depth = 0, cap = fast ? 32u : 0u;
     for (;;) {
         NvnListSlot* slot = slot_of(s, handle);
         if (slot && --slot->refs == 0) {
             size_t pos = 0;
             NvnOpHeader header;
             const void* payload;
-            while (nvn_oplist_next(&slot->list, &pos, &header, &payload)) {
-                if (header.code != NVN_OP_CALL) continue;
+            const int marked = fast && nvn_oplist_marked(&slot->list);
+            /* every op, or with its marks only the marked ones (each CALL among them, in list order) */
+            for (uint32_t m = 0;;) {
+                if (marked) {
+                    if (m == slot->list.nmarks) break;
+                    pos = slot->list.marks[m++];
+                }
+                if (!nvn_oplist_next(&slot->list, &pos, &header, &payload)) break;
+                if (header.code != NVN_OP_CALL || header.bytes < sizeof(uint64_t)) continue;
                 if (depth == cap) {
                     size_t grown = cap ? cap * 2 : 16;
-                    uint64_t* fresh = realloc(stack, grown * sizeof *fresh);
+                    uint64_t* fresh;
+                    if (stack == inline_stack) {
+                        fresh = malloc(grown * sizeof *fresh);
+                        if (fresh) memcpy(fresh, inline_stack, depth * sizeof *fresh);
+                    } else {
+                        fresh = realloc(stack, grown * sizeof *fresh);
+                    }
                     if (!fresh) {
                         s->leaked++;
                         continue;
@@ -195,7 +214,7 @@ void nvn_list_unref(NvnListStore* s, uint64_t handle) {
         if (!depth) break;
         handle = stack[--depth];
     }
-    free(stack);
+    if (stack != inline_stack) free(stack);
 }
 
 uint32_t nvn_list_live(const NvnListStore* s) {

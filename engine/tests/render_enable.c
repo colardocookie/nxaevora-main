@@ -148,6 +148,33 @@ static void expect(int want, const char* what) {
     }
 }
 
+/* Each dynamic group survives the actual method dispatch, including the window origin action.
+   Rewriting the same word does not mark the group a second time. */
+static void dynamic_groups(void) {
+    static const struct { u32 first, last, group; } ranges[] = {
+        {0x280, 0x33F, R3D_VPSC}, {0x35F, 0x35F, R3D_VPSC}, {0x380, 0x3BF, R3D_VPSC},
+        {0x3FE, 0x3FE, R3D_VPSC}, {0x4EB, 0x4EB, R3D_VPSC}, {0x597, 0x597, R3D_VPSC},
+        {0x649, 0x649, R3D_VPSC}, {0x64B, 0x64B, R3D_VPSC},
+        {0x370, 0x372, R3D_RAST}, {0x4C7, 0x4CA, R3D_RAST}, {0x4EC, 0x4ED, R3D_RAST},
+        {0x55B, 0x55C, R3D_RAST}, {0x56F, 0x56F, R3D_RAST}, {0x61F, 0x61F, R3D_RAST},
+        {0x3D5, 0x3D7, R3D_STENCIL}, {0x4E0, 0x4E7, R3D_STENCIL}, {0x565, 0x569, R3D_STENCIL},
+    };
+    for (unsigned i = 0; i < sizeof ranges / sizeof *ranges; i++) {
+        for (u32 m = ranges[i].first; m <= ranges[i].last; m++) {
+            ch.r3d_dirty = 0;
+            maxwell3d_method(&ch, m, 1, 1);
+            if (ch.r3d_dirty != ranges[i].group || ch.r3d[m] != 1) {
+                fprintf(stderr, "method %x set dirty mask %x, expected %x\n", m, ch.r3d_dirty, ranges[i].group);
+                failures++;
+            }
+            ch.r3d_dirty = 0;
+            maxwell3d_method(&ch, m, 1, 1);
+            if (ch.r3d_dirty) failures++;
+        }
+    }
+    memset(&ch, 0, sizeof ch);
+}
+
 static void target_groups(void) {
     static const struct { u32 first, last, group; } ranges[] = {
         {0x200, 0x27F, R3D_TARGETS}, {0x487, 0x487, R3D_TARGETS | R3D_RTFORMAT},
@@ -172,6 +199,7 @@ static void target_groups(void) {
 }
 
 int main(void) {
+    dynamic_groups();
     target_groups();
     expect(1, "a fresh channel draws");
     render_enable(0, 0);
