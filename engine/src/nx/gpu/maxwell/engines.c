@@ -10,7 +10,6 @@
    semaphores and counters shared with the compute engine (Eden's ProcessQueryGet), macro calls, barriers. What a
    draw or clear does with the state is maxwell3d.c's and the renderer's. Register names are maxwell_3d_regs.h's:
    method indices (byte offset / 4) */
-#include "nx/gpu/maxwell/const_fast.h"
 #include "nx/gpu/maxwell/engines_int.h"
 #include "nx/gpu/maxwell/maxwell_3d_regs.h"
 
@@ -244,7 +243,6 @@ static void render_enable_update(GpuChannel* ch) {
 /* ------------------------------------------------------------ draws */
 /* the held draw, drawn (Eden's DrawDeferred) */
 void r3d_pending_flush(void) {
-    if (gpu_const_fast_batch(g_perf_const_fast)) gpu_mem_write_batch_flush();
     DeferredDraw* p = &g_engines.deferred;
     GpuChannel* ch = p->ch;
     if (!ch) return;

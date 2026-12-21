@@ -337,11 +337,8 @@ void dma_snap_staged_free(DmaStaged* d);
 
 /* maxwell3d.c: the record of GPU-side writes. Each write stamps a new generation on the pages it covers, by GPU
    address and by the guest pages behind them */
-void gpu_mem_write_batch_begin(void);
-void gpu_mem_write_batch_flush(void);
-void gpu_mem_write_batch_end(void);
-extern u32 g_perf_const_fast; /* bitmask 0..7: no-change elision, write-stamp batch, plural tex runs */
 void gpu_mem_written(u64 gva, u64 size);
+extern u32 g_perf_const_fast; /* bitmask 0..5: bit 0 no-change elision, bit 2 plural tex runs */
 /* the same stamp (PSK_GPU) and effect as gpu_mem_written, naming the writer */
 void gpu_mem_written_by(u64 gva, u64 size, GpuWriter who);
 extern int (*gpu_lock_mine)(void); /* the renderer's: whether this thread holds its lock (PERF-34's probe) */

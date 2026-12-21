@@ -5646,10 +5646,7 @@ static int replay_host_draw_sent(void* ctx, const NvnOpDraw* op) {
     }
     if (g_perf_probes) g_replay_part = 1;
     nvn_word_sink = sink;
-    const int batch = gpu_const_fast_batch(g_perf_const_fast);
-    if (batch) gpu_mem_write_batch_begin();
     replay_bind_send_all(host);
-    if (batch) gpu_mem_write_batch_end();
     nvn_word_sink = NULL;
     if (g_perf_probes) g_replay_part = 2; /* the draw's own words, sent below or refused */
     uint32_t words[NVN_DRAW_WORDS_MAX];

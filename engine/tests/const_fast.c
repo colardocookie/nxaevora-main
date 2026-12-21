@@ -14,61 +14,24 @@ typedef uint8_t u8;
 
 static void test_parse_and_bits(void) {
     int bad = -1;
-    assert(gpu_const_fast_parse(NULL, &bad) == 7u && bad == 0);
+    assert(gpu_const_fast_parse(NULL, &bad) == 5u && bad == 0);
     assert(gpu_const_fast_parse("", &bad) == 0u && bad == 0);
-    for (int i = 0; i <= 7; i++) {
+    for (int i = 0; i <= 5; i++) {
         char buf[2] = {(char)('0' + i), '\0'};
         assert(gpu_const_fast_parse(buf, &bad) == (u32)i && bad == 0);
     }
-    const char* invalids[] = {"8", "9", "-1", "00", "01", "1x", " 1", "0x7", "on"};
+    const char* invalids[] = {"6", "7", "8", "9", "-1", "00", "01", "1x", " 1", "0x7", "on"};
     for (size_t i = 0; i < sizeof invalids / sizeof invalids[0]; i++) {
         assert(gpu_const_fast_parse(invalids[i], &bad) == 0u && bad == 1);
     }
-    assert(gpu_const_fast_parse("7", NULL) == 7u);
-    assert(gpu_const_fast_parse("9", NULL) == 0u);
+    assert(gpu_const_fast_parse("5", NULL) == 5u);
+    assert(gpu_const_fast_parse("6", NULL) == 0u);
 
-    assert(!gpu_const_fast_nochange(0u) && !gpu_const_fast_batch(0u) && !gpu_const_fast_tex_runs(0u));
-    assert(gpu_const_fast_nochange(1u) && !gpu_const_fast_batch(1u) && !gpu_const_fast_tex_runs(1u));
-    assert(!gpu_const_fast_nochange(2u) && gpu_const_fast_batch(2u) && !gpu_const_fast_tex_runs(2u));
-    assert(!gpu_const_fast_nochange(4u) && !gpu_const_fast_batch(4u) && gpu_const_fast_tex_runs(4u));
-    assert(gpu_const_fast_nochange(7u) && gpu_const_fast_batch(7u) && gpu_const_fast_tex_runs(7u));
-}
-
-static void test_batch_merge(void) {
-    /* Adjacent writes on the same 4 KiB page merge. */
-    u64 a = 0x100100ull, sz = 8ull;
-    assert(gpu_const_batch_try_merge(&a, &sz, 0x100108ull, 8ull) == 1);
-    assert(a == 0x100100ull && sz == 16ull);
-
-    /* Non-adjacent writes on the same page merge to [min(lo), max(hi)). */
-    assert(gpu_const_batch_try_merge(&a, &sz, 0x100040ull, 4ull) == 1);
-    assert(a == 0x100040ull && sz == 0xD0ull);
-
-    /* Write touching the last byte of the same page still merges. */
-    assert(gpu_const_batch_try_merge(&a, &sz, 0x100FFCull, 4ull) == 1);
-    assert(a == 0x100040ull && sz == 0xFC0ull);
-
-    /* Different page rejects merge and leaves prev unchanged. */
-    assert(gpu_const_batch_try_merge(&a, &sz, 0x101000ull, 4ull) == 0);
-    assert(a == 0x100040ull && sz == 0xFC0ull);
-
-    /* Cross-page new write rejects merge. */
-    a = 0x200FF0ull, sz = 8ull;
-    assert(gpu_const_batch_try_merge(&a, &sz, 0x200FFCull, 8ull) == 0);
-    assert(a == 0x200FF0ull && sz == 8ull);
-
-    /* Cross-page existing write rejects merge. */
-    a = 0x200FF8ull, sz = 16ull;
-    assert(gpu_const_batch_try_merge(&a, &sz, 0x200F00ull, 4ull) == 0);
-    assert(a == 0x200FF8ull && sz == 16ull);
-
-    /* Zero-size and u64-overflow guards fail closed. */
-    a = 0x300000ull, sz = 8ull;
-    assert(gpu_const_batch_try_merge(&a, &sz, 0x300008ull, 0ull) == 0);
-    sz = 0ull;
-    assert(gpu_const_batch_try_merge(&a, &sz, 0x300008ull, 8ull) == 0);
-    a = ~0ull - 4ull, sz = 8ull;
-    assert(gpu_const_batch_try_merge(&a, &sz, ~0ull - 4ull, 4ull) == 0);
+    assert(!gpu_const_fast_nochange(0u) && !gpu_const_fast_tex_runs(0u));
+    assert(gpu_const_fast_nochange(1u) && !gpu_const_fast_tex_runs(1u));
+    assert(!gpu_const_fast_nochange(2u) && !gpu_const_fast_tex_runs(2u));
+    assert(!gpu_const_fast_nochange(4u) && gpu_const_fast_tex_runs(4u));
+    assert(gpu_const_fast_nochange(5u) && gpu_const_fast_tex_runs(5u));
 }
 
 static void test_tex_run_packet(void) {
@@ -96,7 +59,6 @@ static void test_tex_run_packet(void) {
 
 int main(void) {
     test_parse_and_bits();
-    test_batch_merge();
     test_tex_run_packet();
     puts("const_fast: ok");
     return 0;
