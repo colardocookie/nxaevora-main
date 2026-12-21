@@ -9,8 +9,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/own_defer.h"
+#include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/landing.h"
+#include "nx/gpu/vk/own_arena.h"
 #include "nx/gpu/renderer.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/memory/mem.h"
@@ -27,6 +30,8 @@
 #include "nx/runtime/platform/tracy.h"
 
 u32 g_perf_hold_walk;
+int g_perf_own_defer;
+int g_perf_src_fast;
 
 /* PERF-DRAW (issue #246): vk_buf_get_input's cache probe and its own miss, the GPU thread's */
 static int g_perf_input;
@@ -38,7 +43,13 @@ typedef struct {
     u64 gw;    /* GPU-side write generation at the last check */
     u64 cs_adds;
     VkBufPending gfx; /* graphics and compute clocks at the last pending check */
-    u64 frame;       /* the submit that last validated the staged bytes */
+    union {
+        u64 frame; /* !own: the submit that last validated the staged bytes */
+        struct {
+            u32 arena_cap;
+            u8 own_arena; /* own: the buffer is shared and off selects this entry's slot */
+        };
+    };
     u64 stage_frame; /* the frame whose staging ring holds buf/off */
     u32 stage_map_gen; /* a remap can change the backing without a write to the new pages */
     u32 wseen; /* write-tracking clock when it last matched memory */
@@ -2691,6 +2702,14 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
             for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m)) {
                 if (out_meets(o, gva, len, &q, &rmap, local)) nb = o; /* conservative by page without a map */
             }
+            /* Every ordinary and held candidate must have missed the byte test. */
+            if (vk_src_fast_empty_miss(g_perf_src_fast, nb != NULL)) {
+                if (rmap && rmap != local) free(rmap);
+                src_walked(&walk_t0, walked);
+                src_merge_end(&m);
+                held_set_free(&hs);
+                return 0;
+            }
             if (nb && gva >= nb->addr && gva + len <= nb->addr + nb->size) newest = nb;
         }
         /* The newest result over the range was composed over the older ones when it was made (gfx_overlay, through any
@@ -3201,6 +3220,11 @@ int vk_written_since(const u8* host, u64 len, u32 since) {
     return 0;
 }
 u32 vk_ww_now(void) { return g_wclock; }
+/* A reported write can be waiting for vk_written_since to advance the clock. */
+int vk_ww_current(void) {
+    return g_ww > 0 && g_wclock != UINT32_MAX && !__atomic_load_n(&g_wscan_failed, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&g_wchg_n, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_wres_n, __ATOMIC_ACQUIRE);
+}
 /* fn(user, at, n) for each run of [host, host + len) on pages written after since, at the range's byte offset at: for
    a range vk_written_since(host, len, since) has just found written, so its pages are marked */
 static int page_written(u64 pg, u32 since) {
@@ -3841,6 +3865,45 @@ static void use(u32 i, VkBuffer* buf, u64* off) {
     *buf = e->buf;
     *off = e->off;
 }
+/* The cache and the arena are both protected by vk_lock. Compute dispatches using cached inputs
+   record on the graphics queue too, so vk_submit_number covers the last possible reader. */
+static struct {
+    VkBuffer buf;
+    VmaAllocation mem;
+    OwnArena* slots;
+} g_own_arena;
+
+static void arena_collect(void) {
+    if (g_own_arena.slots && g_own_arena.slots->head) own_collect(g_own_arena.slots, vk_submit_done());
+}
+
+static int arena_take(VkBufferCreateInfo info, const VmaAllocationCreateInfo* alloc, u32 cap, u32* off) {
+    if (!g_own_arena.slots) {
+        OwnArena* slots = calloc(1, sizeof *slots);
+        if (!slots) return 0;
+        info.size = OWN_BYTES;
+        if (vmaCreateBuffer(g_vk.vma, &info, alloc, &g_own_arena.buf, &g_own_arena.mem, NULL) != VK_SUCCESS) {
+            free(slots);
+            return 0;
+        }
+        g_own_arena.slots = slots;
+        vk_mem_track(g_own_arena.mem);
+        if (g_perf_probes) perf_mem_alloc(&g_perf_mem, PMA_OWN, OWN_BYTES);
+    }
+    if (own_take(g_own_arena.slots, cap, off)) return 1;
+    arena_collect();
+    return own_take(g_own_arena.slots, cap, off);
+}
+
+/* For renderer teardown after idle and vk_buf_forget_all, before destroying the VMA allocator. */
+void vk_buf_arena_destroy(void) {
+    if (!g_own_arena.slots) return;
+    vk_mem_untrack(g_own_arena.mem);
+    vmaDestroyBuffer(g_vk.vma, g_own_arena.buf, g_own_arena.mem);
+    free(g_own_arena.slots);
+    memset(&g_own_arena, 0, sizeof g_own_arena);
+}
+
 static void drop_own(u32 i) {
     Vb* e = &g_vb[i];
     if (e->own && g_perf_times) {
@@ -3848,7 +3911,13 @@ static void drop_own(u32 i) {
         vk_perf_own_drop(u ? *u : 0);
     }
     if (e->own) {
-        vk_defer_buffer(e->buf, e->mem);
+        if (e->own_arena) {
+            own_retire(g_own_arena.slots, (u32)e->off, e->arena_cap, vk_submit_number());
+            e->own_arena = 0;
+            e->arena_cap = 0;
+        } else {
+            vk_defer_buffer(e->buf, e->mem);
+        }
         own_unlink(i);
         g_own.n--;
         g_own.bytes -= e->len;
@@ -3901,6 +3970,7 @@ static int patch_apply(Vb* e, Patch* pt0) {
         memcpy(p + at, pt.src + pt.r[k].dstOffset, pt.r[k].size);
         readwatch_gpu_bracket(e->start + pt.r[k].dstOffset, pt.r[k].size, 1);
         pt.r[k].srcOffset = so + at;
+        pt.r[k].dstOffset += e->off;
         at += pt.r[k].size;
     }
     if (copy_stats_on()) g_copy_owned += pt.bytes;
@@ -3975,15 +4045,22 @@ static int make_own_(u32 i, VkBuffer sb, u64 so) {
                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     VkBuffer b;
-    VmaAllocation m;
-    if (vmaCreateBuffer(g_vk.vma, &bci, &aci, &b, &m, NULL) != VK_SUCCESS) return 0;
-    if (g_perf_probes && len >= 4096) perf_mem_alloc(&g_perf_mem, PMA_OWN, len);
-    vk_mem_track(m);
+    VmaAllocation m = VK_NULL_HANDLE;
+    u32 dst_off = 0;
+    const u32 cap = g_perf_own_arena ? own_capacity(len, vk_stage_align()) : 0;
+    const int shared = cap && arena_take(bci, &aci, cap, &dst_off);
+    if (shared) {
+        b = g_own_arena.buf;
+    } else {
+        if (vmaCreateBuffer(g_vk.vma, &bci, &aci, &b, &m, NULL) != VK_SUCCESS) return 0;
+        if (g_perf_probes && len >= 4096) perf_mem_alloc(&g_perf_mem, PMA_OWN, len);
+        vk_mem_track(m);
+    }
     if (copy_stats_on()) g_copy_owned += len;
     vk_perf_copy(PK_OWN);
     vk_render_end(); /* copies happen outside rendering passes */
     if (g_perf_times) vk_perf_copy_bytes(len);
-    VkBufferCopy r = {so, 0, len};
+    VkBufferCopy r = {so, dst_off, len};
     rec_CmdCopyBuffer(vk_cmd(), sb, b, 1, &r);
     copy_barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                  VK_ACCESS_2_MEMORY_READ_BIT);
@@ -3995,7 +4072,9 @@ static int make_own_(u32 i, VkBuffer sb, u64 so) {
     e->own = 1;
     e->buf = b;
     e->mem = m;
-    e->off = 0;
+    e->off = dst_off;
+    e->own_arena = (u8)shared;
+    e->arena_cap = shared ? cap : 0;
     e->used = g_vk_present;
     own_link(i);
     g_own.n++;
@@ -4004,6 +4083,7 @@ static int make_own_(u32 i, VkBuffer sb, u64 so) {
 }
 
 static u32 g_vb_map_gen = 1;
+u32 vk_buf_map_gen(void) { return g_vb_map_gen; }
 void vk_buf_mapping_changed(void) {
     if (!++g_vb_map_gen) g_vb_map_gen = 1;
 }
@@ -4405,7 +4485,8 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
             st[POS_HASH] += now - c0;
         }
         /* a big range takes its own buffer at once when writes are tracked: changes then patch it (patch_own) */
-        const int try_own = e->stable >= 2 || (len >= PATCH_MIN && g_ww > 0);
+        const int try_own =
+            vk_own_should_promote(g_perf_own_defer, e->stable, len, PATCH_MIN, g_ww > 0, vk_render_is_open());
         made = try_own && make_own(i, sb, so);
         if (ot && try_own) {
             const u64 now = plat_ns();
@@ -4564,8 +4645,9 @@ int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off) {
 
 u64 vk_buf_reclaim(u32 before, u64 want) {
     u64 freed = 0;
-    while (g_own.head && freed < want && (i32)(g_vb[g_own.head].used - before) < 0) {
-        u32 i = g_own.head;
+    for (u32 i = g_own.head, next; i && freed < want && (i32)(g_vb[i].used - before) < 0; i = next) {
+        next = g_vb[i].own_next;
+        if (g_vb[i].own_arena) continue; /* only the age sweep can recycle these slots, no VRAM released */
         freed += g_vb[i].len;
         drop_own(i); /* the entry stays: its range is copied into a buffer again when next read */
         vk_defer_bytes(g_vb[i].len);
@@ -4579,6 +4661,7 @@ void vk_buf_stats(u32* count, u64* bytes) {
 
 /* buffers not read for twenty seconds, and in 120 presents, go */
 void vk_buf_frame(void) {
+    arena_collect();
     if (g_vk_present % 4) return;
     if (copy_stats_on() && g_vk_present % 600 == 0) {
         LOG("vulkan: buffer bytes over 600 presents: uncached=%llu zero=%llu calls=%llu peak=%llu staged=%llu owned=%llu bound=%llu writeback=%llu/%llu waits=%llu/%llums reused=%llu\n",
@@ -4633,6 +4716,8 @@ void vk_buf_forget_all(void) {
             drop_own(i);
             vb_free(i);
         }
+    /* game_pause reached vkr_idle before replacing memory. Keep the allocation across loads. */
+    if (g_own_arena.slots) own_reset(g_own_arena.slots);
     vk_buf_mapping_changed();
     out_pool_drain(&g_out_pool);
 }

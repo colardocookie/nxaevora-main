@@ -22,6 +22,7 @@
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/cs_prepare.h"
+#include "nx/gpu/vk/xfb_order.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/first_use.h"
 #include "nx/gpu/renderer.h"
@@ -153,7 +154,7 @@ static int cs_cb_read(u32 idx, u32 off, u32* out) {
 }
 
 static void cs_init(void) {
-    VkDescriptorPoolSize sz[VK_POOL_TYPES];
+    VkDescriptorPoolSize sz[VK_POOL_TYPES_MAX];
     VkDescriptorPoolCreateInfo dci = {0};
     if (g_cpool) return;
     VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -170,10 +171,9 @@ static void cs_init(void) {
     VkSemaphoreCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &st};
     VK_OK(vkCreateSemaphore(g_vk.dev, &sci, NULL, &g_vk_csem));
     /* the dispatches of a batch: a batch that runs out lands, which resets the pool */
-    vk_pool_sizes(sz, 1024);
     dci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dci.maxSets = 1024;
-    dci.poolSizeCount = VK_POOL_TYPES;
+    dci.poolSizeCount = vk_pool_sizes(sz, 1024);
     dci.pPoolSizes = sz;
     VK_OK(vkCreateDescriptorPool(g_vk.dev, &dci, NULL, &g_dpool));
 }
@@ -413,7 +413,7 @@ static void cs_put_aside(void) {
                                           .commandPool = g_cpool,
                                           .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
                                           .commandBufferCount = 1};
-        VkDescriptorPoolSize sz[VK_POOL_TYPES];
+        VkDescriptorPoolSize sz[VK_POOL_TYPES_MAX];
         VkDescriptorPoolCreateInfo dci = {0};
         VK_OK(vkAllocateCommandBuffers(g_vk.dev, &ai, &b->cb));
 #if defined(SNX_TRACY)
@@ -421,10 +421,9 @@ static void cs_put_aside(void) {
                                     .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
         VK_OK(vkCreateQueryPool(g_vk.dev, &qi, NULL, &b->qpool));
 #endif
-        vk_pool_sizes(sz, 1024);
         dci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         dci.maxSets = 1024;
-        dci.poolSizeCount = VK_POOL_TYPES;
+        dci.poolSizeCount = vk_pool_sizes(sz, 1024);
         dci.pPoolSizes = sz;
         VK_OK(vkCreateDescriptorPool(g_vk.dev, &dci, NULL, &b->dpool));
     }
@@ -1015,6 +1014,33 @@ static void res_unref_all(VkOwnRes** made, int n) {
         }
 }
 
+/* SNX_ARCEUS_XFB_ORDER: record the guest ranges a dispatch writes, for both the resident and the landing paths */
+static void xfb_order_dispatch(const ShaderInfo* si, const u64* sa, const u32* ss, int ng, const CsBufImg* bimg,
+                               const VkBufferView* views, Surf* const* images) {
+    if (__atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) <= 0) return;
+    for (int i = 0; i < ng; i++) {
+        if (!((si->gbuf_wmask >> i) & 1) || !sa[i]) continue;
+        int dup = 0;
+        for (int k = 0; k < i && !dup; k++)
+            dup = ((si->gbuf_wmask >> k) & 1) && sa[k] == sa[i] && ss[k] == ss[i];
+        if (!dup) xfb_order_write(sa[i], ss[i], XFB_ORDER_SRC_DISPATCH);
+    }
+    for (int i = 0; i < si->nimg && i < 8; i++) {
+        if (si->img[i].type == 1) {
+            if (!views[i]) continue;
+            int dup = 0;
+            for (int k = 0; k < i && !dup; k++)
+                dup = views[k] && bimg[k].gva == bimg[i].gva && bimg[k].bytes == bimg[i].bytes;
+            if (!dup && bimg[i].gva) xfb_order_write(bimg[i].gva, bimg[i].bytes, XFB_ORDER_SRC_DISPATCH);
+        } else if (images[i]) {
+            int dup = 0;
+            for (int k = 0; k < i && !dup; k++) dup = images[k] == images[i];
+            if (!dup && images[i]->gva)
+                xfb_order_write(images[i]->gva, vk_surf_guest_size(images[i]), XFB_ORDER_SRC_DISPATCH);
+        }
+    }
+}
+
 void vk_dispatch(GpuChannel* ch, const u32* q, u64 code) {
     u32* rc = ch->rcomp;
     u32 gx = qmd_grid_dim_x(q), gy = qmd_grid_dim_y(q), gz = qmd_grid_dim_z(q), lx = qmd_block_dim_x(q),
@@ -1271,6 +1297,9 @@ rebind:
     VkBuffer bufimg_buf[8] = {0};
     u64 bufimg_off[8] = {0};
     u32 nw = 0;
+    u32 cs_dyn[VK_DYN_UBO_MAX_PER_STAGE] = {0};
+    const int set_index = shader_vk_set(ST_CS);
+    const u32 nd = vk_dyn_ubo_count_stage(g_perf_dyn_ubo, set_index, g_perf_own_arena);
     for (int i = 0; i < 8; i++)
         if (p->si.cbuf_mask & (1u << i)) {
             /* only the bytes the shader reads (robust buffer access keeps reads past them in bounds, of undefined
@@ -1296,12 +1325,15 @@ rebind:
             }
             memcpy(dst, g_cb[i], n);
             memset(dst + n, 0, range - n);
+            const int dynamic =
+                vk_dyn_ubo_offset_stage(g_perf_dyn_ubo, set_index, g_perf_own_arena, (u32)i, &o, cs_dyn);
             bi[nw] = (VkDescriptorBufferInfo){cbuf, o, range};
             w[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                            .dstSet = set,
                                            .dstBinding = SNX_VKB_CB + i,
                                            .descriptorCount = 1,
-                                           .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                           .descriptorType = dynamic ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                                                                     : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                                            .pBufferInfo = &bi[nw]};
             nw++;
         }
@@ -1631,14 +1663,16 @@ rebind:
         rec_CmdPipelineBarrier2(cb, &cdi);
     }
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->p);
-    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk_playout, 0, 1, &set, 0, NULL);
+    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk_playout, 0, 1, &set, nd, nd ? cs_dyn : NULL);
     rec_CmdDispatch(cb, gx, gy, gz);
+    xfb_order_dispatch(&p->si, sa, ss, ng, bimg, bufimg_view, images);
     if (resident) {
         vk_all_barrier(cb); /* its writes before what reads them next */
         for (int i = 0; i < ng; i++) {
             if (!(((p->si.gbuf_wmask >> i) & 1) && sa[i])) continue;
             if (made[i]) res_publish(sa[i], ss[i], made[i]);
-            gpu_mem_written(sa[i], ss[i]); /* what is built from these bytes (buffers, textures) takes the new ones */
+            /* what is built from these bytes (buffers, textures) takes the new ones; the range was recorded above */
+            gpu_mem_written_by(sa[i], ss[i], GPU_WRITER_DISPATCH);
         }
         res_unref_all(made, ng);
         g_vk_dispatches++;

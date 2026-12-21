@@ -10,6 +10,7 @@
 #include "nx/gpu/maxwell/engines_int.h"
 #include "nx/gpu/maxwell/write_pages.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/xfb_order.h"
 #include "nx/hle/services/nvdrv.h"
 
 /* ------------------------------------------------------------ the record of GPU-side writes */
@@ -72,8 +73,25 @@ static int stamp_run(u64 cpu, u64 n, void* ctx) {
     stamp_cpu(cpu, n, ctx);
     return 0;
 }
-static void mem_written(u64 gva, u64 size, int kind) {
+/* the XFB_ORDER source of a write by who */
+static uint8_t xfb_writer_src(GpuWriter who) {
+    switch (who) {
+        case GPU_WRITER_INLINE: return XFB_ORDER_SRC_INLINE;
+        case GPU_WRITER_COPY: return XFB_ORDER_SRC_COPY;
+        case GPU_WRITER_DISPATCH: return XFB_ORDER_SRC_DISPATCH;
+        case GPU_WRITER_CLEAR: return XFB_ORDER_SRC_CLEAR;
+        case GPU_WRITER_RELEASE: return XFB_ORDER_SRC_RELEASE;
+        case GPU_WRITER_LANDING: return XFB_ORDER_SRC_LANDING;
+        case GPU_WRITER_OTHER:
+        default: return XFB_ORDER_SRC_OTHER;
+    }
+}
+static void mem_written(u64 gva, u64 size, int kind, GpuWriter who) {
     if (!size) return;
+    /* a dispatch's ranges are recorded at the dispatch itself: this stamp must not record them twice */
+    if (kind != PSK_LANDED && who != GPU_WRITER_DISPATCH &&
+        __atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) > 0)
+        xfb_order_write(gva, size, xfb_writer_src(who));
     pm_lock(&g_wlk);
     Stamp s = {g_wgen + 1, kind};
     stamp_gpu(gva, size, &s);
@@ -81,11 +99,13 @@ static void mem_written(u64 gva, u64 size, int kind) {
     if (kind != PSK_LANDED) __atomic_store_n(&g_wgen, s.gen, __ATOMIC_RELEASE);
     pm_unlock(&g_wlk);
 }
-void gpu_mem_written(u64 gva, u64 size) { mem_written(gva, size, PSK_GPU); }
+void gpu_mem_written_by(u64 gva, u64 size, GpuWriter who) { mem_written(gva, size, PSK_GPU, who); }
+void gpu_mem_written(u64 gva, u64 size) { gpu_mem_written_by(gva, size, GPU_WRITER_OTHER); }
 int (*gpu_lock_mine)(void);
-void gpu_mem_written_shader(u64 gva, u64 size) { mem_written(gva, size, PSK_RESULT); }
+void gpu_mem_written_shader(u64 gva, u64 size) { mem_written(gva, size, PSK_RESULT, GPU_WRITER_LANDING); }
 void gpu_mem_landed(u64 gva, u64 size) {
-    if (g_perf_times > 1) mem_written(gva, size, PSK_LANDED); /* the next generation, which the result's stamp takes */
+    /* the next generation, which the result's stamp takes */
+    if (g_perf_times > 1) mem_written(gva, size, PSK_LANDED, GPU_WRITER_OTHER);
 }
 /* PERF-23: perf_stamp_ask under the writers' lock. A write the page table couldn't hold, or every page written at
    once (gpu_mem_written_all), leaves no definite answer for what was asked since before it */
@@ -223,14 +243,14 @@ static void clear_in_memory(GpuChannel* ch, u32 v) {
         for (y = 0; y < h; y++)
             for (x = 0; x < w * bpp; x += sizeof row)
                 raw_write(a + (u64)y * pitch + x, row, w * bpp - x < sizeof row ? w * bpp - x : (u32)sizeof row);
-        gpu_mem_written(a, (u64)pitch * (h - 1) + (u64)w * bpp);
+        gpu_mem_written_by(a, (u64)pitch * (h - 1) + (u64)w * bpp, GPU_WRITER_CLEAR);
         return;
     }
     for (y = 0; y < h; y++) /* 16 byte runs in the layout, recorded once */
         for (x = 0; x < w * bpp; x += 16)
             raw_write(a + bl_offset(x, y, 0, w * bpp, h, bh, 0), row, w * bpp - x < 16 ? w * bpp - x : 16);
     span = (u64)((w * bpp + 63) / 64) * 64 * ((((u64)h + 7) / 8 + (1u << bh) - 1) >> bh << bh) * 8;
-    gpu_mem_written(a, span);
+    gpu_mem_written_by(a, span, GPU_WRITER_CLEAR);
 }
 void r3d_clear(GpuChannel* ch, u32 v) {
     if (ch->render_off) return;
@@ -278,6 +298,6 @@ void r3d_const_flush(GpuChannel* ch) {
     if (g_renderer->engine_write)
         g_renderer->engine_write(ch->cb_addr, ch->cb_words, (u64)ch->cb_n * 4);
     else
-        gmem_write(ch->cb_addr, ch->cb_words, (u64)ch->cb_n * 4);
+        gmem_write_by(ch->cb_addr, ch->cb_words, (u64)ch->cb_n * 4, GPU_WRITER_INLINE);
     ch->cb_n = 0;
 }

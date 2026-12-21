@@ -71,4 +71,4 @@ When the report and the patch are written, send `worker_done` with the path of t
 
 ## Notes
 
-- Docs writer: `check_spdx.py` and `check_game_data.py` stop on a deleted file that is not staged: Opus runs them on a copy with the patch applied by `git apply --index`. The docs writer can drop or change facts in a rewrite: give it a token and number check of the old text.
+- Docs writer: `check_spdx.py` and `check_game_data.py` stop on a deleted file that is not staged: the orchestrator runs them on a copy with the patch applied by `git apply --index`. The docs writer can drop or change facts in a rewrite: give it a token and number check of the old text.

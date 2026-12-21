@@ -46,6 +46,8 @@ static VkPipeline parts_create(const char* kind, VkPipelineCache cache, VkGraphi
     return p;
 }
 
+int pipe_parts_enabled(const char* value) { return !(value && value[0] == '0' && value[1] == '\0'); }
+
 PipeKey pipe_parts_key(void) {
     PipeKey k;
     memset(&k, 0, sizeof k);

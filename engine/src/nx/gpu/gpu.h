@@ -85,7 +85,8 @@ enum {
     R3D_XFB = 1u << 6,      /* transform feedback: enable 0x1D1, buffer controls 0x1C0-0x1CF, layouts 0xA00-0xA7F */
     R3D_VPSC = 1u << 7,    /* viewport transforms, scissors, clip, window origin and point centers */
     R3D_RAST = 1u << 8,    /* line width, polygon offset and blend constants */
-    R3D_STENCIL = 1u << 9  /* stencil enable, face operations, references and masks */
+    R3D_STENCIL = 1u << 9, /* stencil enable, face operations, references and masks */
+    R3D_TARGETS = 1u << 10   /* color and depth target addresses, dimensions and layouts */
 };
 
 /* A GPU channel: an nvhost-gpu fd's state, named by its syncpoint id. It is made at the channel's first submission
@@ -248,11 +249,25 @@ typedef struct {
 /* the bytes of a blit's destination pixel */
 #define GPU_BLIT_DST_BPP(b)                ((b)->fmt ? ((b)->fmt >> 8 & 15) * ((b)->fmt >> 12 & 15) : (b)->bpp)
 
+/* the writer of a guest-memory write, for the SNX_ARCEUS_XFB_ORDER diagnostic */
+typedef enum {
+    GPU_WRITER_OTHER = 0,
+    GPU_WRITER_INLINE,
+    GPU_WRITER_COPY,
+    GPU_WRITER_DISPATCH,
+    GPU_WRITER_CLEAR,
+    GPU_WRITER_RELEASE,
+    GPU_WRITER_LANDING,
+    GPU_WRITER_KINDS
+} GpuWriter;
+
 /* ---- gpu.c: guest memory through the GPU's address space. A read lands the renderer's pending results over the
    range first, a write lets it land what would overwrite the write later, and records the write (gpu_mem_written).
    Unmapped pages read as zero and take no writes; the int calls return -1 when any page was unmapped */
 int gmem_read(u64 gva, void* dst, u64 size);
 int gmem_write(u64 gva, const void* src, u64 size);
+/* the same, naming the writer for the SNX_ARCEUS_XFB_ORDER diagnostic */
+int gmem_write_by(u64 gva, const void* src, u64 size, GpuWriter who);
 /* gmem_read and gmem_write in halves, for a copy made of many small runs (a block linear row's 16 byte runs): the
    hooks once over the span the runs fall in (gmem_need before reading it, gmem_before_write before writing it and
    gpu_mem_written after), then the runs without them */
@@ -322,6 +337,8 @@ void dma_snap_staged_free(DmaStaged* d);
 /* maxwell3d.c: the record of GPU-side writes. Each write stamps a new generation on the pages it covers, by GPU
    address and by the guest pages behind them */
 void gpu_mem_written(u64 gva, u64 size);
+/* the same stamp (PSK_GPU) and effect as gpu_mem_written, naming the writer */
+void gpu_mem_written_by(u64 gva, u64 size, GpuWriter who);
 extern int (*gpu_lock_mine)(void); /* the renderer's: whether this thread holds its lock (PERF-34's probe) */
 void gpu_mem_written_shader(u64 gva, u64 size); /* a shader's result landing in guest memory */
 /* guest CPU bytes [cpu, cpu + size) written by an engine that doesn't go through the GPU's address space (VIC's
@@ -390,6 +407,11 @@ extern int g_vk_sync_validation;
 extern int g_perf_cpu_fast; /* bit 0 reuses staged bytes, bit 1 skips clean dynamic state */
 extern u32 g_perf_hold_walk; /* bitmask 0..7: inline HeldSet, disjoint side skip, shared rmap/held-only walk */
 extern int g_perf_pend_gain; /* bit 0 checks newly pending pages, bit 1 copies texture headers by word */
+extern int g_perf_draw_fast;
+extern int g_perf_own_defer;
+extern int g_perf_src_fast;
+extern int g_perf_own_arena;
+extern int g_perf_dyn_ubo; /* SNX_ARCEUS_PERF_DYN_UBO, reduced to zero if the layout exceeds device limits */
 extern int g_gpu_releases; /* the renderer holds releases waiting to happen (renderer.h release_need) */
 /* A guest CPU byte range, rounded out to 4 KiB pages by the caller */
 typedef struct {

@@ -24,13 +24,16 @@ head = r"""
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef int32_t i32;
-typedef unsigned VkPipeline, VkPipelineLayout, VkDescriptorSet, VkFrontFace, VkCompareOp, VkCullModeFlags;
+typedef uint64_t VkBuffer, VkDeviceSize;
+typedef unsigned VkPipeline, VkPipelineLayout, VkDescriptorSet, VkFrontFace, VkCompareOp, VkCullModeFlags, VkIndexType;
 typedef struct { float x, y, width, height, minDepth, maxDepth; } VkViewport;
 typedef struct { u32 width, height; } VkExtent2D;
 typedef struct { struct { i32 x, y; } offset; VkExtent2D extent; } VkRect2D;
-enum { R3D_VPSC = 128, R3D_RAST = 256, R3D_STENCIL = 512, VK_PRIMITIVE_TOPOLOGY_POINT_LIST = 0,
+enum { R3D_VPSC = 128, R3D_RAST = 256, R3D_STENCIL = 512, VK_DYN_UBO_MAX_PER_STAGE = 4,
+       VK_PRIMITIVE_TOPOLOGY_POINT_LIST = 0,
        VK_POLYGON_MODE_POINT = 0, VK_POLYGON_MODE_LINE, VK_FRONT_FACE_CLOCKWISE, VK_FRONT_FACE_COUNTER_CLOCKWISE,
        VK_CULL_MODE_NONE, VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_FRONT_AND_BACK, VK_CULL_MODE_BACK_BIT };
+static struct { int valid; } g_rt_memo;
 static struct { struct { int writes_viewport; } si; } program, *last = &program;
 static struct { struct { int stencil; } f; } target, *zt;
 static struct { u32 polygon; } key, *k = &key;

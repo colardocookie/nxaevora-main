@@ -63,6 +63,8 @@ void mem_query(u64 addr, MemBlock* out) {
     (void)addr;
 }
 u64 guest_ns(void) { return 0; }
+int g_xfb_order_on;
+void xfb_order_write(u64 gva, u64 len, u8 src) { (void)gva, (void)len, (void)src; }
 /* save states' function names, which nothing here takes */
 const char* state_fn_name(StateFnPtr fn) {
     (void)fn;

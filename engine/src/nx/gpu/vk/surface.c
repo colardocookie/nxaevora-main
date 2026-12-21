@@ -24,6 +24,14 @@
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/runtime/platform/tracy.h"
 #include "nx/runtime/state_io.h"
+#include "nx/gpu/vk/xfb_order.h"
+
+/* a GPU write of a target's guest range for the xfb order diagnostic; a parked address is not guest memory. A load of
+   guest memory into an image, or a move between images of one target, writes no new guest data: no hook there */
+static void xfb_order_surf_write(const Surf* s, uint8_t src) {
+    if (__atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) <= 0 || !s || !s->gva || (s->gva >> 63)) return;
+    xfb_order_write(s->gva, vk_surf_guest_size(s), src);
+}
 
 #define SURFH 4096
 static Surf* g_surfh[SURFH];
@@ -878,10 +886,10 @@ static void flush_land(Surf* s, const u8* p, const u8* original, u64 wgen) {
         vk_write_changed(gva, dst, original, (u32)sz);
         free(tmp);
     } else if (tmp) {
-        gmem_write(gva, tmp, sz);
+        gmem_write_by(gva, tmp, sz, GPU_WRITER_LANDING);
         free(tmp);
     } else
-        gpu_mem_written(gva, sz); /* caches built from this memory check it again */
+        gpu_mem_written_by(gva, sz, GPU_WRITER_LANDING); /* caches built from this memory check it again */
     g_rt_flushing = flushing;
     s->mem_wgen = wgen;
     s->gw = gpu_mem_generation();
@@ -1030,7 +1038,7 @@ int vk_surf_publish(Surf* s) {
             vk_own_publish(cpu, n, r, off);
         off += n;
     }
-    gpu_mem_written(s->gva, size);
+    gpu_mem_written_by(s->gva, size, GPU_WRITER_LANDING);
     vk_own_res_unref(r);
     /* guest memory (its owner) has the image's pixels now: the texture cache finds them current, by their owner */
     s->gw = gpu_mem_generation();
@@ -1774,6 +1782,7 @@ static int blit_depth(Surf* st, const Surf2D* s, const Surf2D* d, int dx, int dy
     b[1].srcSubresource.aspectMask = b[1].dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
     rec_CmdBlitImage(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                      st->f.stencil ? 2 : 1, b, VK_FILTER_NEAREST);
+    xfb_order_surf_write(dt, XFB_ORDER_SRC_COPY);
     vk_surf_wrote(dt);
     if (dx == 0 && dy == 0 && X1 == (i32)dt->sw && Y1 == (i32)dt->sh)
         vk_rt_drawn_full(dt);
@@ -1850,6 +1859,7 @@ int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, 
         rec_CmdBlitImage(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dt->img,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
+    xfb_order_surf_write(dt, XFB_ORDER_SRC_COPY);
     vk_surf_wrote(dt);
     if (dx == 0 && dy == 0 && X1 == (i32)dt->sw && Y1 == (i32)dt->sh)
         vk_rt_drawn_full(dt);

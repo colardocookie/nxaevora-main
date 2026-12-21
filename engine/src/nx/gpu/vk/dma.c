@@ -141,7 +141,7 @@ static int dma(const GpuDmaOp* o) {
                 vk_own_publish(cpu, n, d, off);
             off += n;
         }
-        gpu_mem_written(o->dst.addr, dspan);
+        gpu_mem_written_by(o->dst.addr, dspan, GPU_WRITER_COPY);
     } else
         LOG_LIMIT(4, "gpu: a DMA copy of %u lines of %u bytes exceeds the device's limits: skipped\n", lines,
                   o->line_out);
