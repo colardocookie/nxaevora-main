@@ -10,7 +10,7 @@ Part of the skill `orca-agents`. "Rules", "Start" and "Wait" are in `SKILL.md`.
 Check the claims of the agent against the code or the disassembly before you use them. The report is an input, not a
 fact. Then tell the user the result in Japanese.
 
-Check the evidence that a decision uses, and the parts that are missing, contradict or have no evidence (`CLAUDE.md`,
+Check the evidence that a decision uses, and the parts that are missing, contradict or have no evidence (`AGENTS.md`,
 "Reports"). There is no fixed count of checks. For the investigator, a missing item is the main risk: check that each
 area of the scope has a section with its search words, and search again only for an area that is missing or thin.
 For the analyser, open the file and line of each candidate that you use and check that the code says what the report
