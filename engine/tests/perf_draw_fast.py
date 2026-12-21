@@ -90,6 +90,7 @@ static int vbs, pcs, ibs;
 #define rec_CmdBindIndexBuffer(...) (++ibs)
 #define rec_CmdBindPipeline(...) ((void)0)
 static VkPipeline pipe;
+static VkPipeline bls_game_pipe, bls_second;
 static struct { int has_dynamic_stride; } g_vk;
 static struct Plan { VkDeviceSize stride[33]; } plan;
 static struct Key { u32 nbind; } key;
@@ -106,7 +107,46 @@ body += section("    if (fresh || g_dyn.pipe != pipe) {", "    if (g_vk.has_feed
 body += section("    if (k->nbind) {\n        const VkDeviceSize* stride", "    VkViewport vp = vk_render_viewport(r);")
 body += section("    if (!(g_perf_draw_fast & 1) || draw_push", "    vk_query_draw(")
 body += section("        if (!(g_perf_draw_fast & 1) || draw_indices", "        /* quads made")
+diff_a = section('        if (g_dyn.pipe != bls_game_pipe) {',
+                 '        record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex, base_instance,')
+diff_b = section('            if (g_dyn.pipe != pipe) {', '            record_draw_call(')
+diff_c = section('            if (g_dyn.pipe != bls_second) {', '            record_draw_call(')
 cases = r"""
+}
+""" + "static void bls_site_a(void) {\n" + diff_a + "}\nstatic void bls_site_b(void) {\n" + diff_b + \
+    "}\nstatic void bls_site_c(void) {\n" + diff_c + "}\n" + r"""static void bls_diff_binds(void) {
+    if (!(g_perf_draw_fast & 1)) return;
+    key.nbind = 33;
+    g_vk.has_dynamic_stride = 1;
+    pc[11] = 0.0f;
+    vbs = pcs = ibs = 0;
+    pipe = 1;
+    record(1);
+    assert(vbs == 1 && g_dyn.vb_valid && g_dyn.pipe == 1);
+    bls_game_pipe = 2;
+    bls_site_a();
+    assert(g_dyn.pipe == 2);
+    pipe = 2;
+    record(0);
+    assert(vbs == 2);
+    pipe = 1;
+    record(1);
+    assert(vbs == 3 && g_dyn.vb_valid && g_dyn.pipe == 1);
+    pipe = 2;
+    bls_site_b();
+    assert(g_dyn.pipe == 2);
+    record(0);
+    assert(vbs == 4);
+    pipe = 1;
+    record(1);
+    assert(vbs == 5 && g_dyn.vb_valid && g_dyn.pipe == 1);
+    bls_second = 2;
+    bls_site_c();
+    assert(g_dyn.pipe == 2);
+    pipe = 2;
+    record(0);
+    assert(vbs == 6);
+    vbs = pcs = ibs = 0;
 }
 static void commands(void) {
     key.nbind = 33;
@@ -242,6 +282,7 @@ int main(int argc, char** argv) {
         commands();
         targets();
         indices();
+        bls_diff_binds();
     }
     puts("perf_draw_fast: all eight modes passed");
 }

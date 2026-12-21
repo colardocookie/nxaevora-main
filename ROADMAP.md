@@ -244,7 +244,7 @@ The exit condition was met on 2026-12-12. The last units were PR #241 (the text 
 The owner ran the game with the new UI. The shader prepare screen and the Japanese name input with the software
 keyboard worked. The input switched between the engine menu and the game. The game did not crash.
 
-## Phase 8: Shaders and pipelines
+## Phase 8: Shaders and pipelines (done)
 
 Use the existing preparation (shaders made ahead of time, `shader_cache/`, `async_pipelines`, see
 `docs/records/analysis/stutter-analysis.md`) and build it into the new graphics layer of phase 6. Pipelines for new draw states cannot be

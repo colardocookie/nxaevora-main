@@ -4658,6 +4658,9 @@ retry:
         if (g_dyn.pipe != bls_game_pipe) {
             g_dyn.pipe = bls_game_pipe;
             rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bls_game_pipe);
+            /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
+               (VUID-vkCmdDrawIndexed-pStrides-04913). */
+            g_dyn.vb_valid = 0;
         }
         record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex, base_instance,
                          quads_indexed, ch->render_pred);
@@ -4674,6 +4677,9 @@ retry:
             if (g_dyn.pipe != pipe) {
                 g_dyn.pipe = pipe;
                 rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+                /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
+                   (VUID-vkCmdDrawIndexed-pStrides-04913). */
+                g_dyn.vb_valid = 0;
             }
             record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex,
                              base_instance, quads_indexed, ch->render_pred);
@@ -4683,6 +4689,9 @@ retry:
             if (g_dyn.pipe != bls_second) {
                 g_dyn.pipe = bls_second;
                 rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bls_second);
+                /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
+                   (VUID-vkCmdDrawIndexed-pStrides-04913). */
+                g_dyn.vb_valid = 0;
             }
             record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex,
                              base_instance, quads_indexed, ch->render_pred);
