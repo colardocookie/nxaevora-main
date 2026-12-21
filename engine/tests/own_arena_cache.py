@@ -27,7 +27,7 @@ typedef struct { u64 sType, size, usage, sharingMode; } VkBufferCreateInfo;
 typedef struct { int usage, flags, requiredFlags; } VmaAllocationCreateInfo;
 typedef struct { void* pMappedData; } VmaAllocationInfo;
 static u8 mapped_bytes[512];
-static int g_perf_uma_own, map_fail;
+static int g_perf_uma_own, map_fail, ends, copies, barriers;
 #define vk_is_uma() 1
 enum {
     VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT = 1, VMA_ALLOCATION_CREATE_MAPPED_BIT = 2,
@@ -79,16 +79,16 @@ static int create(const VkBufferCreateInfo* info, VkBuffer* buf, VmaAllocation* 
 #define copy_stats_on() 0
 #define vk_perf_copy(...) ((void)0)
 #define vk_perf_copy_bytes(...) ((void)0)
-#define vk_render_end() ((void)0)
-#define copy_barrier(...) ((void)0)
+#define vk_render_end() (++ends)
+#define copy_barrier(...) (++barriers)
 #define readwatch_gpu_bracket(...) ((void)0)
-#define rec_CmdCopyBuffer(c,s,b,n,r) do { assert((s) == 99 && (b) && (n) == 1); copy = *(r); } while (0)
+#define rec_CmdCopyBuffer(c,s,b,n,r) do { assert((s) == 99 && (b) && (n) == 1); copies++; copy = *(r); } while (0)
 """
 cases = r"""
 static Vb* make(u32 i, u64 len) {
     Vb* e = &g_vb[i];
     e->len = len;
-    assert(make_own_(i, 99, 512, NULL));
+    assert(make_own_(i, 99, 512, NULL, 0));
     assert(e->own && copy.dstOffset == e->off && copy.srcOffset == 512 && copy.size == len);
     return e;
 }
@@ -127,7 +127,7 @@ int main(void) {
         u8 payload[64];
         memset(payload, i, sizeof payload);
         g_vb[i].len = sizeof payload;
-        assert(make_own_(i, 99, 512, payload));
+        assert(make_own_(i, 99, 512, payload, 0));
         assert(g_vb[i].own_arena && g_vb[i].off == (i - 1) * 256);
         assert(!memcmp(mapped_bytes + g_vb[i].off, payload, sizeof payload) && !copy.size);
     }
@@ -136,9 +136,48 @@ int main(void) {
     vk_buf_arena_destroy();
     map_fail = 1;
     g_vb[1].len = sizeof src;
-    assert(make_own_(1, 99, 512, src) && copy.size == sizeof src);
+    assert(make_own_(1, 99, 512, src, 0) && copy.size == sizeof src);
     vk_buf_forget_all();
     vk_buf_arena_destroy();
+
+    g_perf_uma_own = 2;
+    ends = copies = barriers = 0;
+    g_vb[1].len = sizeof src;
+    const u64 before = allocated;
+    assert(!make_own_(1, 99, 512, NULL, 1));
+    assert(!g_own_arena.slots && allocated == before && !g_vb[1].own);
+    g_perf_own_arena = 0;
+    assert(!make_own_(1, 99, 512, src, 1)); /* standalone mapping failure */
+    assert(allocated == before && !g_own.n);
+    g_perf_own_arena = 1;
+    done = 13;
+    assert(!make_own_(1, 99, 512, src, 1)); /* first arena allocation is unmapped */
+    OwnArena* slots = g_own_arena.slots;
+    assert(slots && !g_own_arena.mapped && slots->bump == OWN_MIN && slots->head == 1);
+    assert(!make_own_(1, 99, 512, src, 1)); /* retry must not take another slot */
+    assert(slots->bump == OWN_MIN && slots->tail == 1 && allocated == before + 1);
+    assert(!g_vb[1].own && !g_own.n && !ends && !copies && !barriers);
+    done = 14;
+    arena_collect();
+    assert(!slots->head && slots->free_head[0] == 1);
+    assert(make_own_(1, 99, 512, src, 0) && g_vb[1].off == 0);
+    assert(ends == 1 && copies == 1 && barriers == 1 && slots->bump == OWN_MIN);
+    vk_buf_forget_all();
+    vk_buf_arena_destroy();
+
+    map_fail = 0;
+    ends = copies = barriers = 0;
+    for (int arena = 0; arena <= 1; arena++) {
+        g_perf_own_arena = arena;
+        g_vb[1].len = sizeof src;
+        memset(mapped_bytes, 0, sizeof mapped_bytes);
+        assert(make_own_(1, 99, 512, src, 1));
+        assert(g_vb[1].own && g_vb[1].own_arena == arena && !memcmp(mapped_bytes, src, sizeof src));
+        assert(!ends && !copies && !barriers);
+        vk_buf_forget_all();
+        vk_buf_arena_destroy();
+    }
+    assert(tracked == deferred);
     return 0;
 }
 """
@@ -152,7 +191,7 @@ parts = [
     function(text, "void vk_buf_arena_destroy("), function(text, "static void drop_own("),
     between(text, "#define PATCH_RUNS", "} Patch;"),
     function(text, "static int patch_apply(Vb* e, Patch* pt0) {"),
-    function(text, "static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged) {"),
+    function(text, "static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged, int no_pass_split) {"),
     function(text, "u64 vk_buf_reclaim("), function(text, "void vk_buf_forget_all("), cases,
 ]
 with tempfile.TemporaryDirectory() as directory:

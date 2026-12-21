@@ -4114,15 +4114,15 @@ static int patch_dirty(u32 i, u64 gva, const u8* host, u64 gw, u32 ws) {
    buffers there crowded out the staging rings: one game's rings, made again in the window as they grew after loading,
    took writes at a twentieth of their speed for minutes (18 to 25 fps against 43). sb at so is the entry's bytes, in
    the staging ring already */
-static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged);
+static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged, int no_pass_split);
 /* a buffer of its own being made, as a profiler zone (SNX_TRACY builds) */
-static int make_own(u32 i, VkBuffer sb, u64 so, const u8* staged) {
+static int make_own(u32 i, VkBuffer sb, u64 so, const u8* staged, int no_pass_split) {
     SNX_ZONE_V(z, "own buffer", g_vb[i].len);
-    int r = make_own_(i, sb, so, staged);
+    int r = make_own_(i, sb, so, staged, no_pass_split);
     SNX_ZONE_END(z);
     return r;
 }
-static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged) {
+static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged, int no_pass_split) {
     Vb* e = &g_vb[i];
     u64 len = e->len;
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -4137,22 +4137,32 @@ static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged) {
     VmaAllocation m = VK_NULL_HANDLE;
     u32 dst_off = 0;
     const u32 cap = g_perf_own_arena ? own_capacity(len, vk_stage_align()) : 0;
-    const int shared = cap && arena_take(bci, &aci, cap, &dst_off);
     const int direct = vk_uma_own_should_direct(g_perf_uma_own, vk_is_uma(), staged, len);
+    if (no_pass_split && !direct) return 0;
+    if (no_pass_split && cap && g_own_arena.slots && !g_own_arena.mapped) return 0;
+    const int shared = cap && arena_take(bci, &aci, cap, &dst_off);
     u8* mapped = NULL;
     if (shared) {
         b = g_own_arena.buf;
         mapped = g_own_arena.mapped;
+        if (no_pass_split && !mapped) {
+            /* The first arena allocation fell back to device memory. Return this unused slot. */
+            own_retire(g_own_arena.slots, dst_off, cap, vk_submit_number());
+            return 0;
+        }
     } else {
-        if (!(direct && own_mapped(&bci, &b, &m, &mapped)) &&
-            vmaCreateBuffer(g_vk.vma, &bci, &aci, &b, &m, NULL) != VK_SUCCESS) return 0;
+        if (!(direct && own_mapped(&bci, &b, &m, &mapped))) {
+            if (no_pass_split) return 0;
+            if (vmaCreateBuffer(g_vk.vma, &bci, &aci, &b, &m, NULL) != VK_SUCCESS) return 0;
+        }
         if (g_perf_probes && len >= 4096) perf_mem_alloc(&g_perf_mem, PMA_OWN, len);
         vk_mem_track(m);
     }
     if (copy_stats_on()) g_copy_owned += len;
     vk_perf_copy(PK_OWN);
     if (direct && mapped) {
-        /* Only fresh or timeline-retired slots can be returned by arena_take. */
+        /* Only fresh or timeline-retired slots can be returned by arena_take. The coherent write
+           precedes queue submission even when the render pass is already open. */
         memcpy(mapped + dst_off, staged, len);
     } else {
         vk_render_end(); /* copies happen outside rendering passes */
@@ -4695,18 +4705,6 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     if (strict) e->strict_epoch = g_vk_epoch;
     e->gw = gpu_mem_generation();
     e->wseen = wnow;
-    if (e->stable >= 63 && len >= 4096) {
-        if (g_perf_sample && g_ww > 0) { /* PERF-24: only the shortcut without write tracking reads the sample */
-            e->sskip = 1;
-            if (ot0) vk_perf_sample_skip();
-        } else {
-            const u64 s0 = ot0 ? plat_ns() : 0;
-            e->shash = vk_sample_hash(gva, len);
-            e->schk = g_vk_epoch;
-            e->sskip = 0;
-            if (s0) perf_step(st, ran, POS_SAMPLE, s0);
-        }
-    }
     if (!e->own) {
         const u64 c0 = ot0 ? plat_ns() : 0;
         if (!staged) { /* its own buffer was dropped above: the bytes changed */
@@ -4722,9 +4720,14 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
             st[POS_HASH] += now - c0;
         }
         /* a big range takes its own buffer at once when writes are tracked: changes then patch it (patch_own) */
+        const int rp_open = vk_render_is_open();
+        const int uma = g_perf_uma_own >= 2 && vk_is_uma();
+        const int inpass = vk_uma_own_allow_inpass(g_perf_uma_own, uma);
+        const int no_pass_split =
+            vk_uma_own_must_not_split(g_perf_uma_own, uma, g_perf_own_defer, rp_open, len, PATCH_MIN);
         const int try_own =
-            vk_own_should_promote(g_perf_own_defer, e->stable, len, PATCH_MIN, g_ww > 0, vk_render_is_open());
-        made = try_own && make_own(i, sb, so, staged);
+            vk_own_should_promote(g_perf_own_defer, e->stable, len, PATCH_MIN, g_ww > 0, rp_open && !inpass);
+        made = try_own && make_own(i, sb, so, staged, no_pass_split);
         if (ot && try_own) {
             const u64 now = plat_ns();
             ons[POT_CREATE] += now - ot;
@@ -4743,6 +4746,18 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
             e->stage_frame = vk_frame_id();
             e->stage_map_gen = g_ww > 0 ? g_vb_map_gen : 0;
             e->owned_stage = 0;
+        }
+    }
+    if (vk_uma_own_need_sample_hash(g_perf_uma_own, e->own, e->stable, len)) {
+        if (g_perf_sample && g_ww > 0) { /* PERF-24: only the shortcut without write tracking reads the sample */
+            e->sskip = 1;
+            if (ot0) vk_perf_sample_skip();
+        } else {
+            const u64 s0 = ot0 ? plat_ns() : 0;
+            e->shash = vk_sample_hash(gva, len);
+            e->schk = g_vk_epoch;
+            e->sskip = 0;
+            if (s0) perf_step(st, ran, POS_SAMPLE, s0);
         }
     }
     const u64 u0 = ot0 ? plat_ns() : 0;

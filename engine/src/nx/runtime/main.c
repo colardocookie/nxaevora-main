@@ -957,7 +957,7 @@ int snx_main(int argc, char** argv) {
         if (src_fast_bad) WARN("SNX_ARCEUS_PERF_SRC_FAST expects 0 or 1, using 0\n");
         int uma_own_bad;
         g_perf_uma_own = vk_uma_own_parse(getenv("SNX_ARCEUS_PERF_UMA_OWN"), &uma_own_bad);
-        if (uma_own_bad) WARN("SNX_ARCEUS_PERF_UMA_OWN expects 0 or 1, keeping off\n");
+        if (uma_own_bad) WARN("SNX_ARCEUS_PERF_UMA_OWN expects 0 through 2, keeping off\n");
         int blit_bad;
         g_perf_blit_async = vk_blit_async_parse(getenv("SNX_ARCEUS_PERF_BLIT_ASYNC"), &blit_bad);
         if (blit_bad) WARN("SNX_ARCEUS_PERF_BLIT_ASYNC expects 0 or 1, keeping off\n");
