@@ -10,9 +10,9 @@ description: Required before a commit, a push, a PR (`gh pr create`) and a merge
 - `engine` is vendored (upstream commit 8efbf9c4, no submodule, no patch files). Edit it like other
   source and list the changes in `docs/build/runtime-changes.md`. The upstream `CLAUDE.md`, `.claude/`, `.github/`
   and `.mcp.json` are not in the copy.
-- `AGENTS.md` and the local parts of `.agents/` (`.gitignore`) are local only. Never stage them. A branch
-  made before `c58007f` (for example `origin/ci/windows-build-test`) still tracks them and its checkout overwrites
-  them: use a worktree for it.
+- `AGENTS.md` and the local parts of `.agents/` (`.gitignore`) are local only. Never stage them. A commit
+  before `c58007f` tracks old agent files (`CLAUDE.md`, `.claude/`), and its checkout writes them into the folder: use a
+  worktree for it, not the main folder.
 - `main` is protected. Never push to it. Each change goes through a branch and a PR that passes the check
   `Windows build and test`, is up to date with `main`, and has all conversations resolved.
 - **The user checks the CI**. Do not wait for a CI run with a shell command (for
