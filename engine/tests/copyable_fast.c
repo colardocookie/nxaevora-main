@@ -4,12 +4,43 @@
 #include <stddef.h>
 #include "nx/gpu/vk/copyable_fast.h"
 
+static void page_checks(void) {
+    uint64_t pages[64];
+    for (unsigned n = 0; n <= 64; n++) {
+        for (unsigned i = 0; i < n; i++) pages[i] = 2 * i + 1;
+        for (unsigned key = 0; key <= 2 * n + 1; key++) {
+            int expected = (key & 1) && key / 2 < n;
+            assert(vk_pages_find(pages, n, key) == (expected ? pages + key / 2 : NULL));
+            assert(vk_pages_has(pages, n, key) == expected);
+        }
+        assert(!vk_pages_has(pages, n, UINT64_MAX));
+        if (n) {
+            pages[n - 1] = UINT64_MAX;
+            assert(vk_pages_find(pages, n, UINT64_MAX) == pages + n - 1);
+        }
+        if (n >= 3) {
+            pages[1] = pages[0];
+            const uint64_t* hit = vk_pages_find(pages, n, pages[0]);
+            assert(hit == pages || hit == pages + 1);
+        }
+    }
+    assert(vk_single_page_bytes_meet(4, 4, 7, 4, 4, 7));
+    assert(vk_single_page_bytes_meet(4, 4, 7, 4096 + 7, 8, 7));
+    assert(!vk_single_page_bytes_meet(4, 4, 7, 4096 + 8, 8, 7));
+    assert(!vk_single_page_bytes_meet(26, 4, 7, 4096 + 8, 8, 7));
+    assert(!vk_single_page_bytes_meet(4, 4, 7, 4096 + 4, 4, 8));
+    assert(vk_single_page_bytes_meet(4, 4, UINT64_MAX, 7, 1, UINT64_MAX));
+    assert(!vk_single_page_bytes_meet(4, 4, UINT64_MAX, 4096 + 4, 4, UINT64_MAX));
+}
+
 int main(void) {
-    const char* values[] = {NULL, "0", "1", "2", "3", "", "01", "4", " 1", "2 ", "-1", "1x"};
+    page_checks();
+    const char* values[] = {NULL, "0", "1", "2", "3", "4", "5", "6", "7", "", "01", "8", "07", " 1", "2 ", "-1", "1x"};
     for (unsigned i = 0; i < sizeof values / sizeof *values; i++) {
         int bad = -1;
         const int mode = vk_copyable_fast_parse(values[i], &bad);
-        assert(mode == (i && i <= 4 ? (int)i - 1 : 0) && bad == (i > 4));
+        assert(mode == (i && i <= 8 ? (int)i - 1 : 0) && bad == (i > 8));
+        assert(vk_copyable_fast_range(mode) == !!(mode & 4));
         assert(vk_copyable_fast_check(mode) == (mode & 1));
         assert(vk_copyable_fast_blit(mode) == !!(mode & 2));
     }

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 the NXAevora contributors
-"""Run the actual result-page walk and cache against a remappable three-page guest."""
+"""Run the actual result-page walk and cache against remappable guest pages."""
 from pathlib import Path
 import subprocess
 import sys
@@ -33,9 +33,15 @@ typedef struct {
 typedef struct { const GfxOut* o; u64 gva; int ok; } Copyable;
 typedef struct { const GfxOut* e; GfxOut* o; } Rebase;
 static int g_perf_copyable_fast, split, watched, searches, maps, checks, bracket, comparisons;
-static u64 gpu = 1, frame = 1, pages[3] = {1,2,3};
+static u64 gpu = 1, frame = 1, pages[64] = {1,2,3};
 static u32 g_vk_present, test_epoch, stamp, gen = 1;
 static u8 bytes[12288], org[12288];
+static int dirty, probes;
+static int gpu_mem_dirty_since(u64 since, u64 a, u64 n) {
+    assert(since < gpu && a == 0 && n == sizeof bytes);
+    probes++;
+    return dirty;
+}
 #define vk_frame_id() frame
 #define vk_buf_map_gen() gen
 #define vk_ww_epoch() test_epoch
@@ -71,7 +77,10 @@ static void rebase_span(void* u, u64 a, u64 b, u64 n) {
 }
 ''' + function("static int page_cmp(const void* a, const void* b) {") + function("static void out_map(")
 code += buffer[buffer.index("typedef void (*SpanFn)"):buffer.index("static void out_spans(")]
-for sig in ["static void out_spans(", "static void out_rebase(", "static void copyable_span(",
+code += buffer[buffer.index("typedef struct {\n    u64 page[16];"):buffer.index("static void range_pages(")]
+for sig in ["static void range_pages(", "static int backing_overlap(", "static void any_span(",
+            "static void out_spans(", "static int out_meets(", "static int out_meets_known_overlap(",
+            "static void copyable_seed(", "static void out_rebase(", "static void copyable_span(",
             "static int copyable_contiguous(", "static int out_still_copyable("]:
     code += "\n" + function(sig)
 
@@ -87,6 +96,128 @@ static int check(GfxOut* o, u64 a, u64 n) {
     assert(!bracket);
     return ok;
 }
+static void seed(GfxOut* o, int pending, int owned, int during_copy) {
+    /* Simulate an unrelated landing in vk_stage_output after gfx_out_new recorded o->wseen. */
+    stamp++;
+    gpu++;
+CAPTURE
+    memcpy(o->org, bytes + o->addr, o->size);
+    if (during_copy) stamp++, gpu++;
+    out_map(o, o->addr);
+    o->frame_id = vk_frame_id();
+SEED
+}
+
+static void range_checks(void) {
+    u64 vmap[3], sorted[3];
+    GfxOut o = {.size=sizeof bytes, .npages=3, .org=org, .pages=sorted, .vmap=vmap};
+    pages[0] = 1; pages[1] = 2; pages[2] = 3;
+    watched = 1;
+    for (int mode = 0; mode < 8; mode++) {
+        g_perf_copyable_fast = mode;
+        seed(&o, 0, 0, 0);
+        assert(o.copyable_valid == (mode == 5 || mode == 7));
+    }
+    g_perf_copyable_fast = 5;
+    comparisons = searches = 0;
+    seed(&o, 0, 0, 0);
+    assert(o.copyable_valid && !o.wseen && o.copyable_wseen == stamp && o.copyable_gw == gpu);
+    assert(check(&o, 1, 16) && !comparisons);
+    gpu += 1ull << 32;
+    assert(check(&o, 1, 16) && !comparisons && o.copyable_gw == gpu && probes == 1);
+    assert(check(&o, 1, 16) && probes == 1);
+    gpu++;
+    dirty = 1;
+    bytes[100] = 1;
+    assert(check(&o, 1, 16) && comparisons == 1 && !o.copyable_valid && probes == 2);
+    assert(!check(&o, 100, 1) && !o.copyable_valid);
+    bytes[100] = 0;
+    comparisons = 0;
+    seed(&o, 0, 0, 0);
+    gpu++;
+    assert(check(&o, 1, 16) && comparisons == 1 && o.copyable_valid);
+    dirty = 0;
+    seed(&o, 0, 0, 0);
+    stamp++;
+    assert(check(&o, 1, 16) && comparisons == 2);
+    seed(&o, 0, 0, 1);
+    assert(o.copyable_gw + 1 == gpu && o.copyable_wseen + 1 == stamp);
+    assert(check(&o, 1, 16) && comparisons == 3);
+    out_map(&o, 0);
+    assert(!o.copyable_valid && check(&o, 1, 16) && comparisons == 4);
+    u8 other[16] = {0};
+    GfxOut e = {.size=16, .npages=1, .org=other, .pages=sorted, .vmap=vmap};
+    out_rebase(&e, &o);
+    assert(!o.copyable_valid && check(&o, 1, 16) && comparisons == 5);
+    seed(&o, 2, 0, 0); assert(!o.copyable_valid);
+    seed(&o, 0, 1, 0); assert(!o.copyable_valid);
+    o.initial = bytes;
+    seed(&o, 0, 0, 0); assert(!o.copyable_valid);
+    o.initial = NULL;
+    split = 1;
+    seed(&o, 0, 0, 0); assert(!o.copyable_valid);
+    split = 0;
+    pages[2] = 1;
+    seed(&o, 0, 0, 0); assert(o.dup_pages && !o.copyable_valid);
+    o.npages = 1;
+    o.size = 16;
+    pages[0] = 0;
+    seed(&o, 0, 0, 0); assert(!o.copyable_valid);
+    pages[0] = 1;
+    seed(&o, 0, 0, 0); assert(o.copyable_valid && !searches);
+}
+
+typedef struct { u64 at, from, n; } Span;
+typedef struct { unsigned count; Span spans[64]; } Runs;
+static void record(void* user, u64 at, u64 from, u64 n) {
+    Runs* r = user;
+    assert(r->count < 64);
+    r->spans[r->count++] = (Span){at, from, n};
+}
+
+static void parity(u32 n, int duplicate, int unmapped, int same_va, int shared, u64 offset) {
+    u64 vmap[20], sorted[20], query[20], local[16];
+    GfxOut o = {.addr=64, .size=(n-1)*4096+64, .npages=n, .pages=sorted, .vmap=vmap};
+    for (u32 i = 0; i < n; i++) {
+        pages[i] = unmapped ? 0 : duplicate && i == n-1 ? 1 : i+1;
+        pages[32+i] = shared ? pages[i] : 100+i;
+    }
+    out_map(&o, o.addr);
+    const u64 a = (same_va ? 0 : 32*4096) + offset, len = (n-1)*4096 + 16;
+    RangePages q;
+    range_pages(a, len, &q);
+    for (u32 i = 0; i < n; i++) {
+        u64 page = pages[(a>>12)+i];
+        query[i] = page ? page : UINT64_MAX;
+    }
+    u64* map = query;
+    Runs before = {0};
+    g_perf_copyable_fast = 0;
+    int backing = backing_overlap(&q, &o);
+    int meets = out_meets(&o, a, len, &q, &map, local);
+    out_spans(&o, a, len, map, record, &before);
+    for (int mode = 4; mode <= 7; mode++) {
+        Runs after = {0};
+        searches = 0;
+        g_perf_copyable_fast = mode;
+        assert(backing_overlap(&q, &o) == backing);
+        assert(out_meets(&o, a, len, &q, &map, local) == meets);
+        assert(out_meets_known_overlap(&o, a, len, n, map) == meets);
+        out_spans(&o, a, len, map, record, &after);
+        assert(before.count == after.count && !memcmp(before.spans, after.spans, before.count * sizeof(Span)));
+        assert(searches == 0);
+    }
+}
+
+static void overlap_checks(void) {
+    const u32 sizes[] = {1,2,9,20};
+    const u64 offsets[] = {0,48,49,64,127,128,200};
+    for (unsigned i = 0; i < 4; i++)
+        for (unsigned j = 0; j < 7; j++)
+            for (unsigned flags = 0; flags < 16; flags++)
+                parity(sizes[i], flags & 1, flags & 2, flags & 4, flags & 8, offsets[j]);
+}
+
 int main(void) {
 ''' + parse + r'''
     u64 vmap[3], sorted[3];
@@ -131,8 +262,16 @@ int main(void) {
     pages[0] = pages[2] = 0;
     out_map(&o, 0);
     assert(!o.dup_pages);
+    range_checks();
+    overlap_checks();
 }
 '''
+creation = function("static int buf_copy_writable_body(")
+begin = creation.index("    const int seed_copyable")
+end = creation.index("    if (pending == 2)", begin)
+seed = creation.index("    if (seed_copyable) copyable_seed(")
+assert creation.index("vk_stage_output(") < begin < creation.index("memcpy(o->org, src, len)") < seed
+code = code.replace("CAPTURE", creation[begin:end]).replace("SEED", creation[seed:creation.index("\n", seed)])
 with tempfile.TemporaryDirectory() as temp:
     source = Path(temp) / "cache.c"
     source.write_text(code)

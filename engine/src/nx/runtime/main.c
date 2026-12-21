@@ -967,7 +967,7 @@ int snx_main(int argc, char** argv) {
         if (guest_read_bad) WARN("SNX_ARCEUS_PERF_GUEST_READ_GPU expects 0 through 3, keeping off\n");
         int copyable_bad;
         g_perf_copyable_fast = vk_copyable_fast_parse(getenv("SNX_ARCEUS_PERF_COPYABLE_FAST"), &copyable_bad);
-        if (copyable_bad) WARN("SNX_ARCEUS_PERF_COPYABLE_FAST expects 0 through 3, keeping off\n");
+        if (copyable_bad) WARN("SNX_ARCEUS_PERF_COPYABLE_FAST expects 0 through 7, keeping off\n");
         int rt_sample_bad;
         g_perf_rt_sample_hash = vk_rt_sample_hash_parse(getenv("SNX_ARCEUS_PERF_RT_SAMPLE_HASH"), &rt_sample_bad);
         if (rt_sample_bad) WARN("SNX_ARCEUS_PERF_RT_SAMPLE_HASH expects 0 or 1, keeping off\n");

@@ -45,6 +45,9 @@ static int g_perf_src_fast;
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/vk/out_pool.h"
 #include "nx/gpu/vk/hold_walk.h"
+#include "nx/gpu/vk/copyable_fast.h"
+int g_perf_copyable_fast;
+#define copyable_seed(o, gw, wseen) ((void)(o), (void)(gw), (void)(wseen))
 static uint32_t g_perf_hold_walk;
 static int g_perf_out_pool;
 static OutPool g_out_pool;
@@ -128,6 +131,8 @@ static void note(char what) {
     size_t n = strlen(g_log);
     snprintf(g_log + n, sizeof g_log - n, "%c%llu ", what, (unsigned long long)(g_vk_drawn + g_vk_dispatches));
 }
+static u64 gpu_mem_generation(void) { return 1; }
+static u32 vk_ww_now(void) { return 1; }
 static u64 vk_frame_id(void) { return g_frame; }
 static u64 vk_submit_number(void) { return g_submit; }
 static void vk_lock(void) {}

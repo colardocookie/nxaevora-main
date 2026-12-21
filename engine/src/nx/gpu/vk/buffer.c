@@ -481,7 +481,8 @@ static void out_spans(const GfxOut* o, u64 gva, u64 len, const u64* rmap, SpanFn
             out_span_page(o, same, gva, gr, ra, rb, fn, user);
             continue;
         }
-        hit = bsearch(&page, o->pages, n, sizeof page, page_cmp);
+        hit = vk_copyable_fast_range(g_perf_copyable_fast) ? vk_pages_find(o->pages, o->npages, page)
+                                                          : bsearch(&page, o->pages, n, sizeof page, page_cmp);
         if (!hit) continue;
         if ((hit == o->pages || hit[-1] != page) && (hit + 1 == o->pages + n || hit[1] != page) && same < n &&
             o->vmap[same] == page) {
@@ -1679,14 +1680,20 @@ static int backing_overlap(const RangePages* q, const GfxOut* o) {
     if (q->hi < olo || ohi < q->lo) return 0;
     if (q->n <= 16) {
         for (i = 0; i < q->n; i++)
-            if (bsearch(&q->page[i], o->pages, o->npages, sizeof q->page[i], page_cmp)) return 1;
+            if (vk_copyable_fast_range(g_perf_copyable_fast)
+                    ? vk_pages_has(o->pages, o->npages, q->page[i])
+                    : bsearch(&q->page[i], o->pages, o->npages, sizeof q->page[i], page_cmp) != NULL)
+                return 1;
         return 0;
     }
     for (u64 ap = q->a >> 12, ae = (q->a + q->an - 1) >> 12; ap <= ae; ap++) {
         u64 ac = gmmu_translate(ap << 12);
         if (!ac) continue;
         u64 page = ac >> 12;
-        if (bsearch(&page, o->pages, o->npages, sizeof page, page_cmp)) return 1;
+        if (vk_copyable_fast_range(g_perf_copyable_fast)
+                ? vk_pages_has(o->pages, o->npages, page)
+                : bsearch(&page, o->pages, o->npages, sizeof page, page_cmp) != NULL)
+            return 1;
     }
     return 0;
 }
@@ -1703,9 +1710,21 @@ static void any_span(void* user, u64 at, u64 from, u64 n) {
 static int out_meets(const GfxOut* o, u64 gva, u64 len, const RangePages* q, u64** rmap, u64 local[16]) {
     int hit = 0;
     if (gva < o->addr + o->size && o->addr < gva + len) return 1;
+    if (vk_copyable_fast_range(g_perf_copyable_fast) && *rmap && o->npages == 1 && len && o->size &&
+        len <= 4096 - (gva & 4095ull))
+        return vk_single_page_bytes_meet(gva, len, (*rmap)[0], o->addr, o->size, o->vmap[0]);
     if (!backing_overlap(q, o)) return 0;
     if (!*rmap && !(*rmap = range_map(gva, len, local))) return 1;
     out_spans(o, gva, len, *rmap, any_span, &hit);
+    return hit;
+}
+/* The held index already matched one backing page. Only the byte overlap remains to check. */
+static int out_meets_known_overlap(const GfxOut* o, u64 gva, u64 len, u64 pages, const u64* rmap) {
+    int hit = 0;
+    if (gva < o->addr + o->size && o->addr < gva + len) return 1;
+    if (pages == 1 && o->npages == 1 && len && o->size)
+        return vk_single_page_bytes_meet(gva, len, rmap[0], o->addr, o->size, o->vmap[0]);
+    out_spans(o, gva, len, rmap, any_span, &hit);
     return hit;
 }
 /* SNX_ARCEUS_XFB_HOLD: the lookup range in pages past which held lookups walk g_held instead of the index */
@@ -1731,17 +1750,17 @@ static int held_meeting_q(u64 gva, u64 len, const RangePages* q, u64** rmap, u64
             for (WalkRef* r = *held_bucket(key); r && ok; r = r->next) {
                 perf_xfb_hold_add(&g_perf_xfb_hold, XH_VISITED, 1);
                 if (r->page != key) continue;
+                GfxOut* o = r->o;
                 if (fast_inline) {
-                    GfxOut* o = r->o;
                     u64* mk = held_set_mark(o, s);
                     if (*mk == s->mark) continue;
                     *mk = s->mark;
-                    if (!out_meets(o, gva, len, q, rmap, local)) continue;
-                    if (!held_set_push_unique(s, o, 0)) ok = 0;
-                } else {
-                    if (!out_meets(r->o, gva, len, q, rmap, local)) continue;
-                    if (!held_set_add(s, r->o, 0)) ok = 0;
                 }
+                const int meets = vk_copyable_fast_range(g_perf_copyable_fast)
+                                      ? out_meets_known_overlap(o, gva, len, pages, *rmap)
+                                      : out_meets(o, gva, len, q, rmap, local);
+                if (!meets) continue;
+                ok = fast_inline ? held_set_push_unique(s, o, 0) : held_set_add(s, o, 0);
             }
         }
     } else {
@@ -2407,6 +2426,16 @@ static int out_meets_range(const GfxOut* o, u64 gva, u64 len, const RangePages* 
     u64 lo = gva > o->addr ? gva : o->addr, hi = gva + len < o->addr + o->size ? gva + len : o->addr + o->size;
     return lo < hi || backing_overlap(q, o);
 }
+/* Only an ordinary, contiguous snapshot can certify the entire result at creation. */
+static void copyable_seed(GfxOut* o, u64 orig_gw, u32 orig_wseen) {
+    if (o->initial || o->dup_pages || !o->npages || o->pages[0] == ~0ull || o->map_gen != vk_buf_map_gen()) return;
+    if (o->npages > 1 && !gmem_host(o->addr, o->size)) return;
+    o->copyable_present = g_vk_present;
+    o->copyable_epoch = vk_ww_epoch();
+    o->copyable_gw = orig_gw;
+    o->copyable_wseen = orig_wseen;
+    o->copyable_valid = 1;
+}
 /* -1 leaves non-contiguous ranges to the page walk. A successful subrange
    comparison alone must never certify bytes outside that range. */
 static int copyable_contiguous(GfxOut* o, u64 gva, u64 len) {
@@ -2417,8 +2446,14 @@ static int copyable_contiguous(GfxOut* o, u64 gva, u64 len) {
     const u64 gw = gpu_mem_generation();
     if (o->copyable_valid && o->copyable_present == present &&
         (o->frame_id == vk_frame_id() || o->copyable_epoch == epoch) &&
-        o->copyable_gw == gw && o->copyable_wseen == wseen)
-        return 1;
+        o->copyable_wseen == wseen) {
+        if (o->copyable_gw == gw) return 1;
+        if (vk_copyable_fast_range(g_perf_copyable_fast) &&
+            !gpu_mem_dirty_since(o->copyable_gw, o->addr, o->size)) {
+            o->copyable_gw = gw;
+            return 1;
+        }
+    }
     o->copyable_valid = 0;
     const u8* host = gmem_host(o->addr, o->size);
     if (!host) return -1;
@@ -3476,6 +3511,11 @@ static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off, u32
         return 0;
     }
     wr_step(&wr_t, st, PWS_STAGE);
+    /* Snapshot both clocks after any staging landings, before reading the original bytes. */
+    const int seed_copyable = !pending && !owned && vk_copyable_fast_check(g_perf_copyable_fast) &&
+                              vk_copyable_fast_range(g_perf_copyable_fast);
+    const u64 orig_gw = seed_copyable ? gpu_mem_generation() : 0;
+    const u32 orig_wseen = seed_copyable ? vk_ww_now() : 0;
     if (pending == 2) { /* guest memory's bytes, with the earlier results copied over them below (out_rebase) */
         read_untracked(gva, o->org, len);
         o->composed = 1;
@@ -3517,6 +3557,7 @@ static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off, u32
     o->off = *off;
     o->frame = vk_submit_number();
     o->frame_id = vk_frame_id();
+    if (seed_copyable) copyable_seed(o, orig_gw, orig_wseen);
     o->passed_held = g_pass_over.on && g_pass_over.passed;
     wmark_set(o); /* the draw being prepared writes it */
     if (g_prep_tail)
