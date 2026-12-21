@@ -24,5 +24,5 @@ A commit that uses the work of an agent gets the line of its model. Add both lin
 
 - Code reviewer: `Co-Authored-By: Gemini 4 Neon (Antigravity) <noreply@google.com>`
 - Code debugger: `Co-Authored-By: Gemini 4 Hydrogen (Antigravity) <noreply@google.com>`
-- Docs writer: `Co-Authored-By: Gemini 4 Hydrogen (Antigravity) <noreply@google.com>` (runs before 2026-12-17: `Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>`)
+- Docs writer: `Co-Authored-By: Gemini 4 Hydrogen (Antigravity) <noreply@google.com>`
 - Investigator, analyser, game explorer, library analyst, handler writer, code writer: `Co-Authored-By: OpenCode (DeepSeek V4.1 Flash) <noreply@opencode.ai>`
