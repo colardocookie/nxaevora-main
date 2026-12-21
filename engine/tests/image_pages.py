@@ -50,7 +50,9 @@ code += function(render, "void vk_gfx_image_mem_need(")
 code += function(render, "int vk_gfx_image_pending(")
 code += function(renderer, "static int vkr_mem_pending(")
 code += r'''
-int main(void) {
+int main(int argc, char** argv) {
+    (void)argv;
+    g_perf_pend_bitmap = argc > 1;
     g_pending_pages.check = 0;
     map(0x3000, 0x10000, 8192);
     map(0x5000, 0x10000, 4096); /* duplicate of the first page */
@@ -62,6 +64,8 @@ int main(void) {
     image_record(&a, NULL, 16384);
     image_record(&a, NULL, 16384);
     assert(g_img_count == 1 && !vk_gfx_image_has_unmapped());
+    assert(g_img_pages.bitmap == g_perf_pend_bitmap && g_pend_any.bitmap == g_perf_pend_bitmap);
+    assert(hit_pages(&g_img_pages, 0x10, 0x10, 0) && !hit_pages(&g_img_pages, 0x15, 0x15, 0));
     assert(g_img_pages.total == 3 && g_pend_any.total == 3 && g_img_pages.adds == 2);
     image_record(&b, NULL, 128);
     assert(g_img_pages.total == 4 && g_pend_any.total == 4);
@@ -111,4 +115,5 @@ with tempfile.TemporaryDirectory() as temp:
     exe = source.with_suffix(".exe")
     subprocess.run((sys.argv[1:] or ["cc"]) + ["-I", str(src), str(source), "-o", str(exe)], check=True)
     subprocess.run([exe], check=True)
+    subprocess.run([exe, "--bitmap"], check=True)
 print("image_pages PASS")

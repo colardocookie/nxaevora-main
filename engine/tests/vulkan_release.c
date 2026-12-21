@@ -788,7 +788,8 @@ static void check_unhold_submitted(void) {
     }
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+    g_perf_pend_bitmap = argc > 1 && !strcmp(argv[1], "--bitmap");
     g_perf_probes = getenv("SNX_TEST_PROBES") != NULL; /* the same checks again with perform's split (PERF-32) */
     if (g_perf_probes) g_perf.sub[0].carry_v = PERF_SUBS; /* slot 0 as in a long run: a gate 0 would show (PERF-33) */
     pending = 1;
@@ -797,6 +798,7 @@ int main(void) {
     next_compute = 0; /* older compute work has landed through another read */
     u8 value = 11;
     vk_release_write(0x10000, &value, 1);
+    assert(g_rpages.mode_set && g_rpages.bitmap == g_perf_pend_bitmap);
     assert(g_rq[1].cgate == 9 && vk_release_value(3) == 1);
     landing_probe = 1;
     vk_release_need(0x20000, 1); /* another GVA names the same backing */

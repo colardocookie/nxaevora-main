@@ -28,7 +28,9 @@ struct PendPages {
        anything at all is pending on a page (g_pend_any) */
     PendPages* also;
     int listed; /* in pend_remap's tables: it has counted a guest page */
+    u8 mode_set, bitmap; /* both leaf arrays keep the layout selected on first use */
 };
+extern int g_perf_pend_bitmap;
 /* the guest pages pending compute results, graphics results and queued releases cover, all together: a read that meets
    none of them needs none of their checks (vk_mem_pending) */
 extern PendPages g_pend_any;
