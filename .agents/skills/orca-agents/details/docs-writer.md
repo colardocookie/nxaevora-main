@@ -8,7 +8,7 @@ Part of the skill `orca-agents`. "Rules", "Start" and "Wait" are in `SKILL.md`.
 ## Antigravity worker: docs writer
 
 The docs writer is Gemini 4 Hydrogen with effort low on Google Antigravity (`agy`), as an Orca worker (user
-2026-12-17, before: Claude Haiku 5.5). It does not count in the limit of "Rules". Not tried in a run yet: at the first
+2026-12-17). It does not count in the limit of "Rules". Not tried in a run yet: at the first
 run, check the patch, the report and the `worker_done` closely.
 
 Scope: the Markdown docs in git (`docs/`, `README.md`, `ROADMAP.md`, `CONTRIBUTING.md`, `engine/docs/`). It reads code
