@@ -565,16 +565,38 @@ static int clear_bound(Surf* s) {
     return 0;
 }
 
+/* Use the same scaled, clipped rectangle for the deferred and in-pass paths. */
+static VkRect2D clear_rect(const u32* r, VkExtent2D ext) {
+    if (!r3d_clear_scissored(r)) return (VkRect2D){{0, 0}, ext};
+    u32 xs = r[0x381], ys = r[0x382];
+    i32 x0 = (i32)vk_scf(xs & 0xFFFF), x1 = (i32)vk_scf(xs >> 16), y0 = (i32)vk_scf(ys & 0xFFFF),
+        y1 = (i32)vk_scf(ys >> 16);
+    if (r[0x4EB] & 1) {
+        i32 clip_height = (i32)vk_scf((float)(r[0x3FE] >> 16));
+        i32 old_y0 = y0;
+        y0 = clip_height - y1;
+        y1 = clip_height - old_y0;
+    }
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (i32)ext.width) x1 = (i32)ext.width;
+    if (y1 > (i32)ext.height) y1 = (i32)ext.height;
+    if (x1 <= x0 || y1 <= y0) return (VkRect2D){0};
+    return (VkRect2D){{x0, y0}, {(u32)(x1 - x0), (u32)(y1 - y0)}};
+}
+
 static int defer_clear(GpuChannel* ch, Surf** rt, Surf* zt, u32 n, u32 slot, u32 mask, u32 layer, u32 v, float dz) {
     const VkExtent2D ext = render_extent(rt, zt, n);
-    const int scissor = r3d_clear_scissored(ch->r3d);
+    const VkRect2D rect = clear_rect(ch->r3d, ext);
+    const int partial = rect.offset.x || rect.offset.y || rect.extent.width != ext.width ||
+                        rect.extent.height != ext.height;
     Surf* c = mask && slot < n ? rt[slot] : NULL;
     if (mask && (!clear_target_ok(c, ext) ||
-                 !vk_defer_clear_color_ok(g_perf_defer_clear, ch->render_pred, scissor, layer, c->layers, mask,
+                 !vk_defer_clear_color_ok(g_perf_defer_clear, ch->render_pred, partial, layer, c->layers, mask,
                                           clear_bound(c), vk_srgb_as(c->f.vk, 0) != c->f.vk)))
         return 0;
     if ((v & 3) && (!clear_target_ok(zt, ext) ||
-                    !vk_defer_clear_depth_ok(g_perf_defer_clear, ch->render_pred, scissor, layer, zt->layers, v,
+                    !vk_defer_clear_depth_ok(g_perf_defer_clear, ch->render_pred, partial, layer, zt->layers, v,
                                              zt->f.stencil, clear_bound(zt))))
         return 0;
     if (c) {
@@ -632,24 +654,8 @@ void vk_render_clear(GpuChannel* ch, u32 v) {
         if (g_rp.rt[i] && g_rp.rt[i]->layers < layers) layers = g_rp.rt[i]->layers;
     if (g_rp.zt && g_rp.zt->layers < layers) layers = g_rp.zt->layers;
     if (layer >= layers) return;
-    VkClearRect rect = {{{0, 0}, g_rp.ext}, layer, 1};
-    if (r3d_clear_scissored(r)) {
-        u32 xs = r[0x381], ys = r[0x382];
-        i32 x0 = (i32)vk_scf(xs & 0xFFFF), x1 = (i32)vk_scf(xs >> 16), y0 = (i32)vk_scf(ys & 0xFFFF),
-            y1 = (i32)vk_scf(ys >> 16);
-        if (r[0x4EB] & 1) {
-            i32 clip_height = (i32)vk_scf((float)(r[0x3FE] >> 16));
-            i32 old_y0 = y0;
-            y0 = clip_height - y1;
-            y1 = clip_height - old_y0;
-        }
-        if (x0 < 0) x0 = 0;
-        if (y0 < 0) y0 = 0;
-        if (x1 > (i32)g_rp.ext.width) x1 = (i32)g_rp.ext.width;
-        if (y1 > (i32)g_rp.ext.height) y1 = (i32)g_rp.ext.height;
-        if (x1 <= x0 || y1 <= y0) return;
-        rect.rect = (VkRect2D){{x0, y0}, {(u32)(x1 - x0), (u32)(y1 - y0)}};
-    }
+    VkClearRect rect = {clear_rect(r, g_rp.ext), layer, 1};
+    if (!rect.rect.extent.width || !rect.rect.extent.height) return;
     /* the color slot it writes, after the pass's draws that sampled it */
     u32 written = mask && slot < g_rp.n && g_rp.rt[slot] ? 1u << slot : 0;
     if (!feedback_order(0, written)) return;

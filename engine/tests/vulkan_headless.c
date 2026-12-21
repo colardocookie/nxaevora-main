@@ -1140,6 +1140,9 @@ static int check_defer_clear(void) {
     CHECK(ch && !g_perf_defer_clear);
     g_perf_defer_clear = 1;
     for (int load = 0; load < 2; load++) {
+        ch->r3d[0x43E] = 0x100;
+        ch->r3d[0x380] = 1;
+        ch->r3d[0x381] = ch->r3d[0x382] = (load ? 80u : 64u) << 16;
         rt_clear(ch, DMA_GA, 64, 64, 2, !load);
         Surf* s = vk_rt_find(DMA_GA);
         CHECK(s && s->pending_clear == 1 && vk_surf_defined(s));
