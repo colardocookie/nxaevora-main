@@ -22,7 +22,5 @@ against the code, and check that no assertion or test was weakened. Do not build
 complete: check only the parts that are missing, contradict or have no evidence.
 A commit that uses the work of an agent gets the line of its model. Add both lines when both models did work.
 
-- Code reviewer: `Co-Authored-By: Gemini 4 Neon (Antigravity) <noreply@google.com>`
-- Code debugger: `Co-Authored-By: Gemini 4 Hydrogen (Antigravity) <noreply@google.com>`
-- Docs writer: `Co-Authored-By: Gemini 4 Hydrogen (Antigravity) <noreply@google.com>`
+- Code reviewer, code debugger, docs writer (Antigravity, any model; name the model in the body line): `Co-Authored-By: antigravity-google-bot <358880572+antigravity-google-bot@users.noreply.github.com>`
 - Investigator, analyser, game explorer, library analyst, handler writer, code writer: `Co-Authored-By: OpenCode (DeepSeek V4.1 Flash) <noreply@opencode.ai>`

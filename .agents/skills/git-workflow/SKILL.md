@@ -49,9 +49,8 @@ description: Required before a commit, a push, a PR (`gh pr create`) and a merge
   Below it, add one line
   for each `orca-agents` model that did work for the change (a review or a research that the change uses), and name
   that work in one line of the body. No such work, no extra line.
-  - Code reviewer: `Co-Authored-By: Gemini 4 Neon (Antigravity) <noreply@google.com>`
-  - Code debugger: `Co-Authored-By: Gemini 4 Hydrogen (Antigravity) <noreply@google.com>`
-  - Docs writer: `Co-Authored-By: Gemini 4 Hydrogen (Antigravity) <noreply@google.com>`
+  - Code reviewer, code debugger, docs writer (Antigravity, any model; name the model in the body line):
+    `Co-Authored-By: antigravity-google-bot <358880572+antigravity-google-bot@users.noreply.github.com>`
   - Investigator, analyser, game explorer, library analyst, handler writer, code writer:
     `Co-Authored-By: OpenCode (DeepSeek V4.1 Flash) <noreply@opencode.ai>`
 
