@@ -27,6 +27,8 @@
 #include "nx/gpu/vk/pend_bitmap.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/maxwell/alias_skip.h"
+#include "nx/gpu/vk/sample_peek.h"
+#include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/maxwell/const_fast.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
@@ -986,6 +988,9 @@ int snx_main(int argc, char** argv) {
         int alias_skip_bad;
         g_perf_alias_skip = gpu_alias_skip_parse(getenv("SNX_ARCEUS_PERF_ALIAS_SKIP"), &alias_skip_bad);
         if (alias_skip_bad) WARN("SNX_ARCEUS_PERF_ALIAS_SKIP expects 0 or 1, keeping off\n");
+        int sample_peek_bad;
+        g_perf_sample_peek = vk_sample_peek_parse(getenv("SNX_ARCEUS_PERF_SAMPLE_PEEK"), &sample_peek_bad);
+        if (sample_peek_bad) WARN("SNX_ARCEUS_PERF_SAMPLE_PEEK expects 0 or 1, keeping off\n");
         int barrier_bad;
         g_perf_barrier_coalesce = vk_barrier_coalesce_parse(getenv("SNX_ARCEUS_PERF_BARRIER_COALESCE"), &barrier_bad);
         if (barrier_bad) WARN("SNX_ARCEUS_PERF_BARRIER_COALESCE expects 0 through 7, keeping all barriers\n");

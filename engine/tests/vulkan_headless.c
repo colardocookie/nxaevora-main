@@ -7,6 +7,7 @@
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/maxwell/kepler_compute_regs.h"
 #include "nx/gpu/maxwell/engines_int.h"
 #include "nx/gpu/maxwell/maxwell_3d_regs.h"
@@ -1294,6 +1295,81 @@ static int check_rt_overlap(void) {
 #include "vulkan_mesh_inputs.inc"
 #include "vulkan_targetless_stores.inc"
 
+/* Compare the contiguous sampler with the original slice walk. On fallback, also check the
+   eligibility decision directly so an always-disabled fast path cannot pass by equality. */
+static int check_sample_path(u64 addr, u64 len, int fast) {
+    u8 tmp[VK_SAMPLE_TMP_SIZE];
+    u32 n = ~0u;
+    CHECK(vk_guest_peek_sample(addr, len, tmp, &n) == fast);
+    g_perf_sample_peek = 0;
+    u64 reference = vk_sample_hash(addr, len);
+    g_perf_sample_peek = 1;
+    CHECK(vk_sample_hash(addr, len) == reference);
+    if (fast) CHECK(n == (len <= sizeof tmp ? len : 2112) && vk_hash(tmp, n) == reference);
+    return 0;
+}
+
+static int check_sample_peek(void) {
+    const u64 cpu = HEAP_BASE + 0x720000, addr = 0xa200000;
+    const int saved = g_perf_sample_peek, saved_read = g_perf_guest_read_gpu;
+    g_perf_guest_read_gpu = 0;
+    gmmu_map(addr, cpu, 0x4000);
+    gmmu_map(addr + 0x4000, cpu + 0x6000, 0x1000);
+    for (u32 i = 0; i < 0x7000; i++) GP(cpu)[i] = (u8)(i * 131 + (i >> 8));
+    CHECK(!check_sample_path(addr, 0, 1));
+    CHECK(!check_sample_path(addr + 3, 2176, 1));
+    CHECK(!check_sample_path(addr + 3, 2177, 1));
+    CHECK(!check_sample_path(addr + 7, 12000, 1));
+    CHECK(!check_sample_path(addr + 0x3800, 4096, 0)); /* split */
+    CHECK(!check_sample_path(addr + 0x4800, 4096, 0)); /* unmapped tail */
+
+    vk_lock();
+    u8 tmp[VK_SAMPLE_TMP_SIZE];
+    u32 n;
+    CHECK(!vk_guest_peek_sample(~0ull - 7, 16, tmp, &n));
+    int watch = g_readwatch_on;
+    g_readwatch_on = 1;
+    CHECK(!vk_guest_peek_sample(addr, 64, tmp, &n));
+    g_readwatch_on = watch;
+
+    /* A write between samples must not be landed by the full-span check. A sample covering the
+       write must see the result, even though guest RAM still contains old bytes at entry. */
+    VkBuffer output;
+    u64 off;
+    CHECK(vk_buf_copy_writable(addr + 128, 16, &output, &off));
+    CHECK(!owned_test_fill(output, off, 16, 0xA5));
+    vk_buf_writable_commit();
+    gpu_mem_written(addr + 128, 16);
+    CHECK(vk_buf_pending(addr + 128, 16));
+    CHECK(!check_sample_path(addr, 0x4000, 0));
+    CHECK(vk_buf_pending(addr + 128, 16));
+    CHECK(!vk_guest_peek_sample(addr + 128, 16, tmp, &n));
+    g_perf_sample_peek = 1;
+    u64 hash = vk_sample_hash(addr + 128, 16);
+    g_perf_sample_peek = 0;
+    CHECK(hash == vk_sample_hash(addr + 128, 16));
+    memset(tmp, 0xA5, 16);
+    CHECK(hash == vk_hash(tmp, 16));
+    vk_finish();
+    if (own_traps()) {
+        VkOwnRes* owner = vk_own_res_new(256);
+        CHECK(owner && !owned_test_fill(owner->buf, 0, 256, 0x44));
+        vk_own_publish(cpu + 64, 256, owner, 0);
+        u64 lands = own_landings();
+        CHECK(!check_sample_path(addr, 32, 0)); /* disjoint bytes on the same host page */
+        CHECK(!check_sample_path(addr + 64, 4096, 0)); /* owner tags */
+        CHECK(own_landings() == lands && own_lookup(cpu + 64, 256, NULL, 0) == 1);
+        own_acquire(cpu + 64, 256);
+        vk_own_res_unref(owner);
+        CHECK(!check_sample_path(addr + 64, 4096, 1));
+    }
+    vk_unlock();
+    g_perf_guest_read_gpu = saved_read;
+    g_perf_sample_peek = saved;
+    puts("Sample hashes agree across contiguous, split, unmapped and pending ranges");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const u32 w = 32, h = 16;
     const u64 address = HEAP_BASE;
@@ -1321,6 +1397,7 @@ int main(int argc, char** argv) {
     }
     CHECK(!check_hash_copy());
     CHECK(!check_staging_overflow());
+    CHECK(!check_sample_peek());
     CHECK(!check_owned_readback());
     CHECK(!check_owned_writable());
     CHECK(!check_buffer_texture_rows());

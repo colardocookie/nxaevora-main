@@ -35,6 +35,7 @@
 #include "common/utilities/endian.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/sample_peek.h"
 #include "nx/gpu/vk/dyn_ubo.h"
 #include "nx/gpu/vk/aa_label.h"
 #include "nx/runtime/platform/tracy.h"
@@ -288,6 +289,7 @@ int vk_is_uma(void);
 u64 vk_hash(const void* p, u64 size);
 u64 vk_hash_copy(void* dst, const void* src, u64 size); /* vk_hash(src, size), with src copied into dst on the way */
 /* a hash of guest memory: all of it when small, else its ends and 62 samples between them */
+extern int g_perf_sample_peek;
 u64 vk_sample_hash(u64 gva, u64 len);
 /* guest submits processed so far, and frames presented: what the caches check memory against */
 extern u32 g_vk_epoch, g_vk_present;
@@ -723,6 +725,9 @@ void vk_cpu_read(u64 cpu, u64 size, u8* host, VkBuffer buf, u64 at);
    holds come back as a pattern of their owner (which a new owner changes, and the CPU's own bytes replace once it
    touches them): nothing lands */
 void vk_guest_peek(u64 gva, void* dst, u64 size);
+/* Single-pass contiguous sample copy for vk_sample_hash(). Returns 1 with *out_n bytes in tmp on the fast path,
+   or 0 to fall back to per-slice vk_guest_peek(). */
+int vk_guest_peek_sample(u64 gva, u64 len, u8 tmp[VK_SAMPLE_TMP_SIZE], u32* out_n);
 /* everything recorded so far done before what follows reads or writes what it did (the engines' steps) */
 void vk_all_barrier(VkCommandBuffer cb);
 /* rows rows of row_bytes from src (rows src_pitch apart) over dst's rows (dst_pitch apart), a region a row */

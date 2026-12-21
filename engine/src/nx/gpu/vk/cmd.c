@@ -116,15 +116,17 @@ u64 vk_hash_copy(void* dst, const void* src, u64 size) {
     return h;
 }
 
+int g_perf_sample_peek;
 u64 vk_sample_hash(u64 gva, u64 len) {
     u64 stamp;
     if (vk_guest_read_gpu_hash(g_perf_guest_read_gpu) && vk_buf_pending_hash(gva, len, &stamp)) return stamp;
-    u8 tmp[2048 + 128];
+    u8 tmp[VK_SAMPLE_TMP_SIZE];
+    u32 n = 0;
+    if (g_perf_sample_peek && vk_guest_peek_sample(gva, len, tmp, &n)) return vk_hash(tmp, n);
     if (len <= sizeof tmp) {
         vk_guest_peek(gva, tmp, len);
         return vk_hash(tmp, len);
     }
-    u32 n = 0;
     vk_guest_peek(gva, tmp, 64);
     n = 64;
     vk_guest_peek(gva + len - 64, tmp + n, 64);

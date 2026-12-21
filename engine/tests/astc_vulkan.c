@@ -69,7 +69,14 @@ int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
     (void)hash;
     return 0;
 }
+static unsigned sample_calls, slice_calls;
+int vk_guest_peek_sample(u64 gva, u64 len, u8 tmp[VK_SAMPLE_TMP_SIZE], u32* out_n) {
+    (void)gva, (void)len, (void)tmp, (void)out_n;
+    sample_calls++;
+    return 0;
+}
 void vk_guest_peek(u64 gva, void* dst, u64 size) {
+    slice_calls++;
     (void)gva;
     memset(dst, 0, size);
 }
@@ -728,6 +735,12 @@ static void bc_native_case(void) {
 
 int main(int argc, char** argv) {
     int large = 0;
+    u64 reference = vk_sample_hash(0, 4096);
+    if (sample_calls || slice_calls != 64) fatal("unexpected default sample path\n");
+    g_perf_sample_peek = 1;
+    if (vk_sample_hash(0, 4096) != reference || sample_calls != 1 || slice_calls != 128)
+        fatal("sample fallback changed the hash or slice count\n");
+    g_perf_sample_peek = 0;
     /* --vk_max_allocation_mb=N as the runtime takes it (ctest's astc_vulkan_pieces: 4), and --large */
     for (int i = 1; i < argc; i++)
         if (!strncmp(argv[i], "--vk_max_allocation_mb=", 23)) g_settings.vulkan_allocation_cap = atoi(argv[i] + 23);

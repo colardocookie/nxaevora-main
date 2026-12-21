@@ -133,7 +133,13 @@ static void test_read_write(void) {
     u64 a = region(R0, 0x10000);
     Res* r = res_new(0x3000, 0xA0);
     int lands = g_lands;
+    CHECK(!own_pages_trapped(a, 0x10000));
     CHECK(own_begin(a + 0x1100, 0x2000, r, 0) == 0 && refs(r) == 1);
+    CHECK(own_pages_trapped(a + 0x1100, 1));
+    CHECK(own_pages_trapped(a + 0x1000, 1) && own_pages_trapped(a + 0x3FFF, 1));
+    CHECK(!own_pages_trapped(a, 0x1000) && !own_pages_trapped(a + 0x4000, 1));
+    CHECK(!own_pages_trapped(a + 0x1100, 0));
+    CHECK(own_pages_trapped(~0ull - 4, 8) && own_pages_trapped(~0ull - 4, 1));
     {
         OwnRange o[2];
         CHECK(own_lookup(a, 0x10000, o, 2) == 1 && o[0].addr == a + 0x1100 && o[0].size == 0x2000);
@@ -164,6 +170,7 @@ static void test_read_write(void) {
         CHECK(o[2].res_off == 0x1800 && refs(r) == 3);
     }
     own_acquire(a + 0x8000, 0x3000);
+    CHECK(!own_pages_trapped(a + 0x8000, 0x3000));
     CHECK(refs(r) == 0);
     CHECK(GP(a)[0x8000] == 0xA0);
     CHECK(GP(a)[0x9000] == (u8)(0xA0 + 0x1000));
@@ -241,6 +248,7 @@ static void test_drop(void) {
     int lands = g_lands;
     CHECK(own_begin(a, 0x2000, r, 0) == 0);
     own_drop(a, 0x1000);
+    CHECK(!own_pages_trapped(a, 0x1000) && own_pages_trapped(a + 0x1000, 1));
     CHECK(refs(r) == 1 && GP(a)[5] == (u8)(0x11 + 5) && g_lands == lands); /* the CPU's old bytes, no landing */
     CHECK(mem_unmap(a, 0x4000) == 0 && refs(r) == 0 && g_lands == lands);
     CHECK(region(a, 0x4000) == a && GP(a)[0x1005] == (u8)(0x11 + 0x1005)); /* mapped again: nothing trapped */

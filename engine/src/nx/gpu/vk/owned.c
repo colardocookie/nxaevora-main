@@ -10,6 +10,9 @@
 #include <string.h>
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/renderer.h"
+#include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/vk/sample_peek.h"
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/guest_read_gpu.h"
@@ -311,6 +314,34 @@ void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
     /* Overlay barriers cover shaders. The next consumer can also be a transfer. */
     if (source == 2 && vk_buf_guest_overlay(gva, size, buf, at)) any = 1;
     if (any) read_barrier(vk_cmd(), 0);
+}
+
+/* Keep the mapping and ownership stable through the last copy. A pending result anywhere in the
+   range requires the slice walk so we do not land bytes between samples. */
+int vk_guest_peek_sample(u64 gva, u64 len, u8 tmp[VK_SAMPLE_TMP_SIZE], u32* out_n) {
+    if (!len) {
+        *out_n = 0;
+        return 1;
+    }
+    if (gva + len < gva || g_readwatch_on) return 0;
+    vk_lock();
+    const int pending =
+        (__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_held_any ||
+         g_gfx_img_any) &&
+        (pend_hit(&g_pend_any, gva, len) ||
+         (g_gfx_img_any && vk_gfx_image_has_unmapped() && vk_gfx_image_pending(gva, len)));
+    if (pending) {
+        vk_unlock();
+        return 0;
+    }
+    u64 cpu = 0;
+    if (gmmu_run(gva, len, &cpu) != len || own_pages_trapped(cpu, len)) {
+        vk_unlock();
+        return 0;
+    }
+    *out_n = vk_sample_peek_copy(GP(cpu), len, tmp);
+    vk_unlock();
+    return 1;
 }
 
 void vk_guest_peek(u64 gva, void* dst, u64 size) {
