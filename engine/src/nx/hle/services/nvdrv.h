@@ -147,17 +147,15 @@ typedef struct {
    where a run starts or ends cut guest memory into nbound - 1 intervals, interval i [bound[i], bound[i + 1]), and
    cover[first[i]] to cover[first[i + 1]] are the runs over all of it, so a query walks the intervals its range
    meets. seen[r] is the query that last reported run r, so a run over several intervals is reported once. One block
-   from bound, cap bytes. The nbound + 1 entries of first immediately follow bound. Derive that pointer to keep
-   the saved Hle layout unchanged */
+   from bound, cap bytes */
 typedef struct {
     u64* bound;
-    u8* aliased; /* one per run, set if another run shares any of its guest pages */
+    u32* first; /* nbound + 1 entries */
     u32* cover;
     u32* seen;  /* one per run */
     size_t cap;
     u32 nbound, query;
     int stale; /* the runs changed since the index was built */
-    u8 any_alias; /* at least one interval has multiple runs */
 } GAlias;
 /* an nvhost-ctrl event slot. ev is made on first use and nvdrv keeps a reference. An armed slot is signaled once
    syncpoint id reaches thresh; armed changes under nvev_lk */

@@ -36,7 +36,8 @@ static int g_perf_copyable_fast, split, watched, searches, maps, checks, bracket
 static u64 gpu = 1, frame = 1, pages[64] = {1,2,3};
 static u32 g_vk_present, test_epoch, stamp, gen = 1;
 static u8 bytes[12288], org[12288];
-static int dirty, probes;
+static int dirty, probes, pending_write;
+static int vk_ww_current(void) { return watched >= 0 && stamp != UINT32_MAX && !pending_write; }
 static int gpu_mem_dirty_since(u64 since, u64 a, u64 n) {
     assert(since < gpu && a == 0 && n == sizeof bytes);
     probes++;
@@ -60,6 +61,11 @@ static u8* gmem_host(u64 a, u64 n) { return split && n > 4096 ? NULL : bytes + a
 static int vk_written_since(const u8* p, u64 n, u32 since) {
     assert(p && n && !since);
     checks++;
+    if (pending_write) {
+        pending_write = 0;
+        stamp++;
+        watched = 1;
+    }
     return watched;
 }
 static void readwatch_gpu_bracket(u64 a, u64 n, int end) {
@@ -233,6 +239,15 @@ int main(void) {
     assert(check(&o, 0, 8192) && checks == 1 && maps == 1);
     watched = 1;
     test_epoch++; assert(check(&o, 0, 8192) && !comparisons && checks == 1);
+    /* A scan can report a write without advancing the clock until the next tracking check. */
+    test_epoch++;
+    bytes[42] = 1;
+    pending_write = 1;
+    assert(!check(&o, 41, 2) && !o.copyable_valid && !pending_write && checks == 2);
+    bytes[42] = 0;
+    assert(check(&o, 0, 8192) && o.copyable_valid);
+    comparisons = 0;
+    test_epoch++;
     frame = 2;
     assert(check(&o, 0, 8192) && comparisons == 1);
     frame = 1;

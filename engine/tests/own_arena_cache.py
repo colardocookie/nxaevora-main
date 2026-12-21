@@ -37,7 +37,8 @@ enum {
     VK_SUCCESS = 0, VK_NULL_HANDLE = 0, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
     VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
     VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
-    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 1u << 12, VK_BUFFER_USAGE_TRANSFER_DST_BIT = 1u << 13,
+    VK_SHARING_MODE_EXCLUSIVE, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE
 };
 static struct { int vma; } g_vk;
 static int g_perf_own_arena, g_perf_times, g_perf_probes, g_patch_hash, fail;
@@ -56,6 +57,8 @@ static u8* vk_stage_upload(u64 n, u64 al, VkBuffer* b, u64* o) {
 }
 static int create(const VkBufferCreateInfo* info, VkBuffer* buf, VmaAllocation* mem, const VmaAllocationCreateInfo* aci,
                   VmaAllocationInfo* mapping) {
+    assert(info->usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    assert(info->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     if (mapping) {
         assert(aci->requiredFlags == 7 && aci->flags == 3);
         if (map_fail) return -1;

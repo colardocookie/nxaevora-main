@@ -73,7 +73,7 @@ static u32 vk_mem_flags(VmaAllocation mem) { (void)mem; return 0; }
 typedef int RangePages;
 typedef struct GfxOut {
     u32 pool_cap;
-    u64 addr, size, off, frame, frame_id, seq;
+    u64 addr, size, off, frame, frame_id, seq, write_rev;
     VkBuffer buf;
     int ok, alias, alias_bytes, composed, passed_held;
     u8 *org, *ptr;
@@ -656,6 +656,12 @@ static void test_guest_read(void) {
     u64 h = 0, off, next;
     GfxOut* o = result(0x10040, 0x80, 5);
     o->seq = 2;
+    assert(vk_buf_pending_hash(o->addr, o->size, &h));
+    reads(o);
+    assert(vk_buf_pending_hash(o->addr, o->size, &next) && next == h);
+    assert(vk_buf_copy_writable(o->addr, o->size, &b, &off) && b == o->buf && off == o->off);
+    assert(o->seq == 2 && !g_prep);
+    assert(vk_buf_pending_hash(o->addr, o->size, &next) && next != h);
     assert(!vk_buf_pending_hash(0x10000, 0x40, &h));
     gap_bytes = 0;
     assert(vk_buf_pending_hash(0x10000, 0x100, &h) && gap_bytes == 128);

@@ -268,6 +268,15 @@ static int gedge_cmp(const void* a, const void* b) {
     u64 x = ((const GEdge*)a)->key, y = ((const GEdge*)b)->key;
     return (x > y) - (x < y);
 }
+/* Keep these runtime flags after the cover array so they share the index lifetime without changing
+   the saved GAlias schema. The final first entry gives the number of cover entries. */
+typedef struct {
+    u8 any_alias;
+    u8 aliased[];
+} AliasFlags;
+static const AliasFlags* alias_flags(const GAlias* x) {
+    return x->stale || !x->nbound ? NULL : (const AliasFlags*)(x->cover + x->first[x->nbound]);
+}
 /* the index from the runs: a sweep over their edges in guest order, keeping the runs over the current interval in
    act (pos[r] is run r's place there). The first pass counts what the second writes */
 static void alias_build(void) {
@@ -276,12 +285,11 @@ static void alias_build(void) {
     u32 n = g_hle.nvdrv.ngruns, ne = 2 * n, i, nb = 0, nact, pass;
     u64 ncover = 0;
     GEdge* e;
-    u32 *act, *pos, *first = NULL;
+    u32 *act, *pos;
+    AliasFlags* flags = NULL;
     x->stale = 0;
     x->nbound = 0;
     x->query = 0;
-    x->any_alias = 0;
-    x->aliased = NULL;
     if (!n) return;
     if (n > 0x40000000u) fatal("nvdrv: too many GPU mappings for their index\n");
     e = malloc((size_t)ne * sizeof *e + 2 * (size_t)n * sizeof *act);
@@ -314,11 +322,11 @@ static void alias_build(void) {
             }
             if (pass) {
                 x->bound[nb] = page;
-                first[nb] = (u32)ncover;
+                x->first[nb] = (u32)ncover;
                 memcpy(x->cover + ncover, act, nact * sizeof *act);
                 if (nact > 1) {
-                    x->any_alias = 1;
-                    for (u32 m = 0; m < nact; m++) x->aliased[act[m]] = 1;
+                    flags->any_alias = 1;
+                    for (u32 m = 0; m < nact; m++) flags->aliased[act[m]] = 1;
                 }
             }
             nb++;
@@ -327,22 +335,23 @@ static void alias_build(void) {
         if (!pass) {
             size_t need;
             if (ncover > 0xFFFFFFFFu - nb) fatal("nvdrv: the GPU mappings' index is too large\n");
-            need = (size_t)nb * sizeof *x->bound + ((size_t)nb + 1 + n + (size_t)ncover) * sizeof *first + n;
+            need = (size_t)nb * sizeof *x->bound + ((size_t)nb + 1 + n + (size_t)ncover) * sizeof *x->first +
+                   sizeof *flags + n;
             if (need > x->cap) {
                 free(x->bound);
                 x->bound = malloc(need);
                 if (!x->bound) fatal("nvdrv: out of memory for the GPU mappings' index\n");
                 x->cap = need;
             }
-            first = (u32*)(x->bound + nb);
-            x->seen = first + nb + 1;
+            x->first = (u32*)(x->bound + nb);
+            x->seen = x->first + nb + 1;
             x->cover = x->seen + n;
-            x->aliased = (u8*)(x->cover + ncover);
-            memset(x->aliased, 0, n);
+            flags = (AliasFlags*)(x->cover + ncover);
+            memset(flags, 0, sizeof *flags + n);
             memset(x->seen, 0, n * sizeof *x->seen);
         }
     }
-    first[nb] = (u32)ncover;
+    x->first[nb] = (u32)ncover;
     x->nbound = nb;
     free(e);
 }
@@ -352,7 +361,6 @@ static void aliases_locked(u64 cpu, u64 size, u32 skip_run, void (*fn)(void* ctx
     u64 end = cpu + size < cpu ? ~(u64)0 : cpu + size, c0 = cpu >> GMMU_PAGE_BITS, c1 = (end - 1) >> GMMU_PAGE_BITS;
     u32 lo = 0, hi, i, k;
     if (!size || !x->nbound) return;
-    const u32* first = (const u32*)(x->bound + x->nbound);
     if (!++x->query) { /* the stamps wrapped: none may look current */
         memset(x->seen, 0, g_hle.nvdrv.ngruns * sizeof *x->seen);
         x->query = 1;
@@ -365,7 +373,7 @@ static void aliases_locked(u64 cpu, u64 size, u32 skip_run, void (*fn)(void* ctx
             hi = m;
     }
     for (i = lo ? lo - 1 : 0; i + 1 < x->nbound && x->bound[i] <= c1; i++)
-        for (k = first[i]; k < first[i + 1]; k++) {
+        for (k = x->first[i]; k < x->first[i + 1]; k++) {
             u32 ri = x->cover[k];
             if (ri == skip_run) continue;
             const GRun* r = &g_hle.nvdrv.gruns[ri];
@@ -385,15 +393,15 @@ void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void
     pm_unlock(&g_host.nvdrv.alias_lock);
 }
 /* Each piece already has a direct stamp. Skip only its own run, including when the write spans two aliases. */
-static void other_aliases_one_locked(u64 gva, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
-    const GAlias* x = &g_hle.nvdrv.alias;
+static void other_aliases_one_locked(const AliasFlags* flags, u64 gva, u64 size,
+                                     void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
     const GRun* r = g_hle.nvdrv.gruns;
     const u32 ngruns = g_hle.nvdrv.ngruns;
     const u64 end = gva + size;
     const u64 g0 = gva >> GMMU_PAGE_BITS;
     const u64 g1 = ((end - 1) >> GMMU_PAGE_BITS) + 1;
     for (u32 k = grun_find(g0); k < ngruns && r[k].gpage < g1; k++) {
-        if (!x->aliased[k]) continue;
+        if (!flags->aliased[k]) continue;
         const u64 r_glo = r[k].gpage << GMMU_PAGE_BITS;
         const u64 r_ghi = (r[k].gpage + r[k].pages) << GMMU_PAGE_BITS;
         const u64 ga = r_glo > gva ? r_glo : gva;
@@ -408,7 +416,8 @@ void gmmu_other_aliases(u64 gva, u64 size, void (*fn)(void* ctx, u64 gva, u64 n)
     GAlias* x = &g_hle.nvdrv.alias;
     pm_lock(&g_host.nvdrv.alias_lock);
     if (x->stale) alias_build();
-    if (x->any_alias) other_aliases_one_locked(gva, size, fn, ctx);
+    const AliasFlags* flags = alias_flags(x);
+    if (flags && flags->any_alias) other_aliases_one_locked(flags, gva, size, fn, ctx);
     pm_unlock(&g_host.nvdrv.alias_lock);
 }
 void gmmu_other_aliases_batch(const u64* gva, const u64* size, u32 count,
@@ -417,9 +426,10 @@ void gmmu_other_aliases_batch(const u64* gva, const u64* size, u32 count,
     GAlias* x = &g_hle.nvdrv.alias;
     pm_lock(&g_host.nvdrv.alias_lock);
     if (x->stale) alias_build();
-    if (x->any_alias) {
+    const AliasFlags* flags = alias_flags(x);
+    if (flags && flags->any_alias) {
         for (u32 i = 0; i < count; i++)
-            if (gpu_alias_skip_range_ok(gva[i], size[i])) other_aliases_one_locked(gva[i], size[i], fn, ctx);
+            if (gpu_alias_skip_range_ok(gva[i], size[i])) other_aliases_one_locked(flags, gva[i], size[i], fn, ctx);
     }
     pm_unlock(&g_host.nvdrv.alias_lock);
 }

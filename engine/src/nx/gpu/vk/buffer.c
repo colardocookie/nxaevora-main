@@ -293,6 +293,7 @@ typedef struct GfxOut {
     struct WalkRef* hrefs; /* its entries in the held index */
     u32 wdepth; /* the depth of the vk_buf_frame_done whose list holds it, 0 in g_out or g_prep */
     u64 seq, wstamp;
+    u64 write_rev; /* in-place writes change the bytes without changing result order */
     u64 gw0; /* PERF-35 (PERF_PROBES): the write generation before org was read */
     u64 hmark;         /* the lookup HeldSet that last marked this held result */
     u64 hmark_closure; /* the closure HeldSet that last marked this held result */
@@ -2446,7 +2447,7 @@ static int copyable_contiguous(GfxOut* o, u64 gva, u64 len) {
     const u64 gw = gpu_mem_generation();
     if (o->copyable_valid && o->copyable_present == present &&
         (o->frame_id == vk_frame_id() || o->copyable_epoch == epoch) &&
-        o->copyable_wseen == wseen) {
+        o->copyable_wseen == wseen && vk_ww_current()) {
         if (o->copyable_gw == gw) return 1;
         if (vk_copyable_fast_range(g_perf_copyable_fast) &&
             !gpu_mem_dirty_since(o->copyable_gw, o->addr, o->size)) {
@@ -2863,6 +2864,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
            either may read it next (a dispatch on the graphics queue binds like a draw) */
         static u64 barrier_frame = ~0ull, barrier_work = ~0ull;
         if (writable) {
+            match->write_rev++;
             wmark_set(match); /* this draw writes it again */
             out_wrote();
             if (g_perf_times) vk_perf_made(PR_INPLACE);
@@ -4175,7 +4177,8 @@ static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged, int no_pass_s
                               .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                        VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
-                                       VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                       VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     VkBuffer b;
@@ -4335,7 +4338,7 @@ static u64 hash_gaps(u64 h, u64 gva, const Covered* cov) {
         while (pos < end) {
             const u64 n = end - pos < sizeof chunk ? end - pos : sizeof chunk;
             read_untracked(gva + pos, chunk, n);
-            h = vk_guest_read_gpu_hash_step(h, pos, n, vk_hash(chunk, n));
+            h = vk_guest_read_gpu_hash_step(h, pos, n, vk_hash(chunk, n), 0);
             pos += n;
         }
         if (i < cov->n) pos = cov->v[i].b;
@@ -4383,7 +4386,7 @@ int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
     GfxOut* nlocal[64];
     u32 n = 0;
     GfxOut** newest = out_newest_first(nlocal, 64, &n, &held);
-    u64 h = vk_guest_read_gpu_hash_step(0x50454e4447465831ull, 0, gva, len);
+    u64 h = vk_guest_read_gpu_hash_step(0x50454e4447465831ull, 0, gva, len, 0);
     HashCoverage c;
     cover_init(&c.cov, len);
     c.failed = 0;
@@ -4413,7 +4416,7 @@ int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
             break;
         }
         if (c.added) {
-            h = vk_guest_read_gpu_hash_step(h, o->seq, o->addr, o->size);
+            h = vk_guest_read_gpu_hash_step(h, o->seq, o->addr, o->size, o->write_rev);
             reason = PH_PARTIAL;
         }
     }

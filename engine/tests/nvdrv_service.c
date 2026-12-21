@@ -902,6 +902,10 @@ static void check_alias_flags(void) {
     const GRun* r = g_hle.nvdrv.gruns;
     int any = 0;
     CHECK(!x->stale);
+    const AliasFlags* flags = alias_flags(x);
+    CHECK(!!flags == !!g_hle.nvdrv.ngruns);
+    if (!flags) return;
+    CHECK(x->first == (u32*)(x->bound + x->nbound));
     for (u32 i = 0; i < g_hle.nvdrv.ngruns; i++) {
         int shares = 0;
         for (u32 j = 0; j < g_hle.nvdrv.ngruns; j++)
@@ -909,10 +913,10 @@ static void check_alias_flags(void) {
                 shares = 1;
                 break;
             }
-        CHECK(x->aliased[i] == shares);
+        CHECK(flags->aliased[i] == shares);
         any |= shares;
     }
-    CHECK(x->any_alias == any);
+    CHECK(flags->any_alias == any);
 }
 static void test_other_aliases(void) {
     static AliasSpans hits;
@@ -920,13 +924,14 @@ static void test_other_aliases(void) {
     gmmu_map(ALIAS_G, ALIAS_C, 4096);
     gmmu_map(ALIAS_G + 0x3000, ALIAS_C + 4096, 4096);
     gmmu_other_aliases(ALIAS_G, 4096, collect_alias, &hits);
-    CHECK(!hits.n && !x->any_alias);
+    CHECK(!hits.n && !alias_flags(x)->any_alias);
     check_alias_flags();
     gmmu_map(ALIAS_G + 4096, ALIAS_C, 4096);
+    CHECK(!alias_flags(x));
     check_other_aliases(ALIAS_G + 0xFF0, 32); /* adjacent runs sharing the same page */
     check_other_aliases(ALIAS_G + 7, 0x3001); /* including an unmapped gap */
     check_alias_flags();
-    CHECK(x->any_alias);
+    CHECK(alias_flags(x)->any_alias);
     gmmu_other_aliases(ALIAS_G + 0x3000, 4096, collect_alias, &hits);
     CHECK(!hits.n);
     const u64 addr[] = {ALIAS_G, ALIAS_G, ALIAS_G, 1ull << 40, ALIAS_G + 9};
@@ -940,10 +945,10 @@ static void test_other_aliases(void) {
     gmmu_unmap(ALIAS_G + 4096, 4096, 0, 0);
     check_other_aliases(ALIAS_G, 4096);
     check_alias_flags();
-    CHECK(!x->any_alias);
+    CHECK(!alias_flags(x)->any_alias);
     gmmu_unmap(ALIAS_G, 0x4000, 0, 0);
     check_other_aliases(ALIAS_G, 4096);
-    CHECK(!x->aliased && !x->any_alias);
+    CHECK(!alias_flags(x));
 }
 static void alias_check(void) {
     alias_check_runs();

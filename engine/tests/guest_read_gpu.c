@@ -17,12 +17,13 @@ int main(void) {
         CHECK(vk_guest_read_gpu_hash(mode) == (i == 3 || i == 4));
     }
     const uint64_t seed = 0x50454e4447465831ull, high = 1ull << 32;
-    uint64_t a = vk_guest_read_gpu_hash_step(seed, 1, 2, 3);
-    uint64_t b = vk_guest_read_gpu_hash_step(seed, 4, 5, 6);
-    CHECK(a == snx_fnv_step(snx_fnv_step(snx_fnv_step(seed, 1), 2), 3));
-    CHECK(a != vk_guest_read_gpu_hash_step(seed, high + 1, 2, 3));
-    CHECK(a != vk_guest_read_gpu_hash_step(seed, 1, high + 2, 3));
-    CHECK(a != vk_guest_read_gpu_hash_step(seed, 1, 2, high + 3));
-    CHECK(vk_guest_read_gpu_hash_step(a, 4, 5, 6) != vk_guest_read_gpu_hash_step(b, 1, 2, 3));
+    uint64_t a = vk_guest_read_gpu_hash_step(seed, 1, 2, 3, 0);
+    CHECK(a != vk_guest_read_gpu_hash_step(seed, 1, 2, 3, high));
+    uint64_t b = vk_guest_read_gpu_hash_step(seed, 4, 5, 6, 0);
+    CHECK(a == snx_fnv_step(snx_fnv_step(snx_fnv_step(snx_fnv_step(seed, 1), 2), 3), 0));
+    CHECK(a != vk_guest_read_gpu_hash_step(seed, high + 1, 2, 3, 0));
+    CHECK(a != vk_guest_read_gpu_hash_step(seed, 1, high + 2, 3, 0));
+    CHECK(a != vk_guest_read_gpu_hash_step(seed, 1, 2, high + 3, 0));
+    CHECK(vk_guest_read_gpu_hash_step(a, 4, 5, 6, 0) != vk_guest_read_gpu_hash_step(b, 1, 2, 3, 0));
     return 0;
 }
