@@ -28,6 +28,16 @@
 static PMutex g_wlk = PMUTEX_INIT;
 static WritePages g_wgpu, g_wcpu;
 static u64 g_wgen;
+int g_perf_write_subpage;
+
+/* Startup only. Both alias tables must use the same granularity for the lifetime of their leaves. */
+void gpu_set_write_subpage(int mode) {
+    if (g_wgpu.stamped || g_wcpu.stamped) return;
+    write_pages_set_subpage(&g_wgpu, mode >= 1);
+    write_pages_set_subpage(&g_wcpu, mode >= 1);
+    g_perf_write_subpage = mode;
+}
+
 static int g_wcheck = -1; /* SNX_ALIAS_CHECK, -1 until read */
 static int wcheck_on(void) {
     int c = __atomic_load_n(&g_wcheck, __ATOMIC_RELAXED);

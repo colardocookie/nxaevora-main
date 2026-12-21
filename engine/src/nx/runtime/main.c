@@ -23,6 +23,7 @@
 #include "nx/gpu/vk/copyable_fast.h"
 #include "nx/gpu/vk/rt_sample_hash.h"
 #include "nx/gpu/vk/release_page_mask.h"
+#include "nx/gpu/maxwell/write_subpage.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/maxwell/const_fast.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
@@ -973,6 +974,9 @@ int snx_main(int argc, char** argv) {
         int release_mask_bad;
         g_perf_release_mask = vk_release_mask_parse(getenv("SNX_ARCEUS_PERF_RELEASE_MASK"), &release_mask_bad);
         if (release_mask_bad) WARN("SNX_ARCEUS_PERF_RELEASE_MASK expects 0 or 1, keeping off\n");
+        int subpage_bad;
+        gpu_set_write_subpage(write_subpage_parse(getenv("SNX_ARCEUS_PERF_WRITE_SUBPAGE"), &subpage_bad));
+        if (subpage_bad) WARN("SNX_ARCEUS_PERF_WRITE_SUBPAGE expects 0 through 2, keeping off\n");
         int barrier_bad;
         g_perf_barrier_coalesce = vk_barrier_coalesce_parse(getenv("SNX_ARCEUS_PERF_BARRIER_COALESCE"), &barrier_bad);
         if (barrier_bad) WARN("SNX_ARCEUS_PERF_BARRIER_COALESCE expects 0 through 7, keeping all barriers\n");

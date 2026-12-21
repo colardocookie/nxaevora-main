@@ -30,6 +30,7 @@
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/vk/uma_own.h"
+#include "nx/gpu/maxwell/write_subpage.h"
 #include "nx/runtime/platform/tracy.h"
 
 u32 g_perf_hold_walk;
@@ -60,8 +61,9 @@ typedef struct {
     u32 host_gen; /* g_vb_map_gen when host_cpu was found: 0 never */
     u8 own;         /* buf is this entry's own buffer */
     u8 owned_stage; /* includes GPU-owned bytes, valid only within the original submit */
-    u8 sskip;     /* SNX_ARCEUS_PERF_SAMPLE: the last full check took no sample, shash is older (never set at 0) */
-    u8 patched;   /* SNX_ARCEUS_PATCH_HASH: a patch copied bytes since the hash, so hash is older (never set unset) */
+    u8 sskip : 1;     /* SNX_ARCEUS_PERF_SAMPLE: the last full check took no sample, shash is older (never set at 0) */
+    u8 patched : 1;   /* SNX_ARCEUS_PATCH_HASH: a patch copied bytes since the hash, so hash is older (never set unset) */
+    u8 shash_ok : 1;  /* the sample still describes the bytes of this entry */
     u64 host_cpu; /* the guest memory the range shows, ~0 for none (entry_host) */
     VkBuffer buf;
     VmaAllocation mem;
@@ -3995,6 +3997,7 @@ void vk_buf_arena_destroy(void) {
 
 static void drop_own(u32 i) {
     Vb* e = &g_vb[i];
+    e->shash_ok = 0;
     if (e->own && g_perf_times) {
         u32* u = own_uses(i);
         vk_perf_own_drop(u ? *u : 0);
@@ -4075,6 +4078,7 @@ static int patch_apply(Vb* e, Patch* pt0) {
                  VK_ACCESS_2_MEMORY_READ_BIT);
     /* PATCH-HASH: the own buffer now holds bytes e->hash was not taken from. Bytes back as they were hashed would
        match it at the next full check, which instead takes the entry as changed */
+    e->shash_ok = 0;
     if (g_patch_hash) e->patched = 1;
     return 1;
 }
@@ -4159,12 +4163,12 @@ static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged, int no_pass_s
         vk_mem_track(m);
     }
     if (copy_stats_on()) g_copy_owned += len;
-    vk_perf_copy(PK_OWN);
     if (direct && mapped) {
         /* Only fresh or timeline-retired slots can be returned by arena_take. The coherent write
            precedes queue submission even when the render pass is already open. */
         memcpy(mapped + dst_off, staged, len);
     } else {
+        vk_perf_copy(PK_OWN);
         vk_render_end(); /* copies happen outside rendering passes */
         if (g_perf_times) vk_perf_copy_bytes(len);
         VkBufferCopy r = {so, dst_off, len};
@@ -4699,6 +4703,7 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     else if (changed) {
         e->hash = h;
         e->stable = 0;
+        e->shash_ok = 0;
         drop_own(i);
     }
     e->epoch = e->chk_epoch = g_vk_epoch;
@@ -4751,12 +4756,17 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     if (vk_uma_own_need_sample_hash(g_perf_uma_own, e->own, e->stable, len)) {
         if (g_perf_sample && g_ww > 0) { /* PERF-24: only the shortcut without write tracking reads the sample */
             e->sskip = 1;
+            e->shash_ok = 0;
             if (ot0) vk_perf_sample_skip();
+        } else if (vk_buf_can_reuse_shash(g_perf_write_subpage, e->own, changed, patched, e->shash_ok, e->sskip)) {
+            e->schk = g_vk_epoch;
+            e->sskip = 0;
         } else {
             const u64 s0 = ot0 ? plat_ns() : 0;
             e->shash = vk_sample_hash(gva, len);
             e->schk = g_vk_epoch;
             e->sskip = 0;
+            e->shash_ok = 1;
             if (s0) perf_step(st, ran, POS_SAMPLE, s0);
         }
     }

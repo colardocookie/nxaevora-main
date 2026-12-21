@@ -44,6 +44,7 @@ def between(text, first, last):
 HEAD = r'''
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/uma_own.h"
+#include "nx/gpu/maxwell/write_subpage.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
 #include <assert.h>
@@ -70,7 +71,7 @@ typedef struct { u64 srcOffset, dstOffset, size; } VkBufferCopy;
 #define ST_EPOCH 6
 #define PB_INPUT 0
 #define LEN_MAX (256u << 10)
-int g_perf_times, g_perf_sample, g_patch_hash, g_perf_uma_own;
+int g_perf_times, g_perf_sample, g_patch_hash, g_perf_uma_own, g_perf_write_subpage;
 static int g_perf_own_defer, uma, pass_open, fail_own, promotions, protected_promotions;
 static int g_ww = 1; /* as buffer.c's: -1 not tried, 0 not available, 1 on */
 static u32 g_vk_epoch = 100, g_wclock = 1, g_lose;
@@ -380,7 +381,53 @@ static void inpass_promotion(void) {
     }
     pass_open = uma = g_perf_uma_own = g_perf_own_defer = 0;
 }
+static void sample_reuse(void) {
+    const Vb* e = &g_vb[1];
+    for (int mode = 0; mode <= 2; mode++) {
+        g_perf_write_subpage = mode;
+        reset(0, 1);
+        settle(4096, 3, 70);
+        assert(e->own && e->stable == 69 && e->shash_ok && e->schk == g_vk_epoch);
+        assert(g_samples == (mode == 2 ? 1 : 7));
+    }
+    const u64 old = e->shash;
+    fill(4096, 4);
+    (void)draw(4096, 1);
+    assert(!e->shash_ok && !e->stable);
+    settle(4096, 4, 63);
+    assert(e->shash_ok && e->shash != old && g_samples == 2);
+    g_perf_sample = 1;
+    settle(4096, 4, 1);
+    assert(!e->shash_ok && e->sskip && g_samples == 2);
+    g_perf_sample = 0;
+    settle(4096, 4, 1);
+    assert(e->shash_ok && !e->sskip && g_samples == 3 && e->schk == g_vk_epoch);
+
+    /* Force full checks up to the sample threshold, then patch identical bytes via either writer.
+       Even without PATCH_HASH the next full check has to rebuild the sample. */
+    for (int gpu = 0; gpu <= 1; gpu++) {
+        reset(0, 1);
+        fill(LEN_MAX, 3);
+        (void)draw(LEN_MAX, 1);
+        for (int k = 0; k < 64; k++) {
+            touch(0, 4096);
+            g_stage_fail = 1;
+            (void)draw(LEN_MAX, 1);
+        }
+        assert(e->shash_ok && g_samples == 1);
+        if (gpu) g_pageg[0] = ++g_gpu_gen;
+        else touch(0, 1);
+        (void)draw(LEN_MAX, 1);
+        assert(g_patches == 1 && !e->shash_ok && !e->patched);
+        touch(0, 4096);
+        g_stage_fail = 1;
+        (void)draw(LEN_MAX, 1);
+        assert(e->shash_ok && g_samples == 2 && e->schk == g_vk_epoch);
+    }
+    g_perf_write_subpage = 0;
+}
 int main(void) {
+    sample_reuse();
     inpass_promotion();
     pending_reuse();
     staged_reuse();

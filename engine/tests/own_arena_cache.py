@@ -77,7 +77,9 @@ static int create(const VkBufferCreateInfo* info, VkBuffer* buf, VmaAllocation* 
 #define vk_perf_own_drop(n) ((void)(n))
 #define perf_mem_alloc(...) ((void)0)
 #define copy_stats_on() 0
-#define vk_perf_copy(...) ((void)0)
+enum { PK_PATCH, PK_OWN };
+static int own_copies;
+#define vk_perf_copy(kind) (own_copies += (kind) == PK_OWN)
 #define vk_perf_copy_bytes(...) ((void)0)
 #define vk_render_end() (++ends)
 #define copy_barrier(...) (++barriers)
@@ -108,7 +110,9 @@ int main(void) {
     assert(make(5, 65537)->mem == 4);
     assert(vk_buf_reclaim(3, UINT64_MAX) == 65665 && bytes == 65665 && deferred == 3);
     assert(g_own.n == 2 && g_own.head == 3 && g_own.tail == 4);
+    b->shash_ok = 1;
     drop_own(4);
+    assert(!b->shash_ok);
     g_own_arena.slots->bump = OWN_BYTES;
     done = 13;
     assert(make(6, 64)->mem == 5);
@@ -121,6 +125,8 @@ int main(void) {
     vk_buf_arena_destroy();
     vk_buf_arena_destroy();
     assert(!g_own_arena.slots && destroyed == 1 && tracked == deferred);
+    assert(own_copies == 8); /* make() calls only, excluding the patch */
+    own_copies = 0;
     g_perf_uma_own = 1;
     copy.size = 0;
     for (u32 i = 1; i <= 2; ++i) {
@@ -131,7 +137,7 @@ int main(void) {
         assert(g_vb[i].own_arena && g_vb[i].off == (i - 1) * 256);
         assert(!memcmp(mapped_bytes + g_vb[i].off, payload, sizeof payload) && !copy.size);
     }
-    assert(mapped_bytes[0] == 1);
+    assert(mapped_bytes[0] == 1 && !own_copies);
     vk_buf_forget_all();
     vk_buf_arena_destroy();
     map_fail = 1;
@@ -140,8 +146,9 @@ int main(void) {
     vk_buf_forget_all();
     vk_buf_arena_destroy();
 
+    assert(own_copies == 1);
     g_perf_uma_own = 2;
-    ends = copies = barriers = 0;
+    ends = copies = barriers = own_copies = 0;
     g_vb[1].len = sizeof src;
     const u64 before = allocated;
     assert(!make_own_(1, 99, 512, NULL, 1));
@@ -156,24 +163,24 @@ int main(void) {
     assert(slots && !g_own_arena.mapped && slots->bump == OWN_MIN && slots->head == 1);
     assert(!make_own_(1, 99, 512, src, 1)); /* retry must not take another slot */
     assert(slots->bump == OWN_MIN && slots->tail == 1 && allocated == before + 1);
-    assert(!g_vb[1].own && !g_own.n && !ends && !copies && !barriers);
+    assert(!g_vb[1].own && !g_own.n && !ends && !copies && !barriers && !own_copies);
     done = 14;
     arena_collect();
     assert(!slots->head && slots->free_head[0] == 1);
     assert(make_own_(1, 99, 512, src, 0) && g_vb[1].off == 0);
-    assert(ends == 1 && copies == 1 && barriers == 1 && slots->bump == OWN_MIN);
+    assert(ends == 1 && copies == 1 && own_copies == 1 && barriers == 1 && slots->bump == OWN_MIN);
     vk_buf_forget_all();
     vk_buf_arena_destroy();
 
     map_fail = 0;
-    ends = copies = barriers = 0;
+    ends = copies = barriers = own_copies = 0;
     for (int arena = 0; arena <= 1; arena++) {
         g_perf_own_arena = arena;
         g_vb[1].len = sizeof src;
         memset(mapped_bytes, 0, sizeof mapped_bytes);
         assert(make_own_(1, 99, 512, src, 1));
         assert(g_vb[1].own && g_vb[1].own_arena == arena && !memcmp(mapped_bytes, src, sizeof src));
-        assert(!ends && !copies && !barriers);
+        assert(!ends && !copies && !barriers && !own_copies);
         vk_buf_forget_all();
         vk_buf_arena_destroy();
     }

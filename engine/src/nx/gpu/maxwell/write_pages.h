@@ -12,9 +12,12 @@ typedef struct WritePageLeaf WritePageLeaf;
 typedef struct {
     WritePageLeaf* leaf[1u << 16];
     u64 overflow; /* the latest write the table couldn't hold (out of range, no memory), read as covering every page */
+    u8 subpage, stamped;
 } WritePages;
+/* Configure before concurrent use. A nonempty stamp freezes the leaf layout, even on allocation failure. */
+int write_pages_set_subpage(WritePages* t, int on);
 void write_pages_stamp(WritePages* t, u64 a, u64 size, u64 gen);
-/* nonzero if a page of [a,a+size) was stamped with a generation after since */
+/* nonzero if a page (or enabled 64-byte line) of [a,a+size) was stamped with a generation after since */
 int write_pages_since(const WritePages* t, u64 since, u64 a, u64 size);
 
 #endif

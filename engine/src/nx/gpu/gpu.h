@@ -411,6 +411,8 @@ extern u32 g_perf_hold_walk; /* bitmask 0..7: inline HeldSet, disjoint side skip
 extern int g_perf_pend_gain; /* bit 0 checks newly pending pages, bit 1 copies texture headers by word */
 extern int g_perf_draw_fast;
 extern int g_perf_own_defer;
+extern int g_perf_write_subpage;
+void gpu_set_write_subpage(int mode);
 extern int g_perf_src_fast;
 extern int g_perf_own_arena;
 extern int g_perf_dyn_ubo; /* SNX_ARCEUS_PERF_DYN_UBO, reduced to zero if the layout exceeds device limits */
