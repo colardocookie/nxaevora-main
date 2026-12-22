@@ -10,7 +10,7 @@
 
 static uint32_t padded(uint32_t bytes) { return (bytes + NVN_OP_ALIGN - 1) & ~(NVN_OP_ALIGN - 1); }
 
-int g_nvn_oplist_marks, g_perf_nvn_unref;
+int g_nvn_oplist_marks, g_perf_nvn_unref, g_nvn_asagiri_native;
 /* the op stored at pos is marked. One that cannot be (no memory, or past 32 bits) loses the list's marks, never
    the op */
 static void mark(NvnOpList* list, size_t pos) {
@@ -31,8 +31,32 @@ static void mark(NvnOpList* list, size_t pos) {
     }
     list->marks[list->nmarks++] = (uint32_t)pos;
 }
+int nvn_opcode_has_native_side(NvnOpCode code) {
+    switch (code) {
+    case NVN_OP_BIND_STATE:
+    case NVN_OP_BIND_PROGRAM:
+    case NVN_OP_BIND_VERTEX_ATTRIB:
+    case NVN_OP_SET_RASTER:
+    case NVN_OP_REPORT_COUNTER:
+    case NVN_OP_RESET_COUNTER:
+    case NVN_OP_BIND_TEXTURE:
+    case NVN_OP_BIND_BUFFER:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int nvn_oplist_side_append(NvnOpList* list, NvnOpCode code, uint32_t op_ordinal, const void* block,
+                           uint32_t block_bytes) {
+    if (!list || !g_nvn_asagiri_native || !nvn_opcode_has_native_side(code)) return 0;
+    if (op_ordinal >= list->ops) return 0;
+    return nvn_side_append(&list->side, op_ordinal, block, block_bytes);
+}
+
 int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
-    if (code <= NVN_OP_NONE || code >= NVN_OP_COUNT || bytes > NVN_OP_MAX_PAYLOAD || (bytes && !payload)) return 0;
+    if (!list || code <= NVN_OP_NONE || code >= NVN_OP_COUNT) return 0;
+    if (bytes > NVN_OP_MAX_PAYLOAD || (bytes && !payload)) return 0;
     uint32_t body = padded(bytes);
     size_t need = list->used + sizeof(NvnOpHeader) + body;
     if (need > list->cap) {
@@ -49,7 +73,7 @@ int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint
     memset(list->data + list->used + sizeof header + bytes, 0, body - bytes);
     if (code == NVN_OP_FENCE_SYNC || code == NVN_OP_WAIT_SYNC || code == NVN_OP_CALL) {
         if (g_nvn_oplist_marks)
-            mark(list, list->used);
+            mark(list, list->used); /* the offset of the op entry: its header beginning */
         else
             list->marks_lost = 1;
     }
@@ -59,17 +83,28 @@ int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint
 }
 
 int nvn_oplist_next(const NvnOpList* list, size_t* pos, NvnOpHeader* header, const void** payload) {
-    if (*pos + sizeof *header > list->used) return 0;
-    memcpy(header, list->data + *pos, sizeof *header);
-    *payload = list->data + *pos + sizeof *header;
-    *pos += sizeof *header + header->bytes;
+    if (!list || !pos || !header || !payload) return 0;
+    const size_t at = *pos;
+    if (at > list->used || list->used - at < sizeof *header) return 0;
+    memcpy(header, list->data + at, sizeof *header);
+    if (header->bytes > list->used - at - sizeof *header) return 0;
+    *payload = list->data + at + sizeof *header;
+    *pos = at + sizeof *header + header->bytes;
     return 1;
 }
 
 int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, uint64_t* failed) {
     if (!dst || !src || !store || !failed) return 0;
     *failed = 0;
+    const uint32_t base = dst->ops;
+    const NvnNativeSide* src_side = g_nvn_asagiri_native ? src->side : NULL;
+    const int src_side_ok = src_side && nvn_side_valid(src_side);
+    size_t side_pos = NVN_SIDE_HEADER_BYTES;
+    uint32_t side_ordinal = 0, side_bytes = 0;
+    const void* side_block = NULL;
+    int have_side = src_side_ok && nvn_side_next(src_side, &side_pos, &side_ordinal, &side_block, &side_bytes);
     size_t pos = 0;
+    uint32_t src_k = 0;
     NvnOpHeader header;
     const void* payload;
     while (nvn_oplist_next(src, &pos, &header, &payload)) {
@@ -86,6 +121,16 @@ int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, u
             if (header.code == NVN_OP_CALL) nvn_list_unref(store, call);
             return 0;
         }
+        if (src_side_ok) {
+            while (have_side && side_ordinal < src_k)
+                have_side = nvn_side_next(src_side, &side_pos, &side_ordinal, &side_block, &side_bytes);
+            if (have_side && side_ordinal == src_k) {
+                if (nvn_opcode_has_native_side((NvnOpCode)header.code))
+                    (void)nvn_side_append(&dst->side, base + src_k, side_block, side_bytes);
+                have_side = nvn_side_next(src_side, &side_pos, &side_ordinal, &side_block, &side_bytes);
+            }
+        }
+        src_k++;
     }
     return 1;
 }
@@ -93,6 +138,7 @@ int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, u
 void nvn_oplist_free(NvnOpList* list) {
     free(list->data);
     free(list->marks); /* the only place marks go (publish moves them with the list) */
+    nvn_side_free(list->side);
     *list = (NvnOpList){0};
 }
 
@@ -240,3 +286,19 @@ int nvn_owner_claim(uint32_t* owner, uint32_t self) {
 }
 
 void nvn_owner_release(uint32_t* owner) { __atomic_store_n(owner, 0, __ATOMIC_RELEASE); }
+
+const char* const nvn_op_code_names[NVN_OP_COUNT] = {
+    "NONE",          "SET_TEXTURE_POOL", "SET_SAMPLER_POOL",  "SET_RENDER_TARGETS", "SET_VIEWPORT",
+    "SET_SCISSOR",   "CLEAR_COLOR",      "BARRIER",           "CALL",               "SET_STENCIL",
+    "SET_BLEND_COLOR", "SET_ALPHA_REF",  "BIND_TEXTURE",      "BIND_BUFFER",        "BIND_STATE",
+    "DRAW",          "DISPATCH",         "BIND_PROGRAM",      "SET_RASTER",         "BIND_VERTEX_ATTRIB",
+    "BIND_VERTEX_STREAM", "SET_DEPTH_RANGE", "CLEAR_DEPTH_STENCIL", "CLEAR_TEXTURE", "COPY_TEXTURE",
+    "REPORT_COUNTER", "BIND_IMAGE",      "RESET_COUNTER",     "TRANSFORM_FEEDBACK", "SIGNAL_EVENT",
+    "WAIT_EVENT",    "REPORT_VALUE",     "FENCE_SYNC",        "WAIT_SYNC",          "COPY_BUFFER",
+    "CLEAR_BUFFER",  "UPDATE_UNIFORM",   "COPY_BUFFER_TEXTURE", "DOWNSAMPLE"
+};
+
+const char* nvn_op_code_name(NvnOpCode code) {
+    if ((unsigned)code >= NVN_OP_COUNT) return "?";
+    return nvn_op_code_names[code];
+}

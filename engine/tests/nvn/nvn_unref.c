@@ -132,12 +132,34 @@ static void test_truncated_call_safe(void) {
     nvn_list_store_free(&store);
 }
 
+static void test_side_freed_on_last_unref(void) {
+    NvnListStore store = {0};
+    g_nvn_oplist_marks = 0;
+    g_perf_nvn_unref = 0;
+    g_nvn_asagiri_native = 1;
+    NvnOpList child = {0};
+    NvnOpBindTexture bind = {0, 0, 0, 0};
+    NvnNativeBindTexture side;
+    memset(&side, 0, sizeof side);
+    side.header.native_version = NVN_NATIVE_VERSION;
+    side.header.native_bytes = (uint32_t)sizeof side;
+    assert(nvn_oplist_append(&child, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+    assert(nvn_oplist_side_append(&child, NVN_OP_BIND_TEXTURE, 0, &side, sizeof side));
+    const uint64_t h = nvn_list_publish(&store, &child);
+    assert(h != 0 && child.side == NULL && store.slot[0]->list.side != NULL);
+    nvn_list_unref(&store, h);
+    assert(nvn_list_live(&store) == 0 && store.slot[0]->list.side == NULL && store.slot[0]->list.data == NULL);
+    g_nvn_asagiri_native = 0;
+    nvn_list_store_free(&store);
+}
+
 int main(void) {
     test_parse();
     test_marks_toggle_no_leak();
     test_inline_stack_spill_and_mixed_marks(0);
     test_inline_stack_spill_and_mixed_marks(1);
     test_truncated_call_safe();
+    test_side_freed_on_last_unref();
     printf("nvn_unref: all tests passed\n");
     return 0;
 }
