@@ -2528,6 +2528,24 @@ static int texture_index_find(u64 pool, uint32_t pool_generation, uint32_t mode,
     *texture = found;
     return 1;
 }
+typedef struct {
+    uint64_t at;
+} TextureDescriptorWriteCtx;
+typedef struct {
+    uint64_t pool, texture;
+    uint32_t mode, index;
+} TextureIndexRememberCtx;
+static void descriptor_word_write(void* ctx, uint32_t index, uint32_t word) {
+    const TextureDescriptorWriteCtx* write = ctx;
+    gw32(write->at + (uint64_t)index * sizeof(uint32_t), word);
+}
+static int texture_index_remember_cb(void* ctx) {
+    const TextureIndexRememberCtx* remember = ctx;
+    const NvnObj* pool = nvn_objtab_find(&objs, remember->pool);
+    if (!pool) return 0;
+    return texture_index_remember(remember->pool, pool->generation, remember->mode, remember->index,
+                                  remember->texture);
+}
 static void texture_pool_register(CPU* c, NvnTextureDescriptorMode mode) {
     uint64_t at;
     if (!descriptor_destination(c, NVN_OBJ_TEXTURE_POOL, "texture registration", NVN_TEXTURE_DESCRIPTOR_BYTES, &at)) return;
@@ -2552,15 +2570,14 @@ static void texture_pool_register(CPU* c, NvnTextureDescriptorMode mode) {
             (unsigned)result, (unsigned long long)c->x[2]);
         return;
     }
-    const NvnObj* pool = nvn_objtab_find(&objs, c->x[0]);
-    if (!pool ||
-        !texture_index_remember(c->x[0], pool->generation, (uint32_t)mode, (uint32_t)c->x[1], c->x[2])) {
+    TextureDescriptorWriteCtx write = {at};
+    TextureIndexRememberCtx remember = {c->x[0], c->x[2], (uint32_t)mode, (uint32_t)c->x[1]};
+    if (!nvn_side_descriptor_register(words, NVN_TEXTURE_DESCRIPTOR_WORDS, descriptor_word_write, &write,
+                                      texture_index_remember_cb, &remember)) {
         LOG_LIMIT(TEXTURE_INDEX_LOG_LIMIT,
                   "nvn-native: texture registration index=%u texture=%llx: cannot keep the index map\n",
                   (uint32_t)c->x[1], (unsigned long long)c->x[2]);
-        return;
     }
-    for (unsigned i = 0; i < NVN_TEXTURE_DESCRIPTOR_WORDS; i++) gw32(at + i * sizeof(uint32_t), words[i]);
 }
 static void h_texture_pool_register_texture(CPU* c, u64 entry) {
     (void)entry;
@@ -3369,6 +3386,8 @@ static void h_command_buffer_begin_recording(CPU* c, u64 entry) {
             nvn_oplist_free(&cb->open);
         }
         cb->recording = 1;
+        cb->texture_pool = 0;
+        cb->texture_pool_generation = 0;
     }
     command_unhold(&hold);
 }
@@ -3400,7 +3419,7 @@ static void h_command_buffer_end_recording(CPU* c, u64 entry) {
     command_unhold(&hold);
 }
 static int command_record_append(CommandBufferRec* cb, u64 addr, const char* operation, NvnOpCode code,
-                                 const void* payload, uint32_t raw_bytes, uint32_t native_bytes) {
+                                 const void* payload, uint32_t payload_bytes) {
     if (!cb->recording) {
         cb->dropped_ops++;
         __atomic_fetch_add(&dropped_ops, 1, __ATOMIC_RELAXED);
@@ -3408,7 +3427,7 @@ static int command_record_append(CommandBufferRec* cb, u64 addr, const char* ope
                     (unsigned long long)addr);
         return 0;
     }
-    if (!nvn_oplist_append(&cb->open, code, payload, raw_bytes, native_bytes))
+    if (!nvn_oplist_append(&cb->open, code, payload, payload_bytes))
         fatal("nvn-native: out of memory for a command op\n");
     return 1;
 }
@@ -3416,25 +3435,35 @@ static int command_record_append(CommandBufferRec* cb, u64 addr, const char* ope
    1 when the op is stored, 0 when it was dropped. */
 static int command_record(CommandBufferRec* cb, u64 addr, const char* operation, NvnOpCode code, const void* payload,
                           uint32_t bytes) {
-    return command_record_append(cb, addr, operation, code, payload, bytes, 0u);
+    return command_record_append(cb, addr, operation, code, payload, bytes);
 }
 static void command_dropped(CommandBufferRec* cb, const char* operation, const char* reason, u64 value) {
     cb->dropped_ops++;
     __atomic_fetch_add(&dropped_ops, 1, __ATOMIC_RELAXED);
     COMMAND_LOG("nvn-native: %s %s (%llx): dropped\n", operation, reason, (unsigned long long)value);
 }
-/* Appends one op with the native block copied after the legacy payload in one contiguous buffer. */
+/* Appends one raw op first. With the native switch on, runs produce for its side block; a refused or failed block
+   keeps the raw op and omits only its side record. */
 static int command_record_native(CommandBufferRec* cb, u64 addr, const char* operation, NvnOpCode code,
-                                 const void* raw, uint32_t raw_bytes, const void* native, uint32_t native_bytes) {
-    if (!cb || !raw || !raw_bytes || (native_bytes && !native) || raw_bytes > NVN_OP_MAX_PAYLOAD ||
-        native_bytes > NVN_OP_MAX_PAYLOAD - raw_bytes) {
-        if (cb) command_dropped(cb, operation, "native payload", ((u64)raw_bytes << 32) | native_bytes);
+                                 const void* raw, uint32_t raw_bytes, NvnSideProduceFn produce, void* produce_ctx,
+                                 void* block, uint32_t block_cap) {
+    if (!cb || !raw || !raw_bytes || raw_bytes > NVN_OP_MAX_PAYLOAD) {
+        if (cb) command_dropped(cb, operation, "native payload", ((u64)raw_bytes << 32) | block_cap);
         return 0;
     }
-    uint8_t payload[NVN_OP_MAX_PAYLOAD];
-    memcpy(payload, raw, raw_bytes);
-    if (native_bytes) memcpy(payload + raw_bytes, native, native_bytes);
-    return command_record_append(cb, addr, operation, code, payload, raw_bytes, native_bytes);
+    if (!command_record_append(cb, addr, operation, code, raw, raw_bytes)) return 0;
+    if (!g_nvn_asagiri_native || !produce) return 1;
+    const uint32_t ordinal = cb->open.ops - 1u;
+    const uint32_t block_bytes = nvn_side_produce(produce, produce_ctx, block, block_cap);
+    if (!block_bytes) {
+        COMMAND_LOG("nvn-native: %s native side omitted: builder refused ordinal=%u\n", operation, ordinal);
+        return 1;
+    }
+    if (!nvn_oplist_side_append(&cb->open, code, ordinal, block, block_bytes)) {
+        COMMAND_LOG("nvn-native: %s native side omitted: record refused ordinal=%u bytes=%u\n", operation, ordinal,
+                    block_bytes);
+    }
+    return 1;
 }
 static int command_object(u64 addr, NvnObjKind kind, uint32_t* generation) {
     NvnObj* o = nvn_objtab_find(&objs, addr);
@@ -3705,6 +3734,13 @@ static int command_resolve_buffer(u64 addr, u64 size, u64* buffer, uint32_t* gen
     *generation = found_generation;
     return 1;
 }
+typedef struct {
+    const NvnOpBindState* op;
+} BindStateNativeCtx;
+static uint32_t bind_state_native_produce(void* ctx, void* block, uint32_t cap) {
+    if (!block || cap < sizeof(NvnNativeBindStateBlock)) return 0;
+    return bind_state_native_build(((const BindStateNativeCtx*)ctx)->op, block);
+}
 #define COMMAND_REFUSE_LOG_LIMIT 16u /* log lines for the refusals of the U4 command functions */
 /* A refused command: the name, the reason and the arguments. Nothing is recorded; these library functions return
    void, so there is no result to keep. */
@@ -3724,8 +3760,9 @@ static void command_state_record(CommandBufferRec* cb, u64 addr, const char* ope
     NvnOpBindState op = {(uint32_t)kind, count};
     memcpy(op.w, words, (size_t)count * sizeof words[0]);
     NvnNativeBindStateBlock native;
-    const uint32_t native_bytes = bind_state_native_build(&op, &native);
-    command_record_native(cb, addr, operation, NVN_OP_BIND_STATE, &op, sizeof op, &native, native_bytes);
+    BindStateNativeCtx produce = {&op};
+    command_record_native(cb, addr, operation, NVN_OP_BIND_STATE, &op, sizeof op, bind_state_native_produce, &produce,
+                          &native, (uint32_t)sizeof native);
 }
 #define COMMAND_REFUSE_HANDLER(handler, operation, reason)                                      \
     static void h_command_buffer_##handler(CPU* c, u64 entry) {                                 \
@@ -4015,22 +4052,36 @@ static int command_bind_range_ok(CommandBufferRec* cb, const char* operation, ui
     }
     return 1;
 }
+typedef struct {
+    const CommandBufferRec* cb;
+    const NvnOpBindTexture* op;
+    const char* operation;
+} BindTextureNativeCtx;
+static uint32_t bind_texture_native_produce(void* ctx, void* block, uint32_t cap) {
+    if (!block || cap < sizeof(NvnNativeBindTexture)) return 0;
+    const BindTextureNativeCtx* produce = ctx;
+    NvnNativeBindTexture* native = block;
+    memset(native, 0, sizeof *native);
+    native_header_set(&native->header, (uint32_t)sizeof *native);
+    u64 texture = 0;
+    uint32_t generation = 0;
+    if (command_resolve_texture(produce->cb, produce->op->handle, &texture, &generation)) {
+        native->texture = texture;
+        native->generation = generation;
+        native->resolved = 1;
+    } else {
+        LOG_LIMIT(TEXTURE_INDEX_LOG_LIMIT, "nvn-native: %s handle=%llx does not name a live texture\n",
+                  produce->operation, (unsigned long long)produce->op->handle);
+    }
+    return (uint32_t)sizeof *native;
+}
 /* Resolves the texture handle and records one bind with its native object reference. */
 static void command_bind_texture_record(CommandBufferRec* cb, u64 addr, const char* operation,
                                         const NvnOpBindTexture* op) {
-    NvnNativeBindTexture native = {0};
-    native_header_set(&native.header, (uint32_t)sizeof native);
-    u64 texture = 0;
-    uint32_t generation = 0;
-    if (command_resolve_texture(cb, op->handle, &texture, &generation)) {
-        native.texture = texture;
-        native.generation = generation;
-        native.resolved = 1;
-    } else {
-        LOG_LIMIT(TEXTURE_INDEX_LOG_LIMIT, "nvn-native: %s handle=%llx does not name a live texture\n", operation,
-                  (unsigned long long)op->handle);
-    }
-    command_record_native(cb, addr, operation, NVN_OP_BIND_TEXTURE, op, sizeof *op, &native, sizeof native);
+    NvnNativeBindTexture native;
+    BindTextureNativeCtx produce = {cb, op, operation};
+    command_record_native(cb, addr, operation, NVN_OP_BIND_TEXTURE, op, sizeof *op, bind_texture_native_produce,
+                          &produce, &native, (uint32_t)sizeof native);
 }
 /* nvnCommandBufferBindTexture(cb, stage, slot, handle). The library checks neither the stage nor the slot; the host
    refuses a value that its bind table cannot hold. */
@@ -4070,23 +4121,36 @@ static void h_command_buffer_bind_textures(CPU* c, u64 entry) {
     }
     command_unhold(&hold);
 }
+typedef struct {
+    const NvnOpBindBuffer* op;
+    const char* operation;
+} BindBufferNativeCtx;
+static uint32_t bind_buffer_native_produce(void* ctx, void* block, uint32_t cap) {
+    if (!block || cap < sizeof(NvnNativeBindBuffer)) return 0;
+    const BindBufferNativeCtx* produce = ctx;
+    NvnNativeBindBuffer* native = block;
+    memset(native, 0, sizeof *native);
+    native_header_set(&native->header, (uint32_t)sizeof *native);
+    u64 buffer = 0;
+    uint32_t generation = 0;
+    if (command_resolve_buffer(produce->op->addr, produce->op->size, &buffer, &generation)) {
+        native->buffer = buffer;
+        native->generation = generation;
+        native->resolved = 1;
+    } else {
+        LOG_LIMIT(COMMAND_BUFFER_RESOLVE_LOG_LIMIT,
+                  "nvn-native: %s addr=%llx size=%llx does not name a live buffer\n", produce->operation,
+                  (unsigned long long)produce->op->addr, (unsigned long long)produce->op->size);
+    }
+    return (uint32_t)sizeof *native;
+}
 /* Resolves the guest address to a live buffer and records the bind with its native object reference. */
 static void command_bind_buffer_record(CommandBufferRec* cb, u64 addr, const char* operation,
                                        const NvnOpBindBuffer* op) {
-    NvnNativeBindBuffer native = {0};
-    native_header_set(&native.header, (uint32_t)sizeof native);
-    u64 buffer = 0;
-    uint32_t generation = 0;
-    if (command_resolve_buffer(op->addr, op->size, &buffer, &generation)) {
-        native.buffer = buffer;
-        native.generation = generation;
-        native.resolved = 1;
-    } else {
-        LOG_LIMIT(COMMAND_BUFFER_RESOLVE_LOG_LIMIT,
-                  "nvn-native: %s addr=%llx size=%llx does not name a live buffer\n", operation,
-                  (unsigned long long)op->addr, (unsigned long long)op->size);
-    }
-    command_record_native(cb, addr, operation, NVN_OP_BIND_BUFFER, op, sizeof *op, &native, sizeof native);
+    NvnNativeBindBuffer native;
+    BindBufferNativeCtx produce = {op, operation};
+    command_record_native(cb, addr, operation, NVN_OP_BIND_BUFFER, op, sizeof *op, bind_buffer_native_produce,
+                          &produce, &native, (uint32_t)sizeof native);
 }
 /* One buffer bind: the stage, the slot limit and the bind table are the host's; the library checks none of them. */
 static void command_bind_buffer(CommandBufferRec* cb, u64 addr, const char* operation, NvnBindKind kind,
@@ -4239,8 +4303,9 @@ static void command_bind_state(CommandBufferRec* cb, u64 addr, u64 state_addr, c
         command_dropped(cb, operation, "blend advanced mode is not supported", op.w[0]);
     } else {
         NvnNativeBindStateBlock native;
-        const uint32_t native_bytes = bind_state_native_build(&op, &native);
-        command_record_native(cb, addr, operation, NVN_OP_BIND_STATE, &op, sizeof op, &native, native_bytes);
+        BindStateNativeCtx produce = {&op};
+        command_record_native(cb, addr, operation, NVN_OP_BIND_STATE, &op, sizeof op, bind_state_native_produce,
+                              &produce, &native, (uint32_t)sizeof native);
     }
 }
 #define BIND_STATE_HANDLER(name, operation, kind)                        \
@@ -4799,6 +4864,18 @@ static void program_native_build(const NvnOpBindProgram* op, uint32_t generation
     native->header.native_bytes =
         NVN_NATIVE_PROGRAM_HEADER_BYTES + native->stage_count * NVN_NATIVE_PROGRAM_STAGE_BYTES;
 }
+typedef struct {
+    const NvnOpBindProgram* op;
+} ProgramNativeCtx;
+static uint32_t program_native_produce(void* ctx, void* block, uint32_t cap) {
+    if (!block || cap < sizeof(NvnNativeBindProgram)) return 0;
+    const NvnOpBindProgram* op = ((const ProgramNativeCtx*)ctx)->op;
+    uint32_t generation = 0;
+    if (!command_object(op->program, NVN_OBJ_PROGRAM, &generation)) return 0;
+    NvnNativeBindProgram* native = block;
+    program_native_build(op, generation, native);
+    return native->header.native_bytes;
+}
 /* The library does nothing for a null program or an empty stage mask. */
 static void h_command_buffer_bind_program(CPU* c, u64 entry) {
     (void)entry;
@@ -4811,32 +4888,37 @@ static void h_command_buffer_bind_program(CPU* c, u64 entry) {
             command_dropped(cb, name, "unknown stage bits", op.stage_mask);
         else {
             const ProgramRec* program = known_record(op.program, NVN_OBJ_PROGRAM);
-            uint32_t generation = 0;
-            if (!program)
+            if (!program) {
                 command_dropped(cb, name, "unknown program", op.program);
-            else if (!command_object(op.program, NVN_OBJ_PROGRAM, &generation))
-                command_dropped(cb, name, "unknown program", op.program);
-            else {
+            } else {
                 op.program_mask = program->stage_mask;
                 op.set_ns = program->set_ns;
                 op.word_count = nvn_bind_program_words(program->stage_mask, program->words, program->word_count,
                                                        op.words);
                 NvnNativeBindProgram native;
-                program_native_build(&op, generation, &native);
-                command_record_native(cb, c->x[0], name, NVN_OP_BIND_PROGRAM, &op, sizeof op, &native,
-                                      native.header.native_bytes);
+                ProgramNativeCtx produce = {&op};
+                command_record_native(cb, c->x[0], name, NVN_OP_BIND_PROGRAM, &op, sizeof op,
+                                      program_native_produce, &produce, &native, (uint32_t)sizeof native);
             }
         }
     }
     command_unhold(&hold);
+}
+typedef struct {
+    const NvnOpRaster* op;
+} RasterNativeCtx;
+static uint32_t raster_native_produce(void* ctx, void* block, uint32_t cap) {
+    if (!block || cap < sizeof(NvnNativeRasterBlock)) return 0;
+    return raster_native_build(((const RasterNativeCtx*)ctx)->op, block);
 }
 /* The words are raw: an enable word as given and a float as its 32-bit bits. The replay maps them to methods. */
 static void command_raster(CommandBufferRec* cb, u64 addr, const char* operation, NvnRasterKind which,
                            uint32_t w0, uint32_t w1, uint32_t w2) {
     NvnOpRaster op = {(uint32_t)which, {w0, w1, w2}};
     NvnNativeRasterBlock native;
-    const uint32_t native_bytes = raster_native_build(&op, &native);
-    command_record_native(cb, addr, operation, NVN_OP_SET_RASTER, &op, sizeof op, &native, native_bytes);
+    RasterNativeCtx produce = {&op};
+    command_record_native(cb, addr, operation, NVN_OP_SET_RASTER, &op, sizeof op, raster_native_produce, &produce,
+                          &native, (uint32_t)sizeof native);
 }
 #define COMMAND_RASTER_HANDLER(name, operation, which, w0, w1, w2)                    \
     static void h_command_buffer_##name(CPU* c, u64 entry) {                           \
@@ -4879,6 +4961,13 @@ static int command_bind_vertex_count(CommandBufferRec* cb, const char* operation
     *count = n;
     return 1;
 }
+typedef struct {
+    const NvnOpBindVertexAttrib* op;
+} VertexAttribNativeCtx;
+static uint32_t vertex_attrib_native_produce(void* ctx, void* block, uint32_t cap) {
+    if (!block || cap < sizeof(NvnNativeBindVertexAttrib)) return 0;
+    return vertex_attrib_native_build(((const VertexAttribNativeCtx*)ctx)->op, block);
+}
 static void command_bind_vertex_attrib(CommandBufferRec* cb, u64 addr, const char* operation, uint32_t count,
                                        u64 states) {
     if (!command_bind_vertex_count(cb, operation, states, &count, NVN_VERTEX_ATTRIB_MAX)) return;
@@ -4889,8 +4978,9 @@ static void command_bind_vertex_attrib(CommandBufferRec* cb, u64 addr, const cha
         op.w[i] = w ? w[0] : zero[0];
     }
     NvnNativeBindVertexAttrib native;
-    const uint32_t native_bytes = vertex_attrib_native_build(&op, &native);
-    command_record_native(cb, addr, operation, NVN_OP_BIND_VERTEX_ATTRIB, &op, sizeof op, &native, native_bytes);
+    VertexAttribNativeCtx produce = {&op};
+    command_record_native(cb, addr, operation, NVN_OP_BIND_VERTEX_ATTRIB, &op, sizeof op,
+                          vertex_attrib_native_produce, &produce, &native, (uint32_t)sizeof native);
 }
 static void command_bind_vertex_stream(CommandBufferRec* cb, u64 addr, const char* operation, uint32_t count,
                                        u64 states) {
@@ -5304,6 +5394,26 @@ static void h_command_buffer_tiled_downsample_texture_view(CPU* c, u64 entry) {
     (void)entry;
     command_downsample(c, "nvnCommandBufferTiledDownsampleTextureView", 1, 1);
 }
+typedef struct {
+    const NvnOpReportCounter* op;
+} ReportNativeCtx;
+static uint32_t report_counter_native_produce(void* ctx, void* block, uint32_t cap) {
+    if (!block || cap < sizeof(NvnNativeReportCounter)) return 0;
+    const NvnOpReportCounter* op = ((const ReportNativeCtx*)ctx)->op;
+    NvnNativeReportCounter* native = block;
+    memset(native, 0, sizeof *native);
+    native_header_set(&native->header, (uint32_t)sizeof *native);
+    native->counter_type = op->type;
+    native->address = op->address;
+    native->query_kind = op->type == NVN_REPORT_TYPE_MAX
+                             ? NVN_REPORT_QUERY_TIMESTAMP
+                             : (op->type == NVN_NATIVE_REPORT_TYPE_MULTI ? NVN_REPORT_QUERY_MULTI
+                                                                         : NVN_REPORT_QUERY_SINGLE);
+    native->report_count =
+        native->query_kind == NVN_REPORT_QUERY_MULTI ? NVN_NATIVE_REPORT_COUNT_MULTI : NVN_NATIVE_REPORT_COUNT_ONE;
+    native->stride = NVN_NATIVE_REPORT_STRIDE_BYTES;
+    return (uint32_t)sizeof *native;
+}
 static void h_command_buffer_report_counter(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
@@ -5314,19 +5424,10 @@ static void h_command_buffer_report_counter(CPU* c, u64 entry) {
         if (op.type > NVN_REPORT_TYPE_MAX) {
             command_dropped(cb, name, "report type", op.type);
         } else {
-            NvnNativeReportCounter native = {0};
-            native_header_set(&native.header, (uint32_t)sizeof native);
-            native.counter_type = op.type;
-            native.address = op.address;
-            native.query_kind = op.type == NVN_REPORT_TYPE_MAX
-                                    ? NVN_REPORT_QUERY_TIMESTAMP
-                                    : (op.type == NVN_NATIVE_REPORT_TYPE_MULTI ? NVN_REPORT_QUERY_MULTI
-                                                                               : NVN_REPORT_QUERY_SINGLE);
-            native.report_count = native.query_kind == NVN_REPORT_QUERY_MULTI ? NVN_NATIVE_REPORT_COUNT_MULTI
-                                                                              : NVN_NATIVE_REPORT_COUNT_ONE;
-            native.stride = NVN_NATIVE_REPORT_STRIDE_BYTES;
-            command_record_native(cb, c->x[0], name, NVN_OP_REPORT_COUNTER, &op, sizeof op, &native,
-                                  (uint32_t)sizeof native);
+            NvnNativeReportCounter native;
+            ReportNativeCtx produce = {&op};
+            command_record_native(cb, c->x[0], name, NVN_OP_REPORT_COUNTER, &op, sizeof op,
+                                  report_counter_native_produce, &produce, &native, (uint32_t)sizeof native);
         }
     }
     command_unhold(&hold);
@@ -5632,6 +5733,19 @@ static void h_command_buffer_set_conservative_raster_dilate(CPU* c, u64 entry) {
     }
     command_unhold(&hold);
 }
+typedef struct {
+    const NvnOpResetCounter* op;
+} ResetNativeCtx;
+static uint32_t reset_counter_native_produce(void* ctx, void* block, uint32_t cap) {
+    if (!block || cap < sizeof(NvnNativeResetCounter)) return 0;
+    const NvnOpResetCounter* op = ((const ResetNativeCtx*)ctx)->op;
+    NvnNativeResetCounter* native = block;
+    memset(native, 0, sizeof *native);
+    native_header_set(&native->header, (uint32_t)sizeof *native);
+    native->counter_type = op->type;
+    native->reset_word_table_index = op->type;
+    return (uint32_t)sizeof *native;
+}
 static void h_command_buffer_reset_counter(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
@@ -5643,12 +5757,10 @@ static void h_command_buffer_reset_counter(CPU* c, u64 entry) {
         if (!nvn_reset_counter_word(op.type, &word)) {
             command_dropped(cb, name, "counter type", op.type);
         } else {
-            NvnNativeResetCounter native = {0};
-            native_header_set(&native.header, (uint32_t)sizeof native);
-            native.counter_type = op.type;
-            native.reset_word_table_index = op.type;
-            command_record_native(cb, c->x[0], name, NVN_OP_RESET_COUNTER, &op, sizeof op, &native,
-                                  (uint32_t)sizeof native);
+            NvnNativeResetCounter native;
+            ResetNativeCtx produce = {&op};
+            command_record_native(cb, c->x[0], name, NVN_OP_RESET_COUNTER, &op, sizeof op, reset_counter_native_produce,
+                                  &produce, &native, (uint32_t)sizeof native);
         }
     }
     command_unhold(&hold);

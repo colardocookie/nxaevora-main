@@ -355,7 +355,7 @@ uint32_t nvn_clear_buffer_words(uint64_t dst, uint64_t size, uint32_t value, uin
 #define NVN_UPDATE_UNIFORM_CHUNK_WORDS 127u
 #define NVN_UPDATE_UNIFORM_WORD_BYTES 4u
 #define NVN_UPDATE_UNIFORM_HEADER_BYTES 24u /* the fixed NvnOpUpdateUniform fields before data[] */
-#define NVN_UPDATE_UNIFORM_PAYLOAD_MAX 2048u /* one op payload, the same as NVN_OP_MAX_PAYLOAD */
+#define NVN_UPDATE_UNIFORM_PAYLOAD_MAX 768u /* one op payload, the same as NVN_OP_MAX_PAYLOAD */
 #define NVN_UPDATE_UNIFORM_FIXED_WORDS 6u    /* the 0x8E0 run of 4 words and the 0x68B PipeNop header */
 #define NVN_UPDATE_UNIFORM_DATA_WORDS \
     ((NVN_UPDATE_UNIFORM_PAYLOAD_MAX - NVN_UPDATE_UNIFORM_HEADER_BYTES) / NVN_UPDATE_UNIFORM_WORD_BYTES)

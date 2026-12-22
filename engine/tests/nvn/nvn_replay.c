@@ -318,7 +318,7 @@ static void test_viewport(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     NvnOpViewport vp = {0, 0.0f, 0.0f, 640.0f, 480.0f};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &vp, sizeof vp, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &vp, sizeof vp));
     nvn_replay_list(&env, &l, &st);
     CHECK(has_write(&k, 0x280, 0x43A00000u)); /* 640/2 = 320 */
     CHECK(has_write(&k, 0x281, 0x43700000u)); /* 480/2 = 240 */
@@ -338,7 +338,7 @@ static void test_viewport_flip(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     NvnOpViewport vp = {1, 0.0f, 0.0f, 800.0f, 600.0f};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &vp, sizeof vp, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &vp, sizeof vp));
     nvn_replay_list(&env, &l, &st);
     CHECK(has_write(&k, 0x288, 0x43C80000u)); /* 800/2 = 400 */
     CHECK(has_write(&k, 0x289, 0xC3960000u)); /* -(600/2) = -300 */
@@ -356,7 +356,7 @@ static void test_viewport_fractional(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     NvnOpViewport vp = {2, 1.5f, 2.25f, 3.0f, 4.0f};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &vp, sizeof vp, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &vp, sizeof vp));
     nvn_replay_list(&env, &l, &st);
     CHECK(has_write(&k, 0x290, 0x3FC00000u)); /* 3/2 = 1.5 */
     CHECK(has_write(&k, 0x291, 0x40000000u)); /* 4/2 = 2 */
@@ -375,8 +375,8 @@ static void test_scissor(void) {
     NvnReplayStats st = {0};
     NvnOpScissor negative = {0, -5, -10, 20, 30};
     NvnOpScissor empty = {1, 0, 0, 0, 10};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_SCISSOR, &negative, sizeof negative, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_SCISSOR, &empty, sizeof empty, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_SCISSOR, &negative, sizeof negative));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_SCISSOR, &empty, sizeof empty));
     nvn_replay_list(&env, &l, &st);
     CHECK(has_write(&k, 0x381, 0x000F0000u)); /* max(-5,0)=0, min(-5+20, 0xFFFF)=15 */
     CHECK(has_write(&k, 0x382, 0x00140000u)); /* max(-10,0)=0, min(-10+30, 0xFFFF)=20 */
@@ -393,7 +393,7 @@ static void test_scissor_clamp(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     NvnOpScissor clamp = {2, 65000, 0, 1000, 1};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_SCISSOR, &clamp, sizeof clamp, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_SCISSOR, &clamp, sizeof clamp));
     nvn_replay_list(&env, &l, &st);
     CHECK(has_write(&k, 0x389, 0xFFFFFDE8u)); /* 65000, end clamped to 0xFFFF */
     CHECK(has_write(&k, 0x38A, 0x00010000u)); /* 0..1 */
@@ -409,7 +409,7 @@ static void test_clear_layers(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     k.reg = 0;
-    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_COLOR, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_COLOR, &op, sizeof op));
     nvn_replay_list(&env, &l, &st);
     CHECK(has_write(&k, 0x360, 0x3F800000u) && has_write(&k, 0x363, 0x40800000u));
     CHECK(!has_method(&k, 0x674));
@@ -423,7 +423,7 @@ static void test_clear_layers(void) {
     NvnReplayStats st1 = {0};
     NvnOpList l1 = {0};
     k1.reg = 1;
-    CHECK(nvn_oplist_append(&l1, NVN_OP_CLEAR_COLOR, &op1, sizeof op1, 0));
+    CHECK(nvn_oplist_append(&l1, NVN_OP_CLEAR_COLOR, &op1, sizeof op1));
     nvn_replay_list(&env1, &l1, &st1);
     CHECK(has_write(&k1, 0x674, 0x54u));
     CHECK(st1.methods == 10 && st1.faults == 0);
@@ -440,7 +440,7 @@ static void test_clear_layers(void) {
     NvnReplayStats st3 = {0};
     NvnOpList l3 = {0};
     k3.reg = 3;
-    CHECK(nvn_oplist_append(&l3, NVN_OP_CLEAR_COLOR, &op3, sizeof op3, 0));
+    CHECK(nvn_oplist_append(&l3, NVN_OP_CLEAR_COLOR, &op3, sizeof op3));
     nvn_replay_list(&env3, &l3, &st3);
     CHECK(has_write(&k3, 0x674, 0xA8u));
     CHECK(has_write(&k3, 0x674, 0x4A8u));
@@ -456,7 +456,7 @@ static void test_clear_layer_limit(void) {
     NvnReplayStats st = {0};
     NvnOpClearColor op = {0, 0xFu, {1u, 2u, 3u, 4u}};
     k.reg = NVN_REPLAY_LAYER_MAX + 1u;
-    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_COLOR, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_COLOR, &op, sizeof op));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 1 && k.fault_count == 1);
     CHECK(st.replayed[NVN_OP_CLEAR_COLOR] == 0);
@@ -473,7 +473,7 @@ static void test_pool(void) {
     NvnReplayStats st = {0};
     NvnOpPool pool = {0x1000u, 1u, 0u};
     mock_add_pool(&k, NVN_OP_SET_TEXTURE_POOL, 0x1000u, 0x123456789Aull, 5u);
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_TEXTURE_POOL, &pool, sizeof pool, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_TEXTURE_POOL, &pool, sizeof pool));
     nvn_replay_list(&env, &l, &st);
     CHECK(has_write(&k, 0x55D, 0x12u));
     CHECK(has_write(&k, 0x55E, 0x3456789Au));
@@ -492,7 +492,7 @@ static void test_pool(void) {
     NvnReplayStats sts = {0};
     NvnOpPool sampler = {0x2000u, 2u, 0u};
     mock_add_pool(&ks, NVN_OP_SET_SAMPLER_POOL, 0x2000u, 0xABCDEF0123ull, 1u);
-    CHECK(nvn_oplist_append(&ls, NVN_OP_SET_SAMPLER_POOL, &sampler, sizeof sampler, 0));
+    CHECK(nvn_oplist_append(&ls, NVN_OP_SET_SAMPLER_POOL, &sampler, sizeof sampler));
     nvn_replay_list(&envs, &ls, &sts);
     CHECK(has_write(&ks, 0x557, 0xABu));
     CHECK(has_write(&ks, 0x558, 0xCDEF0123u));
@@ -512,7 +512,7 @@ static void test_pool(void) {
     NvnReplayStats stn = {0};
     NvnOpPool null_pool = {0x5000u, 3u, 0u};
     mock_add_pool(&kn, NVN_OP_SET_TEXTURE_POOL, 0x5000u, 0x123456789Aull, 5u);
-    CHECK(nvn_oplist_append(&ln, NVN_OP_SET_TEXTURE_POOL, &null_pool, sizeof null_pool, 0));
+    CHECK(nvn_oplist_append(&ln, NVN_OP_SET_TEXTURE_POOL, &null_pool, sizeof null_pool));
     nvn_replay_list(&envn, &ln, &stn);
     CHECK(stn.faults == 1 && stn.methods == 0 && kn.write_count == 0 && kn.fault_count == 1);
     CHECK(stn.replayed[NVN_OP_SET_TEXTURE_POOL] == 0 && kn.last_fault_value == 0x5000u);
@@ -525,7 +525,7 @@ static void test_pool(void) {
     NvnOpList lg = {0};
     NvnReplayStats stg = {0};
     NvnOpPool gone = {0x3000u, 0u, 0u};
-    CHECK(nvn_oplist_append(&lg, NVN_OP_SET_TEXTURE_POOL, &gone, sizeof gone, 0));
+    CHECK(nvn_oplist_append(&lg, NVN_OP_SET_TEXTURE_POOL, &gone, sizeof gone));
     nvn_replay_list(&envg, &lg, &stg);
     CHECK(stg.faults == 1 && stg.methods == 0 && stg.replayed[NVN_OP_SET_TEXTURE_POOL] == 0);
     CHECK(kg.last_fault_value == 0x3000u);
@@ -538,7 +538,7 @@ static void test_pool(void) {
     NvnReplayStats ste = {0};
     NvnOpPool empty = {0x4000u, 0u, 0u};
     mock_add_pool(&ke, NVN_OP_SET_TEXTURE_POOL, 0x4000u, 0x1000u, 0u);
-    CHECK(nvn_oplist_append(&le, NVN_OP_SET_TEXTURE_POOL, &empty, sizeof empty, 0));
+    CHECK(nvn_oplist_append(&le, NVN_OP_SET_TEXTURE_POOL, &empty, sizeof empty));
     nvn_replay_list(&enve, &le, &ste);
     CHECK(ste.faults == 1 && ste.methods == 0);
     nvn_oplist_free(&le);
@@ -554,7 +554,7 @@ static void test_render_targets(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     k.render_targets_ok = 1;
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RENDER_TARGETS, &rt, sizeof rt, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RENDER_TARGETS, &rt, sizeof rt));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.render_target_calls == 1 && st.replayed[NVN_OP_SET_RENDER_TARGETS] == 1);
     CHECK(st.methods == 0 && st.faults == 0);
@@ -565,7 +565,7 @@ static void test_render_targets(void) {
     NvnOpList lf = {0};
     NvnReplayStats stf = {0};
     kf.render_targets_ok = 0;
-    CHECK(nvn_oplist_append(&lf, NVN_OP_SET_RENDER_TARGETS, &rt, sizeof rt, 0));
+    CHECK(nvn_oplist_append(&lf, NVN_OP_SET_RENDER_TARGETS, &rt, sizeof rt));
     nvn_replay_list(&envf, &lf, &stf);
     CHECK(kf.render_target_calls == 1 && stf.faults == 1);
     CHECK(stf.replayed[NVN_OP_SET_RENDER_TARGETS] == 0 && stf.methods == 0);
@@ -579,7 +579,7 @@ static void test_bind_texture(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     k.bind_texture_ok = 1;
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &bind, sizeof bind, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.bind_texture_calls == 1 && k.bind_stage == 3 && k.bind_slot == 11);
     CHECK(k.bind_handle == 0x110000147ull);
@@ -591,7 +591,7 @@ static void test_bind_texture(void) {
     NvnOpList ln = {0};
     NvnReplayStats stn = {0};
     envn.bind_texture = NULL;
-    CHECK(nvn_oplist_append(&ln, NVN_OP_BIND_TEXTURE, &bind, sizeof bind, 0));
+    CHECK(nvn_oplist_append(&ln, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
     nvn_replay_list(&envn, &ln, &stn);
     CHECK(stn.faults == 1 && kn.fault_count == 1 && stn.replayed[NVN_OP_BIND_TEXTURE] == 0);
     nvn_oplist_free(&ln);
@@ -601,7 +601,7 @@ static void test_bind_texture(void) {
     NvnOpList lr = {0};
     NvnReplayStats str = {0};
     kr.bind_texture_ok = 0;
-    CHECK(nvn_oplist_append(&lr, NVN_OP_BIND_TEXTURE, &bind, sizeof bind, 0));
+    CHECK(nvn_oplist_append(&lr, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
     nvn_replay_list(&envr, &lr, &str);
     CHECK(str.faults == 1 && kr.bind_texture_calls == 1 && str.replayed[NVN_OP_BIND_TEXTURE] == 0);
     nvn_oplist_free(&lr);
@@ -610,8 +610,8 @@ static void test_bind_texture(void) {
     NvnReplayEnv envs = make_env(&ks);
     NvnOpList ls = {0};
     NvnReplayStats sts = {0};
-    uint8_t too_big[16] = {0};
-    CHECK(nvn_oplist_append(&ls, NVN_OP_BIND_TEXTURE, too_big, sizeof too_big, 0));
+    uint8_t too_big[sizeof(uint64_t) * 2u] = {0};
+    CHECK(nvn_oplist_append(&ls, NVN_OP_BIND_TEXTURE, too_big, sizeof too_big));
     nvn_replay_list(&envs, &ls, &sts);
     CHECK(sts.faults == 1 && ks.last_fault && !strcmp(ks.last_fault, "op size"));
     CHECK(ks.last_fault_value == NVN_OP_BIND_TEXTURE && sts.replayed[NVN_OP_BIND_TEXTURE] == 0);
@@ -625,7 +625,7 @@ static void test_bind_buffer(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     k.bind_buffer_ok = 1;
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_BUFFER, &bind, sizeof bind, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_BUFFER, &bind, sizeof bind));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.bind_buffer_calls == 1 && k.bind_buffer_op.kind == NVN_BIND_UNIFORM);
     CHECK(k.bind_buffer_op.stage == 2 && k.bind_buffer_op.slot == 5);
@@ -638,7 +638,7 @@ static void test_bind_buffer(void) {
     NvnOpList ln = {0};
     NvnReplayStats stn = {0};
     envn.bind_buffer = NULL;
-    CHECK(nvn_oplist_append(&ln, NVN_OP_BIND_BUFFER, &bind, sizeof bind, 0));
+    CHECK(nvn_oplist_append(&ln, NVN_OP_BIND_BUFFER, &bind, sizeof bind));
     nvn_replay_list(&envn, &ln, &stn);
     CHECK(stn.faults == 1 && kn.fault_count == 1 && stn.replayed[NVN_OP_BIND_BUFFER] == 0);
     nvn_oplist_free(&ln);
@@ -648,7 +648,7 @@ static void test_bind_buffer(void) {
     NvnOpList lr = {0};
     NvnReplayStats str = {0};
     kr.bind_buffer_ok = 0;
-    CHECK(nvn_oplist_append(&lr, NVN_OP_BIND_BUFFER, &bind, sizeof bind, 0));
+    CHECK(nvn_oplist_append(&lr, NVN_OP_BIND_BUFFER, &bind, sizeof bind));
     nvn_replay_list(&envr, &lr, &str);
     CHECK(str.faults == 1 && kr.bind_buffer_calls == 1 && str.replayed[NVN_OP_BIND_BUFFER] == 0);
     nvn_oplist_free(&lr);
@@ -657,8 +657,8 @@ static void test_bind_buffer(void) {
     NvnReplayEnv envs = make_env(&ks);
     NvnOpList ls = {0};
     NvnReplayStats sts = {0};
-    uint8_t too_big[16] = {0};
-    CHECK(nvn_oplist_append(&ls, NVN_OP_BIND_BUFFER, too_big, sizeof too_big, 0));
+    uint8_t too_big[40] = {0};
+    CHECK(nvn_oplist_append(&ls, NVN_OP_BIND_BUFFER, too_big, sizeof too_big));
     nvn_replay_list(&envs, &ls, &sts);
     CHECK(sts.faults == 1 && ks.last_fault && !strcmp(ks.last_fault, "op size"));
     CHECK(ks.last_fault_value == NVN_OP_BIND_BUFFER && sts.replayed[NVN_OP_BIND_BUFFER] == 0);
@@ -672,7 +672,7 @@ static void test_bind_state(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     k.bind_state_ok = 1;
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_STATE, &bind, sizeof bind, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_STATE, &bind, sizeof bind));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.bind_state_calls == 1 && k.bind_state_op.kind == NVN_STATE_DEPTH_STENCIL);
     CHECK(k.bind_state_op.words == 2 && k.bind_state_op.w[0] == 0x00000022u);
@@ -685,7 +685,7 @@ static void test_bind_state(void) {
     NvnOpList ln = {0};
     NvnReplayStats stn = {0};
     envn.bind_state = NULL;
-    CHECK(nvn_oplist_append(&ln, NVN_OP_BIND_STATE, &bind, sizeof bind, 0));
+    CHECK(nvn_oplist_append(&ln, NVN_OP_BIND_STATE, &bind, sizeof bind));
     nvn_replay_list(&envn, &ln, &stn);
     CHECK(stn.faults == 1 && kn.fault_count == 1 && stn.replayed[NVN_OP_BIND_STATE] == 0);
     nvn_oplist_free(&ln);
@@ -695,7 +695,7 @@ static void test_bind_state(void) {
     NvnOpList lr = {0};
     NvnReplayStats str = {0};
     kr.bind_state_ok = 0;
-    CHECK(nvn_oplist_append(&lr, NVN_OP_BIND_STATE, &bind, sizeof bind, 0));
+    CHECK(nvn_oplist_append(&lr, NVN_OP_BIND_STATE, &bind, sizeof bind));
     nvn_replay_list(&envr, &lr, &str);
     CHECK(str.faults == 1 && kr.bind_state_calls == 1 && str.replayed[NVN_OP_BIND_STATE] == 0);
     nvn_oplist_free(&lr);
@@ -704,8 +704,8 @@ static void test_bind_state(void) {
     NvnReplayEnv envs = make_env(&ks);
     NvnOpList ls = {0};
     NvnReplayStats sts = {0};
-    uint8_t too_big[16] = {0};
-    CHECK(nvn_oplist_append(&ls, NVN_OP_BIND_STATE, too_big, sizeof too_big, 0));
+    uint8_t too_big[40] = {0};
+    CHECK(nvn_oplist_append(&ls, NVN_OP_BIND_STATE, too_big, sizeof too_big));
     nvn_replay_list(&envs, &ls, &sts);
     CHECK(sts.faults == 1 && ks.last_fault && !strcmp(ks.last_fault, "op size"));
     CHECK(ks.last_fault_value == NVN_OP_BIND_STATE && sts.replayed[NVN_OP_BIND_STATE] == 0);
@@ -718,7 +718,7 @@ static void test_barrier(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     NvnOpBarrier op = {0x309u, 0u}; /* bits 0, 3, 8 and 9 */
-    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &op, sizeof op));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.barrier_bits[0] == 1 && st.barrier_bits[3] == 1 && st.barrier_bits[8] == 1);
     CHECK(st.barrier_bits[1] == 0 && st.barrier_bits[7] == 0);
@@ -734,7 +734,7 @@ static void test_barrier_bit0(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     NvnOpBarrier op = {1u << 0, 0u};
-    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &op, sizeof op));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.replayed[NVN_OP_BARRIER] == 1 && st.methods == 1 && st.faults == 0);
     CHECK(has_write(&k, 0x44u, 0u));
@@ -750,7 +750,7 @@ static void test_barrier_bit8(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     NvnOpBarrier op = {1u << 8, 0u};
-    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &op, sizeof op));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.replayed[NVN_OP_BARRIER] == 1 && st.methods == 0 && st.faults == 0);
     CHECK(k.puller_count == 5);
@@ -769,7 +769,7 @@ static void test_barrier_null_puller(void) {
     NvnReplayStats st = {0};
     NvnOpBarrier op = {1u << 0, 0u};
     env.channel_method = NULL;
-    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &op, sizeof op));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.replayed[NVN_OP_BARRIER] == 0 && st.faults == 1 && st.barrier_bits[0] == 1);
     CHECK(k.last_fault && !strcmp(k.last_fault, "barrier puller"));
@@ -785,10 +785,10 @@ static void test_stencil_ref(void) {
     NvnOpStencil back = {NVN_STENCIL_REF, 2u, 0x2CDu, 0u};
     NvnOpStencil both = {NVN_STENCIL_REF, 3u, 0x3EFu, 0u};
     NvnOpStencil none = {NVN_STENCIL_REF, 0u, 0x55u, 0u};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &front, sizeof front, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &back, sizeof back, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &both, sizeof both, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &none, sizeof none, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &front, sizeof front));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &back, sizeof back));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &both, sizeof both));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &none, sizeof none));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.write_count == 4);
     CHECK(k.writes[0].method == 0x4E5 && k.writes[0].value == 0xABu);
@@ -807,9 +807,9 @@ static void test_stencil_face_and_value_mask(void) {
     NvnOpStencil high = {NVN_STENCIL_VALUE_MASK, 1u, 0xFFFFFFFFu, 0u};
     NvnOpStencil ignored = {NVN_STENCIL_MASK, 0xFCu, 0x77u, 0u};
     NvnOpStencil all = {NVN_STENCIL_MASK, 0xFFu, 0x77u, 0u};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &high, sizeof high, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &ignored, sizeof ignored, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &all, sizeof all, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &high, sizeof high));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &ignored, sizeof ignored));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &all, sizeof all));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.write_count == 3);
     CHECK(k.writes[0].method == 0x4E6 && k.writes[0].value == 0xFFu);
@@ -827,9 +827,9 @@ static void test_stencil_kinds(void) {
     NvnOpStencil ref = {NVN_STENCIL_REF, 3u, 1u, 0u};
     NvnOpStencil value = {NVN_STENCIL_VALUE_MASK, 3u, 2u, 0u};
     NvnOpStencil mask = {NVN_STENCIL_MASK, 3u, 3u, 0u};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &ref, sizeof ref, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &value, sizeof value, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &mask, sizeof mask, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &ref, sizeof ref));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &value, sizeof value));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &mask, sizeof mask));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.write_count == 6);
     CHECK(k.writes[0].method == 0x4E5 && k.writes[0].value == 1u);
@@ -848,7 +848,7 @@ static void test_stencil_unknown_kind(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     NvnOpStencil bad = {3u, 3u, 1u, 0u};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &bad, sizeof bad, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, &bad, sizeof bad));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 1 && k.fault_count == 1 && k.last_fault_value == 3u);
     CHECK(st.replayed[NVN_OP_SET_STENCIL] == 0 && st.methods == 0);
@@ -861,7 +861,7 @@ static void test_blend_color(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     NvnOpBlendColor op = {{0x7FC00001u, 0xFFFFFFFFu, 0x3F800000u, 0x80000000u}};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_BLEND_COLOR, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_BLEND_COLOR, &op, sizeof op));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.write_count == 4);
     CHECK(k.writes[0].method == 0x4C7 && k.writes[0].value == 0x7FC00001u);
@@ -878,7 +878,7 @@ static void test_alpha_ref(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     NvnOpAlphaRef op = {0x3F000000u, 0u};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_ALPHA_REF, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_ALPHA_REF, &op, sizeof op));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.write_count == 1 && k.writes[0].method == 0x4C4 && k.writes[0].value == 0x3F000000u);
     CHECK(st.replayed[NVN_OP_SET_ALPHA_REF] == 1 && st.methods == 1 && st.faults == 0);
@@ -893,7 +893,7 @@ static void test_draw(void) {
         NvnReplayStats st = {0};
         NvnOpDraw op = {kind, 4u, 1u, 36u, 0x400001000ull, 2u, 7u, 3u, 5u};
         k.draw_ok = 1;
-        CHECK(nvn_oplist_append(&l, NVN_OP_DRAW, &op, sizeof op, 0));
+        CHECK(nvn_oplist_append(&l, NVN_OP_DRAW, &op, sizeof op));
         nvn_replay_list(&env, &l, &st);
         CHECK(k.draw_calls == 1 && k.draw_op.kind == kind && k.draw_op.mode == 4u);
         CHECK(k.draw_op.type == 1u && k.draw_op.count == 36u && k.draw_op.address == 0x400001000ull);
@@ -909,7 +909,7 @@ static void test_draw(void) {
     NvnReplayStats st = {0};
     NvnOpDraw op = {NVN_DRAW_ARRAYS, 4u, 0u, 3u, 0u, 1u, 0u, 0u, 1u};
     k.draw_ok = 0;
-    CHECK(nvn_oplist_append(&l, NVN_OP_DRAW, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_DRAW, &op, sizeof op));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 1 && k.draw_calls == 1 && st.replayed[NVN_OP_DRAW] == 0);
     CHECK(k.last_fault && !strcmp(k.last_fault, "draw") && k.last_fault_value == NVN_DRAW_ARRAYS);
@@ -920,7 +920,7 @@ static void test_draw(void) {
     NvnOpList ln = {0};
     NvnReplayStats stn = {0};
     envn.draw = NULL;
-    CHECK(nvn_oplist_append(&ln, NVN_OP_DRAW, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&ln, NVN_OP_DRAW, &op, sizeof op));
     nvn_replay_list(&envn, &ln, &stn);
     CHECK(stn.faults == 1 && stn.replayed[NVN_OP_DRAW] == 0);
     nvn_oplist_free(&ln);
@@ -933,7 +933,7 @@ static void test_dispatch(void) {
     NvnReplayStats st = {0};
     NvnOpDispatch op = {8u, 4u, 2u, 0u};
     k.dispatch_ok = 1;
-    CHECK(nvn_oplist_append(&l, NVN_OP_DISPATCH, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_DISPATCH, &op, sizeof op));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.dispatch_calls == 1 && k.dispatch_op.x == 8u && k.dispatch_op.y == 4u);
     CHECK(k.dispatch_op.z == 2u && st.replayed[NVN_OP_DISPATCH] == 1 && st.faults == 0);
@@ -944,7 +944,7 @@ static void test_dispatch(void) {
     NvnOpList lr = {0};
     NvnReplayStats str = {0};
     kr.dispatch_ok = 0;
-    CHECK(nvn_oplist_append(&lr, NVN_OP_DISPATCH, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&lr, NVN_OP_DISPATCH, &op, sizeof op));
     nvn_replay_list(&envr, &lr, &str);
     CHECK(str.faults == 1 && kr.dispatch_calls == 1 && str.replayed[NVN_OP_DISPATCH] == 0);
     CHECK(kr.last_fault && !strcmp(kr.last_fault, "dispatch") && kr.last_fault_value == 8u);
@@ -955,7 +955,7 @@ static void test_dispatch(void) {
     NvnOpList ln = {0};
     NvnReplayStats stn = {0};
     envn.dispatch = NULL;
-    CHECK(nvn_oplist_append(&ln, NVN_OP_DISPATCH, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&ln, NVN_OP_DISPATCH, &op, sizeof op));
     nvn_replay_list(&envn, &ln, &stn);
     CHECK(stn.faults == 1 && stn.replayed[NVN_OP_DISPATCH] == 0);
     nvn_oplist_free(&ln);
@@ -968,7 +968,7 @@ static void test_bind_program(void) {
     NvnReplayStats st = {0};
     NvnOpBindProgram op = {.program = 0x400002000ull, .stage_mask = 0x21u, .set_ns = 0x123456789abcdef0ull};
     k.bind_program_ok = 1;
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_PROGRAM, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_PROGRAM, &op, sizeof op));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.bind_program_calls == 1 && k.bind_program_op.program == 0x400002000ull);
     CHECK(k.bind_program_op.set_ns == 0x123456789abcdef0ull);
@@ -980,7 +980,7 @@ static void test_bind_program(void) {
     NvnOpList lr = {0};
     NvnReplayStats str = {0};
     kr.bind_program_ok = 0;
-    CHECK(nvn_oplist_append(&lr, NVN_OP_BIND_PROGRAM, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&lr, NVN_OP_BIND_PROGRAM, &op, sizeof op));
     nvn_replay_list(&envr, &lr, &str);
     CHECK(str.faults == 1 && kr.bind_program_calls == 1 && str.replayed[NVN_OP_BIND_PROGRAM] == 0);
     CHECK(kr.last_fault && !strcmp(kr.last_fault, "bind program") && kr.last_fault_value == 0x21u);
@@ -991,7 +991,7 @@ static void test_bind_program(void) {
     NvnOpList ln = {0};
     NvnReplayStats stn = {0};
     envn.bind_program = NULL;
-    CHECK(nvn_oplist_append(&ln, NVN_OP_BIND_PROGRAM, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&ln, NVN_OP_BIND_PROGRAM, &op, sizeof op));
     nvn_replay_list(&envn, &ln, &stn);
     CHECK(stn.faults == 1 && stn.replayed[NVN_OP_BIND_PROGRAM] == 0);
     nvn_oplist_free(&ln);
@@ -1003,10 +1003,10 @@ static void test_draw_path_bad_payload(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     uint8_t small[8] = {0};
-    CHECK(nvn_oplist_append(&l, NVN_OP_DRAW, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_DISPATCH, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_PROGRAM, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, small, sizeof small, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_DRAW, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_DISPATCH, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_PROGRAM, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, small, sizeof small));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 4 && k.last_fault && !strcmp(k.last_fault, "op size"));
     CHECK(k.last_fault_value == NVN_OP_SET_RASTER && st.methods == 0);
@@ -1025,11 +1025,11 @@ static void test_raster_methods(void) {
     NvnOpRaster offset = {NVN_RASTER_POLYGON_OFFSET_CLAMP, {0xABCDu, 0x3FC00000u, 0x61F00000u}};
     NvnOpRaster clamp = {NVN_RASTER_DEPTH_CLAMP, {1u, 0u, 0u}};
     NvnOpRaster line = {NVN_RASTER_LINE_WIDTH, {0x40000000u, 0u, 0u}};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, &depth, sizeof depth, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, &discard, sizeof discard, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, &offset, sizeof offset, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, &clamp, sizeof clamp, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, &line, sizeof line, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, &depth, sizeof depth));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, &discard, sizeof discard));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, &offset, sizeof offset));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, &clamp, sizeof clamp));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, &line, sizeof line));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.write_count == 10);
     CHECK(k.writes[0].method == 0x66F && k.writes[0].value == 1u);
@@ -1050,7 +1050,7 @@ static void test_raster_methods(void) {
     NvnOpList lu = {0};
     NvnReplayStats stu = {0};
     NvnOpRaster unknown = {(uint32_t)NVN_RASTER_KIND_COUNT, {0u, 0u, 0u}};
-    CHECK(nvn_oplist_append(&lu, NVN_OP_SET_RASTER, &unknown, sizeof unknown, 0));
+    CHECK(nvn_oplist_append(&lu, NVN_OP_SET_RASTER, &unknown, sizeof unknown));
     nvn_replay_list(&envu, &lu, &stu);
     CHECK(stu.faults == 1 && ku.last_fault && !strcmp(ku.last_fault, "raster kind"));
     CHECK(ku.last_fault_value == NVN_RASTER_KIND_COUNT && stu.methods == 0);
@@ -1065,10 +1065,10 @@ static void test_reset_counter(void) {
     NvnReplayStats st = {0};
     NvnOpResetCounter samples = {1u, 0u}, primitives = {14u, 0u}, bad = {17u, 0u};
     NvnOpRaster point = {NVN_RASTER_POINT_SIZE, {0x40800000u, 0u, 0u}};
-    CHECK(nvn_oplist_append(&l, NVN_OP_RESET_COUNTER, &samples, sizeof samples, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_RESET_COUNTER, &bad, sizeof bad, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_RESET_COUNTER, &primitives, sizeof primitives, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, &point, sizeof point, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_RESET_COUNTER, &samples, sizeof samples));
+    CHECK(nvn_oplist_append(&l, NVN_OP_RESET_COUNTER, &bad, sizeof bad));
+    CHECK(nvn_oplist_append(&l, NVN_OP_RESET_COUNTER, &primitives, sizeof primitives));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, &point, sizeof point));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.write_count == 4);
     CHECK(k.writes[0].method == 0x54C && k.writes[0].value == 0x01u);
@@ -1086,10 +1086,10 @@ static void test_raster_bad_payload(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     uint8_t small[8] = {0};
-    uint8_t tiny[4] = {0};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_BLEND_COLOR, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_ALPHA_REF, tiny, sizeof tiny, 0));
+    uint8_t big[16] = {0};
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_STENCIL, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_BLEND_COLOR, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_ALPHA_REF, big, sizeof big));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 3 && k.fault_count == 3 && k.last_fault_value == NVN_OP_SET_ALPHA_REF);
     CHECK(st.replayed[NVN_OP_SET_STENCIL] == 0 && st.replayed[NVN_OP_SET_BLEND_COLOR] == 0);
@@ -1108,7 +1108,7 @@ static void test_bind_vertex_attrib(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     k.bind_vertex_attrib_ok = 1;
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_VERTEX_ATTRIB, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_VERTEX_ATTRIB, &op, sizeof op));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.bind_vertex_attrib_calls == 1 && k.bind_vertex_attrib_op.count == 3);
     CHECK(k.bind_vertex_attrib_op.w[0] == 0x04400040u && k.bind_vertex_attrib_op.w[2] == 0x80000025u);
@@ -1130,7 +1130,7 @@ static void test_bind_vertex_attrib(void) {
         k0.vattrib[i].enabled = 1;
     }
     k0.bind_vertex_attrib_ok = 1;
-    CHECK(nvn_oplist_append(&l0, NVN_OP_BIND_VERTEX_ATTRIB, &empty, sizeof empty, 0));
+    CHECK(nvn_oplist_append(&l0, NVN_OP_BIND_VERTEX_ATTRIB, &empty, sizeof empty));
     nvn_replay_list(&env0, &l0, &st0);
     CHECK(k0.bind_vertex_attrib_op.count == 0 && st0.faults == 0);
     for (uint32_t i = 0; i < NVN_VERTEX_ATTRIB_MAX; i++) CHECK(k0.vattrib[i].w == 0 && k0.vattrib[i].enabled == 0);
@@ -1146,7 +1146,7 @@ static void test_bind_vertex_attrib(void) {
     for (uint32_t i = 0; i < NVN_VERTEX_ATTRIB_MAX; i++) full.w[i] = i + 1u;
     full.w[15] = 0x40u;
     k16.bind_vertex_attrib_ok = 1;
-    CHECK(nvn_oplist_append(&l16, NVN_OP_BIND_VERTEX_ATTRIB, &full, sizeof full, 0));
+    CHECK(nvn_oplist_append(&l16, NVN_OP_BIND_VERTEX_ATTRIB, &full, sizeof full));
     nvn_replay_list(&env16, &l16, &st16);
     CHECK(st16.faults == 0 && k16.vattrib[15].w == 0x40u && k16.vattrib[15].enabled == 1);
     CHECK(k16.vattrib[14].w == 15u && k16.vattrib[14].enabled == 0);
@@ -1160,7 +1160,7 @@ static void test_bind_vertex_attrib(void) {
     NvnOpBindVertexAttrib many = {0};
     many.count = NVN_VERTEX_ATTRIB_MAX + 1u;
     kr.bind_vertex_attrib_ok = 1;
-    CHECK(nvn_oplist_append(&lr, NVN_OP_BIND_VERTEX_ATTRIB, &many, sizeof many, 0));
+    CHECK(nvn_oplist_append(&lr, NVN_OP_BIND_VERTEX_ATTRIB, &many, sizeof many));
     nvn_replay_list(&envr, &lr, &str);
     CHECK(str.faults == 1 && kr.bind_vertex_attrib_calls == 1);
     CHECK(kr.last_fault && !strcmp(kr.last_fault, "bind vertex attrib"));
@@ -1172,7 +1172,7 @@ static void test_bind_vertex_attrib(void) {
     NvnOpList ln = {0};
     NvnReplayStats stn = {0};
     envn.bind_vertex_attrib = NULL;
-    CHECK(nvn_oplist_append(&ln, NVN_OP_BIND_VERTEX_ATTRIB, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&ln, NVN_OP_BIND_VERTEX_ATTRIB, &op, sizeof op));
     nvn_replay_list(&envn, &ln, &stn);
     CHECK(stn.faults == 1 && stn.replayed[NVN_OP_BIND_VERTEX_ATTRIB] == 0);
     nvn_oplist_free(&ln);
@@ -1182,7 +1182,7 @@ static void test_bind_vertex_attrib(void) {
     NvnOpList ls = {0};
     NvnReplayStats sts = {0};
     uint8_t small[8] = {0};
-    CHECK(nvn_oplist_append(&ls, NVN_OP_BIND_VERTEX_ATTRIB, small, sizeof small, 0));
+    CHECK(nvn_oplist_append(&ls, NVN_OP_BIND_VERTEX_ATTRIB, small, sizeof small));
     nvn_replay_list(&envs, &ls, &sts);
     CHECK(sts.faults == 1 && ks.last_fault && !strcmp(ks.last_fault, "op size"));
     CHECK(ks.last_fault_value == NVN_OP_BIND_VERTEX_ATTRIB && sts.replayed[NVN_OP_BIND_VERTEX_ATTRIB] == 0);
@@ -1202,7 +1202,7 @@ static void test_bind_vertex_stream(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     k.bind_vertex_stream_ok = 1;
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_VERTEX_STREAM, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_VERTEX_STREAM, &op, sizeof op));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.bind_vertex_stream_calls == 1 && k.bind_vertex_stream_op.count == 3);
     CHECK(k.vstream[0].stride == 0x123u && k.vstream[0].divisor == 0 && k.vstream[0].enabled == 1);
@@ -1225,7 +1225,7 @@ static void test_bind_vertex_stream(void) {
         k0.vstream[i].enabled = 1;
     }
     k0.bind_vertex_stream_ok = 1;
-    CHECK(nvn_oplist_append(&l0, NVN_OP_BIND_VERTEX_STREAM, &empty, sizeof empty, 0));
+    CHECK(nvn_oplist_append(&l0, NVN_OP_BIND_VERTEX_STREAM, &empty, sizeof empty));
     nvn_replay_list(&env0, &l0, &st0);
     CHECK(k0.bind_vertex_stream_op.count == 0 && st0.faults == 0);
     for (uint32_t i = 0; i < NVN_VERTEX_STREAM_MAX; i++)
@@ -1244,7 +1244,7 @@ static void test_bind_vertex_stream(void) {
         full.divisor[i] = i;
     }
     k16.bind_vertex_stream_ok = 1;
-    CHECK(nvn_oplist_append(&l16, NVN_OP_BIND_VERTEX_STREAM, &full, sizeof full, 0));
+    CHECK(nvn_oplist_append(&l16, NVN_OP_BIND_VERTEX_STREAM, &full, sizeof full));
     nvn_replay_list(&env16, &l16, &st16);
     CHECK(st16.faults == 0 && k16.vstream[15].stride == 16u && k16.vstream[15].divisor == 15u);
     CHECK(k16.vstream[15].enabled == 1);
@@ -1258,7 +1258,7 @@ static void test_bind_vertex_stream(void) {
     NvnOpBindVertexStream many = {0};
     many.count = NVN_VERTEX_STREAM_MAX + 1u;
     kr.bind_vertex_stream_ok = 1;
-    CHECK(nvn_oplist_append(&lr, NVN_OP_BIND_VERTEX_STREAM, &many, sizeof many, 0));
+    CHECK(nvn_oplist_append(&lr, NVN_OP_BIND_VERTEX_STREAM, &many, sizeof many));
     nvn_replay_list(&envr, &lr, &str);
     CHECK(str.faults == 1 && kr.bind_vertex_stream_calls == 1);
     CHECK(kr.last_fault && !strcmp(kr.last_fault, "bind vertex stream"));
@@ -1270,7 +1270,7 @@ static void test_bind_vertex_stream(void) {
     NvnOpList ln = {0};
     NvnReplayStats stn = {0};
     envn.bind_vertex_stream = NULL;
-    CHECK(nvn_oplist_append(&ln, NVN_OP_BIND_VERTEX_STREAM, &op, sizeof op, 0));
+    CHECK(nvn_oplist_append(&ln, NVN_OP_BIND_VERTEX_STREAM, &op, sizeof op));
     nvn_replay_list(&envn, &ln, &stn);
     CHECK(stn.faults == 1 && stn.replayed[NVN_OP_BIND_VERTEX_STREAM] == 0);
     nvn_oplist_free(&ln);
@@ -1280,7 +1280,7 @@ static void test_bind_vertex_stream(void) {
     NvnOpList ls = {0};
     NvnReplayStats sts = {0};
     uint8_t small[8] = {0};
-    CHECK(nvn_oplist_append(&ls, NVN_OP_BIND_VERTEX_STREAM, small, sizeof small, 0));
+    CHECK(nvn_oplist_append(&ls, NVN_OP_BIND_VERTEX_STREAM, small, sizeof small));
     nvn_replay_list(&envs, &ls, &sts);
     CHECK(sts.faults == 1 && ks.last_fault && !strcmp(ks.last_fault, "op size"));
     CHECK(ks.last_fault_value == NVN_OP_BIND_VERTEX_STREAM && sts.replayed[NVN_OP_BIND_VERTEX_STREAM] == 0);
@@ -1294,8 +1294,8 @@ static void test_depth_range_op(void) {
     NvnReplayStats st = {0};
     NvnOpDepthRange mode_one = {0, 1, 0x3E800000u, 0x3F400000u};    /* 0.25, 0.75 */
     NvnOpDepthRange mode_zero = {1, 0, 0x3F800000u, 0x00000000u};   /* 1.0, 0.0 */
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_DEPTH_RANGE, &mode_one, sizeof mode_one, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_DEPTH_RANGE, &mode_zero, sizeof mode_zero, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_DEPTH_RANGE, &mode_one, sizeof mode_one));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_DEPTH_RANGE, &mode_zero, sizeof mode_zero));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.write_count == 8);
     CHECK(k.writes[0].method == 0x282u && k.writes[0].value == 0x3F000000u); /* far - near */
@@ -1314,7 +1314,7 @@ static void test_depth_range_op(void) {
     NvnOpList li = {0};
     NvnReplayStats sti = {0};
     NvnOpDepthRange bad = {NVN_VIEWPORTS_MAX, 0, 0, 0};
-    CHECK(nvn_oplist_append(&li, NVN_OP_SET_DEPTH_RANGE, &bad, sizeof bad, 0));
+    CHECK(nvn_oplist_append(&li, NVN_OP_SET_DEPTH_RANGE, &bad, sizeof bad));
     nvn_replay_list(&envi, &li, &sti);
     CHECK(sti.faults == 1 && ki.fault_count == 1 && sti.methods == 0);
     CHECK(ki.last_fault && !strcmp(ki.last_fault, "depth range index"));
@@ -1328,9 +1328,9 @@ static void test_vertex_ops_bad_payload(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     uint8_t small[8] = {0};
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_VERTEX_ATTRIB, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_VERTEX_STREAM, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_DEPTH_RANGE, small, sizeof small, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_VERTEX_ATTRIB, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_VERTEX_STREAM, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_DEPTH_RANGE, small, sizeof small));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 3 && k.last_fault && !strcmp(k.last_fault, "op size"));
     CHECK(k.last_fault_value == NVN_OP_SET_DEPTH_RANGE && st.methods == 0);
@@ -1347,8 +1347,8 @@ static void test_call_live(void) {
     NvnReplayStats st = {0};
     NvnOpBarrier barrier = {0x1u, 0u};
     NvnOpCall call = {0x100u};
-    CHECK(nvn_oplist_append(&target, NVN_OP_BARRIER, &barrier, sizeof barrier, 0));
-    CHECK(nvn_oplist_append(&top, NVN_OP_CALL, &call, sizeof call, 0));
+    CHECK(nvn_oplist_append(&target, NVN_OP_BARRIER, &barrier, sizeof barrier));
+    CHECK(nvn_oplist_append(&top, NVN_OP_CALL, &call, sizeof call));
     mock_add_list(&k, 0x100u, &target);
     nvn_replay_list(&env, &top, &st);
     CHECK(st.replayed[NVN_OP_CALL] == 1 && st.replayed[NVN_OP_BARRIER] == 1);
@@ -1363,7 +1363,7 @@ static void test_call_dead(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     NvnOpCall call = {0xDEADu};
-    CHECK(nvn_oplist_append(&l, NVN_OP_CALL, &call, sizeof call, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CALL, &call, sizeof call));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 1 && k.fault_count == 1 && k.last_fault_value == 0xDEADu);
     CHECK(st.replayed[NVN_OP_CALL] == 0);
@@ -1379,10 +1379,10 @@ static void test_call_depth(void) {
     NvnReplayStats st = {0};
     NvnOpBarrier barrier = {0u, 0u};
     for (int i = 0; i < CHAIN; i++) handles[i] = 0xA0u + (uint64_t)i;
-    CHECK(nvn_oplist_append(&chain[CHAIN - 1], NVN_OP_BARRIER, &barrier, sizeof barrier, 0));
+    CHECK(nvn_oplist_append(&chain[CHAIN - 1], NVN_OP_BARRIER, &barrier, sizeof barrier));
     for (int i = CHAIN - 2; i >= 0; i--) {
         NvnOpCall call = {handles[i + 1]};
-        CHECK(nvn_oplist_append(&chain[i], NVN_OP_CALL, &call, sizeof call, 0));
+        CHECK(nvn_oplist_append(&chain[i], NVN_OP_CALL, &call, sizeof call));
     }
     for (int i = 0; i < CHAIN; i++) mock_add_list(&k, handles[i], &chain[i]);
     nvn_replay_list(&env, &chain[0], &st);
@@ -1397,27 +1397,36 @@ static void test_bad_payload(void) {
     NvnReplayEnv env = make_env(&k);
     NvnOpList l = {0};
     NvnReplayStats st = {0};
-    uint8_t too_big[4] = {0};
-    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, too_big, sizeof too_big, 0));
+    uint8_t too_big[16] = {0};
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, too_big, sizeof too_big));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 1 && k.last_fault_value == NVN_OP_BARRIER);
     CHECK(st.replayed[NVN_OP_BARRIER] == 0 && st.methods == 0);
     nvn_oplist_free(&l);
 }
 
-static void test_native_block_ignored(void) {
+static void test_bind_texture_side_ignored(void) {
     Mock k = {0};
     NvnReplayEnv env = make_env(&k);
     NvnOpList l = {0};
     NvnReplayStats st = {0};
-    struct {
-        NvnOpBarrier raw;
-        uint32_t native[2];
-    } op = {{0x309u, 0u}, {0x11111111u, 0x22222222u}};
-    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &op, sizeof op.raw, sizeof op.native));
+    k.bind_texture_ok = 1;
+    NvnOpBindTexture bind = {3, 11, 0x110000147ull, 0};
+    NvnNativeBindTexture side;
+    memset(&side, 0, sizeof side);
+    side.header.native_version = NVN_NATIVE_VERSION;
+    side.header.native_bytes = (uint32_t)sizeof side;
+    side.texture = 0xDEADBEEFull;
+    side.generation = 9u;
+    side.resolved = 0u;
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+    g_nvn_asagiri_native = 1;
+    CHECK(nvn_oplist_side_append(&l, NVN_OP_BIND_TEXTURE, 0, &side, sizeof side));
+    g_nvn_asagiri_native = 0;
+    CHECK(l.side != NULL);
     nvn_replay_list(&env, &l, &st);
-    CHECK(st.faults == 0 && st.replayed[NVN_OP_BARRIER] == 1 && st.barrier_bits[0] == 1);
-    CHECK(st.barrier_bits[3] == 1 && st.barrier_bits[8] == 1 && st.methods == 1);
+    CHECK(k.bind_texture_calls == 1 && k.bind_stage == 3 && k.bind_slot == 11);
+    CHECK(st.faults == 0 && st.replayed[NVN_OP_BIND_TEXTURE] == 1);
     nvn_oplist_free(&l);
 }
 
@@ -1426,7 +1435,7 @@ static void test_unknown_op(void) {
     NvnReplayEnv env = make_env(&k);
     NvnReplayStats st = {0};
     uint8_t raw[sizeof(NvnOpHeader)] = {0};
-    NvnOpHeader header = {0xFFu, 0u, 0u, 0u};
+    NvnOpHeader header = {0xFFu, 0u};
     memcpy(raw, &header, sizeof header);
     NvnOpList l = {.data = raw, .used = sizeof raw, .cap = sizeof raw, .ops = 1};
     nvn_replay_list(&env, &l, &st);
@@ -1442,9 +1451,9 @@ static void test_index_range(void) {
     NvnOpViewport vp = {NVN_VIEWPORTS_MAX, 0.0f, 0.0f, 1.0f, 1.0f};
     NvnOpScissor sc = {NVN_VIEWPORTS_MAX, 0, 0, 1, 1};
     NvnOpClearColor cc = {NVN_RENDER_TARGETS_MAX, 0xFu, {1u, 2u, 3u, 4u}};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &vp, sizeof vp, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_SCISSOR, &sc, sizeof sc, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_COLOR, &cc, sizeof cc, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &vp, sizeof vp));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_SCISSOR, &sc, sizeof sc));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_COLOR, &cc, sizeof cc));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 3 && k.fault_count == 3 && st.methods == 0);
     CHECK(st.replayed[NVN_OP_SET_VIEWPORT] == 0 && st.replayed[NVN_OP_SET_SCISSOR] == 0);
@@ -1459,8 +1468,8 @@ static void test_viewport_non_finite(void) {
     NvnReplayStats st = {0};
     NvnOpViewport nan_vp = {0, 0.0f, 0.0f, NAN, 1.0f};
     NvnOpViewport inf_vp = {1, 0.0f, 0.0f, 1.0f, INFINITY};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &nan_vp, sizeof nan_vp, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &inf_vp, sizeof inf_vp, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &nan_vp, sizeof nan_vp));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &inf_vp, sizeof inf_vp));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 2 && k.fault_count == 2 && st.methods == 0);
     CHECK(st.replayed[NVN_OP_SET_VIEWPORT] == 0);
@@ -1473,7 +1482,7 @@ static void test_stats_accumulate(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     NvnOpBarrier barrier = {0x1u, 0u};
-    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &barrier, sizeof barrier, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &barrier, sizeof barrier));
     nvn_replay_list(&env, &l, &st);
     nvn_replay_list(&env, &l, &st); /* stats is added to, not cleared */
     CHECK(st.replayed[NVN_OP_BARRIER] == 2 && st.barrier_bits[0] == 2 && st.faults == 0);
@@ -1520,11 +1529,11 @@ static void test_gpu_ops_reach_callback(void) {
     images.handle[0] = 0x100000001ull;
     images.handle[1] = 0x200000002ull;
     images.handle[2] = 0x300000003ull;
-    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_DEPTH_STENCIL, &ds, sizeof ds, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_TEXTURE, &clear, sizeof clear, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_COPY_TEXTURE, &copy, sizeof copy, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_COUNTER, &report, sizeof report, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_IMAGE, &images, sizeof images, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_DEPTH_STENCIL, &ds, sizeof ds));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_TEXTURE, &clear, sizeof clear));
+    CHECK(nvn_oplist_append(&l, NVN_OP_COPY_TEXTURE, &copy, sizeof copy));
+    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_COUNTER, &report, sizeof report));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_IMAGE, &images, sizeof images));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.gpu_op_calls == 5 && st.faults == 0 && st.methods == 0);
     CHECK(k.gpu_op_code == NVN_OP_BIND_IMAGE);
@@ -1550,11 +1559,11 @@ static void test_u2_event_and_sync_ops(void) {
     NvnOpReportValue value = {0xABCDEF01u, 0u, 0x400002000ull};
     NvnOpFenceSync fence = {0x400003000ull, 4u, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0u};
     NvnOpWaitSync wait_sync = {0x400003000ull, 4u, 0u};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SIGNAL_EVENT, &signal, sizeof signal, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_EVENT, &wait, sizeof wait, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_VALUE, &value, sizeof value, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_FENCE_SYNC, &fence, sizeof fence, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_SYNC, &wait_sync, sizeof wait_sync, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SIGNAL_EVENT, &signal, sizeof signal));
+    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_EVENT, &wait, sizeof wait));
+    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_VALUE, &value, sizeof value));
+    CHECK(nvn_oplist_append(&l, NVN_OP_FENCE_SYNC, &fence, sizeof fence));
+    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_SYNC, &wait_sync, sizeof wait_sync));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 0 && st.methods == 0);
     CHECK(k.gpu_op_calls == 3 && k.gpu_op_code == NVN_OP_REPORT_VALUE);
@@ -1574,11 +1583,11 @@ static void test_u2_event_and_sync_bad_payload(void) {
     NvnReplayStats st = {0};
     uint8_t small[8] = {0};
     k.gpu_op_ok = 1;
-    CHECK(nvn_oplist_append(&l, NVN_OP_SIGNAL_EVENT, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_EVENT, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_VALUE, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_FENCE_SYNC, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_SYNC, small, sizeof small, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SIGNAL_EVENT, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_EVENT, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_VALUE, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_FENCE_SYNC, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_SYNC, small, sizeof small));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 5 && k.gpu_op_calls == 0);
     CHECK(k.last_fault && !strcmp(k.last_fault, "op size") && k.last_fault_value == NVN_OP_WAIT_SYNC);
@@ -1592,8 +1601,8 @@ static void test_transform_feedback_op(void) {
     NvnReplayStats st = {0};
     k.gpu_op_ok = 1;
     NvnOpTransformFeedback end = {NVN_XFB_END, 0u, 0x400002000ull}, bad = {NVN_XFB_KIND_COUNT, 0u, 0x10ull};
-    CHECK(nvn_oplist_append(&l, NVN_OP_TRANSFORM_FEEDBACK, &bad, sizeof bad, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_TRANSFORM_FEEDBACK, &end, sizeof end, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_TRANSFORM_FEEDBACK, &bad, sizeof bad));
+    CHECK(nvn_oplist_append(&l, NVN_OP_TRANSFORM_FEEDBACK, &end, sizeof end));
     nvn_replay_list(&env, &l, &st);
     CHECK(k.gpu_op_calls == 1 && k.gpu_op_code == NVN_OP_TRANSFORM_FEEDBACK);
     CHECK(k.gpu_xfb.kind == NVN_XFB_END && k.gpu_xfb.address == 0x400002000ull);
@@ -1609,7 +1618,7 @@ static void test_gpu_ops_null_callback(void) {
     NvnReplayStats st = {0};
     NvnOpClearDepthStencil ds = {0x3F800000u, 1u, 0u, 0u};
     env.gpu_op = NULL;
-    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_DEPTH_STENCIL, &ds, sizeof ds, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_DEPTH_STENCIL, &ds, sizeof ds));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 1 && k.fault_count == 1 && st.replayed[NVN_OP_CLEAR_DEPTH_STENCIL] == 0);
     CHECK(k.last_fault && !strcmp(k.last_fault, "gpu op"));
@@ -1624,7 +1633,7 @@ static void test_gpu_ops_refused(void) {
     NvnReplayStats st = {0};
     NvnOpReportCounter report = {3u, 0, 0x400000000ull};
     k.gpu_op_ok = 0;
-    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_COUNTER, &report, sizeof report, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_COUNTER, &report, sizeof report));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 1 && k.gpu_op_calls == 1 && st.replayed[NVN_OP_REPORT_COUNTER] == 0);
     CHECK(k.last_fault && !strcmp(k.last_fault, "gpu op") && k.last_fault_value == NVN_OP_REPORT_COUNTER);
@@ -1638,11 +1647,11 @@ static void test_gpu_ops_bad_payload(void) {
     NvnReplayStats st = {0};
     uint8_t small[8] = {0};
     k.gpu_op_ok = 1;
-    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_DEPTH_STENCIL, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_TEXTURE, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_COPY_TEXTURE, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_COUNTER, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_IMAGE, small, sizeof small, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_DEPTH_STENCIL, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_TEXTURE, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_COPY_TEXTURE, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_COUNTER, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_IMAGE, small, sizeof small));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 5 && k.gpu_op_calls == 0 && st.methods == 0);
     CHECK(k.last_fault && !strcmp(k.last_fault, "op size") && k.last_fault_value == NVN_OP_BIND_IMAGE);
@@ -1662,8 +1671,8 @@ static void test_gpu_ops_range_checks(void) {
     memset(&images, 0, sizeof images);
     images.count = NVN_IMAGE_BINDS_MAX + 1u;
     k.gpu_op_ok = 1;
-    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_COUNTER, &report, sizeof report, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_IMAGE, &images, sizeof images, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_COUNTER, &report, sizeof report));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_IMAGE, &images, sizeof images));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 2 && k.gpu_op_calls == 0);
     CHECK(st.replayed[NVN_OP_REPORT_COUNTER] == 0 && st.replayed[NVN_OP_BIND_IMAGE] == 0);
@@ -1685,9 +1694,9 @@ static void test_u3_copy_clear_update_ops(void) {
         uint32_t size256, offset, words, reserved;
         uint32_t data[3];
     } update = {0x400004000ull, 256u, 8u, 3u, 0u, {7u, 8u, 9u}};
-    CHECK(nvn_oplist_append(&l, NVN_OP_COPY_BUFFER, &copy, sizeof copy, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_BUFFER, &clear, sizeof clear, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_UPDATE_UNIFORM, &update, sizeof update, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_COPY_BUFFER, &copy, sizeof copy));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_BUFFER, &clear, sizeof clear));
+    CHECK(nvn_oplist_append(&l, NVN_OP_UPDATE_UNIFORM, &update, sizeof update));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 0 && k.gpu_op_calls == 3 && k.gpu_op_code == NVN_OP_UPDATE_UNIFORM);
     CHECK(!memcmp(&k.gpu_copy_buffer, &copy, sizeof copy));
@@ -1724,8 +1733,8 @@ static void test_u3_copy_buffer_texture_and_downsample_ops(void) {
     down.dst.texture = 0x3456u;
     down.dst.generation = 4u;
     down.tiled = 1u;
-    CHECK(nvn_oplist_append(&l, NVN_OP_COPY_BUFFER_TEXTURE, &copy, sizeof copy, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_DOWNSAMPLE, &down, sizeof down, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_COPY_BUFFER_TEXTURE, &copy, sizeof copy));
+    CHECK(nvn_oplist_append(&l, NVN_OP_DOWNSAMPLE, &down, sizeof down));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 0 && k.gpu_op_calls == 2);
     CHECK(!memcmp(&k.gpu_copy_buffer_texture, &copy, sizeof copy));
@@ -1741,8 +1750,8 @@ static void test_u3_copy_buffer_texture_bad_payload(void) {
     NvnReplayStats st = {0};
     uint32_t small[2] = {0u, 0u};
     k.gpu_op_ok = 1;
-    CHECK(nvn_oplist_append(&l, NVN_OP_COPY_BUFFER_TEXTURE, small, sizeof small, 0));
-    CHECK(nvn_oplist_append(&l, NVN_OP_DOWNSAMPLE, small, sizeof small, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_COPY_BUFFER_TEXTURE, small, sizeof small));
+    CHECK(nvn_oplist_append(&l, NVN_OP_DOWNSAMPLE, small, sizeof small));
     nvn_replay_list(&env, &l, &st);
     CHECK(st.faults == 2 && k.gpu_op_calls == 0);
     CHECK(st.replayed[NVN_OP_COPY_BUFFER_TEXTURE] == 0 && st.replayed[NVN_OP_DOWNSAMPLE] == 0);
@@ -1799,7 +1808,7 @@ int main(void) {
     test_call_dead();
     test_call_depth();
     test_bad_payload();
-    test_native_block_ignored();
+    test_bind_texture_side_ignored();
     test_unknown_op();
     test_index_range();
     test_viewport_non_finite();

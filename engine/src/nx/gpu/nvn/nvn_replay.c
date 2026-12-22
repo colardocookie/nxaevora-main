@@ -72,8 +72,12 @@
 #define NVN_REPLAY_BLEND_COLOR_WORDS        4u
 #define NVN_REPLAY_ALPHA_REF                0x4C4u
 
+static uint32_t padded_payload(size_t bytes) {
+    return (uint32_t)((bytes + (NVN_OP_ALIGN - 1u)) & ~(size_t)(NVN_OP_ALIGN - 1u));
+}
+
 static int payload_matches(const NvnOpHeader* header, size_t struct_bytes) {
-    return header->raw_bytes >= struct_bytes;
+    return header->bytes == padded_payload(struct_bytes);
 }
 
 static void replay_fault(const NvnReplayEnv* env, NvnReplayStats* stats, const char* what, uint64_t value) {
@@ -682,7 +686,7 @@ static void replay_op(const NvnReplayEnv* env, NvnReplayStats* stats, const NvnO
         break;
     case NVN_OP_UPDATE_UNIFORM: {
         const NvnOpUpdateUniform* op = payload;
-        if (header->raw_bytes < sizeof *op) {
+        if (header->bytes < sizeof *op) {
             replay_fault(env, stats, "op size", header->code);
             return;
         }
@@ -690,7 +694,7 @@ static void replay_op(const NvnReplayEnv* env, NvnReplayStats* stats, const NvnO
             replay_fault(env, stats, "update words", op->words);
             return;
         }
-        if (header->raw_bytes < sizeof *op + (size_t)op->words * 4u) {
+        if (header->bytes != padded_payload(sizeof *op + (size_t)op->words * 4u)) {
             replay_fault(env, stats, "op size", header->code);
             return;
         }

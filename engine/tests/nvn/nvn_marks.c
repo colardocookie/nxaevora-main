@@ -56,19 +56,19 @@ static int append_random(NvnOpList* l, const uint64_t* calls, uint32_t ncalls) {
     const uint32_t r = rnd() % 9;
     if (r == 0) {
         NvnOpFenceSync op = {rnd(), rnd(), 0, rnd() & 1};
-        return nvn_oplist_append(l, NVN_OP_FENCE_SYNC, &op, sizeof op, 0);
+        return nvn_oplist_append(l, NVN_OP_FENCE_SYNC, &op, sizeof op);
     }
     if (r == 1) {
         NvnOpWaitSync op = {rnd(), rnd(), 0};
-        return nvn_oplist_append(l, NVN_OP_WAIT_SYNC, &op, sizeof op, 0);
+        return nvn_oplist_append(l, NVN_OP_WAIT_SYNC, &op, sizeof op);
     }
     if (r == 2) {
         NvnOpCall op = {ncalls ? calls[rnd() % ncalls] : rnd()};
-        return nvn_oplist_append(l, NVN_OP_CALL, &op, sizeof op, 0);
+        return nvn_oplist_append(l, NVN_OP_CALL, &op, sizeof op);
     }
     uint8_t payload[64];
     for (size_t i = 0; i < sizeof payload; i++) payload[i] = (uint8_t)rnd();
-    return nvn_oplist_append(l, r < 6 ? NVN_OP_BARRIER : NVN_OP_SET_VIEWPORT, payload, rnd() % 65, 0);
+    return nvn_oplist_append(l, r < 6 ? NVN_OP_BARRIER : NVN_OP_SET_VIEWPORT, payload, rnd() % 65);
 }
 
 static void test_random_lists(void) {
@@ -100,16 +100,16 @@ static void test_off(void) {
 static void test_lost(void) {
     g_nvn_oplist_marks = 1;
     NvnOpList l = {0};
-    for (int i = 0; i < 16; i++) CHECK(nvn_oplist_append(&l, NVN_OP_FENCE_SYNC, &(NvnOpFenceSync){0}, 24, 0));
-    CHECK(l.marks[0] == 0u && l.marks[1] == 16u + 24u); /* the mark is the offset of the op entry header */
-    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &l, 0, 0)); /* unmarked: grows the data, so only the marks need room */
+    for (int i = 0; i < 16; i++) CHECK(nvn_oplist_append(&l, NVN_OP_FENCE_SYNC, &(NvnOpFenceSync){0}, 24));
+    CHECK(l.marks[0] == 0u && l.marks[1] == 8u + 24u); /* the mark is the offset of the op entry header */
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &l, 0)); /* unmarked: grows the data, so only the marks need room */
     CHECK(l.nmarks == 16 && l.marks_cap == 16 && l.cap >= l.used + 64); /* full marks, room in the data */
     const size_t used = l.used;
     fail_realloc = 1;
-    CHECK(nvn_oplist_append(&l, NVN_OP_CALL, &(NvnOpCall){7}, sizeof(NvnOpCall), 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CALL, &(NvnOpCall){7}, sizeof(NvnOpCall)));
     CHECK(!fail_realloc && l.ops == 18 && l.used > used && l.marks_lost && !nvn_oplist_marked(&l));
     fail_realloc = 1; /* lost: the next marked op tries no growth */
-    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_SYNC, &(NvnOpWaitSync){0}, sizeof(NvnOpWaitSync), 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_SYNC, &(NvnOpWaitSync){0}, sizeof(NvnOpWaitSync)));
     CHECK(fail_realloc && l.nmarks == 16);
     fail_realloc = 0;
     nvn_oplist_free(&l);
@@ -199,12 +199,43 @@ static void test_traversal(void) {
     }
 }
 
+static void test_marks_with_side(void) {
+    g_nvn_oplist_marks = 1;
+    g_nvn_asagiri_native = 1;
+    NvnOpList l = {0};
+    NvnOpFenceSync fence = {0};
+    NvnOpBindTexture bind = {0, 0, 0, 0};
+    NvnNativeBindTexture side;
+    memset(&side, 0, sizeof side);
+    side.header.native_version = NVN_NATIVE_VERSION;
+    side.header.native_bytes = (uint32_t)sizeof side;
+    CHECK(nvn_oplist_append(&l, NVN_OP_FENCE_SYNC, &fence, sizeof fence));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+    CHECK(nvn_oplist_side_append(&l, NVN_OP_BIND_TEXTURE, 1, &side, sizeof side));
+    CHECK(l.side != NULL && l.nmarks == 1 && l.marks[0] == 0u);
+    const uint32_t second_mark = (uint32_t)(sizeof(NvnOpHeader) + sizeof fence + sizeof(NvnOpHeader) + sizeof bind);
+    NvnOpWaitSync wait = {0};
+    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_SYNC, &wait, sizeof wait));
+    CHECK(l.nmarks == 2 && l.marks[1] == second_mark && l.used == second_mark + sizeof(NvnOpHeader) + sizeof wait);
+    NvnListStore store = {0};
+    NvnOpList copy = {0};
+    uint64_t failed = 1;
+    CHECK(nvn_oplist_copy(&copy, &l, &store, &failed) && failed == 0);
+    CHECK(copy.nmarks == l.nmarks && !memcmp(copy.marks, l.marks, l.nmarks * sizeof *l.marks));
+    CHECK(copy.side != NULL && copy.side->records == 1);
+    nvn_oplist_free(&copy);
+    g_nvn_asagiri_native = 0;
+    nvn_oplist_free(&l);
+    nvn_list_store_free(&store);
+}
+
 int main(void) {
     test_random_lists();
     test_off();
     test_lost();
     test_publish_copy();
     test_traversal();
+    test_marks_with_side();
     g_nvn_oplist_marks = 0;
     if (failures) {
         printf("%d failures\n", failures);

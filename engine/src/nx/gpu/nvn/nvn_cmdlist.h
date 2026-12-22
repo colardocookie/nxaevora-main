@@ -3,6 +3,7 @@
 #ifndef SNX_NVN_CMDLIST_H
 #define SNX_NVN_CMDLIST_H
 #include "nx/gpu/nvn/nvn_params.h"
+#include "nx/gpu/nvn/nvn_side.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -54,7 +55,7 @@ typedef enum {
     NVN_OP_COUNT
 } NvnOpCode;
 
-#define NVN_OP_MAX_PAYLOAD   2048u /* bytes; one op payload: the legacy struct and its native value block */
+#define NVN_OP_MAX_PAYLOAD   768u /* bytes; the largest payload is NvnOpBindProgram with the transform feedback words */
 #define NVN_OP_ALIGN         8u
 #define NVN_RENDER_TARGETS_MAX 8u
 #define NVN_VIEWPORTS_MAX    16u /* viewports and scissors, as the engine has */
@@ -436,9 +437,13 @@ _Static_assert(4u * NVN_UPDATE_UNIFORM_DATA_WORDS <= NVN_OP_MAX_PAYLOAD - sizeof
                "the update data words of one op fit its payload");
 _Static_assert(sizeof(NvnOpBindProgram) <= NVN_OP_MAX_PAYLOAD, "NvnOpBindProgram fits an op payload");
 
-/* bytes: total payload size (raw_bytes + native_bytes), a multiple of NVN_OP_ALIGN. raw_bytes: the legacy payload
-   struct, at payload offset 0. native_bytes: the native value block, at payload + raw_bytes. */
-typedef struct { uint32_t code, bytes, raw_bytes, native_bytes; } NvnOpHeader;
+/* bytes: the padded raw payload size, a multiple of NVN_OP_ALIGN. The native side blocks live in list->side, not in
+   this payload. */
+typedef struct {
+    uint32_t code;
+    uint32_t bytes;
+} NvnOpHeader;
+_Static_assert(sizeof(NvnOpHeader) == 8u, "the op header is 8 bytes");
 typedef struct {
     uint8_t* data;
     size_t used, cap;
@@ -448,11 +453,14 @@ typedef struct {
     uint32_t* marks;
     uint32_t nmarks, marks_cap;
     int marks_lost;
+    NvnNativeSide* side; /* native side records by raw-op ordinal; NULL when off or empty */
 } NvnOpList;
 /* the marks are taken, set once at start before any list is recorded (main.c), and read by the submit's scan */
 extern int g_nvn_oplist_marks;
 /* SNX_ARCEUS_PERF_NVN_UNREF: fast marks[] walk, inline_stack[32], and frame_finish lock split (default 1). */
 extern int g_perf_nvn_unref;
+/* SNX_ARCEUS_ASAGIRI_NATIVE: records the native side buffer (off by default, read once before any list exists). */
+extern int g_nvn_asagiri_native;
 /* Strict fail-closed parser for SNX_ARCEUS_PERF_NVN_UNREF: ""/"0" -> 0, NULL/"1" -> 1, invalid -> 0 (*bad = 1). */
 static inline int nvn_perf_unref_parse(const char* text, int* bad) {
     if (bad) *bad = 0;
@@ -463,16 +471,31 @@ static inline int nvn_perf_unref_parse(const char* text, int* bad) {
     if (bad) *bad = 1;
     return 0;
 }
+/* Strict fail-closed parser for SNX_ARCEUS_ASAGIRI_NATIVE: NULL, "" and "0" -> 0, "1" -> 1, other -> 0 (*bad = 1). */
+static inline int nvn_asagiri_native_parse(const char* text, int* bad) {
+    if (bad) *bad = 0;
+    if (!text) return 0;
+    if (!*text) return 0;
+    if (text[0] == '0' && text[1] == '\0') return 0;
+    if (text[0] == '1' && text[1] == '\0') return 1;
+    if (bad) *bad = 1;
+    return 0;
+}
 /* 1 when the list's marks hold every FENCE_SYNC, WAIT_SYNC and CALL op: with the marks on and none lost */
 static inline int nvn_oplist_marked(const NvnOpList* list) { return g_nvn_oplist_marks && !list->marks_lost; }
 
-/* Appends one op: the payload holds raw_bytes of the legacy struct and native_bytes of the native block after it. It
-   is padded with zero bytes to NVN_OP_ALIGN. 0 when raw_bytes + native_bytes is over NVN_OP_MAX_PAYLOAD, the code is
-   not an op code, or memory is out of. The list is unchanged then. */
-int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t raw_bytes, uint32_t native_bytes);
+/* Appends one raw op: payload holds bytes of the legacy struct, padded with zero bytes to NVN_OP_ALIGN. 0 when bytes
+   is over NVN_OP_MAX_PAYLOAD, the code is not an op code, or memory is out of. The list is unchanged then. */
+int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes);
 /* The op at *pos, then *pos moves to the next one. 0 at the end of the list. */
 int nvn_oplist_next(const NvnOpList* list, size_t* pos, NvnOpHeader* header, const void** payload);
 void nvn_oplist_free(NvnOpList* list);
+/* 1 for the op codes that keep a native side record. */
+int nvn_opcode_has_native_side(NvnOpCode code);
+/* Appends the side record of one already appended raw op when SNX_ARCEUS_ASAGIRI_NATIVE is on. 0 when the switch is
+   off, the code has no side record, op_ordinal is not a stored op, or the side append fails. */
+int nvn_oplist_side_append(NvnOpList* list, NvnOpCode code, uint32_t op_ordinal, const void* block,
+                           uint32_t block_bytes);
 /* The name of each op code, without the NVN_OP_ prefix, in enum order; NVN_OP_COUNT entries */
 extern const char* const nvn_op_code_names[NVN_OP_COUNT];
 /* The name of code, or "?" for a value that is not an op code */
@@ -501,9 +524,10 @@ int nvn_list_ref(NvnListStore* store, uint64_t handle);
 /* One reference less. The last one frees the list and gives up the references of its CALL ops. A handle that is not
    live is ignored. */
 void nvn_list_unref(NvnListStore* store, uint64_t handle);
-/* Copies the ops of src into dst with their payloads. A CALL takes a new reference in store before the copy, so dst
-   does not depend on src. 1 when copied whole. 0 when dst cannot take an op or a CALL target is gone (the ops before it
-   stay, and *failed is the target or 0). */
+/* Copies the ops of src into dst with their raw payloads. With the native switch on, also copies each side record to
+   its rebased ordinal base + src_k; a failed side record keeps its raw op and is left out. A CALL takes a new
+   reference in store before the copy, so dst does not depend on src. 1 when copied whole. 0 when dst cannot take an op
+   or a CALL target is gone (the ops before it stay, and *failed is the target or 0). */
 int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, uint64_t* failed);
 uint32_t nvn_list_live(const NvnListStore* store);
 void nvn_list_store_free(NvnListStore* store);
