@@ -1033,6 +1033,15 @@ int snx_main(int argc, char** argv) {
         if (g_nvn_oplist_marks)
             LOG("perf-scan: EXPERIMENT on, a list's fence, wait and call ops are marked as they are appended and the "
                 "submit reads them at their marks, not by walking every op\n");
+        {
+            const char* asagiri = getenv("SNX_ARCEUS_ASAGIRI_NATIVE");
+            int bad = 0;
+            g_nvn_asagiri_native = nvn_asagiri_native_parse(asagiri, &bad);
+            if (bad)
+                WARN("asagiri-native: '%s' is not 0 or 1, off\n", asagiri ? asagiri : "");
+            else if (g_nvn_asagiri_native)
+                LOG("asagiri-native: on, temporary host-test state (unit 2 resolution and epoch rules are absent)\n");
+        }
         const char* patch_hash = getenv("SNX_ARCEUS_PATCH_HASH"); /* a fix, off by default (gpu/vk/buffer.c) */
         g_patch_hash = patch_hash && !strcmp(patch_hash, "1");
         if (g_patch_hash)

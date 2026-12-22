@@ -5,6 +5,7 @@
 #include "nx/gpu/nvn/nvn_frame.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int failures;
 #define CHECK(cond)                                                          \
@@ -125,11 +126,36 @@ static void test_log_due(void) {
     CHECK(nvn_frame_log_due(0, 1));
 }
 
+static void test_side_released_with_list(void) {
+    g_nvn_asagiri_native = 1;
+    NvnListStore s = {0};
+    NvnOpList l = {0};
+    NvnOpBindTexture bind = {0, 0, 0, 0};
+    NvnNativeBindTexture side;
+    memset(&side, 0, sizeof side);
+    side.header.native_version = NVN_NATIVE_VERSION;
+    side.header.native_bytes = (uint32_t)sizeof side;
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+    CHECK(nvn_oplist_side_append(&l, NVN_OP_BIND_TEXTURE, 0, &side, sizeof side));
+    CHECK(l.side != NULL);
+    uint64_t handle = nvn_list_publish(&s, &l);
+    CHECK(handle && l.side == NULL && nvn_list_find(&s, handle)->side != NULL);
+    NvnPendingFrame f = {0};
+    CHECK(nvn_frame_add_lists(&f, &s, &handle, 1, NULL) == NVN_FRAME_ADDED);
+    nvn_list_unref(&s, handle); /* the owner goes: the frame still holds the list and its side */
+    CHECK(nvn_list_live(&s) == 1 && nvn_list_find(&s, handle)->side != NULL);
+    nvn_frame_release(&f, &s);
+    CHECK(nvn_list_live(&s) == 0 && s.slot[0]->list.side == NULL);
+    g_nvn_asagiri_native = 0;
+    nvn_list_store_free(&s);
+}
+
 int main(void) {
     test_add_lists();
     test_stale_handles();
     test_limit();
     test_take_and_release();
+    test_side_released_with_list();
     test_token_limit();
     test_token_matches();
     test_log_due();

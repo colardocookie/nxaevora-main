@@ -16,6 +16,8 @@ static int failures;
     } while (0)
 
 static void test_append_next(void) {
+    CHECK(sizeof(NvnOpHeader) == 8u);
+    CHECK(NVN_OP_MAX_PAYLOAD == 768u);
     NvnOpList l = {0};
     NvnOpBarrier barrier = {0x1234, 0};
     NvnOpViewport viewport = {3, 1.5f, 2.5f, 640.0f, 360.0f};
@@ -24,7 +26,8 @@ static void test_append_next(void) {
     CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &viewport, sizeof viewport));
     CHECK(nvn_oplist_append(&l, NVN_OP_CALL, odd, sizeof odd)); /* padded to 8 */
     CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, NULL, 0));      /* no payload */
-    CHECK(l.ops == 4);
+    CHECK(l.ops == 4 && l.side == NULL);
+    CHECK(l.used == 4u * sizeof(NvnOpHeader) + 8u + 24u + 8u);
 
     size_t pos = 0;
     NvnOpHeader h;
@@ -38,7 +41,7 @@ static void test_append_next(void) {
     CHECK(nvn_oplist_next(&l, &pos, &h, &p) && h.code == NVN_OP_BARRIER && h.bytes == 0);
     CHECK(!nvn_oplist_next(&l, &pos, &h, &p) && pos == l.used);
     nvn_oplist_free(&l);
-    CHECK(!l.data && !l.used && !l.ops);
+    CHECK(!l.data && !l.used && !l.ops && !l.side);
 }
 
 static void test_append_refused(void) {
@@ -50,6 +53,21 @@ static void test_append_refused(void) {
     CHECK(!nvn_oplist_append(&l, NVN_OP_BARRIER, NULL, 8));
     CHECK(l.ops == 0 && l.used == 0);
     CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, big, NVN_OP_MAX_PAYLOAD));
+    CHECK(l.ops == 1 && l.used == sizeof(NvnOpHeader) + NVN_OP_MAX_PAYLOAD);
+    nvn_oplist_free(&l);
+}
+
+static void test_update_uniform_limit(void) {
+    CHECK(NVN_UPDATE_UNIFORM_PAYLOAD_MAX == 768u);
+    CHECK(NVN_UPDATE_UNIFORM_DATA_WORDS == 186u);
+    CHECK(NVN_UPDATE_UNIFORM_HEADER_BYTES == 24u);
+    NvnOpList l = {0};
+    uint8_t op[NVN_UPDATE_UNIFORM_PAYLOAD_MAX] = {0};
+    const uint32_t fit = (uint32_t)sizeof(NvnOpUpdateUniform) + NVN_UPDATE_UNIFORM_DATA_WORDS * 4u;
+    CHECK(fit == 768u);
+    CHECK(nvn_oplist_append(&l, NVN_OP_UPDATE_UNIFORM, op, fit));
+    CHECK(l.ops == 1 && l.used == sizeof(NvnOpHeader) + fit);
+    CHECK(!nvn_oplist_append(&l, NVN_OP_UPDATE_UNIFORM, op, fit + 4u));
     nvn_oplist_free(&l);
 }
 
@@ -492,6 +510,7 @@ static void test_owner_claim(void) {
 int main(void) {
     test_append_next();
     test_append_refused();
+    test_update_uniform_limit();
     test_bind_texture();
     test_bind_buffer();
     test_bind_state();

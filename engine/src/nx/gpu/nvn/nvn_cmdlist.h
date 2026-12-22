@@ -3,6 +3,7 @@
 #ifndef SNX_NVN_CMDLIST_H
 #define SNX_NVN_CMDLIST_H
 #include "nx/gpu/nvn/nvn_params.h"
+#include "nx/gpu/nvn/nvn_side.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -185,6 +186,232 @@ typedef struct {
     uint32_t tiled, reserved;
 } NvnOpDownsample;
 
+/* Native value blocks: decoded values beside the legacy words. Each block starts with this header; native_version is
+   NVN_NATIVE_VERSION and native_bytes is the whole block size. Fields are little-endian C scalars at 4- or 8-byte
+   offsets from the block start, with the block zero padded to 8 bytes. */
+#define NVN_NATIVE_VERSION 1u
+#define NVN_NATIVE_HEADER_BYTES 8u
+typedef struct { uint32_t native_version, native_bytes; } NvnNativeHeader;
+
+/* BindState values follow the state kind. Only the fields of one kind are in the block, at the offsets shown. */
+#define NVN_NATIVE_BLEND_TARGETS 8u
+#define NVN_NATIVE_CHANNEL_MASK_TARGETS 8u
+#define NVN_NATIVE_CHANNEL_MASK_CHANNELS 4u
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t kind, logic_op, alpha_test, blend_enable[NVN_NATIVE_BLEND_TARGETS], reserved;
+} NvnNativeBindStateColor;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t kind;
+    uint32_t depth_test_enable, depth_write_enable, depth_func, stencil_test_enable;
+    uint32_t front_func, front_fail, front_zfail, front_zpass;
+    uint32_t back_func, back_fail, back_zfail, back_zpass, reserved;
+} NvnNativeBindStateDepthStencil;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t kind, target, advanced_mode, advanced_overlap, advanced_premultiplied_src, advanced_normalized_dst;
+    uint32_t rgb_equation, alpha_equation, blend_func[4];
+} NvnNativeBindStateBlend;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t kind, cull_face, front_face, polygon_mode, polygon_offset_enables, reserved;
+} NvnNativeBindStatePolygon;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t kind;
+    uint32_t enable, alpha_to_coverage_enable, dither, sample_locations_enable, grid_enable;
+    uint32_t samples, coverage_modulation_mode, raster_samples, coverage_to_color_enable, coverage_to_color_output;
+    uint32_t sample_locations[4], reserved;
+} NvnNativeBindStateMultisample;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t kind, channel_mask[NVN_NATIVE_CHANNEL_MASK_TARGETS][NVN_NATIVE_CHANNEL_MASK_CHANNELS], reserved;
+} NvnNativeBindStateChannelMask;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t kind, patches;
+} NvnNativeBindStatePatchSize;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t kind;
+    float inner_levels[2];
+    uint32_t reserved;
+} NvnNativeBindStateInnerTessellation;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t kind;
+    float outer_levels[4];
+    uint32_t reserved;
+} NvnNativeBindStateOuterTessellation;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t kind, restart_enable, restart_index, reserved;
+} NvnNativeBindStatePrimitiveRestart;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t kind, form, condition, reserved;
+    uint64_t sync;
+} NvnNativeBindStateRenderEnable;
+typedef union {
+    NvnNativeHeader header;
+    NvnNativeBindStateColor color;
+    NvnNativeBindStateDepthStencil depth_stencil;
+    NvnNativeBindStateBlend blend;
+    NvnNativeBindStatePolygon polygon;
+    NvnNativeBindStateMultisample multisample;
+    NvnNativeBindStateChannelMask channel_mask;
+    NvnNativeBindStatePatchSize patch_size;
+    NvnNativeBindStateInnerTessellation inner_tessellation;
+    NvnNativeBindStateOuterTessellation outer_tessellation;
+    NvnNativeBindStatePrimitiveRestart primitive_restart;
+    NvnNativeBindStateRenderEnable render_enable;
+} NvnNativeBindStateBlock;
+
+/* SET_RASTER values per which kind: one selected member, padded to 8 bytes. */
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t which, depth_bounds_enabled;
+    float min_depth, max_depth;
+} NvnNativeRasterDepthBounds;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t which, discard;
+} NvnNativeRasterDiscard;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t which, polygon_offset_factor;
+    float polygon_offset_units, polygon_offset_clamp;
+} NvnNativeRasterPolygonOffset;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t which, depth_clamp_near;
+} NvnNativeRasterDepthClamp;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t which;
+    float line_width;
+} NvnNativeRasterLineWidth;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t which;
+    float point_size;
+} NvnNativeRasterPointSize;
+typedef union {
+    NvnNativeHeader header;
+    NvnNativeRasterDepthBounds depth_bounds;
+    NvnNativeRasterDiscard discard;
+    NvnNativeRasterPolygonOffset polygon_offset;
+    NvnNativeRasterDepthClamp depth_clamp;
+    NvnNativeRasterLineWidth line_width;
+    NvnNativeRasterPointSize point_size;
+} NvnNativeRasterBlock;
+
+/* BIND_VERTEX_ATTRIB has count 16-byte entries after the header: one per attribute up to count. */
+#define NVN_NATIVE_VERTEX_ATTRIB_BYTES 16u
+typedef struct { uint32_t enabled, format_index, relative_offset, stream_index; } NvnNativeVertexAttrib;
+typedef struct {
+    NvnNativeHeader header;
+    NvnNativeVertexAttrib attribs[NVN_VERTEX_ATTRIB_MAX];
+} NvnNativeBindVertexAttrib;
+
+/* BIND_PROGRAM: the header then stage_count 112-byte stage records. A compute record holds the 17 compute u32
+   fields at record offset 8; a graphics record uses the other layout. */
+#define NVN_NATIVE_PROGRAM_HEADER_BYTES 40u
+#define NVN_NATIVE_PROGRAM_STAGE_BYTES 112u
+#define NVN_NATIVE_PROGRAM_STAGE_KIND_GRAPHICS 0u
+#define NVN_NATIVE_PROGRAM_STAGE_KIND_COMPUTE 1u
+typedef struct { uint32_t buffer_index, stride, layout_id; } NvnNativeProgramXfbStream;
+typedef struct {
+    uint32_t stage;
+    uint32_t kind;
+    union {
+        struct {
+            uint32_t code_offset, cb_offset, header_value, header_control;
+            uint32_t fragment_d8, fragment_489, fragment_65b, fragment_1d5;
+            uint32_t fragment_3d0, fragment_3d1, fragment_084, fragment_3c7;
+            uint32_t xfb_count;
+            NvnNativeProgramXfbStream xfb[NVN_XFB_SLOT_MAX];
+            uint32_t reserved;
+        } graphics;
+        struct {
+            uint32_t code_offset, cb_offset, h6fc, h710, h70c;
+            uint32_t block_x, block_y, block_z, shared_bytes;
+            uint32_t local_pos, local_neg, local_crs, barriers;
+            uint32_t h6f8, h778_low, h778_high, flags;
+            uint32_t reserved[9];
+        } compute;
+    } fields;
+} NvnNativeProgramStage;
+typedef struct {
+    NvnNativeHeader header;
+    uint64_t program;
+    uint32_t generation, stage_mask;
+    uint64_t set_ns;
+    uint32_t program_mask, stage_count;
+    NvnNativeProgramStage stages[NVN_PROGRAM_STAGES];
+} NvnNativeBindProgram;
+
+/* Counters and resolved object references. A zero address and zero generation with resolved 0 mean not found. */
+typedef enum {
+    NVN_REPORT_QUERY_SINGLE = 0,
+    NVN_REPORT_QUERY_MULTI = 1,
+    NVN_REPORT_QUERY_TIMESTAMP = 2
+} NvnReportQueryKind;
+#define NVN_NATIVE_REPORT_TYPE_MULTI 15u
+#define NVN_NATIVE_REPORT_COUNT_ONE 1u
+#define NVN_NATIVE_REPORT_COUNT_MULTI 4u
+#define NVN_NATIVE_REPORT_STRIDE_BYTES 4u
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t counter_type, reserved;
+    uint64_t address;
+    uint32_t query_kind, report_count, stride, reserved2;
+} NvnNativeReportCounter;
+typedef struct {
+    NvnNativeHeader header;
+    uint32_t counter_type, reset_word_table_index;
+} NvnNativeResetCounter;
+typedef struct {
+    NvnNativeHeader header;
+    uint64_t texture;
+    uint32_t generation, resolved;
+} NvnNativeBindTexture;
+typedef struct {
+    NvnNativeHeader header;
+    uint64_t buffer;
+    uint32_t generation, resolved;
+} NvnNativeBindBuffer;
+
+_Static_assert(sizeof(NvnNativeHeader) == NVN_NATIVE_HEADER_BYTES, "the native header is 8 bytes");
+_Static_assert(sizeof(NvnNativeBindStateColor) == 56u, "color state native size");
+_Static_assert(sizeof(NvnNativeBindStateDepthStencil) == 64u, "depth stencil state native size");
+_Static_assert(sizeof(NvnNativeBindStateBlend) == 56u, "blend state native size");
+_Static_assert(sizeof(NvnNativeBindStatePolygon) == 32u, "polygon state native size");
+_Static_assert(sizeof(NvnNativeBindStateMultisample) == 72u, "multisample state native size");
+_Static_assert(sizeof(NvnNativeBindStateChannelMask) == 144u, "channel mask state native size");
+_Static_assert(sizeof(NvnNativeBindStatePatchSize) == 16u, "patch size state native size");
+_Static_assert(sizeof(NvnNativeBindStateInnerTessellation) == 24u, "inner tessellation state native size");
+_Static_assert(sizeof(NvnNativeBindStateOuterTessellation) == 32u, "outer tessellation state native size");
+_Static_assert(sizeof(NvnNativeBindStatePrimitiveRestart) == 24u, "primitive restart state native size");
+_Static_assert(sizeof(NvnNativeBindStateRenderEnable) == 32u, "render enable state native size");
+_Static_assert(sizeof(NvnNativeRasterDepthBounds) == 24u, "depth bounds raster native size");
+_Static_assert(sizeof(NvnNativeRasterDiscard) == 16u, "discard raster native size");
+_Static_assert(sizeof(NvnNativeRasterPolygonOffset) == 24u, "polygon offset raster native size");
+_Static_assert(sizeof(NvnNativeRasterDepthClamp) == 16u, "depth clamp raster native size");
+_Static_assert(sizeof(NvnNativeRasterLineWidth) == 16u, "line width raster native size");
+_Static_assert(sizeof(NvnNativeRasterPointSize) == 16u, "point size raster native size");
+_Static_assert(sizeof(NvnNativeVertexAttrib) == NVN_NATIVE_VERTEX_ATTRIB_BYTES, "vertex attrib native entry size");
+_Static_assert(offsetof(NvnNativeBindProgram, stages) == NVN_NATIVE_PROGRAM_HEADER_BYTES,
+               "the program native header is 40 bytes");
+_Static_assert(sizeof(NvnNativeProgramStage) == NVN_NATIVE_PROGRAM_STAGE_BYTES,
+               "the program native stage record is 112 bytes");
+_Static_assert(sizeof(NvnNativeReportCounter) == 40u, "report counter native size");
+_Static_assert(offsetof(NvnNativeReportCounter, address) == 16u, "the report address is 8-byte aligned");
+_Static_assert(sizeof(NvnNativeResetCounter) == 16u, "reset counter native size");
+_Static_assert(sizeof(NvnNativeBindTexture) == 24u, "bind texture native size");
+_Static_assert(sizeof(NvnNativeBindBuffer) == 24u, "bind buffer native size");
+
 _Static_assert(sizeof(NvnOpClearDepthStencil) <= NVN_OP_MAX_PAYLOAD, "NvnOpClearDepthStencil fits an op payload");
 _Static_assert(sizeof(NvnOpClearTexture) <= NVN_OP_MAX_PAYLOAD, "NvnOpClearTexture fits an op payload");
 _Static_assert(sizeof(NvnOpCopyTexture) <= NVN_OP_MAX_PAYLOAD, "NvnOpCopyTexture fits an op payload");
@@ -202,11 +429,21 @@ _Static_assert(sizeof(NvnOpClearBuffer) <= NVN_OP_MAX_PAYLOAD, "NvnOpClearBuffer
 _Static_assert(sizeof(NvnOpUpdateUniform) <= NVN_OP_MAX_PAYLOAD, "NvnOpUpdateUniform fits an op payload");
 _Static_assert(sizeof(NvnOpCopyBufferTexture) <= NVN_OP_MAX_PAYLOAD, "NvnOpCopyBufferTexture fits an op payload");
 _Static_assert(sizeof(NvnOpDownsample) <= NVN_OP_MAX_PAYLOAD, "NvnOpDownsample fits an op payload");
+_Static_assert(NVN_UPDATE_UNIFORM_PAYLOAD_MAX == NVN_OP_MAX_PAYLOAD,
+               "the uniform payload limit follows the op payload limit");
+_Static_assert(NVN_UPDATE_UNIFORM_HEADER_BYTES == sizeof(NvnOpUpdateUniform),
+               "the uniform header size matches NvnOpUpdateUniform");
 _Static_assert(4u * NVN_UPDATE_UNIFORM_DATA_WORDS <= NVN_OP_MAX_PAYLOAD - sizeof(NvnOpUpdateUniform),
                "the update data words of one op fit its payload");
 _Static_assert(sizeof(NvnOpBindProgram) <= NVN_OP_MAX_PAYLOAD, "NvnOpBindProgram fits an op payload");
 
-typedef struct { uint32_t code, bytes; } NvnOpHeader; /* bytes: the payload size, a multiple of NVN_OP_ALIGN */
+/* bytes: the padded raw payload size, a multiple of NVN_OP_ALIGN. The native side blocks live in list->side, not in
+   this payload. */
+typedef struct {
+    uint32_t code;
+    uint32_t bytes;
+} NvnOpHeader;
+_Static_assert(sizeof(NvnOpHeader) == 8u, "the op header is 8 bytes");
 typedef struct {
     uint8_t* data;
     size_t used, cap;
@@ -216,11 +453,14 @@ typedef struct {
     uint32_t* marks;
     uint32_t nmarks, marks_cap;
     int marks_lost;
+    NvnNativeSide* side; /* native side records by raw-op ordinal; NULL when off or empty */
 } NvnOpList;
 /* the marks are taken, set once at start before any list is recorded (main.c), and read by the submit's scan */
 extern int g_nvn_oplist_marks;
 /* SNX_ARCEUS_PERF_NVN_UNREF: fast marks[] walk, inline_stack[32], and frame_finish lock split (default 1). */
 extern int g_perf_nvn_unref;
+/* SNX_ARCEUS_ASAGIRI_NATIVE: records the native side buffer (off by default, read once before any list exists). */
+extern int g_nvn_asagiri_native;
 /* Strict fail-closed parser for SNX_ARCEUS_PERF_NVN_UNREF: ""/"0" -> 0, NULL/"1" -> 1, invalid -> 0 (*bad = 1). */
 static inline int nvn_perf_unref_parse(const char* text, int* bad) {
     if (bad) *bad = 0;
@@ -231,15 +471,35 @@ static inline int nvn_perf_unref_parse(const char* text, int* bad) {
     if (bad) *bad = 1;
     return 0;
 }
+/* Strict fail-closed parser for SNX_ARCEUS_ASAGIRI_NATIVE: NULL, "" and "0" -> 0, "1" -> 1, other -> 0 (*bad = 1). */
+static inline int nvn_asagiri_native_parse(const char* text, int* bad) {
+    if (bad) *bad = 0;
+    if (!text) return 0;
+    if (!*text) return 0;
+    if (text[0] == '0' && text[1] == '\0') return 0;
+    if (text[0] == '1' && text[1] == '\0') return 1;
+    if (bad) *bad = 1;
+    return 0;
+}
 /* 1 when the list's marks hold every FENCE_SYNC, WAIT_SYNC and CALL op: with the marks on and none lost */
 static inline int nvn_oplist_marked(const NvnOpList* list) { return g_nvn_oplist_marks && !list->marks_lost; }
 
-/* Appends one op; the payload is padded with zero bytes to NVN_OP_ALIGN. 0 when bytes is over NVN_OP_MAX_PAYLOAD, the
-   code is not an op code, or memory is out of. The list is unchanged then. */
+/* Appends one raw op: payload holds bytes of the legacy struct, padded with zero bytes to NVN_OP_ALIGN. 0 when bytes
+   is over NVN_OP_MAX_PAYLOAD, the code is not an op code, or memory is out of. The list is unchanged then. */
 int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes);
 /* The op at *pos, then *pos moves to the next one. 0 at the end of the list. */
 int nvn_oplist_next(const NvnOpList* list, size_t* pos, NvnOpHeader* header, const void** payload);
 void nvn_oplist_free(NvnOpList* list);
+/* 1 for the op codes that keep a native side record. */
+int nvn_opcode_has_native_side(NvnOpCode code);
+/* Appends the side record of one already appended raw op when SNX_ARCEUS_ASAGIRI_NATIVE is on. 0 when the switch is
+   off, the code has no side record, op_ordinal is not a stored op, or the side append fails. */
+int nvn_oplist_side_append(NvnOpList* list, NvnOpCode code, uint32_t op_ordinal, const void* block,
+                           uint32_t block_bytes);
+/* The name of each op code, without the NVN_OP_ prefix, in enum order; NVN_OP_COUNT entries */
+extern const char* const nvn_op_code_names[NVN_OP_COUNT];
+/* The name of code, or "?" for a value that is not an op code */
+const char* nvn_op_code_name(NvnOpCode code);
 
 typedef struct {
     NvnOpList list;
@@ -264,9 +524,10 @@ int nvn_list_ref(NvnListStore* store, uint64_t handle);
 /* One reference less. The last one frees the list and gives up the references of its CALL ops. A handle that is not
    live is ignored. */
 void nvn_list_unref(NvnListStore* store, uint64_t handle);
-/* Copies the ops of src into dst with their payloads. A CALL takes a new reference in store before the copy, so dst
-   does not depend on src. 1 when copied whole. 0 when dst cannot take an op or a CALL target is gone (the ops before it
-   stay, and *failed is the target or 0). */
+/* Copies the ops of src into dst with their raw payloads. With the native switch on, also copies each side record to
+   its rebased ordinal base + src_k; a failed side record keeps its raw op and is left out. A CALL takes a new
+   reference in store before the copy, so dst does not depend on src. 1 when copied whole. 0 when dst cannot take an op
+   or a CALL target is gone (the ops before it stay, and *failed is the target or 0). */
 int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, uint64_t* failed);
 uint32_t nvn_list_live(const NvnListStore* store);
 void nvn_list_store_free(NvnListStore* store);
