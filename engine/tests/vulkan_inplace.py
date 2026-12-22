@@ -39,11 +39,15 @@ def between(text, first, last):
 
 HEAD = r'''
 #include "nx/gpu/vk/src_fast.h"
+#include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/perf_times.h"
 static int g_perf_src_fast;
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/vk/out_pool.h"
 #include "nx/gpu/vk/hold_walk.h"
+#include "nx/gpu/vk/copyable_fast.h"
+int g_perf_copyable_fast;
+#define copyable_seed(o, gw, wseen, epoch) ((void)(epoch), (void)(o), (void)(gw), (void)(wseen))
 static uint32_t g_perf_hold_walk;
 static int g_perf_out_pool;
 static OutPool g_out_pool;
@@ -52,6 +56,8 @@ static OutPool g_out_pool;
 #include <stdlib.h>
 #include <string.h>
 typedef uint64_t u64;
+typedef int32_t i32;
+typedef int64_t i64;
 typedef uint32_t u32;
 typedef uint8_t u8;
 typedef struct {
@@ -69,7 +75,7 @@ static u32 vk_mem_flags(VmaAllocation mem) { (void)mem; return 0; }
 typedef int RangePages;
 typedef struct GfxOut {
     u32 pool_cap;
-    u64 addr, size, off, frame, frame_id, seq;
+    u64 addr, size, off, frame, frame_id, seq, write_rev;
     VkBuffer buf;
     int ok, alias, alias_bytes, composed, passed_held;
     u8 *org, *ptr;
@@ -77,7 +83,7 @@ typedef struct GfxOut {
     u64 pages[1], vmap[1];
     u32 npages;
     int in_out, held;
-    struct GfxOut *next, *hprev;
+    struct GfxOut *next, *hprev, *rewrite_next, **rewrite_link;
 } GfxOut;
 typedef struct { GfxOut* o; u8 need; } HeldPick;
 typedef struct { HeldPick* v; u32 n, cap, direct; u64 mark; u8 closure; HeldPick local[VK_HOLD_WALK_INLINE_CAP]; } HeldSet;
@@ -127,6 +133,9 @@ static void note(char what) {
     size_t n = strlen(g_log);
     snprintf(g_log + n, sizeof g_log - n, "%c%llu ", what, (unsigned long long)(g_vk_drawn + g_vk_dispatches));
 }
+static u64 gpu_mem_generation(void) { return 1; }
+static u32 vk_ww_epoch(void) { return 1; }
+static u32 vk_ww_now(void) { return 1; }
 static u64 vk_frame_id(void) { return g_frame; }
 static u64 vk_submit_number(void) { return g_submit; }
 static void vk_lock(void) {}
@@ -147,9 +156,10 @@ static int out_meets(const GfxOut* o, u64 a, u64 n, const RangePages* q, u64** r
     if (!out_meets_range(o, a, n, q)) return 0;
     return g_map_fail ? 1 : o->alias_bytes;
 }
+static u64* range_map(u64 a, u64 n, u64 local[16]) { return (void)a, (void)n, g_map_fail ? NULL : local; }
 static int out_still_copyable(const GfxOut* o, u64 a, u64 n, u64** rmap, u64 local[16]) {
     (void)a, (void)n, *rmap = local;
-    return o->ok;
+    return o->ok && o->frame_id + 1 >= g_frame;
 }
 static int input_class(u64 a, u64 n, u64 exact) { return (void)a, (void)n, (void)exact, classes++, PI_NONE; }
 static int copy_stats_on(void) { return 0; }
@@ -168,7 +178,11 @@ static void copy_barrier(int a, int b, int c, int d) { (void)a, (void)b, (void)c
 static void out_pages(GfxOut* o, int d) { (void)o, (void)d; }
 static int vk_buf_copy(u64 a, u64 n, VkBuffer* b, u64* off) { return (void)a, (void)n, *b = 99, *off = 0, 1; }
 static void gmem_need(u64 a, u64 n) { (void)a, (void)n; }
-static int range_owned(u64 a, u64 n) { return (void)a, (void)n, 0; }
+static int owned, g_gfx_img_any, g_gpu_releases, held_fail;
+static int range_owned(u64 a, u64 n) { return (void)a, (void)n, owned; }
+static void vk_gfx_image_mem_need(u64 a, u64 n) { assert(a && n); }
+static void vk_release_need(u64 a, u64 n) { assert(a && n); }
+static void vk_buf_mem_need(u64 a, u64 n) { assert(a && n); lands++; }
 static int written_since_gva(u64 a, u64 n, u32 s) { return (void)a, (void)n, (void)s, 0; }
 static GfxOut* gfx_out_new(u32 pages, u32 len) { /* one allocation, as buffer.c's: free(o) frees it all */
     (void)pages;
@@ -178,7 +192,27 @@ static GfxOut* gfx_out_new(u32 pages, u32 len) { /* one allocation, as buffer.c'
 }
 static u8 g_guest[1 << 16], g_stage[1 << 16];
 static u32 g_map[256];
-static void read_untracked(u64 a, u8* dst, u64 n) { (void)a, memset(dst, 0, n); }
+static u64 compute_page, release_page, image_addr, gap_bytes;
+static u64 g_vk_present;
+int g_perf_guest_read_gpu;
+static char hash_line[512];
+static int vk_gfx_image_pending(u64 a, u64 n) { return a <= image_addr && image_addr < a + n; }
+static int cover_oom;
+static int vk_compute_pages_hit(u64 a, u64 n) { return a <= compute_page && compute_page < a + n; }
+static int vk_release_pages_hit(u64 a, u64 n) { return a <= release_page && release_page < a + n; }
+static u64 vk_hash(const void* p, u64 n) { return snx_fnv1a(SNX_FNV_BASIS, p, n); }
+static void read_untracked(u64 a, u8* dst, u64 n) {
+    assert((a & 65535) + n <= sizeof g_guest);
+    memcpy(dst, g_guest + (a & 65535), n);
+    gap_bytes += n;
+}
+static u64 alias_offset;
+static void out_spans(const GfxOut* o, u64 a, u64 n, const u64* map,
+                      void (*fn)(void*, u64, u64, u64), void* user) {
+    assert(map);
+    u64 lo = o->addr > a ? o->addr : a, hi = o->addr + o->size < a + n ? o->addr + o->size : a + n;
+    if (lo < hi) fn(user, lo - a, lo - o->addr + alias_offset, hi - lo);
+}
 static const u8* guest_bytes(u64 a, u64 n) { return (void)a, (void)n, g_guest; }
 static const u8* gmem_ptr_untracked(u64 a, u64 n) { return (void)a, (void)n, g_guest; }
 static void out_map(GfxOut* o, u64 a) { (void)o, (void)a; }
@@ -270,6 +304,7 @@ static int held_meeting(u64 a, u64 n, HeldSet* s) {
 }
 static int held_meeting_q(u64 a, u64 n, const RangePages* q, u64** rmap, u64 local[16], u64 pages, HeldSet* s) {
     (void)q, (void)rmap, (void)local, (void)pages;
+    if (held_fail) return 0;
     return held_meeting(a, n, s);
 }
 static int out_passed_over(const GfxOut* o);
@@ -328,6 +363,31 @@ static void vk_perf_empty(int site, u64 bytes) { perf_copy_empty(&g_perf_cp, sit
 static void vk_perf_writable(int path, const u64* ns, u64 bytes) { perf_copy_writable(&g_perf_cp, path, ns, bytes); }
 '''
 
+TEXTURE = r'''
+/* Only the pending-buffer path is available. No present, epoch or guest write
+   can force a second check on behalf of the recorded command. */
+typedef struct {
+    u64 gva, size, hash, gw, out_write_gen, shash;
+    u32 checked, ww_epoch, wseen, stable, next_check, tfull;
+    int upload_valid;
+} Surf;
+static int uploads, rehashes;
+static u64 mem_hash(u64 addr, u64 size) {
+    u64 h;
+    assert(vk_guest_read_gpu_hash(g_perf_guest_read_gpu) && vk_buf_pending_hash(addr, size, &h));
+    rehashes++;
+    return h;
+}
+static int tex_upload(Surf* t) { uploads++; return t->upload_valid; }
+static int vk_buf_pending(u64 a, u64 n) { return g_out && g_out->addr == a && g_out->size == n; }
+static int gpu_mem_dirty_since(u64 gen, u64 a, u64 n) { assert(gen == gpu_mem_generation()); return 0; }
+static u32 g_bud_frame;
+static int64_t g_bud;
+#define vk_surf_touch(t) ((void)(t))
+#define vk_written_since(...) (abort(), 0)
+#define vk_sample_hash(...) (abort(), 0)
+'''
+
 BODY = r'''
 static GfxOut* result(u64 addr, u64 size, VkBuffer buf) {
     GfxOut* o = gfx_out_new(1, (u32)size);
@@ -337,13 +397,13 @@ static GfxOut* result(u64 addr, u64 size, VkBuffer buf) {
     return o;
 }
 static void reset(int level) {
+    vk_buf_writable_abort();
     while (g_out) { GfxOut* o = g_out; g_out = o->next; free(o); }
     g_out_tail = NULL;
     while (g_held) { GfxOut* o = g_held; g_held = o->next; free(o); }
     g_held_tail = NULL;
     g_held_count = 0;
     memset(&g_pass_over, 0, sizeof g_pass_over);
-    vk_buf_writable_abort();
     g_perf_inplace = level;
     g_out_write_work = 0;
     g_vk_drawn = g_vk_dispatches = 0;
@@ -369,7 +429,9 @@ static GfxOut* alias_writer(u64 gva) {
     d.b[0][0] = (VkDrawGbuf){gva, 256, 1, 0, 0, 0, 0, 0};
     assert(vk_buf_draw_prepare(&d) == 1 && d.b[0][0].aliased && g_prep);
     if (g_perf_inplace >= 3) assert(g_out_write_work == g_vk_drawn + g_vk_dispatches); /* marked before commit */
+    const u64 before = g_vk_out_write_gen;
     vk_buf_writable_commit();
+    assert(g_vk_out_write_gen == before + 1);
     drawn();
     return g_out_tail;
 }
@@ -513,6 +575,33 @@ static int overlay_entered(int level, int bytes, int map_fail) {
     g_perf_times = 0;
     return composes;
 }
+static void test_overwrite(void) {
+    VkBuffer b;
+    u64 off;
+    for (int compose = 0; compose <= 1; compose++) {
+        reset(3);
+        memset(g_guest, 0x61, 256);
+        memset(g_stage, 0xe5, 256);
+        if (compose) result(0x10400, 0x400, 6)->alias = 1;
+        assert(vk_buf_copy_writable_overwrite(0x10000, 256, &b, &off));
+        assert(g_prep && g_prep->composed == compose);
+        for (int i = 0; i < 256; i++)
+            assert(g_prep->org[i] == 0x61 && g_stage[i] == (compose ? 0x61 : 0xe5));
+    }
+    for (int compose = 0; compose <= 1; compose++) {
+        reset(3);
+        memset(g_guest, 0x61, 256);
+        memset(g_stage, 0xe5, 256);
+        if (compose) result(0x10400, 0x400, 6)->alias = 1;
+        assert(vk_buf_copy_writable_skip(0x10000, 256, 192, &b, &off));
+        assert(g_prep && g_prep->composed == compose);
+        for (int i = 0; i < 256; i++)
+            assert(g_prep->org[i] == 0x61 && g_stage[i] == (compose || i >= 192 ? 0x61 : 0xe5));
+    }
+    memset(g_guest, 0, 256);
+    memset(g_stage, 0, 256);
+    reset(3);
+}
 static void test_level4(void) {
     assert(overlay_entered(3, 0, 0) == 1); /* level 3: always entered */
     assert(overlay_entered(4, 0, 0) == 0); /* page neighbours only: skipped */
@@ -592,15 +681,224 @@ static void test_capture_held_compose(void) {
     assert(lands == 1);
     printf("vulkan_inplace: T9-8 a capture composes over the held result; the writable path lands it\n");
 }
+static void test_rewrite_commit(void) {
+    reset(4);
+    g_perf_guest_read_gpu = 3;
+    uploads = rehashes = 0;
+    VkBuffer b;
+    u64 off, before, after;
+    GfxOut* o = result(0x10000, 128, 5);
+    o->seq = 7;
+    const u64 gen = g_vk_out_write_gen;
+    Surf t = {.gva = o->addr, .size = o->size, .gw = gpu_mem_generation(), .upload_valid = 1,
+              .checked = g_vk_present, .ww_epoch = vk_ww_epoch(), .out_write_gen = gen - 1};
+    assert(vk_buf_pending_hash(o->addr, o->size, &before));
+    /* Two bindings of the same output, followed by a texture bind before dispatch. */
+    for (int i = 0; i < 2; i++)
+        assert(vk_buf_copy_writable(o->addr, o->size, &b, &off) && b == o->buf && off == o->off);
+    assert(!g_prep && !o->write_rev && g_vk_out_write_gen == gen);
+    assert(tex_check(&t, t.gva) == &t && t.hash == before && t.out_write_gen == gen);
+    assert(uploads == 1 && rehashes == 1);
+    g_vk_dispatches++;
+    vk_buf_writable_commit();
+    assert(o->seq == 7 && o->write_rev == 1 && g_vk_out_write_gen == gen + 1);
+    assert(vk_buf_pending_hash(o->addr, o->size, &after) && after != before);
+    assert(tex_check(&t, t.gva) == &t && t.hash == after && t.out_write_gen == gen + 1);
+    assert(uploads == 2 && rehashes == 2);
+    assert(tex_check(&t, t.gva) == &t && rehashes == 2);
+    /* A retry abandons both bindings. A later empty commit cannot publish them. */
+    GfxOut* other = result(0x12000, 128, 6);
+    assert(vk_buf_copy_writable_overwrite(o->addr, o->size, &b, &off) && b == o->buf);
+    assert(vk_buf_copy_writable_skip(other->addr, other->size, 64, &b, &off) && b == other->buf);
+    vk_buf_writable_abort();
+    vk_buf_writable_commit();
+    assert(o->write_rev == 1 && !other->write_rev && g_vk_out_write_gen == gen + 1);
+    assert(vk_buf_copy_writable(o->addr, o->size, &b, &off));
+    assert(vk_buf_copy_writable(other->addr, other->size, &b, &off));
+    vk_buf_writable_commit();
+    assert(o->write_rev == 2 && other->write_rev == 1 && g_vk_out_write_gen == gen + 2);
+    /* A landing can free a previously bound result during setup. */
+    assert(vk_buf_copy_writable(o->addr, o->size, &b, &off));
+    assert(vk_buf_copy_writable(other->addr, other->size, &b, &off));
+    g_out = other;
+    gfx_out_release(o);
+    vk_buf_writable_abort();
+    assert(!g_rewrites && !other->rewrite_link && other->write_rev == 1);
+    g_perf_guest_read_gpu = 0;
+}
+static void test_guest_read(void) {
+    reset(4);
+    VkBuffer b;
+    u64 h = 0, off, next;
+    GfxOut* o = result(0x10040, 0x80, 5);
+    o->seq = 2;
+    const u64 gen = g_vk_out_write_gen;
+    assert(vk_buf_pending_hash(o->addr, o->size, &h));
+    reads(o);
+    assert(vk_buf_pending_hash(o->addr, o->size, &next) && next == h);
+    assert(vk_buf_copy_writable(o->addr, o->size, &b, &off) && b == o->buf && off == o->off);
+    assert(o->seq == 2 && !g_prep && g_vk_out_write_gen == gen && !o->write_rev);
+    assert(vk_buf_pending_hash(o->addr, o->size, &next) && next == h);
+    vk_buf_writable_commit();
+    assert(o->seq == 2 && o->write_rev == 1 && g_vk_out_write_gen == gen + 1);
+    assert(vk_buf_pending_hash(o->addr, o->size, &next) && next != h);
+    assert(!vk_buf_pending_hash(0x10000, 0x40, &h));
+    gap_bytes = 0;
+    assert(vk_buf_pending_hash(0x10000, 0x100, &h) && gap_bytes == 128);
+    g_guest[0] ^= 1;
+    assert(vk_buf_pending_hash(0x10000, 0x100, &next) && next != h);
+    g_guest[0] ^= 1;
+    g_guest[255] ^= 1;
+    assert(vk_buf_pending_hash(0x10000, 0x100, &next) && next != h);
+    g_guest[255] ^= 1;
+    compute_page = release_page = image_addr = 0x20000;
+    g_cs_any = g_gpu_releases = g_gfx_img_any = 1;
+    assert(vk_buf_pending_hash(0x10000, 0x100, &next) && next == h);
+    g_cs_any = g_gpu_releases = g_gfx_img_any = 0;
+    compute_page = release_page = image_addr = 0x10040;
+    assert(vk_buf_pending_hash(0x10040, 0x80, &h));
+    assert(vk_buf_guest_read_prep(0x10050, 16, &b, &off) == 1 && b == 5 && off == 16);
+    assert(vk_buf_guest_read_prep(0x10000, 0x100, &b, &off) == 2);
+    int* blockers[] = {&g_cs_any, &g_gpu_releases, &g_gfx_img_any, &owned, &g_out_landing, &held_fail};
+    for (unsigned i = 0; i < sizeof blockers / sizeof *blockers; i++) {
+        *blockers[i] = 1;
+        next = 0;
+        assert(!vk_buf_pending_hash(0x10040, 0x80, &next) && !next);
+        *blockers[i] = 0;
+    }
+    owned = 1;
+    assert(!vk_buf_guest_read_prep(0x10040, 0x80, &b, &off) && lands == 1);
+    owned = 0;
+    GfxOut* r = held_result(0x10000, 0x100, 6, 9, 1);
+    assert(vk_buf_pending_hash(0x10000, 0x100, &h));
+    o->seq++;
+    assert(vk_buf_pending_hash(0x10000, 0x100, &next) && next != h);
+    o->ok = 0;
+    assert(!vk_buf_pending_hash(0x10000, 0x100, &h));
+    o->ok = 1;
+    r->ok = 0;
+    assert(!vk_buf_pending_hash(0x10000, 0x100, &h));
+}
+static void test_guest_gaps(void) {
+    reset(4);
+    u64 h, next;
+    /* Two separated results leave a gap larger than one hash chunk. */
+    result(0x10000, 64, 5)->seq = 1;
+    held_result(0x12000, 128, 6, 9, 2);
+    gap_bytes = 0;
+    assert(vk_buf_pending_hash(0x10000, 0x2080, &h) && gap_bytes == 0x2000 - 64);
+    g_guest[0x1fff] ^= 1;
+    assert(vk_buf_pending_hash(0x10000, 0x2080, &next) && next != h);
+    g_guest[0x1fff] ^= 1;
+    /* Adjacent on the left, overlapping on the right. No gap remains. */
+    result(0x10040, 0x2000, 7)->seq = 3;
+    gap_bytes = 0;
+    assert(vk_buf_pending_hash(0x10000, 0x2080, &next) && next != h && !gap_bytes);
+    reset(4);
+    for (unsigned i = 0; i < 33; i++) result(0x10000 + i * 8, 4, 5)->seq = i + 1;
+    cover_oom = 1;
+    h = 0;
+    assert(!vk_buf_pending_hash(0x10000, 264, &h) && !h);
+    cover_oom = 0;
+    gap_bytes = 0;
+    assert(vk_buf_pending_hash(0x10000, 264, &h) && gap_bytes == 132);
+}
+static void test_guest_newest(void) {
+    reset(4);
+    u64 h, next;
+    GfxOut* pages = result(0x10000, 8192, 5);
+    assert(vk_buf_pending_hash(pages->addr, 4096, &h));
+    alias_offset = 4096;
+    assert(vk_buf_pending_hash(pages->addr, 4096, &next) && h != next);
+    alias_offset = 0;
+    reset(4);
+    GfxOut* old = result(0x10000, 256, 5);
+    old->seq = 1;
+    old->frame_id = g_frame - 2;
+    GfxOut* newer = result(0x10000, 256, 6);
+    newer->seq = 2;
+    assert(vk_buf_pending_hash(0x10000, 256, &h));
+    old->frame_id = g_frame;
+    assert(vk_buf_pending_hash(0x10000, 256, &next) && next == h);
+    old->ok = 0;
+    newer->size = 128;
+    assert(!vk_buf_pending_hash(0x10000, 256, &next));
+    /* A held result and an ordinary one together supersede the stale result. */
+    GfxOut* held = held_result(0x10080, 128, 7, g_frame, 3);
+    assert(vk_buf_pending_hash(0x10000, 256, &h));
+    held->size--;
+    assert(!vk_buf_pending_hash(0x10000, 256, &next));
+    /* An older result hidden under a newer one contributes no stamp even with gaps. */
+    reset(4);
+    old = result(0x10000, 32, 5);
+    old->seq = 1;
+    held_result(0x10000, 64, 6, g_frame, 3);
+    assert(vk_buf_pending_hash(0x10000, 256, &h));
+    old->seq = 2;
+    assert(vk_buf_pending_hash(0x10000, 256, &next) && next == h);
+}
+static void test_guest_diagnostics(void) {
+    reset(4);
+    u64 h = 0;
+    hash_line[0] = 0;
+    g_vk_present = PERF_TIMES_WINDOW;
+    g_perf_guest_read_gpu = 3;
+    assert(!vk_buf_pending_hash(0x10000, 64, &h));
+    pending_hash_line();
+    assert(!hash_line[0] && !g_pending_hash[PH_EMPTY]);
+    g_perf_guest_read_gpu = 0;
+    g_perf_times = 1;
+    assert(!vk_buf_pending_hash(0x10000, 64, &h));
+    pending_hash_line();
+    assert(!hash_line[0] && !g_pending_hash[PH_EMPTY]);
+    g_perf_guest_read_gpu = 3;
+    assert(!vk_buf_pending_hash(0x10000, 64, &h));
+    GfxOut* o = result(0x10000, 64, 5);
+    assert(vk_buf_pending_hash(0x10000, 64, &h));
+    assert(vk_buf_pending_hash(0x10000, 65, &h));
+    compute_page = release_page = image_addr = 0x10000;
+    int* flags[] = {&g_cs_any, &g_gfx_img_any, &g_gpu_releases, &owned};
+    for (int i = 0; i < 4; i++) {
+        *flags[i] = 1;
+        assert(!vk_buf_pending_hash(0x10000, 64, &h));
+        *flags[i] = 0;
+    }
+    o->frame_id = g_frame - 2;
+    assert(!vk_buf_pending_hash(0x10000, 64, &h));
+    o->frame_id = g_frame;
+    o->ok = 0;
+    assert(!vk_buf_pending_hash(0x10000, 64, &h));
+    for (unsigned i = 1; i <= 64; i++) result(0x10000, 64, 5)->seq = i;
+    cover_oom = 1;
+    assert(!vk_buf_pending_hash(0x10000, 64, &h));
+    cover_oom = 0;
+    g_vk_present--;
+    pending_hash_line();
+    assert(!hash_line[0]);
+    for (int i = 0; i < PH_COUNT; i++) assert(g_pending_hash[i] == 1);
+    g_vk_present++;
+    pending_hash_line();
+    assert(strstr(hash_line, "perf-pending-hash: hit_full=1 hit_partial=1") && strstr(hash_line, "over 600 presents"));
+    for (int i = 0; i < PH_COUNT; i++) assert(!g_pending_hash[i]);
+    assert(vk_buf_pending_hash(0x10000, 64, &h));
+    pending_hash_line();
+    g_perf_times = g_perf_guest_read_gpu = 0;
+}
 int main(void) {
     for (g_perf_hold_walk = 0; g_perf_hold_walk <= 7; g_perf_hold_walk++) {
         test_level4();
         test_level3();
+        test_overwrite();
         test_level0();
         test_level1();
         test_src_fast_held();
         test_capture_held_skip();
         test_capture_held_compose();
+        test_rewrite_commit();
+        test_guest_read();
+        test_guest_gaps();
+        test_guest_newest();
+        test_guest_diagnostics();
     }
     g_perf_hold_walk = 0;
     reset(0);
@@ -612,14 +910,25 @@ int main(void) {
 
 def main():
     buffer = (SRC / "nx/gpu/vk/buffer.c").read_text()
-    code = HEAD + function(buffer, "static void gfx_out_release(")
+    code = HEAD + between(buffer, "static GfxOut* g_rewrites;", "static GfxOut* gfx_out_new(")
     code += between(buffer, "/* SNX_ARCEUS_XFB_HOLD: a capture copy passes over", "/* SNX_ARCEUS_PERF_TIMES (PERF-11)")
     code += between(buffer, "static u64 g_out_write_work;", "void vk_buf_writable_commit(void) {")
+    code += "#define malloc(n) (cover_oom ? NULL : malloc(n))\n"
+    code += between(buffer, "typedef struct {\n    u64 a, b;\n} CoverRun;", "static int seq_desc_cmp(")
+    code += function(buffer, "static int seq_desc_cmp(")
+    code += function(buffer, "static GfxOut** out_newest_first(")
+    code += "#undef malloc\n#undef LOG\n#define LOG(...) snprintf(hash_line, sizeof hash_line, __VA_ARGS__)\n"
+    code += between(buffer, "typedef struct {\n    Covered cov;", "int vk_buf_pending_hash(")
     for sig in ["void vk_buf_writable_abort(void) {", "void vk_buf_writable_commit(void) {", "static void src_walked(", "static void wr_step(", "static int out_any_meets(",
-                "static int gfx_gpu_src(u64 gva", "static int buf_copy_writable_body(", "int vk_buf_copy_writable(u64 gva",
+                "static int gfx_gpu_src(u64 gva", "int vk_buf_guest_read_prep(", "int vk_buf_pending_hash(",
+                "static int buf_copy_writable_body(", "int vk_buf_copy_writable(u64 gva", "int vk_buf_copy_writable_overwrite(",
+                "int vk_buf_copy_writable_skip(",
                 "int vk_buf_copy_capture(u64 gva",
                 "static int draw_output_page(", "int vk_buf_draw_prepare(VkDrawStorage* draw) {"]:
         code += function(buffer, sig)
+    texture = (SRC / "nx/gpu/vk/texture.c").read_text()
+    code += TEXTURE + function(texture, "static int tex_rehash(")
+    code += between(texture, "static int tex_settled(", "static Surf* tex_from_tic(")
     code += BODY
     cc = sys.argv[1:] or ["cc", "-std=gnu11", "-O1"]
     with tempfile.TemporaryDirectory() as tmp:

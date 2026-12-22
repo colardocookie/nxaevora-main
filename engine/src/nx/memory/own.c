@@ -412,6 +412,23 @@ u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
     return n;
 }
 
+/* Nonzero if any host page overlapping [addr, addr + size) has a GPU-owned range (or on address overflow).
+   Caller holds the producer's lock (vk_lock), serializing against own_begin/own_acquire. */
+int own_pages_trapped(u64 addr, u64 size) {
+    if (!size || !__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) return 0;
+    const u64 end = addr + size;
+    if (end < addr) return 1;
+    const u64 lo = addr & ~(g_page - 1);
+    const u64 hi = (end + g_page - 1) & ~(g_page - 1);
+    if (hi < end) return 1;
+    if (!region_owned(lo, hi)) return 0;
+    pm_lock(&g_own_lk);
+    const u32 idx = __atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE) ? first_after_nl(lo) : g_nown;
+    const int trapped = idx < g_nown && g_own[idx].lo < hi;
+    pm_unlock(&g_own_lk);
+    return trapped;
+}
+
 u32 own_stage(u64 addr, u64 size, u8* dst, OwnRange* out, u32 max) {
     u64 lo = addr & ~(g_page - 1), hi = (addr + size + g_page - 1) & ~(g_page - 1), a;
     u8* mirror;

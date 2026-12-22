@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
-/* A model of gpu/vk/release.c's wake with real threads: the release thread's one wait (release_thread, "while
-   (g_rtail == g_rheld)"), release() (a release queued with no wake, g_rheld moved with a wake only when the queue was
-   full) and the wakers that let go (vk_release_submit, release_match: g_rheld = g_rhead and a wake). Producers race
-   the waiter, and a lost wake would leave it asleep past the alarm. Run under the thread sanitizer too. */
+/* Model release.c with real threads. Enqueue is quiet unless overflow leaves work.
+   Slices wake an idle waiter only when a submitted prefix becomes available.
+   Leave the final slot held until the waiter sleeps to expose a lost slice wake. */
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -16,36 +15,50 @@
 static pthread_mutex_t g_rlock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_rcv = PTHREAD_COND_INITIALIZER;
 static unsigned long g_rtail, g_rheld, g_rhead;
-static unsigned long broadcasts, waits;
+static unsigned long broadcasts, waits, synchronous;
 
 static void release_wake(void) { /* release.c's pc_broadcast(&g_rcv), counted */
     broadcasts++;
     pthread_cond_broadcast(&g_rcv);
 }
+static void unhold(unsigned long next) {
+    if (next > g_rheld) {
+        const int wake = g_rtail == g_rheld;
+        g_rheld = next;
+        if (wake) release_wake();
+    }
+}
 static void* producer(void* arg) {
+    (void)arg;
     for (unsigned i = 0; i < EACH; i++) {
         pthread_mutex_lock(&g_rlock);
-        if (arg && !(i % 97)) { /* release()'s full queue: the oldest goes, and the move wakes */
+        const int full_unheld = !(i % 97) && g_rhead > g_rtail;
+        if (full_unheld) {
             g_rheld = g_rhead;
-            release_wake();
+            g_rtail++;
+            synchronous++;
         }
-        g_rhead++; /* a queued release moves nothing and does not wake */
+        g_rhead++;
+        if (full_unheld && g_rtail != g_rheld) release_wake();
         pthread_mutex_unlock(&g_rlock);
-        if (i % 5 == 4) { /* vk_release_submit or release_match: everything so far goes */
+        if (i % 5 == 4) {
             pthread_mutex_lock(&g_rlock);
-            g_rheld = g_rhead;
-            release_wake();
+            if (i % 20 == 4) { /* stream end or matching read */
+                g_rheld = g_rhead;
+                release_wake();
+            } else {
+                unhold(g_rhead - 1);
+            }
             pthread_mutex_unlock(&g_rlock);
         }
         if (!(i % 64)) sched_yield();
     }
     return NULL;
 }
-static void* finisher(void* arg) { /* vk_release_submit at the end: whatever is left goes */
+static void* finisher(void* arg) {
     (void)arg;
     pthread_mutex_lock(&g_rlock);
-    g_rheld = g_rhead;
-    release_wake();
+    unhold(g_rhead);
     pthread_mutex_unlock(&g_rlock);
     return NULL;
 }
@@ -60,31 +73,30 @@ int main(void) {
     signal(SIGALRM, on_alarm);
     alarm(60);
     pthread_t p[PRODUCERS], f;
-    static int let_go_all = 1; /* the first producer lets every one of its releases go */
-    for (int k = 0; k < PRODUCERS; k++) pthread_create(&p[k], NULL, producer, k == 0 ? &let_go_all : NULL);
-    unsigned long done = 0;
+    for (int k = 0; k < PRODUCERS; k++) pthread_create(&p[k], NULL, producer, NULL);
     const unsigned long total = (unsigned long)PRODUCERS * EACH;
     int finished = 0;
-    while (done < total) { /* the release thread: take what is let go, perform it, wait for more */
+    unsigned long done = 0;
+    while (done < total) {
         pthread_mutex_lock(&g_rlock);
         while (g_rtail == g_rheld) {
+            if (!finished && g_rtail == total - 1) {
+                pthread_create(&f, NULL, finisher, NULL);
+                finished = 1;
+            }
             waits++;
             pthread_cond_wait(&g_rcv, &g_rlock);
         }
-        done += g_rheld - g_rtail;
-        g_rtail = g_rheld;
+        done = g_rtail = g_rheld;
         pthread_mutex_unlock(&g_rlock);
-        if (!finished && done >= total - EACH) { /* the producers are near their end: join them, then let go */
-            for (int k = 0; k < PRODUCERS; k++) pthread_join(p[k], NULL);
-            pthread_create(&f, NULL, finisher, NULL);
-            pthread_join(f, NULL);
-            finished = 1;
-        }
     }
-    if (done != total) {
+    for (int k = 0; k < PRODUCERS; k++) pthread_join(p[k], NULL);
+    if (finished) pthread_join(f, NULL);
+    if (!finished || done != total || g_rhead != total) {
         printf("release_wake: FAILED, %lu of %lu performed\n", done, total);
         return 1;
     }
-    printf("release_wake: ok, %lu releases, %lu waits, %lu broadcasts\n", done, waits, broadcasts);
+    printf("release_wake: ok, %lu releases (%lu synchronous), %lu waits, %lu broadcasts\n",
+           done, synchronous, waits, broadcasts);
     return 0;
 }

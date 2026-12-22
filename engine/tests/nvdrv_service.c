@@ -36,9 +36,10 @@ static void test_fail(const char* expression, int line) {
 
 /* single-threaded: the locks only have to be balanced, which the counter checks */
 static int test_locks;
+static unsigned alias_locks;
 void pm_init(PMutex* m) { (void)m; }
 void pm_lock(PMutex* m) {
-    (void)m;
+    if (m == &g_host.nvdrv.alias_lock) alias_locks++;
     test_locks++;
 }
 void pm_unlock(PMutex* m) {
@@ -840,6 +841,115 @@ static void alias_check_runs(void) {
         if (in) CHECK(c >> 12 == r[k].cpage + (g - r[k].gpage));
     }
 }
+/* Check byte coverage as a union of clipped intervals. A query spanning two aliases can contribute
+   several disjoint pieces to a single page, so checking page presence alone would miss errors. */
+typedef struct {
+    u64 lo, hi;
+} AliasSpan;
+typedef struct {
+    AliasSpan spans[4096];
+    u32 n;
+} AliasSpans;
+static void collect_alias(void* ctx, u64 gva, u64 n) {
+    AliasSpans* a = ctx;
+    CHECK(n && a->n < sizeof a->spans / sizeof a->spans[0]);
+    a->spans[a->n++] = (AliasSpan){gva, gva + n};
+}
+static int span_order(const void* a, const void* b) {
+    u64 x = ((const AliasSpan*)a)->lo, y = ((const AliasSpan*)b)->lo;
+    return (x > y) - (x < y);
+}
+static void span_union(AliasSpans* a) {
+    qsort(a->spans, a->n, sizeof a->spans[0], span_order);
+    u32 n = 0;
+    for (u32 i = 0; i < a->n; i++) {
+        AliasSpan s = a->spans[i];
+        if (!n || s.lo > a->spans[n - 1].hi)
+            a->spans[n++] = s;
+        else if (s.hi > a->spans[n - 1].hi)
+            a->spans[n - 1].hi = s.hi;
+    }
+    a->n = n;
+}
+static void check_other_aliases(u64 gva, u64 size) {
+    static AliasSpans old, one, batch;
+    const u64 addr[] = {gva, ALIAS_G + 5, ALIAS_G + 0x2800};
+    const u64 len[] = {size, 17, 4096};
+    old.n = one.n = batch.n = 0;
+    gmmu_other_aliases(gva, size, collect_alias, &one);
+    /* Check this range alone before other entries can hide a missing stamp. */
+    batch.n = one.n;
+    memcpy(batch.spans, one.spans, one.n * sizeof(AliasSpan));
+    collect_alias(&batch, gva, size);
+    collect_alias(&old, gva, size);
+    for (u64 p = gva, end = gva + size; p < end;) {
+        u64 cpu, n = gmmu_run(p, end - p, &cpu);
+        if (n) gmmu_aliases(cpu, n, collect_alias, &old);
+        p += n ? n : 4096 - (p & 4095);
+    }
+    span_union(&old);
+    span_union(&batch);
+    CHECK(old.n == batch.n && !memcmp(old.spans, batch.spans, old.n * sizeof(AliasSpan)));
+    for (u32 i = 1; i < 3; i++) gmmu_other_aliases(addr[i], len[i], collect_alias, &one);
+    unsigned before = alias_locks;
+    batch.n = 0;
+    gmmu_other_aliases_batch(addr, len, 3, collect_alias, &batch);
+    CHECK(alias_locks == before + 1);
+    CHECK(one.n == batch.n && !memcmp(one.spans, batch.spans, one.n * sizeof(AliasSpan)));
+}
+static void check_alias_flags(void) {
+    const GAlias* x = &g_hle.nvdrv.alias;
+    const GRun* r = g_hle.nvdrv.gruns;
+    int any = 0;
+    CHECK(!x->stale);
+    const AliasFlags* flags = alias_flags(x);
+    CHECK(!!flags == !!g_hle.nvdrv.ngruns);
+    if (!flags) return;
+    CHECK(x->first == (u32*)(x->bound + x->nbound));
+    for (u32 i = 0; i < g_hle.nvdrv.ngruns; i++) {
+        int shares = 0;
+        for (u32 j = 0; j < g_hle.nvdrv.ngruns; j++)
+            if (i != j && r[i].cpage < r[j].cpage + r[j].pages && r[j].cpage < r[i].cpage + r[i].pages) {
+                shares = 1;
+                break;
+            }
+        CHECK(flags->aliased[i] == shares);
+        any |= shares;
+    }
+    CHECK(flags->any_alias == any);
+}
+static void test_other_aliases(void) {
+    static AliasSpans hits;
+    GAlias* x = &g_hle.nvdrv.alias;
+    gmmu_map(ALIAS_G, ALIAS_C, 4096);
+    gmmu_map(ALIAS_G + 0x3000, ALIAS_C + 4096, 4096);
+    gmmu_other_aliases(ALIAS_G, 4096, collect_alias, &hits);
+    CHECK(!hits.n && !alias_flags(x)->any_alias);
+    check_alias_flags();
+    gmmu_map(ALIAS_G + 4096, ALIAS_C, 4096);
+    CHECK(!alias_flags(x));
+    check_other_aliases(ALIAS_G + 0xFF0, 32); /* adjacent runs sharing the same page */
+    check_other_aliases(ALIAS_G + 7, 0x3001); /* including an unmapped gap */
+    check_alias_flags();
+    CHECK(alias_flags(x)->any_alias);
+    gmmu_other_aliases(ALIAS_G + 0x3000, 4096, collect_alias, &hits);
+    CHECK(!hits.n);
+    const u64 addr[] = {ALIAS_G, ALIAS_G, ALIAS_G, 1ull << 40, ALIAS_G + 9};
+    const u64 len[] = {0, (1ull << 40) - ALIAS_G + 1, ~0ull, 4, 11};
+    for (u32 i = 0; i < 4; i++) gmmu_other_aliases(addr[i], len[i], collect_alias, &hits);
+    CHECK(!hits.n);
+    x->query = ~0u;
+    gmmu_other_aliases_batch(addr, len, 5, collect_alias, &hits);
+    CHECK(hits.n == 1 && hits.spans[0].lo == ALIAS_G + 4096 + 9 && hits.spans[0].hi == ALIAS_G + 4096 + 20);
+    CHECK(x->query == 1);
+    gmmu_unmap(ALIAS_G + 4096, 4096, 0, 0);
+    check_other_aliases(ALIAS_G, 4096);
+    check_alias_flags();
+    CHECK(!alias_flags(x)->any_alias);
+    gmmu_unmap(ALIAS_G, 0x4000, 0, 0);
+    check_other_aliases(ALIAS_G, 4096);
+    CHECK(!alias_flags(x));
+}
 static void alias_check(void) {
     alias_check_runs();
     for (int q = 0; q < 8; q++) {
@@ -848,6 +958,8 @@ static void alias_check(void) {
     }
     alias_query(ALIAS_C, (u64)ALIAS_CPAGES * 0x1000);
     alias_query(ALIAS_C - 0x100000, 0x400000);
+    check_alias_flags();
+    check_other_aliases(ALIAS_G + alias_rand_state % ((ALIAS_PAGES - 32) * 4096u), 1 + (alias_rand_state >> 15));
 }
 static void test_gmmu_aliases(void) {
     u64 mg[64], mc[64], mn[64];
@@ -916,6 +1028,7 @@ int main(void) {
     g_mem = calloc(1, 0x10000);
     CHECK(g_mem != NULL);
     nv_init();
+    test_other_aliases();
     {
         u8 request[40] = {0};
         u32 size = 0x2000, handle, align = 0x1000;

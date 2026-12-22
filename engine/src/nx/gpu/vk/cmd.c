@@ -11,7 +11,9 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/uma_own.h"
 #include "nx/gpu/vk/land_sections.h"
 #include "nx/runtime/platform/plat.h"
 #include "common/utilities/common.h"
@@ -114,13 +116,17 @@ u64 vk_hash_copy(void* dst, const void* src, u64 size) {
     return h;
 }
 
+int g_perf_sample_peek;
 u64 vk_sample_hash(u64 gva, u64 len) {
-    u8 tmp[2048 + 128];
+    u64 stamp;
+    if (vk_guest_read_gpu_hash(g_perf_guest_read_gpu) && vk_buf_pending_hash(gva, len, &stamp)) return stamp;
+    u8 tmp[VK_SAMPLE_TMP_SIZE];
+    u32 n = 0;
+    if (g_perf_sample_peek && vk_guest_peek_sample(gva, len, tmp, &n)) return vk_hash(tmp, n);
     if (len <= sizeof tmp) {
         vk_guest_peek(gva, tmp, len);
         return vk_hash(tmp, len);
     }
-    u32 n = 0;
     vk_guest_peek(gva, tmp, 64);
     n = 64;
     vk_guest_peek(gva + len - 64, tmp + n, 64);
@@ -223,6 +229,28 @@ static int bar_heap(void) {
     for (u32 t = 0; t < mp->memoryTypeCount && g_bar_heap < 0; t++)
         if ((mp->memoryTypes[t].propertyFlags & want) == want) g_bar_heap = (int)mp->memoryTypes[t].heapIndex;
     return g_bar_heap;
+}
+static int g_is_uma = -1;
+/* True only on integrated UMA GPUs whose main heap exposes DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT. */
+int vk_is_uma(void) {
+    if (g_is_uma >= 0) return g_is_uma;
+    const int bh = bar_heap();
+    const int mh = vk_mem_heap();
+    const int integrated = g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    int coherent = 0;
+    if (integrated && bh >= 0 && bh == mh) {
+        const VkPhysicalDeviceMemoryProperties* mp;
+        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        vmaGetMemoryProperties(g_vk.vma, &mp);
+        for (u32 t = 0; t < mp->memoryTypeCount; t++)
+            if ((int)mp->memoryTypes[t].heapIndex == bh && (mp->memoryTypes[t].propertyFlags & want) == want) {
+                coherent = 1;
+                break;
+            }
+    }
+    g_is_uma = vk_uma_own_device_ok(integrated, bh, mh, coherent);
+    return g_is_uma;
 }
 /* whether that heap has room for a ring of add more bytes (0: keeping the ones there), back: one coming back from
    host memory, after it went there for want of room */
@@ -563,6 +591,7 @@ static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo*
         if (g_perf_times) perf_sub_seen(&g_perf, done, plat_ns());
         land_through(done < g_gval ? done : g_gval, 0);
     }
+    if (land) vk_release_unhold_submitted(g_gval);
     SNX_ZONE_END(z_submit);
 }
 

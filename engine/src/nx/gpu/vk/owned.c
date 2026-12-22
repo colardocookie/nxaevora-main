@@ -10,8 +10,12 @@
 #include <string.h>
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/renderer.h"
+#include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/vk/sample_peek.h"
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
 #include "nx/hle/services/nvdrv.h"
@@ -245,7 +249,8 @@ static void read_barrier(VkCommandBuffer cb, int before) {
                           .srcStageMask = before ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_COPY_BIT,
                           .srcAccessMask = before ? VK_ACCESS_2_MEMORY_WRITE_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT,
                           .dstStageMask = before ? VK_PIPELINE_STAGE_2_COPY_BIT : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                          .dstAccessMask = before ? VK_ACCESS_2_TRANSFER_READ_BIT : VK_ACCESS_2_MEMORY_READ_BIT};
+                          .dstAccessMask = before ? VK_ACCESS_2_TRANSFER_READ_BIT
+                                                  : VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
     VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
     rec_CmdPipelineBarrier2(cb, &d);
 }
@@ -281,7 +286,22 @@ void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
     u64 o = 0;
     int any = 0;
     if (!size) return;
-    gmem_need(gva, size); /* results the renderer has pending there land first, as gmem_read has them */
+    int source = 0;
+    if (vk_guest_read_gpu_copy(g_perf_guest_read_gpu)) {
+        VkBuffer src;
+        u64 off;
+        source = vk_buf_guest_read_prep(gva, size, &src, &off);
+        if (source == 1) {
+            vk_render_end();
+            VkCommandBuffer cb = vk_cmd();
+            read_barrier(cb, 1);
+            VkBufferCopy copy = {off, at, size};
+            rec_CmdCopyBuffer(cb, src, buf, 1, &copy);
+            read_barrier(cb, 0);
+            return;
+        }
+    } else
+        gmem_need(gva, size);
     while (o < size) {
         u64 cpu = 0, n = gmmu_run(gva + o, size - o, &cpu);
         if (!n) { /* an unmapped page reads as zero */
@@ -292,7 +312,37 @@ void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
             cpu_read(cpu, n, host + o, buf, at + o, &any);
         o += n;
     }
+    /* Overlay barriers cover shaders. The next consumer can also be a transfer. */
+    if (source == 2 && vk_buf_guest_overlay(gva, size, buf, at)) any = 1;
     if (any) read_barrier(vk_cmd(), 0);
+}
+
+/* Keep the mapping and ownership stable through the last copy. A pending result anywhere in the
+   range requires the slice walk so we do not land bytes between samples. */
+int vk_guest_peek_sample(u64 gva, u64 len, u8 tmp[VK_SAMPLE_TMP_SIZE], u32* out_n) {
+    if (!len) {
+        *out_n = 0;
+        return 1;
+    }
+    if (gva + len < gva || g_readwatch_on) return 0;
+    vk_lock();
+    const int pending =
+        (__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_held_any ||
+         g_gfx_img_any) &&
+        (pend_hit(&g_pend_any, gva, len) ||
+         (g_gfx_img_any && vk_gfx_image_has_unmapped() && vk_gfx_image_pending(gva, len)));
+    if (pending) {
+        vk_unlock();
+        return 0;
+    }
+    u64 cpu = 0;
+    if (gmmu_run(gva, len, &cpu) != len || own_pages_trapped(cpu, len)) {
+        vk_unlock();
+        return 0;
+    }
+    *out_n = vk_sample_peek_copy(GP(cpu), len, tmp);
+    vk_unlock();
+    return 1;
 }
 
 void vk_guest_peek(u64 gva, void* dst, u64 size) {
