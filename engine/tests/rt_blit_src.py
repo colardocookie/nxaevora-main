@@ -37,6 +37,15 @@ static int vk_rt_pages_hit(u64 addr, u64 span) {
     dst_checks++;
     return dst_hit;
 }
+static int compute_hit, buffer_hit;
+static int vk_compute_pages_hit(u64 a, u64 n) {
+    assert(a == 4096 && n == 8192);
+    return compute_hit;
+}
+static int vk_buf_pending_pages_hit(u64 a, u64 n) {
+    assert(a == 4096 && n == 8192);
+    return buffer_hit;
+}
 static int hit, available, events, lookups, inputs, staged, copies, g_perf_copyable_fast;
 #define pend_hit_va(p,a,n) (++lookups, hit)
 #define rt_bytes(s) ((s)->size)
@@ -100,6 +109,13 @@ int main(void) {
     for (u32 i = 0; i < count; ++i) targets[i] = exact;
     targets[0].size = 4096;
     assert(run(&b, 3) && events == 1232 && !inputs && !staged && !copies);
+    /* Even an exact target cannot bypass pending results on the same backing pages. */
+    compute_hit = 1;
+    assert(!run(&b, 3) && staged == 1 && !inputs && !events && !copies);
+    compute_hit = 0;
+    buffer_hit = 1;
+    assert(!run(&b, 3) && staged == 1 && !inputs && !events && !copies);
+    buffer_hit = 0;
     targets[0].gva--;
     assert(!run(&b, 2) && staged && !inputs && !events);
     targets[0].gva = 8193;

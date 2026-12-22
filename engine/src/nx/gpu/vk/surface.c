@@ -935,6 +935,9 @@ int vk_rt_blit_src(const GpuDmaSide* src, u64 span, VkBuffer scr, u64 at, u32 pi
     u32 count = rt_pending_over(src->addr, span, local, 16, &list);
     Surf* s = count ? list[count - 1] : NULL;
     int result = count ? -1 : 0;
+    /* Target order alone cannot establish freshness against compute or deferred buffer writes.
+       Use the normal guest read and overlay path when their backing pages overlap. */
+    if (count && (vk_compute_pages_hit(src->addr, span) || vk_buf_pending_pages_hit(src->addr, span))) goto done;
     for (u32 i = 0; i < count; i++) {
         Surf* t = list[i];
         if (t->gva < src->addr || rt_bytes(t) > span || t->gva - src->addr > span - rt_bytes(t)) goto done;
