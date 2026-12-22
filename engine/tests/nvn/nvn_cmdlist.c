@@ -493,6 +493,318 @@ static void test_oplist_copy(void) {
     nvn_list_store_free(&s);
 }
 
+typedef struct {
+    int is_call;
+    NvnOpPool pool;
+    uint64_t handle;
+} WalkEvent;
+
+typedef struct {
+    WalkEvent event[8];
+    uint32_t count;
+} WalkLog;
+
+static void walk_on_pool(void* ctx, const NvnOpPool* op) {
+    WalkLog* log = ctx;
+    if (log->count < 8) {
+        log->event[log->count].is_call = 0;
+        log->event[log->count].pool = *op;
+        log->event[log->count].handle = 0;
+    }
+    log->count++;
+}
+
+static void walk_on_call(void* ctx, uint64_t handle) {
+    WalkLog* log = ctx;
+    if (log->count < 8) {
+        log->event[log->count].is_call = 1;
+        log->event[log->count].pool = (NvnOpPool){0, 0, 0};
+        log->event[log->count].handle = handle;
+    }
+    log->count++;
+}
+
+static void test_walk_pool_calls(void) {
+    NvnOpList l = {0};
+    NvnOpBarrier dummy = {0x77u, 0};
+    NvnOpPool p1 = {0x1111222233334444ull, 7u, 0};
+    NvnOpCall c1 = {0x5555666677778888ull};
+    NvnOpPool p2 = {0x9999aaaabbbbccccull, 9u, 0};
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &dummy, sizeof dummy));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_TEXTURE_POOL, &p1, sizeof p1));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CALL, &c1, sizeof c1));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_TEXTURE_POOL, &p2, sizeof p2));
+    CHECK(l.ops == 4);
+
+    WalkLog log;
+    memset(&log, 0, sizeof log);
+    CHECK(nvn_oplist_walk_pool_calls(&l, 0, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 3);
+    CHECK(!log.event[0].is_call && log.event[0].pool.pool == p1.pool && log.event[0].pool.generation == 7u);
+    CHECK(log.event[1].is_call && log.event[1].handle == c1.handle);
+    CHECK(!log.event[2].is_call && log.event[2].pool.pool == p2.pool && log.event[2].pool.generation == 9u);
+
+    memset(&log, 0, sizeof log); /* from op index 2: the call and the pool after it */
+    CHECK(nvn_oplist_walk_pool_calls(&l, 2, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 2);
+    CHECK(log.event[0].is_call && log.event[0].handle == c1.handle);
+    CHECK(!log.event[1].is_call && log.event[1].pool.pool == p2.pool && log.event[1].pool.generation == 9u);
+
+    memset(&log, 0, sizeof log); /* from ops: the end, no event */
+    CHECK(nvn_oplist_walk_pool_calls(&l, l.ops, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 0);
+
+    memset(&log, 0, sizeof log); /* a NULL list is refused */
+    CHECK(nvn_oplist_walk_pool_calls(NULL, 0, walk_on_pool, walk_on_call, &log) == 0);
+    CHECK(log.count == 0);
+
+    memset(&log, 0, sizeof log); /* from beyond ops is refused */
+    CHECK(nvn_oplist_walk_pool_calls(&l, l.ops + 1u, walk_on_pool, walk_on_call, &log) == 0);
+    CHECK(log.count == 0);
+
+    memset(&log, 0, sizeof log); /* an empty list has no event */
+    NvnOpList empty = {0};
+    CHECK(nvn_oplist_walk_pool_calls(&empty, 0, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 0);
+    CHECK(nvn_oplist_walk_pool_calls(&l, 0, NULL, NULL, &log) == 1 && log.count == 0); /* NULL callbacks are skipped */
+    CHECK(nvn_oplist_walk_pool_calls(&l, 0, walk_on_pool, NULL, &log) == 1);
+    CHECK(log.count == 2 && !log.event[0].is_call && log.event[0].pool.pool == p1.pool);
+    CHECK(!log.event[1].is_call && log.event[1].pool.pool == p2.pool);
+    nvn_oplist_free(&l);
+
+    /* an op whose payload size is not its struct size is skipped, with no read past it */
+    NvnOpList shortlist = {0};
+    uint8_t over[16] = {0};
+    CHECK(nvn_oplist_append(&shortlist, NVN_OP_SET_TEXTURE_POOL, &p1, 8u)); /* shorter than NvnOpPool */
+    CHECK(nvn_oplist_append(&shortlist, NVN_OP_CALL, NULL, 0));            /* shorter than NvnOpCall */
+    CHECK(nvn_oplist_append(&shortlist, NVN_OP_CALL, over, sizeof over));  /* longer than NvnOpCall */
+    CHECK(nvn_oplist_append(&shortlist, NVN_OP_SET_TEXTURE_POOL, &p2, sizeof p2));
+    memset(&log, 0, sizeof log);
+    CHECK(nvn_oplist_walk_pool_calls(&shortlist, 0, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 1 && !log.event[0].is_call && log.event[0].pool.pool == p2.pool);
+    nvn_oplist_free(&shortlist);
+}
+
+static void test_walk_pool_calls_bytes(void) {
+    NvnOpList l = {0};
+    NvnOpBarrier dummy = {0x77u, 0};
+    NvnOpPool p1 = {0x1111222233334444ull, 7u, 0};
+    NvnOpCall c1 = {0x5555666677778888ull};
+    NvnOpPool p2 = {0x9999aaaabbbbccccull, 9u, 0};
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &dummy, sizeof dummy));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_TEXTURE_POOL, &p1, sizeof p1));
+    const size_t mid = l.used;
+    CHECK(nvn_oplist_append(&l, NVN_OP_CALL, &c1, sizeof c1));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_TEXTURE_POOL, &p2, sizeof p2));
+
+    WalkLog log;
+    memset(&log, 0, sizeof log);
+    CHECK(nvn_oplist_walk_pool_calls_bytes(&l, mid, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 2);
+    CHECK(log.event[0].is_call && log.event[0].handle == c1.handle);
+    CHECK(!log.event[1].is_call && log.event[1].pool.pool == p2.pool && log.event[1].pool.generation == 9u);
+
+    memset(&log, 0, sizeof log);
+    CHECK(nvn_oplist_walk_pool_calls_bytes(&l, 0, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 3);
+    CHECK(!log.event[0].is_call && log.event[0].pool.pool == p1.pool);
+    CHECK(log.event[1].is_call && log.event[1].handle == c1.handle);
+    CHECK(!log.event[2].is_call && log.event[2].pool.pool == p2.pool);
+
+    memset(&log, 0, sizeof log);
+    CHECK(nvn_oplist_walk_pool_calls_bytes(&l, l.used, walk_on_pool, walk_on_call, &log) == 1 && log.count == 0);
+    CHECK(nvn_oplist_walk_pool_calls_bytes(&l, l.used + 1u, walk_on_pool, walk_on_call, &log) == 0 && log.count == 0);
+    CHECK(nvn_oplist_walk_pool_calls_bytes(NULL, 0, walk_on_pool, walk_on_call, &log) == 0 && log.count == 0);
+    CHECK(nvn_oplist_walk_pool_calls_bytes(&l, l.used - 1u, walk_on_pool, walk_on_call, &log) == 0);
+    CHECK(nvn_oplist_walk_pool_calls_bytes(&l, l.used - 1u, NULL, NULL, &log) == 0); /* truncated op: NULL callbacks still validate */
+    CHECK(nvn_oplist_walk_pool_calls_bytes(&l, mid, NULL, NULL, &log) == 1 && log.count == 0);
+    CHECK(nvn_oplist_walk_pool_calls_bytes(&l, mid, walk_on_pool, NULL, &log) == 1);
+    CHECK(log.count == 1 && !log.event[0].is_call && log.event[0].pool.pool == p2.pool);
+    nvn_oplist_free(&l);
+}
+
+static void test_walk_pool_calls_after_failed_copy(void) {
+    NvnListStore s = {0};
+    NvnOpList dst = {0}, src_bad = {0}, src_ok = {0};
+    NvnOpBarrier b = {0x55u, 0};
+    NvnOpPool p1 = {0x1001ull, 1u, 0}, p2 = {0x1002ull, 2u, 0}, p3 = {0x1003ull, 3u, 0};
+    NvnOpCall dead = {0x1234ull};
+    CHECK(nvn_oplist_append(&dst, NVN_OP_BARRIER, &b, sizeof b));
+    CHECK(nvn_oplist_append(&src_bad, NVN_OP_SET_TEXTURE_POOL, &p1, sizeof p1));
+    CHECK(nvn_oplist_append(&src_bad, NVN_OP_CALL, &dead, sizeof dead));
+    CHECK(nvn_oplist_append(&src_bad, NVN_OP_SET_TEXTURE_POOL, &p2, sizeof p2));
+    CHECK(nvn_oplist_append(&src_ok, NVN_OP_SET_TEXTURE_POOL, &p3, sizeof p3));
+
+    const size_t base = dst.used;
+    uint64_t failed = 0;
+    CHECK(!nvn_oplist_copy(&dst, &src_bad, &s, &failed) && failed == dead.handle);
+    CHECK(dst.ops == 2u); /* the prefix before the dead CALL stays */
+
+    WalkLog log;
+    memset(&log, 0, sizeof log);
+    CHECK(nvn_oplist_walk_pool_calls_bytes(&dst, base, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 1 && !log.event[0].is_call && log.event[0].pool.pool == p1.pool);
+
+    const size_t base2 = dst.used;
+    failed = 0;
+    CHECK(nvn_oplist_copy(&dst, &src_ok, &s, &failed) && failed == 0);
+    memset(&log, 0, sizeof log);
+    CHECK(nvn_oplist_walk_pool_calls_bytes(&dst, base2, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 1 && !log.event[0].is_call && log.event[0].pool.pool == p3.pool);
+
+    memset(&log, 0, sizeof log);
+    CHECK(nvn_oplist_walk_pool_calls_bytes(&dst, 0, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 2 && log.event[0].pool.pool == p1.pool && log.event[1].pool.pool == p3.pool);
+    nvn_oplist_free(&dst);
+    nvn_oplist_free(&src_bad);
+    nvn_oplist_free(&src_ok);
+    nvn_list_store_free(&s);
+}
+
+static void test_pool_tracker(void) {
+    NvnListStore s = {0};
+    NvnOpList l0 = {0};
+    NvnOpBarrier barrier = {0u, 0};
+    NvnOpPool p0 = {0x1111222233334444ull, 3u, 0};
+    CHECK(nvn_oplist_append(&l0, NVN_OP_BARRIER, &barrier, sizeof barrier));
+    CHECK(nvn_oplist_append(&l0, NVN_OP_SET_TEXTURE_POOL, &p0, sizeof p0));
+    uint64_t prev = nvn_list_publish(&s, &l0);
+    CHECK(prev);
+    /* L1..L7 each hold 16 CALLs to the preceding list: the target graph stores 113 ops. */
+    for (int level = 1; level <= 7; level++) {
+        uint64_t calls[16];
+        for (unsigned k = 0; k < 16u; k++) calls[k] = prev;
+        uint64_t next = publish_call(&s, calls, 16u);
+        nvn_list_unref(&s, prev);
+        CHECK(next);
+        prev = next;
+    }
+    NvnPoolTracker track;
+    CHECK(nvn_oplist_pool_track_init(&track, &s, 1u));
+    CHECK(nvn_oplist_pool_track_list(&track, nvn_list_find(&s, prev), 0) == 1);
+    CHECK(track.seen == 1 && track.last.pool == p0.pool && track.last.generation == p0.generation);
+    CHECK(track.pool_visits == 1u); /* each called list is summarized once per (list, depth) */
+    nvn_oplist_pool_track_free(&track);
+    nvn_list_store_free(&s);
+    CHECK(nvn_list_live(&s) == 0u && !s.leaked);
+
+    /* Collision regression: many distinct targets per level, each with its own pool.
+       The open-addressing cache must bound pool visits to the number of unique
+       (list, depth) pairs even when targets collide in the hash. */
+    {
+        NvnListStore c = {0};
+        enum { COLLIDE_LEVELS = 4, COLLIDE_TARGETS = 8, COLLIDE_CALLS = 4 };
+        uint64_t prev_level[COLLIDE_TARGETS];
+        NvnOpPool pools[COLLIDE_TARGETS];
+        for (unsigned k = 0; k < COLLIDE_TARGETS; k++) {
+            NvnOpList leaf = {0};
+            pools[k] = (NvnOpPool){0x1000ull + k, (uint32_t)k, 0};
+            CHECK(nvn_oplist_append(&leaf, NVN_OP_SET_TEXTURE_POOL, &pools[k], sizeof pools[k]));
+            prev_level[k] = nvn_list_publish(&c, &leaf);
+            CHECK(prev_level[k]);
+        }
+        for (int level = 1; level <= COLLIDE_LEVELS; level++) {
+            uint64_t next_level[COLLIDE_TARGETS];
+            for (unsigned k = 0; k < COLLIDE_TARGETS; k++) {
+                uint64_t calls[COLLIDE_CALLS];
+                for (unsigned j = 0; j < COLLIDE_CALLS; j++)
+                    calls[j] = prev_level[(k + j) % COLLIDE_TARGETS];
+                next_level[k] = publish_call(&c, calls, COLLIDE_CALLS);
+                CHECK(next_level[k]);
+            }
+            for (unsigned k = 0; k < COLLIDE_TARGETS; k++) nvn_list_unref(&c, prev_level[k]);
+            memcpy(prev_level, next_level, sizeof prev_level);
+        }
+        NvnPoolTracker tr;
+        CHECK(nvn_oplist_pool_track_init(&tr, &c, 1u));
+        CHECK(nvn_oplist_pool_track_list(&tr, nvn_list_find(&c, prev_level[0]), 0) == 1);
+        /* Each unique (list, depth) pair is walked at most once. The graph has
+           COLLIDE_TARGETS leaves at depth COLLIDE_LEVELS+1 and COLLIDE_TARGETS
+           nodes at each of depths 1..COLLIDE_LEVELS. */
+        const uint64_t max_visits = (uint64_t)COLLIDE_TARGETS * (COLLIDE_LEVELS + 1u);
+        CHECK(tr.pool_visits <= max_visits);
+        CHECK(tr.seen == 1);
+        nvn_oplist_pool_track_free(&tr);
+        for (unsigned k = 0; k < COLLIDE_TARGETS; k++) nvn_list_unref(&c, prev_level[k]);
+        nvn_list_store_free(&c);
+        CHECK(nvn_list_live(&c) == 0u && !c.leaked);
+    }
+
+    /* Replay order, dead targets, the depth cap and the no-pool case. */
+    NvnListStore t = {0};
+    NvnOpList target = {0}, plain = {0};
+    NvnOpPool p_target = {0xAAu, 5u, 0}, p_first = {0xBBu, 6u, 0}, p_last = {0xCCu, 7u, 0};
+    CHECK(nvn_oplist_append(&target, NVN_OP_SET_TEXTURE_POOL, &p_target, sizeof p_target));
+    uint64_t target_handle = nvn_list_publish(&t, &target);
+    CHECK(nvn_oplist_append(&plain, NVN_OP_BARRIER, &barrier, sizeof barrier));
+    uint64_t plain_handle = nvn_list_publish(&t, &plain);
+    NvnOpCall call_target = {target_handle}, call_plain = {plain_handle}, call_dead = {0x9999ull};
+
+    NvnOpList root = {0};
+    CHECK(nvn_oplist_append(&root, NVN_OP_SET_TEXTURE_POOL, &p_first, sizeof p_first));
+    CHECK(nvn_oplist_append(&root, NVN_OP_CALL, &call_target, sizeof call_target));
+    const size_t after_call = root.used;
+    CHECK(nvn_oplist_append(&root, NVN_OP_SET_TEXTURE_POOL, &p_last, sizeof p_last));
+    CHECK(nvn_list_ref(&t, target_handle));
+    nvn_oplist_pool_track_free(&track);
+    CHECK(nvn_oplist_pool_track_init(&track, &t, 0u));
+    CHECK(nvn_oplist_pool_track_list(&track, &root, 0) == 1);
+    CHECK(track.seen == 1 && track.last.pool == p_last.pool);
+    nvn_oplist_pool_track_free(&track);
+    CHECK(nvn_oplist_pool_track_init(&track, &t, 0u));
+    CHECK(nvn_oplist_pool_track_list(&track, &root, after_call) == 1);
+    CHECK(track.seen == 1 && track.last.pool == p_last.pool);
+    CHECK(nvn_list_find(&t, target_handle) && nvn_list_find(&t, plain_handle));
+
+    NvnOpList order = {0};
+    CHECK(nvn_oplist_append(&order, NVN_OP_SET_TEXTURE_POOL, &p_first, sizeof p_first));
+    CHECK(nvn_oplist_append(&order, NVN_OP_CALL, &call_target, sizeof call_target));
+    CHECK(nvn_list_ref(&t, target_handle));
+    nvn_oplist_pool_track_free(&track);
+    CHECK(nvn_oplist_pool_track_init(&track, &t, 0u));
+    CHECK(nvn_oplist_pool_track_list(&track, &order, 0) == 1);
+    CHECK(track.seen == 1 && track.last.pool == p_target.pool && track.last.generation == p_target.generation);
+    nvn_oplist_pool_track_free(&track);
+    CHECK(nvn_oplist_pool_track_init(&track, &t, NVN_CALL_DEPTH_MAX));
+    CHECK(nvn_oplist_pool_track_list(&track, &order, 0) == 1);
+    CHECK(track.seen == 1 && track.last.pool == p_first.pool); /* the depth cap skips the CALL */
+    nvn_oplist_pool_track_free(&track);
+    CHECK(nvn_oplist_pool_track_init(&track, &t, NVN_CALL_DEPTH_MAX - 1u));
+    CHECK(nvn_oplist_pool_track_list(&track, &order, 0) == 1);
+    CHECK(track.seen == 1 && track.last.pool == p_target.pool);
+
+    NvnOpList dead = {0};
+    CHECK(nvn_oplist_append(&dead, NVN_OP_SET_TEXTURE_POOL, &p_first, sizeof p_first));
+    CHECK(nvn_oplist_append(&dead, NVN_OP_CALL, &call_dead, sizeof call_dead));
+    nvn_oplist_pool_track_free(&track);
+    CHECK(nvn_oplist_pool_track_init(&track, &t, 0u));
+    CHECK(nvn_oplist_pool_track_list(&track, &dead, 0) == 1);
+    CHECK(track.seen == 1 && track.last.pool == p_first.pool); /* a dead target changes nothing */
+
+    NvnOpList none = {0};
+    CHECK(nvn_oplist_append(&none, NVN_OP_CALL, &call_plain, sizeof call_plain));
+    CHECK(nvn_list_ref(&t, plain_handle));
+    nvn_oplist_pool_track_free(&track);
+    CHECK(nvn_oplist_pool_track_init(&track, &t, 0u));
+    CHECK(nvn_oplist_pool_track_list(&track, &none, 0) == 1);
+    CHECK(track.seen == 0); /* no pool op keeps the cache unchanged */
+    CHECK(!nvn_oplist_pool_track_init(NULL, &t, 0u));
+    CHECK(!nvn_oplist_pool_track_init(&track, NULL, 0u));
+    CHECK(!nvn_oplist_pool_track_list(NULL, &none, 0));
+    CHECK(!nvn_oplist_pool_track_list(&track, NULL, 0));
+    CHECK(!nvn_oplist_pool_track_list(&track, &none, none.used + 1u)); /* from beyond used */
+    nvn_oplist_pool_track_free(&track);
+
+    nvn_list_unref(&t, target_handle);
+    nvn_list_unref(&t, target_handle);
+    nvn_list_unref(&t, plain_handle);
+    nvn_oplist_free(&root);
+    nvn_oplist_free(&order);
+    nvn_oplist_free(&dead);
+    nvn_oplist_free(&none);
+    nvn_list_store_free(&t);
+}
+
 static void test_owner_claim(void) {
     uint32_t owner = 0;
     const uint32_t a = 11, b = 22;
@@ -523,6 +835,10 @@ int main(void) {
     test_find_pointer_stable();
     test_call_release();
     test_oplist_copy();
+    test_walk_pool_calls();
+    test_walk_pool_calls_bytes();
+    test_walk_pool_calls_after_failed_copy();
+    test_pool_tracker();
     test_deep_chain();
     test_many_lists();
     test_owner_claim();
