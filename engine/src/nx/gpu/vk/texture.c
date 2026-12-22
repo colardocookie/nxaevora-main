@@ -740,7 +740,8 @@ static Surf* tex_check(Surf* t, u64 gva) {
        below says, as writes within a frame have to show in the same frame. Not written: it still matches as of
        now, so the next check asks only about later writes */
     int fresh = 0;
-    /* Pending outputs can change before landing advances the guest memory generation. */
+    /* Only recorded writes advance this generation. A texture bound during writable buffer
+       setup can see the old bytes and must check again after the command commits. */
     const int pending = vk_guest_read_gpu_hash(g_perf_guest_read_gpu) && t->out_write_gen != g_vk_out_write_gen &&
                         vk_buf_pending(gva, t->size);
     t->out_write_gen = g_vk_out_write_gen;

@@ -300,6 +300,7 @@ typedef struct GfxOut {
     u8 in_out; /* ordinary result in g_out (from its commit until a landing takes it out): gfx_gpu_src walks it */
     u8 held;   /* SNX_ARCEUS_XFB_HOLD: an XFB result that stays on the GPU until an access or its end needs it */
     u32 pool_cap; /* SNX_ARCEUS_PERF_OUT_POOL: bucket capacity in bytes, 0 when allocated directly */
+    struct GfxOut *rewrite_next, **rewrite_link; /* prepared in-place writes, independent of result order */
     struct GfxOut *next, *hprev; /* next in its list; hprev in g_held */
 } GfxOut;
 static GfxOut *g_prep, *g_prep_tail, *g_out, *g_out_tail;
@@ -409,8 +410,26 @@ static int perf_out_pool_on(void) {
     }
     return g_perf_out_pool;
 }
+/* A texture bound later in setup still samples the old bytes. Track each reused result once
+   until recording finishes. A landing during setup can retire it before the caller retries. */
+static GfxOut* g_rewrites;
+static void rewrite_prepare(GfxOut* o) {
+    if (o->rewrite_link) return;
+    o->rewrite_next = g_rewrites;
+    o->rewrite_link = &g_rewrites;
+    if (g_rewrites) g_rewrites->rewrite_link = &o->rewrite_next;
+    g_rewrites = o;
+}
+static void rewrite_remove(GfxOut* o) {
+    if (!o->rewrite_link) return;
+    *o->rewrite_link = o->rewrite_next;
+    if (o->rewrite_next) o->rewrite_next->rewrite_link = o->rewrite_link;
+    o->rewrite_link = NULL;
+    o->rewrite_next = NULL;
+}
 static void gfx_out_release(GfxOut* o) {
     if (!o) return;
+    rewrite_remove(o);
     if (g_perf_out_pool == 1 && o->pool_cap)
         out_pool_free(&g_out_pool, o, o->pool_cap);
     else
@@ -525,6 +544,7 @@ static int held_meeting(u64 gva, u64 len, HeldSet* s);
 static int held_on_cpu(const GuestSpan* cpu, int ncpu, HeldSet* s);
 static int held_blockers_closure(HeldSet* s, const GfxOut* target);
 void vk_buf_writable_abort(void) {
+    while (g_rewrites) rewrite_remove(g_rewrites);
     while (g_prep) {
         GfxOut* o = g_prep;
         g_prep = o->next;
@@ -647,8 +667,13 @@ void vk_buf_readwatch_bracket(u64 gva, u64 len, int end) { readwatch_gpu_bracket
 static void xfb_supersede(u64 gva, u32 size, u64 frame_id);
 void vk_buf_writable_commit(void) {
     unlocked_note(VKU_COMMIT);
-    if (!g_prep) return;
+    if (!g_prep && !g_rewrites) return;
+    while (g_rewrites) {
+        g_rewrites->write_rev++;
+        rewrite_remove(g_rewrites);
+    }
     g_vk_out_write_gen++;
+    if (!g_prep) return;
     out_wrote(); /* every output a draw or dispatch prepared: copies of writable ranges, the atlas's pages */
     for (GfxOut* o = g_prep; o;) {
         GfxOut* next = o->next;
@@ -2865,8 +2890,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
            either may read it next (a dispatch on the graphics queue binds like a draw) */
         static u64 barrier_frame = ~0ull, barrier_work = ~0ull;
         if (writable) {
-            match->write_rev++;
-            g_vk_out_write_gen++;
+            rewrite_prepare(match);
             wmark_set(match); /* this draw writes it again */
             out_wrote();
             if (g_perf_times) vk_perf_made(PR_INPLACE);
@@ -5024,6 +5048,7 @@ void vk_buf_frame(void) {
 
 /* a save state's load: every buffer kept of guest memory goes, and their host addresses with it */
 void vk_buf_forget_all(void) {
+    vk_buf_writable_abort();
     u32 i;
     for (i = 0; i < g_nvb; i++)
         if (g_vb[i].len) {

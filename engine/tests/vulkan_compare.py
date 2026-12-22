@@ -984,7 +984,7 @@ static int held_index_empty(void) {
     return 1;
 }
 static void xfb_clear_lists(void) {
-    while (g_prep) vk_buf_writable_abort();
+    vk_buf_writable_abort();
     while (g_out) {
         GfxOut* o = g_out;
         g_out = o->next;
@@ -3172,7 +3172,7 @@ def main():
     body += "static u64 g_held_count;\nstatic u64 g_held_landed_total;\n"
     body += between(buffer, "/* SNX_ARCEUS_XFB_HOLD: a capture copy passes over", "/* SNX_ARCEUS_PERF_TIMES (PERF-11)")
     body += function(buffer, "static u64 out_block(")
-    body += function(buffer, "static void gfx_out_release(")
+    body += between(buffer, "static GfxOut* g_rewrites;", "static GfxOut* gfx_out_new(")
     body += STUBS
     body += between(buffer, "/* SNX_ARCEUS_PERF_COMPARE=2 (PERF-28 3): the results not landed yet",
                     "/* e has landed")

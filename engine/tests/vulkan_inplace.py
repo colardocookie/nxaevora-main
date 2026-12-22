@@ -56,6 +56,8 @@ static OutPool g_out_pool;
 #include <stdlib.h>
 #include <string.h>
 typedef uint64_t u64;
+typedef int32_t i32;
+typedef int64_t i64;
 typedef uint32_t u32;
 typedef uint8_t u8;
 typedef struct {
@@ -81,7 +83,7 @@ typedef struct GfxOut {
     u64 pages[1], vmap[1];
     u32 npages;
     int in_out, held;
-    struct GfxOut *next, *hprev;
+    struct GfxOut *next, *hprev, *rewrite_next, **rewrite_link;
 } GfxOut;
 typedef struct { GfxOut* o; u8 need; } HeldPick;
 typedef struct { HeldPick* v; u32 n, cap, direct; u64 mark; u8 closure; HeldPick local[VK_HOLD_WALK_INLINE_CAP]; } HeldSet;
@@ -361,6 +363,31 @@ static void vk_perf_empty(int site, u64 bytes) { perf_copy_empty(&g_perf_cp, sit
 static void vk_perf_writable(int path, const u64* ns, u64 bytes) { perf_copy_writable(&g_perf_cp, path, ns, bytes); }
 '''
 
+TEXTURE = r'''
+/* Only the pending-buffer path is available. No present, epoch or guest write
+   can force a second check on behalf of the recorded command. */
+typedef struct {
+    u64 gva, size, hash, gw, out_write_gen, shash;
+    u32 checked, ww_epoch, wseen, stable, next_check, tfull;
+    int upload_valid;
+} Surf;
+static int uploads, rehashes;
+static u64 mem_hash(u64 addr, u64 size) {
+    u64 h;
+    assert(vk_guest_read_gpu_hash(g_perf_guest_read_gpu) && vk_buf_pending_hash(addr, size, &h));
+    rehashes++;
+    return h;
+}
+static int tex_upload(Surf* t) { uploads++; return t->upload_valid; }
+static int vk_buf_pending(u64 a, u64 n) { return g_out && g_out->addr == a && g_out->size == n; }
+static int gpu_mem_dirty_since(u64 gen, u64 a, u64 n) { assert(gen == gpu_mem_generation()); return 0; }
+static u32 g_bud_frame;
+static int64_t g_bud;
+#define vk_surf_touch(t) ((void)(t))
+#define vk_written_since(...) (abort(), 0)
+#define vk_sample_hash(...) (abort(), 0)
+'''
+
 BODY = r'''
 static GfxOut* result(u64 addr, u64 size, VkBuffer buf) {
     GfxOut* o = gfx_out_new(1, (u32)size);
@@ -370,13 +397,13 @@ static GfxOut* result(u64 addr, u64 size, VkBuffer buf) {
     return o;
 }
 static void reset(int level) {
+    vk_buf_writable_abort();
     while (g_out) { GfxOut* o = g_out; g_out = o->next; free(o); }
     g_out_tail = NULL;
     while (g_held) { GfxOut* o = g_held; g_held = o->next; free(o); }
     g_held_tail = NULL;
     g_held_count = 0;
     memset(&g_pass_over, 0, sizeof g_pass_over);
-    vk_buf_writable_abort();
     g_perf_inplace = level;
     g_out_write_work = 0;
     g_vk_drawn = g_vk_dispatches = 0;
@@ -654,6 +681,51 @@ static void test_capture_held_compose(void) {
     assert(lands == 1);
     printf("vulkan_inplace: T9-8 a capture composes over the held result; the writable path lands it\n");
 }
+static void test_rewrite_commit(void) {
+    reset(4);
+    g_perf_guest_read_gpu = 3;
+    uploads = rehashes = 0;
+    VkBuffer b;
+    u64 off, before, after;
+    GfxOut* o = result(0x10000, 128, 5);
+    o->seq = 7;
+    const u64 gen = g_vk_out_write_gen;
+    Surf t = {.gva = o->addr, .size = o->size, .gw = gpu_mem_generation(), .upload_valid = 1,
+              .checked = g_vk_present, .ww_epoch = vk_ww_epoch(), .out_write_gen = gen - 1};
+    assert(vk_buf_pending_hash(o->addr, o->size, &before));
+    /* Two bindings of the same output, followed by a texture bind before dispatch. */
+    for (int i = 0; i < 2; i++)
+        assert(vk_buf_copy_writable(o->addr, o->size, &b, &off) && b == o->buf && off == o->off);
+    assert(!g_prep && !o->write_rev && g_vk_out_write_gen == gen);
+    assert(tex_check(&t, t.gva) == &t && t.hash == before && t.out_write_gen == gen);
+    assert(uploads == 1 && rehashes == 1);
+    g_vk_dispatches++;
+    vk_buf_writable_commit();
+    assert(o->seq == 7 && o->write_rev == 1 && g_vk_out_write_gen == gen + 1);
+    assert(vk_buf_pending_hash(o->addr, o->size, &after) && after != before);
+    assert(tex_check(&t, t.gva) == &t && t.hash == after && t.out_write_gen == gen + 1);
+    assert(uploads == 2 && rehashes == 2);
+    assert(tex_check(&t, t.gva) == &t && rehashes == 2);
+    /* A retry abandons both bindings. A later empty commit cannot publish them. */
+    GfxOut* other = result(0x12000, 128, 6);
+    assert(vk_buf_copy_writable_overwrite(o->addr, o->size, &b, &off) && b == o->buf);
+    assert(vk_buf_copy_writable_skip(other->addr, other->size, 64, &b, &off) && b == other->buf);
+    vk_buf_writable_abort();
+    vk_buf_writable_commit();
+    assert(o->write_rev == 1 && !other->write_rev && g_vk_out_write_gen == gen + 1);
+    assert(vk_buf_copy_writable(o->addr, o->size, &b, &off));
+    assert(vk_buf_copy_writable(other->addr, other->size, &b, &off));
+    vk_buf_writable_commit();
+    assert(o->write_rev == 2 && other->write_rev == 1 && g_vk_out_write_gen == gen + 2);
+    /* A landing can free a previously bound result during setup. */
+    assert(vk_buf_copy_writable(o->addr, o->size, &b, &off));
+    assert(vk_buf_copy_writable(other->addr, other->size, &b, &off));
+    g_out = other;
+    gfx_out_release(o);
+    vk_buf_writable_abort();
+    assert(!g_rewrites && !other->rewrite_link && other->write_rev == 1);
+    g_perf_guest_read_gpu = 0;
+}
 static void test_guest_read(void) {
     reset(4);
     VkBuffer b;
@@ -665,7 +737,10 @@ static void test_guest_read(void) {
     reads(o);
     assert(vk_buf_pending_hash(o->addr, o->size, &next) && next == h);
     assert(vk_buf_copy_writable(o->addr, o->size, &b, &off) && b == o->buf && off == o->off);
-    assert(o->seq == 2 && !g_prep && g_vk_out_write_gen == gen + 1);
+    assert(o->seq == 2 && !g_prep && g_vk_out_write_gen == gen && !o->write_rev);
+    assert(vk_buf_pending_hash(o->addr, o->size, &next) && next == h);
+    vk_buf_writable_commit();
+    assert(o->seq == 2 && o->write_rev == 1 && g_vk_out_write_gen == gen + 1);
     assert(vk_buf_pending_hash(o->addr, o->size, &next) && next != h);
     assert(!vk_buf_pending_hash(0x10000, 0x40, &h));
     gap_bytes = 0;
@@ -819,6 +894,7 @@ int main(void) {
         test_src_fast_held();
         test_capture_held_skip();
         test_capture_held_compose();
+        test_rewrite_commit();
         test_guest_read();
         test_guest_gaps();
         test_guest_newest();
@@ -834,7 +910,7 @@ int main(void) {
 
 def main():
     buffer = (SRC / "nx/gpu/vk/buffer.c").read_text()
-    code = HEAD + function(buffer, "static void gfx_out_release(")
+    code = HEAD + between(buffer, "static GfxOut* g_rewrites;", "static GfxOut* gfx_out_new(")
     code += between(buffer, "/* SNX_ARCEUS_XFB_HOLD: a capture copy passes over", "/* SNX_ARCEUS_PERF_TIMES (PERF-11)")
     code += between(buffer, "static u64 g_out_write_work;", "void vk_buf_writable_commit(void) {")
     code += "#define malloc(n) (cover_oom ? NULL : malloc(n))\n"
@@ -850,6 +926,9 @@ def main():
                 "int vk_buf_copy_capture(u64 gva",
                 "static int draw_output_page(", "int vk_buf_draw_prepare(VkDrawStorage* draw) {"]:
         code += function(buffer, sig)
+    texture = (SRC / "nx/gpu/vk/texture.c").read_text()
+    code += TEXTURE + function(texture, "static int tex_rehash(")
+    code += between(texture, "static int tex_settled(", "static Surf* tex_from_tic(")
     code += BODY
     cc = sys.argv[1:] or ["cc", "-std=gnu11", "-O1"]
     with tempfile.TemporaryDirectory() as tmp:

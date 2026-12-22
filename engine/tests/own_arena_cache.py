@@ -74,6 +74,7 @@ static int create(const VkBufferCreateInfo* info, VkBuffer* buf, VmaAllocation* 
 #define vk_mem_untrack(m) do { assert(m); --tracked; } while (0)
 #define vk_defer_buffer(b,m) do { assert((b) == (m) && (b) != 3); ++deferred; } while (0)
 #define vk_defer_bytes(n) (bytes += (n))
+#define vk_buf_writable_abort() ((void)0)
 #define vk_buf_mapping_changed() ((void)0)
 #define vb_free(i) (g_vb[i].len = 0)
 #define own_uses(i) NULL

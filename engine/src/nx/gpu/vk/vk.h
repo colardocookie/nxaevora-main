@@ -884,6 +884,7 @@ typedef struct {
 } VkDrawStorage;
 int vk_buf_draw_has_alias(const VkDrawStorage* draw);
 int vk_buf_draw_prepare(VkDrawStorage* draw);
+/* Commit after recording the draw, dispatch or copy. Abort abandoned bindings, including in-place writes. */
 void vk_buf_writable_abort(void);
 void vk_buf_writable_commit(void);
 void vk_buf_mem_need(u64 gva, u64 len);
