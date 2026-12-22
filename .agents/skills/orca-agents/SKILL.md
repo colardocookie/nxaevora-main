@@ -1,6 +1,6 @@
 ---
 name: orca-agents
-description: Required before the start of a helper agent in Orca and before a follow-up to one. Roles - investigator, analyser, game explorer, library analyst, handler writer, code writer, code debugger, code reviewer, docs writer. Use it also when the user asks for a second opinion on a change.
+description: Required before the start of a helper agent in Orca and before a follow-up to one. Roles - investigator, analyser, game explorer, library analyst, handler writer, code writer, code debugger, code reviewer, designer, docs writer. Use it also when the user asks for a second opinion on a change.
 ---
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- Copyright 2026 the NXAevora contributors -->
@@ -21,18 +21,17 @@ the table "Details" names it for your action.
 | handler writer | `opencode` | Host handlers and tests for an accepted table, as a patch |
 | code writer | `opencode` | Host code and tests of one task of a written design, as a patch |
 | code reviewer | `antigravity`, `gemini-4-neon-medium` | Review of generated code |
+| designer | `antigravity`, `gemini-4-neon-medium` | Design of a change, with mandatory code evidence |
 | code debugger | `antigravity`, `gemini-4-hydrogen-medium` | Verification of a patch, build and test fixes |
 | docs writer | `antigravity`, `gemini-4-hydrogen-low` | Markdown docs in git, as a patch |
 
-The model of `opencode` is `opencode-go/deepseek-v4.1-flash#high`, except for the analyser and the game explorer:
-they use `opendesign/deepseek-v4.1-flash#high` (user, 2026-12-17). The suffix `#high` selects the effort (user,
-2026-12-16): always pass it. Do not pass `--effort`: Orca refuses it. If `#high` is not accepted on `opendesign`,
-tell the user and do not start the worker with another model.
+The model of `opencode` is `opencode-go/deepseek-v4.1-flash#high`. The suffix `#high` selects the effort: always pass it. Do not pass `--effort`: Orca refuses it.
 
 ## Rules
 
 - **Maximum 4 agents at the same time**, for all sessions together: at most 1 code debugger, at most 2 writers (code
-  writer, handler writer) and at most 2 read-only agents (analyser, investigator, game explorer, code reviewer). The
+  writer, handler writer) and at most 2 read-only agents (analyser, investigator, game explorer, code reviewer,
+  designer). The
   docs writer does not count. Count the workers that did not settle before each start:
   `orca orchestration worker-list --json | python -c "import sys,json;[print(w['dispatchId'],w['state'],w.get('outcome','-'),w.get('agent','-'),w['workspace'].split('::')[-1]) for w in json.load(sys.stdin)['result']['workers'] if w.get('liveness')!='exited']"`.
   If the limit is full, end your turn and wait for a report.
@@ -58,7 +57,6 @@ tell the user and do not start the worker with another model.
 
    ```text
    orca orchestration worker-start --spec-file <brief path> --task-title "<role>: <task>" --worktree path:<worktree path> --agent opencode --model 'opencode-go/deepseek-v4.1-flash#high' --json
-   (analyser and game explorer: --model 'opendesign/deepseek-v4.1-flash#high')
    ```
 
 5. Keep the `dispatch_id`, the `task_id` and the `run_id`. If the receipt has `next`, follow it. If the start fails, do
@@ -78,6 +76,7 @@ Orca wakes you for these events:
 | Before this action | Read |
 |---|---|
 | Start of a code reviewer ("Antigravity worker: code reviewer") | `details/code-reviewer.md` |
+| Start of a designer ("Antigravity worker: designer") | `details/designer.md` |
 | Start of a code debugger ("Antigravity worker: code debugger") | `details/code-debugger.md` |
 | Start of a docs writer ("Antigravity worker: docs writer") | `details/docs-writer.md` |
 | A follow-up, a delta patch, the removal of a worktree ("Follow-up work"), or shell commands in a brief ("Reading and shell") | `details/follow-up.md` |

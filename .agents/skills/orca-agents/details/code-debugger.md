@@ -7,8 +7,7 @@ Part of the skill `orca-agents`. "Rules", "Start" and "Wait" are in `SKILL.md`.
 
 ## Antigravity worker: code debugger
 
-The code debugger is Gemini 4 Hydrogen with effort medium on Google Antigravity (`agy`), as an Orca worker (user
-2026-12-09). It works in the Orca worktree of the patch: the writer's worktree after the writer ended, or a new Orca
+The code debugger is Gemini 4 Hydrogen with effort medium on Google Antigravity (`agy`), as an Orca worker. It works in the Orca worktree of the patch: the writer's worktree after the writer ended, or a new Orca
 worktree with the patch applied. Never start it with `--worktree current`: `agy` loads the `AGENTS.md` of the main
 folder (`details/code-reviewer.md`). Do not copy `AGENTS.md` into the worktree: the brief gives the rules.
 Command (one line, from the main folder):
