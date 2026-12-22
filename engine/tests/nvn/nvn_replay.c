@@ -1405,6 +1405,31 @@ static void test_bad_payload(void) {
     nvn_oplist_free(&l);
 }
 
+static void test_bind_texture_side_ignored(void) {
+    Mock k = {0};
+    NvnReplayEnv env = make_env(&k);
+    NvnOpList l = {0};
+    NvnReplayStats st = {0};
+    k.bind_texture_ok = 1;
+    NvnOpBindTexture bind = {3, 11, 0x110000147ull, 0};
+    NvnNativeBindTexture side;
+    memset(&side, 0, sizeof side);
+    side.header.native_version = NVN_NATIVE_VERSION;
+    side.header.native_bytes = (uint32_t)sizeof side;
+    side.texture = 0xDEADBEEFull;
+    side.generation = 9u;
+    side.resolved = 0u;
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+    g_nvn_asagiri_native = 1;
+    CHECK(nvn_oplist_side_append(&l, NVN_OP_BIND_TEXTURE, 0, &side, sizeof side));
+    g_nvn_asagiri_native = 0;
+    CHECK(l.side != NULL);
+    nvn_replay_list(&env, &l, &st);
+    CHECK(k.bind_texture_calls == 1 && k.bind_stage == 3 && k.bind_slot == 11);
+    CHECK(st.faults == 0 && st.replayed[NVN_OP_BIND_TEXTURE] == 1);
+    nvn_oplist_free(&l);
+}
+
 static void test_unknown_op(void) {
     Mock k = {0};
     NvnReplayEnv env = make_env(&k);
@@ -1783,6 +1808,7 @@ int main(void) {
     test_call_dead();
     test_call_depth();
     test_bad_payload();
+    test_bind_texture_side_ignored();
     test_unknown_op();
     test_index_range();
     test_viewport_non_finite();

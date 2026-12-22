@@ -3,7 +3,7 @@
 <!-- Copyright 2026 the NXAevora contributors -->
 
 <p align="center">
-<img alt="nxaevora-banner" src="assets/nxaevora-banner.png">
+<img alt="nxaevora-banner" src="assets/readme/nxaevora-banner.png">
 </p>
 
 <p align="center">

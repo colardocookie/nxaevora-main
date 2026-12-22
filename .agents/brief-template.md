@@ -8,10 +8,10 @@ brief are in `.agents/skills/orca-agents/briefs/`: read `common.md` and the file
 
 How to use:
 
-1. Copy the common header (section 1) and the block of the role (section 3, 4, 5, 5b, 6 or 7). For the analyser, the
+1. Copy the common header (section 1) and the block of the role (section 3, 4, 5, 5b, 6, 7 or 10). For the analyser, the
    investigator and the game explorer, also copy section 1a. For each task on the game, also copy section 1b
    (`AGENTS.md`, "Shared board", "Board first"). For the investigator, the analyser, the game explorer, the library
-   analyst, the code writer, the handler writer and the code debugger, also copy section 1c.
+   analyst, the code writer, the handler writer, the code debugger and the designer, also copy section 1c.
 2. Replace each `<...>` field. Delete a line that does not apply. Do not change the fixed text without a reason.
 3. Write the brief to `<S>/reports/brief-<name>.md` and start the worker with `--spec-file <that path>` (skill
    `orca-agents`, "Start"). The brief is the whole task: the worker sees no other text.
@@ -32,4 +32,5 @@ Good examples of complete briefs: `<S>/reports/brief-6a.md`, `brief-6b.md`, `bri
 - Section 6 (code reviewer): `briefs/code-reviewer.md`.
 - Section 7 (investigator): `briefs/investigator.md`.
 - Section 9 (docs writer): `briefs/docs-writer.md`.
+- Section 10 (designer): `briefs/designer.md`.
 - Library analyst (items only): `briefs/library-analyst.md`.

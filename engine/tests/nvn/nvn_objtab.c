@@ -85,11 +85,179 @@ static void test_growth(void) {
     nvn_objtab_free(&t);
 }
 
+static void test_epoch(void) {
+    NvnObjTab t = {0};
+    uint32_t epoch = __atomic_load_n(&t.epoch, __ATOMIC_RELAXED);
+    CHECK(epoch == 0);
+    NvnObj* o = nvn_objtab_put(&t, 0x5000, NVN_OBJ_BUFFER, 8);
+    CHECK(o);
+    uint32_t after_put = __atomic_load_n(&t.epoch, __ATOMIC_RELAXED);
+    CHECK(after_put == epoch + 1u);
+    CHECK(nvn_objtab_find(&t, 0x5000) == o);
+    CHECK(!nvn_objtab_find(&t, 0x6000));
+    CHECK(nvn_objtab_valid(&t, 0x5000, o->generation));
+    CHECK(__atomic_load_n(&t.epoch, __ATOMIC_RELAXED) == after_put); /* find and valid do not bump */
+    CHECK(nvn_objtab_remove(&t, 0x5000));
+    uint32_t after_remove = __atomic_load_n(&t.epoch, __ATOMIC_RELAXED);
+    CHECK(after_remove == after_put + 1u);
+    CHECK(!nvn_objtab_remove(&t, 0x5000)); /* a refused call changes nothing */
+    CHECK(__atomic_load_n(&t.epoch, __ATOMIC_RELAXED) == after_remove);
+    nvn_objtab_free(&t);
+    CHECK(__atomic_load_n(&t.epoch, __ATOMIC_RELAXED) == after_remove + 1u);
+}
+
+typedef struct {
+    uint32_t forgets;
+    uint32_t releases;
+    uint64_t addr;
+    uint32_t kind;
+    void* data;
+} HookLog;
+
+static void hook_forget(void* ctx, uint64_t addr, uint32_t kind, void* data) {
+    HookLog* log = ctx;
+    log->forgets++;
+    log->addr = addr;
+    log->kind = kind;
+    log->data = data;
+}
+
+static void hook_release(void* ctx) {
+    HookLog* log = ctx;
+    log->releases++;
+}
+
+static void test_hooks(void) {
+    NvnObjTab t = {0};
+    HookLog log = {0};
+    t.hooks = (NvnObjTabHooks){.ctx = &log, .forget = hook_forget, .release = hook_release};
+    NvnObj* a = nvn_objtab_put(&t, 0x7000, NVN_OBJ_QUEUE, 8);
+    CHECK(a);
+    CHECK(log.forgets == 0 && log.releases == 0); /* a new record has no old index entry */
+    void* old_data = a ? a->data : NULL;
+    NvnObj* b = nvn_objtab_put(&t, 0x7000, NVN_OBJ_TEXTURE, 16);
+    CHECK(b);
+    CHECK(log.forgets == 1 && log.addr == 0x7000 && log.kind == NVN_OBJ_QUEUE && log.data == old_data);
+    CHECK(!nvn_objtab_put(&t, 0, NVN_OBJ_QUEUE, 8));
+    CHECK(log.forgets == 1); /* a refused put changes nothing */
+    void* b_data = b ? b->data : NULL;
+    CHECK(nvn_objtab_remove(&t, 0x7000));
+    CHECK(log.forgets == 2 && log.addr == 0x7000 && log.kind == NVN_OBJ_TEXTURE && log.data == b_data);
+    CHECK(!nvn_objtab_remove(&t, 0x7000));
+    CHECK(log.forgets == 2);
+    nvn_objtab_free(&t);
+    CHECK(log.releases == 1);
+}
+
+static void test_native_epoch_lifecycle(void) {
+    NvnObjTab t = {0};
+    NvnObj* o = nvn_objtab_put(&t, 0x8000, NVN_OBJ_BUFFER, 8);
+    CHECK(o);
+    if (!o) return;
+    uint32_t first = o->native_epoch;
+    uint32_t generation = o->generation;
+    CHECK(first != 0 && o->native_finalized == 0);
+    CHECK(nvn_objtab_native_valid(&t, 0x8000, NVN_OBJ_BUFFER, first));
+    uint32_t epoch = __atomic_load_n(&t.epoch, __ATOMIC_RELAXED);
+    CHECK(!nvn_objtab_native_reinit(&t, 0x8000, NVN_OBJ_TEXTURE)); /* wrong kind changes nothing */
+    CHECK(o->native_epoch == first && __atomic_load_n(&t.epoch, __ATOMIC_RELAXED) == epoch);
+    CHECK(!nvn_objtab_native_reinit(&t, 0x8100, NVN_OBJ_BUFFER)); /* no record changes nothing */
+    CHECK(__atomic_load_n(&t.epoch, __ATOMIC_RELAXED) == epoch);
+    CHECK(nvn_objtab_native_reinit(&t, 0x8000, NVN_OBJ_BUFFER));
+    CHECK(o->native_epoch != 0 && o->native_epoch != first);
+    CHECK(o->native_finalized == 0);
+    CHECK(o->generation == generation); /* the legacy generation stays */
+    CHECK(__atomic_load_n(&t.epoch, __ATOMIC_RELAXED) == epoch + 1u);
+    CHECK(!nvn_objtab_native_valid(&t, 0x8000, NVN_OBJ_BUFFER, first));
+    CHECK(nvn_objtab_native_valid(&t, 0x8000, NVN_OBJ_BUFFER, o->native_epoch));
+    CHECK(nvn_objtab_valid(&t, 0x8000, generation));
+    nvn_objtab_free(&t);
+}
+
+static void test_native_finalize_keeps_legacy(void) {
+    NvnObjTab t = {0};
+    NvnObj* o = nvn_objtab_put(&t, 0x9000, NVN_OBJ_TEXTURE, 16);
+    CHECK(o);
+    if (!o) return;
+    uint32_t generation = o->generation;
+    uint32_t first = o->native_epoch;
+    void* data = o->data;
+    uint32_t epoch = __atomic_load_n(&t.epoch, __ATOMIC_RELAXED);
+    CHECK(!nvn_objtab_native_finalize(&t, 0x9000, NVN_OBJ_BUFFER)); /* wrong kind changes nothing */
+    CHECK(o->native_finalized == 0 && __atomic_load_n(&t.epoch, __ATOMIC_RELAXED) == epoch);
+    CHECK(nvn_objtab_native_finalize(&t, 0x9000, NVN_OBJ_TEXTURE));
+    CHECK(o->native_finalized == 1 && __atomic_load_n(&t.epoch, __ATOMIC_RELAXED) == epoch + 1u);
+    CHECK(!nvn_objtab_native_valid(&t, 0x9000, NVN_OBJ_TEXTURE, first));
+    CHECK(nvn_objtab_find(&t, 0x9000) == o);
+    CHECK(nvn_objtab_valid(&t, 0x9000, generation));
+    CHECK(o->generation == generation && o->kind == NVN_OBJ_TEXTURE && o->data == data);
+    CHECK(!nvn_objtab_native_finalize(&t, 0x9000, NVN_OBJ_TEXTURE)); /* already finalized */
+    CHECK(__atomic_load_n(&t.epoch, __ATOMIC_RELAXED) == epoch + 1u);
+    CHECK(!nvn_objtab_native_reinit(&t, 0x9000, NVN_OBJ_BUFFER)); /* wrong kind leaves it finalized */
+    CHECK(o->native_finalized == 1);
+    CHECK(nvn_objtab_native_reinit(&t, 0x9000, NVN_OBJ_TEXTURE));
+    CHECK(o->native_finalized == 0);
+    CHECK(o->native_epoch != 0 && o->native_epoch != first);
+    CHECK(o->generation == generation);
+    CHECK(nvn_objtab_native_valid(&t, 0x9000, NVN_OBJ_TEXTURE, o->native_epoch));
+    CHECK(!nvn_objtab_native_valid(&t, 0x9000, NVN_OBJ_TEXTURE, first));
+    nvn_objtab_free(&t);
+}
+
+static void test_native_epoch_invalid_and_wrap(void) {
+    NvnObjTab t = {0};
+    NvnObj* o = nvn_objtab_put(&t, 0xA000, NVN_OBJ_BUFFER, 8);
+    CHECK(o);
+    if (!o) return;
+    uint32_t first = o->native_epoch;
+    CHECK(!nvn_objtab_native_valid(&t, 0, NVN_OBJ_BUFFER, first)); /* addr 0 */
+    CHECK(!nvn_objtab_native_valid(&t, 0xA000, NVN_OBJ_BUFFER, 0)); /* epoch 0 */
+    CHECK(!nvn_objtab_native_valid(&t, 0xA000, NVN_OBJ_NONE, first));
+    CHECK(!nvn_objtab_native_valid(&t, 0xA000, NVN_OBJ_TEXTURE, first)); /* wrong kind */
+    CHECK(nvn_objtab_native_valid(&t, 0xA000, NVN_OBJ_BUFFER, first));
+    CHECK(nvn_objtab_remove(&t, 0xA000));
+    CHECK(o->native_finalized == 1);
+    CHECK(!nvn_objtab_native_valid(&t, 0xA000, NVN_OBJ_BUFFER, first)); /* removed */
+    CHECK(!nvn_objtab_native_valid(&t, 0xA000, NVN_OBJ_NONE, first));
+    t.next_native_epoch = UINT32_MAX;
+    NvnObj* w = nvn_objtab_put(&t, 0xB000, NVN_OBJ_SYNC, 8);
+    CHECK(w && w->native_epoch == 1); /* the wrap skips 0 */
+    CHECK(t.next_native_epoch == 1);
+    CHECK(nvn_objtab_native_valid(&t, 0xB000, NVN_OBJ_SYNC, 1));
+    NvnObj* n = nvn_objtab_put(&t, 0xB040, NVN_OBJ_SYNC, 8);
+    CHECK(n && n->native_epoch == 2);
+    nvn_objtab_free(&t);
+}
+
+static void test_native_epoch_slot_reuse(void) {
+    NvnObjTab t = {0};
+    NvnObj* o = nvn_objtab_put(&t, 0xC000, NVN_OBJ_BUFFER, 8);
+    CHECK(o);
+    if (!o) return;
+    uint32_t first_epoch = o->native_epoch;
+    CHECK(nvn_objtab_remove(&t, 0xC000));
+    CHECK(o->native_finalized == 1);
+    NvnObj* o2 = nvn_objtab_put(&t, 0xC000, NVN_OBJ_BUFFER, 8); /* the same address again: the removed slot is reused */
+    CHECK(o2);
+    CHECK(o2 == o);
+    CHECK(o2->native_finalized == 0); /* put resets the flag; calloc does not touch a reused slot */
+    CHECK(o2->native_epoch != first_epoch);
+    CHECK(nvn_objtab_native_valid(&t, 0xC000, NVN_OBJ_BUFFER, o2->native_epoch));
+    CHECK(!nvn_objtab_native_valid(&t, 0xC000, NVN_OBJ_BUFFER, first_epoch));
+    nvn_objtab_free(&t);
+}
+
 int main(void) {
     test_put_find();
     test_replace();
     test_remove();
     test_growth();
+    test_epoch();
+    test_hooks();
+    test_native_epoch_lifecycle();
+    test_native_finalize_keeps_legacy();
+    test_native_epoch_invalid_and_wrap();
+    test_native_epoch_slot_reuse();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

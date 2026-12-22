@@ -45,15 +45,23 @@ static int grow(NvnObjTab* t) {
 }
 
 void nvn_objtab_free(NvnObjTab* t) {
+    if (t->hooks.release) t->hooks.release(t->hooks.ctx);
     for (uint32_t i = 0; i < t->capacity; i++) free(t->slot[i].data);
     free(t->slot);
     t->slot = NULL;
     t->capacity = t->used = 0;
+    __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
 }
 
 NvnObj* nvn_objtab_find(const NvnObjTab* t, uint64_t addr) {
     NvnObj* o = addr ? probe(t, addr) : NULL;
     return o && o->kind != NVN_OBJ_NONE ? o : NULL;
+}
+
+/* a fresh non-zero native epoch; 0 is never one (skip it on wrap) */
+static uint32_t take_native_epoch(NvnObjTab* t) {
+    if (++t->next_native_epoch == 0) t->next_native_epoch = 1;
+    return t->next_native_epoch;
 }
 
 NvnObj* nvn_objtab_put(NvnObjTab* t, uint64_t addr, NvnObjKind kind, size_t size) {
@@ -74,26 +82,56 @@ NvnObj* nvn_objtab_put(NvnObjTab* t, uint64_t addr, NvnObjKind kind, size_t size
         o->addr = addr;
         t->used++;
     }
+    if (o->kind != NVN_OBJ_NONE && t->hooks.forget) t->hooks.forget(t->hooks.ctx, addr, o->kind, o->data);
     free(o->data);
     o->data = data;
     o->kind = kind;
     o->generation = ++t->next_generation;
+    o->native_epoch = take_native_epoch(t);
+    o->native_finalized = 0;
+    __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
     return o;
 }
 
 int nvn_objtab_remove(NvnObjTab* t, uint64_t addr) {
     NvnObj* o = nvn_objtab_find(t, addr);
     if (!o) return 0;
+    if (t->hooks.forget) t->hooks.forget(t->hooks.ctx, addr, o->kind, o->data);
     free(o->data);
     o->data = NULL;
     o->kind = NVN_OBJ_NONE;
+    o->native_finalized = 1;
     o->generation = ++t->next_generation; /* a recorded handle to the removed record no longer matches */
+    __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
     return 1;
 }
 
 int nvn_objtab_valid(const NvnObjTab* t, uint64_t addr, uint32_t generation) {
     NvnObj* o = nvn_objtab_find(t, addr);
     return o && o->generation == generation;
+}
+
+int nvn_objtab_native_valid(const NvnObjTab* t, uint64_t addr, NvnObjKind kind, uint32_t epoch) {
+    if (!epoch) return 0;
+    NvnObj* o = nvn_objtab_find(t, addr);
+    return o && o->kind == (uint32_t)kind && !o->native_finalized && o->native_epoch == epoch;
+}
+
+int nvn_objtab_native_reinit(NvnObjTab* t, uint64_t addr, NvnObjKind kind) {
+    NvnObj* o = nvn_objtab_find(t, addr);
+    if (!o || o->kind != (uint32_t)kind) return 0;
+    o->native_epoch = take_native_epoch(t);
+    o->native_finalized = 0;
+    __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
+    return 1;
+}
+
+int nvn_objtab_native_finalize(NvnObjTab* t, uint64_t addr, NvnObjKind kind) {
+    NvnObj* o = nvn_objtab_find(t, addr);
+    if (!o || o->kind != (uint32_t)kind || o->native_finalized) return 0;
+    o->native_finalized = 1;
+    __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
+    return 1;
 }
 
 uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind) {
