@@ -16,26 +16,32 @@ static int failures;
     } while (0)
 
 static void test_append_next(void) {
+    CHECK(sizeof(NvnOpHeader) == 16u);
     NvnOpList l = {0};
     NvnOpBarrier barrier = {0x1234, 0};
     NvnOpViewport viewport = {3, 1.5f, 2.5f, 640.0f, 360.0f};
     uint8_t odd[5] = {1, 2, 3, 4, 5};
-    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &barrier, sizeof barrier));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &viewport, sizeof viewport));
-    CHECK(nvn_oplist_append(&l, NVN_OP_CALL, odd, sizeof odd)); /* padded to 8 */
-    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, NULL, 0));      /* no payload */
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &barrier, sizeof barrier, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &viewport, sizeof viewport, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CALL, odd, sizeof odd, 0)); /* padded to 8 */
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, NULL, 0, 0));      /* no payload */
     CHECK(l.ops == 4);
+    CHECK(l.used == 4u * sizeof(NvnOpHeader) + 8u + 24u + 8u);
 
     size_t pos = 0;
     NvnOpHeader h;
     const void* p;
     CHECK(nvn_oplist_next(&l, &pos, &h, &p) && h.code == NVN_OP_BARRIER && h.bytes == sizeof barrier);
+    CHECK(h.raw_bytes == sizeof barrier && h.native_bytes == 0);
     CHECK(((const NvnOpBarrier*)p)->bits == 0x1234);
     CHECK(nvn_oplist_next(&l, &pos, &h, &p) && h.code == NVN_OP_SET_VIEWPORT && h.bytes == 24);
+    CHECK(h.raw_bytes == sizeof viewport && h.native_bytes == 0);
     CHECK(((const NvnOpViewport*)p)->index == 3 && ((const NvnOpViewport*)p)->height == 360.0f);
     CHECK(nvn_oplist_next(&l, &pos, &h, &p) && h.code == NVN_OP_CALL && h.bytes == 8);
+    CHECK(h.raw_bytes == sizeof odd && h.native_bytes == 0);
     CHECK(!memcmp(p, odd, 5) && ((const uint8_t*)p)[5] == 0 && ((const uint8_t*)p)[7] == 0);
     CHECK(nvn_oplist_next(&l, &pos, &h, &p) && h.code == NVN_OP_BARRIER && h.bytes == 0);
+    CHECK(h.raw_bytes == 0 && h.native_bytes == 0);
     CHECK(!nvn_oplist_next(&l, &pos, &h, &p) && pos == l.used);
     nvn_oplist_free(&l);
     CHECK(!l.data && !l.used && !l.ops);
@@ -44,19 +50,69 @@ static void test_append_next(void) {
 static void test_append_refused(void) {
     NvnOpList l = {0};
     uint8_t big[NVN_OP_MAX_PAYLOAD + 8] = {0};
-    CHECK(!nvn_oplist_append(&l, NVN_OP_NONE, big, 8));
-    CHECK(!nvn_oplist_append(&l, NVN_OP_COUNT, big, 8));
-    CHECK(!nvn_oplist_append(&l, NVN_OP_BARRIER, big, NVN_OP_MAX_PAYLOAD + 1));
-    CHECK(!nvn_oplist_append(&l, NVN_OP_BARRIER, NULL, 8));
+    CHECK(NVN_OP_MAX_PAYLOAD == 2048u);
+    CHECK(!nvn_oplist_append(&l, NVN_OP_NONE, big, 8, 0));
+    CHECK(!nvn_oplist_append(&l, NVN_OP_COUNT, big, 8, 0));
+    CHECK(!nvn_oplist_append(&l, NVN_OP_BARRIER, big, NVN_OP_MAX_PAYLOAD + 1, 0));
+    CHECK(!nvn_oplist_append(&l, NVN_OP_BARRIER, big, 1, NVN_OP_MAX_PAYLOAD));
+    CHECK(!nvn_oplist_append(&l, NVN_OP_BARRIER, big, NVN_OP_MAX_PAYLOAD, 1));
+    CHECK(!nvn_oplist_append(&l, NVN_OP_BARRIER, NULL, 8, 0));
+    CHECK(!nvn_oplist_append(&l, NVN_OP_BARRIER, NULL, 0, 8));
     CHECK(l.ops == 0 && l.used == 0);
-    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, big, NVN_OP_MAX_PAYLOAD));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, big, NVN_OP_MAX_PAYLOAD, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, big, NVN_OP_MAX_PAYLOAD - 8u, 8u));
+    CHECK(l.ops == 2);
+    nvn_oplist_free(&l);
+}
+
+static void test_native_block(void) {
+    NvnOpList l = {0};
+    struct {
+        NvnOpBarrier raw;
+        uint32_t native[2];
+    } op = {{0x1234u, 0u}, {0xA5A5A5A5u, 0x5A5A5A5Au}};
+    const uint32_t raw_bytes = (uint32_t)sizeof op.raw;
+    const uint32_t native_bytes = (uint32_t)sizeof op.native;
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &op, raw_bytes, native_bytes));
+    CHECK(l.used == sizeof(NvnOpHeader) + raw_bytes + native_bytes);
+    size_t pos = 0;
+    NvnOpHeader h;
+    const void* p;
+    CHECK(nvn_oplist_next(&l, &pos, &h, &p));
+    CHECK(h.code == NVN_OP_BARRIER && h.bytes == raw_bytes + native_bytes);
+    CHECK(h.raw_bytes == raw_bytes && h.native_bytes == native_bytes);
+    CHECK(pos == sizeof(NvnOpHeader) + h.bytes && pos == l.used);
+    CHECK((const uint8_t*)p == l.data + sizeof(NvnOpHeader));
+    const NvnOpBarrier* got = p;
+    CHECK(got->bits == 0x1234u && got->reserved == 0u);
+    const uint32_t* native = (const uint32_t*)((const uint8_t*)p + h.raw_bytes);
+    CHECK(native[0] == 0xA5A5A5A5u && native[1] == 0x5A5A5A5Au);
+    CHECK(!nvn_oplist_next(&l, &pos, &h, &p));
+    nvn_oplist_free(&l);
+}
+
+static void test_header_alignment(void) {
+    NvnOpList l = {0};
+    uint8_t payload[7] = {1, 2, 3, 4, 5, 6, 7};
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, payload, 5u, 2u));
+    CHECK(l.used == sizeof(NvnOpHeader) + 8u);
+    size_t pos = 0;
+    NvnOpHeader h;
+    const void* p;
+    CHECK(nvn_oplist_next(&l, &pos, &h, &p));
+    CHECK(h.bytes == 8u && h.raw_bytes == 5u && h.native_bytes == 2u);
+    CHECK((const uint8_t*)p == l.data + sizeof(NvnOpHeader));
+    CHECK(((const uint8_t*)p)[0] == 1u && ((const uint8_t*)p)[4] == 5u);
+    CHECK(((const uint8_t*)p)[5] == 6u && ((const uint8_t*)p)[6] == 7u && ((const uint8_t*)p)[7] == 0u);
+    CHECK(pos == sizeof(NvnOpHeader) + 8u && pos == l.used);
+    CHECK(!nvn_oplist_next(&l, &pos, &h, &p));
     nvn_oplist_free(&l);
 }
 
 static void test_bind_texture(void) {
     NvnOpList l = {0};
     NvnOpBindTexture bind = {2, 7, 0x100000004ull, 0};
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &bind, sizeof bind, 0));
     CHECK(l.ops == 1);
     size_t pos = 0;
     NvnOpHeader h;
@@ -70,7 +126,7 @@ static void test_bind_texture(void) {
 static void test_bind_buffer(void) {
     NvnOpList l = {0};
     NvnOpBindBuffer bind = {NVN_BIND_STORAGE, 1, 9, 0, 0x400000000ull, 0x1234};
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_BUFFER, &bind, sizeof bind));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_BUFFER, &bind, sizeof bind, 0));
     CHECK(l.ops == 1);
     size_t pos = 0;
     NvnOpHeader h;
@@ -85,7 +141,7 @@ static void test_bind_buffer(void) {
 static void test_bind_state(void) {
     NvnOpList l = {0};
     NvnOpBindState bind = {NVN_STATE_MULTISAMPLE, 5, {5, 0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u}};
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_STATE, &bind, sizeof bind));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_STATE, &bind, sizeof bind, 0));
     CHECK(l.ops == 1);
     size_t pos = 0;
     NvnOpHeader h;
@@ -104,10 +160,10 @@ static void test_draw_path_ops(void) {
     NvnOpDispatch dispatch = {8, 4, 2, 0};
     NvnOpBindProgram program = {.program = 0x400002000ull, .stage_mask = 0x21u, .set_ns = 0x123456789abcdef0ull};
     NvnOpRaster raster = {NVN_RASTER_LINE_WIDTH, {0x40000000u, 0, 0}};
-    CHECK(nvn_oplist_append(&l, NVN_OP_DRAW, &draw, sizeof draw));
-    CHECK(nvn_oplist_append(&l, NVN_OP_DISPATCH, &dispatch, sizeof dispatch));
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_PROGRAM, &program, sizeof program));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, &raster, sizeof raster));
+    CHECK(nvn_oplist_append(&l, NVN_OP_DRAW, &draw, sizeof draw, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_DISPATCH, &dispatch, sizeof dispatch, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_PROGRAM, &program, sizeof program, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_RASTER, &raster, sizeof raster, 0));
     CHECK(l.ops == 4);
 
     size_t pos = 0;
@@ -152,9 +208,9 @@ static void test_vertex_state_and_depth_ops(void) {
     stream.stride[1] = 0x456u;
     stream.divisor[1] = 3;
     NvnOpDepthRange depth = {5, 1, 0x3E800000u, 0x3F000000u};
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_VERTEX_ATTRIB, &attrib, sizeof attrib));
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_VERTEX_STREAM, &stream, sizeof stream));
-    CHECK(nvn_oplist_append(&l, NVN_OP_SET_DEPTH_RANGE, &depth, sizeof depth));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_VERTEX_ATTRIB, &attrib, sizeof attrib, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_VERTEX_STREAM, &stream, sizeof stream, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_DEPTH_RANGE, &depth, sizeof depth, 0));
     CHECK(l.ops == 3);
 
     size_t pos = 0;
@@ -215,11 +271,11 @@ static void test_gpu_ops(void) {
     images.count = 2;
     images.handle[0] = 0x100000001ull;
     images.handle[1] = 0x200000002ull;
-    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_DEPTH_STENCIL, &ds, sizeof ds));
-    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_TEXTURE, &clear, sizeof clear));
-    CHECK(nvn_oplist_append(&l, NVN_OP_COPY_TEXTURE, &copy, sizeof copy));
-    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_COUNTER, &report, sizeof report));
-    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_IMAGE, &images, sizeof images));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_DEPTH_STENCIL, &ds, sizeof ds, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CLEAR_TEXTURE, &clear, sizeof clear, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_COPY_TEXTURE, &copy, sizeof copy, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_COUNTER, &report, sizeof report, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_IMAGE, &images, sizeof images, 0));
     CHECK(l.ops == 5);
 
     size_t pos = 0;
@@ -264,11 +320,11 @@ static void test_u2_event_and_sync_ops(void) {
     NvnOpReportValue value = {0xABCDEF01u, 0u, 0x400002000ull};
     NvnOpFenceSync fence = {0x400003000ull, 4u, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0u};
     NvnOpWaitSync wait_sync = {0x400003000ull, 4u, 0u};
-    CHECK(nvn_oplist_append(&l, NVN_OP_SIGNAL_EVENT, &signal, sizeof signal));
-    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_EVENT, &wait, sizeof wait));
-    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_VALUE, &value, sizeof value));
-    CHECK(nvn_oplist_append(&l, NVN_OP_FENCE_SYNC, &fence, sizeof fence));
-    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_SYNC, &wait_sync, sizeof wait_sync));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SIGNAL_EVENT, &signal, sizeof signal, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_EVENT, &wait, sizeof wait, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_REPORT_VALUE, &value, sizeof value, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_FENCE_SYNC, &fence, sizeof fence, 0));
+    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_SYNC, &wait_sync, sizeof wait_sync, 0));
     CHECK(l.ops == 5);
 
     size_t pos = 0;
@@ -303,7 +359,7 @@ static void test_growth(void) {
     NvnOpList l = {0};
     for (uint32_t i = 0; i < 5000; i++) {
         NvnOpBarrier b = {i, 0};
-        CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &b, sizeof b));
+        CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &b, sizeof b, 0));
     }
     size_t pos = 0;
     NvnOpHeader h;
@@ -320,7 +376,7 @@ static uint64_t publish_call(NvnListStore* s, const uint64_t* targets, unsigned 
     for (unsigned i = 0; i < count; i++) {
         NvnOpCall call = {targets[i]};
         CHECK(nvn_list_ref(s, targets[i]));
-        CHECK(nvn_oplist_append(&l, NVN_OP_CALL, &call, sizeof call));
+        CHECK(nvn_oplist_append(&l, NVN_OP_CALL, &call, sizeof call, 0));
     }
     uint64_t handle = nvn_list_publish(s, &l);
     CHECK(handle);
@@ -331,7 +387,7 @@ static void test_handles(void) {
     NvnListStore s = {0};
     NvnOpList l = {0};
     NvnOpBarrier b = {1, 0};
-    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &b, sizeof b));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &b, sizeof b, 0));
     uint64_t h = nvn_list_publish(&s, &l);
     CHECK(h && !(h & 1) && (h >> 32) && !l.data); /* never 0, bit 0 clear, a generation, the list moved */
     const NvnOpList* found = nvn_list_find(&s, h);
@@ -350,7 +406,7 @@ static void test_handles(void) {
 
     /* the slot is used again with a new generation: the old handle stays dead */
     NvnOpList l2 = {0};
-    CHECK(nvn_oplist_append(&l2, NVN_OP_BARRIER, &b, sizeof b));
+    CHECK(nvn_oplist_append(&l2, NVN_OP_BARRIER, &b, sizeof b, 0));
     uint64_t h2 = nvn_list_publish(&s, &l2);
     CHECK(h2 && (h2 & 0xFFFFFFFFull) == (h & 0xFFFFFFFFull) && h2 != h);
     CHECK(!nvn_list_find(&s, h) && nvn_list_find(&s, h2));
@@ -362,13 +418,13 @@ static void test_find_pointer_stable(void) {
     NvnListStore s = {0};
     NvnOpBarrier b = {1, 0};
     NvnOpList first = {0};
-    CHECK(nvn_oplist_append(&first, NVN_OP_BARRIER, &b, sizeof b));
+    CHECK(nvn_oplist_append(&first, NVN_OP_BARRIER, &b, sizeof b, 0));
     uint64_t h = nvn_list_publish(&s, &first);
     const NvnOpList* held = nvn_list_find(&s, h);
     CHECK(held && held->ops == 1);
     for (uint32_t i = 0; i < 300; i++) { /* several growths of the slot array */
         NvnOpList l = {0};
-        CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &b, sizeof b));
+        CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &b, sizeof b, 0));
         CHECK(nvn_list_publish(&s, &l));
     }
     CHECK(nvn_list_find(&s, h) == held && held->ops == 1);
@@ -379,7 +435,7 @@ static void test_call_release(void) {
     NvnListStore s = {0};
     NvnOpList la = {0};
     NvnOpBarrier b = {7, 0};
-    CHECK(nvn_oplist_append(&la, NVN_OP_BARRIER, &b, sizeof b));
+    CHECK(nvn_oplist_append(&la, NVN_OP_BARRIER, &b, sizeof b, 0));
     uint64_t a = nvn_list_publish(&s, &la);
     uint64_t twice[2] = {a, a};
     uint64_t c = publish_call(&s, twice, 2); /* c names a two times */
@@ -395,7 +451,7 @@ static void test_deep_chain(void) {
     enum { DEPTH = 20000 };
     NvnListStore s = {0};
     NvnOpList l0 = {0};
-    CHECK(nvn_oplist_append(&l0, NVN_OP_BARRIER, NULL, 0));
+    CHECK(nvn_oplist_append(&l0, NVN_OP_BARRIER, NULL, 0, 0));
     uint64_t top = nvn_list_publish(&s, &l0);
     for (int i = 0; i < DEPTH; i++) {
         uint64_t next = publish_call(&s, &top, 1);
@@ -415,7 +471,7 @@ static void test_many_lists(void) {
     for (int i = 0; i < N; i++) {
         NvnOpList l = {0};
         NvnOpBarrier b = {(uint32_t)i, 0};
-        CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &b, sizeof b));
+        CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &b, sizeof b, 0));
         handles[i] = nvn_list_publish(&s, &l);
         CHECK(handles[i]);
     }
@@ -435,15 +491,20 @@ static void test_oplist_copy(void) {
     NvnListStore s = {0};
     NvnOpList inner = {0}, src = {0}, dst = {0};
     NvnOpBarrier barrier = {7u, 0};
+    struct {
+        NvnOpBarrier raw;
+        uint32_t native[2];
+    } marked = {{9u, 0u}, {0xAAu, 0xBBu}};
     NvnOpClearColor color = {1u, 3u, {1u, 2u, 3u, 4u}};
-    CHECK(nvn_oplist_append(&inner, NVN_OP_BARRIER, &barrier, sizeof barrier));
+    CHECK(nvn_oplist_append(&inner, NVN_OP_BARRIER, &barrier, sizeof barrier, 0));
     uint64_t inner_handle = nvn_list_publish(&s, &inner);
     CHECK(inner_handle && nvn_list_live(&s) == 1);
-    CHECK(nvn_oplist_append(&src, NVN_OP_CLEAR_COLOR, &color, sizeof color));
+    CHECK(nvn_oplist_append(&src, NVN_OP_CLEAR_COLOR, &color, sizeof color, 0));
+    CHECK(nvn_oplist_append(&src, NVN_OP_BARRIER, &marked, sizeof marked.raw, sizeof marked.native));
     CHECK(nvn_list_ref(&s, inner_handle)); /* as CallCommands does for the CALL it records */
     NvnOpCall call = {inner_handle};
-    CHECK(nvn_oplist_append(&src, NVN_OP_CALL, &call, sizeof call));
-    CHECK(nvn_oplist_append(&src, NVN_OP_BARRIER, &barrier, sizeof barrier));
+    CHECK(nvn_oplist_append(&src, NVN_OP_CALL, &call, sizeof call, 0));
+    CHECK(nvn_oplist_append(&src, NVN_OP_BARRIER, &barrier, sizeof barrier, 0));
     uint64_t src_handle = nvn_list_publish(&s, &src);
     CHECK(src_handle);
 
@@ -459,10 +520,11 @@ static void test_oplist_copy(void) {
         int b = nvn_oplist_next(&dst, &pb, &hb, &y);
         CHECK(a == b);
         if (!a) break;
-        CHECK(ha.code == hb.code && ha.bytes == hb.bytes && !memcmp(x, y, ha.bytes));
+        CHECK(ha.code == hb.code && ha.bytes == hb.bytes && ha.raw_bytes == hb.raw_bytes &&
+              ha.native_bytes == hb.native_bytes && !memcmp(x, y, ha.bytes));
         ops++;
     }
-    CHECK(ops == 3);
+    CHECK(ops == 4);
 
     /* The copied CALL holds its own reference, so the source can go. */
     nvn_list_unref(&s, src_handle);
@@ -489,9 +551,26 @@ static void test_owner_claim(void) {
     CHECK(owner == 0);
 }
 
+static void test_op_code_names(void) {
+    CHECK(sizeof nvn_op_code_names / sizeof nvn_op_code_names[0] == NVN_OP_COUNT);
+    for (uint32_t i = 0; i < NVN_OP_COUNT; i++) {
+        const char* name = nvn_op_code_names[i];
+        CHECK(name != NULL);
+        CHECK(name && name[0] != '\0');
+    }
+    CHECK(!strcmp(nvn_op_code_name(NVN_OP_NONE), "NONE"));
+    CHECK(!strcmp(nvn_op_code_name(NVN_OP_DRAW), "DRAW"));
+    CHECK(!strcmp(nvn_op_code_name(NVN_OP_SET_RENDER_TARGETS), "SET_RENDER_TARGETS"));
+    CHECK(!strcmp(nvn_op_code_name(NVN_OP_BIND_PROGRAM), "BIND_PROGRAM"));
+    CHECK(!strcmp(nvn_op_code_name(NVN_OP_COUNT), "?"));
+    CHECK(!strcmp(nvn_op_code_name((NvnOpCode)-1), "?"));
+}
+
 int main(void) {
     test_append_next();
     test_append_refused();
+    test_native_block();
+    test_header_alignment();
     test_bind_texture();
     test_bind_buffer();
     test_bind_state();
@@ -507,6 +586,7 @@ int main(void) {
     test_deep_chain();
     test_many_lists();
     test_owner_claim();
+    test_op_code_names();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

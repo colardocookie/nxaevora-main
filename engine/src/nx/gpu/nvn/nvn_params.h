@@ -353,8 +353,16 @@ uint32_t nvn_clear_buffer_words(uint64_t dst, uint64_t size, uint32_t value, uin
    NVN_UPDATE_UNIFORM_DATA_WORDS words; the builder writes the 0x8E0 run, the 0x68B PipeNop and mode 3 data chunks of
    at most 127 words. 0 for a null out or data. */
 #define NVN_UPDATE_UNIFORM_CHUNK_WORDS 127u
-#define NVN_UPDATE_UNIFORM_DATA_WORDS  186u /* (768 - 24) / 4: one op payload after its 24-byte header */
-#define NVN_UPDATE_UNIFORM_WORDS_MAX   (6u + 2u + NVN_UPDATE_UNIFORM_DATA_WORDS)
+#define NVN_UPDATE_UNIFORM_WORD_BYTES 4u
+#define NVN_UPDATE_UNIFORM_HEADER_BYTES 24u /* the fixed NvnOpUpdateUniform fields before data[] */
+#define NVN_UPDATE_UNIFORM_PAYLOAD_MAX 2048u /* one op payload, the same as NVN_OP_MAX_PAYLOAD */
+#define NVN_UPDATE_UNIFORM_FIXED_WORDS 6u    /* the 0x8E0 run of 4 words and the 0x68B PipeNop header */
+#define NVN_UPDATE_UNIFORM_DATA_WORDS \
+    ((NVN_UPDATE_UNIFORM_PAYLOAD_MAX - NVN_UPDATE_UNIFORM_HEADER_BYTES) / NVN_UPDATE_UNIFORM_WORD_BYTES)
+#define NVN_UPDATE_UNIFORM_CHUNKS_MAX \
+    ((NVN_UPDATE_UNIFORM_DATA_WORDS + NVN_UPDATE_UNIFORM_CHUNK_WORDS - 1u) / NVN_UPDATE_UNIFORM_CHUNK_WORDS)
+#define NVN_UPDATE_UNIFORM_WORDS_MAX \
+    (NVN_UPDATE_UNIFORM_FIXED_WORDS + NVN_UPDATE_UNIFORM_CHUNKS_MAX + NVN_UPDATE_UNIFORM_DATA_WORDS)
 uint32_t nvn_update_uniform_size256(uint32_t size);
 uint32_t nvn_update_uniform_words(uint64_t address, uint32_t size256, uint32_t offset, const uint32_t* data,
                                   uint32_t words, uint32_t* out);

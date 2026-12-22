@@ -54,7 +54,7 @@ typedef enum {
     NVN_OP_COUNT
 } NvnOpCode;
 
-#define NVN_OP_MAX_PAYLOAD   768u /* bytes; the largest payload is NvnOpBindProgram with the transform feedback words */
+#define NVN_OP_MAX_PAYLOAD   2048u /* bytes; one op payload: the legacy struct and its native value block */
 #define NVN_OP_ALIGN         8u
 #define NVN_RENDER_TARGETS_MAX 8u
 #define NVN_VIEWPORTS_MAX    16u /* viewports and scissors, as the engine has */
@@ -202,11 +202,17 @@ _Static_assert(sizeof(NvnOpClearBuffer) <= NVN_OP_MAX_PAYLOAD, "NvnOpClearBuffer
 _Static_assert(sizeof(NvnOpUpdateUniform) <= NVN_OP_MAX_PAYLOAD, "NvnOpUpdateUniform fits an op payload");
 _Static_assert(sizeof(NvnOpCopyBufferTexture) <= NVN_OP_MAX_PAYLOAD, "NvnOpCopyBufferTexture fits an op payload");
 _Static_assert(sizeof(NvnOpDownsample) <= NVN_OP_MAX_PAYLOAD, "NvnOpDownsample fits an op payload");
+_Static_assert(NVN_UPDATE_UNIFORM_PAYLOAD_MAX == NVN_OP_MAX_PAYLOAD,
+               "the uniform payload limit follows the op payload limit");
+_Static_assert(NVN_UPDATE_UNIFORM_HEADER_BYTES == sizeof(NvnOpUpdateUniform),
+               "the uniform header size matches NvnOpUpdateUniform");
 _Static_assert(4u * NVN_UPDATE_UNIFORM_DATA_WORDS <= NVN_OP_MAX_PAYLOAD - sizeof(NvnOpUpdateUniform),
                "the update data words of one op fit its payload");
 _Static_assert(sizeof(NvnOpBindProgram) <= NVN_OP_MAX_PAYLOAD, "NvnOpBindProgram fits an op payload");
 
-typedef struct { uint32_t code, bytes; } NvnOpHeader; /* bytes: the payload size, a multiple of NVN_OP_ALIGN */
+/* bytes: total payload size (raw_bytes + native_bytes), a multiple of NVN_OP_ALIGN. raw_bytes: the legacy payload
+   struct, at payload offset 0. native_bytes: the native value block, at payload + raw_bytes. */
+typedef struct { uint32_t code, bytes, raw_bytes, native_bytes; } NvnOpHeader;
 typedef struct {
     uint8_t* data;
     size_t used, cap;
@@ -234,12 +240,17 @@ static inline int nvn_perf_unref_parse(const char* text, int* bad) {
 /* 1 when the list's marks hold every FENCE_SYNC, WAIT_SYNC and CALL op: with the marks on and none lost */
 static inline int nvn_oplist_marked(const NvnOpList* list) { return g_nvn_oplist_marks && !list->marks_lost; }
 
-/* Appends one op; the payload is padded with zero bytes to NVN_OP_ALIGN. 0 when bytes is over NVN_OP_MAX_PAYLOAD, the
-   code is not an op code, or memory is out of. The list is unchanged then. */
-int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes);
+/* Appends one op: the payload holds raw_bytes of the legacy struct and native_bytes of the native block after it. It
+   is padded with zero bytes to NVN_OP_ALIGN. 0 when raw_bytes + native_bytes is over NVN_OP_MAX_PAYLOAD, the code is
+   not an op code, or memory is out of. The list is unchanged then. */
+int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t raw_bytes, uint32_t native_bytes);
 /* The op at *pos, then *pos moves to the next one. 0 at the end of the list. */
 int nvn_oplist_next(const NvnOpList* list, size_t* pos, NvnOpHeader* header, const void** payload);
 void nvn_oplist_free(NvnOpList* list);
+/* The name of each op code, without the NVN_OP_ prefix, in enum order; NVN_OP_COUNT entries */
+extern const char* const nvn_op_code_names[NVN_OP_COUNT];
+/* The name of code, or "?" for a value that is not an op code */
+const char* nvn_op_code_name(NvnOpCode code);
 
 typedef struct {
     NvnOpList list;

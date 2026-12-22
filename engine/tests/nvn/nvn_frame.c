@@ -18,7 +18,7 @@ static int failures;
 static uint64_t publish_one(NvnListStore* s) {
     NvnOpList l = {0};
     NvnOpBarrier b = {1, 0};
-    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &b, sizeof b));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &b, sizeof b, 0));
     uint64_t handle = nvn_list_publish(s, &l);
     CHECK(handle);
     return handle;

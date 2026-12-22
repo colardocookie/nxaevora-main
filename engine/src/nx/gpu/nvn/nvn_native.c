@@ -3342,7 +3342,7 @@ static int command_record(CommandBufferRec* cb, u64 addr, const char* operation,
                     (unsigned long long)addr);
         return 0;
     }
-    if (!nvn_oplist_append(&cb->open, code, payload, bytes)) fatal("nvn-native: out of memory for a command op\n");
+    if (!nvn_oplist_append(&cb->open, code, payload, bytes, 0u)) fatal("nvn-native: out of memory for a command op\n");
     return 1;
 }
 static void command_dropped(CommandBufferRec* cb, const char* operation, const char* reason, u64 value) {
@@ -6801,6 +6801,7 @@ typedef struct {
 #define FRAME_LOG_LIMIT 4u           /* log lines for the faults of the frame job */
 #define NVN_FLUSH_LOG_LIMIT 4u       /* the first flush jobs of a run, each logged */
 #define NVN_FRAME_ABNORMAL_LIMIT 200u /* abnormal frame lines, so that a broken frame does not flood the log */
+#define NVN_FRAME_OPS_LINE_MAX 1536u  /* bytes; the per-op line of a frame with every op code */
 /* The device word at +0x18 was 0x4000 in one run; its source is not found.
    The selftest S case of step 4 checks it. */
 #define NVN_REPLAY_CLIP_LIMIT 0x4000u
@@ -6994,6 +6995,29 @@ static void frame_finish(FrameJob* job) {
     pc_broadcast(&frame_done_cv); /* the image and the syncs are up to date */
     pm_unlock(&objs_lock);
 }
+static int g_perf_ops; /* SNX_ARCEUS_PERF_OPS=1: frame_line logs the replayed counts by op code */
+
+/* SNX_ARCEUS_PERF_OPS=1: the frame's replayed op counts by op code, one line after its frame line */
+static void frame_ops_line(const NvnReplayStats* stats, uint32_t frame_number, int abnormal) {
+    char line[NVN_FRAME_OPS_LINE_MAX];
+    const int prefix = snprintf(line, sizeof line, "nvn-native: frame %u ops: ", frame_number);
+    if (prefix < 0 || (size_t)prefix >= sizeof line) return;
+    size_t used = (size_t)prefix;
+    int first = 1;
+    for (uint32_t i = 0; i < NVN_OP_COUNT; i++) {
+        if (!stats->replayed[i]) continue;
+        const int n = snprintf(line + used, sizeof line - used, "%s%s=%u", first ? "" : " ",
+                               nvn_op_code_name((NvnOpCode)i), (unsigned)stats->replayed[i]);
+        if (n < 0 || (size_t)n >= sizeof line - used) break;
+        used += (size_t)n;
+        first = 0;
+    }
+    if (abnormal)
+        LOG_LIMIT(NVN_FRAME_ABNORMAL_LIMIT, "%s\n", line);
+    else
+        LOG("%s\n", line);
+}
+
 static void frame_line(const FrameJob* job, const NvnReplayStats* stats, int shown, uint32_t fences,
                        uint32_t list_count, uint32_t frame_number, uint64_t dispatches, uint32_t dispatch_refusals) {
     uint32_t ops = 0;
@@ -7035,7 +7059,7 @@ static void frame_line(const FrameJob* job, const NvnReplayStats* stats, int sho
         if (causes[0]) LOG("nvn-native: frame %u refusals: %s\n", frame_number, causes);
         last_missing_calls = missing; /* the deltas of the next line are from this one */
         last_dropped_ops = dropped;
-        if (abnormal)
+        if (abnormal) {
             LOG_LIMIT(NVN_FRAME_ABNORMAL_LIMIT,
                       "nvn-native: frame %u window=%llx index=%u lists=%u (live %u) ops=%u faults=%u methods=%u "
                       "draws=%u dispatches=%llu dispatch_refusals=%u vbinds=%u gops=%u dropped=%u missing=%u "
@@ -7044,7 +7068,8 @@ static void frame_line(const FrameJob* job, const NvnReplayStats* stats, int sho
                       stats->methods, stats->replayed[NVN_OP_DRAW], (unsigned long long)dispatches, dispatch_refusals,
                       stats->replayed[NVN_OP_BIND_VERTEX_ATTRIB] + stats->replayed[NVN_OP_BIND_VERTEX_STREAM], gops,
                       dropped_delta, missing_delta, skipped, acquires, fences, unmet_event_waits, shown);
-        else
+            if (g_perf_ops) frame_ops_line(stats, frame_number, 1);
+        } else {
             LOG("nvn-native: frame %u window=%llx index=%u lists=%u (live %u) ops=%u faults=%u methods=%u draws=%u "
                 "dispatches=%llu dispatch_refusals=%u vbinds=%u gops=%u dropped=%u missing=%u skipped_lists=%u "
                 "acquires=%u fences=%u unmet_event_waits=%u shown=%d\n",
@@ -7052,6 +7077,8 @@ static void frame_line(const FrameJob* job, const NvnReplayStats* stats, int sho
                 stats->methods, stats->replayed[NVN_OP_DRAW], (unsigned long long)dispatches, dispatch_refusals,
                 stats->replayed[NVN_OP_BIND_VERTEX_ATTRIB] + stats->replayed[NVN_OP_BIND_VERTEX_STREAM], gops,
                 dropped_delta, missing_delta, skipped, acquires, fences, unmet_event_waits, shown);
+            if (g_perf_ops) frame_ops_line(stats, frame_number, 0);
+        }
     }
 }
 /* Replays the init words that the host built at QueueInitialize, before the frame's own lists. Subchannel 0 is the
@@ -8471,6 +8498,8 @@ static void bootstrap_native(CPU* c, u64 entry) {
 }
 
 void nvn_native_init(void) {
+    const char* perf_ops = getenv("SNX_ARCEUS_PERF_OPS");
+    g_perf_ops = perf_ops && !strcmp(perf_ops, "1");
     if (g_settings.nvn_legacy) return;
     pc_init(&frame_done_cv);
     u64 entry = kernel_find_symbol_exact("nvnBootstrapLoader");

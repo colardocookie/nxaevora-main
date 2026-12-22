@@ -3402,6 +3402,18 @@ static void record_draw_call(VkCommandBuffer cb, int indexed, VkBuffer ibuf, VkD
     pred_end(cb, pred);
 }
 
+/* SNX_ARCEUS_XFB_BATCH=1 (prototype, off by default): a skinning draw leaves the rendering pass open, so that
+   consecutive skinning draws share one pass. Any other value or unset: each skinning draw ends its pass as before. */
+static int g_xfb_batch_on = -1;
+static int xfb_batch_on(void) {
+    if (g_xfb_batch_on >= 0) return g_xfb_batch_on;
+    const char* v = getenv("SNX_ARCEUS_XFB_BATCH");
+    const int on = v && !strcmp(v, "1");
+    const int prev = __atomic_exchange_n(&g_xfb_batch_on, on, __ATOMIC_RELAXED);
+    if (prev < 0 && on) LOG("xfb-batch: SNX_ARCEUS_XFB_BATCH=1: skinning draws share one render pass\n");
+    return g_xfb_batch_on;
+}
+
 static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,
                         u32 base_instance, u32 instances, PerfDrawSubOpen* perf_sub);
 /* a draw as a profiler zone (SNX_TRACY builds), around its many ways out */
@@ -4762,8 +4774,12 @@ retry:
         rec_CmdEndTransformFeedbackEXT(cb, 0, xcount, counters, counter_offs);
         ch->xfb_started = (u8)((ch->xfb_started | xbound) & 15);
         ch->xfb_reload = (u8)(ch->xfb_reload & ~xbound);
-        perf_pass_why(PE_XFB);
-        vk_render_end(); /* the next capture's begin waits for this end outside a pass, and readers for its writes */
+        /* SNX_ARCEUS_XFB_BATCH=1: keep the pass open so consecutive skinning draws share it; the note below on
+           vk_render_end is the dependency this prototype deliberately accepts for the measurement */
+        if (!xfb_batch_on()) {
+            perf_pass_why(PE_XFB);
+            vk_render_end(); /* the next capture's begin waits for this end outside a pass, and readers for its writes */
+        }
         /* output 0 of a capture is kept for a frame: a skinned character's positions (vk_temporal_skin) */
         if ((xbound & 1) && vk_temporal_objects())
             vk_temporal_skin_keep(cb, xaddress0, (u32)xsize[0], xbuf[0], xoff[0]);

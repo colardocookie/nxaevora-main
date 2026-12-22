@@ -31,9 +31,12 @@ static void mark(NvnOpList* list, size_t pos) {
     }
     list->marks[list->nmarks++] = (uint32_t)pos;
 }
-int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
-    if (code <= NVN_OP_NONE || code >= NVN_OP_COUNT || bytes > NVN_OP_MAX_PAYLOAD || (bytes && !payload)) return 0;
-    uint32_t body = padded(bytes);
+int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t raw_bytes, uint32_t native_bytes) {
+    if (!list || code <= NVN_OP_NONE || code >= NVN_OP_COUNT) return 0;
+    if (raw_bytes > NVN_OP_MAX_PAYLOAD || native_bytes > NVN_OP_MAX_PAYLOAD - raw_bytes) return 0;
+    const uint32_t unaligned = raw_bytes + native_bytes;
+    if (unaligned && !payload) return 0;
+    uint32_t body = padded(unaligned);
     size_t need = list->used + sizeof(NvnOpHeader) + body;
     if (need > list->cap) {
         size_t cap = list->cap ? list->cap : OPLIST_MIN_CAPACITY;
@@ -43,13 +46,13 @@ int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint
         list->data = fresh;
         list->cap = cap;
     }
-    NvnOpHeader header = {(uint32_t)code, body};
+    NvnOpHeader header = {(uint32_t)code, body, raw_bytes, native_bytes};
     memcpy(list->data + list->used, &header, sizeof header);
-    if (bytes) memcpy(list->data + list->used + sizeof header, payload, bytes); /* NULL with 0 bytes */
-    memset(list->data + list->used + sizeof header + bytes, 0, body - bytes);
+    if (unaligned) memcpy(list->data + list->used + sizeof header, payload, unaligned); /* NULL with 0 bytes */
+    memset(list->data + list->used + sizeof header + unaligned, 0, body - unaligned);
     if (code == NVN_OP_FENCE_SYNC || code == NVN_OP_WAIT_SYNC || code == NVN_OP_CALL) {
         if (g_nvn_oplist_marks)
-            mark(list, list->used);
+            mark(list, list->used); /* the offset of the op entry: its header beginning */
         else
             list->marks_lost = 1;
     }
@@ -59,10 +62,13 @@ int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint
 }
 
 int nvn_oplist_next(const NvnOpList* list, size_t* pos, NvnOpHeader* header, const void** payload) {
-    if (*pos + sizeof *header > list->used) return 0;
-    memcpy(header, list->data + *pos, sizeof *header);
-    *payload = list->data + *pos + sizeof *header;
-    *pos += sizeof *header + header->bytes;
+    if (!list || !pos || !header || !payload) return 0;
+    const size_t at = *pos;
+    if (at > list->used || list->used - at < sizeof *header) return 0;
+    memcpy(header, list->data + at, sizeof *header);
+    if (header->bytes > list->used - at - sizeof *header) return 0;
+    *payload = list->data + at + sizeof *header;
+    *pos = at + sizeof *header + header->bytes;
     return 1;
 }
 
@@ -75,14 +81,14 @@ int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, u
     while (nvn_oplist_next(src, &pos, &header, &payload)) {
         uint64_t call = 0;
         if (header.code == NVN_OP_CALL) {
-            if (header.bytes < sizeof(NvnOpCall)) return 0;
+            if (header.raw_bytes < sizeof(NvnOpCall)) return 0;
             memcpy(&call, payload, sizeof call);
             if (!nvn_list_ref(store, call)) {
                 *failed = call;
                 return 0;
             }
         }
-        if (!nvn_oplist_append(dst, (NvnOpCode)header.code, payload, header.bytes)) {
+        if (!nvn_oplist_append(dst, (NvnOpCode)header.code, payload, header.raw_bytes, header.native_bytes)) {
             if (header.code == NVN_OP_CALL) nvn_list_unref(store, call);
             return 0;
         }
@@ -186,7 +192,7 @@ void nvn_list_unref(NvnListStore* s, uint64_t handle) {
                     pos = slot->list.marks[m++];
                 }
                 if (!nvn_oplist_next(&slot->list, &pos, &header, &payload)) break;
-                if (header.code != NVN_OP_CALL || header.bytes < sizeof(uint64_t)) continue;
+                if (header.code != NVN_OP_CALL || header.raw_bytes < sizeof(uint64_t)) continue;
                 if (depth == cap) {
                     size_t grown = cap ? cap * 2 : 16;
                     uint64_t* fresh;
@@ -240,3 +246,19 @@ int nvn_owner_claim(uint32_t* owner, uint32_t self) {
 }
 
 void nvn_owner_release(uint32_t* owner) { __atomic_store_n(owner, 0, __ATOMIC_RELEASE); }
+
+const char* const nvn_op_code_names[NVN_OP_COUNT] = {
+    "NONE",          "SET_TEXTURE_POOL", "SET_SAMPLER_POOL",  "SET_RENDER_TARGETS", "SET_VIEWPORT",
+    "SET_SCISSOR",   "CLEAR_COLOR",      "BARRIER",           "CALL",               "SET_STENCIL",
+    "SET_BLEND_COLOR", "SET_ALPHA_REF",  "BIND_TEXTURE",      "BIND_BUFFER",        "BIND_STATE",
+    "DRAW",          "DISPATCH",         "BIND_PROGRAM",      "SET_RASTER",         "BIND_VERTEX_ATTRIB",
+    "BIND_VERTEX_STREAM", "SET_DEPTH_RANGE", "CLEAR_DEPTH_STENCIL", "CLEAR_TEXTURE", "COPY_TEXTURE",
+    "REPORT_COUNTER", "BIND_IMAGE",      "RESET_COUNTER",     "TRANSFORM_FEEDBACK", "SIGNAL_EVENT",
+    "WAIT_EVENT",    "REPORT_VALUE",     "FENCE_SYNC",        "WAIT_SYNC",          "COPY_BUFFER",
+    "CLEAR_BUFFER",  "UPDATE_UNIFORM",   "COPY_BUFFER_TEXTURE", "DOWNSAMPLE"
+};
+
+const char* nvn_op_code_name(NvnOpCode code) {
+    if ((unsigned)code >= NVN_OP_COUNT) return "?";
+    return nvn_op_code_names[code];
+}
