@@ -65,10 +65,12 @@ static int map_grow(NvnTextureIndexMap* map) {
 }
 
 /* Stores one entry in an existing bucket: replaces an equal (pool, pool_generation) or appends. */
-static int bucket_remember(NvnTextureIndexBucket* b, uint64_t pool, uint32_t pool_generation, uint64_t texture) {
+static int bucket_remember(NvnTextureIndexBucket* b, uint64_t pool, uint32_t pool_generation, uint64_t texture,
+                           uint32_t texture_generation) {
     for (uint32_t i = 0; i < b->count; i++) {
         if (b->entry[i].pool == pool && b->entry[i].pool_generation == pool_generation) {
             b->entry[i].texture = texture;
+            b->entry[i].texture_generation = texture_generation;
             return 1;
         }
     }
@@ -81,26 +83,28 @@ static int bucket_remember(NvnTextureIndexBucket* b, uint64_t pool, uint32_t poo
         b->entry = fresh;
         b->capacity = cap;
     }
-    b->entry[b->count++] = (NvnTextureIndexEntry){.pool = pool, .texture = texture, .pool_generation = pool_generation};
+    b->entry[b->count++] = (NvnTextureIndexEntry){.pool = pool, .texture = texture, .pool_generation = pool_generation,
+                                                  .texture_generation = texture_generation};
     return 1;
 }
 
 int nvn_texture_index_remember(NvnTextureIndexMap* map, uint64_t pool, uint32_t pool_generation, uint32_t mode,
-                               uint32_t index, uint64_t texture) {
-    if (!map || !pool || !texture) return 0;
+                               uint32_t index, uint64_t texture, uint32_t texture_generation) {
+    if (!map || !pool || !texture || !texture_generation) return 0;
     uint32_t empty = 0;
     NvnTextureIndexBucket* b = bucket_find(map, mode, index, &empty);
-    if (b) return bucket_remember(b, pool, pool_generation, texture);
+    if (b) return bucket_remember(b, pool, pool_generation, texture, texture_generation);
     if (!map->capacity ||
         (uint64_t)(map->used + 1u) * TEXTURE_INDEX_MAX_LOAD_DEN >
             (uint64_t)map->capacity * TEXTURE_INDEX_MAX_LOAD_NUM) {
         if (!map_grow(map)) return 0;
         b = bucket_find(map, mode, index, &empty);
-        if (b) return bucket_remember(b, pool, pool_generation, texture);
+        if (b) return bucket_remember(b, pool, pool_generation, texture, texture_generation);
     }
     NvnTextureIndexEntry* entry = malloc(TEXTURE_INDEX_BUCKET_MIN_CAPACITY * sizeof *entry);
     if (!entry) return 0;
-    entry[0] = (NvnTextureIndexEntry){.pool = pool, .texture = texture, .pool_generation = pool_generation};
+    entry[0] = (NvnTextureIndexEntry){.pool = pool, .texture = texture, .pool_generation = pool_generation,
+                                      .texture_generation = texture_generation};
     map->bucket[empty] =
         (NvnTextureIndexBucket){.mode = mode, .index = index, .entry = entry, .count = 1u,
                                 .capacity = TEXTURE_INDEX_BUCKET_MIN_CAPACITY};
@@ -109,12 +113,14 @@ int nvn_texture_index_remember(NvnTextureIndexMap* map, uint64_t pool, uint32_t 
 }
 
 int nvn_texture_index_find(const NvnTextureIndexMap* map, uint64_t pool, uint32_t pool_generation, uint32_t mode,
-                           uint32_t index, NvnTextureIndexLiveFn live, void* live_ctx, uint64_t* texture) {
-    if (!map || !texture) return 0;
+                           uint32_t index, NvnTextureIndexLiveFn live, void* live_ctx, uint64_t* texture,
+                           uint32_t* texture_generation) {
+    if (!map || !texture || !texture_generation) return 0;
     if (!pool && !live) return 0;
     const NvnTextureIndexBucket* b = bucket_find(map, mode, index, NULL);
     if (!b) return 0;
     uint64_t found = 0;
+    uint32_t found_generation = 0;
     int matches = 0;
     for (uint32_t i = 0; i < b->count; i++) {
         const NvnTextureIndexEntry* e = &b->entry[i];
@@ -125,13 +131,15 @@ int nvn_texture_index_find(const NvnTextureIndexMap* map, uint64_t pool, uint32_
         }
         if (!matches) {
             found = e->texture;
+            found_generation = e->texture_generation;
             matches = 1;
-        } else if (found != e->texture) {
+        } else if (found != e->texture || found_generation != e->texture_generation) {
             return 0;
         }
     }
     if (!matches) return 0;
     *texture = found;
+    *texture_generation = found_generation;
     return 1;
 }
 
@@ -303,7 +311,7 @@ int nvn_buffer_index_pool_set(NvnBufferIndexMap* map, uint64_t pool, uint32_t po
 
 int nvn_buffer_index_remember(NvnBufferIndexMap* map, uint64_t pool, uint32_t pool_generation, uint64_t buffer,
                               uint32_t generation, uint64_t base, uint64_t size) {
-    if (!map || !pool || !buffer) return 0;
+    if (!map || !pool || !buffer || !generation) return 0;
     NvnBufferIndexPool* p = buffer_pool_find(map, pool);
     if (!p || p->pool_generation != pool_generation) return 0;
     uint32_t existing = p->count;

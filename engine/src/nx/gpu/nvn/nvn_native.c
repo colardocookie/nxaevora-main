@@ -1439,7 +1439,7 @@ static void h_buffer_builder_get_memory_offset(CPU* c, u64 entry) {
     c->x[0] = buffer_builder(c->x[0])->offset;
     pm_unlock(&objs_lock);
 }
-static int buffer_initialize(u64 addr, uint32_t generation, BufferRec* r, const BufferBuilderRec* b) {
+static int buffer_initialize(u64 addr, uint32_t native_epoch, BufferRec* r, const BufferBuilderRec* b) {
     NvnObj* o = nvn_objtab_find(&objs, b->pool);
     if (!o || o->kind != NVN_OBJ_MEMORY_POOL) {
         LOG("nvn-native: buffer initialization %s pool=%llx\n", b->pool ? "unknown" : "null",
@@ -1462,7 +1462,7 @@ static int buffer_initialize(u64 addr, uint32_t generation, BufferRec* r, const 
     *r = (BufferRec){.pool = b->pool, .offset = b->offset, .size = b->size, .pool_generation = o->generation};
     if (pool->gpu_address && b->offset <= UINT64_MAX - pool->gpu_address) {
         const u64 base = pool->gpu_address + b->offset;
-        if (!nvn_buffer_index_remember(&buffer_index_map, b->pool, r->pool_generation, addr, generation, base,
+        if (!nvn_buffer_index_remember(&buffer_index_map, b->pool, r->pool_generation, addr, native_epoch, base,
                                        b->size)) {
             LOG_LIMIT(BUFFER_INDEX_LOG_LIMIT,
                       "nvn-native: buffer index buffer=%llx pool=%llx base=%llx size=%llx: cannot keep the index\n",
@@ -1481,11 +1481,12 @@ static void h_buffer_initialize(CPU* c, u64 entry) {
     BufferBuilderRec b = *buffer_builder(c->x[1]);
     u64 addr = c->x[0];
     BufferRec* r = rec_get(addr, NVN_OBJ_BUFFER, sizeof *r);
+    nvn_objtab_native_reinit(&objs, addr, NVN_OBJ_BUFFER);
     nvn_buffer_index_remove(&buffer_index_map, r->pool, r->pool_generation, addr);
     memset(r, 0, sizeof *r);
     objs_epoch_bump();
     NvnObj* o = nvn_objtab_find(&objs, addr);
-    int ok = o ? buffer_initialize(addr, o->generation, r, &b) : 0;
+    int ok = o ? buffer_initialize(addr, o->native_epoch, r, &b) : 0;
     if (!ok) nvn_objtab_remove(&objs, addr); /* later calls must not find a half-made buffer */
     c->x[0] = ok;
     pm_unlock(&objs_lock);
@@ -1500,6 +1501,7 @@ static void h_buffer_finalize(CPU* c, u64 entry) {
         const BufferRec* b = o->data;
         if (nvn_buffer_index_remove(&buffer_index_map, b->pool, b->pool_generation, c->x[0]))
             objs_epoch_bump();
+        nvn_objtab_native_finalize(&objs, c->x[0], NVN_OBJ_BUFFER);
     }
     pm_unlock(&objs_lock);
 }
@@ -2542,16 +2544,19 @@ static uint32_t copy_format_word_cb(void* ctx, uint32_t format) {
 static NvnTextureIndexMap texture_index_map;
 
 /* Caller holds objs_lock. */
-static int texture_index_remember(u64 pool, uint32_t pool_generation, uint32_t mode, uint32_t index, u64 texture) {
-    return nvn_texture_index_remember(&texture_index_map, pool, pool_generation, mode, index, texture);
+static int texture_index_remember(u64 pool, uint32_t pool_generation, uint32_t mode, uint32_t index, u64 texture,
+                                  uint32_t texture_generation) {
+    return nvn_texture_index_remember(&texture_index_map, pool, pool_generation, mode, index, texture,
+                                      texture_generation);
 }
 static int texture_index_live(void* ctx, u64 pool, uint32_t pool_generation) {
-    return nvn_objtab_valid(ctx, pool, pool_generation);
+    return nvn_objtab_native_valid(ctx, pool, NVN_OBJ_TEXTURE_POOL, pool_generation);
 }
 /* The texture object registered for index in one pool, or the only live registration when pool is 0. 1 with *texture. */
-static int texture_index_find(u64 pool, uint32_t pool_generation, uint32_t mode, uint32_t index, u64* texture) {
+static int texture_index_find(u64 pool, uint32_t pool_generation, uint32_t mode, uint32_t index, u64* texture,
+                              uint32_t* texture_generation) {
     return nvn_texture_index_find(&texture_index_map, pool, pool_generation, mode, index, texture_index_live, &objs,
-                                  texture);
+                                  texture, texture_generation);
 }
 typedef struct {
     uint64_t at;
@@ -2567,9 +2572,12 @@ static void descriptor_word_write(void* ctx, uint32_t index, uint32_t word) {
 static int texture_index_remember_cb(void* ctx) {
     const TextureIndexRememberCtx* remember = ctx;
     const NvnObj* pool = nvn_objtab_find(&objs, remember->pool);
-    if (!pool) return 0;
-    return texture_index_remember(remember->pool, pool->generation, remember->mode, remember->index,
-                                  remember->texture);
+    const NvnObj* texture = nvn_objtab_find(&objs, remember->texture);
+    if (!pool || !texture) return 0;
+    if (pool->kind != (uint32_t)NVN_OBJ_TEXTURE_POOL || texture->kind != (uint32_t)NVN_OBJ_TEXTURE) return 0;
+    if (pool->native_finalized || texture->native_finalized) return 0;
+    return texture_index_remember(remember->pool, pool->native_epoch, remember->mode, remember->index,
+                                  remember->texture, texture->native_epoch);
 }
 static void texture_pool_register(CPU* c, NvnTextureDescriptorMode mode) {
     uint64_t at;
@@ -3511,12 +3519,13 @@ static int command_resolve_texture(const CommandBufferRec* cb, u64 handle, u64* 
     if (!texture || !generation) return 0;
     const uint32_t index = (uint32_t)handle & COMMAND_TEXTURE_INDEX_MASK;
     u64 found = 0;
+    uint32_t texture_generation = 0;
     int ok = 0;
     if (cb && cb->texture_pool && nvn_objtab_valid(&objs, cb->texture_pool, cb->texture_pool_generation))
         ok = texture_index_find(cb->texture_pool, cb->texture_pool_generation, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE,
-                                index, &found);
+                                index, &found, &texture_generation);
     else
-        ok = texture_index_find(0, 0, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE, index, &found);
+        ok = texture_index_find(0, 0, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE, index, &found, &texture_generation);
     if (!ok || !command_object(found, NVN_OBJ_TEXTURE, generation)) return 0;
     *texture = found;
     return 1;

@@ -43,6 +43,9 @@ int own_begin(u64 addr, u64 size, void* res, u64 res_off);
 /* the owned parts of [addr, addr + size), in address order and clipped to it, into out: how many there are (more
    than max when they didn't all fit). With the producer's lock held, as the resources live while it is */
 u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max);
+/* Whether any host page in the range contains owned bytes, including bytes outside the range.
+   Hold the producer's lock across this check and any direct access. */
+int own_pages_trapped(u64 addr, u64 size);
 /* the CPU's bytes of [addr, addr + size) copied to dst without touching a trapped page (read through the pool's
    mirror), and its owned parts (clipped, in address order) in out, whose bytes in dst are stale: the caller copies
    them from their resources over dst there. How many owned parts there are; more than max when they didn't fit, and

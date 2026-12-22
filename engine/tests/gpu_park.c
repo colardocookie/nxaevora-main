@@ -57,6 +57,7 @@ void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void
         if (gmmu_translate((p << 12) + 0x800) && a < b) fn(ctx, (p << 12) + (a - c), b - a);
     }
 }
+#include "support/other_aliases.h"
 void mem_query(u64 addr, MemBlock* out) {
     memset(out, 0, sizeof *out);
     out->size = sizeof guest;
@@ -335,9 +336,12 @@ int main(void) {
 
     /* the record of GPU-side writes (maxwell3d.c): a write through one GPU address dirties every GPU page showing the
        same guest memory, 0x3000 and 0xA000 here, and nothing else */
-    {
+    for (int mode = 0; mode <= 1; mode++) {
+        g_perf_alias_skip = mode;
+        other_calls = other_batches = 0;
         u64 g = gpu_mem_generation();
         gpu_mem_written(0x3010, 4);
+        expect(other_calls == (unsigned)mode, "only mode one uses the external alias walk");
         expect(gpu_mem_dirty_since(g, 0xA000, 0x1000) && gpu_mem_dirty_since(g, 0x3000, 0x20),
                "a write dirties its page and another GPU address of it");
         expect(!gpu_mem_dirty_since(g, 0xB000, 0x1000) && !gpu_mem_dirty_since(g, 0x4000, 0x1000),
@@ -351,7 +355,12 @@ int main(void) {
         expect(gpu_mem_dirty_since(g, 0xA000, 0x1000) && gpu_mem_dirty_since(g, 0x4000, 4) &&
                    !gpu_mem_dirty_since(g, 0xB000, 0x1000),
                "a write of guest memory dirties the GPU pages showing it");
+        expect(other_calls == 2u * mode, "CPU writes still enumerate every mapping");
+
+        gpu_mem_written(1ull << 40, 4);
+        expect(other_calls == 2u * mode, "out-of-range writes fall back to guest runs");
     }
+    g_perf_alias_skip = 0;
     /* SNX_ARCEUS_PERF_TIMES (PERF-23): the same writes kept to the byte, as stamped and at 2 as written, through the
        other GPU address too. A result's changed run is in the second record alone and dirties nothing */
     {

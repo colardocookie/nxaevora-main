@@ -13,7 +13,8 @@ defer = render[render.index("int g_perf_defer_clear;"):render.index("/* v: bit 0
 surface = (src / "nx/gpu/vk/surface.c").read_text()
 flush = surface[surface.index("    if (s->pending_clear)"):surface.index("    /* SNX_ARCEUS_UPSCALER=spatial: every use")]
 loads = render[render.index("    VkRenderingAttachmentInfo sa = za;"):render.index("        if (zt_ro)\n            vk_surf_use")]
-colors = render[render.index("        clear_load(rt[i]"):render.index("        /* a target left in the feedback-loop")]
+colors = render[render.index("        const u32 before = nic;"):render.index("        /* a target left in the feedback-loop")]
+feedback = render[render.index("    g_rp.fb_read = 0;"):render.index("    if (zloop &&")]
 emit = render[render.index("    for (u32 k = 0; k < nic;"):render.index("    memcpy(g_rp.rt, rt,")]
 code = r'''
 #include "nx/gpu/vk/defer_clear.h"
@@ -40,7 +41,7 @@ typedef struct {
     VkRect2D pending_clear_rect;
 } Surf;
 typedef struct { u32 r3d[0x500]; int render_pred; } GpuChannel;
-static struct { u32 n, open; Surf *rt[8], *zt; } g_rp;
+static struct { u32 n, open, fb_read, fb_written; Surf *rt[8], *zt; } g_rp;
 static int diag, ends, reasons, logs, g_perf_times;
 extern int g_perf_defer_clear;
 enum { VK_IMAGE_LAYOUT_UNDEFINED, PE_TARGET };
@@ -97,7 +98,7 @@ static void rec_CmdEndRendering(int cb) {
     assert(cb && fallback == 2 && !g_rp.open);
     fallback = 0;
 }
-#define vk_rt_attachment(s, srgb) ((s)->att)
+#define vk_rt_attachment(s, srgb) 0 /* Simulate unavailable linear view. */
 #define vk_surf_use(cb, target, ...) assert(!(target)->pending_clear)
 #define rec_CmdClearColorImage(cb, img, layout, value, count, r) (flushed = (r)->aspect)
 #define rec_CmdClearDepthStencilImage(cb, img, layout, value, count, r) (flushed = (r)->aspect)
@@ -111,15 +112,17 @@ static void emit(InPassClear* ic, u32 nic) {
     int cb = 1;
 ''' + emit + r'''
 }
-static void color_begin(Surf* s, VkExtent2D ext, u32 fb, int load) {
+static u32 color_begin(Surf* s, VkExtent2D ext, u32 fb, int load) {
     Surf* rt[3] = {NULL, NULL, s};
-    u32 i = 2, nic = 0;
+    u32 i = 2, nic = 0, color_clears = 0, loops = 5; /* slots 0 and 2 retain feedback layouts */
     VkRenderingAttachmentInfo ca[3] = {0};
     InPassClear ic[9];
 ''' + colors + r'''
     assert(ca[i].loadOp == load);
     use(s);
     emit(ic, nic);
+''' + feedback + r'''
+    return g_rp.fb_written;
 }
 static u32 fb;
 static void begin(Surf* zt, VkExtent2D ext, int zt_ro, int depth, int stencil) {
@@ -298,7 +301,8 @@ int main(void) {
     assert(g_rp.open && ends == before && c.pending_clear == VK_PC_COLOR && c.writes == 1);
     ext = (VkExtent2D){64,33};
     g_rp.open = 0;
-    color_begin(&c, ext, 0, 1);
+    assert(color_begin(&c, ext, 4, 1) == 4);
+    assert(color_begin(&c, ext, 0, 0) == 0);
     assert(!commands && !flushed && !c.pending_clear);
     r[0x381] = 60 << 16;
     assert(!COLOR() && !Z(1,0));
@@ -316,12 +320,18 @@ int main(void) {
     assert(!COLOR() && g_rp.open && ends == before && vk_dc_rect_eq(dc_rect(c.pending_clear_rect), sub));
     r[0x381] = 62 << 16;
     assert(COLOR() && !g_rp.open && ends == before + 1);
-    color_begin(&c, ext, 0, 0);
+    assert(color_begin(&c, ext, 0, 0) == 4);
     assert(commands == 1 && !flushed && !c.pending_clear && last.colorAttachment == 2);
     assert(last.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT && area.rect.extent.width == 62);
     assert(!memcmp(last.clearValue.color, &r[0x360], 16));
     r[0x381] = 60 << 16;
-    assert(COLOR()); color_begin(&c, ext, 4, 0);
+    c.att = 0;
+    assert(!COLOR() && !c.pending_clear);
+    c.att = 1;
+    c.f.vk = 1;
+    memcpy(&r[0x360], cc, sizeof cc);
+    assert(COLOR() && color_begin(&c, ext, 4, 0) == 0);
+    c.f.vk = 0;
     assert(commands == 2 && !fallback && !flushed && !last.colorAttachment && vk_dc_rect_eq(dc_rect(area.rect), sub));
     assert(COLOR()); color_begin(&c, (VkExtent2D){59,33}, 0, 0);
     assert(commands == 3 && !flushed && !last.colorAttachment && g_dc_stats.inpass == 1);

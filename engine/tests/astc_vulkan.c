@@ -13,6 +13,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/vk.h"
 #include "support/astc.h"
 #include "nx/gpu/texture/blocklinear.h"
@@ -26,6 +27,7 @@
 VkState g_vk;
 VkSemaphore g_vk_csem;
 u64 g_vk_cs_wait_value;
+int g_perf_guest_read_gpu;
 static unsigned errors;
 
 /* Only the window/game and guest pipeline services are stubbed. cmd.c and
@@ -51,6 +53,7 @@ int vk_ok_(VkResult r, const char* what, const char* file, int line) {
 void vk_render_end(void) {}
 /* The standalone upload test has no guest buffer cache to flush or retire. */
 void vk_buf_frame_done(u64 frame) { (void)frame; }
+void vk_release_unhold_submitted(u64 submitted) { (void)submitted; }
 void vk_gfx_image_frame_done(u64 sub) { (void)sub; }
 void vk_buf_host_barrier(VkCommandBuffer cb, u64 frame) {
     (void)cb;
@@ -60,7 +63,22 @@ VkPipelineCache vk_pipeline_cache(void) { return VK_NULL_HANDLE; }
 /* no occlusion queries, and no guest memory for cmd.c's sampled hashes */
 void vk_query_flush(VkCommandBuffer cb) { (void)cb; }
 /* cmd.c's sampled hash reads guest memory this way: there is none here */
+u64 g_vk_out_write_gen;
+int vk_buf_pending(u64 gva, u64 len) { return (void)gva, (void)len, 0; }
+int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
+    (void)gva;
+    (void)len;
+    (void)hash;
+    return 0;
+}
+static unsigned sample_calls, slice_calls;
+int vk_guest_peek_sample(u64 gva, u64 len, u8 tmp[VK_SAMPLE_TMP_SIZE], u32* out_n) {
+    (void)gva, (void)len, (void)tmp, (void)out_n;
+    sample_calls++;
+    return 0;
+}
 void vk_guest_peek(u64 gva, void* dst, u64 size) {
+    slice_calls++;
     (void)gva;
     memset(dst, 0, size);
 }
@@ -719,6 +737,12 @@ static void bc_native_case(void) {
 
 int main(int argc, char** argv) {
     int large = 0;
+    u64 reference = vk_sample_hash(0, 4096);
+    if (sample_calls || slice_calls != 64) fatal("unexpected default sample path\n");
+    g_perf_sample_peek = 1;
+    if (vk_sample_hash(0, 4096) != reference || sample_calls != 1 || slice_calls != 128)
+        fatal("sample fallback changed the hash or slice count\n");
+    g_perf_sample_peek = 0;
     /* --vk_max_allocation_mb=N as the runtime takes it (ctest's astc_vulkan_pieces: 4), and --large */
     for (int i = 1; i < argc; i++)
         if (!strncmp(argv[i], "--vk_max_allocation_mb=", 23)) g_settings.vulkan_allocation_cap = atoi(argv[i] + 23);

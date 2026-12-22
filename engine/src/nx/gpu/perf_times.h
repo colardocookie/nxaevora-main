@@ -853,6 +853,12 @@ static inline int perf_level(const char* v, int lo, int top) {
     if (!v) return top;
     return v[0] >= '0' + lo && v[0] <= '0' + top && !v[1] ? v[0] - '0' : 0;
 }
+extern int g_perf_uma_own;
+extern int g_perf_blit_async;
+extern int g_perf_guest_read_gpu;
+extern int g_perf_copyable_fast;
+extern int g_perf_rt_sample_hash;
+extern int g_perf_release_mask;
 /* A method barrier can be redundant when the command buffer has not changed or a resource tracks the hazard. */
 extern int g_perf_barrier_coalesce;
 extern int g_perf_blit2d_copy;

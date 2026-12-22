@@ -498,6 +498,7 @@ void vk_postfx_present_record(VkCommandBuffer cb, VkDescriptorSet set, u32 sw, u
         vkCmdSetViewport(cb, 0, 1, &vp);
         vkCmdSetScissor(cb, 0, 1, &scissor);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_scale_layout, 0, 1, &set, 0, NULL);
+        snx_le32_array(&pc, sizeof pc / sizeof(u32));
         vkCmdPushConstants(cb, g_scale_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         vkCmdDraw(cb, 3, 1, 0, 0);
     } else {

@@ -19,6 +19,7 @@
 #include "nx/gpu/vk/blit2d_copy.h"
 #include "nx/gpu/vk/post_spv.h"
 #include "nx/gpu/vk/defer_clear.h"
+#include "nx/gpu/vk/rt_sample_hash.h"
 #include "nx/gpu/vk/zt_parts.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/pending_pages.h"
@@ -960,6 +961,37 @@ static u32 rt_pending_over(u64 gva, u64 size, Surf** local, u32 nlocal, Surf*** 
     *out = list;
     return n;
 }
+
+/* The last overlay wins only if no earlier target needs a writeback outside this range. */
+int vk_rt_blit_src(const GpuDmaSide* src, u64 span, VkBuffer scr, u64 at, u32 pitch) {
+    Surf *local[16], **list;
+    if (!src->addr || !span || !pend_hit_va(&g_rt_pages, src->addr, span)) return 0;
+    u32 count = rt_pending_over(src->addr, span, local, 16, &list);
+    Surf* s = count ? list[count - 1] : NULL;
+    int result = count ? -1 : 0;
+    /* Target order alone cannot establish freshness against compute or deferred buffer writes.
+       Use the normal guest read and overlay path when their backing pages overlap. */
+    if (count && (vk_compute_pages_hit(src->addr, span) || vk_buf_pending_pages_hit(src->addr, span))) goto done;
+    for (u32 i = 0; i < count; i++) {
+        Surf* t = list[i];
+        if (t->gva < src->addr || rt_bytes(t) > span || t->gva - src->addr > span - rt_bytes(t)) goto done;
+    }
+    if (s && s->gva == src->addr && rt_bytes(s) == span && flush_bytes(s) && s->layers == 1 && !surf_volume(s) &&
+        s->f.bpp && (u64)s->w * s->f.bpp == src->wb && s->h == src->h && s->bl == src->bl &&
+        pitch >= src->wb && !(pitch % s->f.bpp) &&
+        (src->bl ? s->bh == src->bh && s->bd == src->bd && !src->z
+                 : src->pitch == src->wb && (u64)pitch * s->h <= span)) {
+        vk_render_end();
+        VkCommandBuffer cb = vk_cmd();
+        vk_all_barrier(cb);
+        flush_copy(cb, s, scr, at, pitch);
+        vk_all_barrier(cb);
+        result = 1;
+    }
+done:
+    if (list != local) free(list);
+    return result;
+}
 static void surf_flush(Surf* s, const u8* original);
 /* the targets over s's bytes whose images are older than s's and not written back yet go to guest memory first,
    oldest first, so s's bytes land over theirs as the console's GPU wrote them; newer ones stay pending, on top */
@@ -1407,11 +1439,10 @@ static int drawn_lower(u64 a) {
 static PendPages g_drawn_pages;
 /* Read backing memory directly: asking gmem_read to land pending output here could submit a draw mid-setup. A run of
    pages contiguous in host memory is hashed at once, eight bytes at a time (vk_hash) */
-static u64 rt_mem_hash(const Surf* s) {
-    u64 h = 1469598103934665603ull;
-    u64 size = rt_bytes(s);
+int g_perf_rt_sample_hash;
+static u64 rt_hash_range(u64 h, u64 gva, u64 size) {
     for (u64 o = 0; o < size;) {
-        u64 a = s->gva + o, cpu = gmmu_translate(a), n = 0x1000 - (a & 0xFFF);
+        u64 a = gva + o, cpu = gmmu_translate(a), n = 0x1000 - (a & 0xFFF);
         if (n > size - o) n = size - o;
         while (cpu && o + n < size && gmmu_translate(a + n) == cpu + n) /* the next page follows in host memory */
             n += size - o - n < 0x1000 ? size - o - n : 0x1000;
@@ -1427,6 +1458,21 @@ static u64 rt_mem_hash(const Surf* s) {
         o += n;
     }
     return h;
+}
+/* Sample both ends and 62 interior locations. A write between samples can
+   go unnoticed, so keep this restricted to the explicit opt-in. */
+static u64 rt_sample_hash(const Surf* s, u64 size) {
+    u64 h = 1469598103934665603ull;
+    for (u64 i = 0; i < 64; i++) {
+        u64 offset = (size - 32) * i / 63;
+        h = rt_hash_range(h, s->gva + offset, 32);
+    }
+    return h;
+}
+static u64 rt_mem_hash(const Surf* s) {
+    u64 size = rt_bytes(s);
+    if (vk_rt_sample_hash_use(g_perf_rt_sample_hash, size)) return rt_sample_hash(s, size);
+    return rt_hash_range(1469598103934665603ull, s->gva, size);
 }
 /* Pitch-linear color targets drawn since the last release. A target's pixels reach guest memory only when something
    asks for them, and the CPU can't ask. Reading back on the CPU what the GPU drew is what pitch-linear targets are
@@ -1490,7 +1536,7 @@ void vk_rt_drawn(Surf* s) {
        Keep that first baseline until the next present instead of scanning the whole target on every draw. */
     if (!s->draw_wseen || s->drawn_at != g_vk_present) {
         u64 size = rt_bytes(s);
-        /* without write tracking, a hash of the whole target: only for one a texture takes pixels from (feeds_tex),
+        /* without write tracking, a hash of the target: only for one a texture takes pixels from (feeds_tex),
            where it is the one answer vk_rt_drawn_fresh has. Hashing every target on its first draw of each present
            took most of the GPU thread (FreeBSD, Linux before 6.7) */
         /* Dirty metadata needs the mapping's address, without acquiring pixels
@@ -1825,7 +1871,7 @@ static int depth_blit_init(void) {
     return 1;
 }
 
-static VkPipeline depth_blit_pipeline(VkFormat format, int stencil) {
+static VkPipeline depth_blit_pipeline(VkFormat format) {
     u32 i = 0;
     while (i < 4 && g_dblt_pipes[i].tried) {
         if (g_dblt_pipes[i].fmt == format) return g_dblt_pipes[i].pipe;
@@ -1863,8 +1909,7 @@ static VkPipeline depth_blit_pipeline(VkFormat format, int stencil) {
     VkPipelineDynamicStateCreateInfo ds = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn};
     VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-                                        .depthAttachmentFormat = format,
-                                        .stencilAttachmentFormat = stencil ? format : VK_FORMAT_UNDEFINED};
+                                        .depthAttachmentFormat = format};
     VkGraphicsPipelineCreateInfo gci = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
                                         .pNext = &ri,
                                         .stageCount = 2,
@@ -1904,7 +1949,7 @@ static VkDescriptorSet depth_blit_set(VkImageView view) {
 }
 
 /* Devices without depth blits can still sample depth and write it through a fragment shader.
-   Stencil export is optional, so initialize stencil on a full overwrite and preserve it otherwise. */
+   Only depth-only formats qualify because this shader cannot export source stencil. */
 static int depth_blit_draw(Surf* st, Surf* dt, VkRect2D src, VkRect2D dst, int full) {
     if (!dt->att || !vk_blit2d_depth_extents_ok(src.extent.width, src.extent.height, dst.extent.width,
                                                 dst.extent.height))
@@ -1912,7 +1957,7 @@ static int depth_blit_draw(Surf* st, Surf* dt, VkRect2D src, VkRect2D dst, int f
     const VkComponentMapping identity = {0};
     VkImageView view = vk_tex_view(st, VK_IMAGE_VIEW_TYPE_2D, 0, &identity, 0);
     if (!view) return 0;
-    VkPipeline pipe = depth_blit_pipeline(dt->f.vk, dt->f.stencil);
+    VkPipeline pipe = depth_blit_pipeline(dt->f.vk);
     if (!pipe) return 0;
     VkDescriptorSet set = depth_blit_set(view);
     if (!set) return 0;
@@ -1933,14 +1978,10 @@ static int depth_blit_draw(Surf* st, Surf* dt, VkRect2D src, VkRect2D dst, int f
                                     .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                                     .loadOp = full ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-    VkRenderingAttachmentInfo sa = da;
-    sa.loadOp = full ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-    sa.clearValue.depthStencil = (VkClearDepthStencilValue){1.0f, 0};
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
                           .renderArea = {{0, 0}, {dt->sw, dt->sh}},
                           .layerCount = 1,
-                          .pDepthAttachment = &da,
-                          .pStencilAttachment = dt->f.stencil ? &sa : NULL};
+                          .pDepthAttachment = &da};
     const u32 x = (u32)src.offset.x, y = (u32)src.offset.y;
     DepthBlitPC pc = {{x, y, src.extent.width, src.extent.height},
                       {(u32)dst.offset.x, (u32)dst.offset.y, dst.extent.width, dst.extent.height},
@@ -1998,7 +2039,8 @@ static int blit_depth(Surf* st, const Surf2D* s, const Surf2D* d, int dx, int dy
     const int full = dx == 0 && dy == 0 && X1 == (i32)dt->sw && Y1 == (i32)dt->sh;
     const int single = !st->member && !dt->member && st->layers == 1 && dt->layers == 1;
     const int use_shader = vk_blit2d_use_depth_shader(g_perf_blit2d_copy, unscaled, has_blit, sampled, ds_att,
-                                                     single, full, vk_surf_defined(dt));
+                                                     single, full, vk_surf_defined(dt),
+                                                     st->f.stencil || dt->f.stencil);
     if (!use_copy && !has_blit && !use_shader) return 0;
     vk_rt_note_read(st);
     if (!vk_surf_defined(st)) return 0;

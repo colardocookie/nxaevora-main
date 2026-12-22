@@ -22,6 +22,18 @@
 #include "nx/gpu/vk/frame_ring.h"
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/src_fast.h"
+#include "nx/gpu/vk/uma_own.h"
+#include "nx/gpu/vk/blit_async.h"
+#include "nx/gpu/vk/guest_read_gpu.h"
+#include "nx/gpu/vk/copyable_fast.h"
+#include "nx/gpu/vk/rt_sample_hash.h"
+#include "nx/gpu/vk/release_page_mask.h"
+#include "nx/gpu/maxwell/write_subpage.h"
+#include "nx/gpu/vk/pend_bitmap.h"
+#include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/maxwell/alias_skip.h"
+#include "nx/gpu/vk/sample_peek.h"
+#include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/maxwell/const_fast.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
@@ -969,6 +981,36 @@ int snx_main(int argc, char** argv) {
         int src_fast_bad;
         g_perf_src_fast = vk_src_fast_parse(getenv("SNX_ARCEUS_PERF_SRC_FAST"), &src_fast_bad);
         if (src_fast_bad) WARN("SNX_ARCEUS_PERF_SRC_FAST expects 0 or 1, using 0\n");
+        int uma_own_bad;
+        g_perf_uma_own = vk_uma_own_parse(getenv("SNX_ARCEUS_PERF_UMA_OWN"), &uma_own_bad);
+        if (uma_own_bad) WARN("SNX_ARCEUS_PERF_UMA_OWN expects 0 through 2, keeping off\n");
+        int blit_bad;
+        g_perf_blit_async = vk_blit_async_parse(getenv("SNX_ARCEUS_PERF_BLIT_ASYNC"), &blit_bad);
+        if (blit_bad) WARN("SNX_ARCEUS_PERF_BLIT_ASYNC expects 0 or 1, keeping off\n");
+        int guest_read_bad;
+        g_perf_guest_read_gpu = vk_guest_read_gpu_parse(getenv("SNX_ARCEUS_PERF_GUEST_READ_GPU"), &guest_read_bad);
+        if (guest_read_bad) WARN("SNX_ARCEUS_PERF_GUEST_READ_GPU expects 0 through 3, keeping off\n");
+        int copyable_bad;
+        g_perf_copyable_fast = vk_copyable_fast_parse(getenv("SNX_ARCEUS_PERF_COPYABLE_FAST"), &copyable_bad);
+        if (copyable_bad) WARN("SNX_ARCEUS_PERF_COPYABLE_FAST expects 0 through 7, keeping off\n");
+        int rt_sample_bad;
+        g_perf_rt_sample_hash = vk_rt_sample_hash_parse(getenv("SNX_ARCEUS_PERF_RT_SAMPLE_HASH"), &rt_sample_bad);
+        if (rt_sample_bad) WARN("SNX_ARCEUS_PERF_RT_SAMPLE_HASH expects 0 or 1, keeping off\n");
+        int release_mask_bad;
+        g_perf_release_mask = vk_release_mask_parse(getenv("SNX_ARCEUS_PERF_RELEASE_MASK"), &release_mask_bad);
+        if (release_mask_bad) WARN("SNX_ARCEUS_PERF_RELEASE_MASK expects 0 or 1, keeping off\n");
+        int subpage_bad;
+        gpu_set_write_subpage(write_subpage_parse(getenv("SNX_ARCEUS_PERF_WRITE_SUBPAGE"), &subpage_bad));
+        if (subpage_bad) WARN("SNX_ARCEUS_PERF_WRITE_SUBPAGE expects 0 through 2, keeping off\n");
+        int pend_bitmap_bad;
+        g_perf_pend_bitmap = vk_pend_bitmap_parse(getenv("SNX_ARCEUS_PERF_PEND_BITMAP"), &pend_bitmap_bad);
+        if (pend_bitmap_bad) WARN("SNX_ARCEUS_PERF_PEND_BITMAP expects 0 or 1, keeping off\n");
+        int alias_skip_bad;
+        g_perf_alias_skip = gpu_alias_skip_parse(getenv("SNX_ARCEUS_PERF_ALIAS_SKIP"), &alias_skip_bad);
+        if (alias_skip_bad) WARN("SNX_ARCEUS_PERF_ALIAS_SKIP expects 0 or 1, keeping off\n");
+        int sample_peek_bad;
+        g_perf_sample_peek = vk_sample_peek_parse(getenv("SNX_ARCEUS_PERF_SAMPLE_PEEK"), &sample_peek_bad);
+        if (sample_peek_bad) WARN("SNX_ARCEUS_PERF_SAMPLE_PEEK expects 0 or 1, keeping off\n");
         int barrier_bad;
         g_perf_barrier_coalesce = vk_barrier_coalesce_parse(getenv("SNX_ARCEUS_PERF_BARRIER_COALESCE"), &barrier_bad);
         if (barrier_bad) WARN("SNX_ARCEUS_PERF_BARRIER_COALESCE expects 0 through 15, keeping all barriers\n");

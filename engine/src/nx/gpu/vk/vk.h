@@ -35,6 +35,7 @@
 #include "common/utilities/endian.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/sample_peek.h"
 #include "nx/gpu/vk/dyn_ubo.h"
 #include "nx/gpu/vk/frame_ring.h"
 #include "nx/gpu/vk/aa_label.h"
@@ -286,9 +287,11 @@ u32 vk_pool_sizes(VkDescriptorPoolSize* sz, u32 sets);
 extern u32 g_vk_buffer_image_slots; /* storage texel buffer bindings in the compute set, from SNX_VKB_IMGBUF */
 /* the staging alignment that suits every use: uniform, storage, vertex and index buffers */
 u64 vk_stage_align(void);
+int vk_is_uma(void);
 u64 vk_hash(const void* p, u64 size);
 u64 vk_hash_copy(void* dst, const void* src, u64 size); /* vk_hash(src, size), with src copied into dst on the way */
 /* a hash of guest memory: all of it when small, else its ends and 62 samples between them */
+extern int g_perf_sample_peek;
 u64 vk_sample_hash(u64 gva, u64 len);
 /* guest submits processed so far, and frames presented: what the caches check memory against */
 extern u32 g_vk_epoch, g_vk_present;
@@ -531,6 +534,7 @@ typedef struct Surf {
     int upload_valid; /* textures: every subresource was uploaded (a failed upload is retried) */
     u32 checked, next_check, stable, tfull;
     u32 wseen;    /* write-tracking clock when it last matched memory */
+    u64 out_write_gen; /* pending graphics writes checked by the texture cache */
     u32 ww_epoch; /* the write epoch (vk_ww_epoch) of its last check for CPU writes */
     /* copies of regions of this render target for texture headers or feedback draws, one per size, linked through next
        (gpu/vk/texture.c rt_crop) */
@@ -597,6 +601,7 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
 VkImageView vk_rt_attachment(Surf* s, int srgb_write);
 void vk_rt_flush(u64 gva);
 void vk_gfx_image_mem_need(u64 gva, u64 size);
+int vk_gfx_image_has_unmapped(void); /* under vk_lock */
 int vk_gfx_image_pending(u64 gva, u64 size);
 void vk_gfx_image_land(void);
 /* at a release: the storage images' write-backs recorded, to land once their submit is done (vk_lock) */
@@ -628,6 +633,8 @@ u32 vk_surf_gen(void);       /* a write generation no image has held yet */
    them out, the oldest image first so the newest is on top; a target reaching past the range is written back to guest
    memory instead (g_vk_rt_readbacks counts those). How many were recorded: the caller orders their writes (a barrier)
    before what reads buf */
+/* 1 copied to scratch, 0 no pending target, -1 requires the staged overlay. */
+int vk_rt_blit_src(const GpuDmaSide* src, u64 span, VkBuffer scr, u64 at, u32 pitch);
 int vk_rt_overlay(u64 gva, u64 size, VkBuffer buf, u64 at);
 extern u64 g_vk_rt_readbacks;
 u64 vk_surf_flush_size(const Surf* s);
@@ -729,6 +736,9 @@ void vk_cpu_read(u64 cpu, u64 size, u8* host, VkBuffer buf, u64 at);
    holds come back as a pattern of their owner (which a new owner changes, and the CPU's own bytes replace once it
    touches them): nothing lands */
 void vk_guest_peek(u64 gva, void* dst, u64 size);
+/* Single-pass contiguous sample copy for vk_sample_hash(). Returns 1 with *out_n bytes in tmp on the fast path,
+   or 0 to fall back to per-slice vk_guest_peek(). */
+int vk_guest_peek_sample(u64 gva, u64 len, u8 tmp[VK_SAMPLE_TMP_SIZE], u32* out_n);
 /* everything recorded so far done before what follows reads or writes what it did (the engines' steps) */
 void vk_all_barrier(VkCommandBuffer cb);
 /* rows rows of row_bytes from src (rows src_pitch apart) over dst's rows (dst_pitch apart), a region a row */
@@ -863,6 +873,8 @@ int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off); /* no delayed 
 /* a copy of len bytes made now (data that changes within a frame), or of zeros when gva is 0 */
 int vk_buf_copy(u64 gva, u64 len, VkBuffer* buf, u64* off);
 int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off);
+int vk_buf_copy_writable_skip(u64 gva, u32 len, u32 skip_bytes, VkBuffer* buf, u64* off);
+int vk_buf_copy_writable_overwrite(u64 gva, u32 len, VkBuffer* buf, u64* off);
 /* SNX_ARCEUS_XFB_HOLD: a whole capture: its copy passes over held results of the same range and an older frame_id */
 int vk_buf_copy_capture(u64 gva, u32 len, VkBuffer* buf, u64* off);
 void vk_buf_readwatch_bracket(u64 gva, u64 len, int end); /* the read probe's runtime bracket over a GPU range */
@@ -882,13 +894,19 @@ typedef struct {
 } VkDrawStorage;
 int vk_buf_draw_has_alias(const VkDrawStorage* draw);
 int vk_buf_draw_prepare(VkDrawStorage* draw);
+/* Commit after recording the draw, dispatch or copy. Abort abandoned bindings, including in-place writes. */
 void vk_buf_writable_abort(void);
 void vk_buf_writable_commit(void);
 void vk_buf_mem_need(u64 gva, u64 len);
+/* With vk_lock held. Prep returns 0 for RAM, 1 for a direct copy and 2 for a GPU overlay. */
+int vk_buf_guest_read_prep(u64 gva, u64 len, VkBuffer* src, u64* off);
+int vk_buf_guest_overlay(u64 gva, u64 len, VkBuffer dst, u64 off);
+int vk_buf_pending_hash(u64 gva, u64 len, u64* hash);
 /* own buffers last used before the present `before`, the least recently used first, dropped until `want` bytes went
    (their ranges are copied again when next read). Returns the bytes */
 u64 vk_buf_reclaim(u32 before, u64 want);
 void vk_buf_stats(u32* count, u64* bytes);
+extern u64 g_vk_out_write_gen; /* commits and in-place writes under vk_lock */
 int vk_buf_pending(u64 gva, u64 len); /* a pending graphics result overlaps the range */
 int vk_buf_owned(u64 gva, u64 len);   /* GPU-owned bytes are on the range's pages: guest memory is stale there */
 u64 vk_buf_adds(void);                /* graphics results committed so far: as vk_compute_adds */
@@ -935,7 +953,9 @@ void vk_depth_fb_line(u32 frames);
 void vk_defer_clear_line(u32 frames);
 void vk_defer_clear_flush(void);
 void vk_render_flush_subrect(VkCommandBuffer cb, Surf* s, u8 kind, VkClearValue value, VkRect2D rect);
+void vk_release_mask_line(u32 frames);
 void vk_release_submit(void); /* the GPFIFO submission ended or waits: a release gated on the recording submits */
+void vk_release_unhold_submitted(u64 submitted); /* let GPU-gated releases up to submitted drain asynchronously */
 void vk_release_need(u64 gva, u64 len);
 int vk_release_read(u64 gva, void* dst, u64 len);
 extern u64 g_vk_release_forwards;           /* statistics: reads vk_release_read answered */

@@ -292,7 +292,9 @@ static void clear_inpass(Surf* s, VkExtent2D ext, u8 bits, u32 slot, InPassClear
 void vk_render_flush_subrect(VkCommandBuffer cb, Surf* s, u8 kind, VkClearValue value, VkRect2D rect) {
     const int color = kind & VK_PC_COLOR;
     const VkImageAspectFlags aspect = clear_aspects(s, kind);
-    VkImageView view = color ? vk_rt_attachment(s, 0) : s->att;
+    /* Deferred sRGB clears only admit RGB endpoints (0 or 1), identical in the native and linear
+       views. Use the native view checked at deferral so flushing never needs a new view. */
+    VkImageView view = s->att;
     if (!aspect || !view) return;
     VkImageLayout layout = color ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                                  : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -337,7 +339,7 @@ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u
     vk_render_end();
     const u64 perf_t0 = g_perf_times ? plat_ns() : 0;
     VkCommandBuffer cb = vk_cmd();
-    u32 loops = 0;
+    u32 loops = 0, color_clears = 0;
     InPassClear ic[9]; /* eight color slots and one combined depth/stencil clear */
     u32 nic = 0;
     VkRenderingAttachmentInfo ca[8];
@@ -353,8 +355,10 @@ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u
     /* Resolve every fallible view before consuming any pending clear. */
     for (u32 i = 0; i < n; i++) {
         if (!rt[i]) continue;
+        const u32 before = nic;
         clear_load(rt[i], ext, VK_PC_COLOR, &ca[i]);
         if (!((fb >> i) & 1)) clear_inpass(rt[i], ext, VK_PC_COLOR, i, ic, &nic);
+        if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || nic != before) color_clears |= 1u << i;
         /* a target left in the feedback-loop layout stays in it: draws keep sampling the same targets pass after pass,
            and moving it back would end the next such pass at its first feedback draw */
         int loop = g_vk.has_feedback &&
@@ -433,8 +437,9 @@ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u
     g_rp.zt_ro = zt_ro;
     g_rp.srgb_write = srgb_write;
     g_rp.fb = loops;
-    g_rp.fb_read = g_rp.fb_written = 0;
-    /* A clear at pass start writes depth before the first draw can sample it. */
+    /* Include clears on retained feedback layouts even if only a later draw samples them. */
+    g_rp.fb_read = 0;
+    g_rp.fb_written = loops & color_clears;
     if (zloop && (za.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
                   (nic && (ic[nic - 1].att.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)))))
         g_rp.fb_written |= VK_FB_DEPTH_BIT;
@@ -711,6 +716,7 @@ static int clear_target_ok(Surf* s, VkDcRect rect) {
     if (g_perf_defer_clear < 3 && !vk_dc_rect_is_full(rect, s->sw, s->sh)) return clear_reject(DC_REJ_EXTENT);
     if (s->group || s->member || s->volume) return clear_reject(DC_REJ_GROUP);
     if (!vk_dc_rect_fits(rect, s->sw, s->sh)) return clear_reject(DC_REJ_EXTENT);
+    if (!s->att && !vk_dc_rect_is_full(rect, s->sw, s->sh)) return clear_reject(DC_REJ_NULL);
     return 1;
 }
 
@@ -1971,11 +1977,27 @@ typedef struct {
     u64 sub, back_off, back_size, wgen;
     u8* back;
     VmaAllocation back_mem;
+    u8 unmapped;
 } GfxImageOut;
 static GfxImageOut* g_img_out;
 static size_t g_img_count, g_img_cap;
 static _Thread_local int g_img_landing;
 _Atomic int g_gfx_img_any;
+static PendPages g_img_pages = {.also = &g_pend_any};
+static u32 g_img_unmapped;
+
+/* Count each backing page once per image, using the same saved runs on removal. */
+static void image_pages_track(const u64* pages, size_t n, int delta) {
+    for (size_t i = 0; i < n;) {
+        const u64 lo = pages[i++];
+        u64 hi = lo;
+        while (i < n && pages[i] <= hi + 1) hi = pages[i++];
+        pend_add_pages(&g_img_pages, lo, hi, delta);
+    }
+}
+
+/* Under vk_lock. Missing translations still need a direct GPU address check. */
+int vk_gfx_image_has_unmapped(void) { return g_img_unmapped != 0; }
 
 static int image_page_cmp(const void* a, const void* b) {
     u64 x = *(const u64*)a, y = *(const u64*)b;
@@ -2010,8 +2032,10 @@ static void image_record(Surf* surf, u8* original, u32 size) {
         if (cpu) pages[npages++] = cpu >> 12;
     }
     qsort(pages, npages, sizeof *pages, image_page_cmp);
+    image_pages_track(pages, npages, 1);
+    if (npages < max_pages) g_img_unmapped++;
     g_img_out[g_img_count++] = (GfxImageOut){.surf = surf, .original = original, .size = size, .pages = pages,
-                                             .npages = npages};
+                                             .npages = npages, .unmapped = npages < max_pages};
     g_gfx_img_any = 1;
 }
 static int image_overlaps(const GfxImageOut* out, u64 gva, u64 size) {
@@ -2027,8 +2051,11 @@ static int image_overlaps(const GfxImageOut* out, u64 gva, u64 size) {
     return 0;
 }
 static void image_remove(size_t index) {
-    free(g_img_out[index].original);
-    free(g_img_out[index].pages);
+    GfxImageOut* o = &g_img_out[index];
+    image_pages_track(o->pages, o->npages, -1);
+    if (o->unmapped) g_img_unmapped--;
+    free(o->original);
+    free(o->pages);
     memmove(g_img_out + index, g_img_out + index + 1, (g_img_count - index - 1) * sizeof *g_img_out);
     g_img_count--;
     g_gfx_img_any = g_img_count != 0;
@@ -2070,6 +2097,10 @@ void vk_gfx_image_mem_need(u64 gva, u64 size) {
     if (!g_gfx_img_any || g_img_landing || !size) return;
     SNX_ZONE(z, "vk image mem need");
     vk_lock();
+    if (!g_img_unmapped && !pend_hit(&g_img_pages, gva, size)) {
+        vk_unlock();
+        return;
+    }
     g_img_landing = 1;
     for (size_t i = 0; i < g_img_count;)
         if (image_overlaps(&g_img_out[i], gva, size))
@@ -2089,7 +2120,8 @@ int vk_gfx_image_pending(u64 gva, u64 size) {
     int hit = 0;
     if (!g_gfx_img_any || !size) return 0;
     vk_lock();
-    for (size_t i = 0; i < g_img_count && !hit; i++) hit = image_overlaps(&g_img_out[i], gva, size);
+    if (g_img_unmapped || pend_hit(&g_img_pages, gva, size))
+        for (size_t i = 0; i < g_img_count && !hit; i++) hit = image_overlaps(&g_img_out[i], gva, size);
     vk_unlock();
     return hit;
 }

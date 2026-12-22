@@ -337,6 +337,7 @@ void dma_snap_staged_free(DmaStaged* d);
 
 /* maxwell3d.c: the record of GPU-side writes. Each write stamps a new generation on the pages it covers, by GPU
    address and by the guest pages behind them */
+extern int g_perf_alias_skip;
 void gpu_mem_written(u64 gva, u64 size);
 extern u32 g_perf_const_fast; /* bitmask 0..5: bit 0 no-change elision, bit 2 plural tex runs */
 /* the same stamp (PSK_GPU) and effect as gpu_mem_written, naming the writer */
@@ -411,6 +412,8 @@ extern u32 g_perf_hold_walk; /* bitmask 0..7: inline HeldSet, disjoint side skip
 extern int g_perf_pend_gain; /* bit 0 checks newly pending pages, bit 1 copies texture headers by word */
 extern int g_perf_draw_fast;
 extern int g_perf_own_defer;
+extern int g_perf_write_subpage;
+void gpu_set_write_subpage(int mode);
 extern int g_perf_src_fast;
 extern int g_perf_own_arena;
 extern int g_perf_dyn_ubo; /* SNX_ARCEUS_PERF_DYN_UBO, reduced to zero if the layout exceeds device limits */
