@@ -47,7 +47,7 @@ static int g_perf_src_fast;
 #include "nx/gpu/vk/hold_walk.h"
 #include "nx/gpu/vk/copyable_fast.h"
 int g_perf_copyable_fast;
-#define copyable_seed(o, gw, wseen) ((void)(o), (void)(gw), (void)(wseen))
+#define copyable_seed(o, gw, wseen, epoch) ((void)(epoch), (void)(o), (void)(gw), (void)(wseen))
 static uint32_t g_perf_hold_walk;
 static int g_perf_out_pool;
 static OutPool g_out_pool;
@@ -132,6 +132,7 @@ static void note(char what) {
     snprintf(g_log + n, sizeof g_log - n, "%c%llu ", what, (unsigned long long)(g_vk_drawn + g_vk_dispatches));
 }
 static u64 gpu_mem_generation(void) { return 1; }
+static u32 vk_ww_epoch(void) { return 1; }
 static u32 vk_ww_now(void) { return 1; }
 static u64 vk_frame_id(void) { return g_frame; }
 static u64 vk_submit_number(void) { return g_submit; }
@@ -203,11 +204,12 @@ static void read_untracked(u64 a, u8* dst, u64 n) {
     memcpy(dst, g_guest + (a & 65535), n);
     gap_bytes += n;
 }
+static u64 alias_offset;
 static void out_spans(const GfxOut* o, u64 a, u64 n, const u64* map,
                       void (*fn)(void*, u64, u64, u64), void* user) {
     assert(map);
     u64 lo = o->addr > a ? o->addr : a, hi = o->addr + o->size < a + n ? o->addr + o->size : a + n;
-    if (lo < hi) fn(user, lo - a, lo - o->addr, hi - lo);
+    if (lo < hi) fn(user, lo - a, lo - o->addr + alias_offset, hi - lo);
 }
 static const u8* guest_bytes(u64 a, u64 n) { return (void)a, (void)n, g_guest; }
 static const u8* gmem_ptr_untracked(u64 a, u64 n) { return (void)a, (void)n, g_guest; }
@@ -400,7 +402,9 @@ static GfxOut* alias_writer(u64 gva) {
     d.b[0][0] = (VkDrawGbuf){gva, 256, 1, 0, 0, 0, 0, 0};
     assert(vk_buf_draw_prepare(&d) == 1 && d.b[0][0].aliased && g_prep);
     if (g_perf_inplace >= 3) assert(g_out_write_work == g_vk_drawn + g_vk_dispatches); /* marked before commit */
+    const u64 before = g_vk_out_write_gen;
     vk_buf_writable_commit();
+    assert(g_vk_out_write_gen == before + 1);
     drawn();
     return g_out_tail;
 }
@@ -656,11 +660,12 @@ static void test_guest_read(void) {
     u64 h = 0, off, next;
     GfxOut* o = result(0x10040, 0x80, 5);
     o->seq = 2;
+    const u64 gen = g_vk_out_write_gen;
     assert(vk_buf_pending_hash(o->addr, o->size, &h));
     reads(o);
     assert(vk_buf_pending_hash(o->addr, o->size, &next) && next == h);
     assert(vk_buf_copy_writable(o->addr, o->size, &b, &off) && b == o->buf && off == o->off);
-    assert(o->seq == 2 && !g_prep);
+    assert(o->seq == 2 && !g_prep && g_vk_out_write_gen == gen + 1);
     assert(vk_buf_pending_hash(o->addr, o->size, &next) && next != h);
     assert(!vk_buf_pending_hash(0x10000, 0x40, &h));
     gap_bytes = 0;
@@ -726,6 +731,12 @@ static void test_guest_gaps(void) {
 static void test_guest_newest(void) {
     reset(4);
     u64 h, next;
+    GfxOut* pages = result(0x10000, 8192, 5);
+    assert(vk_buf_pending_hash(pages->addr, 4096, &h));
+    alias_offset = 4096;
+    assert(vk_buf_pending_hash(pages->addr, 4096, &next) && h != next);
+    alias_offset = 0;
+    reset(4);
     GfxOut* old = result(0x10000, 256, 5);
     old->seq = 1;
     old->frame_id = g_frame - 2;

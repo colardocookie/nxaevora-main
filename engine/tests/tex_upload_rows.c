@@ -262,6 +262,8 @@ Surf* vk_rt_find(u64 gva) {
 void vk_rt_note_read(Surf* s) { (void)s; }
 static u64 pending_stamp;
 static int stamp_checks;
+u64 g_vk_out_write_gen;
+int vk_buf_pending(u64 gva, u64 len) { return (void)gva, (void)len, pending_stamp != 0; }
 int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
     (void)gva;
     (void)len;
@@ -519,6 +521,25 @@ int main(void) {
         CHECK(mem_hash(at, size) != owned);
         guest[0x20000 + 4096 + 100] ^= 0x5A;
         g_own_any = 0;
+    }
+    /* An in-place write need not advance the present, CPU epoch or landed memory generation. */
+    {
+        Surf t = tex(8, 2, 1, 1, 4, 0, 0, 0);
+        t.size = t.pitch * t.h;
+        copy_bpp = 4;
+        stage_used = copied_used = nregs = 0;
+        CHECK(tex_upload(&t));
+        g_perf_guest_read_gpu = 3;
+        pending_stamp = 101;
+        vk_tex_note_writeback(&t);
+        t.ww_epoch = vk_ww_epoch();
+        stage_used = copied_used = nregs = stamp_checks = 0;
+        CHECK(tex_check(&t, t.gva) == &t && !stamp_checks && !nregs);
+        pending_stamp++;
+        g_vk_out_write_gen++;
+        CHECK(tex_check(&t, t.gva) == &t && stamp_checks == 1 && nregs == 1 && t.hash == pending_stamp);
+        CHECK(tex_check(&t, t.gva) == &t && stamp_checks == 1);
+        g_perf_guest_read_gpu = pending_stamp = 0;
     }
     /* A clean scan does not advance the write clock. Its cached texture must
        still notice the very next stamp, including after several clean epochs. */

@@ -60,6 +60,7 @@ static u64 g_rhead, g_rtail; /* releases queued, performed */
 static u64 g_rheld;          /* the first release the stream still holds: those from it on aren't performed yet */
 int g_perf_release_mask;
 static RelPageMask g_rpage_mask; /* under g_rlock */
+static u32 g_rperforming; /* dequeued payloads still writing guest memory, under g_rlock */
 static u32 g_ractive_payloads; /* excludes syncpoint increments, under g_rlock */
 static u32 g_rincr[SYNC_N];  /* increments queued per syncpoint */
 static PMutex g_rlock = PMUTEX_INIT;
@@ -224,10 +225,18 @@ static void release_through(u64 gate, u64 cgate) {
             if (r.id < SYNC_N) g_rincr[r.id]--;
             if (g_perf_times) perf_tail_performed(&g_perf, g_rtail - 1, plat_ns());
         }
-        if (g_rtail == g_rhead) __atomic_store_n(&g_gpu_releases, 0, __ATOMIC_RELEASE);
+        if (r.gva) g_rperforming++;
+        if (g_rtail == g_rhead && !g_rperforming) __atomic_store_n(&g_gpu_releases, 0, __ATOMIC_RELEASE);
         pm_unlock(&g_rlock);
         const u64 r1 = r0 ? plat_ns() : 0;
-        if (r.gva) perform(&r);
+        if (r.gva) {
+            /* Write hooks can reenter. Keep readers taking vk_lock until the stamp is visible. */
+            perform(&r);
+            pm_lock(&g_rlock);
+            g_rperforming--;
+            if (g_rtail == g_rhead && !g_rperforming) __atomic_store_n(&g_gpu_releases, 0, __ATOMIC_RELEASE);
+            pm_unlock(&g_rlock);
+        }
         if (r0) {
             if (r.gva) own = plat_ns() - r1;
             perf_release_add(&g_perf_p29, !r.gva ? PRL_SYNC : r.samples ? PRL_SAMPLES : PRL_PAYLOAD, own,

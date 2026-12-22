@@ -538,6 +538,7 @@ void vk_buf_writable_abort(void) {
    writable result, new or rewritten in place, through any path (astra 02:46: the atlas's outputs too). A read skips
    the reuse barrier only when that index is below the last barrier's */
 static u64 g_out_write_work;
+u64 g_vk_out_write_gen;
 static void out_wrote(void) {
     const u64 work = g_vk_drawn + g_vk_dispatches;
     if (g_perf_inplace >= 3 && work > g_out_write_work) g_out_write_work = work;
@@ -647,6 +648,7 @@ static void xfb_supersede(u64 gva, u32 size, u64 frame_id);
 void vk_buf_writable_commit(void) {
     unlocked_note(VKU_COMMIT);
     if (!g_prep) return;
+    g_vk_out_write_gen++;
     out_wrote(); /* every output a draw or dispatch prepared: copies of writable ranges, the atlas's pages */
     for (GfxOut* o = g_prep; o;) {
         GfxOut* next = o->next;
@@ -2428,11 +2430,11 @@ static int out_meets_range(const GfxOut* o, u64 gva, u64 len, const RangePages* 
     return lo < hi || backing_overlap(q, o);
 }
 /* Only an ordinary, contiguous snapshot can certify the entire result at creation. */
-static void copyable_seed(GfxOut* o, u64 orig_gw, u32 orig_wseen) {
+static void copyable_seed(GfxOut* o, u64 orig_gw, u32 orig_wseen, u32 orig_epoch) {
     if (o->initial || o->dup_pages || !o->npages || o->pages[0] == ~0ull || o->map_gen != vk_buf_map_gen()) return;
     if (o->npages > 1 && !gmem_host(o->addr, o->size)) return;
     o->copyable_present = g_vk_present;
-    o->copyable_epoch = vk_ww_epoch();
+    o->copyable_epoch = orig_epoch;
     o->copyable_gw = orig_gw;
     o->copyable_wseen = orig_wseen;
     o->copyable_valid = 1;
@@ -2446,8 +2448,7 @@ static int copyable_contiguous(GfxOut* o, u64 gva, u64 len) {
     const u32 present = g_vk_present, epoch = vk_ww_epoch(), wseen = vk_ww_now();
     const u64 gw = gpu_mem_generation();
     if (o->copyable_valid && o->copyable_present == present &&
-        (o->frame_id == vk_frame_id() || o->copyable_epoch == epoch) &&
-        o->copyable_wseen == wseen && vk_ww_current()) {
+        o->copyable_epoch == epoch && o->copyable_wseen == wseen && vk_ww_current()) {
         if (o->copyable_gw == gw) return 1;
         if (vk_copyable_fast_range(g_perf_copyable_fast) &&
             !gpu_mem_dirty_since(o->copyable_gw, o->addr, o->size)) {
@@ -2471,7 +2472,7 @@ static int copyable_contiguous(GfxOut* o, u64 gva, u64 len) {
     o->copyable_present = present;
     o->copyable_epoch = epoch;
     o->copyable_gw = gw;
-    o->copyable_wseen = wseen;
+    o->copyable_wseen = vk_ww_now();
     o->copyable_valid = 1;
     return 1;
 }
@@ -2865,6 +2866,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
         static u64 barrier_frame = ~0ull, barrier_work = ~0ull;
         if (writable) {
             match->write_rev++;
+            g_vk_out_write_gen++;
             wmark_set(match); /* this draw writes it again */
             out_wrote();
             if (g_perf_times) vk_perf_made(PR_INPLACE);
@@ -3517,6 +3519,7 @@ static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off, u32
     const int seed_copyable = !pending && !owned && vk_copyable_fast_check(g_perf_copyable_fast) &&
                               vk_copyable_fast_range(g_perf_copyable_fast);
     const u64 orig_gw = seed_copyable ? gpu_mem_generation() : 0;
+    const u32 orig_epoch = seed_copyable ? vk_ww_epoch() : 0;
     const u32 orig_wseen = seed_copyable ? vk_ww_now() : 0;
     if (pending == 2) { /* guest memory's bytes, with the earlier results copied over them below (out_rebase) */
         read_untracked(gva, o->org, len);
@@ -3559,7 +3562,7 @@ static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off, u32
     o->off = *off;
     o->frame = vk_submit_number();
     o->frame_id = vk_frame_id();
-    if (seed_copyable) copyable_seed(o, orig_gw, orig_wseen);
+    if (seed_copyable) copyable_seed(o, orig_gw, orig_wseen, orig_epoch);
     o->passed_held = g_pass_over.on && g_pass_over.passed;
     wmark_set(o); /* the draw being prepared writes it */
     if (g_prep_tail)
@@ -4314,17 +4317,20 @@ int vk_buf_guest_overlay(u64 gva, u64 len, VkBuffer dst, u64 off) {
 /* Collect the same destination spans as gfx_overlay, including aliases. */
 typedef struct {
     Covered cov;
+    u64 h, span_at, span_from;
     int failed, added;
 } HashCoverage;
 
 static void hash_added(void* user, u64 a, u64 b) {
-    ((HashCoverage*)user)->added = 1;
-    (void)a;
-    (void)b;
+    HashCoverage* c = user;
+    c->added = 1;
+    /* The same result can supply different pages after an alias remap. */
+    c->h = vk_guest_read_gpu_hash_span(c->h, a, c->span_from + (a - c->span_at), b - a);
 }
 static void hash_span(void* user, u64 at, u64 from, u64 n) {
     HashCoverage* c = user;
-    (void)from;
+    c->span_at = at;
+    c->span_from = from;
     if (!c->failed && !cover_take(&c->cov, at, at + n, hash_added, c)) c->failed = 1;
 }
 
@@ -4388,6 +4394,7 @@ int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
     GfxOut** newest = out_newest_first(nlocal, 64, &n, &held);
     u64 h = vk_guest_read_gpu_hash_step(0x50454e4447465831ull, 0, gva, len, 0);
     HashCoverage c;
+    c.h = h;
     cover_init(&c.cov, len);
     c.failed = 0;
     int reason = newest ? PH_EMPTY : PH_OOM;
@@ -4416,7 +4423,7 @@ int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
             break;
         }
         if (c.added) {
-            h = vk_guest_read_gpu_hash_step(h, o->seq, o->addr, o->size, o->write_rev);
+            c.h = vk_guest_read_gpu_hash_step(c.h, o->seq, o->addr, o->size, o->write_rev);
             reason = PH_PARTIAL;
         }
     }
@@ -4425,7 +4432,7 @@ int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
     if (rmap && rmap != local) free(rmap);
     if (reason == PH_PARTIAL) {
         if (cover_full(&c.cov)) reason = PH_FULL;
-        *hash = reason == PH_FULL ? h : hash_gaps(h, gva, &c.cov);
+        *hash = reason == PH_FULL ? c.h : hash_gaps(c.h, gva, &c.cov);
     }
     cover_free(&c.cov);
     return pending_hash_result(reason);

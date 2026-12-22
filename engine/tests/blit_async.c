@@ -12,6 +12,24 @@ enum { SRC = 1024, DST = 2048, OFFSET = 4096, LO = 128 };
 VkState g_vk;
 int g_perf_times, g_perf_pass_why, g_perf_copyable_fast;
 static int cached, rt_hit, full_rect;
+_Atomic int g_gfx_img_any;
+static int dst_rt, src_image, dst_image, src_release, dst_release;
+static int scratch_id, grow;
+void vk_release_need(u64 a, u64 n) {
+    assert(n && (a == SRC || a == DST));
+    if (a == SRC) src_release = 0;
+    else dst_release = 0;
+}
+int vk_gfx_image_pending(u64 a, u64 n) {
+    assert(n && a == DST);
+    return dst_image;
+}
+void vk_gfx_image_mem_need(u64 a, u64 n) {
+    assert(n && (a == SRC || a == DST));
+    if (a == SRC) src_image = 0;
+    else dst_image = 0;
+    scratch_id++;
+}
 static VkOwnRes stock;
 static int traps, refuse, fail, pending, tiled, stages;
 static u32 table[8];
@@ -30,7 +48,7 @@ void vk_rt_before_write(u64 a, u64 n) {
     assert(!pending && a == DST && n == (tiled ? 512 : full_rect ? 16 : 64));
     mark('F');
 }
-VkBuffer vk_bl_scratch(u64 size, u64* cap) { *cap = size; return BUF(9); }
+VkBuffer vk_bl_scratch(u64 size, u64* cap) { *cap = size; return BUF(scratch_id); }
 u64 vk_stage_align(void) { return 16; }
 u8* vk_stage(u64 size, u64 align, VkBuffer* buf, u64* at) {
     assert(!pending && size && align == 16);
@@ -41,6 +59,7 @@ u8* vk_stage(u64 size, u64 align, VkBuffer* buf, u64* at) {
 }
 void vk_guest_read(u64 a, u64 n, u8* p, VkBuffer b, u64 at) {
     assert(n && p && b && at == 16);
+    if (grow && a == DST) scratch_id++;
     mark(a == SRC ? 'R' : 'D');
 }
 int vk_rt_overlay(u64 a, u64 n, VkBuffer b, u64 at) {
@@ -50,14 +69,16 @@ int vk_rt_overlay(u64 a, u64 n, VkBuffer b, u64 at) {
 }
 int vk_rt_pages_hit(u64 a, u64 n) {
     assert(a == DST && n == (tiled ? 512 : full_rect ? 16 : 64));
-    return 0;
+    return dst_rt;
 }
 int vk_rt_blit_src(const GpuDmaSide* src, u64 span, VkBuffer scr, u64 at, u32 pitch) {
-    assert(src->addr == SRC && span == 64 && scr == BUF(9) && !at && pitch == 16);
+    assert(!src_release && !src_image && !dst_image && !dst_rt);
+    assert(src->addr == SRC && span == 64 && scr == BUF(scratch_id) && !at && pitch == 16);
     return rt_hit ? -1 : 0;
 }
-int vk_buf_get_input(u64 a, u64 n, u64 align, VkBuffer* buf, u64* at) {
-    assert(!rt_hit && a == SRC && n == 64 && align == 16);
+int vk_buf_get_strict(u64 a, u64 n, VkBuffer* buf, u64* at) {
+    assert(!rt_hit && a == SRC && n == 64 && !src_release && !src_image);
+    if (grow) scratch_id++;
     mark('Q');
     *buf = BUF(6);
     *at = 0;
@@ -74,6 +95,8 @@ int vk_buf_copy_writable_skip(u64 a, u32 n, u32 skip_bytes, VkBuffer* buf, u64* 
 void vk_buf_writable_abort(void) { pending = 0; mark('A'); }
 int vk_buf_copy_writable(u64 a, u32 n, VkBuffer* b, u64* at) {
     assert(!pending && a == DST && n == (tiled ? 512 : full_rect ? 16 : 64));
+    assert(!dst_release && !dst_image && !dst_rt);
+    if (grow && !cached) scratch_id++;
     mark('W');
     *b = BUF(8);
     *at = OFFSET;
@@ -101,7 +124,7 @@ void gpu_mem_written_by(u64 a, u64 n, GpuWriter who) {
 VkCommandBuffer vk_cmd(void) { return (VkCommandBuffer)(uintptr_t)1; }
 void rec_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u32 n, const VkBufferCopy* r) {
     assert(cb && src && n == 1 && r->size);
-    if (dst != BUF(9)) {
+    if (dst != BUF(scratch_id)) {
         assert(!pending && dst == stock.buf && !r->dstOffset);
         mark('I');
     }
@@ -109,7 +132,7 @@ void rec_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u32 n, co
 void vk_all_barrier(VkCommandBuffer cb) { assert(cb); }
 void vk_bl_range(const VkBlMove* m, u64* lo, u64* hi) { assert(m); *lo = full_rect ? 0 : LO; *hi = 512; }
 int vk_bl_move(VkCommandBuffer cb, const VkBlMove* m, int to, VkBuffer b, u64 at, VkBuffer lin, u64 start) {
-    assert(cb && m && lin == BUF(9) && start && b == (pending ? BUF(8) : stock.buf));
+    assert(cb && m && lin == BUF(scratch_id) && start && b == (pending ? BUF(8) : stock.buf));
     assert(at == (pending ? OFFSET : 0) + (full_rect ? 0 : LO));
     mark(to ? 'B' : 'T');
     return fail != (to ? 6 : 5);
@@ -123,7 +146,7 @@ int vk_tc_blit(VkCommandBuffer cb, u32 bpp, u32 fmt, u32 nb, u32 rows, VkBuffer 
 }
 void vk_copy_rows(VkCommandBuffer cb, VkBuffer src, u64 at, u32 pitch, VkBuffer dst, u64 off,
                   u32 stride, u32 bytes, u32 rows) {
-    assert(cb && src == BUF(9) && at && pitch && stride == (full_rect && !tiled ? 8 : 16) && bytes == 8 && rows == 2);
+    assert(cb && src == BUF(scratch_id) && at && pitch && stride == (full_rect && !tiled ? 8 : 16) && bytes == 8 && rows == 2);
     if (tiled) assert(dst == src);
     else {
         assert(dst == (pending ? BUF(8) : stock.buf));
@@ -145,6 +168,8 @@ static void run(const char* value, int trap, int fallback, int bl, int failure, 
     }
     b.dst.bl = bl;
     tiled = bl;
+    scratch_id = 9;
+    src_release = dst_release = 1;
     pos = stages = 0;
     g_vk.alloc_cap = 4096;
     traps = trap;
@@ -183,6 +208,18 @@ int main(void) {
     run("1", 0, 0, 0, 0, "LEFSQSROAWKMCGU");
     cached = 1;
     run("1", 0, 0, 0, 0, "LEFSQAWKMCGU");
+    grow = 1;
+    g_gfx_img_any = src_image = dst_image = 1;
+    run("1", 0, 0, 0, 0, "LEFSQAWKMCGU"); /* image flush and strict lookup replace scratch */
+    dst_image = 1;
+    run("0", 0, 0, 0, 0, "LESSRONSDOIKMPGXU"); /* destination overlay forbids an early snapshot */
+    dst_image = g_gfx_img_any = 0;
+    dst_rt = 1;
+    run("1", 0, 0, 0, 0, "LEFSSRONSDOIKMPGXU"); /* target flush failed */
+    dst_rt = cached = 0;
+    run("1", 0, 0, 0, 0, "LEFSQSROAWKMCGU"); /* writable preparation replaces scratch */
+    grow = 0;
+    cached = 1;
     rt_hit = 1;
     run("1", 0, 0, 1, 0, "LEFSSROAWTKMBCGU");
     full_rect = 1;

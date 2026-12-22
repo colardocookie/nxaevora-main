@@ -462,6 +462,7 @@ static int tex_rehash(Surf* t) {
 }
 
 void vk_tex_note_writeback(Surf* t) {
+    t->out_write_gen = g_vk_out_write_gen;
     t->hash = mem_hash(t->gva, t->size);
     t->gw = gpu_mem_generation();
     t->wseen = vk_ww_now();
@@ -739,7 +740,11 @@ static Surf* tex_check(Surf* t, u64 gva) {
        below says, as writes within a frame have to show in the same frame. Not written: it still matches as of
        now, so the next check asks only about later writes */
     int fresh = 0;
-    if (gpu_mem_dirty_since(t->gw, gva, t->size)) {
+    /* Pending outputs can change before landing advances the guest memory generation. */
+    const int pending = vk_guest_read_gpu_hash(g_perf_guest_read_gpu) && t->out_write_gen != g_vk_out_write_gen &&
+                        vk_buf_pending(gva, t->size);
+    t->out_write_gen = g_vk_out_write_gen;
+    if (pending || gpu_mem_dirty_since(t->gw, gva, t->size)) {
         fresh = 1;
         if (tex_rehash(t)) t->stable = 0;
     } else
@@ -943,6 +948,7 @@ texture_from_memory:
     vk_written_since(gmem_host(gva, t->size), t->size, 0); /* starts tracking it */
     t->wseen = vk_ww_now();
     t->gw = gpu_mem_generation();
+    t->out_write_gen = g_vk_out_write_gen;
     t->hash = mem_hash(gva, t->size);
     t->checked = g_vk_present;
     t->ww_epoch = vk_ww_epoch(); /* hashed in this epoch */

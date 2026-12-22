@@ -63,6 +63,8 @@ VkPipelineCache vk_pipeline_cache(void) { return VK_NULL_HANDLE; }
 /* no occlusion queries, and no guest memory for cmd.c's sampled hashes */
 void vk_query_flush(VkCommandBuffer cb) { (void)cb; }
 /* cmd.c's sampled hash reads guest memory this way: there is none here */
+u64 g_vk_out_write_gen;
+int vk_buf_pending(u64 gva, u64 len) { return (void)gva, (void)len, 0; }
 int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
     (void)gva;
     (void)len;

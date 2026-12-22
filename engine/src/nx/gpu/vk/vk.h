@@ -532,6 +532,7 @@ typedef struct Surf {
     int upload_valid; /* textures: every subresource was uploaded (a failed upload is retried) */
     u32 checked, next_check, stable, tfull;
     u32 wseen;    /* write-tracking clock when it last matched memory */
+    u64 out_write_gen; /* pending graphics writes checked by the texture cache */
     u32 ww_epoch; /* the write epoch (vk_ww_epoch) of its last check for CPU writes */
     /* copies of regions of this render target for texture headers or feedback draws, one per size, linked through next
        (gpu/vk/texture.c rt_crop) */
@@ -894,6 +895,7 @@ int vk_buf_pending_hash(u64 gva, u64 len, u64* hash);
    (their ranges are copied again when next read). Returns the bytes */
 u64 vk_buf_reclaim(u32 before, u64 want);
 void vk_buf_stats(u32* count, u64* bytes);
+extern u64 g_vk_out_write_gen; /* commits and in-place writes under vk_lock */
 int vk_buf_pending(u64 gva, u64 len); /* a pending graphics result overlaps the range */
 int vk_buf_owned(u64 gva, u64 len);   /* GPU-owned bytes are on the range's pages: guest memory is stale there */
 u64 vk_buf_adds(void);                /* graphics results committed so far: as vk_compute_adds */

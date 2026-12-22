@@ -165,9 +165,11 @@ void syncpt_events(void) {
     events_signaled++;
 }
 /* gmem_write's three steps, as gpu.c makes it of them: perform calls them one by one with the probes on (PERF-32) */
-static unsigned hook_calls, written_calls;
+static unsigned hook_calls, written_calls, last_payload_hooks;
 void gmem_before_write(u64 address, u64 size) {
     assert(lock_depth && vk_result_landing());
+    if (g_rperforming) assert(__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE));
+    if (g_rperforming && g_rtail == g_rhead) last_payload_hooks++;
     hook_calls++;
     vk_release_need(address, size); /* the real memory layer reenters here */
 }
@@ -183,6 +185,7 @@ void gmem_write_raw(u64 address, const void* data, u64 size) {
 }
 void gpu_mem_written(u64 address, u64 size) {
     (void)address, (void)size;
+    if (g_rperforming) assert(__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE));
     written_calls++;
 }
 void gpu_mem_written_by(u64 address, u64 size, GpuWriter who) {
@@ -802,6 +805,7 @@ int main(int argc, char** argv) {
     assert(g_rq[1].cgate == 9 && vk_release_value(3) == 1);
     landing_probe = 1;
     vk_release_need(0x20000, 1); /* another GVA names the same backing */
+    assert(last_payload_hooks == 1 && !g_rperforming);
     assert(landing_calls == 1 && completed[3] == 1 && memory[4096] == 11);
     assert(events_signaled == 1 && !events_due); /* the increment's events, at the outermost unlock */
     assert(g_rhead == g_rtail && !g_gpu_releases && !vk_result_landing());

@@ -10,6 +10,7 @@
    Under vk_lock, in the frame's command buffer */
 #include <string.h>
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/renderer.h"
 #include "nx/gpu/vk/blit_async.h"
 #include "nx/gpu/vk/copyable_fast.h"
 #include "nx/memory/own.h"
@@ -55,10 +56,17 @@ static int blit(const GpuBlit* b) {
     if (sspan > g_vk.alloc_cap || dspan > g_vk.alloc_cap) return 0;
     /* A zero address is a dummy binding to vk_buf_copy_writable. A target flush can submit
        work and change the destination bytes, so finish it before allocating or taking snapshots. */
-    const int async_want = g_perf_blit_async && b->dst.addr &&
-                           vk_blit_async_ok(g_perf_blit_async, own_traps(), dspan, g_vk.alloc_cap);
-    if (async_want) vk_rt_before_write(b->dst.addr, dspan);
-    if (!(scr = vk_bl_scratch(used, &cap))) return 0;
+    int async_want = g_perf_blit_async && b->dst.addr &&
+                     vk_blit_async_ok(g_perf_blit_async, own_traps(), dspan, g_vk.alloc_cap);
+    if (async_want) {
+        vk_release_need(b->dst.addr, dspan);
+        if (g_gfx_img_any) vk_gfx_image_mem_need(b->dst.addr, dspan);
+        vk_rt_before_write(b->dst.addr, dspan);
+        if (vk_rt_pages_hit(b->dst.addr, dspan) || (g_gfx_img_any && vk_gfx_image_pending(b->dst.addr, dspan)))
+            async_want = 0;
+    }
+    /* Reserve capacity before preparing writable outputs. A flush can replace this buffer. */
+    if (!vk_bl_scratch(used, &cap)) return 0;
     u32* t = (u32*)vk_stage(4ull * (n + rows), vk_stage_align(), &tb, &tat);
     if (!t) return 0;
     memcpy(t, b->scol, 4ull * n);
@@ -70,25 +78,33 @@ static int blit(const GpuBlit* b) {
     const int fast = vk_copyable_fast_blit(g_perf_copyable_fast);
     /* A staged destination overlay can reuse scratch at offset zero. Only snapshot early
        if the destination was flushed above or cannot have a pending target. */
-    const int try_src = fast && b->src.addr && sspan && (async_want || !vk_rt_pages_hit(b->dst.addr, dspan));
-    const int rt_src = try_src ? vk_rt_blit_src(&b->src, sspan, scr, at_a, pa) : 0;
-    const int cached = rt_src > 0 || (try_src && !rt_src &&
-                                      vk_buf_get_input(b->src.addr, sspan, vk_stage_align(), &sb, &sat));
-    if (cached && !rt_src) {
-        /* Input bindings last until the next submit. Snapshot into scratch before
-           destination preparation can submit or reuse an overlapping result. */
-        cb = vk_cmd();
-        vk_all_barrier(cb);
-        if (b->src.bl) {
-            vk_bl_range(&ms, &slo, &shi);
-            if (!vk_bl_move(cb, &ms, 0, sb, sat + slo, scr, at_a)) return 0;
-        } else {
-            VkBufferCopy src = {sat, at_a, sspan};
-            rec_CmdCopyBuffer(cb, sb, scr, 1, &src);
+    const int try_src = fast && b->src.addr && sspan &&
+                        (async_want || (!vk_rt_pages_hit(b->dst.addr, dspan) &&
+                                        !(g_gfx_img_any && vk_gfx_image_pending(b->dst.addr, dspan))));
+    int cached = 0;
+    if (try_src) {
+        vk_release_need(b->src.addr, sspan);
+        if (g_gfx_img_any) vk_gfx_image_mem_need(b->src.addr, sspan);
+        if (!(scr = vk_bl_scratch(used, &cap))) return 0;
+        const int rt_src = vk_rt_blit_src(&b->src, sspan, scr, at_a, pa);
+        cached = rt_src > 0 || (!rt_src && vk_buf_get_strict(b->src.addr, sspan, &sb, &sat));
+        if (cached && !rt_src) {
+            if (!(scr = vk_bl_scratch(used, &cap))) return 0;
+            /* Input bindings last until the next submit. Snapshot into scratch before
+               destination preparation can submit or reuse an overlapping result. */
+            cb = vk_cmd();
+            vk_all_barrier(cb);
+            if (b->src.bl) {
+                vk_bl_range(&ms, &slo, &shi);
+                if (!vk_bl_move(cb, &ms, 0, sb, sat + slo, scr, at_a)) return 0;
+            } else {
+                VkBufferCopy src = {sat, at_a, sspan};
+                rec_CmdCopyBuffer(cb, sb, scr, 1, &src);
+            }
+            vk_all_barrier(cb);
         }
-        vk_all_barrier(cb);
-    } else if (!cached && !stage_range(b->src.addr, sspan, &sb, &sat))
-        return 0;
+    }
+    if (!cached && !stage_range(b->src.addr, sspan, &sb, &sat)) return 0;
     dhi = dspan;
     if (b->dst.bl) vk_bl_range(&md, &dlo, &dhi);
     const int full = vk_blit_full_overwrite(fast && async_want, b->dst.bl, b->x0, b->y0, nb, rows, b->dst.wb,
@@ -112,6 +128,11 @@ static int blit(const GpuBlit* b) {
         }
         dst = d->buf;
         dst_off = 0;
+    }
+    if (!cached && !(scr = vk_bl_scratch(used, &cap))) {
+        if (async_dst) vk_buf_writable_abort();
+        if (d) vk_own_res_unref(d);
+        return 0;
     }
     cb = vk_cmd();
     if (!async_dst) {

@@ -108,7 +108,7 @@ static void seed(GfxOut* o, int pending, int owned, int during_copy) {
     gpu++;
 CAPTURE
     memcpy(o->org, bytes + o->addr, o->size);
-    if (during_copy) stamp++, gpu++;
+    if (during_copy) stamp++, gpu++, test_epoch++;
     out_map(o, o->addr);
     o->frame_id = vk_frame_id();
 SEED
@@ -147,6 +147,7 @@ static void range_checks(void) {
     stamp++;
     assert(check(&o, 1, 16) && comparisons == 2);
     seed(&o, 0, 0, 1);
+    assert(o.copyable_epoch + 1 == test_epoch);
     assert(o.copyable_gw + 1 == gpu && o.copyable_wseen + 1 == stamp);
     assert(check(&o, 1, 16) && comparisons == 3);
     out_map(&o, 0);
@@ -238,9 +239,17 @@ int main(void) {
     assert(check(&o, 1, 16) && checks == 1 && o.copyable_valid && !comparisons);
     assert(check(&o, 0, 8192) && checks == 1 && maps == 1);
     watched = 1;
-    test_epoch++; assert(check(&o, 0, 8192) && !comparisons && checks == 1);
-    /* A scan can report a write without advancing the clock until the next tracking check. */
+    /* The epoch advances in this frame before the scanner publishes a pending write. */
     test_epoch++;
+    bytes[42] = 1;
+    assert(!pending_write && !check(&o, 41, 2) && checks == 2 && !o.copyable_valid);
+    bytes[42] = 0;
+    assert(check(&o, 0, 8192) && o.copyable_valid);
+    /* A scan can report a write without advancing the clock until the next tracking check. */
+    checks = 0;
+    pending_write = 1;
+    assert(check(&o, 0, 8192) && o.copyable_wseen == stamp && checks == 1);
+    assert(check(&o, 0, 8192) && checks == 1);
     bytes[42] = 1;
     pending_write = 1;
     assert(!check(&o, 41, 2) && !o.copyable_valid && !pending_write && checks == 2);

@@ -19,6 +19,9 @@ int main(void) {
     const uint64_t seed = 0x50454e4447465831ull, high = 1ull << 32;
     uint64_t a = vk_guest_read_gpu_hash_step(seed, 1, 2, 3, 0);
     CHECK(a != vk_guest_read_gpu_hash_step(seed, 1, 2, 3, high));
+    CHECK(vk_guest_read_gpu_hash_span(a, 0, 0, 4096) != vk_guest_read_gpu_hash_span(a, 0, 4096, 4096));
+    CHECK(vk_guest_read_gpu_hash_span(a, 0, 0, 4096) != vk_guest_read_gpu_hash_span(a, 1, 0, 4096));
+    CHECK(vk_guest_read_gpu_hash_span(a, 0, 0, 4096) != vk_guest_read_gpu_hash_span(a, 0, 0, 4095));
     uint64_t b = vk_guest_read_gpu_hash_step(seed, 4, 5, 6, 0);
     CHECK(a == snx_fnv_step(snx_fnv_step(snx_fnv_step(snx_fnv_step(seed, 1), 2), 3), 0));
     CHECK(a != vk_guest_read_gpu_hash_step(seed, high + 1, 2, 3, 0));

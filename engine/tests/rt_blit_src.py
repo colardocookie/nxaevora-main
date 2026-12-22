@@ -56,7 +56,12 @@ static void flush_copy(int cb, Surf* s, int scr, u64 at, u32 pitch) {
     events = events * 10 + 3;
 }
 ''' + direct + r'''
-#define vk_buf_get_input(...) (++inputs, available)
+#define vk_release_need(...) ((void)0)
+#define g_gfx_img_any 0
+#define vk_gfx_image_pending(...) 0
+#define vk_gfx_image_mem_need(...) ((void)0)
+#define vk_bl_scratch(...) 9
+#define vk_buf_get_strict(...) (++inputs, available)
 #define stage_range(...) (++staged)
 #define vk_bl_range(...) ((void)0)
 #define vk_bl_move(...) (++copies)
