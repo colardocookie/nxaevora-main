@@ -45,10 +45,12 @@ typedef enum {
 } NvnObjKind;
 
 typedef struct {
-    uint64_t addr;       /* the guest address; 0 marks an empty slot */
-    uint32_t kind;       /* NvnObjKind */
-    uint32_t generation; /* changes each time a record is made for the address */
-    void* data;          /* the host state, zero filled at creation */
+    uint64_t addr;             /* the guest address; 0 marks an empty slot */
+    uint32_t kind;             /* NvnObjKind */
+    uint32_t generation;       /* changes each time a record is made for the address */
+    uint32_t native_epoch;     /* a fresh non-zero value for each native init of the record */
+    uint8_t native_finalized;  /* 1 when native_finalize ran or the record was removed */
+    void* data;                /* the host state, zero filled at creation */
 } NvnObj;
 
 /* Callbacks for indexes derived from the table. forget runs before a live record is replaced or removed. */
@@ -65,6 +67,7 @@ typedef struct {
     uint32_t capacity; /* a power of two, or 0 before the first record */
     uint32_t used;     /* slots with an address, removed ones included */
     uint32_t next_generation;
+    uint32_t next_native_epoch; /* native epochs start at 1; 0 never names one */
     uint32_t epoch; /* bumped when record liveness, a generation or indexed data changes */
     NvnObjTabHooks hooks;
 } NvnObjTab;
@@ -79,6 +82,12 @@ NvnObj* nvn_objtab_put(NvnObjTab* t, uint64_t addr, NvnObjKind kind, size_t size
 int nvn_objtab_remove(NvnObjTab* t, uint64_t addr);
 /* 1 when addr still has the record that carried this generation (a recorded command names objects so) */
 int nvn_objtab_valid(const NvnObjTab* t, uint64_t addr, uint32_t generation);
+/* 1 when addr has a live record of this kind, not finalized, with this native epoch; epoch 0 never matches */
+int nvn_objtab_native_valid(const NvnObjTab* t, uint64_t addr, NvnObjKind kind, uint32_t epoch);
+/* 1 when the live record at addr has this kind: gives it a fresh native epoch and clears native_finalized */
+int nvn_objtab_native_reinit(NvnObjTab* t, uint64_t addr, NvnObjKind kind);
+/* 1 when the live record at addr has this kind and was not finalized yet: marks it native_finalized */
+int nvn_objtab_native_finalize(NvnObjTab* t, uint64_t addr, NvnObjKind kind);
 uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind);
 
 #endif
