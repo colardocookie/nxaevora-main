@@ -9,11 +9,12 @@
 
 #define NVN_RESOLVE_CACHE_ENTRIES 256u /* a power of two: the direct-mapped cache has this many slots */
 
-/* One entry of a texture index bucket: the pool record generation and the texture object address. */
+/* One entry of a texture index bucket: the pool record generation, the texture object address and its generation. */
 typedef struct {
     uint64_t pool;
     uint64_t texture;
     uint32_t pool_generation;
+    uint32_t texture_generation;
 } NvnTextureIndexEntry;
 
 /* The entries of one (mode, index) key. Remember adds or replaces the entry of one (pool, pool_generation). */
@@ -35,13 +36,15 @@ typedef struct {
 typedef int (*NvnTextureIndexLiveFn)(void* ctx, uint64_t pool, uint32_t pool_generation);
 
 /* Caller serializes the calls. Stores or replaces the entry of one pool, mode and index. 0 when out of memory or when
-   pool or texture is 0. */
+   pool, texture or texture_generation is 0. */
 int nvn_texture_index_remember(NvnTextureIndexMap* map, uint64_t pool, uint32_t pool_generation, uint32_t mode,
-                               uint32_t index, uint64_t texture);
-/* The texture object registered for index in one pool, or the only live registration when pool is 0. 1 with *texture.
-   pool 0 uses live and live_ctx; a NULL live predicate refuses the lookup. */
+                               uint32_t index, uint64_t texture, uint32_t texture_generation);
+/* The texture object registered for index in one pool, or the only live registration when pool is 0. 1 with *texture
+   and *texture_generation. pool 0 uses live and live_ctx; a NULL live predicate or a NULL output refuses the lookup.
+   Two live entries of one texture address with different texture_generation give 0. */
 int nvn_texture_index_find(const NvnTextureIndexMap* map, uint64_t pool, uint32_t pool_generation, uint32_t mode,
-                           uint32_t index, NvnTextureIndexLiveFn live, void* live_ctx, uint64_t* texture);
+                           uint32_t index, NvnTextureIndexLiveFn live, void* live_ctx, uint64_t* texture,
+                           uint32_t* texture_generation);
 /* Frees every bucket and leaves the map empty. */
 void nvn_texture_index_free(NvnTextureIndexMap* map);
 
@@ -79,8 +82,8 @@ typedef struct {
 /* Caller serializes the calls. Stores or replaces the GPU range of one memory pool. 0 on out of memory or pool 0. */
 int nvn_buffer_index_pool_set(NvnBufferIndexMap* map, uint64_t pool, uint32_t pool_generation, uint64_t gpu_base,
                               uint64_t gpu_size);
-/* Stores or replaces one buffer range of a pool with this generation. 0 on out of memory, or when map, pool, buffer
-   or the pool generation in the map is not valid. */
+/* Stores or replaces one buffer range of a pool with this generation. 0 on out of memory, when map, pool, buffer or
+   generation is 0, or when the pool generation in the map is not valid. */
 int nvn_buffer_index_remember(NvnBufferIndexMap* map, uint64_t pool, uint32_t pool_generation, uint64_t buffer,
                               uint32_t generation, uint64_t base, uint64_t size);
 /* Removes one buffer of a pool with this generation. 1 when an entry was removed. */
