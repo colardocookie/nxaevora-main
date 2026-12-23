@@ -805,6 +805,80 @@ static void test_pool_tracker(void) {
     nvn_list_store_free(&t);
 }
 
+static void test_pool_track_preserves_native_epoch(void) {
+    CHECK(sizeof(NvnOpPool) == 16u); /* layout check after the reserved -> native_epoch rename */
+    NvnListStore s = {0};
+    NvnOpBarrier barrier = {0u, 0};
+
+    /* Direct SET_TEXTURE_POOL: pool, legacy generation and native_epoch survive. */
+    NvnOpList direct_list = {0};
+    NvnOpPool direct = {0x1111222233334444ull, 3u, 0x101u};
+    CHECK(nvn_oplist_append(&direct_list, NVN_OP_BARRIER, &barrier, sizeof barrier));
+    CHECK(nvn_oplist_append(&direct_list, NVN_OP_SET_TEXTURE_POOL, &direct, sizeof direct));
+    uint64_t direct_handle = nvn_list_publish(&s, &direct_list);
+    CHECK(direct_handle);
+    NvnPoolTracker track;
+    CHECK(nvn_oplist_pool_track_init(&track, &s, 0u));
+    CHECK(nvn_oplist_pool_track_list(&track, nvn_list_find(&s, direct_handle), 0) == 1);
+    CHECK(track.seen == 1);
+    CHECK(track.last.pool == 0x1111222233334444ull && track.last.generation == 3u &&
+          track.last.native_epoch == 0x101u);
+    nvn_oplist_pool_track_free(&track);
+
+    /* CALL and cached CALL: the target pool summary keeps native_epoch. */
+    NvnOpPool target = {0xAAu, 5u, 0x105u};
+    NvnOpList target_list = {0};
+    CHECK(nvn_oplist_append(&target_list, NVN_OP_SET_TEXTURE_POOL, &target, sizeof target));
+    uint64_t target_handle = nvn_list_publish(&s, &target_list);
+    CHECK(target_handle);
+    uint64_t target_calls[1] = {target_handle};
+    uint64_t call_handle = publish_call(&s, target_calls, 1u);
+    CHECK(call_handle);
+    CHECK(nvn_oplist_pool_track_init(&track, &s, 0u));
+    CHECK(nvn_oplist_pool_track_list(&track, nvn_list_find(&s, call_handle), 0) == 1);
+    CHECK(track.seen == 1 && track.pool_visits == 1u);
+    CHECK(track.last.pool == 0xAAu && track.last.generation == 5u && track.last.native_epoch == 0x105u);
+    CHECK(nvn_oplist_pool_track_list(&track, nvn_list_find(&s, call_handle), 0) == 1); /* cached CALL */
+    CHECK(track.seen == 1 && track.pool_visits == 1u);
+    CHECK(track.last.pool == 0xAAu && track.last.generation == 5u && track.last.native_epoch == 0x105u);
+    nvn_oplist_pool_track_free(&track);
+
+    /* Last event wins in replay order: a direct pool after a CALL replaces all three fields. */
+    NvnOpPool first = {0xBBu, 6u, 0x106u};
+    NvnOpPool last = {0xCCu, 7u, 0x107u};
+    NvnOpList root = {0};
+    NvnOpCall call = {target_handle};
+    CHECK(nvn_oplist_append(&root, NVN_OP_SET_TEXTURE_POOL, &first, sizeof first));
+    CHECK(nvn_list_ref(&s, target_handle));
+    CHECK(nvn_oplist_append(&root, NVN_OP_CALL, &call, sizeof call));
+    CHECK(nvn_oplist_append(&root, NVN_OP_SET_TEXTURE_POOL, &last, sizeof last));
+    CHECK(nvn_oplist_pool_track_init(&track, &s, 0u));
+    CHECK(nvn_oplist_pool_track_list(&track, &root, 0) == 1);
+    CHECK(track.seen == 1);
+    CHECK(track.last.pool == last.pool && track.last.generation == 7u && track.last.native_epoch == 0x107u);
+    nvn_oplist_pool_track_free(&track);
+
+    /* A zero native_epoch is kept as zero and wins over an earlier non-zero value. */
+    NvnOpPool zero = {0xDDu, 8u, 0u};
+    NvnOpList zero_root = {0};
+    CHECK(nvn_oplist_append(&zero_root, NVN_OP_SET_TEXTURE_POOL, &first, sizeof first));
+    CHECK(nvn_oplist_append(&zero_root, NVN_OP_SET_TEXTURE_POOL, &zero, sizeof zero));
+    CHECK(nvn_oplist_pool_track_init(&track, &s, 0u));
+    CHECK(nvn_oplist_pool_track_list(&track, &zero_root, 0) == 1);
+    CHECK(track.seen == 1);
+    CHECK(track.last.pool == zero.pool && track.last.generation == 8u && track.last.native_epoch == 0u);
+    nvn_oplist_pool_track_free(&track);
+
+    nvn_oplist_free(&root);
+    nvn_oplist_free(&zero_root);
+    nvn_list_unref(&s, call_handle);
+    nvn_list_unref(&s, target_handle);
+    nvn_list_unref(&s, target_handle); /* the root list held one reference to the target */
+    nvn_list_unref(&s, direct_handle);
+    CHECK(nvn_list_live(&s) == 0u && !s.leaked);
+    nvn_list_store_free(&s);
+}
+
 static void test_owner_claim(void) {
     uint32_t owner = 0;
     const uint32_t a = 11, b = 22;
@@ -839,6 +913,7 @@ int main(void) {
     test_walk_pool_calls_bytes();
     test_walk_pool_calls_after_failed_copy();
     test_pool_tracker();
+    test_pool_track_preserves_native_epoch();
     test_deep_chain();
     test_many_lists();
     test_owner_claim();
