@@ -6408,7 +6408,7 @@ static int replay_host_descriptor_pool(void* ctx, NvnOpCode op, const NvnOpPool*
     if (!pool || !gpu_base || !count) return 0;
     NvnObjKind kind = op == NVN_OP_SET_TEXTURE_POOL ? NVN_OBJ_TEXTURE_POOL : NVN_OBJ_SAMPLER_POOL;
     int ok = 0;
-    objs_lock_take();
+    objs_lock_take_shared();
     const int native_ok = !(g_nvn_asagiri_native && op == NVN_OP_SET_TEXTURE_POOL) || native_texture_pool_valid(pool);
     const DescriptorPoolRec* descriptors = nvn_objtab_valid(&objs, pool->pool, pool->generation)
                                                ? known_record(pool->pool, kind) : NULL;
@@ -6418,7 +6418,7 @@ static int replay_host_descriptor_pool(void* ctx, NvnOpCode op, const NvnOpPool*
         *count = descriptors->count;
         ok = 1;
     }
-    pm_unlock(&objs_lock);
+    pm_unlock_shared(&objs_lock);
     if (!native_ok)
         LOG_LIMIT(REPLAY_LOG_LIMIT, "nvn-native: replay native texture pool fallback pool=%llx epoch=%u\n",
                   (unsigned long long)pool->pool, pool->native_epoch);
