@@ -366,7 +366,8 @@ static void test_subs_threads(void) {
    and the line without it (run under TSan by hand) */
 static PerfTimes subs_producer;
 static pthread_mutex_t subs_lock = PTHREAD_MUTEX_INITIALIZER;
-static int subs_done;
+static pthread_cond_t subs_progress = PTHREAD_COND_INITIALIZER;
+static int subs_phase, subs_done;
 static void* subs_queuer(void* arg) {
     (void)arg;
     for (uint64_t v = 1; v <= 50000; v++) {
@@ -374,6 +375,12 @@ static void* subs_queuer(void* arg) {
         perf_sub_queued(&subs_producer, v, (int)(v % SW_SITES), 10 * v);
         perf_sub_handed(&subs_producer, v, 10 * v + 1);
         perf_sub_seen(&subs_producer, v, 10 * v + 5);
+        /* Ensure the reader observes an active producer even when CI schedules the writer first. */
+        if (v == 1) {
+            subs_phase = 1;
+            pthread_cond_signal(&subs_progress);
+            while (subs_phase != 2) pthread_cond_wait(&subs_progress, &subs_lock);
+        }
         pthread_mutex_unlock(&subs_lock);
     }
     __atomic_store_n(&subs_done, 1, __ATOMIC_RELEASE);
@@ -385,11 +392,20 @@ static void test_subs_producer(void) {
         CHECK(!"the producer starts");
         return;
     }
+    pthread_mutex_lock(&subs_lock);
+    while (subs_phase != 1) pthread_cond_wait(&subs_progress, &subs_lock);
+    pthread_mutex_unlock(&subs_lock);
     char line[3072];
     uint64_t total = 0;
     for (uint64_t t = 1; !__atomic_load_n(&subs_done, __ATOMIC_ACQUIRE); t++) {
         perf_sub_frame_end(&subs_producer, 100 * t);
         perf_times_line(&subs_producer, 1, line, sizeof line);
+        if (t == 1) {
+            pthread_mutex_lock(&subs_lock);
+            subs_phase = 2;
+            pthread_cond_signal(&subs_progress);
+            pthread_mutex_unlock(&subs_lock);
+        }
         total++;
     }
     CHECK(!pthread_join(q, NULL) && total > 0);
