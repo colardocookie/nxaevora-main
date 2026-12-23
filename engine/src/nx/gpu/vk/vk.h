@@ -212,6 +212,7 @@ int vk_zt_load(struct StateIo* io);
 void vk_zt_forget(void);
 extern u64 g_vk_finishes, g_vk_finish_ns; /* statistics: vk_finish calls and their wait (the GPU thread idles) */
 void vk_frame_next(void);                 /* ends the frame (a present): the next records in the other slot */
+extern int g_perf_slice_begin;
 void vk_frame_check(void);                /* at the start of a draw or dispatch: ends a frame that has grown too big */
 /* a buffer for GPU -> host copies: record the copy into it, vk_finish(), vk_readback_ready(), then read */
 u8* vk_readback_buffer(u64 size, VkBuffer* buf);

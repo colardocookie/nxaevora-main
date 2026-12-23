@@ -25,6 +25,7 @@
 #include "nx/gpu/vk/uma_own.h"
 #include "nx/gpu/vk/blit_async.h"
 #include "nx/gpu/vk/pipe_overlap.h"
+#include "nx/gpu/vk/slice_begin.h"
 #include "nx/gpu/vk/submit_us.h"
 #include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/copyable_fast.h"
@@ -1016,6 +1017,9 @@ int snx_main(int argc, char** argv) {
         int alias_skip_bad;
         g_perf_alias_skip = gpu_alias_skip_parse(getenv("SNX_ARCEUS_PERF_ALIAS_SKIP"), &alias_skip_bad);
         if (alias_skip_bad) WARN("SNX_ARCEUS_PERF_ALIAS_SKIP expects 0 or 1, keeping off\n");
+        int slice_begin_bad;
+        g_perf_slice_begin = vk_slice_begin_parse(getenv("SNX_ARCEUS_PERF_SLICE_BEGIN"), &slice_begin_bad);
+        if (slice_begin_bad) WARN("SNX_ARCEUS_PERF_SLICE_BEGIN expects 0 or 1, keeping off\n");
         int sample_peek_bad;
         g_perf_sample_peek = vk_sample_peek_parse(getenv("SNX_ARCEUS_PERF_SAMPLE_PEEK"), &sample_peek_bad);
         if (sample_peek_bad) WARN("SNX_ARCEUS_PERF_SAMPLE_PEEK expects 0 or 1, keeping off\n");
