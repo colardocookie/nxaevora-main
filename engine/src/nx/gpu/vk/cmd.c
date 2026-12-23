@@ -11,6 +11,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/submit_us.h"
 #include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/uma_own.h"
@@ -644,10 +645,10 @@ void vk_frame_next(void) {
     g_frame_id++;
 }
 /* the GPU thread's recording time a submission holds at most */
-#define SUBMIT_EVERY_NS 1000000
+uint64_t g_perf_submit_ns = VK_SUBMIT_DEFAULT_NS;
 /* A frame that goes long without a present (a loading screen) still has to hand its pools and rings back: one with
    many submissions or descriptor pools ends here, at the start of a draw or dispatch, before anything is set up.
-   Otherwise what was recorded goes to the GPU once it holds a millisecond of the GPU thread's work. Submissions came
+   By default the GPU gets the recorded commands after a millisecond of work on the GPU thread. Submissions came
    only when something needed results, so in one game the GPU sat idle through the first 12 ms of the frame's 21 ms
    on the GPU thread, got all of it in a burst at the end and finished 6 ms after the GPU thread, while the game
    waited for that frame's fence before submitting the next (34.7 fps, 40.3 with these). Earlier submissions also land
@@ -658,7 +659,7 @@ void vk_frame_check(void) {
     const Frame* f = &g_fr[g_cur];
     if (f->icb >= 128 || f->ipool >= 32 || vk_rec_frame_sets(g_cur) >= 32 * 1024)
         vk_frame_next();
-    else if (f->recording && plat_ns() - g_sub_ns >= SUBMIT_EVERY_NS) {
+    else if (f->recording && plat_ns() - g_sub_ns >= g_perf_submit_ns) {
         perf_submit_why(SW_SLICE);
         submit(NULL, NULL, 1);
     }

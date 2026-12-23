@@ -855,6 +855,7 @@ static inline int perf_level(const char* v, int lo, int top) {
 }
 extern int g_perf_uma_own;
 extern int g_perf_blit_async;
+extern uint64_t g_perf_submit_ns;
 extern int g_perf_guest_read_gpu;
 extern int g_perf_copyable_fast;
 extern int g_perf_rt_sample_hash;
