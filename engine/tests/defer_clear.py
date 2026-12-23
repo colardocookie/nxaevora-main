@@ -35,7 +35,7 @@ enum { VK_ATTACHMENT_LOAD_OP_CLEAR = 1 };
 typedef struct {
     u32 sw, sh, layers, gva;
     uint8_t pending_clear;
-    int layout, att, drawn, pred_undefined, group, member, volume, writes, full;
+    int layout, att, drawn, pred_undefined, group, member, volume, writes, traced, full;
     struct { int vk, stencil; } f;
     Value pending_clear_val;
     VkRect2D pending_clear_rect;
@@ -50,6 +50,11 @@ enum { VK_IMAGE_LAYOUT_UNDEFINED, PE_TARGET };
 static void vk_render_end(void) { ends++; g_rp.open = 0; }
 static void perf_pass_why(int why) { assert(why == PE_TARGET); reasons++; }
 #define vk_bls_diag4_clear(...) diag++
+enum { XFB_ORDER_SRC_CLEAR = 1 };
+static void xfb_order_target_write(Surf* s, u8 src) {
+    assert(src == XFB_ORDER_SRC_CLEAR);
+    s->traced++;
+}
 #define vk_surf_wrote(s) (s)->writes++
 #define vk_rt_drawn_full(s) (s)->full++
 static float scale = 1;
@@ -168,6 +173,7 @@ int main(void) {
     g_rp.rt[0] = &c; assert(!BOTH(3)); g_rp.rt[0] = NULL;
     g_rp.zt = &z; assert(!BOTH(3)); g_rp.zt = NULL;
     assert(!diag && !c.writes && !z.writes && !c.pending_clear && !z.pending_clear);
+    assert(!c.traced && !z.traced);
     u32 *r = ch.r3d;
     r[0x43E] = 0x100;
     r[0x380] = 1;
@@ -177,6 +183,7 @@ int main(void) {
     assert(!BOTH(3));
     g_perf_defer_clear = 1;
     assert(BOTH(3)); /* exact */
+    assert(c.traced == 1 && z.traced == 1);
     r[0x381] = 9 << 16;
     r[0x382] = 10 << 16;
     assert(BOTH(3)); /* clipped */
@@ -203,6 +210,8 @@ int main(void) {
     r[0x382] = 3 << 16;
     diag = 0;
     assert(BOTH(3) && diag == 1 && c.writes && c.full && z.writes && z.full && !z.pred_undefined);
+    assert(c.traced == c.writes && z.traced == z.writes);
+    const int color_events = c.traced, depth_events = z.traced;
     VkRenderingAttachmentInfo a = {0};
     clear_load(&c, (VkExtent2D){7,6}, 1, &a);
     clear_load(&c, (VkExtent2D){8,5}, 1, &a);
@@ -213,6 +222,7 @@ int main(void) {
     assert(z.pending_clear == (VK_PC_DEPTH | VK_PC_STENCIL));
     begin(&z, ext, 0, 1, 1);
     assert(!flushed && !z.pending_clear && !g_dc_stats.deferred && !g_dc_stats.loads);
+    assert(c.traced == color_events && z.traced == depth_events);
     vk_defer_clear_line(600);
     assert(!logs);
     g_perf_times = 1;
@@ -304,6 +314,7 @@ int main(void) {
     assert(color_begin(&c, ext, 4, 1) == 4);
     assert(color_begin(&c, ext, 0, 0) == 0);
     assert(!commands && !flushed && !c.pending_clear);
+    assert(c.traced == 1 && !z.traced);
     r[0x381] = 60 << 16;
     assert(!COLOR() && !Z(1,0));
     assert(g_dc_stats.reject[DC_REJ_SUB_UNDEF] == 2);

@@ -815,6 +815,7 @@ static int defer_clear(GpuChannel* ch, Surf** rt, Surf* zt, u32 n, u32 slot, u32
         c->pending_clear_rect = rect;
         c->pending_clear = VK_PC_COLOR;
         vk_surf_wrote(c);
+        xfb_order_target_write(c, XFB_ORDER_SRC_CLEAR);
         if (vk_dc_rect_is_full(r, c->sw, c->sh))
             vk_rt_drawn_full(c);
         else
@@ -832,6 +833,7 @@ static int defer_clear(GpuChannel* ch, Surf** rt, Surf* zt, u32 n, u32 slot, u32
         }
         zt->pred_undefined = 0;
         vk_surf_wrote(zt);
+        xfb_order_target_write(zt, XFB_ORDER_SRC_CLEAR);
         if (vk_dc_rect_is_full(r, zt->sw, zt->sh) && do_depth && (!zt->f.stencil || do_stencil))
             vk_rt_drawn_full(zt);
         else
