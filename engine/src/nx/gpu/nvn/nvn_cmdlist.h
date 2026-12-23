@@ -72,8 +72,8 @@ typedef enum {
 #define NVN_REPORT_TYPE_MAX   16u /* report types 0 to 16 (16 is the timestamp report) */
 #define NVN_IMAGE_BINDS_MAX   16u /* the most handles of one BindImages call */
 
-/* a pool or a texture is named by address and generation (nvn_objtab) and read at replay */
-typedef struct { uint64_t pool; uint32_t generation, reserved; } NvnOpPool;
+/* a pool is named by address, legacy generation and native epoch (nvn_objtab) and read at replay */
+typedef struct { uint64_t pool; uint32_t generation, native_epoch; } NvnOpPool;
 typedef struct { uint32_t index; float x, y, width, height; } NvnOpViewport;
 typedef struct { uint32_t index; int32_t x, y, width, height; } NvnOpScissor;
 typedef struct { uint32_t index, mask; uint32_t color[4]; } NvnOpClearColor; /* the float bits as the game gave them */
@@ -436,6 +436,7 @@ _Static_assert(NVN_UPDATE_UNIFORM_HEADER_BYTES == sizeof(NvnOpUpdateUniform),
 _Static_assert(4u * NVN_UPDATE_UNIFORM_DATA_WORDS <= NVN_OP_MAX_PAYLOAD - sizeof(NvnOpUpdateUniform),
                "the update data words of one op fit its payload");
 _Static_assert(sizeof(NvnOpBindProgram) <= NVN_OP_MAX_PAYLOAD, "NvnOpBindProgram fits an op payload");
+_Static_assert(sizeof(NvnOpPool) == 16u, "texture pool op is 16 bytes");
 
 /* bytes: the padded raw payload size, a multiple of NVN_OP_ALIGN. The native side blocks live in list->side, not in
    this payload. */

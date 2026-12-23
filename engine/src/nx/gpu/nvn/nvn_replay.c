@@ -300,7 +300,7 @@ static int replay_alpha_ref(const NvnReplayEnv* env, NvnReplayStats* stats, cons
     return 1;
 }
 
-static int replay_bind_texture(const NvnReplayEnv* env, NvnReplayStats* stats, const NvnOpBindTexture* op) {
+static int replay_bind_texture_raw(const NvnReplayEnv* env, NvnReplayStats* stats, const NvnOpBindTexture* op) {
     int (*bind)(void*, uint32_t, uint32_t, uint64_t) =
         op->plural ? env->bind_texture_plural : env->bind_texture;
     if (!bind || !bind(env->ctx, op->stage, op->slot, op->handle)) {
@@ -310,12 +310,60 @@ static int replay_bind_texture(const NvnReplayEnv* env, NvnReplayStats* stats, c
     return 1;
 }
 
-static int replay_bind_buffer(const NvnReplayEnv* env, NvnReplayStats* stats, const NvnOpBindBuffer* op) {
+static int replay_bind_texture(const NvnReplayEnv* env, NvnReplayStats* stats, const NvnOpBindTexture* op,
+                               const void* side_block, uint32_t side_bytes) {
+    if (env->bind_texture_native && side_block) {
+        if (side_bytes != sizeof(NvnNativeBindTexture)) {
+            stats->side_fallback++;
+            if (env->side_fallback) env->side_fallback(env->ctx, "side size", NVN_OP_BIND_TEXTURE);
+            return replay_bind_texture_raw(env, stats, op);
+        }
+        NvnNativeBindTexture native;
+        memcpy(&native, side_block, sizeof native);
+        const int result = env->bind_texture_native(env->ctx, op, &native);
+        if (result == 1) {
+            stats->side_used++;
+            return 1;
+        }
+        if (result < 0) {
+            replay_fault(env, stats, "bind texture", op->handle);
+            return 0;
+        }
+        stats->side_fallback++;
+    }
+    return replay_bind_texture_raw(env, stats, op);
+}
+
+static int replay_bind_buffer_raw(const NvnReplayEnv* env, NvnReplayStats* stats, const NvnOpBindBuffer* op) {
     if (!env->bind_buffer || !env->bind_buffer(env->ctx, op)) {
         replay_fault(env, stats, "bind buffer", op->addr);
         return 0;
     }
     return 1;
+}
+
+static int replay_bind_buffer(const NvnReplayEnv* env, NvnReplayStats* stats, const NvnOpBindBuffer* op,
+                              const void* side_block, uint32_t side_bytes) {
+    if (env->bind_buffer_native && side_block) {
+        if (side_bytes != sizeof(NvnNativeBindBuffer)) {
+            stats->side_fallback++;
+            if (env->side_fallback) env->side_fallback(env->ctx, "side size", NVN_OP_BIND_BUFFER);
+            return replay_bind_buffer_raw(env, stats, op);
+        }
+        NvnNativeBindBuffer native;
+        memcpy(&native, side_block, sizeof native);
+        const int result = env->bind_buffer_native(env->ctx, op, &native);
+        if (result == 1) {
+            stats->side_used++;
+            return 1;
+        }
+        if (result < 0) {
+            replay_fault(env, stats, "bind buffer", op->addr);
+            return 0;
+        }
+        stats->side_fallback++;
+    }
+    return replay_bind_buffer_raw(env, stats, op);
 }
 
 static int replay_bind_state(const NvnReplayEnv* env, NvnReplayStats* stats, const NvnOpBindState* op) {
@@ -427,7 +475,7 @@ static int replay_call(const NvnReplayEnv* env, NvnReplayStats* stats, const Nvn
 }
 
 static void replay_op(const NvnReplayEnv* env, NvnReplayStats* stats, const NvnOpHeader* header, const void* payload,
-                      uint32_t depth) {
+                      uint32_t depth, const void* side_block, uint32_t side_bytes) {
     int ok;
     switch (header->code) {
     case NVN_OP_SET_TEXTURE_POOL:
@@ -486,14 +534,14 @@ static void replay_op(const NvnReplayEnv* env, NvnReplayStats* stats, const NvnO
             replay_fault(env, stats, "op size", header->code);
             return;
         }
-        ok = replay_bind_texture(env, stats, payload);
+        ok = replay_bind_texture(env, stats, payload, side_block, side_bytes);
         break;
     case NVN_OP_BIND_BUFFER:
         if (!payload_matches(header, sizeof(NvnOpBindBuffer))) {
             replay_fault(env, stats, "op size", header->code);
             return;
         }
-        ok = replay_bind_buffer(env, stats, payload);
+        ok = replay_bind_buffer(env, stats, payload, side_block, side_bytes);
         break;
     case NVN_OP_BIND_STATE:
         if (!payload_matches(header, sizeof(NvnOpBindState))) {
@@ -737,10 +785,29 @@ static void replay_op(const NvnReplayEnv* env, NvnReplayStats* stats, const NvnO
 }
 
 static void replay_list_at(const NvnReplayEnv* env, const NvnOpList* list, NvnReplayStats* stats, uint32_t depth) {
+    const int consume_side = env->asagiri_native && (env->bind_texture_native || env->bind_buffer_native);
+    const NvnNativeSide* side = consume_side ? list->side : NULL;
+    if (side && !nvn_side_valid(side)) {
+        stats->side_malformed++;
+        if (env->side_fallback) env->side_fallback(env->ctx, "side malformed", side->bytes);
+        side = NULL;
+    }
+    size_t side_pos = NVN_SIDE_HEADER_BYTES;
+    uint32_t side_ordinal = 0, side_bytes = 0;
+    const void* side_block = NULL;
+    int have_side = side && nvn_side_next(side, &side_pos, &side_ordinal, &side_block, &side_bytes);
     size_t pos = 0;
+    uint32_t ordinal = 0;
     NvnOpHeader header;
     const void* payload;
-    while (nvn_oplist_next(list, &pos, &header, &payload)) replay_op(env, stats, &header, payload, depth);
+    while (nvn_oplist_next(list, &pos, &header, &payload)) {
+        while (have_side && side_ordinal < ordinal)
+            have_side = nvn_side_next(side, &side_pos, &side_ordinal, &side_block, &side_bytes);
+        const int matched = have_side && side_ordinal == ordinal;
+        replay_op(env, stats, &header, payload, depth, matched ? side_block : NULL, matched ? side_bytes : 0u);
+        if (matched) have_side = nvn_side_next(side, &side_pos, &side_ordinal, &side_block, &side_bytes);
+        ordinal++;
+    }
 }
 
 void nvn_replay_list(const NvnReplayEnv* env, const NvnOpList* list, NvnReplayStats* stats) {

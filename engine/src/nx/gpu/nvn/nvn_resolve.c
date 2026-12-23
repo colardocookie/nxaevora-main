@@ -64,13 +64,16 @@ static int map_grow(NvnTextureIndexMap* map) {
     return 1;
 }
 
-/* Stores one entry in an existing bucket: replaces an equal (pool, pool_generation) or appends. */
+/* Stores one entry in an existing bucket: replaces an equal pool (the native epoch is updated) or appends.
+   Only one objtab record can be live at a pool address, so an entry with an older epoch at the same address is
+   obsolete once the address names a new object. */
 static int bucket_remember(NvnTextureIndexBucket* b, uint64_t pool, uint32_t pool_generation, uint64_t texture,
                            uint32_t texture_generation) {
     for (uint32_t i = 0; i < b->count; i++) {
-        if (b->entry[i].pool == pool && b->entry[i].pool_generation == pool_generation) {
+        if (b->entry[i].pool == pool) {
             b->entry[i].texture = texture;
             b->entry[i].texture_generation = texture_generation;
+            b->entry[i].pool_generation = pool_generation;
             return 1;
         }
     }

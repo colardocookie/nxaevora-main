@@ -20,7 +20,8 @@ static int failures;
 enum {
     MOCK_MAX_WRITES = 512,
     MOCK_MAX_LISTS = 16,
-    MOCK_MAX_POOLS = 8
+    MOCK_MAX_POOLS = 8,
+    MOCK_MAX_NATIVE = 8
 };
 
 typedef struct { uint32_t method, value; } MockWrite;
@@ -44,9 +45,23 @@ typedef struct {
     uint32_t bind_texture_calls;
     uint32_t bind_stage, bind_slot;
     uint64_t bind_handle;
+    uint32_t bind_texture_plural_calls;
+    uint32_t bind_plural_stage, bind_plural_slot;
+    uint64_t bind_plural_handle;
+    int bind_texture_native_ret;
+    uint32_t bind_texture_native_calls;
+    NvnOpBindTexture native_texture_ops[MOCK_MAX_NATIVE];
+    NvnNativeBindTexture native_texture_payloads[MOCK_MAX_NATIVE];
     int bind_buffer_ok;
     uint32_t bind_buffer_calls;
     NvnOpBindBuffer bind_buffer_op;
+    int bind_buffer_native_ret;
+    uint32_t bind_buffer_native_calls;
+    NvnOpBindBuffer native_buffer_ops[MOCK_MAX_NATIVE];
+    NvnNativeBindBuffer native_buffer_payloads[MOCK_MAX_NATIVE];
+    uint32_t side_fallback_calls;
+    const char* last_side_fallback;
+    uint64_t last_side_fallback_value;
     int bind_state_ok;
     uint32_t bind_state_calls;
     NvnOpBindState bind_state_op;
@@ -142,11 +157,47 @@ static int mock_bind_texture(void* ctx, uint32_t stage, uint32_t slot, uint64_t 
     return k->bind_texture_ok;
 }
 
+static int mock_bind_texture_plural(void* ctx, uint32_t stage, uint32_t slot, uint64_t handle) {
+    Mock* k = ctx;
+    k->bind_texture_plural_calls++;
+    k->bind_plural_stage = stage;
+    k->bind_plural_slot = slot;
+    k->bind_plural_handle = handle;
+    return k->bind_texture_ok;
+}
+
 static int mock_bind_buffer(void* ctx, const NvnOpBindBuffer* op) {
     Mock* k = ctx;
     k->bind_buffer_calls++;
     k->bind_buffer_op = *op;
     return k->bind_buffer_ok;
+}
+
+static int mock_bind_texture_native(void* ctx, const NvnOpBindTexture* op, const NvnNativeBindTexture* native) {
+    Mock* k = ctx;
+    const uint32_t i = k->bind_texture_native_calls++;
+    if (i < MOCK_MAX_NATIVE && op && native) {
+        k->native_texture_ops[i] = *op;
+        k->native_texture_payloads[i] = *native;
+    }
+    return k->bind_texture_native_ret;
+}
+
+static int mock_bind_buffer_native(void* ctx, const NvnOpBindBuffer* op, const NvnNativeBindBuffer* native) {
+    Mock* k = ctx;
+    const uint32_t i = k->bind_buffer_native_calls++;
+    if (i < MOCK_MAX_NATIVE && op && native) {
+        k->native_buffer_ops[i] = *op;
+        k->native_buffer_payloads[i] = *native;
+    }
+    return k->bind_buffer_native_ret;
+}
+
+static void mock_side_fallback(void* ctx, const char* what, uint64_t value) {
+    Mock* k = ctx;
+    k->side_fallback_calls++;
+    k->last_side_fallback = what;
+    k->last_side_fallback_value = value;
 }
 
 static int mock_bind_state(void* ctx, const NvnOpBindState* op) {
@@ -279,7 +330,11 @@ static NvnReplayEnv make_env(Mock* k) {
     env.find_list = mock_find_list;
     env.descriptor_pool = mock_descriptor_pool;
     env.bind_texture = mock_bind_texture;
+    env.bind_texture_plural = mock_bind_texture_plural;
+    env.bind_texture_native = mock_bind_texture_native;
     env.bind_buffer = mock_bind_buffer;
+    env.bind_buffer_native = mock_bind_buffer_native;
+    env.side_fallback = mock_side_fallback;
     env.bind_state = mock_bind_state;
     env.draw = mock_draw;
     env.dispatch = mock_dispatch;
@@ -298,6 +353,42 @@ static void mock_add_list(Mock* k, uint64_t handle, const NvnOpList* list) {
 
 static void mock_add_pool(Mock* k, NvnOpCode op, uint64_t pool, uint64_t base, uint32_t count) {
     k->pools[k->pool_count++] = (MockPool){op, pool, base, count};
+}
+
+static NvnNativeBindTexture mock_native_texture(uint64_t texture, uint32_t generation, uint32_t resolved) {
+    NvnNativeBindTexture b;
+    memset(&b, 0, sizeof b);
+    b.header.native_version = NVN_NATIVE_VERSION;
+    b.header.native_bytes = (uint32_t)sizeof b;
+    b.texture = texture;
+    b.generation = generation;
+    b.resolved = resolved;
+    return b;
+}
+
+static NvnNativeBindBuffer mock_native_buffer(uint64_t buffer, uint32_t generation, uint32_t resolved) {
+    NvnNativeBindBuffer b;
+    memset(&b, 0, sizeof b);
+    b.header.native_version = NVN_NATIVE_VERSION;
+    b.header.native_bytes = (uint32_t)sizeof b;
+    b.buffer = buffer;
+    b.generation = generation;
+    b.resolved = resolved;
+    return b;
+}
+
+static int mock_side_append(NvnOpList* l, NvnOpCode code, uint32_t ordinal, const void* block, uint32_t bytes) {
+    const int saved = g_nvn_asagiri_native;
+    g_nvn_asagiri_native = 1;
+    const int ok = nvn_oplist_side_append(l, code, ordinal, block, bytes);
+    g_nvn_asagiri_native = saved;
+    return ok;
+}
+
+static void mock_side_corrupt_version(NvnNativeSide* side) {
+    if (!side || !side->data) return;
+    NvnNativeSideHeader* header = (NvnNativeSideHeader*)side->data;
+    header->native_version = NVN_NATIVE_VERSION + 1u;
 }
 
 static int has_method(const Mock* k, uint32_t method) {
@@ -1411,23 +1502,265 @@ static void test_bind_texture_side_ignored(void) {
     NvnOpList l = {0};
     NvnReplayStats st = {0};
     k.bind_texture_ok = 1;
+    k.bind_texture_native_ret = 1;
+    env.asagiri_native = 0;
     NvnOpBindTexture bind = {3, 11, 0x110000147ull, 0};
-    NvnNativeBindTexture side;
-    memset(&side, 0, sizeof side);
-    side.header.native_version = NVN_NATIVE_VERSION;
-    side.header.native_bytes = (uint32_t)sizeof side;
-    side.texture = 0xDEADBEEFull;
-    side.generation = 9u;
-    side.resolved = 0u;
+    NvnNativeBindTexture side = mock_native_texture(0xDEADBEEFull, 9u, 0u);
     CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
-    g_nvn_asagiri_native = 1;
-    CHECK(nvn_oplist_side_append(&l, NVN_OP_BIND_TEXTURE, 0, &side, sizeof side));
-    g_nvn_asagiri_native = 0;
+    CHECK(mock_side_append(&l, NVN_OP_BIND_TEXTURE, 0, &side, sizeof side));
     CHECK(l.side != NULL);
     nvn_replay_list(&env, &l, &st);
     CHECK(k.bind_texture_calls == 1 && k.bind_stage == 3 && k.bind_slot == 11);
+    CHECK(k.bind_texture_native_calls == 0 && k.side_fallback_calls == 0);
+    CHECK(st.side_used == 0 && st.side_fallback == 0 && st.side_malformed == 0);
     CHECK(st.faults == 0 && st.replayed[NVN_OP_BIND_TEXTURE] == 1);
     nvn_oplist_free(&l);
+}
+
+static void test_native_side_valid_consumed(void) {
+    Mock k = {0};
+    NvnReplayEnv env = make_env(&k);
+    NvnOpList top = {0};
+    NvnOpList child = {0};
+    NvnReplayStats st = {0};
+    k.bind_texture_ok = 1;
+    k.bind_buffer_ok = 1;
+    k.bind_texture_native_ret = 1;
+    k.bind_buffer_native_ret = 1;
+    env.asagiri_native = 1;
+    NvnOpBarrier barrier = {0x1u, 0u};
+    NvnOpBindTexture tex_singular = {3, 11, 0x110000147ull, 0};
+    NvnOpBindBuffer buffer = {NVN_BIND_UNIFORM, 2, 5, 0, 0x400000000ull, 32};
+    NvnOpBindTexture tex_plural = {1, 4, 0x220000033ull, 1};
+    NvnOpCall call = {0x200u};
+    NvnOpBindTexture tex_child = {0, 2, 0x330000055ull, 0};
+    NvnNativeBindTexture native_tex_singular = mock_native_texture(0x1111222233334444ull, 7u, 1u);
+    NvnNativeBindBuffer native_buffer = mock_native_buffer(0x5555666677778888ull, 8u, 1u);
+    NvnNativeBindTexture native_tex_plural = mock_native_texture(0x9999aaaabbbbccccull, 9u, 1u);
+    NvnNativeBindTexture native_tex_child = mock_native_texture(0xddddeeeeffff0001ull, 10u, 1u);
+    CHECK(nvn_oplist_append(&top, NVN_OP_BARRIER, &barrier, sizeof barrier));                /* ordinal 0 */
+    CHECK(nvn_oplist_append(&top, NVN_OP_BIND_TEXTURE, &tex_singular, sizeof tex_singular)); /* ordinal 1 */
+    CHECK(nvn_oplist_append(&top, NVN_OP_BIND_BUFFER, &buffer, sizeof buffer));              /* ordinal 2 */
+    CHECK(nvn_oplist_append(&top, NVN_OP_BIND_TEXTURE, &tex_plural, sizeof tex_plural));     /* ordinal 3 */
+    CHECK(nvn_oplist_append(&top, NVN_OP_CALL, &call, sizeof call));                         /* ordinal 4 */
+    CHECK(mock_side_append(&top, NVN_OP_BIND_TEXTURE, 1, &native_tex_singular, sizeof native_tex_singular));
+    CHECK(mock_side_append(&top, NVN_OP_BIND_BUFFER, 2, &native_buffer, sizeof native_buffer));
+    CHECK(mock_side_append(&top, NVN_OP_BIND_TEXTURE, 3, &native_tex_plural, sizeof native_tex_plural));
+    CHECK(nvn_oplist_append(&child, NVN_OP_BIND_TEXTURE, &tex_child, sizeof tex_child));     /* new ordinal 0 */
+    CHECK(mock_side_append(&child, NVN_OP_BIND_TEXTURE, 0, &native_tex_child, sizeof native_tex_child));
+    mock_add_list(&k, 0x200u, &child);
+    nvn_replay_list(&env, &top, &st);
+    CHECK(k.bind_texture_native_calls == 3 && k.bind_buffer_native_calls == 1);
+    CHECK(k.bind_texture_calls == 0 && k.bind_texture_plural_calls == 0 && k.bind_buffer_calls == 0);
+    CHECK(!memcmp(&k.native_texture_ops[0], &tex_singular, sizeof tex_singular));
+    CHECK(!memcmp(&k.native_texture_payloads[0], &native_tex_singular, sizeof native_tex_singular));
+    CHECK(!memcmp(&k.native_texture_ops[1], &tex_plural, sizeof tex_plural));
+    CHECK(!memcmp(&k.native_texture_payloads[1], &native_tex_plural, sizeof native_tex_plural));
+    CHECK(!memcmp(&k.native_texture_ops[2], &tex_child, sizeof tex_child));
+    CHECK(!memcmp(&k.native_texture_payloads[2], &native_tex_child, sizeof native_tex_child));
+    CHECK(!memcmp(&k.native_buffer_ops[0], &buffer, sizeof buffer));
+    CHECK(!memcmp(&k.native_buffer_payloads[0], &native_buffer, sizeof native_buffer));
+    CHECK(st.side_used == 4 && st.side_fallback == 0 && st.side_malformed == 0 && st.faults == 0);
+    CHECK(k.side_fallback_calls == 0);
+    CHECK(st.replayed[NVN_OP_BARRIER] == 1 && st.replayed[NVN_OP_BIND_TEXTURE] == 3);
+    CHECK(st.replayed[NVN_OP_BIND_BUFFER] == 1 && st.replayed[NVN_OP_CALL] == 1);
+    nvn_oplist_free(&top);
+    nvn_oplist_free(&child);
+}
+
+static void test_native_side_stale_fallback(void) {
+    Mock k = {0};
+    NvnReplayEnv env = make_env(&k);
+    NvnOpList l = {0};
+    NvnReplayStats st = {0};
+    k.bind_texture_ok = 1;
+    k.bind_buffer_ok = 1;
+    k.bind_texture_native_ret = 0;
+    k.bind_buffer_native_ret = 0;
+    env.asagiri_native = 1;
+    NvnOpBindTexture tex_singular = {3, 11, 0x110000147ull, 0};
+    NvnOpBindTexture tex_plural = {1, 4, 0x220000033ull, 1};
+    NvnOpBindBuffer buffer = {NVN_BIND_UNIFORM, 2, 5, 0, 0x400000000ull, 32};
+    NvnNativeBindTexture native_tex_singular = mock_native_texture(0x1111222233334444ull, 7u, 1u);
+    NvnNativeBindTexture native_tex_plural = mock_native_texture(0x9999aaaabbbbccccull, 9u, 1u);
+    NvnNativeBindBuffer native_buffer = mock_native_buffer(0x5555666677778888ull, 8u, 1u);
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &tex_singular, sizeof tex_singular));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &tex_plural, sizeof tex_plural));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_BUFFER, &buffer, sizeof buffer));
+    CHECK(mock_side_append(&l, NVN_OP_BIND_TEXTURE, 0, &native_tex_singular, sizeof native_tex_singular));
+    CHECK(mock_side_append(&l, NVN_OP_BIND_TEXTURE, 1, &native_tex_plural, sizeof native_tex_plural));
+    CHECK(mock_side_append(&l, NVN_OP_BIND_BUFFER, 2, &native_buffer, sizeof native_buffer));
+    nvn_replay_list(&env, &l, &st);
+    CHECK(k.bind_texture_native_calls == 2 && k.bind_buffer_native_calls == 1);
+    CHECK(k.bind_texture_calls == 1 && k.bind_stage == 3 && k.bind_slot == 11);
+    CHECK(k.bind_handle == 0x110000147ull);
+    CHECK(k.bind_texture_plural_calls == 1 && k.bind_plural_stage == 1 && k.bind_plural_slot == 4);
+    CHECK(k.bind_plural_handle == 0x220000033ull);
+    CHECK(k.bind_buffer_calls == 1 && !memcmp(&k.bind_buffer_op, &buffer, sizeof buffer));
+    CHECK(st.side_used == 0 && st.side_fallback == 3 && st.side_malformed == 0 && st.faults == 0);
+    CHECK(k.side_fallback_calls == 0);
+    CHECK(st.replayed[NVN_OP_BIND_TEXTURE] == 2 && st.replayed[NVN_OP_BIND_BUFFER] == 1);
+    nvn_oplist_free(&l);
+}
+
+static void test_native_side_refused_no_double_exec(void) {
+    Mock k = {0};
+    NvnReplayEnv env = make_env(&k);
+    NvnOpList l = {0};
+    NvnReplayStats st = {0};
+    k.bind_texture_ok = 1;
+    k.bind_buffer_ok = 1;
+    k.bind_texture_native_ret = -1;
+    k.bind_buffer_native_ret = -1;
+    env.asagiri_native = 1;
+    NvnOpBindTexture tex = {3, 11, 0x110000147ull, 0};
+    NvnOpBindBuffer buffer = {NVN_BIND_UNIFORM, 2, 5, 0, 0x400000000ull, 32};
+    NvnNativeBindTexture native_tex = mock_native_texture(0x1111222233334444ull, 7u, 1u);
+    NvnNativeBindBuffer native_buffer = mock_native_buffer(0x5555666677778888ull, 8u, 1u);
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &tex, sizeof tex));
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_BUFFER, &buffer, sizeof buffer));
+    CHECK(mock_side_append(&l, NVN_OP_BIND_TEXTURE, 0, &native_tex, sizeof native_tex));
+    CHECK(mock_side_append(&l, NVN_OP_BIND_BUFFER, 1, &native_buffer, sizeof native_buffer));
+    nvn_replay_list(&env, &l, &st);
+    CHECK(k.bind_texture_native_calls == 1 && k.bind_buffer_native_calls == 1);
+    CHECK(k.bind_texture_calls == 0 && k.bind_texture_plural_calls == 0 && k.bind_buffer_calls == 0);
+    CHECK(st.faults == 2 && k.fault_count == 2 && k.side_fallback_calls == 0);
+    CHECK(st.side_used == 0 && st.side_fallback == 0 && st.side_malformed == 0);
+    CHECK(st.replayed[NVN_OP_BIND_TEXTURE] == 0 && st.replayed[NVN_OP_BIND_BUFFER] == 0);
+    CHECK(k.last_fault && !strcmp(k.last_fault, "bind buffer") && k.last_fault_value == buffer.addr);
+    nvn_oplist_free(&l);
+}
+
+static void test_native_side_malformed_and_bad_size(void) {
+    {
+        Mock k = {0};
+        NvnReplayEnv env = make_env(&k);
+        NvnOpList l = {0};
+        NvnReplayStats st = {0};
+        k.bind_texture_ok = 1;
+        k.bind_texture_native_ret = 1;
+        env.asagiri_native = 1;
+        NvnOpBindTexture bind = {3, 11, 0x110000147ull, 0};
+        NvnNativeBindTexture side = mock_native_texture(0x1111222233334444ull, 7u, 1u);
+        CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+        CHECK(mock_side_append(&l, NVN_OP_BIND_TEXTURE, 0, &side, sizeof side));
+        CHECK(l.side != NULL);
+        const uint64_t side_bytes = l.side ? l.side->bytes : 0;
+        mock_side_corrupt_version(l.side);
+        nvn_replay_list(&env, &l, &st);
+        CHECK(k.bind_texture_native_calls == 0 && k.bind_texture_calls == 1);
+        CHECK(k.bind_stage == 3 && k.bind_slot == 11 && k.bind_handle == 0x110000147ull);
+        CHECK(k.side_fallback_calls == 1 && k.last_side_fallback && !strcmp(k.last_side_fallback, "side malformed"));
+        CHECK(k.last_side_fallback_value == side_bytes);
+        CHECK(st.side_malformed == 1 && st.side_fallback == 0 && st.side_used == 0 && st.faults == 0);
+        CHECK(st.replayed[NVN_OP_BIND_TEXTURE] == 1);
+        nvn_oplist_free(&l);
+    }
+    {
+        Mock k = {0};
+        NvnReplayEnv env = make_env(&k);
+        NvnOpList l = {0};
+        NvnReplayStats st = {0};
+        k.bind_texture_ok = 1;
+        k.bind_texture_native_ret = 1;
+        env.asagiri_native = 1;
+        NvnOpBindTexture bind = {3, 11, 0x110000147ull, 0};
+        struct { NvnNativeHeader header; uint32_t pad[2]; } small = {{NVN_NATIVE_VERSION, 16u}, {0u, 0u}};
+        CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+        CHECK(mock_side_append(&l, NVN_OP_BIND_TEXTURE, 0, &small, sizeof small));
+        nvn_replay_list(&env, &l, &st);
+        CHECK(k.bind_texture_native_calls == 0 && k.bind_texture_calls == 1);
+        CHECK(k.side_fallback_calls == 1 && k.last_side_fallback && !strcmp(k.last_side_fallback, "side size"));
+        CHECK(k.last_side_fallback_value == NVN_OP_BIND_TEXTURE);
+        CHECK(st.side_malformed == 0 && st.side_fallback == 1 && st.side_used == 0 && st.faults == 0);
+        CHECK(st.replayed[NVN_OP_BIND_TEXTURE] == 1);
+        nvn_oplist_free(&l);
+    }
+    {
+        Mock k = {0};
+        NvnReplayEnv env = make_env(&k);
+        NvnOpList l = {0};
+        NvnReplayStats st = {0};
+        k.bind_buffer_ok = 1;
+        k.bind_buffer_native_ret = 1;
+        env.asagiri_native = 1;
+        NvnOpBindBuffer buffer = {NVN_BIND_UNIFORM, 2, 5, 0, 0x400000000ull, 32};
+        struct { NvnNativeHeader header; uint32_t pad[2]; } small = {{NVN_NATIVE_VERSION, 16u}, {0u, 0u}};
+        CHECK(nvn_oplist_append(&l, NVN_OP_BIND_BUFFER, &buffer, sizeof buffer));
+        CHECK(mock_side_append(&l, NVN_OP_BIND_BUFFER, 0, &small, sizeof small));
+        nvn_replay_list(&env, &l, &st);
+        CHECK(k.bind_buffer_native_calls == 0 && k.bind_buffer_calls == 1);
+        CHECK(k.side_fallback_calls == 1 && k.last_side_fallback && !strcmp(k.last_side_fallback, "side size"));
+        CHECK(k.last_side_fallback_value == NVN_OP_BIND_BUFFER);
+        CHECK(st.side_malformed == 0 && st.side_fallback == 1 && st.side_used == 0 && st.faults == 0);
+        CHECK(st.replayed[NVN_OP_BIND_BUFFER] == 1);
+        nvn_oplist_free(&l);
+    }
+}
+
+static void test_native_side_switch_off_ignores_malformed(void) {
+    Mock k = {0};
+    NvnReplayEnv env = make_env(&k);
+    NvnOpList l = {0};
+    NvnReplayStats st = {0};
+    k.bind_texture_ok = 1;
+    k.bind_texture_native_ret = 1;
+    env.asagiri_native = 0;
+    NvnOpBindTexture bind = {3, 11, 0x110000147ull, 0};
+    NvnNativeBindTexture side = mock_native_texture(0x1111222233334444ull, 7u, 1u);
+    CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+    CHECK(mock_side_append(&l, NVN_OP_BIND_TEXTURE, 0, &side, sizeof side));
+    mock_side_corrupt_version(l.side);
+    nvn_replay_list(&env, &l, &st);
+    CHECK(k.bind_texture_native_calls == 0 && k.side_fallback_calls == 0);
+    CHECK(st.side_used == 0 && st.side_fallback == 0 && st.side_malformed == 0 && st.faults == 0);
+    CHECK(k.bind_texture_calls == 1 && st.replayed[NVN_OP_BIND_TEXTURE] == 1);
+    nvn_oplist_free(&l);
+}
+
+static void test_native_side_null_callbacks_raw_only(void) {
+    {
+        Mock k = {0};
+        NvnReplayEnv env = make_env(&k);
+        NvnOpList l = {0};
+        NvnReplayStats st = {0};
+        k.bind_texture_ok = 1;
+        k.bind_texture_native_ret = 1;
+        env.asagiri_native = 1;
+        env.bind_texture_native = NULL;
+        env.bind_buffer_native = NULL;
+        NvnOpBindTexture bind = {3, 11, 0x110000147ull, 0};
+        NvnNativeBindTexture side = mock_native_texture(0x1111222233334444ull, 7u, 1u);
+        CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+        CHECK(mock_side_append(&l, NVN_OP_BIND_TEXTURE, 0, &side, sizeof side));
+        mock_side_corrupt_version(l.side);
+        nvn_replay_list(&env, &l, &st);
+        CHECK(k.bind_texture_native_calls == 0 && k.bind_texture_calls == 1);
+        CHECK(k.side_fallback_calls == 0);
+        CHECK(st.side_used == 0 && st.side_fallback == 0 && st.side_malformed == 0 && st.faults == 0);
+        CHECK(st.replayed[NVN_OP_BIND_TEXTURE] == 1);
+        nvn_oplist_free(&l);
+    }
+    {
+        Mock k = {0};
+        NvnReplayEnv env = make_env(&k);
+        NvnOpList l = {0};
+        NvnReplayStats st = {0};
+        k.bind_texture_ok = 1;
+        k.bind_buffer_native_ret = 1;
+        env.asagiri_native = 1;
+        env.bind_texture_native = NULL;
+        NvnOpBindTexture bind = {3, 11, 0x110000147ull, 0};
+        NvnNativeBindTexture side = mock_native_texture(0x1111222233334444ull, 7u, 1u);
+        CHECK(nvn_oplist_append(&l, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+        CHECK(mock_side_append(&l, NVN_OP_BIND_TEXTURE, 0, &side, sizeof side));
+        nvn_replay_list(&env, &l, &st);
+        CHECK(k.bind_texture_native_calls == 0 && k.bind_texture_calls == 1);
+        CHECK(k.side_fallback_calls == 0);
+        CHECK(st.side_used == 0 && st.side_fallback == 0 && st.side_malformed == 0 && st.faults == 0);
+        CHECK(st.replayed[NVN_OP_BIND_TEXTURE] == 1);
+        nvn_oplist_free(&l);
+    }
 }
 
 static void test_unknown_op(void) {
@@ -1809,6 +2142,12 @@ int main(void) {
     test_call_depth();
     test_bad_payload();
     test_bind_texture_side_ignored();
+    test_native_side_valid_consumed();
+    test_native_side_stale_fallback();
+    test_native_side_refused_no_double_exec();
+    test_native_side_malformed_and_bad_size();
+    test_native_side_switch_off_ignores_malformed();
+    test_native_side_null_callbacks_raw_only();
     test_unknown_op();
     test_index_range();
     test_viewport_non_finite();
