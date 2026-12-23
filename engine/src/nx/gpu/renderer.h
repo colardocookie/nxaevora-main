@@ -75,6 +75,7 @@ typedef struct Renderer {
     void (*gfx_mem_need)(u64 a, u64 n);
     void (*before_syncwait)(void); /* the stream is about to wait on a syncpoint: flush everything in flight */
     void (*stream_incr)(u32 id);   /* a syncpoint increment in the stream, after everything before it is done */
+    int (*stream_incr_overlap)(u32 id); /* present only, returns 1 if it handled both increment and stream end */
     /* a semaphore or report the game can poll: len bytes written at gva once everything before it is done (it may
        happen later, in order with the other releases). data is guest bytes, its numbers little-endian already: the
        front end converted them. NULL: written now, after landing everything */

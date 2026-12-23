@@ -945,6 +945,7 @@ void vk_release_write(u64 gva, const void* data, u32 len);
    vk_lock. Every producer calls it, with SNX_ARCEUS_PERF_PROBES for now (PERF-33) */
 void vk_release_result(u64 sub, int kind);
 void vk_release_incr(u32 id);
+int vk_release_incr_overlap(u32 id);
 /* a samples-passed report: len bytes at gva (4, or 16 with ticks after the count), the count of query.c's counter's
    segments [first, end), once the GPU has done the submit being recorded */
 void vk_release_samples(u64 gva, u32 len, u32 counter, u64 first, u64 end, u64 ticks);

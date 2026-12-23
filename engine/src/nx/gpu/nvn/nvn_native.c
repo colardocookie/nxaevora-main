@@ -7469,13 +7469,16 @@ int nvn_native_selftest_replay(GpuChannel* ch, uint64_t handle, int window_origi
 static void frame_end(const FrameJob* job) {
     r3d_const_flush(job->channel);
     r3d_pending_flush();
-    /* The job's syncpoint increment follows the releases of its reports, as the console's fence does. */
     if (g_perf_times && job->kind == NVN_FRAME_PRESENT) { /* its tail, from this increment */
         perf_tail_arm(&g_perf);
         perf_sub_frame_end(&g_perf, plat_ns());
     }
-    gpu_stream_incr(job->channel->id);
-    if (g_renderer->stream_end) g_renderer->stream_end();
+    /* Flushes and the first present still queue their increment behind the job's reports. */
+    if (!(job->kind == NVN_FRAME_PRESENT && g_perf_pipe_overlap && g_renderer->stream_incr_overlap &&
+          g_renderer->stream_incr_overlap(job->channel->id))) {
+        gpu_stream_incr(job->channel->id);
+        if (g_renderer->stream_end) g_renderer->stream_end();
+    }
     if (g_renderer->stream_run) g_renderer->stream_run(0);
 }
 static int frame_show(const FrameJob* job, const FrameParts* parts) {

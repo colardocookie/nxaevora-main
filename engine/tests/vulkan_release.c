@@ -64,7 +64,7 @@ u8* g_mem = memory;
 u64 g_as_size = sizeof memory;
 static u64 mapping = 4096;
 static int writeback_direct;
-static int queue_locked;
+static int queue_locked, overlap_wait;
 void pm_lock(PMutex* m) {
     if (m == &g_rlock) {
         assert(!queue_locked);
@@ -149,6 +149,10 @@ void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void
 void gmmu_pieces(u64 gva, u64 size, void (*fn)(void* ctx, u64 gva, u64 cpu, u64 n), void* ctx) {
     for (u64 p = gva >> 12; p <= (gva + size - 1) >> 12 && p < 0x40; p++)
         if (gmmu_translate((p << 12) + 0x800)) fn(ctx, p << 12, gmmu_translate((p << 12) + 0x800) & ~0xFFFull, 0x1000);
+}
+void syncpt_incr(u32 id) {
+    assert(!lock_depth && !queue_locked && overlap_wait && waited_graphics == next_graphics - 1);
+    completed[id]++;
 }
 u32 syncpt_read(u32 id) { return id < 128 ? completed[id] : 0; }
 /* under vk_lock, so the events it reaches wait for vk_unlock (memory/own.c's traps are answered under vk_lock) */
@@ -247,6 +251,7 @@ void vk_land_through_release(u64 gate) {
     assert(waited_graphics >= gate);
 }
 void vk_wait_submit(u64 gate) {
+    if (overlap_wait) assert(!lock_depth && !queue_locked && gate == next_graphics - 1);
     if (gate > waited_graphics) waited_graphics = gate;
 }
 void vk_compute_wait(u64 gate) {
@@ -791,6 +796,46 @@ static void check_unhold_submitted(void) {
     }
 }
 
+static void prime(u32 id) {
+    const u64 before = next_graphics;
+    assert(!vk_release_incr_overlap(id));
+    assert(next_graphics == before + 1);
+    vk_release_incr(id);
+    vk_release_submit();
+    assert(g_overlap_prev_gate == next_graphics && !g_rincr[id]);
+}
+
+static void check_overlap(void) {
+    const u32 id = 12, start = completed[id];
+    pending = unsubmitted = next_compute = 0;
+    assert(g_rhead == g_rtail && !g_perf_pipe_overlap);
+    g_perf_pipe_overlap = 1;
+    next_graphics = (1ull << 32) - 1;
+    prime(id);
+    const u64 head = g_rhead;
+    overlap_wait = g_perf_times = 1;
+    for (unsigned i = 0; i < 2; i++) {
+        perf_tail_arm(&g_perf);
+        assert(vk_release_incr_overlap(id));
+        assert(!perf_tail_take(&g_perf));
+        assert(completed[id] == start + i + 2 && g_rhead == head);
+    }
+    overlap_wait = g_perf_times = 0;
+    vk_release_incr(id); /* a flush, even on this same channel */
+    vk_release_submit();
+    prime(id);
+    vk_release_retire(id);
+    prime(id);
+    vk_release_drain();
+    prime(id);
+    prime(id + 1); /* no gate reuse across channels */
+    assert(!vk_release_incr_overlap(SYNC_N) && !g_overlap_prev_gate);
+    prime(id);
+    g_rincr[id] = 1;
+    assert(!vk_release_incr_overlap(id) && !g_overlap_prev_gate);
+    g_rincr[id] = 0;
+}
+
 int main(int argc, char** argv) {
     g_perf_pend_bitmap = argc > 1 && !strcmp(argv[1], "--bitmap");
     g_perf_probes = getenv("SNX_TEST_PROBES") != NULL; /* the same checks again with perform's split (PERF-32) */
@@ -999,5 +1044,6 @@ int main(int argc, char** argv) {
     check_unhold_submitted(); /* exercise real full-queue slot reuse with the index live */
     assert(!g_rpage_mask.total && !g_rpage_mask.used && !g_rpage_mask.untracked_count);
     g_perf_release_mask = 0;
+    check_overlap();
     return 0;
 }

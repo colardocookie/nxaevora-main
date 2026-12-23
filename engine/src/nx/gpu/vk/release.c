@@ -22,6 +22,7 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/vk/release_page_mask.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/log.h"
@@ -435,7 +436,49 @@ void vk_release_queued(u64* n, u64* gate, u64* cgate) {
     *gate = *n ? __atomic_load_n(&r->gate, __ATOMIC_RELAXED) : 0;
     *cgate = *n ? __atomic_load_n(&r->cgate, __ATOMIC_RELAXED) : 0;
 }
+int g_perf_pipe_overlap;
+/* Protected by g_rlock. A new stream needs one normally queued present before
+   it can signal the CPU on completion of the previous graphics submission. */
+static u64 g_overlap_prev_gate;
+static u32 g_overlap_id = SYNC_N;
+static int g_overlap_priming;
+
+static void overlap_reset(u32 id) {
+    if (!g_perf_pipe_overlap) return;
+    pm_lock(&g_rlock);
+    /* Only the fallback paired with the first present keeps its saved gate. */
+    if (!g_overlap_priming || id >= SYNC_N || id != g_overlap_id) g_overlap_prev_gate = 0;
+    g_overlap_priming = 0;
+    pm_unlock(&g_rlock);
+}
+
+int vk_release_incr_overlap(u32 id) {
+    vk_release_submit();
+    vk_lock();
+    /* Even an empty release queue can have a recorded frame tail. */
+    submit_through(vk_submit_number());
+    const u64 cur_gate = vk_last_submit();
+    pm_lock(&g_rlock);
+    const u32 queued = id < SYNC_N ? g_rincr[id] : 1;
+    const u64 prev = id == g_overlap_id ? g_overlap_prev_gate : 0;
+    const int fire = vk_pipe_overlap_can_fire(g_perf_pipe_overlap, 1, id, SYNC_N, queued, prev);
+    g_overlap_prev_gate = !queued && g_perf_pipe_overlap ? cur_gate : 0;
+    g_overlap_id = id;
+    g_overlap_priming = !fire && g_overlap_prev_gate;
+    pm_unlock(&g_rlock);
+    vk_unlock();
+    if (!fire) return 0;
+
+    /* The release FIFO would clamp the previous gate to this frame's tail.
+       With no earlier increment pending on this syncpoint, signal directly. */
+    if (g_perf_times) (void)perf_tail_take(&g_perf); /* no FIFO entry to consume the armed tail */
+    vk_wait_submit(prev);
+    syncpt_incr(id);
+    return 1;
+}
+
 void vk_release_incr(u32 id) {
+    overlap_reset(id);
     Release r;
     memset(&r, 0, sizeof r);
     r.id = id;
@@ -713,8 +756,14 @@ int vk_release_read(u64 gva, void* dst, u64 len) {
 void vk_release_need(u64 gva, u64 len) {
     if (len && __atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE)) release_match(gva, len, 0, 0);
 }
-void vk_release_drain(void) { release_match(0, 0, 0, 1); }
-void vk_release_retire(u32 id) { release_match(0, 0, id, 0); }
+void vk_release_drain(void) {
+    overlap_reset(SYNC_N);
+    release_match(0, 0, 0, 1);
+}
+void vk_release_retire(u32 id) {
+    overlap_reset(SYNC_N);
+    release_match(0, 0, id, 0);
+}
 /* The render enable's comparison of a count with zero (renderer.h render_predicate), when the count is a samples report
    still queued: made on the GPU (query.c's predicates), or known without it. The report must be the last release
    queued over the count's 8 bytes, and the other side of the comparison zero, read without waiting for anything */

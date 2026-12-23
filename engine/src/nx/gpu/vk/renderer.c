@@ -306,6 +306,7 @@ static void vkr_before_syncwait(void) {
     vk_compute_land();
 }
 static void vkr_stream_incr(u32 id) { vk_release_incr(id); }
+static int vkr_stream_incr_overlap(u32 id) { return vk_release_incr_overlap(id); }
 
 /* ------------------------------------------------------------ presenting */
 /* the frame from memory when no render target holds it (the game drew it on the CPU, or a video frame): staged as it
@@ -1234,6 +1235,7 @@ const Renderer vk_renderer = {
     .gfx_mem_need = vkr_gfx_mem_need,
     .before_syncwait = vkr_before_syncwait,
     .stream_incr = vkr_stream_incr,
+    .stream_incr_overlap = vkr_stream_incr_overlap,
     .release_write = vk_release_write,
     .release_need = vk_release_need,
     .release_read = vk_release_read,
