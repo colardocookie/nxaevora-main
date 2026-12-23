@@ -1566,6 +1566,76 @@ static void test_native_side_valid_consumed(void) {
     CHECK(st.replayed[NVN_OP_BIND_BUFFER] == 1 && st.replayed[NVN_OP_CALL] == 1);
     nvn_oplist_free(&top);
     nvn_oplist_free(&child);
+
+    /* A copied list shifts the side ordinals by the destination op count. */
+    {
+        Mock copy_k = {0};
+        NvnReplayEnv copy_env = make_env(&copy_k);
+        NvnOpList copy_src = {0};
+        NvnOpList copy_dst = {0};
+        NvnListStore copy_store = {0};
+        NvnReplayStats copy_st = {0};
+        NvnOpBarrier copy_barrier = {0x1u, 0u};
+        NvnOpBindTexture copy_tex0 = {3, 11, 0x110000147ull, 0};
+        NvnOpBindBuffer copy_buf1 = {NVN_BIND_UNIFORM, 2, 5, 0, 0x400000000ull, 32};
+        NvnOpBindTexture copy_tex2 = {1, 4, 0x220000033ull, 1};
+        NvnNativeBindTexture copy_native_tex0 = mock_native_texture(0x1111222233334444ull, 7u, 1u);
+        NvnNativeBindBuffer copy_native_buf1 = mock_native_buffer(0x5555666677778888ull, 8u, 1u);
+        NvnNativeBindTexture copy_native_tex2 = mock_native_texture(0x9999aaaabbbbccccull, 9u, 1u);
+        copy_k.bind_texture_ok = 1;
+        copy_k.bind_buffer_ok = 1;
+        copy_k.bind_texture_native_ret = 1;
+        copy_k.bind_buffer_native_ret = 1;
+        copy_env.asagiri_native = 1;
+        CHECK(nvn_oplist_append(&copy_src, NVN_OP_BIND_TEXTURE, &copy_tex0, sizeof copy_tex0)); /* ordinal 0 */
+        CHECK(nvn_oplist_append(&copy_src, NVN_OP_BIND_BUFFER, &copy_buf1, sizeof copy_buf1));   /* ordinal 1 */
+        CHECK(nvn_oplist_append(&copy_src, NVN_OP_BARRIER, &copy_barrier, sizeof copy_barrier)); /* ordinal 2, no side */
+        CHECK(nvn_oplist_append(&copy_src, NVN_OP_BIND_TEXTURE, &copy_tex2, sizeof copy_tex2));  /* ordinal 3 */
+        CHECK(mock_side_append(&copy_src, NVN_OP_BIND_TEXTURE, 0, &copy_native_tex0, sizeof copy_native_tex0));
+        CHECK(mock_side_append(&copy_src, NVN_OP_BIND_BUFFER, 1, &copy_native_buf1, sizeof copy_native_buf1));
+        CHECK(mock_side_append(&copy_src, NVN_OP_BIND_TEXTURE, 3, &copy_native_tex2, sizeof copy_native_tex2));
+        CHECK(nvn_oplist_append(&copy_dst, NVN_OP_BARRIER, &copy_barrier, sizeof copy_barrier)); /* ordinal 0 */
+        CHECK(nvn_oplist_append(&copy_dst, NVN_OP_BARRIER, &copy_barrier, sizeof copy_barrier)); /* ordinal 1 */
+        uint64_t copy_failed = 1;
+        const int saved_native = g_nvn_asagiri_native;
+        g_nvn_asagiri_native = 1;
+        const int copied = nvn_oplist_copy(&copy_dst, &copy_src, &copy_store, &copy_failed);
+        g_nvn_asagiri_native = saved_native;
+        CHECK(copied && copy_failed == 0);
+        CHECK(copy_dst.ops == 6u && copy_dst.side != NULL && copy_dst.side->records == 3u);
+        CHECK(copy_dst.side && nvn_side_valid(copy_dst.side));
+        const void* copy_block = NULL;
+        uint32_t copy_block_bytes = 0;
+        CHECK(!nvn_side_find(copy_dst.side, 0u, &copy_block, &copy_block_bytes));
+        CHECK(!nvn_side_find(copy_dst.side, 1u, &copy_block, &copy_block_bytes));
+        CHECK(nvn_side_find(copy_dst.side, 2u, &copy_block, &copy_block_bytes) &&
+              copy_block_bytes == sizeof copy_native_tex0 &&
+              !memcmp(copy_block, &copy_native_tex0, sizeof copy_native_tex0));
+        CHECK(nvn_side_find(copy_dst.side, 3u, &copy_block, &copy_block_bytes) &&
+              copy_block_bytes == sizeof copy_native_buf1 &&
+              !memcmp(copy_block, &copy_native_buf1, sizeof copy_native_buf1));
+        CHECK(!nvn_side_find(copy_dst.side, 4u, &copy_block, &copy_block_bytes));
+        CHECK(nvn_side_find(copy_dst.side, 5u, &copy_block, &copy_block_bytes) &&
+              copy_block_bytes == sizeof copy_native_tex2 &&
+              !memcmp(copy_block, &copy_native_tex2, sizeof copy_native_tex2));
+        nvn_replay_list(&copy_env, &copy_dst, &copy_st);
+        CHECK(copy_k.bind_texture_native_calls == 2 && copy_k.bind_buffer_native_calls == 1);
+        CHECK(copy_k.bind_texture_calls == 0 && copy_k.bind_texture_plural_calls == 0 && copy_k.bind_buffer_calls == 0);
+        CHECK(!memcmp(&copy_k.native_texture_ops[0], &copy_tex0, sizeof copy_tex0));
+        CHECK(!memcmp(&copy_k.native_texture_payloads[0], &copy_native_tex0, sizeof copy_native_tex0));
+        CHECK(!memcmp(&copy_k.native_texture_ops[1], &copy_tex2, sizeof copy_tex2));
+        CHECK(!memcmp(&copy_k.native_texture_payloads[1], &copy_native_tex2, sizeof copy_native_tex2));
+        CHECK(!memcmp(&copy_k.native_buffer_ops[0], &copy_buf1, sizeof copy_buf1));
+        CHECK(!memcmp(&copy_k.native_buffer_payloads[0], &copy_native_buf1, sizeof copy_native_buf1));
+        CHECK(copy_st.side_used == 3 && copy_st.side_fallback == 0 && copy_st.side_malformed == 0 &&
+              copy_st.faults == 0);
+        CHECK(copy_k.side_fallback_calls == 0);
+        CHECK(copy_st.replayed[NVN_OP_BARRIER] == 3 && copy_st.replayed[NVN_OP_BIND_TEXTURE] == 2 &&
+              copy_st.replayed[NVN_OP_BIND_BUFFER] == 1);
+        nvn_oplist_free(&copy_src);
+        nvn_oplist_free(&copy_dst);
+        nvn_list_store_free(&copy_store);
+    }
 }
 
 static void test_native_side_stale_fallback(void) {

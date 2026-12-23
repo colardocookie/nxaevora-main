@@ -493,6 +493,55 @@ static void test_oplist_copy(void) {
     nvn_list_store_free(&s);
 }
 
+static void test_oplist_copy_side_ordinals(void) {
+    NvnOpList src = {0}, dst = {0};
+    NvnListStore store = {0};
+    NvnOpBindTexture tex0 = {3, 11, 0x110000147ull, 0};
+    NvnOpBindBuffer buf1 = {NVN_BIND_UNIFORM, 2, 5, 0, 0x400000000ull, 32};
+    NvnOpBindTexture tex2 = {1, 4, 0x220000033ull, 1};
+    NvnOpBarrier barrier = {0x1u, 0u};
+    NvnNativeBindTexture native_tex0 = {
+        {NVN_NATIVE_VERSION, (uint32_t)sizeof native_tex0}, 0x1111222233334444ull, 7u, 1u};
+    NvnNativeBindBuffer native_buf1 = {
+        {NVN_NATIVE_VERSION, (uint32_t)sizeof native_buf1}, 0x5555666677778888ull, 8u, 1u};
+    NvnNativeBindTexture native_tex2 = {
+        {NVN_NATIVE_VERSION, (uint32_t)sizeof native_tex2}, 0x9999aaaabbbbccccull, 9u, 1u};
+    const int saved_native = g_nvn_asagiri_native;
+    g_nvn_asagiri_native = 1;
+    CHECK(nvn_oplist_append(&src, NVN_OP_BIND_TEXTURE, &tex0, sizeof tex0)); /* ordinal 0 */
+    CHECK(nvn_oplist_append(&src, NVN_OP_BIND_BUFFER, &buf1, sizeof buf1));   /* ordinal 1 */
+    CHECK(nvn_oplist_append(&src, NVN_OP_BARRIER, &barrier, sizeof barrier)); /* ordinal 2, no side record */
+    CHECK(nvn_oplist_append(&src, NVN_OP_BIND_TEXTURE, &tex2, sizeof tex2));  /* ordinal 3 */
+    CHECK(nvn_oplist_side_append(&src, NVN_OP_BIND_TEXTURE, 0u, &native_tex0, sizeof native_tex0));
+    CHECK(nvn_oplist_side_append(&src, NVN_OP_BIND_BUFFER, 1u, &native_buf1, sizeof native_buf1));
+    CHECK(nvn_oplist_side_append(&src, NVN_OP_BIND_TEXTURE, 3u, &native_tex2, sizeof native_tex2));
+    CHECK(src.ops == 4u && src.side && src.side->records == 3u);
+    CHECK(nvn_oplist_append(&dst, NVN_OP_BARRIER, &barrier, sizeof barrier)); /* ordinal 0 */
+    CHECK(nvn_oplist_append(&dst, NVN_OP_BARRIER, &barrier, sizeof barrier)); /* ordinal 1 */
+    CHECK(dst.ops == 2u);
+
+    uint64_t failed = 1;
+    CHECK(nvn_oplist_copy(&dst, &src, &store, &failed) && failed == 0);
+    CHECK(dst.ops == 6u && dst.side && dst.side->records == 3u && nvn_side_valid(dst.side));
+    const void* block = NULL;
+    uint32_t block_bytes = 0;
+    CHECK(!nvn_side_find(dst.side, 0u, &block, &block_bytes));
+    CHECK(!nvn_side_find(dst.side, 1u, &block, &block_bytes));
+    CHECK(nvn_side_find(dst.side, 2u, &block, &block_bytes) && block_bytes == sizeof native_tex0 &&
+          !memcmp(block, &native_tex0, sizeof native_tex0));
+    CHECK(nvn_side_find(dst.side, 3u, &block, &block_bytes) && block_bytes == sizeof native_buf1 &&
+          !memcmp(block, &native_buf1, sizeof native_buf1));
+    CHECK(!nvn_side_find(dst.side, 4u, &block, &block_bytes));
+    CHECK(nvn_side_find(dst.side, 5u, &block, &block_bytes) && block_bytes == sizeof native_tex2 &&
+          !memcmp(block, &native_tex2, sizeof native_tex2));
+    CHECK(!nvn_side_find(dst.side, 6u, &block, &block_bytes));
+
+    nvn_oplist_free(&src);
+    nvn_oplist_free(&dst);
+    nvn_list_store_free(&store);
+    g_nvn_asagiri_native = saved_native;
+}
+
 typedef struct {
     int is_call;
     NvnOpPool pool;
@@ -909,6 +958,7 @@ int main(void) {
     test_find_pointer_stable();
     test_call_release();
     test_oplist_copy();
+    test_oplist_copy_side_ordinals();
     test_walk_pool_calls();
     test_walk_pool_calls_bytes();
     test_walk_pool_calls_after_failed_copy();
