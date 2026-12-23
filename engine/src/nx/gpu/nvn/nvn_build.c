@@ -184,7 +184,7 @@ uint32_t raster_native_build(const NvnOpRaster* op, NvnNativeRasterBlock* native
         NvnNativeRasterPolygonOffset* out = &native->polygon_offset;
         native_header_set(&out->header, (uint32_t)sizeof *out);
         out->which = op->which;
-        out->polygon_offset_factor = op->w[0];
+        memcpy(&out->polygon_offset_factor, &op->w[0], sizeof out->polygon_offset_factor);
         float units;
         memcpy(&units, &op->w[1], sizeof units);
         out->polygon_offset_units = units + units;
@@ -217,17 +217,19 @@ uint32_t raster_native_build(const NvnOpRaster* op, NvnNativeRasterBlock* native
     }
 }
 void program_native_build(const NvnOpBindProgram* op, uint32_t generation, NvnNativeBindProgram* native) {
-    memset(native, 0, sizeof *native);
+    memset(native, 0, NVN_NATIVE_PROGRAM_HEADER_BYTES);
     native_header_set(&native->header, NVN_NATIVE_PROGRAM_HEADER_BYTES);
     native->program = op->program;
     native->generation = generation;
     native->stage_mask = op->stage_mask;
     native->set_ns = op->set_ns;
     native->program_mask = op->program_mask;
+    native->stage_count = 0u;
     if ((op->program_mask & (1u << NVN_PROGRAM_STAGE_COMPUTE)) && op->word_count == NVN_PROGRAM_COMPUTE_WORDS) {
         NvnProgramComputeIn compute;
         if (nvn_program_compute_from_words(op->words, NVN_PROGRAM_COMPUTE_WORDS, &compute)) {
             NvnNativeProgramStage* stage = &native->stages[0];
+            memset(stage, 0, sizeof *stage);
             stage->stage = NVN_PROGRAM_STAGE_COMPUTE;
             stage->kind = NVN_NATIVE_PROGRAM_STAGE_KIND_COMPUTE;
             stage->fields.compute.code_offset = compute.code_offset;

@@ -57,6 +57,39 @@ static void test_append_refused(void) {
     nvn_oplist_free(&l);
 }
 
+static void test_native_block_alignment(void) {
+    CHECK(_Alignof(NvnNativeHeader) == 8u);
+    CHECK(_Alignof(NvnNativeBindStateColor) == 8u);
+    CHECK(_Alignof(NvnNativeBindStateDepthStencil) == 8u);
+    CHECK(_Alignof(NvnNativeBindStateBlend) == 8u);
+    CHECK(_Alignof(NvnNativeBindStatePolygon) == 8u);
+    CHECK(_Alignof(NvnNativeBindStateMultisample) == 8u);
+    CHECK(_Alignof(NvnNativeBindStateChannelMask) == 8u);
+    CHECK(_Alignof(NvnNativeBindStatePatchSize) == 8u);
+    CHECK(_Alignof(NvnNativeBindStateInnerTessellation) == 8u);
+    CHECK(_Alignof(NvnNativeBindStateOuterTessellation) == 8u);
+    CHECK(_Alignof(NvnNativeBindStatePrimitiveRestart) == 8u);
+    CHECK(_Alignof(NvnNativeBindStateRenderEnable) == 8u);
+    CHECK(_Alignof(NvnNativeBindStateBlock) == 8u);
+    CHECK(_Alignof(NvnNativeRasterDepthBounds) == 8u);
+    CHECK(_Alignof(NvnNativeRasterDiscard) == 8u);
+    CHECK(_Alignof(NvnNativeRasterPolygonOffset) == 8u);
+    CHECK(_Alignof(NvnNativeRasterDepthClamp) == 8u);
+    CHECK(_Alignof(NvnNativeRasterLineWidth) == 8u);
+    CHECK(_Alignof(NvnNativeRasterPointSize) == 8u);
+    CHECK(_Alignof(NvnNativeRasterBlock) == 8u);
+    CHECK(_Alignof(NvnNativeBindVertexAttrib) == 8u);
+    CHECK(_Alignof(NvnNativeBindProgram) == 8u);
+    CHECK(_Alignof(NvnNativeReportCounter) == 8u);
+    CHECK(_Alignof(NvnNativeResetCounter) == 8u);
+    CHECK(_Alignof(NvnNativeBindTexture) == 8u);
+    CHECK(_Alignof(NvnNativeBindBuffer) == 8u);
+    CHECK(offsetof(NvnNativeBindStateRenderEnable, sync) % 8u == 0u);
+    CHECK(offsetof(NvnNativeBindProgram, program) % 8u == 0u && offsetof(NvnNativeBindProgram, set_ns) % 8u == 0u);
+    CHECK(offsetof(NvnNativeReportCounter, address) % 8u == 0u);
+    CHECK(offsetof(NvnNativeBindTexture, texture) % 8u == 0u && offsetof(NvnNativeBindBuffer, buffer) % 8u == 0u);
+}
+
 static void test_update_uniform_limit(void) {
     CHECK(NVN_UPDATE_UNIFORM_PAYLOAD_MAX == 768u);
     CHECK(NVN_UPDATE_UNIFORM_DATA_WORDS == 186u);
@@ -945,6 +978,7 @@ static void test_owner_claim(void) {
 int main(void) {
     test_append_next();
     test_append_refused();
+    test_native_block_alignment();
     test_update_uniform_limit();
     test_bind_texture();
     test_bind_buffer();

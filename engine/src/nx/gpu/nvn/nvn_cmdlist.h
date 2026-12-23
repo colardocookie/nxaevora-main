@@ -191,7 +191,13 @@ typedef struct {
    offsets from the block start, with the block zero padded to 8 bytes. */
 #define NVN_NATIVE_VERSION 1u
 #define NVN_NATIVE_HEADER_BYTES 8u
-typedef struct { uint32_t native_version, native_bytes; } NvnNativeHeader;
+#define NVN_NATIVE_ALIGN 8u
+/* native_version carries NVN_NATIVE_ALIGN so every block that starts with the header is 8-byte aligned. The header
+   stays 8 bytes: offsets 0 and 4, size rounded to its 8-byte alignment. */
+typedef struct {
+    _Alignas(NVN_NATIVE_ALIGN) uint32_t native_version;
+    uint32_t native_bytes;
+} NvnNativeHeader;
 
 /* BindState values follow the state kind. Only the fields of one kind are in the block, at the offsets shown. */
 #define NVN_NATIVE_BLEND_TARGETS 8u
@@ -280,8 +286,8 @@ typedef struct {
 } NvnNativeRasterDiscard;
 typedef struct {
     NvnNativeHeader header;
-    uint32_t which, polygon_offset_factor;
-    float polygon_offset_units, polygon_offset_clamp;
+    uint32_t which;
+    float polygon_offset_factor, polygon_offset_units, polygon_offset_clamp;
 } NvnNativeRasterPolygonOffset;
 typedef struct {
     NvnNativeHeader header;
@@ -384,6 +390,7 @@ typedef struct {
 } NvnNativeBindBuffer;
 
 _Static_assert(sizeof(NvnNativeHeader) == NVN_NATIVE_HEADER_BYTES, "the native header is 8 bytes");
+_Static_assert(_Alignof(NvnNativeHeader) == NVN_NATIVE_ALIGN, "the native header is 8-byte aligned");
 _Static_assert(sizeof(NvnNativeBindStateColor) == 56u, "color state native size");
 _Static_assert(sizeof(NvnNativeBindStateDepthStencil) == 64u, "depth stencil state native size");
 _Static_assert(sizeof(NvnNativeBindStateBlend) == 56u, "blend state native size");
