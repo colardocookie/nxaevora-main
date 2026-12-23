@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright 2026 the NXAevora contributors
+"""Check both platform branches of the startup settings with the real parsers."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+src = Path(__file__).resolve().parents[1] / "src"
+main = (src / "nx/runtime/main.c").read_text()
+start = main.index("static const char* apple_perf_env(")
+helper = main[start:main.index("\n}", start) + 2]
+settings = main[main.index("        int defer_clear_bad;"):main.index("        const char* draw_fast =")]
+settings += main[main.index("        int uma_own_bad;"):main.index("        const char* compute_submit =")]
+# (Apple default, highest valid mode). Non-Apple mode defaults are zero except for barriers.
+modes = {
+    "PERF_BARRIER_COALESCE": (15, 15),
+    "PERF_RT_SAMPLE_HASH": (0, 1),
+    "PERF_COPYABLE_FAST": (7, 7),
+    "PERF_DEFER_CLEAR": (3, 3),
+    "PERF_DEPTH_FEEDBACK": (1, 2),
+    "PERF_PRESENT_FAST": (2, 2),
+    "PIPE_OVERLAP": (7, 7),
+    "PERF_GUEST_READ_GPU": (3, 3),
+    "PERF_BLIT_ASYNC": (1, 1),
+    "PERF_BLIT2D_COPY": (2, 2),
+    "PERF_RELEASE_MASK": (1, 1),
+    "PERF_WRITE_SUBPAGE": (2, 2),
+    "PERF_SLICE_BEGIN": (0, 1),
+    "PERF_SAMPLE_PEEK": (1, 1),
+    "PERF_ALIAS_SKIP": (1, 1),
+    "PERF_PEND_BITMAP": (1, 1),
+    "PERF_UMA_OWN": (2, 2),
+}
+keys = [*modes, "PERF_SUBMIT_US", "PERF_FRAMES"]
+prefix = "SNX_ARCEUS_"
+env = os.environ.copy()
+for key in keys:
+    env.pop(prefix + key, None)
+
+headers = """
+#include <stdio.h>
+#include <stdlib.h>
+#include "nx/gpu/vk/barrier_coalesce.h"
+#include "nx/gpu/vk/pipe_overlap.h"
+#include "nx/gpu/vk/rt_sample_hash.h"
+#include "nx/gpu/vk/copyable_fast.h"
+#include "nx/gpu/maxwell/alias_skip.h"
+#include "nx/gpu/vk/slice_begin.h"
+#include "nx/gpu/vk/sample_peek.h"
+#include "nx/gpu/vk/pend_bitmap.h"
+#include "nx/gpu/vk/defer_clear.h"
+#include "nx/gpu/vk/depth_feedback.h"
+#include "nx/gpu/vk/present_fast.h"
+#include "nx/gpu/vk/frame_ring.h"
+#include "nx/gpu/vk/blit_async.h"
+#include "nx/gpu/vk/blit2d_copy.h"
+#include "nx/gpu/vk/release_page_mask.h"
+#include "nx/gpu/vk/guest_read_gpu.h"
+#include "nx/gpu/vk/uma_own.h"
+#include "nx/gpu/maxwell/write_subpage.h"
+#include "nx/gpu/vk/submit_us.h"
+#define WARN(...) ((void)0)
+#undef __APPLE__
+"""
+program = """
+static int g_perf_write_subpage = -1;
+static void gpu_set_write_subpage(int mode) { g_perf_write_subpage = mode; }
+int main(void) {
+    int g_perf_pipe_overlap, g_perf_rt_sample_hash;
+    int g_perf_blit_async, g_perf_guest_read_gpu, g_perf_uma_own;
+    int g_perf_blit2d_copy, g_perf_release_mask;
+    int g_perf_slice_begin, g_perf_sample_peek, g_perf_alias_skip, g_perf_pend_bitmap;
+    int g_perf_copyable_fast, g_perf_barrier_coalesce, g_perf_defer_clear, g_perf_depth_feedback, g_perf_present_fast;
+    uint32_t g_vk_frames;
+    int g_vk_recycle_prewait;
+    uint64_t g_perf_submit_ns;
+""" + settings + """
+"""
+# Keep each output paired with its setting instead of maintaining parallel positional lists.
+for key in modes:
+    field = "g_" + key.lower() if key.startswith("PERF_") else "g_perf_" + key.lower()
+    program += f'    printf("%d ", {field});\n'
+program += """
+    printf("%llu %u %d", (unsigned long long)g_perf_submit_ns, g_vk_frames, g_vk_recycle_prewait);
+    return 0;
+}
+"""
+
+
+def check(overrides, expected):
+    run_env = env.copy()
+    run_env.update({prefix + name: value for name, value in overrides.items()})
+    actual = list(map(int, subprocess.check_output([exe], env=run_env, text=True).split()))
+    names = keys + ["prewait"]
+    if len(actual) != len(names):
+        raise AssertionError(actual)
+    for name, value in zip(names, actual):
+        if value != expected[name]:
+            raise AssertionError((apple, overrides, name, expected[name], value))
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    source = Path(tmp) / "defaults.c"
+    exe = source.with_suffix(".exe")
+    for apple in (False, True):
+        source.write_text(headers + ("#define __APPLE__ 1\n" if apple else "") + helper + "\n" + program)
+        subprocess.run((sys.argv[1:] or ["cc"]) + ["-I", str(src), str(source), "-o", str(exe)], check=True)
+        off = dict.fromkeys(modes, 0)
+        off.update(PERF_SUBMIT_US=1000000, PERF_FRAMES=2, prewait=0)
+        defaults = dict(off, PERF_BARRIER_COALESCE=7)
+        if apple:
+            defaults.update({name: default for name, (default, _) in modes.items()})
+            defaults.update(PERF_SUBMIT_US=6000000, PERF_FRAMES=3, prewait=1)
+        check({}, defaults)
+        check(dict.fromkeys(keys, "0"), off)
+        for name, (_, maximum) in modes.items():
+            for mode in range(maximum + 1):
+                check({name: str(mode)}, dict(defaults, **{name: mode}))
+            for value in ("", "-1", "01", str(maximum + 1)):
+                check({name: value}, dict(defaults, **{name: 0}))
+        for value in ("0", "1", "2", "3", "4", "", "01", "03", "3x", "-1"):
+            check({"PERF_FRAMES": value}, dict(defaults, PERF_FRAMES=3 if value == "3" else 2,
+                                                prewait=int(value in ("2", "3"))))
+        for us in (100, 101, 1000, 6000, 12000, 99999, 100000):
+            check({"PERF_SUBMIT_US": str(us)}, dict(defaults, PERF_SUBMIT_US=us * 1000))
+        for value in ("0", "", "-1", "01", "99", "100001", "1e3"):
+            check({"PERF_SUBMIT_US": value}, dict(defaults, PERF_SUBMIT_US=1000000))
+        check({"PERF_UMA_OWN": "1", "PERF_SUBMIT_US": "12000"}, dict(defaults, PERF_UMA_OWN=1, PERF_SUBMIT_US=12000000))
+print("apple_perf_defaults PASS")

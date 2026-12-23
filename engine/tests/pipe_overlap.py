@@ -14,6 +14,8 @@ main = (src / "nx/runtime/main.c").read_text()
 frame = nvn[nvn.index("static void frame_end("):nvn.index("static int frame_show(")]
 cap = prof[prof.rindex("#ifdef __APPLE__", 0, prof.index("#define GP_QUERIES")):]
 cap = cap[:cap.index("#endif") + 6]
+start = main.index("static const char* apple_perf_env(")
+helper = main[start:main.index("\n}", start) + 2]
 parse = main[main.index("        int overlap_bad;"):main.index("        int submit_us_bad;")]
 
 
@@ -44,9 +46,14 @@ typedef struct { u32 id; } Channel;
 typedef struct { Channel *channel; int kind; } FrameJob;
 enum { NVN_FRAME_FLUSH, NVN_FRAME_PRESENT };
 static int g_perf_pipe_overlap, g_perf_times, warnings, calls, handled, steps;
-static const char *value;
+static const char *env_value;
 #define WARN(...) (++warnings)
-#define getenv(key) (assert(!strcmp(key, "SNX_ARCEUS_PIPE_OVERLAP")), value)
+#define getenv(key) (assert(!strcmp(key, "SNX_ARCEUS_PIPE_OVERLAP")), env_value)
+#undef __APPLE__
+#if TEST_APPLE
+#define __APPLE__ 1
+#endif
+''' + helper + r'''
 static void configure(void) {
 ''' + parse + r'''
 }
@@ -87,10 +94,11 @@ typedef enum { GPU_WRITER_OTHER } GpuWriter;
 int main(void) {
     const char *inputs[] = {NULL, "0", "1", "2", "3", "4", "5", "6", "7", "", "01", "10", " 1", "1 ", "-1", "8"};
     for (unsigned i = 0; i < sizeof inputs / sizeof *inputs; i++) {
-        value = inputs[i];
+        env_value = inputs[i];
         warnings = 0;
         configure();
-        assert(g_perf_pipe_overlap == (i && i <= 8 ? (int)i - 1 : 0) && warnings == (i > 8));
+        int expected = !i ? (TEST_APPLE ? 7 : 0) : (i <= 8 ? (int)i - 1 : 0);
+        assert(g_perf_pipe_overlap == expected && warnings == (i > 8));
     }
     for (int i = 0; i < 32; i++) {
         assert(vk_pipe_overlap_can_fire(i & 1, i & 2, i & 4 ? 7 : 8, 8, i & 8 ? 0 : 1,
@@ -129,6 +137,8 @@ with tempfile.TemporaryDirectory() as temp:
     source = Path(temp) / "overlap.c"
     source.write_text(code)
     exe = source.with_suffix(".exe")
-    subprocess.run((sys.argv[1:] or ["cc"]) + ["-I", str(src), str(source), "-o", str(exe)], check=True)
-    subprocess.run([exe], check=True)
+    for apple in (0, 1):
+        subprocess.run((sys.argv[1:] or ["cc"]) + [f"-DTEST_APPLE={apple}", "-I", str(src),
+                                                   str(source), "-o", str(exe)], check=True)
+        subprocess.run([exe], check=True)
 print("pipe_overlap PASS")
