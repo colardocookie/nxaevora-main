@@ -961,6 +961,276 @@ static void test_pool_track_preserves_native_epoch(void) {
     nvn_list_store_free(&s);
 }
 
+typedef struct {
+    uint32_t count;
+    const char* what[8];
+    uint64_t value[8];
+} SerLog;
+
+static void ser_log(void* ctx, const char* what, uint64_t value) {
+    SerLog* log = ctx;
+    if (log->count < 8) {
+        log->what[log->count] = what;
+        log->value[log->count] = value;
+    }
+    log->count++;
+}
+
+static NvnAsagiriEntryHeader ser_entry(const NvnAsagiriBuffer* out, size_t at) {
+    NvnAsagiriEntryHeader header;
+    memcpy(&header, out->data + at, sizeof header);
+    return header;
+}
+
+static void test_asagiri_serialize_call(void) {
+    NvnListStore s = {0};
+    NvnOpList target = {0}, root = {0};
+    NvnOpBarrier b1 = {1u, 0}, b2 = {2u, 0}, b3 = {3u, 0};
+    CHECK(nvn_oplist_append(&target, NVN_OP_BARRIER, &b2, sizeof b2));
+    uint64_t target_handle = nvn_list_publish(&s, &target);
+    CHECK(target_handle);
+    CHECK(nvn_list_ref(&s, target_handle));
+    NvnOpCall call = {target_handle};
+    CHECK(nvn_oplist_append(&root, NVN_OP_BARRIER, &b1, sizeof b1));
+    CHECK(nvn_oplist_append(&root, NVN_OP_CALL, &call, sizeof call));
+    CHECK(nvn_oplist_append(&root, NVN_OP_BARRIER, &b3, sizeof b3));
+
+    NvnAsagiriBuffer out = {0};
+    NvnAsagiriStats stats = {0};
+    SerLog log = {0};
+    NvnAsagiriSerializer ser = {&s, &stats, ser_log, &log};
+    CHECK(nvn_asagiri_serialize_list(&out, &root, root.side, &ser) == 1);
+    CHECK(out.ops == 3 && stats.dead_calls == 0 && stats.depth_skips == 0 && stats.malformed_sides == 0);
+    CHECK(stats.bad_calls == 0 && log.count == 0);
+    size_t at = 0;
+    const uint32_t bits[3] = {1u, 2u, 3u};
+    for (int i = 0; i < 3; i++) {
+        NvnAsagiriEntryHeader h = ser_entry(&out, at);
+        CHECK(h.code == NVN_OP_BARRIER && h.raw_bytes == sizeof(NvnOpBarrier) && h.native_bytes == 0);
+        CHECK(h.bytes == h.raw_bytes);
+        NvnOpBarrier got;
+        memcpy(&got, out.data + at + sizeof h, sizeof got);
+        CHECK(got.bits == bits[i]);
+        at += sizeof h + h.bytes;
+    }
+    CHECK(at == out.used);
+    nvn_asagiri_buffer_free(&out);
+    CHECK(!out.data && !out.used && !out.cap && !out.ops);
+    nvn_oplist_free(&root);
+    nvn_list_store_free(&s);
+}
+
+static void test_asagiri_serialize_nested_chain(void) {
+    NvnListStore s = {0};
+    NvnOpBarrier b10 = {0x10u, 0}, b20 = {0x20u, 0}, b25 = {0x25u, 0}, b26 = {0x26u, 0};
+    NvnOpBarrier b21 = {0x21u, 0}, b22 = {0x22u, 0}, b30 = {0x30u, 0}, b40 = {0x40u, 0};
+    NvnOpList c = {0};
+    CHECK(nvn_oplist_append(&c, NVN_OP_BARRIER, &b21, sizeof b21));
+    CHECK(nvn_oplist_append(&c, NVN_OP_BARRIER, &b22, sizeof b22));
+    uint64_t hc = nvn_list_publish(&s, &c);
+    NvnOpList b = {0};
+    NvnOpCall call_c = {hc};
+    CHECK(nvn_oplist_append(&b, NVN_OP_BARRIER, &b25, sizeof b25));
+    CHECK(nvn_list_ref(&s, hc));
+    CHECK(nvn_oplist_append(&b, NVN_OP_CALL, &call_c, sizeof call_c));
+    CHECK(nvn_oplist_append(&b, NVN_OP_BARRIER, &b26, sizeof b26));
+    uint64_t hb = nvn_list_publish(&s, &b);
+    NvnOpList a = {0};
+    NvnOpCall call_b = {hb};
+    CHECK(nvn_oplist_append(&a, NVN_OP_BARRIER, &b20, sizeof b20));
+    CHECK(nvn_list_ref(&s, hb));
+    CHECK(nvn_oplist_append(&a, NVN_OP_CALL, &call_b, sizeof call_b));
+    CHECK(nvn_oplist_append(&a, NVN_OP_BARRIER, &b30, sizeof b30));
+    uint64_t ha = nvn_list_publish(&s, &a);
+    NvnOpList root = {0};
+    NvnOpCall call_a = {ha};
+    CHECK(nvn_oplist_append(&root, NVN_OP_BARRIER, &b10, sizeof b10));
+    CHECK(nvn_list_ref(&s, ha));
+    CHECK(nvn_oplist_append(&root, NVN_OP_CALL, &call_a, sizeof call_a));
+    CHECK(nvn_oplist_append(&root, NVN_OP_BARRIER, &b40, sizeof b40));
+
+    NvnAsagiriBuffer out = {0};
+    NvnAsagiriStats stats = {0};
+    SerLog log = {0};
+    NvnAsagiriSerializer ser = {&s, &stats, ser_log, &log};
+    CHECK(nvn_asagiri_serialize_list(&out, &root, root.side, &ser) == 1);
+    const uint32_t expected[8] = {0x10u, 0x20u, 0x25u, 0x21u, 0x22u, 0x26u, 0x30u, 0x40u};
+    CHECK(out.ops == 8 && stats.dead_calls == 0 && stats.depth_skips == 0 && stats.bad_calls == 0);
+    CHECK(log.count == 0);
+    size_t at = 0;
+    for (int i = 0; i < 8; i++) {
+        NvnAsagiriEntryHeader h = ser_entry(&out, at);
+        CHECK(h.code == NVN_OP_BARRIER && h.raw_bytes == sizeof(NvnOpBarrier) && h.native_bytes == 0);
+        NvnOpBarrier got;
+        memcpy(&got, out.data + at + sizeof h, sizeof got);
+        CHECK(got.bits == expected[i]);
+        at += sizeof h + h.bytes;
+    }
+    CHECK(at == out.used);
+    nvn_asagiri_buffer_free(&out);
+    nvn_oplist_free(&root);
+    nvn_list_store_free(&s);
+}
+
+static void test_asagiri_serialize_dead_call(void) {
+    NvnListStore s = {0};
+    NvnOpList root = {0};
+    NvnOpBarrier b1 = {0x51u, 0}, b2 = {0x52u, 0};
+    NvnOpCall dead = {0xDEADBEEFull};
+    CHECK(nvn_oplist_append(&root, NVN_OP_BARRIER, &b1, sizeof b1));
+    CHECK(nvn_oplist_append(&root, NVN_OP_CALL, &dead, sizeof dead));
+    CHECK(nvn_oplist_append(&root, NVN_OP_BARRIER, &b2, sizeof b2));
+
+    NvnAsagiriBuffer out = {0};
+    NvnAsagiriStats stats = {0};
+    SerLog log = {0};
+    NvnAsagiriSerializer ser = {&s, &stats, ser_log, &log};
+    CHECK(nvn_asagiri_serialize_list(&out, &root, root.side, &ser) == 1);
+    CHECK(out.ops == 2 && stats.dead_calls == 1 && stats.depth_skips == 0);
+    CHECK(log.count == 1 && log.what[0] && !strcmp(log.what[0], "call dead") && log.value[0] == dead.handle);
+    size_t at = 0;
+    for (int i = 0; i < 2; i++) {
+        NvnAsagiriEntryHeader h = ser_entry(&out, at);
+        CHECK(h.code == NVN_OP_BARRIER && h.raw_bytes == sizeof(NvnOpBarrier) && h.native_bytes == 0);
+        at += sizeof h + h.bytes;
+    }
+    CHECK(at == out.used);
+    nvn_asagiri_buffer_free(&out);
+    nvn_oplist_free(&root);
+    nvn_list_store_free(&s);
+}
+
+static void test_asagiri_serialize_depth_limit(void) {
+    enum { CHAIN = 10 };
+    NvnListStore s = {0};
+    NvnOpBarrier leaf = {0u, 0};
+    NvnOpList chain[CHAIN] = {0};
+    uint64_t handles[CHAIN];
+    CHECK(nvn_oplist_append(&chain[CHAIN - 1], NVN_OP_BARRIER, &leaf, sizeof leaf));
+    handles[CHAIN - 1] = nvn_list_publish(&s, &chain[CHAIN - 1]);
+    CHECK(handles[CHAIN - 1]);
+    for (int i = CHAIN - 2; i >= 0; i--) {
+        NvnOpCall call = {handles[i + 1]};
+        CHECK(nvn_list_ref(&s, handles[i + 1]));
+        CHECK(nvn_oplist_append(&chain[i], NVN_OP_CALL, &call, sizeof call));
+        handles[i] = nvn_list_publish(&s, &chain[i]);
+        CHECK(handles[i]);
+    }
+
+    NvnAsagiriBuffer out = {0};
+    NvnAsagiriStats stats = {0};
+    SerLog log = {0};
+    NvnAsagiriSerializer ser = {&s, &stats, ser_log, &log};
+    CHECK(nvn_asagiri_serialize_list(&out, nvn_list_find(&s, handles[0]), NULL, &ser) == 1);
+    CHECK(out.ops == 0 && out.used == 0);
+    CHECK(stats.depth_skips == 1 && stats.dead_calls == 0 && stats.bad_calls == 0);
+    CHECK(log.count == 1 && log.what[0] && !strcmp(log.what[0], "call depth"));
+    CHECK(log.value[0] == handles[CHAIN - 1]);
+    nvn_asagiri_buffer_free(&out);
+    nvn_list_store_free(&s);
+}
+
+static void test_asagiri_serialize_side_blocks(void) {
+    const int saved_native = g_nvn_asagiri_native;
+    g_nvn_asagiri_native = 1;
+    NvnListStore s = {0};
+    NvnOpBindTexture root_tex = {2, 5, 0x1122334455667788ull, 0};
+    NvnNativeBindTexture native_tex = {
+        {NVN_NATIVE_VERSION, (uint32_t)sizeof native_tex}, 0x1111222233334444ull, 7u, 1u};
+    NvnOpBindTexture target_tex = {1, 3, 0x2233445566778899ull, 1};
+    NvnNativeBindTexture native_target_tex = {
+        {NVN_NATIVE_VERSION, (uint32_t)sizeof native_target_tex}, 0x5555666677778888ull, 8u, 1u};
+    NvnOpBarrier barrier = {0x77u, 0};
+    NvnOpBindBuffer buf = {NVN_BIND_UNIFORM, 4, 9, 0, 0x400001000ull, 64};
+    NvnNativeBindBuffer native_buf = {
+        {NVN_NATIVE_VERSION, (uint32_t)sizeof native_buf}, 0x9999aaaabbbbccccull, 9u, 1u};
+
+    NvnOpList target = {0};
+    CHECK(nvn_oplist_append(&target, NVN_OP_BIND_TEXTURE, &target_tex, sizeof target_tex));
+    CHECK(nvn_oplist_side_append(&target, NVN_OP_BIND_TEXTURE, 0u, &native_target_tex, sizeof native_target_tex));
+    uint64_t target_handle = nvn_list_publish(&s, &target);
+    CHECK(target_handle);
+    CHECK(nvn_list_ref(&s, target_handle));
+
+    NvnOpList root = {0};
+    NvnOpCall call = {target_handle};
+    CHECK(nvn_oplist_append(&root, NVN_OP_BIND_TEXTURE, &root_tex, sizeof root_tex)); /* ordinal 0 */
+    CHECK(nvn_oplist_append(&root, NVN_OP_BARRIER, &barrier, sizeof barrier));        /* ordinal 1 */
+    CHECK(nvn_oplist_append(&root, NVN_OP_CALL, &call, sizeof call));                 /* ordinal 2 */
+    CHECK(nvn_oplist_append(&root, NVN_OP_BIND_BUFFER, &buf, sizeof buf));            /* ordinal 3 */
+    CHECK(nvn_oplist_side_append(&root, NVN_OP_BIND_TEXTURE, 0u, &native_tex, sizeof native_tex));
+    CHECK(nvn_oplist_side_append(&root, NVN_OP_BIND_BUFFER, 3u, &native_buf, sizeof native_buf));
+
+    NvnAsagiriBuffer out = {0};
+    NvnAsagiriStats stats = {0};
+    SerLog log = {0};
+    NvnAsagiriSerializer ser = {&s, &stats, ser_log, &log};
+    CHECK(nvn_asagiri_serialize_list(&out, &root, root.side, &ser) == 1);
+    CHECK(out.ops == 4 && stats.malformed_sides == 0 && log.count == 0);
+    size_t at = 0;
+    NvnAsagiriEntryHeader h = ser_entry(&out, at);
+    CHECK(h.code == NVN_OP_BIND_TEXTURE && h.raw_bytes == sizeof root_tex &&
+          h.native_bytes == sizeof native_tex && h.bytes == h.raw_bytes + h.native_bytes);
+    CHECK(!memcmp(out.data + at + sizeof h, &root_tex, sizeof root_tex));
+    CHECK(!memcmp(out.data + at + sizeof h + h.raw_bytes, &native_tex, sizeof native_tex));
+    at += sizeof h + h.bytes;
+    h = ser_entry(&out, at);
+    CHECK(h.code == NVN_OP_BARRIER && h.raw_bytes == sizeof barrier && h.native_bytes == 0);
+    at += sizeof h + h.bytes;
+    h = ser_entry(&out, at);
+    CHECK(h.code == NVN_OP_BIND_TEXTURE && h.raw_bytes == sizeof target_tex &&
+          h.native_bytes == sizeof native_target_tex && h.bytes == h.raw_bytes + h.native_bytes);
+    CHECK(!memcmp(out.data + at + sizeof h, &target_tex, sizeof target_tex));
+    CHECK(!memcmp(out.data + at + sizeof h + h.raw_bytes, &native_target_tex, sizeof native_target_tex));
+    at += sizeof h + h.bytes;
+    h = ser_entry(&out, at);
+    CHECK(h.code == NVN_OP_BIND_BUFFER && h.raw_bytes == sizeof buf &&
+          h.native_bytes == sizeof native_buf && h.bytes == h.raw_bytes + h.native_bytes);
+    CHECK(!memcmp(out.data + at + sizeof h, &buf, sizeof buf));
+    CHECK(!memcmp(out.data + at + sizeof h + h.raw_bytes, &native_buf, sizeof native_buf));
+    at += sizeof h + h.bytes;
+    CHECK(at == out.used);
+
+    /* A malformed side is reported and left out; the raw ops stay. The target side stays valid. */
+    ((NvnNativeSideHeader*)root.side->data)->native_version = NVN_NATIVE_VERSION + 1u;
+    memset(&stats, 0, sizeof stats);
+    memset(&log, 0, sizeof log);
+    CHECK(nvn_asagiri_serialize_list(&out, &root, root.side, &ser) == 1);
+    CHECK(out.ops == 4 && stats.malformed_sides == 1 && stats.dead_calls == 0);
+    CHECK(log.count == 1 && log.what[0] && !strcmp(log.what[0], "side malformed"));
+    CHECK(log.value[0] == root.side->bytes);
+    size_t at2 = 0;
+    h = ser_entry(&out, at2);
+    CHECK(h.code == NVN_OP_BIND_TEXTURE && h.raw_bytes == sizeof root_tex && h.native_bytes == 0);
+    at2 += sizeof h + h.bytes;
+    h = ser_entry(&out, at2);
+    CHECK(h.code == NVN_OP_BARRIER && h.raw_bytes == sizeof barrier && h.native_bytes == 0);
+    at2 += sizeof h + h.bytes;
+    h = ser_entry(&out, at2);
+    CHECK(h.code == NVN_OP_BIND_TEXTURE && h.raw_bytes == sizeof target_tex &&
+          h.native_bytes == sizeof native_target_tex);
+    at2 += sizeof h + h.bytes;
+    h = ser_entry(&out, at2);
+    CHECK(h.code == NVN_OP_BIND_BUFFER && h.raw_bytes == sizeof buf && h.native_bytes == 0);
+    at2 += sizeof h + h.bytes;
+    CHECK(at2 == out.used);
+
+    /* A CALL with a payload size other than NvnOpCall is skipped and reported, with no read past it. */
+    NvnOpList short_root = {0};
+    CHECK(nvn_oplist_append(&short_root, NVN_OP_CALL, NULL, 0));
+    memset(&stats, 0, sizeof stats);
+    memset(&log, 0, sizeof log);
+    CHECK(nvn_asagiri_serialize_list(&out, &short_root, NULL, &ser) == 1);
+    CHECK(out.ops == 0 && out.used == 0 && stats.bad_calls == 1);
+    CHECK(log.count == 1 && log.what[0] && !strcmp(log.what[0], "call size"));
+    nvn_oplist_free(&short_root);
+
+    nvn_asagiri_buffer_free(&out);
+    nvn_oplist_free(&root);
+    nvn_list_store_free(&s);
+    g_nvn_asagiri_native = saved_native;
+}
+
 static void test_owner_claim(void) {
     uint32_t owner = 0;
     const uint32_t a = 11, b = 22;
@@ -1000,6 +1270,11 @@ int main(void) {
     test_pool_track_preserves_native_epoch();
     test_deep_chain();
     test_many_lists();
+    test_asagiri_serialize_call();
+    test_asagiri_serialize_nested_chain();
+    test_asagiri_serialize_dead_call();
+    test_asagiri_serialize_depth_limit();
+    test_asagiri_serialize_side_blocks();
     test_owner_claim();
     if (failures) {
         printf("%d failures\n", failures);

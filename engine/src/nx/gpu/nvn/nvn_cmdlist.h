@@ -582,6 +582,46 @@ int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, u
 uint32_t nvn_list_live(const NvnListStore* store);
 void nvn_list_store_free(NvnListStore* store);
 
+/* The Asagiri command list serializer. Each entry is a 16-byte header then raw_bytes of the raw op payload and
+   native_bytes of the native block (Asagiri's op_decode.cpp). A CALL op is replaced by the expanded ops of its target
+   list. The caller holds the lock that keeps store's lists unchanged, as for the store. */
+#define NVN_ASAGIRI_ENTRY_HEADER_BYTES 16u
+/* Asagiri entry header: code at +0, bytes (raw_bytes + native_bytes) at +4, raw_bytes at +8, native_bytes at +12. */
+typedef struct {
+    uint32_t code, bytes, raw_bytes, native_bytes;
+} NvnAsagiriEntryHeader;
+_Static_assert(sizeof(NvnAsagiriEntryHeader) == NVN_ASAGIRI_ENTRY_HEADER_BYTES, "the Asagiri entry header is 16 bytes");
+typedef struct {
+    uint8_t* data;
+    size_t used, cap;
+    uint32_t ops; /* emitted non-CALL ops */
+} NvnAsagiriBuffer;
+typedef struct {
+    uint32_t dead_calls;      /* CALL ops skipped: the handle is not a live list */
+    uint32_t depth_skips;     /* CALL ops skipped: the current depth is NVN_CALL_DEPTH_MAX */
+    uint32_t malformed_sides; /* lists whose side failed nvn_side_valid and were emitted without side blocks */
+    uint32_t bad_calls;       /* CALL ops skipped: the payload is not an NvnOpCall */
+} NvnAsagiriStats;
+/* A fault reporter: what is "call dead", "call depth", "call size" or "side malformed"; value is the handle, the
+   op payload bytes or the side bytes. NULL log discards the reports. */
+typedef void (*NvnAsagiriLogFn)(void* ctx, const char* what, uint64_t value);
+typedef struct {
+    const NvnListStore* store;
+    NvnAsagiriStats* stats; /* optional; NULL discards the counts */
+    NvnAsagiriLogFn log;    /* optional; NULL discards the reports */
+    void* ctx;              /* passed to log */
+} NvnAsagiriSerializer;
+/* Serializes the ops of list and its side into out in the Asagiri entry format, starting at depth 0. A NVN_OP_CALL
+   resolves its handle with nvn_list_find in ser->store and the target's ops (and its side) take the CALL's place,
+   recursing up to depth NVN_CALL_DEPTH_MAX (a CALL at depth 0 to 7 is expanded, a CALL at depth 8 is skipped). A dead
+   handle, a CALL with a payload size other than NvnOpCall and a CALL at the depth limit are skipped and reported
+   through ser->log and ser->stats. A side that fails nvn_side_valid is reported and left out, as nvn_replay.c falls
+   back to raw ops. out->used and out->ops are reset first; the allocation stays. 1 on success, 0 on bad arguments or
+   out of memory (out then holds a partial list and must be freed). */
+int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
+                               const NvnAsagiriSerializer* ser);
+void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer);
+
 /* The owner of one command buffer record: one thread at a time. A claim takes the owner from 0 to self with one
    compare-and-swap, and self 0 is never a valid thread id. A release stores 0. */
 int nvn_owner_claim(uint32_t* owner, uint32_t self);
