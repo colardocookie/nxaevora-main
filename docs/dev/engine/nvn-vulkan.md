@@ -54,13 +54,27 @@ The pure layout and descriptor encoders are in `engine/src/nx/gpu/nvn/nvn_params
 
 ### Command buffers
 
-A recording appends host ops to an `NvnOpList` in `engine/src/nx/gpu/nvn/nvn_cmdlist.h`. The op codes cover pools, render targets, viewports, scissors, clears, barriers, calls, binds, draws, dispatches, copies, counters, events, syncs and uniforms. `nvn_oplist_append` pads each payload to the alignment and refuses a payload above `NVN_OP_MAX_PAYLOAD`.
+A recording appends host ops to an `NvnOpList` in `engine/src/nx/gpu/nvn/nvn_cmdlist.h`. The op codes cover pools, render targets, viewports, scissors, clears, barriers, calls, binds, draws, dispatches, copies, counters, events, syncs and uniforms. `nvn_oplist_append` pads each payload to the alignment and refuses a payload above `NVN_OP_MAX_PAYLOAD`. `NvnOpPool` replaces `reserved` with `native_epoch` so pool ops carry the native epoch alongside the legacy generation. When Asagiri native recording is active, `NvnOpList` also carries an optional side buffer for native GPU values.
 
 `h_command_buffer_end_recording` calls `nvn_list_publish` in `engine/src/nx/gpu/nvn/nvn_cmdlist.c`. The list moves into an `NvnListStore` slot and the call returns a handle. The handle names the slot and a generation, is never 0 and has bit 0 clear. The list is immutable after that.
 
 The store keeps a reference count for each live list. `nvn_list_find` returns the list of a live handle, `nvn_list_ref` adds a reference, and `nvn_list_unref` removes one. The last reference frees the list and gives up the references of its CALL ops. A CALL op takes a new reference before the copy, so a copied list does not depend on its source.
 
 A queue keeps a pending frame in `engine/src/nx/gpu/nvn/nvn_frame.h`. The frame holds one reference of each submitted list and the tokens that `nvnQueueFenceSync` named. The limits are `NVN_FRAME_LISTS_MAX` 65536 lists and `NVN_FRAME_TOKENS_MAX` 256 tokens. A frame that does not fit logs a line and does not add the new handles.
+
+### Native recording (Asagiri)
+
+With `SNX_ARCEUS_ASAGIRI_NATIVE=1` (default 0), command recording writes native GPU values beside the raw NVN words into an optional side buffer on `NvnOpList`. The side buffer is allocated only when Asagiri is active. `engine/src/nx/gpu/nvn/nvn_resolve.c` and `engine/src/nx/gpu/nvn/nvn_resolve.h` provide the texture index hash map, the resolve cache and the pool-VA buffer range index. `engine/src/nx/gpu/nvn/nvn_build.c` and `engine/src/nx/gpu/nvn/nvn_build.h` provide the command builders and the side policy helpers.
+
+`NvnNativeHeader` uses 8-byte alignment (`NVN_NATIVE_ALIGN`, `_Alignas`), and `NvnNativeRasterPolygonOffset` stores its factor fields as `float` instead of `uint32_t`. When `nvn_oplist_copy` appends ops from a source list, it shifts the copied side-record ordinals by `dst->ops`.
+
+To track object lifetimes for native recording without changing legacy `generation` semantics, `NvnObj` in `engine/src/nx/gpu/nvn/nvn_objtab.h` adds `native_epoch` (`uint32_t`) and `native_finalized` (`uint8_t`) after `generation`, and `NvnObjTab` adds `next_native_epoch` (`uint32_t`). Native epochs start at 1, and 0 never names an epoch. Three pure helpers in `engine/src/nx/gpu/nvn/nvn_objtab.c` manage this state:
+
+- `nvn_objtab_native_reinit` assigns a fresh epoch and clears `native_finalized`.
+- `nvn_objtab_native_finalize` sets `native_finalized` and is idempotent.
+- `nvn_objtab_native_valid` checks the kind, that `native_finalized` is clear and that the epoch matches; epoch 0 never matches.
+
+`nvn_objtab_put` sets a fresh non-zero `native_epoch` and skips 0 on wrap, while `nvn_objtab_remove` sets `native_finalized = 1`. `h_buffer_initialize` calls `nvn_objtab_native_reinit` and `h_buffer_finalize` calls `nvn_objtab_native_finalize`. Texture pool initialization and sampler pool initialization call `nvn_objtab_native_reinit`, and `h_texture_pool_finalize`, `h_sampler_pool_finalize` and `h_texture_finalize` call `nvn_objtab_native_finalize`. `NvnTexture` records `pool_generation` and `DescriptorPoolRec` records `memory_pool_generation`. `CommandBufferRec` tracks `texture_pool_native_epoch`; `command_pool_track` copies the cached native epoch from the pool tracker, and `command_resolve_texture` validates the tracked epoch with `nvn_objtab_native_valid`.
 
 ### The frame job and the replay
 
@@ -77,7 +91,9 @@ The GPU thread runs `frame_run`:
 7. `frame_show` presents a window image through `g_renderer->present_buffer`. A flush job skips this step.
 8. `frame_finish` frees the image state and the list references.
 
-`nvn_replay_list` in `engine/src/nx/gpu/nvn/nvn_replay.c` walks the ops and turns each one into Maxwell 3D methods through `NvnReplayEnv`. The module has no lock, no global state and no allocation, so a host test can run it. A bad op calls `fault` and is skipped, then the replay goes on. `nvn_native_replay_env` in `nvn_native.c` fills the environment: methods go to `maxwell3d_method` on a private channel from `gpu_channel_open`, and the lists, descriptor pools and render target textures are read from the host records.
+`nvn_replay_list` in `engine/src/nx/gpu/nvn/nvn_replay.c` walks the ops and turns each one into Maxwell 3D methods through `NvnReplayEnv`. The module has no lock, no global state and no allocation, so a host test can run it. A bad op calls `fault` and is skipped, then the replay goes on. `nvn_native_replay_env` in `nvn_native.c` fills the environment: methods go to `maxwell3d_method` on a private channel from `gpu_channel_open`, and the lists, descriptor pools and render target textures are read from the host records. `replay_host_descriptor_pool` takes `objs_lock` shared instead of exclusive.
+
+When `asagiri_native` is set in `NvnReplayEnv`, `nvn_replay_list` dispatches bind ops through the tri-state native callbacks `bind_texture_native` and `bind_buffer_native`. A callback returns 1 when the native record was consumed, 0 to fall back to the raw op, or a negative value to fault without raw fallback. Unconsumed side records invoke `side_fallback` with `LOG_LIMIT(REPLAY_LOG_LIMIT)` logging.
 
 The render targets are in `engine/src/nx/gpu/nvn/nvn_rt.h`. `nvn_rt_emit` writes `COLOR_TARGET_CONTROL`, up to 8 target blocks, the disable words, the null depth words, `SURFACE_CLIP` and the sample mode. A refused request writes nothing and calls `fault` once. The same module holds the word builders for `ClearTexture`, `CopyTextureToTexture`, the buffer and texture copies and the downsample.
 
@@ -424,6 +440,7 @@ These switches are off unless set, except `SNX_ARCEUS_PIPE_PARTS`, which is on b
 | `SNX_ARCEUS_VK_VALIDATION` | `1` turns on the validation layer and its synchronisation checks; `2` does the same. See [A run under the validation layer](#a-run-under-the-validation-layer). |
 | `SNX_ARCEUS_PATCH_HASH` | `1` takes a buffer patched in place as changed at its next full check. |
 | `SNX_ARCEUS_PIPE_PARTS` | On by default, and only `0` turns it off. With `0`, one log line says that the libraries are off. When it is on, `g_vk.has_pipe_parts` is 1 when the device has `VK_KHR_pipeline_library`, `VK_EXT_graphics_pipeline_library` with the `graphicsPipelineLibrary` feature and `graphicsPipelineLibraryFastLinking` property, and `VK_EXT_extended_dynamic_state3` with the `extendedDynamicState3DepthClampEnable` feature. When one is missing, one line names it and the three extensions stay off. With `has_pipe_parts`, every guest pipeline of `pipe_create` has dynamic depth clamp and each guest draw sets it from `k->depth_clamp`. Before play the reading thread makes the empty fragment shader library, then workers make one pre-rasterization or fragment shader library for each shipped VS or FS shader that is usable; a draw links the four libraries into a fast pipeline (`Pipe.fast`) while the complete pipeline is still made by a worker. `gpu/vk/pipe_parts.{c,h}` holds the libraries, the sub key tables and the link; the work list end and each 600-frame stats line log their counts. Measured on one machine for 8597 shaders, the preparation before play took 27.0 seconds with an empty shader cache (16.5 seconds before the libraries) and 1.2 seconds at a later start (about 0.15 seconds before). On that machine, `vk_pipelines.bin` was 153 MB (about 20 MB before). |
+| `SNX_ARCEUS_ASAGIRI_NATIVE` | Off by default (`0`). Set `1` to record native GPU values into the `NvnOpList` side buffer and consume them during replay via `asagiri_native`. See [Native recording (Asagiri)](#native-recording-asagiri). |
 
 The in-game tests are in `engine/src/nx/gpu/nvn/test/`. `nvn_selftest.c` needs `nvn_trace=1` and `nvn_legacy=1`. `nvn_exectest.c` needs `nvn_trace=1` and `nvn_legacy=0`. Both are diagnostics and draw nothing. The host tests are in `engine/tests/nvn/`: `nvn_objtab`, `nvn_cmdlist`, `nvn_frame`, `nvn_replay`, `nvn_rt`, `nvn_dirty`, `nvn_marks`, `nvn_sink`, `nvn_blend_slots`, `draw_record`, `nvn_measure`, `nvn_params`, `nvn_exectest`, `nvn_enum_trace`, `nvn_command_gap` and `nvn_control`, with the selftest parts `nvn_selftest_cmp`, `nvn_selftest_mem`, `nvn_selftest_rec`, `nvn_selftest_dec` and `nvn_selftest_regdiff`. `engine/tests/CMakeLists.txt` adds them to `ctest`.
 
