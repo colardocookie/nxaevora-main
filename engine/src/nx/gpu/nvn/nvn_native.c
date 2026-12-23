@@ -7474,7 +7474,7 @@ static void frame_end(const FrameJob* job) {
         perf_sub_frame_end(&g_perf, plat_ns());
     }
     /* Flushes and the first present still queue their increment behind the job's reports. */
-    if (!(job->kind == NVN_FRAME_PRESENT && g_perf_pipe_overlap && g_renderer->stream_incr_overlap &&
+    if (!(job->kind == NVN_FRAME_PRESENT && (g_perf_pipe_overlap & 1) && g_renderer->stream_incr_overlap &&
           g_renderer->stream_incr_overlap(job->channel->id))) {
         gpu_stream_incr(job->channel->id);
         if (g_renderer->stream_end) g_renderer->stream_end();

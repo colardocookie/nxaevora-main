@@ -958,6 +958,7 @@ void vk_release_mask_line(u32 frames);
 void vk_release_submit(void); /* the GPFIFO submission ended or waits: a release gated on the recording submits */
 void vk_release_unhold_submitted(u64 submitted); /* let GPU-gated releases up to submitted drain asynchronously */
 void vk_release_need(u64 gva, u64 len);
+void vk_release_before_write(u64 gva, u64 len);
 int vk_release_read(u64 gva, void* dst, u64 len);
 extern u64 g_vk_release_forwards;           /* statistics: reads vk_release_read answered */
 extern u64 g_vk_dset_new, g_vk_dset_reused; /* statistics: descriptor sets written, reused for the same contents */

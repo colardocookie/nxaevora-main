@@ -28,6 +28,7 @@ VkState g_vk;
 VkSemaphore g_vk_csem;
 u64 g_vk_cs_wait_value;
 int g_perf_guest_read_gpu;
+int g_perf_pipe_overlap;
 static unsigned errors;
 
 /* Only the window/game and guest pipeline services are stubbed. cmd.c and
@@ -51,6 +52,7 @@ int vk_ok_(VkResult r, const char* what, const char* file, int line) {
     return 1;
 }
 void vk_render_end(void) {}
+int vk_render_is_open(void) { return 0; }
 /* The standalone upload test has no guest buffer cache to flush or retire. */
 void vk_buf_frame_done(u64 frame) { (void)frame; }
 void vk_release_unhold_submitted(u64 submitted) { (void)submitted; }

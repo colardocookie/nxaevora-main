@@ -14,6 +14,7 @@
 #include "nx/gpu/vk/submit_us.h"
 #include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/vk/uma_own.h"
 #include "nx/gpu/vk/land_sections.h"
 #include "nx/runtime/platform/plat.h"
@@ -659,7 +660,9 @@ void vk_frame_check(void) {
     const Frame* f = &g_fr[g_cur];
     if (f->icb >= 128 || f->ipool >= 32 || vk_rec_frame_sets(g_cur) >= 32 * 1024)
         vk_frame_next();
-    else if (f->recording && plat_ns() - g_sub_ns >= g_perf_submit_ns) {
+    else if (f->recording && vk_pipe_overlap_slice_now(g_perf_pipe_overlap,
+                                                       (g_perf_pipe_overlap & 4) && vk_render_is_open(),
+                                                       plat_ns() - g_sub_ns, g_perf_submit_ns)) {
         perf_submit_why(SW_SLICE);
         submit(NULL, NULL, 1);
     }

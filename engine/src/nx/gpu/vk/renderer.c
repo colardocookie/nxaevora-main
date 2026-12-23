@@ -23,6 +23,7 @@
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/vk/present_fast.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/ao.h"
@@ -65,10 +66,13 @@ static void before_write_note(u64 gva, u64 size) {
     }
     perf_bw_note(&g_perf_bw, !size, k, g_gfx_img_any != 0);
 }
-static void vkr_before_write(u64 gva, u64 size) {
+static void vkr_before_write(u64 gva, u64 size, int overwrite) {
     vk_lock();
     if (g_perf_probes) before_write_note(gva, size);
-    if (size) vk_release_need(gva, size);
+    if (size && overwrite && vk_pipe_overlap_supersede(g_perf_pipe_overlap))
+        vk_release_before_write(gva, size);
+    else if (size)
+        vk_release_need(gva, size);
     vk_buf_before_write(gva, size);
     if (size)
         vk_gfx_image_mem_need(gva, size);

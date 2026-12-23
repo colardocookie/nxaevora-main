@@ -38,6 +38,7 @@ typedef struct {
     u64 gva;   /* the payload's address, or 0 for a syncpoint increment */
     u32 id, len;
     u8 data[16];
+    u8 superseded; /* payload and page references removed, FIFO slot still owns any predicate */
     /* samples: a samples-passed report of query.c's counter qch, whose value is the count of its segments [qfirst,
        qend), known once the gate is done. data holds the timestamp after it. Its gate is the submit being recorded when
        it came, which whoever needs the release submits (submit_through), and the end of the GPFIFO submission */
@@ -214,10 +215,10 @@ static void release_through(u64 gate, u64 cgate) {
             break;
         }
         r = g_rq[g_rtail % RQ_N];
-        if (r.gva) rix_track(&r, g_rtail, -1);
+        if (r.gva && !r.superseded) rix_track(&r, g_rtail, -1);
         g_rtail++;
         if (r.pred > 0) vk_query_pred_drop((u32)r.pred - 1); /* the draws recorded with it may still hold it */
-        if (r.gva) pend_add(&g_rpages, r.gva, r.len, -1);
+        if (r.gva && !r.superseded) pend_add(&g_rpages, r.gva, r.len, -1);
         if (!r.gva) {
             /* release_value sees the transfer from queued to completed atomically. */
             const u64 p0 = r0 ? plat_ns() : 0;
@@ -226,9 +227,10 @@ static void release_through(u64 gate, u64 cgate) {
             if (r.id < SYNC_N) g_rincr[r.id]--;
             if (g_perf_times) perf_tail_performed(&g_perf, g_rtail - 1, plat_ns());
         }
-        if (r.gva) g_rperforming++;
+        if (r.gva && !r.superseded) g_rperforming++;
         if (g_rtail == g_rhead && !g_rperforming) __atomic_store_n(&g_gpu_releases, 0, __ATOMIC_RELEASE);
         pm_unlock(&g_rlock);
+        if (r.superseded) continue;
         const u64 r1 = r0 ? plat_ns() : 0;
         if (r.gva) {
             /* Write hooks can reenter. Keep readers taking vk_lock until the stamp is visible. */
@@ -444,7 +446,7 @@ static u32 g_overlap_id = SYNC_N;
 static int g_overlap_priming;
 
 static void overlap_reset(u32 id) {
-    if (!g_perf_pipe_overlap) return;
+    if (!(g_perf_pipe_overlap & 1)) return;
     pm_lock(&g_rlock);
     /* Only the fallback paired with the first present keeps its saved gate. */
     if (!g_overlap_priming || id >= SYNC_N || id != g_overlap_id) g_overlap_prev_gate = 0;
@@ -462,7 +464,7 @@ int vk_release_incr_overlap(u32 id) {
     const u32 queued = id < SYNC_N ? g_rincr[id] : 1;
     const u64 prev = id == g_overlap_id ? g_overlap_prev_gate : 0;
     const int fire = vk_pipe_overlap_can_fire(g_perf_pipe_overlap, 1, id, SYNC_N, queued, prev);
-    g_overlap_prev_gate = !queued && g_perf_pipe_overlap ? cur_gate : 0;
+    g_overlap_prev_gate = !queued && (g_perf_pipe_overlap & 1) ? cur_gate : 0;
     g_overlap_id = id;
     g_overlap_priming = !fire && g_overlap_prev_gate;
     pm_unlock(&g_rlock);
@@ -487,7 +489,7 @@ void vk_release_incr(u32 id) {
 /* Mapping changes hold vk_lock and drain the queue before changing translations.
    Thus these translations name the backing that was present at enqueue time. */
 static int release_overlaps(const Release* r, u64 gva, u64 len) {
-    if (!r->gva || !r->len || !len) return 0;
+    if (r->superseded || !r->gva || !r->len || !len) return 0;
     if (gva >= r->gva ? gva - r->gva < r->len : r->gva - gva < len) return 1;
     if (r->cpu_valid && !r->cpu) return 0;
     for (u32 at = 0; at < r->len;) {
@@ -551,7 +553,7 @@ static void query_runs(u64 gva, u64 len, QueryRuns* q) {
 static int release_overlaps_runs(const Release* r, const QueryRuns* q) {
     u64 gva = q->gva, len = q->len;
     if (q->all) return release_overlaps(r, gva, len);
-    if (!r->gva || !r->len || !len) return 0;
+    if (r->superseded || !r->gva || !r->len || !len) return 0;
     if (gva >= r->gva ? gva - r->gva < r->len : r->gva - gva < len) return 1;
     if (r->cpu_valid && !r->cpu) return 0;
     for (u32 at = 0; at < r->len;) {
@@ -635,6 +637,7 @@ static int release_find(u64 gva, u64 len, u32 id, int all, u64* gate, u64* cgate
     int found = 0;
     for (u64 i = g_rtail; i < g_rhead; i++) {
         const Release* r = &g_rq[i % RQ_N];
+        if (r->superseded) continue;
         if (all || (len ? release_overlaps(r, gva, len) : !r->gva && r->id == id)) {
             *gate = r->gate;
             *cgate = r->cgate;
@@ -658,6 +661,7 @@ static int release_find_runs(u64 gva, u64 len, u32 id, int all, u64* gate, u64* 
     }
     for (u64 i = g_rhead; i-- > g_rtail;) {
         const Release* r = &g_rq[i % RQ_N];
+        if (r->superseded) continue;
         if (all || (len ? release_overlaps_runs(r, &q) : !r->gva && r->id == id)) {
             *gate = r->gate;
             *cgate = r->cgate;
@@ -679,6 +683,13 @@ static void release_match(u64 gva, u64 len, u32 id, int all) {
     pm_lock(&g_rlock);
     found = perf_storage_walk() ? release_find_runs(gva, len, id, all, &gate, &cgate)
                                 : release_find(gva, len, id, all, &gate, &cgate);
+    /* A physical drain must retire even discarded tail slots and their predicates. */
+    if (all && g_rtail != g_rhead) {
+        const Release* tail = &g_rq[(g_rhead - 1) % RQ_N];
+        gate = tail->gate;
+        cgate = tail->cgate;
+        found = 1;
+    }
     /* An unrelated read on a report's page must not release the stream's hold. */
     if (found || all) {
         g_rheld = g_rhead;
@@ -742,7 +753,7 @@ int vk_release_read(u64 gva, void* dst, u64 len) {
         for (u64 i = g_rtail; i < g_rhead; i++) {
             const Release* q = &g_rq[i % RQ_N];
             u64 lo, hi;
-            if (!q->gva || gva >= q->gva + q->len || q->gva >= gva + len) continue;
+            if (q->superseded || !q->gva || gva >= q->gva + q->len || q->gva >= gva + len) continue;
             lo = q->gva > gva ? q->gva : gva;
             hi = q->gva + q->len < gva + len ? q->gva + q->len : gva + len;
             memcpy((u8*)dst + (lo - gva), q->data + (lo - q->gva), (size_t)(hi - lo));
@@ -755,6 +766,40 @@ int vk_release_read(u64 gva, void* dst, u64 len) {
 }
 void vk_release_need(u64 gva, u64 len) {
     if (len && __atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE)) release_match(gva, len, 0, 0);
+}
+/* Called only for a contiguous overwrite. Check the whole queue first: rix_remove
+   can drop the oldest reference to a word, but not its latest while an older
+   partial or aliased payload still names it. In that case land the lot in order. */
+void vk_release_before_write(u64 gva, u64 len) {
+    if (!len || !__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || vk_result_landing()) return;
+    vk_lock();
+    if (!pend_hit(&g_rpages, gva, len)) {
+        vk_unlock();
+        return;
+    }
+    pm_lock(&g_rlock);
+    int partial = 0;
+    for (u64 i = g_rtail; i < g_rhead; i++) {
+        const Release* q = &g_rq[i % RQ_N];
+        if (!release_overlaps(q, gva, len)) continue;
+        if (q->gva < gva || q->len > len || q->gva - gva > len - q->len) {
+            partial = 1;
+            break;
+        }
+    }
+    if (!partial) {
+        for (u64 i = g_rtail; i < g_rhead; i++) {
+            Release* q = &g_rq[i % RQ_N];
+            if (!q->gva || !q->len || q->superseded || q->gva < gva || q->len > len || q->gva - gva > len - q->len)
+                continue;
+            rix_track(q, i, -1);
+            pend_add(&g_rpages, q->gva, q->len, -1);
+            q->superseded = 1;
+        }
+    }
+    pm_unlock(&g_rlock);
+    vk_unlock();
+    if (partial) vk_release_need(gva, len);
 }
 void vk_release_drain(void) {
     overlap_reset(SYNC_N);
@@ -828,7 +873,7 @@ int vk_render_predicate(u64 a, int equal, u32* pred) {
             Release* r = &g_rq[i % RQ_N];
             const Release* p;
             int prev = VK_PRED_PREV_NONE;
-            if (!r->samples || r->qch >= VK_QUERY_COUNTERS) continue;
+            if (r->superseded || !r->samples || r->qch >= VK_QUERY_COUNTERS) continue;
             p = last[r->qch] >= 0 ? &g_rq[last[r->qch] % RQ_N] : NULL;
             last[r->qch] = (i64)i;
             if (r->pred) continue;

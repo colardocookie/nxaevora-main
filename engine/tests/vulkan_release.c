@@ -796,6 +796,65 @@ static void check_unhold_submitted(void) {
     }
 }
 
+static void check_supersede(int runs) {
+    g_perf_storage_walk = runs;
+    job_known = 2;
+    pending = unsubmitted = 1;
+    mapping = 4096;
+    const u64 addr = 0x10100;
+    const u32 value = 0x2468;
+    const u64 before = waited_graphics;
+    const unsigned reads = query_reads, writes = payload_writes;
+    u32 pred = 0;
+    memset(memory + mapping + 0x100, 0, 64);
+    vk_release_samples(addr, 16, 3, 10, 11, 0);
+    assert(vk_render_predicate(addr, 0, &pred) == 2 && pred_refs[10] == 2);
+    vk_render_predicate_drop(pred);
+    assert(g_rpage_mask.total == (u32)g_perf_release_mask);
+    vk_release_before_write(addr - 1, 17);
+    assert(!g_rpage_mask.total && !g_ractive_payloads && g_gpu_releases);
+    assert(waited_graphics == before && !vk_release_pages_hit(addr, 16));
+    assert(count_queued(addr) == -1 && pred_refs[10] == 1);
+    u64 gate, cgate;
+    assert(!release_find(addr, 16, 0, 0, &gate, &cgate));
+    assert(!release_find_runs(addr, 16, 0, 0, &gate, &cgate));
+    assert(!release_read_state(addr, 16) && !release_read_runs(addr, 16));
+    vk_release_drain();
+    assert(!pred_refs[10] && !g_gpu_releases && g_rhead == g_rtail && query_reads == reads);
+    assert(payload_writes == writes);
+
+    /* A skipped payload must not leak into a wider read forwarding its neighbour. */
+    vk_release_write(addr, &value, 4);
+    vk_release_write(addr, &value, 4);
+    vk_release_before_write(addr, 4);
+    vk_release_write(addr + 4, &value, 4);
+    vk_release_incr(9);
+    u32 out[2] = {1, 1};
+    const u32 old = completed[9];
+    assert(vk_release_read(addr, out, 8) == 1 && !out[0] && out[1] == value);
+    vk_release_drain();
+    assert(payload_writes == writes + 1 && completed[9] == old + 1 && !vk_release_pages_hit(addr, 8));
+
+    /* A partial overwrite or another mapping must land the payload instead. */
+    vk_release_write(addr, &value, 4);
+    vk_release_before_write(addr, 3);
+    assert(payload_writes == writes + 2);
+    vk_release_write(addr, &value, 4);
+    vk_release_before_write(addr + 0x10000, 4);
+    assert(payload_writes == writes + 3);
+    vk_release_write(addr, &value, 4);
+    vk_release_write(addr, &value, 2);
+    vk_release_before_write(addr, 2);
+    assert(payload_writes == writes + 5 && !g_rodd && !g_gpu_releases);
+
+    vk_release_write(addr + 1, &value, 1);
+    vk_release_before_write(addr + 1, 1);
+    vk_release_write(addr + 17, &value, 1);
+    assert(g_rodd == 1 && count_queued(addr) == -1);
+    vk_release_drain();
+    assert(!g_rodd && payload_writes == writes + 6 && !vk_release_pages_hit(addr, 32));
+}
+
 static void prime(u32 id) {
     const u64 before = next_graphics;
     assert(!vk_release_incr_overlap(id));
@@ -1043,6 +1102,14 @@ int main(int argc, char** argv) {
     g_perf_release_mask = 1;
     check_unhold_submitted(); /* exercise real full-queue slot reuse with the index live */
     assert(!g_rpage_mask.total && !g_rpage_mask.used && !g_rpage_mask.untracked_count);
+    g_perf_release_mask = 0;
+    for (int mask = 0; mask <= 1; mask++) {
+        g_perf_release_mask = mask;
+        check_supersede(0);
+        check_supersede(1);
+        assert(!g_rpage_mask.total && !g_rpage_mask.used && !g_rpage_mask.untracked_count);
+        assert(!g_ractive_payloads && !g_rperforming && !g_gpu_releases);
+    }
     g_perf_release_mask = 0;
     check_overlap();
     return 0;
