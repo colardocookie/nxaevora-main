@@ -510,18 +510,19 @@ static void test_oplist_copy_side_ordinals(void) {
     g_nvn_asagiri_native = 1;
     CHECK(nvn_oplist_append(&src, NVN_OP_BIND_TEXTURE, &tex0, sizeof tex0)); /* ordinal 0 */
     CHECK(nvn_oplist_append(&src, NVN_OP_BIND_BUFFER, &buf1, sizeof buf1));   /* ordinal 1 */
-    CHECK(nvn_oplist_append(&src, NVN_OP_BIND_TEXTURE, &tex2, sizeof tex2));  /* ordinal 2 */
+    CHECK(nvn_oplist_append(&src, NVN_OP_BARRIER, &barrier, sizeof barrier)); /* ordinal 2, no side record */
+    CHECK(nvn_oplist_append(&src, NVN_OP_BIND_TEXTURE, &tex2, sizeof tex2));  /* ordinal 3 */
     CHECK(nvn_oplist_side_append(&src, NVN_OP_BIND_TEXTURE, 0u, &native_tex0, sizeof native_tex0));
     CHECK(nvn_oplist_side_append(&src, NVN_OP_BIND_BUFFER, 1u, &native_buf1, sizeof native_buf1));
-    CHECK(nvn_oplist_side_append(&src, NVN_OP_BIND_TEXTURE, 2u, &native_tex2, sizeof native_tex2));
-    CHECK(src.ops == 3u && src.side && src.side->records == 3u);
+    CHECK(nvn_oplist_side_append(&src, NVN_OP_BIND_TEXTURE, 3u, &native_tex2, sizeof native_tex2));
+    CHECK(src.ops == 4u && src.side && src.side->records == 3u);
     CHECK(nvn_oplist_append(&dst, NVN_OP_BARRIER, &barrier, sizeof barrier)); /* ordinal 0 */
     CHECK(nvn_oplist_append(&dst, NVN_OP_BARRIER, &barrier, sizeof barrier)); /* ordinal 1 */
     CHECK(dst.ops == 2u);
 
     uint64_t failed = 1;
     CHECK(nvn_oplist_copy(&dst, &src, &store, &failed) && failed == 0);
-    CHECK(dst.ops == 5u && dst.side && dst.side->records == 3u && nvn_side_valid(dst.side));
+    CHECK(dst.ops == 6u && dst.side && dst.side->records == 3u && nvn_side_valid(dst.side));
     const void* block = NULL;
     uint32_t block_bytes = 0;
     CHECK(!nvn_side_find(dst.side, 0u, &block, &block_bytes));
@@ -530,9 +531,10 @@ static void test_oplist_copy_side_ordinals(void) {
           !memcmp(block, &native_tex0, sizeof native_tex0));
     CHECK(nvn_side_find(dst.side, 3u, &block, &block_bytes) && block_bytes == sizeof native_buf1 &&
           !memcmp(block, &native_buf1, sizeof native_buf1));
-    CHECK(nvn_side_find(dst.side, 4u, &block, &block_bytes) && block_bytes == sizeof native_tex2 &&
+    CHECK(!nvn_side_find(dst.side, 4u, &block, &block_bytes));
+    CHECK(nvn_side_find(dst.side, 5u, &block, &block_bytes) && block_bytes == sizeof native_tex2 &&
           !memcmp(block, &native_tex2, sizeof native_tex2));
-    CHECK(!nvn_side_find(dst.side, 5u, &block, &block_bytes));
+    CHECK(!nvn_side_find(dst.side, 6u, &block, &block_bytes));
 
     nvn_oplist_free(&src);
     nvn_oplist_free(&dst);
