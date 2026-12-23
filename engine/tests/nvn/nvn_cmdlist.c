@@ -1231,6 +1231,38 @@ static void test_asagiri_serialize_side_blocks(void) {
     g_nvn_asagiri_native = saved_native;
 }
 
+static void test_asagiri_serialize_op_budget(void) {
+    /* A root with many CALLs to one target with many ops exceeds NVN_ASAGIRI_OPS_BUDGET.
+       Target: 1100 ops. Root: 1000 CALLs. Total walk: 1000 + 1000*1100 = 1,101,000 > 1M. */
+    enum { TARGET_OPS = 1100, ROOT_CALLS = 1000 };
+    NvnListStore s = {0};
+    NvnOpBarrier bar = {0xAAu, 0};
+    NvnOpList target = {0};
+    for (int i = 0; i < TARGET_OPS; i++)
+        CHECK(nvn_oplist_append(&target, NVN_OP_BARRIER, &bar, sizeof bar));
+    uint64_t target_handle = nvn_list_publish(&s, &target);
+    CHECK(target_handle);
+    NvnOpList root = {0};
+    for (int i = 0; i < ROOT_CALLS; i++) {
+        NvnOpCall call = {target_handle};
+        CHECK(nvn_list_ref(&s, target_handle));
+        CHECK(nvn_oplist_append(&root, NVN_OP_CALL, &call, sizeof call));
+    }
+
+    NvnAsagiriBuffer out = {0};
+    NvnAsagiriStats stats = {0};
+    SerLog log = {0};
+    NvnAsagiriSerializer ser = {&s, &stats, ser_log, &log};
+    CHECK(nvn_asagiri_serialize_list(&out, &root, root.side, &ser) == 1);
+    CHECK(stats.budget_exhausted == 1);
+    CHECK(log.count >= 1 && log.what[0] && !strcmp(log.what[0], "op budget"));
+    /* The output is partial: fewer ops than the full expansion would produce. */
+    CHECK(out.ops < (uint32_t)(ROOT_CALLS * TARGET_OPS));
+    nvn_asagiri_buffer_free(&out);
+    nvn_oplist_free(&root);
+    nvn_list_store_free(&s);
+}
+
 static void test_owner_claim(void) {
     uint32_t owner = 0;
     const uint32_t a = 11, b = 22;
@@ -1275,6 +1307,7 @@ int main(void) {
     test_asagiri_serialize_dead_call();
     test_asagiri_serialize_depth_limit();
     test_asagiri_serialize_side_blocks();
+    test_asagiri_serialize_op_budget();
     test_owner_claim();
     if (failures) {
         printf("%d failures\n", failures);

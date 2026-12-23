@@ -330,7 +330,7 @@ static void asagiri_report(const NvnAsagiriSerializer* ser, const char* what, ui
     if (ser->log) ser->log(ser->ctx, what, value);
 }
 static int asagiri_list_at(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
-                           const NvnAsagiriSerializer* ser, uint32_t depth) {
+                           const NvnAsagiriSerializer* ser, uint32_t depth, uint32_t* ops_left) {
     const NvnNativeSide* valid_side = side;
     if (valid_side && !nvn_side_valid(valid_side)) {
         if (ser->stats) ser->stats->malformed_sides++;
@@ -346,6 +346,12 @@ static int asagiri_list_at(NvnAsagiriBuffer* out, const NvnOpList* list, const N
     NvnOpHeader header;
     const void* payload;
     while (nvn_oplist_next(list, &pos, &header, &payload)) {
+        if (*ops_left == 0) {
+            if (ser->stats) ser->stats->budget_exhausted = 1;
+            asagiri_report(ser, "op budget", NVN_ASAGIRI_OPS_BUDGET);
+            return 1;
+        }
+        (*ops_left)--;
         while (have_side && side_ordinal < ordinal)
             have_side = nvn_side_next(valid_side, &side_pos, &side_ordinal, &side_block, &side_bytes);
         const int matched = have_side && side_ordinal == ordinal;
@@ -363,7 +369,7 @@ static int asagiri_list_at(NvnAsagiriBuffer* out, const NvnOpList* list, const N
                 } else if (depth >= NVN_CALL_DEPTH_MAX) {
                     if (ser->stats) ser->stats->depth_skips++;
                     asagiri_report(ser, "call depth", call.handle);
-                } else if (!asagiri_list_at(out, target, target->side, ser, depth + 1u)) {
+                } else if (!asagiri_list_at(out, target, target->side, ser, depth + 1u, ops_left)) {
                     return 0;
                 }
             }
@@ -382,7 +388,8 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
     if (!out || !list || !ser || !ser->store) return 0;
     out->used = 0;
     out->ops = 0;
-    return asagiri_list_at(out, list, side, ser, 0u);
+    uint32_t ops_left = NVN_ASAGIRI_OPS_BUDGET;
+    return asagiri_list_at(out, list, side, ser, 0u, &ops_left);
 }
 void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
     if (!buffer) return;

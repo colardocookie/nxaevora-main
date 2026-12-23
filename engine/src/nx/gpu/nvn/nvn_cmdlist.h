@@ -586,6 +586,10 @@ void nvn_list_store_free(NvnListStore* store);
    native_bytes of the native block (Asagiri's op_decode.cpp). A CALL op is replaced by the expanded ops of its target
    list. The caller holds the lock that keeps store's lists unchanged, as for the store. */
 #define NVN_ASAGIRI_ENTRY_HEADER_BYTES 16u
+/* Upper bound on the ops that one nvn_asagiri_serialize_list call walks, across the whole CALL tree. A list that is
+   called many times is walked once per call; the budget stops a pathological chain of empty targets. The title
+   screen uses about 1643 ops a frame, so 1M is far above any real input. */
+#define NVN_ASAGIRI_OPS_BUDGET 1000000u
 /* Asagiri entry header: code at +0, bytes (raw_bytes + native_bytes) at +4, raw_bytes at +8, native_bytes at +12. */
 typedef struct {
     uint32_t code, bytes, raw_bytes, native_bytes;
@@ -601,9 +605,10 @@ typedef struct {
     uint32_t depth_skips;     /* CALL ops skipped: the current depth is NVN_CALL_DEPTH_MAX */
     uint32_t malformed_sides; /* lists whose side failed nvn_side_valid and were emitted without side blocks */
     uint32_t bad_calls;       /* CALL ops skipped: the payload is not an NvnOpCall */
+    uint32_t budget_exhausted; /* 1 when the op budget stopped the walk; the output is partial */
 } NvnAsagiriStats;
-/* A fault reporter: what is "call dead", "call depth", "call size" or "side malformed"; value is the handle, the
-   op payload bytes or the side bytes. NULL log discards the reports. */
+/* A fault reporter: what is "call dead", "call depth", "call size", "side malformed" or "op budget"; value is the
+   handle, the op payload bytes, the side bytes or the budget. NULL log discards the reports. */
 typedef void (*NvnAsagiriLogFn)(void* ctx, const char* what, uint64_t value);
 typedef struct {
     const NvnListStore* store;
@@ -616,8 +621,9 @@ typedef struct {
    recursing up to depth NVN_CALL_DEPTH_MAX (a CALL at depth 0 to 7 is expanded, a CALL at depth 8 is skipped). A dead
    handle, a CALL with a payload size other than NvnOpCall and a CALL at the depth limit are skipped and reported
    through ser->log and ser->stats. A side that fails nvn_side_valid is reported and left out, as nvn_replay.c falls
-   back to raw ops. out->used and out->ops are reset first; the allocation stays. 1 on success, 0 on bad arguments or
-   out of memory (out then holds a partial list and must be freed). */
+   back to raw ops. The walk stops after NVN_ASAGIRI_OPS_BUDGET ops across the whole CALL tree and reports
+   "op budget"; out then holds a partial list. out->used and out->ops are reset first; the allocation stays.
+   1 on success, 0 on bad arguments or out of memory (out then holds a partial list and must be freed). */
 int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                const NvnAsagiriSerializer* ser);
 void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer);
