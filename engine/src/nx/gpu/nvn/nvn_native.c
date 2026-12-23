@@ -58,7 +58,8 @@ static void objs_epoch_bump(void) {
 static _Thread_local u64 t_handler_lock_ns;
 /* The holder of objs_lock, one code per taker class (nvn_measure_holder_code). A waiter can read the code of the last
    holder if the lock changed hands between its failed trylock and its read. Only nvn_measure writes it, and an unlock
-   does not clear it. */
+   does not clear it. Shared takers set it to 0 (unknown): shared holders overlap, so a waiter cannot attribute its
+   wait to one holder. */
 static uint32_t objs_holder;
 /* The slot index + 1 of the handler this thread runs, 0 outside a handler. Only nvn_measure sets it. */
 static _Thread_local uint32_t t_handler_slot;
@@ -92,7 +93,8 @@ static void objs_lock_take(void) {
     objs_holder_set();
     lock_wait_record(LOCK_MODE_EXCLUSIVE, holder_code, wait_ns);
 }
-/* Takes objs_lock in the shared mode for a handler that changes no record except its command buffer. */
+/* Takes objs_lock in the shared mode for a handler that changes no record except its command buffer. Under nvn_measure
+   the holder code stays 0 (unknown): shared holders overlap, so a waiter cannot attribute its wait to one holder. */
 static void objs_lock_take_shared(void) {
     if (!g_settings.nvn_measure) {
         pm_lock_shared(&objs_lock);
@@ -100,7 +102,7 @@ static void objs_lock_take_shared(void) {
     }
     __atomic_fetch_add(&lock_takes[LOCK_MODE_SHARED], 1, __ATOMIC_RELAXED);
     if (pm_trylock_shared(&objs_lock)) {
-        objs_holder_set();
+        __atomic_store_n(&objs_holder, 0, __ATOMIC_RELAXED);
         return;
     }
     const uint32_t holder_code = __atomic_load_n(&objs_holder, __ATOMIC_RELAXED);
@@ -108,7 +110,7 @@ static void objs_lock_take_shared(void) {
     pm_lock_shared(&objs_lock);
     const u64 wait_ns = plat_ns() - start_ns;
     t_handler_lock_ns += wait_ns;
-    objs_holder_set();
+    __atomic_store_n(&objs_holder, 0, __ATOMIC_RELAXED);
     lock_wait_record(LOCK_MODE_SHARED, holder_code, wait_ns);
 }
 /* The frame job tells the guest waits that it freed an image and updated the syncs. */
