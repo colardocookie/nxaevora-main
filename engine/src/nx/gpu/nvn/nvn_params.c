@@ -1148,6 +1148,7 @@ int nvn_texture_equal(const NvnTexture* a, const NvnTexture* b) {
     const NvnTextureBuilder* x = &a->builder;
     const NvnTextureBuilder* y = &b->builder;
     if (x->device != y->device || x->pool != y->pool || x->offset != y->offset) return 0;
+    if (a->pool_generation != b->pool_generation) return 0;
     if (x->flags != y->flags || x->target != y->target || x->width != y->width || x->height != y->height ||
         x->depth != y->depth || x->levels != y->levels || x->format != y->format || x->samples != y->samples)
         return 0;

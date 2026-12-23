@@ -17,7 +17,7 @@ typedef struct {
     uint32_t texture_generation;
 } NvnTextureIndexEntry;
 
-/* The entries of one (mode, index) key. Remember adds or replaces the entry of one (pool, pool_generation). */
+/* The entries of one (mode, index) key. Remember adds or replaces the entry of one pool. */
 typedef struct {
     uint32_t mode;
     uint32_t index;
@@ -45,6 +45,8 @@ int nvn_texture_index_remember(NvnTextureIndexMap* map, uint64_t pool, uint32_t 
 int nvn_texture_index_find(const NvnTextureIndexMap* map, uint64_t pool, uint32_t pool_generation, uint32_t mode,
                            uint32_t index, NvnTextureIndexLiveFn live, void* live_ctx, uint64_t* texture,
                            uint32_t* texture_generation);
+/* Removes every entry of one pool from all buckets. 1 when an entry was removed. */
+int nvn_texture_index_pool_remove(NvnTextureIndexMap* map, uint64_t pool);
 /* Frees every bucket and leaves the map empty. */
 void nvn_texture_index_free(NvnTextureIndexMap* map);
 

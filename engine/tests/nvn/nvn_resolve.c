@@ -35,6 +35,15 @@ static int live_set_fn(void* ctx, uint64_t pool, uint32_t generation) {
     return 0;
 }
 
+/* The bucket of (mode, index) in map, or NULL. */
+static const NvnTextureIndexBucket* test_bucket(const NvnTextureIndexMap* map, uint32_t mode, uint32_t index) {
+    for (uint32_t i = 0; i < map->capacity; i++) {
+        const NvnTextureIndexBucket* b = &map->bucket[i];
+        if (b->entry && b->mode == mode && b->index == index) return b;
+    }
+    return NULL;
+}
+
 static void test_map_basic(void) {
     NvnTextureIndexMap map = {0};
     uint64_t texture = 0;
@@ -61,7 +70,7 @@ static void test_map_basic(void) {
     CHECK(texture == 0x6000 && texture_generation == 4);
     CHECK(nvn_texture_index_find(&map, 0x1000, 1, 2, 7, live_set_fn, &live, &texture, &texture_generation));
     CHECK(texture == 0x5000 && texture_generation == 3); /* the first key kept its texture */
-    /* remember replaces an entry with an equal (pool, pool_generation) */
+    /* remember replaces an entry of the same pool */
     CHECK(nvn_texture_index_remember(&map, 0x1000, 1, 2, 7, 0x7000, 5));
     CHECK(nvn_texture_index_find(&map, 0x1000, 1, 2, 7, live_set_fn, &live, &texture, &texture_generation));
     CHECK(texture == 0x7000 && texture_generation == 5);
@@ -172,6 +181,78 @@ static void test_map_texture_generation(void) {
     CHECK(nvn_texture_index_find(&same, 0, 0, 0, 5, live_set_fn, &both_same, &texture, &texture_generation));
     CHECK(texture == 0x900 && texture_generation == 7);
     nvn_texture_index_free(&same);
+}
+
+static void test_map_pool_generation_replace(void) {
+    NvnTextureIndexMap map = {0};
+    uint64_t texture = 0;
+    uint32_t texture_generation = 0;
+    LiveSet live = {0};
+    CHECK(nvn_texture_index_remember(&map, 0x1000, 7, 2, 9, 0x5000, 3));
+    CHECK(nvn_texture_index_remember(&map, 0x1000, 8, 2, 9, 0x6000, 4));
+    const NvnTextureIndexBucket* b = test_bucket(&map, 2, 9);
+    CHECK(b && b->count == 1u);
+    texture = 0xDEAD;
+    texture_generation = 99;
+    CHECK(!nvn_texture_index_find(&map, 0x1000, 7, 2, 9, live_set_fn, &live, &texture, &texture_generation));
+    CHECK(texture == 0xDEAD && texture_generation == 99); /* a miss writes no output */
+    CHECK(nvn_texture_index_find(&map, 0x1000, 8, 2, 9, live_set_fn, &live, &texture, &texture_generation));
+    CHECK(texture == 0x6000 && texture_generation == 4);
+    /* the live lookup with pool 0 sees only the new pool generation */
+    live_add(&live, 0x1000, 8);
+    texture = 0;
+    texture_generation = 0;
+    CHECK(nvn_texture_index_find(&map, 0, 0, 2, 9, live_set_fn, &live, &texture, &texture_generation));
+    CHECK(texture == 0x6000 && texture_generation == 4);
+    nvn_texture_index_free(&map);
+}
+
+static void test_map_pool_remove(void) {
+    CHECK(!nvn_texture_index_pool_remove(NULL, 0x1000));
+    NvnTextureIndexMap empty = {0};
+    CHECK(!nvn_texture_index_pool_remove(&empty, 0x1000));
+    NvnTextureIndexMap map = {0};
+    uint64_t texture = 0;
+    uint32_t texture_generation = 0;
+    LiveSet live = {0};
+    const uint32_t keys[][2] = {{1, 10}, {1, 11}, {2, 12}};
+    for (uint32_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+        CHECK(nvn_texture_index_remember(&map, 0x1000, 1, keys[i][0], keys[i][1], 0x5000 + i, 3));
+        CHECK(nvn_texture_index_remember(&map, 0x2000, 2, keys[i][0], keys[i][1], 0x6000 + i, 4));
+    }
+    CHECK(!nvn_texture_index_pool_remove(&map, 0));
+    CHECK(nvn_texture_index_pool_remove(&map, 0x1000));
+    CHECK(!nvn_texture_index_pool_remove(&map, 0x1000));
+    for (uint32_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+        CHECK(!nvn_texture_index_find(&map, 0x1000, 1, keys[i][0], keys[i][1], live_set_fn, &live, &texture,
+                                      &texture_generation));
+        CHECK(nvn_texture_index_find(&map, 0x2000, 2, keys[i][0], keys[i][1], live_set_fn, &live, &texture,
+                                     &texture_generation));
+        CHECK(texture == 0x6000 + i && texture_generation == 4);
+        const NvnTextureIndexBucket* b = test_bucket(&map, keys[i][0], keys[i][1]);
+        CHECK(b && b->count == 1u);
+    }
+    CHECK(nvn_texture_index_pool_remove(&map, 0x2000));
+    nvn_texture_index_free(&map);
+
+    NvnTextureIndexMap growth = {0};
+    CHECK(nvn_texture_index_remember(&growth, 0x1000, 1, 5, 7, 0x8000, 1));
+    const NvnTextureIndexBucket* bucket = test_bucket(&growth, 5, 7);
+    CHECK(bucket != NULL);
+    const uint32_t capacity = bucket ? bucket->capacity : 0u;
+    for (uint32_t i = 1; i < 40; i++) {
+        const uint64_t old_pool = 0x1000 + i - 1u;
+        const uint64_t new_pool = 0x1000 + i;
+        CHECK(nvn_texture_index_pool_remove(&growth, old_pool));
+        CHECK(nvn_texture_index_remember(&growth, new_pool, i + 1u, 5, 7, 0x8000 + i, i + 1u));
+        bucket = test_bucket(&growth, 5, 7);
+        CHECK(bucket && bucket->count == 1u && bucket->capacity == capacity);
+        CHECK(!nvn_texture_index_find(&growth, old_pool, i, 5, 7, live_set_fn, &live, &texture, &texture_generation));
+        CHECK(nvn_texture_index_find(&growth, new_pool, i + 1u, 5, 7, live_set_fn, &live, &texture,
+                                     &texture_generation));
+        CHECK(texture == 0x8000 + i && texture_generation == i + 1u);
+    }
+    nvn_texture_index_free(&growth);
 }
 
 static void test_map_bucket_growth(void) {
@@ -487,6 +568,8 @@ int main(void) {
     test_map_basic();
     test_map_pool_zero();
     test_map_texture_generation();
+    test_map_pool_generation_replace();
+    test_map_pool_remove();
     test_map_bucket_growth();
     test_map_key_growth();
     test_cache_basic();
