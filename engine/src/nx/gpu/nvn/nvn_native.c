@@ -915,10 +915,18 @@ static void pool_unmap_ranges(const MemoryPoolRec* p) {
     nvn_gpu_unmap_range(p->gpu_address, p->storage, p->size);
     nvn_gpu_unmap_range(p->block_linear_address, p->storage, p->size);
 }
-/* Files the record of a pool that Initialize made. Takes objs_lock exclusive, for the object table. 1 on success;
-   0 when the buffer index cannot take the pool, after it removes the object record again. */
+/* Files the record of a pool that Initialize made. Takes objs_lock exclusive, for the object table. A replaced live
+   pool record gives up its GPU mappings, page table and GPU address after the unlock. 1 on success; 0 when the buffer
+   index cannot take the pool, after it removes the object record again. */
 static int pool_record_put(u64 pool, const MemoryPoolRec* rec) {
     objs_lock_take();
+    MemoryPoolRec replaced = {0};
+    int has_replaced = 0;
+    const NvnObj* old = nvn_objtab_find(&objs, pool);
+    if (old && old->kind == (uint32_t)NVN_OBJ_MEMORY_POOL && old->data) {
+        replaced = *(const MemoryPoolRec*)old->data;
+        has_replaced = replaced.gpu_address != 0;
+    }
     NvnObj* o = nvn_objtab_put(&objs, pool, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec));
     if (!o) fatal("nvn-native: out of memory for the record of memory pool %llx\n", (unsigned long long)pool);
     *(MemoryPoolRec*)o->data = *rec;
@@ -933,6 +941,10 @@ static int pool_record_put(u64 pool, const MemoryPoolRec* rec) {
     }
     objs_epoch_bump();
     pm_unlock(&objs_lock);
+    if (has_replaced) {
+        pool_unmap_ranges(&replaced);
+        nvn_gpu_va_free(replaced.gpu_address, memory_pool_va_size(replaced.flags, replaced.size));
+    }
     return ok;
 }
 /* Removes the pool record of a failed Initialize, so that the address keeps no record. Takes objs_lock exclusive. */
@@ -1569,19 +1581,19 @@ static void h_buffer_get_size(CPU* c, u64 entry) {
 }
 static void h_buffer_get_memory_pool(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
+    objs_lock_take_shared();
     const BufferRec* b = known_record(c->x[0], NVN_OBJ_BUFFER);
     if (!b) buffer_lost("BufferGetMemoryPool", c->x[0]);
     c->x[0] = b ? b->pool : 0;
-    pm_unlock(&objs_lock);
+    pm_unlock_shared(&objs_lock);
 }
 static void h_buffer_get_memory_offset(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
+    objs_lock_take_shared();
     const BufferRec* b = known_record(c->x[0], NVN_OBJ_BUFFER);
     if (!b) buffer_lost("BufferGetMemoryOffset", c->x[0]);
     c->x[0] = b ? b->offset : 0;
-    pm_unlock(&objs_lock);
+    pm_unlock_shared(&objs_lock);
 }
 static void h_buffer_get_debug_id(CPU* c, u64 entry) {
     (void)entry;
@@ -4705,14 +4717,14 @@ static void h_command_buffer_dispatch_compute(CPU* c, u64 entry) {
 
 typedef struct {
     const NvnOpBindProgram* op;
+    uint32_t generation;
 } ProgramNativeCtx;
 static uint32_t program_native_produce(void* ctx, void* block, uint32_t cap) {
-    if (!block || cap < sizeof(NvnNativeBindProgram)) return 0;
-    const NvnOpBindProgram* op = ((const ProgramNativeCtx*)ctx)->op;
-    uint32_t generation = 0;
-    if (!command_object(op->program, NVN_OBJ_PROGRAM, &generation)) return 0;
+    if (!ctx || !block || cap < sizeof(NvnNativeBindProgram)) return 0;
+    const ProgramNativeCtx* produce = ctx;
+    if (!produce->op) return 0;
     NvnNativeBindProgram* native = block;
-    program_native_build(op, generation, native);
+    program_native_build(produce->op, produce->generation, native);
     return native->header.native_bytes;
 }
 /* The library does nothing for a null program or an empty stage mask. */
@@ -4726,16 +4738,17 @@ static void h_command_buffer_bind_program(CPU* c, u64 entry) {
         if (op.stage_mask > NVN_PROGRAM_STAGE_MASK_ALL)
             command_dropped(cb, name, "unknown stage bits", op.stage_mask);
         else {
-            const ProgramRec* program = known_record(op.program, NVN_OBJ_PROGRAM);
-            if (!program) {
+            const NvnObj* program_obj = nvn_objtab_find(&objs, op.program);
+            if (!program_obj || program_obj->kind != (uint32_t)NVN_OBJ_PROGRAM || !program_obj->data) {
                 command_dropped(cb, name, "unknown program", op.program);
             } else {
+                const ProgramRec* program = program_obj->data;
                 op.program_mask = program->stage_mask;
                 op.set_ns = program->set_ns;
                 op.word_count = nvn_bind_program_words(program->stage_mask, program->words, program->word_count,
                                                        op.words);
                 NvnNativeBindProgram native;
-                ProgramNativeCtx produce = {&op};
+                ProgramNativeCtx produce = {&op, program_obj->generation};
                 command_record_native(cb, c->x[0], name, NVN_OP_BIND_PROGRAM, &op, sizeof op,
                                       program_native_produce, &produce, &native, (uint32_t)sizeof native);
             }

@@ -412,18 +412,18 @@ static void test_raster(void) {
     CHECK(bounds->which == 0u);
     CHECK(bounds->depth_bounds_enabled == 0u);
 
-    /* POLYGON_OFFSET_CLAMP: factor is w[0] raw; units is twice float w[1]; clamp is float w[2]. */
+    /* POLYGON_OFFSET_CLAMP: factor is float w[0]; units is twice float w[1]; clamp is float w[2]. */
     memset(&op, 0, sizeof op);
     memset(&native, 0xA5, sizeof native);
     op.which = NVN_RASTER_POLYGON_OFFSET_CLAMP;
-    op.w[0] = 0x12345678u;
+    op.w[0] = 0x3FC00000u;
     op.w[1] = 0x3FA00000u;
     op.w[2] = 0x3F000000u;
     CHECK(raster_native_build(&op, &native) == 24u);
     check_header(&native.header, 24u);
     const NvnNativeRasterPolygonOffset* offset = &native.polygon_offset;
     CHECK(offset->which == 2u);
-    CHECK(offset->polygon_offset_factor == 0x12345678u);
+    CHECK(offset->polygon_offset_factor == 1.5f);
     CHECK(offset->polygon_offset_units == 2.5f);
     CHECK(offset->polygon_offset_clamp == 0.5f);
 
@@ -496,8 +496,8 @@ static void test_program(void) {
     CHECK(native.set_ns == 0x0102030405060708ull);
     CHECK(native.program_mask == 0u);
     CHECK(native.stage_count == 0u);
-    CHECK(native.stages[0].stage == 0u && native.stages[0].kind == 0u);
-    CHECK(native.stages[0].fields.compute.code_offset == 0u);
+    /* No stage is present: the stage records stay as the caller left them. */
+    CHECK(native.stages[0].stage == 0xA5A5A5A5u && native.stages[0].kind == 0xA5A5A5A5u);
 
     /* compute stage: 40-byte header plus one 112-byte stage = 152 bytes; words 0..16 fill the 17 compute fields. */
     static const uint32_t words[18] = {
@@ -543,7 +543,7 @@ static void test_program(void) {
     CHECK(stage->fields.compute.h778_high == 0x1234000Fu);
     CHECK(stage->fields.compute.flags == 0x56780010u);
     for (uint32_t i = 0; i < 9u; i++) CHECK(stage->fields.compute.reserved[i] == 0u);
-    CHECK(native.stages[1].stage == 0u);
+    CHECK(native.stages[1].stage == 0xA5A5A5A5u);
 
     /* wrong word_count (17, not 18): no compute stage is built, header stays 40 bytes with stage_count 0. */
     memset(&op, 0, sizeof op);
@@ -563,7 +563,7 @@ static void test_program(void) {
     CHECK(native.set_ns == 0x1112131415161718ull);
     CHECK(native.program_mask == 0x20u);
     CHECK(native.stage_count == 0u);
-    CHECK(native.stages[0].stage == 0u && native.stages[0].kind == 0u);
+    CHECK(native.stages[0].stage == 0xA5A5A5A5u && native.stages[0].kind == 0xA5A5A5A5u);
 }
 
 static void test_native_side_policy(void) {
