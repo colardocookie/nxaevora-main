@@ -1314,12 +1314,13 @@ static void h_memory_pool_invalidate_mapped_range(CPU* c, u64 entry) {
     host_cache_range_noop("nvnMemoryPoolInvalidateMappedRange");
 }
 
-#define DESCRIPTOR_POOL_HANDLERS(name, kind)                                        \
+#define DESCRIPTOR_POOL_HANDLERS(name, kind, native_init)                           \
     static void h_##name##_pool_initialize(CPU* c, u64 entry) {                     \
         (void)entry;                                                                \
         objs_lock_take();                                                        \
         DescriptorPoolRec* p = rec_get(c->x[0], kind, sizeof *p);                   \
         *p = (DescriptorPoolRec){c->x[1], c->x[2], (u32)c->x[3]};                   \
+        if (native_init) nvn_objtab_native_reinit(&objs, c->x[0], kind);            \
         c->x[0] = 1;                                                                \
         pm_unlock(&objs_lock);                                                      \
     }                                                                               \
@@ -1330,8 +1331,15 @@ static void h_memory_pool_invalidate_mapped_range(CPU* c, u64 entry) {
         c->x[0] = p->count;                                                         \
         pm_unlock(&objs_lock);                                                      \
     }
-DESCRIPTOR_POOL_HANDLERS(texture, NVN_OBJ_TEXTURE_POOL)
-DESCRIPTOR_POOL_HANDLERS(sampler, NVN_OBJ_SAMPLER_POOL)
+DESCRIPTOR_POOL_HANDLERS(texture, NVN_OBJ_TEXTURE_POOL, 1)
+DESCRIPTOR_POOL_HANDLERS(sampler, NVN_OBJ_SAMPLER_POOL, 0)
+/* Finalize marks only the native epoch of the texture pool; the record stays for legacy replay. */
+static void h_texture_pool_finalize(CPU* c, u64 entry) {
+    (void)entry;
+    objs_lock_take();
+    nvn_objtab_native_finalize(&objs, c->x[0], NVN_OBJ_TEXTURE_POOL);
+    pm_unlock(&objs_lock);
+}
 
 #define DESCRIPTOR_POOL_MEMORY_HANDLERS(name, kind)                                 \
     static void h_##name##_pool_get_memory_pool(CPU* c, u64 entry) {                \
@@ -2916,15 +2924,19 @@ static void h_texture_initialize(CPU* c, u64 entry) {
     memset(t, 0, sizeof *t);
     u64 addr = c->x[0];
     int ok = texture_initialize(t, &b);
+    if (ok) nvn_objtab_native_reinit(&objs, addr, NVN_OBJ_TEXTURE);
     if (!ok) nvn_objtab_remove(&objs, addr); /* later calls must not find a half-made texture */
     c->x[0] = ok;
     pm_unlock(&objs_lock);
 }
 
-/* The library's function is one `ret`: the object stays readable, so the host keeps its record (U1 decision 2). */
+/* The library's function is one `ret`: the object stays readable, so the host keeps its record (U1 decision 2). The
+   native epoch is finalized, so a later bind does not use a stale texture record. */
 static void h_texture_finalize(CPU* c, u64 entry) {
-    (void)c;
     (void)entry;
+    objs_lock_take();
+    nvn_objtab_native_finalize(&objs, c->x[0], NVN_OBJ_TEXTURE);
+    pm_unlock(&objs_lock);
 }
 /* The library flushes or invalidates the pool cache and moves no data; the host write tracking already covers the pool. */
 static void texture_cache_noop(CPU* c, const char* name) {
@@ -3216,6 +3228,7 @@ typedef struct {
     uint32_t command_adds, control_adds, dropped_ops;
     uint64_t texture_pool; /* the last recorded SetTexturePool pool, for bind handle resolution */
     uint32_t texture_pool_generation;
+    uint32_t texture_pool_native_epoch; /* the native epoch of that pool, 0 when off or unknown */
     uint32_t owner; /* the thread id of the shared handler that uses the record, 0 when no handler owns it */
     int recording;
     NvnOpList open;
@@ -3421,6 +3434,7 @@ static void h_command_buffer_begin_recording(CPU* c, u64 entry) {
         cb->recording = 1;
         cb->texture_pool = 0;
         cb->texture_pool_generation = 0;
+        cb->texture_pool_native_epoch = 0;
     }
     command_unhold(&hold);
 }
@@ -3514,20 +3528,24 @@ static void native_header_set(NvnNativeHeader* header, uint32_t bytes) {
 /* The texture handle holds the texture index in the 20 bits below the sampler field. */
 #define COMMAND_TEXTURE_INDEX_MASK ((1u << NVN_HANDLE_SAMPLER_SHIFT) - 1u)
 #define COMMAND_BUFFER_RESOLVE_LOG_LIMIT 8u
-/* Resolves the texture object named by a bind handle. Caller holds objs_lock. 1 with address and generation. */
+/* Resolves the texture object named by a bind handle. Caller holds objs_lock. 1 with address and native epoch. */
 static int command_resolve_texture(const CommandBufferRec* cb, u64 handle, u64* texture, uint32_t* generation) {
     if (!texture || !generation) return 0;
     const uint32_t index = (uint32_t)handle & COMMAND_TEXTURE_INDEX_MASK;
     u64 found = 0;
     uint32_t texture_generation = 0;
     int ok = 0;
-    if (cb && cb->texture_pool && nvn_objtab_valid(&objs, cb->texture_pool, cb->texture_pool_generation))
-        ok = texture_index_find(cb->texture_pool, cb->texture_pool_generation, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE,
+    if (cb && cb->texture_pool) {
+        if (!nvn_objtab_native_valid(&objs, cb->texture_pool, NVN_OBJ_TEXTURE_POOL, cb->texture_pool_native_epoch))
+            return 0;
+        ok = texture_index_find(cb->texture_pool, cb->texture_pool_native_epoch, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE,
                                 index, &found, &texture_generation);
-    else
+    } else {
         ok = texture_index_find(0, 0, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE, index, &found, &texture_generation);
-    if (!ok || !command_object(found, NVN_OBJ_TEXTURE, generation)) return 0;
+    }
+    if (!ok || !nvn_objtab_native_valid(&objs, found, NVN_OBJ_TEXTURE, texture_generation)) return 0;
     *texture = found;
+    *generation = texture_generation;
     return 1;
 }
 /* The per-thread cache of buffer resolves. The command handlers record under the shared objs_lock on several
@@ -3686,6 +3704,12 @@ static void h_command_buffer_bind_coverage_modulation_table(CPU* c, u64 entry) {
     }
     command_unhold(&hold);
 }
+/* Caller holds objs_lock. The native epoch of a live texture pool record when the native switch is on, else 0. */
+static uint32_t command_pool_native_epoch(uint64_t pool) {
+    if (!g_nvn_asagiri_native) return 0;
+    const NvnObj* o = nvn_objtab_find(&objs, pool);
+    return o && o->kind == (uint32_t)NVN_OBJ_TEXTURE_POOL ? o->native_epoch : 0;
+}
 static void h_command_buffer_set_texture_pool(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
@@ -3695,9 +3719,13 @@ static void h_command_buffer_set_texture_pool(CPU* c, u64 entry) {
     if (!cb) {
     } else if (!command_object(op.pool, NVN_OBJ_TEXTURE_POOL, &op.generation)) {
         command_dropped(cb, name, "unknown pool", op.pool);
-    } else if (command_record(cb, c->x[0], name, NVN_OP_SET_TEXTURE_POOL, &op, sizeof op)) {
-        cb->texture_pool = op.pool;
-        cb->texture_pool_generation = op.generation;
+    } else {
+        op.native_epoch = command_pool_native_epoch(op.pool);
+        if (command_record(cb, c->x[0], name, NVN_OP_SET_TEXTURE_POOL, &op, sizeof op)) {
+            cb->texture_pool = op.pool;
+            cb->texture_pool_generation = op.generation;
+            cb->texture_pool_native_epoch = op.native_epoch;
+        }
     }
     command_unhold(&hold);
 }
@@ -3876,6 +3904,7 @@ static uint32_t bind_texture_native_produce(void* ctx, void* block, uint32_t cap
     NvnNativeBindTexture* native = block;
     memset(native, 0, sizeof *native);
     native_header_set(&native->header, (uint32_t)sizeof *native);
+    native->resolved = 0;
     u64 texture = 0;
     uint32_t generation = 0;
     if (command_resolve_texture(produce->cb, produce->op->handle, &texture, &generation)) {
@@ -4903,8 +4932,8 @@ static void h_command_buffer_set_alpha_ref(CPU* c, u64 entry) {
    CALL op runs its target list inline at its position. nvn_oplist_pool_track follows CALL targets up to the replay
    depth cap, skips dead targets and caches each target's summary. The caller holds lists_lock or holds a reference
    to the walked list and its CALL targets. */
-/* Sets cb->texture_pool and cb->texture_pool_generation to the last pool event of list's ops in [from_byte, used), in
-   replay order, when there is one; leaves the cache unchanged otherwise. */
+/* Sets cb->texture_pool, cb->texture_pool_generation and cb->texture_pool_native_epoch to the last pool event of
+   list's ops in [from_byte, used), in replay order, when there is one; leaves the cache unchanged otherwise. */
 static void command_pool_track(CommandBufferRec* cb, const NvnOpList* list, size_t from_byte, uint32_t depth) {
     NvnPoolTracker track;
     if (!nvn_oplist_pool_track_init(&track, &lists, depth)) return;
@@ -4912,6 +4941,7 @@ static void command_pool_track(CommandBufferRec* cb, const NvnOpList* list, size
     if (track.seen) {
         cb->texture_pool = track.last.pool;
         cb->texture_pool_generation = track.last.generation;
+        cb->texture_pool_native_epoch = track.last.native_epoch;
     }
     nvn_oplist_pool_track_free(&track);
 }
@@ -5638,6 +5668,28 @@ _Static_assert(NVN_STATE_COUNT <= 16, "NVN_STATE_COUNT exceeds dirty_groups stat
 #define NVN_DG_STORAGES (1u << 20)
 #define NVN_DG_TEXTURES (1u << 21)
 
+/* Consumer validation of the native side records (3c design). The caller holds objs_lock. */
+static int native_bind_buffer_valid(const NvnNativeBindBuffer* native) {
+    if (!native) return 0;
+    const BufferRec* b = known_record(native->buffer, NVN_OBJ_BUFFER);
+    if (!b) return 0;
+    return nvn_objtab_native_bind_buffer_valid(&objs, native->buffer, native->generation, native->resolved, b->pool,
+                                               b->pool_generation);
+}
+static int native_bind_texture_valid(const NvnNativeBindTexture* native) {
+    if (!native) return 0;
+    const TextureRec* t = known_record(native->texture, NVN_OBJ_TEXTURE);
+    if (!t) return 0;
+    return nvn_objtab_native_bind_texture_valid(&objs, native->texture, native->generation, native->resolved,
+                                                t->builder.pool);
+}
+static int native_texture_pool_valid(const NvnOpPool* pool) {
+    if (!pool) return 0;
+    const DescriptorPoolRec* d = known_record(pool->pool, NVN_OBJ_TEXTURE_POOL);
+    if (!d) return 0;
+    return nvn_objtab_native_texture_pool_valid(&objs, pool->pool, pool->native_epoch, d->memory_pool);
+}
+
 static int replay_host_bind_texture_store(NvnNativeReplayHost* host, uint32_t stage, uint32_t slot, uint64_t handle,
                                           uint32_t plural) {
     if (stage > NVN_BIND_STAGE_MAX || slot >= NVN_BIND_SLOT_MAX) return 0;
@@ -5710,6 +5762,40 @@ static int replay_host_bind_buffer(void* ctx, const NvnOpBindBuffer* op) {
     if (dirty) nvn_dirty_mark(dirty, dirty_n);
     if (op->kind == NVN_BIND_TRANSFORM_FEEDBACK) return replay_host_send_xfb_bind(host, op);
     return 1;
+}
+/* Native side consumers of the bind ops: the record is checked for liveness, the raw op carries the bind values. */
+static int replay_host_bind_texture_native(void* ctx, const NvnOpBindTexture* op, const NvnNativeBindTexture* native) {
+    NvnNativeReplayHost* host = ctx;
+    objs_lock_take_shared();
+    const int ok = op && native && native_bind_texture_valid(native);
+    pm_unlock_shared(&objs_lock);
+    if (!ok) {
+        LOG_LIMIT(REPLAY_LOG_LIMIT, "nvn-native: replay native bind texture fallback texture=%llx epoch=%u resolved=%u\n",
+                  (unsigned long long)(native ? native->texture : 0), native ? native->generation : 0u,
+                  native ? native->resolved : 0u);
+        return 0;
+    }
+    if (!host) return -1;
+    return replay_host_bind_texture_store(host, op->stage, op->slot, op->handle, op->plural) ? 1 : -1;
+}
+static int replay_host_bind_buffer_native(void* ctx, const NvnOpBindBuffer* op, const NvnNativeBindBuffer* native) {
+    NvnNativeReplayHost* host = ctx;
+    objs_lock_take_shared();
+    const int ok = op && native && native_bind_buffer_valid(native);
+    pm_unlock_shared(&objs_lock);
+    if (!ok) {
+        LOG_LIMIT(REPLAY_LOG_LIMIT, "nvn-native: replay native bind buffer fallback buffer=%llx epoch=%u resolved=%u\n",
+                  (unsigned long long)(native ? native->buffer : 0), native ? native->generation : 0u,
+                  native ? native->resolved : 0u);
+        return 0;
+    }
+    if (!host) return -1;
+    return replay_host_bind_buffer(host, op) ? 1 : -1;
+}
+static void replay_host_side_fallback(void* ctx, const char* what, uint64_t value) {
+    (void)ctx;
+    LOG_LIMIT(REPLAY_LOG_LIMIT, "nvn-native: replay native side skipped: %s (%llx)\n", what ? what : "?",
+              (unsigned long long)value);
 }
 /* The replay stores the words of a state bind. The host refuses a kind or word count that its table cannot hold. */
 static int replay_host_bind_state(void* ctx, const NvnOpBindState* op) {
@@ -6319,9 +6405,11 @@ static int replay_host_bind_vertex_stream(void* ctx, const NvnOpBindVertexStream
 }
 static int replay_host_descriptor_pool(void* ctx, NvnOpCode op, const NvnOpPool* pool, uint64_t* gpu_base, uint32_t* count) {
     (void)ctx;
+    if (!pool || !gpu_base || !count) return 0;
     NvnObjKind kind = op == NVN_OP_SET_TEXTURE_POOL ? NVN_OBJ_TEXTURE_POOL : NVN_OBJ_SAMPLER_POOL;
     int ok = 0;
     objs_lock_take();
+    const int native_ok = !(g_nvn_asagiri_native && op == NVN_OP_SET_TEXTURE_POOL) || native_texture_pool_valid(pool);
     const DescriptorPoolRec* descriptors = nvn_objtab_valid(&objs, pool->pool, pool->generation)
                                                ? known_record(pool->pool, kind) : NULL;
     const MemoryPoolRec* memory = descriptors ? known_record(descriptors->memory_pool, NVN_OBJ_MEMORY_POOL) : NULL;
@@ -6331,6 +6419,9 @@ static int replay_host_descriptor_pool(void* ctx, NvnOpCode op, const NvnOpPool*
         ok = 1;
     }
     pm_unlock(&objs_lock);
+    if (!native_ok)
+        LOG_LIMIT(REPLAY_LOG_LIMIT, "nvn-native: replay native texture pool fallback pool=%llx epoch=%u\n",
+                  (unsigned long long)pool->pool, pool->native_epoch);
     return ok;
 }
 /* Counts of the refusals by cause in one frame. The log lines are limited, so the frame line shows these counts. Only the
@@ -6779,12 +6870,16 @@ void nvn_native_replay_env(NvnNativeReplayHost* host, int window_origin_flip, Nv
                           .bind_texture = replay_host_bind_texture,
                           .bind_texture_plural = replay_host_bind_texture_plural,
                           .bind_buffer = replay_host_bind_buffer,
+                          .bind_texture_native = replay_host_bind_texture_native,
+                          .bind_buffer_native = replay_host_bind_buffer_native,
+                          .side_fallback = replay_host_side_fallback,
                           .bind_state = replay_host_bind_state, .draw = replay_host_draw,
                           .dispatch = replay_host_dispatch, .bind_program = replay_host_bind_program,
                           .bind_vertex_attrib = replay_host_bind_vertex_attrib,
                           .bind_vertex_stream = replay_host_bind_vertex_stream,
                           .render_targets = replay_host_render_targets, .gpu_op = replay_host_gpu_op,
                           .fault = replay_host_fault, .window_origin_flip = window_origin_flip,
+                          .asagiri_native = g_nvn_asagiri_native != 0,
                           .channel_method = replay_host_channel_method};
 }
 
@@ -8153,7 +8248,7 @@ static const NativeProc native_procs[] = {
     {"nvnMemoryPoolGetSize", h_memory_pool_get_size},
     {"nvnMemoryPoolGetBufferAddress", h_memory_pool_get_buffer_address},
     {"nvnTexturePoolInitialize", h_texture_pool_initialize},
-    {"nvnTexturePoolFinalize", h_library_ret},
+    {"nvnTexturePoolFinalize", h_texture_pool_finalize},
     {"nvnTexturePoolGetSize", h_texture_pool_get_size},
     {"nvnSamplerPoolInitialize", h_sampler_pool_initialize},
     {"nvnSamplerPoolFinalize", h_library_ret},

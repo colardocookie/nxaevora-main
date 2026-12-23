@@ -43,7 +43,13 @@ typedef struct NvnReplayEnv {
     int (*gpu_op)(void* ctx, NvnOpCode code, const void* payload);
     /* a bad part: a short text and one value. The module then skips the op and goes on. */
     void (*fault)(void* ctx, const char* what, uint64_t value);
+    /* Native side record consumers of the two bind ops. NULL means no native consumer for that op: run the raw op. */
+    int (*bind_texture_native)(void* ctx, const NvnOpBindTexture* op, const NvnNativeBindTexture* native);
+    int (*bind_buffer_native)(void* ctx, const NvnOpBindBuffer* op, const NvnNativeBindBuffer* native);
+    /* A side record that did not reach the native consumer: a short text and one value. */
+    void (*side_fallback)(void* ctx, const char* what, uint64_t value);
     int window_origin_flip; /* 1 when the device window origin mode is 1: the viewport Y scale is negative */
+    int asagiri_native; /* 1 when the replay consumes the native side records */
     /* a method of a given subchannel: a puller method below 0x40 on any subchannel, or a method of the compute
        engine on subchannel 1. The caller binds it to gpu_channel_method. */
     void (*channel_method)(void* ctx, uint32_t subchannel, uint32_t m, uint32_t v);
@@ -54,6 +60,9 @@ typedef struct {
     uint32_t barrier_bits[9];          /* how many times bit 0 to bit 8 was set in a Barrier op */
     uint32_t methods;                  /* method writes done */
     uint32_t faults;                   /* ops skipped, or parts of an op skipped, with a fault call */
+    uint32_t side_used;                /* side records that the native callbacks consumed */
+    uint32_t side_fallback;            /* side records skipped for a fallback to the raw op */
+    uint32_t side_malformed;           /* lists whose malformed side buffer was skipped */
 } NvnReplayStats;
 
 /* Replays the ops of list in order. Never stops early: a fault skips the op. stats is added to, not cleared. */
