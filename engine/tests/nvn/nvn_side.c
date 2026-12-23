@@ -347,6 +347,29 @@ static void test_side_append_checked(void) {
     nvn_side_free(side);
 }
 
+static void test_side_append_header_only(void) {
+    NvnNativeRasterDiscard b16;
+    fill_raster_discard(&b16);
+    NvnNativeBindTexture b24;
+    fill_bind_texture(&b24);
+
+    NvnNativeSide* side = NULL;
+    CHECK(nvn_side_append(&side, 2u, &b16, (uint32_t)sizeof b16));
+    CHECK(nvn_side_append(&side, 5u, &b24, (uint32_t)sizeof b24));
+    CHECK(side != NULL && side->bytes == 72u && side->records == 2u && side->last_ordinal == 5u);
+    /* The outer header stays consistent while the first native block is malformed. */
+    side->data[NVN_SIDE_HEADER_BYTES + NVN_SIDE_RECORD_HEADER_BYTES] = (uint8_t)(NVN_NATIVE_VERSION + 1u);
+    CHECK(side_header_valid(side));
+    CHECK(!nvn_side_valid(side));
+    CHECK(!nvn_side_append(&side, 8u, &b24, (uint32_t)sizeof b24));
+    CHECK(side->bytes == 72u && side->records == 2u && side->last_ordinal == 5u);
+    /* Header-only append: the O(1) path does not walk the earlier records. */
+    CHECK(nvn_side_append_valid(&side, 8u, &b24, (uint32_t)sizeof b24));
+    CHECK(side->bytes == 104u && side->records == 3u && side->last_ordinal == 8u);
+    CHECK(side_header_valid(side) && !nvn_side_valid(side));
+    nvn_side_free(side);
+}
+
 static void test_side_alignment_and_find(void) {
     NvnNativeRasterDiscard b16;
     fill_raster_discard(&b16);
@@ -406,6 +429,9 @@ static void test_side_alignment_and_find(void) {
         ordinal = 0u;
         bytes = 0u;
         block = NULL;
+        NvnSideRecordHeader record;
+        CHECK(!side_record_at(side, 32u + r, &record));
+        CHECK(side_record_at(side, NVN_SIDE_HEADER_BYTES, &record));
         CHECK(!nvn_side_next(side, &pos, &ordinal, &block, &bytes) && pos == 32u + r);
         CHECK(block == NULL && ordinal == 0u && bytes == 0u);
         CHECK(nvn_side_find(side, 11u, &block, &bytes) && bytes == 32u && block == side->data + 24u);
@@ -899,6 +925,7 @@ int main(void) {
     test_side_format();
     test_side_append_sequence();
     test_side_append_checked();
+    test_side_append_header_only();
     test_side_alignment_and_find();
     test_switch_and_registration();
     test_side_copy();

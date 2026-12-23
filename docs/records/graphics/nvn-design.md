@@ -884,8 +884,11 @@ unknown part stops with a log line.
 1. **Objects.** New kinds `NVN_OBJ_BUFFER_BUILDER`, `NVN_OBJ_BUFFER`, `NVN_OBJ_PROGRAM`, `NVN_OBJ_COMMAND_BUFFER`. A buffer record holds
    pool address, pool generation, offset and size. `BufferInitialize` fails with a log line when the pool is unknown, has the
    physical flag (0x100, as the library) or when offset plus size is outside the pool (the library has no range check, the host
-   adds it because the next step would read outside the pool). `BufferFinalize` removes the record. `BufferSetDebugLabel` does
-   nothing. `BufferGetAddress` is pool GPU address plus offset. `BufferMap` is `nvn_memory_pool_map` plus offset.
+   adds it because the next step would read outside the pool). `BufferFinalize` originally removed the record. U1 decision 2 (see
+   [nvn-vulkan.md](../../dev/engine/nvn-vulkan.md#the-host-objects), "The host objects") later changed buffer finalize to keep
+   the record readable, so `h_buffer_finalize` drops the buffer index entry and marks the native record finalized.
+   `BufferSetDebugLabel` does nothing. `BufferGetAddress` is pool GPU address plus offset. `BufferMap` is
+   `nvn_memory_pool_map` plus offset.
 2. **Program (G8, not 3c).** `ProgramInitialize`, `SetShadersExt` and `Finalize` stay out of 3c. 3c draws nothing, and the program
    needs the shader path of 3d. They keep the missing-function line.
 3. **Command buffer record.** One record for each command buffer: the memory callback and data (stored, never called), the added
