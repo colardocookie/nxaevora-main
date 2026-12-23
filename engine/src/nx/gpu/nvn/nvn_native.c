@@ -44,6 +44,7 @@
    take objs_lock for the whole call (shared for the command buffer handlers), and their pointers into a record end
    with the call. */
 static NvnBufferIndexMap buffer_index_map;
+static NvnTextureIndexMap texture_index_map;
 static void buffer_index_forget(void* ctx, uint64_t addr, uint32_t kind, void* data);
 static void buffer_index_release(void* ctx);
 static NvnObjTab objs = {
@@ -786,6 +787,7 @@ typedef struct {
 typedef struct {
     uint64_t memory_pool, offset;
     uint32_t count;
+    uint32_t memory_pool_generation;
 } DescriptorPoolRec;
 
 /* Makes a GPU-visible queue pool of size bytes and maps its storage at its GPU address. The storage and its GPU
@@ -1314,32 +1316,54 @@ static void h_memory_pool_invalidate_mapped_range(CPU* c, u64 entry) {
     host_cache_range_noop("nvnMemoryPoolInvalidateMappedRange");
 }
 
-#define DESCRIPTOR_POOL_HANDLERS(name, kind, native_init)                           \
-    static void h_##name##_pool_initialize(CPU* c, u64 entry) {                     \
-        (void)entry;                                                                \
-        objs_lock_take();                                                        \
-        DescriptorPoolRec* p = rec_get(c->x[0], kind, sizeof *p);                   \
-        *p = (DescriptorPoolRec){c->x[1], c->x[2], (u32)c->x[3]};                   \
-        if (native_init) nvn_objtab_native_reinit(&objs, c->x[0], kind);            \
-        c->x[0] = 1;                                                                \
-        pm_unlock(&objs_lock);                                                      \
-    }                                                                               \
-    static void h_##name##_pool_get_size(CPU* c, u64 entry) {                       \
-        (void)entry;                                                                \
-        objs_lock_take();                                                        \
-        DescriptorPoolRec* p = rec_get(c->x[0], kind, sizeof *p);                   \
-        c->x[0] = p->count;                                                         \
-        pm_unlock(&objs_lock);                                                      \
+/* Caller holds objs_lock. Stores the pool record with its memory pool generation and gives it a fresh native epoch. */
+static void descriptor_pool_initialize(CPU* c, NvnObjKind kind) {
+    DescriptorPoolRec* p = rec_get(c->x[0], kind, sizeof *p);
+    const NvnObj* memory = nvn_objtab_find(&objs, c->x[1]);
+    const uint32_t memory_generation =
+        memory && memory->kind == (uint32_t)NVN_OBJ_MEMORY_POOL && memory->data ? memory->generation : 0;
+    *p = (DescriptorPoolRec){c->x[1], c->x[2], (u32)c->x[3], memory_generation};
+    nvn_objtab_native_reinit(&objs, c->x[0], kind);
+    if (kind == NVN_OBJ_TEXTURE_POOL) {
+        LOG("nvn-native: texture pool initialize pool=%llx\n", (unsigned long long)c->x[0]);
+        nvn_texture_index_pool_remove(&texture_index_map, c->x[0]);
     }
-DESCRIPTOR_POOL_HANDLERS(texture, NVN_OBJ_TEXTURE_POOL, 1)
-DESCRIPTOR_POOL_HANDLERS(sampler, NVN_OBJ_SAMPLER_POOL, 0)
-/* Finalize marks only the native epoch of the texture pool; the record stays for legacy replay. */
-static void h_texture_pool_finalize(CPU* c, u64 entry) {
-    (void)entry;
-    objs_lock_take();
-    nvn_objtab_native_finalize(&objs, c->x[0], NVN_OBJ_TEXTURE_POOL);
-    pm_unlock(&objs_lock);
 }
+/* Caller holds objs_lock. Marks the native epoch finalized and keeps the record for legacy replay. */
+static void descriptor_pool_finalize(CPU* c, NvnObjKind kind) {
+    const int finalized = nvn_objtab_native_finalize(&objs, c->x[0], kind);
+    if (kind != NVN_OBJ_TEXTURE_POOL) return;
+    if (!finalized) {
+        LOG("nvn-native: texture pool finalize refused pool=%llx: unknown, wrong kind or already finalized\n",
+            (unsigned long long)c->x[0]);
+        return;
+    }
+    LOG("nvn-native: texture pool finalize pool=%llx\n", (unsigned long long)c->x[0]);
+    nvn_texture_index_pool_remove(&texture_index_map, c->x[0]);
+}
+#define DESCRIPTOR_POOL_HANDLERS(name, kind)                           \
+    static void h_##name##_pool_initialize(CPU* c, u64 entry) {        \
+        (void)entry;                                                   \
+        objs_lock_take();                                              \
+        descriptor_pool_initialize(c, kind);                           \
+        c->x[0] = 1;                                                   \
+        pm_unlock(&objs_lock);                                         \
+    }                                                                  \
+    static void h_##name##_pool_finalize(CPU* c, u64 entry) {          \
+        (void)entry;                                                   \
+        objs_lock_take();                                              \
+        descriptor_pool_finalize(c, kind);                             \
+        pm_unlock(&objs_lock);                                         \
+    }                                                                  \
+    static void h_##name##_pool_get_size(CPU* c, u64 entry) {          \
+        (void)entry;                                                   \
+        objs_lock_take();                                              \
+        DescriptorPoolRec* p = rec_get(c->x[0], kind, sizeof *p);      \
+        c->x[0] = p->count;                                            \
+        pm_unlock(&objs_lock);                                         \
+    }
+DESCRIPTOR_POOL_HANDLERS(texture, NVN_OBJ_TEXTURE_POOL)
+DESCRIPTOR_POOL_HANDLERS(sampler, NVN_OBJ_SAMPLER_POOL)
 
 #define DESCRIPTOR_POOL_MEMORY_HANDLERS(name, kind)                                 \
     static void h_##name##_pool_get_memory_pool(CPU* c, u64 entry) {                \
@@ -1374,10 +1398,13 @@ static void buffer_index_forget(void* ctx, uint64_t addr, uint32_t kind, void* d
         if (b->pool) nvn_buffer_index_remove(map, b->pool, b->pool_generation, addr);
     } else if (kind == (uint32_t)NVN_OBJ_MEMORY_POOL) {
         nvn_buffer_index_pool_remove(map, addr);
+    } else if (kind == (uint32_t)NVN_OBJ_TEXTURE_POOL) {
+        nvn_texture_index_pool_remove(&texture_index_map, addr);
     }
 }
 static void buffer_index_release(void* ctx) {
     nvn_buffer_index_free((NvnBufferIndexMap*)ctx);
+    nvn_texture_index_free(&texture_index_map);
 }
 #define BUFFER_LOSS_LOG_LIMIT 8u /* a buffer used after its pool or itself ended is a game fault: log the first calls */
 static uint32_t buffer_losses;
@@ -2549,7 +2576,6 @@ static uint32_t copy_format_word_cb(void* ctx, uint32_t format) {
 /* The handle of a texture bind holds only the descriptor index, so each successful registration keeps its texture
    object address and pool generation for record-time resolution. */
 #define TEXTURE_INDEX_LOG_LIMIT 8u
-static NvnTextureIndexMap texture_index_map;
 
 /* Caller holds objs_lock. */
 static int texture_index_remember(u64 pool, uint32_t pool_generation, uint32_t mode, uint32_t index, u64 texture,
@@ -2883,7 +2909,8 @@ static int texture_initialize(TextureRec* t, const NvnTextureBuilder* b) {
         LOG("nvn-native: texture import not supported\n");
         return 0;
     }
-    MemoryPoolRec* pool = known_record(b->pool, NVN_OBJ_MEMORY_POOL);
+    const NvnObj* pool_obj = nvn_objtab_find(&objs, b->pool);
+    MemoryPoolRec* pool = pool_obj && pool_obj->kind == (uint32_t)NVN_OBJ_MEMORY_POOL ? pool_obj->data : NULL;
     if (!pool) {
         LOG("nvn-native: texture initialization %s pool=%llx\n", b->pool ? "unknown" : "null",
             (unsigned long long)b->pool);
@@ -2911,6 +2938,7 @@ static int texture_initialize(TextureRec* t, const NvnTextureBuilder* b) {
         return 0;
     }
     t->address = texture_pool_base(pool, b);
+    t->pool_generation = pool_obj->generation;
     if (nvn_trace_active())
         LOG("nvn-native: texture format=%x flags=%x target=%u width=%u height=%u levels=%u size=%llx\n",
             b->format, b->flags, b->target, b->width, b->height, b->levels, (unsigned long long)t->layout.size);
@@ -3543,7 +3571,11 @@ static int command_resolve_texture(const CommandBufferRec* cb, u64 handle, u64* 
     } else {
         ok = texture_index_find(0, 0, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE, index, &found, &texture_generation);
     }
-    if (!ok || !nvn_objtab_native_valid(&objs, found, NVN_OBJ_TEXTURE, texture_generation)) return 0;
+    if (!ok) return 0;
+    const TextureRec* t = known_record(found, NVN_OBJ_TEXTURE);
+    if (!t || !nvn_objtab_native_bind_texture_valid(&objs, found, texture_generation, 1u, t->builder.pool,
+                                                     t->pool_generation))
+        return 0;
     *texture = found;
     *generation = texture_generation;
     return 1;
@@ -3704,11 +3736,11 @@ static void h_command_buffer_bind_coverage_modulation_table(CPU* c, u64 entry) {
     }
     command_unhold(&hold);
 }
-/* Caller holds objs_lock. The native epoch of a live texture pool record when the native switch is on, else 0. */
-static uint32_t command_pool_native_epoch(uint64_t pool) {
+/* Caller holds objs_lock. The native epoch of a live pool record of kind when the native switch is on, else 0. */
+static uint32_t command_pool_native_epoch(uint64_t pool, NvnObjKind kind) {
     if (!g_nvn_asagiri_native) return 0;
     const NvnObj* o = nvn_objtab_find(&objs, pool);
-    return o && o->kind == (uint32_t)NVN_OBJ_TEXTURE_POOL ? o->native_epoch : 0;
+    return o && o->kind == (uint32_t)kind ? o->native_epoch : 0;
 }
 static void h_command_buffer_set_texture_pool(CPU* c, u64 entry) {
     (void)entry;
@@ -3720,7 +3752,7 @@ static void h_command_buffer_set_texture_pool(CPU* c, u64 entry) {
     } else if (!command_object(op.pool, NVN_OBJ_TEXTURE_POOL, &op.generation)) {
         command_dropped(cb, name, "unknown pool", op.pool);
     } else {
-        op.native_epoch = command_pool_native_epoch(op.pool);
+        op.native_epoch = command_pool_native_epoch(op.pool, NVN_OBJ_TEXTURE_POOL);
         if (command_record(cb, c->x[0], name, NVN_OP_SET_TEXTURE_POOL, &op, sizeof op)) {
             cb->texture_pool = op.pool;
             cb->texture_pool_generation = op.generation;
@@ -3739,6 +3771,7 @@ static void h_command_buffer_set_sampler_pool(CPU* c, u64 entry) {
     } else if (!command_object(op.pool, NVN_OBJ_SAMPLER_POOL, &op.generation)) {
         command_dropped(cb, name, "unknown pool", op.pool);
     } else {
+        op.native_epoch = command_pool_native_epoch(op.pool, NVN_OBJ_SAMPLER_POOL);
         command_record(cb, c->x[0], name, NVN_OP_SET_SAMPLER_POOL, &op, sizeof op);
     }
     command_unhold(&hold);
@@ -5681,13 +5714,14 @@ static int native_bind_texture_valid(const NvnNativeBindTexture* native) {
     const TextureRec* t = known_record(native->texture, NVN_OBJ_TEXTURE);
     if (!t) return 0;
     return nvn_objtab_native_bind_texture_valid(&objs, native->texture, native->generation, native->resolved,
-                                                t->builder.pool);
+                                                t->builder.pool, t->pool_generation);
 }
-static int native_texture_pool_valid(const NvnOpPool* pool) {
+static int native_descriptor_pool_valid(const NvnOpPool* pool, NvnObjKind kind) {
     if (!pool) return 0;
-    const DescriptorPoolRec* d = known_record(pool->pool, NVN_OBJ_TEXTURE_POOL);
+    const DescriptorPoolRec* d = known_record(pool->pool, kind);
     if (!d) return 0;
-    return nvn_objtab_native_texture_pool_valid(&objs, pool->pool, pool->native_epoch, d->memory_pool);
+    return nvn_objtab_native_descriptor_pool_valid(&objs, pool->pool, kind, pool->native_epoch, d->memory_pool,
+                                                   d->memory_pool_generation);
 }
 
 static int replay_host_bind_texture_store(NvnNativeReplayHost* host, uint32_t stage, uint32_t slot, uint64_t handle,
@@ -6406,10 +6440,11 @@ static int replay_host_bind_vertex_stream(void* ctx, const NvnOpBindVertexStream
 static int replay_host_descriptor_pool(void* ctx, NvnOpCode op, const NvnOpPool* pool, uint64_t* gpu_base, uint32_t* count) {
     (void)ctx;
     if (!pool || !gpu_base || !count) return 0;
-    NvnObjKind kind = op == NVN_OP_SET_TEXTURE_POOL ? NVN_OBJ_TEXTURE_POOL : NVN_OBJ_SAMPLER_POOL;
+    const NvnObjKind kind = op == NVN_OP_SET_TEXTURE_POOL ? NVN_OBJ_TEXTURE_POOL : NVN_OBJ_SAMPLER_POOL;
     int ok = 0;
     objs_lock_take();
-    const int native_ok = !(g_nvn_asagiri_native && op == NVN_OP_SET_TEXTURE_POOL) || native_texture_pool_valid(pool);
+    const int native_ok = !g_nvn_asagiri_native || (op != NVN_OP_SET_TEXTURE_POOL && op != NVN_OP_SET_SAMPLER_POOL) ||
+                          native_descriptor_pool_valid(pool, kind);
     const DescriptorPoolRec* descriptors = nvn_objtab_valid(&objs, pool->pool, pool->generation)
                                                ? known_record(pool->pool, kind) : NULL;
     const MemoryPoolRec* memory = descriptors ? known_record(descriptors->memory_pool, NVN_OBJ_MEMORY_POOL) : NULL;
@@ -6420,8 +6455,9 @@ static int replay_host_descriptor_pool(void* ctx, NvnOpCode op, const NvnOpPool*
     }
     pm_unlock(&objs_lock);
     if (!native_ok)
-        LOG_LIMIT(REPLAY_LOG_LIMIT, "nvn-native: replay native texture pool fallback pool=%llx epoch=%u\n",
-                  (unsigned long long)pool->pool, pool->native_epoch);
+        LOG_LIMIT(REPLAY_LOG_LIMIT, "nvn-native: replay native %s pool fallback pool=%llx epoch=%u\n",
+                  kind == NVN_OBJ_TEXTURE_POOL ? "texture" : "sampler", (unsigned long long)pool->pool,
+                  pool->native_epoch);
     return ok;
 }
 /* Counts of the refusals by cause in one frame. The log lines are limited, so the frame line shows these counts. Only the
@@ -8251,7 +8287,7 @@ static const NativeProc native_procs[] = {
     {"nvnTexturePoolFinalize", h_texture_pool_finalize},
     {"nvnTexturePoolGetSize", h_texture_pool_get_size},
     {"nvnSamplerPoolInitialize", h_sampler_pool_initialize},
-    {"nvnSamplerPoolFinalize", h_library_ret},
+    {"nvnSamplerPoolFinalize", h_sampler_pool_finalize},
     {"nvnSamplerPoolGetSize", h_sampler_pool_get_size},
     {"nvnSamplerBuilderSetDevice", h_sampler_builder_set_device},
     {"nvnSamplerBuilderSetDefaults", h_sampler_builder_set_defaults},

@@ -314,25 +314,30 @@ static void test_native_bind_texture_valid(void) {
         return;
     }
     uint32_t epoch = tex->native_epoch;
-    CHECK(epoch != 0);
-    CHECK(nvn_objtab_native_bind_texture_valid(&t, TEX, epoch, 1u, POOL));
-    CHECK(!nvn_objtab_native_bind_texture_valid(NULL, TEX, epoch, 1u, POOL));
-    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, epoch, 0u, POOL));
-    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, 0u, 1u, POOL));
-    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, epoch + 1u, 1u, POOL));
+    uint32_t pool_gen = pool->generation;
+    CHECK(epoch != 0 && pool_gen != 0);
+    /* live texture, matching epoch, resolved, and a live memory pool of the matching generation */
+    CHECK(nvn_objtab_native_bind_texture_valid(&t, TEX, epoch, 1u, POOL, pool_gen));
+    CHECK(!nvn_objtab_native_bind_texture_valid(NULL, TEX, epoch, 1u, POOL, pool_gen));
+    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, epoch, 0u, POOL, pool_gen));
+    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, 0u, 1u, POOL, pool_gen));
+    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, epoch + 1u, 1u, POOL, pool_gen));
+    /* zero or other memory pool generation */
+    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, epoch, 1u, POOL, 0u));
+    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, epoch, 1u, POOL, pool_gen + 1u));
     /* wrong texture kind */
-    CHECK(!nvn_objtab_native_bind_texture_valid(&t, POOL, pool->native_epoch, 1u, POOL));
+    CHECK(!nvn_objtab_native_bind_texture_valid(&t, POOL, pool->native_epoch, 1u, POOL, pool_gen));
     /* non-memory-pool record at memory_pool and memory_pool 0 */
-    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, epoch, 1u, WRONG_POOL));
-    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, epoch, 1u, 0));
+    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, epoch, 1u, WRONG_POOL, pool_gen));
+    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, epoch, 1u, 0, pool_gen));
     /* finalized texture */
     CHECK(nvn_objtab_native_finalize(&t, TEX, NVN_OBJ_TEXTURE));
-    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, epoch, 1u, POOL));
+    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, epoch, 1u, POOL, pool_gen));
     /* re-initialized texture */
     CHECK(nvn_objtab_native_reinit(&t, TEX, NVN_OBJ_TEXTURE));
     CHECK(tex->native_epoch != epoch);
-    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, epoch, 1u, POOL));
-    CHECK(nvn_objtab_native_bind_texture_valid(&t, TEX, tex->native_epoch, 1u, POOL));
+    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, epoch, 1u, POOL, pool_gen));
+    CHECK(nvn_objtab_native_bind_texture_valid(&t, TEX, tex->native_epoch, 1u, POOL, pool_gen));
     /* replaced record */
     uint32_t reinit_epoch = tex->native_epoch;
     NvnObj* replaced = nvn_objtab_put(&t, TEX, NVN_OBJ_TEXTURE, 8);
@@ -341,69 +346,96 @@ static void test_native_bind_texture_valid(void) {
         nvn_objtab_free(&t);
         return;
     }
-    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, reinit_epoch, 1u, POOL));
-    CHECK(nvn_objtab_native_bind_texture_valid(&t, TEX, replaced->native_epoch, 1u, POOL));
+    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, reinit_epoch, 1u, POOL, pool_gen));
+    CHECK(nvn_objtab_native_bind_texture_valid(&t, TEX, replaced->native_epoch, 1u, POOL, pool_gen));
     /* a memory pool record without data is refused */
     void* saved_data = pool->data;
     pool->data = NULL;
-    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, replaced->native_epoch, 1u, POOL));
+    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, replaced->native_epoch, 1u, POOL, pool_gen));
     pool->data = saved_data;
-    /* removed memory pool */
+    /* removed memory pool, then a new one at the same address: only its generation passes */
     CHECK(nvn_objtab_remove(&t, POOL));
-    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, replaced->native_epoch, 1u, POOL));
+    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, replaced->native_epoch, 1u, POOL, pool_gen));
+    NvnObj* pool2 = nvn_objtab_put(&t, POOL, NVN_OBJ_MEMORY_POOL, 8);
+    CHECK(pool2 && pool2->generation != pool_gen);
+    if (!pool2) {
+        nvn_objtab_free(&t);
+        return;
+    }
+    CHECK(!nvn_objtab_native_bind_texture_valid(&t, TEX, replaced->native_epoch, 1u, POOL, pool_gen));
+    CHECK(nvn_objtab_native_bind_texture_valid(&t, TEX, replaced->native_epoch, 1u, POOL, pool2->generation));
     nvn_objtab_free(&t);
 }
 
-static void test_native_texture_pool_valid(void) {
-    enum { POOL = 0x80000, MEMPOOL = 0x90000, SAMPLER = 0xA0000 };
+static void test_descriptor_pool_lifecycle(NvnObjKind kind, NvnObjKind other_kind, uint64_t pool_addr,
+                                           uint64_t other_addr, uint64_t mem_addr) {
     NvnObjTab t = {0};
-    NvnObj* pool = nvn_objtab_put(&t, POOL, NVN_OBJ_TEXTURE_POOL, 8);
-    NvnObj* mempool = nvn_objtab_put(&t, MEMPOOL, NVN_OBJ_MEMORY_POOL, 8);
-    NvnObj* sampler = nvn_objtab_put(&t, SAMPLER, NVN_OBJ_SAMPLER_POOL, 8);
-    CHECK(pool && mempool && sampler);
-    if (!pool || !mempool || !sampler) {
+    NvnObj* pool = nvn_objtab_put(&t, pool_addr, kind, 8);
+    NvnObj* mempool = nvn_objtab_put(&t, mem_addr, NVN_OBJ_MEMORY_POOL, 8);
+    NvnObj* other = nvn_objtab_put(&t, other_addr, other_kind, 8);
+    CHECK(pool && mempool && other);
+    if (!pool || !mempool || !other) {
         nvn_objtab_free(&t);
         return;
     }
     uint32_t epoch = pool->native_epoch;
-    CHECK(epoch != 0);
-    CHECK(nvn_objtab_native_texture_pool_valid(&t, POOL, epoch, MEMPOOL));
-    CHECK(!nvn_objtab_native_texture_pool_valid(NULL, POOL, epoch, MEMPOOL));
-    CHECK(!nvn_objtab_native_texture_pool_valid(&t, POOL, 0u, MEMPOOL));
-    CHECK(!nvn_objtab_native_texture_pool_valid(&t, POOL, epoch + 1u, MEMPOOL));
+    uint32_t pool_gen = mempool->generation;
+    CHECK(epoch != 0 && pool_gen != 0);
+    CHECK(nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, epoch, mem_addr, pool_gen));
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(NULL, pool_addr, kind, epoch, mem_addr, pool_gen));
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, 0u, mem_addr, pool_gen));
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, epoch + 1u, mem_addr, pool_gen));
+    /* zero or other memory pool generation */
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, epoch, mem_addr, 0u));
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, epoch, mem_addr, pool_gen + 1u));
     /* wrong pool kind */
-    CHECK(!nvn_objtab_native_texture_pool_valid(&t, SAMPLER, sampler->native_epoch, MEMPOOL));
-    CHECK(!nvn_objtab_native_texture_pool_valid(&t, MEMPOOL, mempool->native_epoch, MEMPOOL));
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, other_kind, epoch, mem_addr, pool_gen));
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, other_addr, kind, other->native_epoch, mem_addr, pool_gen));
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, mem_addr, kind, mempool->native_epoch, mem_addr, pool_gen));
     /* non-memory-pool record at memory_pool and memory_pool 0 */
-    CHECK(!nvn_objtab_native_texture_pool_valid(&t, POOL, epoch, SAMPLER));
-    CHECK(!nvn_objtab_native_texture_pool_valid(&t, POOL, epoch, 0));
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, epoch, other_addr, pool_gen));
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, epoch, 0, pool_gen));
     /* finalized pool */
-    CHECK(nvn_objtab_native_finalize(&t, POOL, NVN_OBJ_TEXTURE_POOL));
-    CHECK(!nvn_objtab_native_texture_pool_valid(&t, POOL, epoch, MEMPOOL));
+    CHECK(nvn_objtab_native_finalize(&t, pool_addr, kind));
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, epoch, mem_addr, pool_gen));
     /* re-initialized pool */
-    CHECK(nvn_objtab_native_reinit(&t, POOL, NVN_OBJ_TEXTURE_POOL));
+    CHECK(nvn_objtab_native_reinit(&t, pool_addr, kind));
     CHECK(pool->native_epoch != epoch);
-    CHECK(!nvn_objtab_native_texture_pool_valid(&t, POOL, epoch, MEMPOOL));
-    CHECK(nvn_objtab_native_texture_pool_valid(&t, POOL, pool->native_epoch, MEMPOOL));
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, epoch, mem_addr, pool_gen));
+    CHECK(nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, pool->native_epoch, mem_addr, pool_gen));
     /* replaced record */
     uint32_t reinit_epoch = pool->native_epoch;
-    NvnObj* replaced = nvn_objtab_put(&t, POOL, NVN_OBJ_TEXTURE_POOL, 8);
+    NvnObj* replaced = nvn_objtab_put(&t, pool_addr, kind, 8);
     CHECK(replaced && replaced->native_epoch != reinit_epoch);
     if (!replaced) {
         nvn_objtab_free(&t);
         return;
     }
-    CHECK(!nvn_objtab_native_texture_pool_valid(&t, POOL, reinit_epoch, MEMPOOL));
-    CHECK(nvn_objtab_native_texture_pool_valid(&t, POOL, replaced->native_epoch, MEMPOOL));
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, reinit_epoch, mem_addr, pool_gen));
+    CHECK(nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, replaced->native_epoch, mem_addr, pool_gen));
     /* a memory pool record without data is refused */
     void* saved_data = mempool->data;
     mempool->data = NULL;
-    CHECK(!nvn_objtab_native_texture_pool_valid(&t, POOL, replaced->native_epoch, MEMPOOL));
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, replaced->native_epoch, mem_addr, pool_gen));
     mempool->data = saved_data;
-    /* removed memory pool */
-    CHECK(nvn_objtab_remove(&t, MEMPOOL));
-    CHECK(!nvn_objtab_native_texture_pool_valid(&t, POOL, replaced->native_epoch, MEMPOOL));
+    /* removed memory pool, then a new one at the same address: only its generation passes */
+    CHECK(nvn_objtab_remove(&t, mem_addr));
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, replaced->native_epoch, mem_addr, pool_gen));
+    NvnObj* mempool2 = nvn_objtab_put(&t, mem_addr, NVN_OBJ_MEMORY_POOL, 8);
+    CHECK(mempool2 && mempool2->generation != pool_gen);
+    if (!mempool2) {
+        nvn_objtab_free(&t);
+        return;
+    }
+    CHECK(!nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, replaced->native_epoch, mem_addr, pool_gen));
+    CHECK(nvn_objtab_native_descriptor_pool_valid(&t, pool_addr, kind, replaced->native_epoch, mem_addr,
+                                                   mempool2->generation));
     nvn_objtab_free(&t);
+}
+
+static void test_native_descriptor_pool_valid(void) {
+    test_descriptor_pool_lifecycle(NVN_OBJ_TEXTURE_POOL, NVN_OBJ_SAMPLER_POOL, 0x80000, 0xA0000, 0x90000);
+    test_descriptor_pool_lifecycle(NVN_OBJ_SAMPLER_POOL, NVN_OBJ_TEXTURE_POOL, 0xB0000, 0xC0000, 0xD0000);
 }
 
 int main(void) {
@@ -419,7 +451,7 @@ int main(void) {
     test_native_epoch_slot_reuse();
     test_native_bind_buffer_valid();
     test_native_bind_texture_valid();
-    test_native_texture_pool_valid();
+    test_native_descriptor_pool_valid();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

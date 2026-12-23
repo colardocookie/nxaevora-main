@@ -146,6 +146,26 @@ int nvn_texture_index_find(const NvnTextureIndexMap* map, uint64_t pool, uint32_
     return 1;
 }
 
+int nvn_texture_index_pool_remove(NvnTextureIndexMap* map, uint64_t pool) {
+    if (!map || !pool || !map->capacity) return 0;
+    int removed = 0;
+    for (uint32_t i = 0; i < map->capacity; i++) {
+        NvnTextureIndexBucket* b = &map->bucket[i];
+        if (!b->entry) continue;
+        uint32_t kept = 0;
+        for (uint32_t j = 0; j < b->count; j++) {
+            if (b->entry[j].pool == pool) {
+                removed = 1;
+                continue;
+            }
+            if (kept != j) b->entry[kept] = b->entry[j];
+            kept++;
+        }
+        b->count = kept;
+    }
+    return removed;
+}
+
 void nvn_texture_index_free(NvnTextureIndexMap* map) {
     if (!map) return;
     for (uint32_t i = 0; i < map->capacity; i++) free(map->bucket[i].entry);
