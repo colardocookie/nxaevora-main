@@ -87,11 +87,14 @@ int nvn_objtab_native_valid(const NvnObjTab* t, uint64_t addr, NvnObjKind kind, 
 /* 1 when a native bind buffer record is usable: table, resolved, live buffer at epoch, and live pool of pool_generation */
 int nvn_objtab_native_bind_buffer_valid(const NvnObjTab* t, uint64_t buffer, uint32_t epoch, uint32_t resolved,
                                         uint64_t pool, uint32_t pool_generation);
-/* 1 when a native bind texture record is usable: table, resolved, live texture at epoch, and a memory pool record */
+/* 1 when a native bind texture record is usable: table, resolved, live texture at epoch, and a live memory pool of
+   memory_pool_generation */
 int nvn_objtab_native_bind_texture_valid(const NvnObjTab* t, uint64_t texture, uint32_t epoch, uint32_t resolved,
-                                         uint64_t memory_pool);
-/* 1 when a native texture pool is usable: table, nonzero epoch, live texture pool at epoch, and a memory pool record */
-int nvn_objtab_native_texture_pool_valid(const NvnObjTab* t, uint64_t pool, uint32_t epoch, uint64_t memory_pool);
+                                         uint64_t memory_pool, uint32_t memory_pool_generation);
+/* 1 when a native descriptor pool is usable: table, nonzero epoch, live pool of kind at epoch, and a live memory
+   pool of memory_pool_generation */
+int nvn_objtab_native_descriptor_pool_valid(const NvnObjTab* t, uint64_t pool, NvnObjKind kind, uint32_t epoch,
+                                            uint64_t memory_pool, uint32_t memory_pool_generation);
 /* 1 when the live record at addr has this kind: gives it a fresh native epoch and clears native_finalized */
 int nvn_objtab_native_reinit(NvnObjTab* t, uint64_t addr, NvnObjKind kind);
 /* 1 when the live record at addr has this kind and was not finalized yet: marks it native_finalized */

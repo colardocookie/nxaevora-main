@@ -117,10 +117,12 @@ int nvn_objtab_native_valid(const NvnObjTab* t, uint64_t addr, NvnObjKind kind, 
     return o && o->kind == (uint32_t)kind && !o->native_finalized && o->native_epoch == epoch;
 }
 
-/* 1 when memory_pool names a live memory pool record with data */
-static int objtab_memory_pool_live(const NvnObjTab* t, uint64_t memory_pool) {
+/* 1 when memory_pool names a live memory pool record of this generation with data */
+static int objtab_memory_pool_live(const NvnObjTab* t, uint64_t memory_pool, uint32_t memory_pool_generation) {
+    if (!memory_pool_generation) return 0;
     const NvnObj* mp = nvn_objtab_find(t, memory_pool);
-    return mp && mp->kind == (uint32_t)NVN_OBJ_MEMORY_POOL && mp->data != NULL;
+    return mp && mp->kind == (uint32_t)NVN_OBJ_MEMORY_POOL && mp->generation == memory_pool_generation &&
+           mp->data != NULL;
 }
 
 int nvn_objtab_native_bind_buffer_valid(const NvnObjTab* t, uint64_t buffer, uint32_t epoch, uint32_t resolved,
@@ -131,14 +133,15 @@ int nvn_objtab_native_bind_buffer_valid(const NvnObjTab* t, uint64_t buffer, uin
 }
 
 int nvn_objtab_native_bind_texture_valid(const NvnObjTab* t, uint64_t texture, uint32_t epoch, uint32_t resolved,
-                                         uint64_t memory_pool) {
+                                         uint64_t memory_pool, uint32_t memory_pool_generation) {
     if (!t || !resolved || !nvn_objtab_native_valid(t, texture, NVN_OBJ_TEXTURE, epoch)) return 0;
-    return objtab_memory_pool_live(t, memory_pool);
+    return objtab_memory_pool_live(t, memory_pool, memory_pool_generation);
 }
 
-int nvn_objtab_native_texture_pool_valid(const NvnObjTab* t, uint64_t pool, uint32_t epoch, uint64_t memory_pool) {
-    if (!t || !epoch || !nvn_objtab_native_valid(t, pool, NVN_OBJ_TEXTURE_POOL, epoch)) return 0;
-    return objtab_memory_pool_live(t, memory_pool);
+int nvn_objtab_native_descriptor_pool_valid(const NvnObjTab* t, uint64_t pool, NvnObjKind kind, uint32_t epoch,
+                                            uint64_t memory_pool, uint32_t memory_pool_generation) {
+    if (!t || !epoch || !nvn_objtab_native_valid(t, pool, kind, epoch)) return 0;
+    return objtab_memory_pool_live(t, memory_pool, memory_pool_generation);
 }
 
 int nvn_objtab_native_reinit(NvnObjTab* t, uint64_t addr, NvnObjKind kind) {

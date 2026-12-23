@@ -673,6 +673,7 @@ typedef struct {
     NvnTextureBuilder builder;
     NvnTextureLayout layout;
     uint64_t address;
+    uint32_t pool_generation; /* the memory pool record generation at texture initialization */
 } NvnTexture;
 /* The getters of the builder and object records. The packaged layout word is the inverse of the setter; the raw
    storage class comes from the flags and the format only. */
