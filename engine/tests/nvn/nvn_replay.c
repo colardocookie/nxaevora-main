@@ -1625,6 +1625,7 @@ static void test_native_side_refused_no_double_exec(void) {
     CHECK(k.bind_texture_native_calls == 1 && k.bind_buffer_native_calls == 1);
     CHECK(k.bind_texture_calls == 0 && k.bind_texture_plural_calls == 0 && k.bind_buffer_calls == 0);
     CHECK(st.faults == 2 && k.fault_count == 2 && k.side_fallback_calls == 0);
+    CHECK(st.side_used == 0 && st.side_fallback == 0 && st.side_malformed == 0);
     CHECK(st.replayed[NVN_OP_BIND_TEXTURE] == 0 && st.replayed[NVN_OP_BIND_BUFFER] == 0);
     CHECK(k.last_fault && !strcmp(k.last_fault, "bind buffer") && k.last_fault_value == buffer.addr);
     nvn_oplist_free(&l);

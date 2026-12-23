@@ -125,8 +125,9 @@ static int objtab_memory_pool_live(const NvnObjTab* t, uint64_t memory_pool) {
 
 int nvn_objtab_native_bind_buffer_valid(const NvnObjTab* t, uint64_t buffer, uint32_t epoch, uint32_t resolved,
                                         uint64_t pool, uint32_t pool_generation) {
-    return t && resolved && nvn_objtab_native_valid(t, buffer, NVN_OBJ_BUFFER, epoch) &&
-           nvn_objtab_valid(t, pool, pool_generation);
+    if (!t || !resolved || !nvn_objtab_native_valid(t, buffer, NVN_OBJ_BUFFER, epoch)) return 0;
+    const NvnObj* p = nvn_objtab_find(t, pool);
+    return p && p->kind == (uint32_t)NVN_OBJ_MEMORY_POOL && p->generation == pool_generation && p->data != NULL;
 }
 
 int nvn_objtab_native_bind_texture_valid(const NvnObjTab* t, uint64_t texture, uint32_t epoch, uint32_t resolved,

@@ -43,7 +43,9 @@ typedef struct NvnReplayEnv {
     int (*gpu_op)(void* ctx, NvnOpCode code, const void* payload);
     /* a bad part: a short text and one value. The module then skips the op and goes on. */
     void (*fault)(void* ctx, const char* what, uint64_t value);
-    /* Native side record consumers of the two bind ops. NULL means no native consumer for that op: run the raw op. */
+    /* Native side record consumers of the two bind ops. NULL means no native consumer for that op: run the raw op.
+       Return 1 when the native record was consumed, 0 for a raw fallback (the raw op runs), negative for a fault
+       without raw fallback (the op is skipped and fault is called). */
     int (*bind_texture_native)(void* ctx, const NvnOpBindTexture* op, const NvnNativeBindTexture* native);
     int (*bind_buffer_native)(void* ctx, const NvnOpBindBuffer* op, const NvnNativeBindBuffer* native);
     /* A side record that did not reach the native consumer: a short text and one value. */
