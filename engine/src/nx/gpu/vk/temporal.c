@@ -55,8 +55,7 @@ enum { LINK_RECORD, LINK_TABLE, LINK_EARLY };
 #define STATS_EVERY 61u
 /* Runs between two copies into the numbers' buffer at least. The host reads a copy at the next one, without waiting
    for it, so the copy must be done by then: the spacing stays well above the frames in flight. */
-#define STATS_SPACING 8u
-_Static_assert(STATS_SPACING >= 4 * VK_FRAMES && 2 * STATS_SPACING < STATS_EVERY, "numbers runs too close");
+_Static_assert(4u * VK_FRAMES_MAX * 2u < STATS_EVERY, "numbers runs too close");
 #define STATS_ERROR 0.25f  /* a relative colour error above this counts as wrong */
 
 typedef struct {
@@ -4607,11 +4606,12 @@ void vk_temporal_before(u64 fs0_hash) {
         shown_before = g_t.object.view;
         pc.depth[3] = 1.0f;
     }
-    /* A frame with a long move line has its numbers taken too, when no regular run is within STATS_SPACING runs: the
+    /* A frame with a long move line has its numbers taken too, when no regular run is too close: the
        buffer is read one run of the numbers later and the copy must be finished by then. */
     const u64 phase = g_t.runs % STATS_EVERY;
-    const int moved_far = !taa && objects && g_t.long_logged_at == g_vk_present + 1 && phase >= STATS_SPACING &&
-                          phase + STATS_SPACING <= STATS_EVERY;
+    const u32 spacing = vk_temporal_stats_spacing(g_vk_frames);
+    const int moved_far = !taa && objects && g_t.long_logged_at == g_vk_present + 1 && phase >= spacing &&
+                          phase + spacing <= STATS_EVERY;
     int stats_due = numbers && !g_t.rect_extras_off && (phase == 0 || moved_far);
     /* the picture as shown, for its gradient: the resolve's, or the scene colour itself after a sharpen */
     VkImageView final_view = numbers_before;

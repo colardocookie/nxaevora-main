@@ -26,8 +26,12 @@ for name in ("BeginRendering", "ClearColorImage", "ClearDepthStencilImage",
     assert "rec_on(cb)" in function("record.c", "void rec_Cmd" + name + "("), name
 for file, first in (("cmd.c", "static void submit("), ("renderer.c", "static void vkr_reset("),
                     ("record.c", "void vk_rec_begin("), ("record.c", "int vk_rec_direct("),
-                    ("imgui.c", "void vk_imgui_draw(")):
+                    ("imgui.c", "void vk_imgui_draw("), ("imgui.c", "void vk_imgui_finish_legacy(")):
     assert "vk_barrier_mark_dirty();" in function(file, first), first
+
+merged = function("renderer.c", "static void present_merged(")
+assert merged.index("vk_rec_sync();") < merged.index("vk_barrier_mark_dirty();") < merged.index("vk_ui_barrier_direct(")
+assert merged.count("vk_rec_sync();") == 1
 
 head = r"""
 #include <assert.h>
@@ -117,19 +121,24 @@ int main(void) {
         method(0, 1);
         assert(directs == (g_rec ? 0 : 3) && queued == (g_rec ? 3 : 0));
         barrier_line();
-        for (int mode = 0; mode < 8; mode++) {
+        for (int mode = 0; mode < 16; mode++) {
             g_perf_barrier_coalesce = mode;
             vk_barrier_mark_dirty();
             int start = emitted;
-            method(0, 1);
-            method(2, !(mode & 3));
-            method(4, !(mode & 5));
-            method(0, !(mode & 1));
-            assert(g_full_barrier_clean == (mode & 1));
+            const int fragment = !(mode & 8);
+            method(0, fragment);
+            int clean = fragment && (mode & 1);
+            assert(g_full_barrier_clean == clean);
+            method(2, !clean && !(mode & 2));
+            clean |= !(mode & 2) && (mode & 1);
+            method(4, !clean && !(mode & 4));
+            clean |= !(mode & 4) && (mode & 1);
+            method(0, fragment && !clean);
+            assert(g_full_barrier_clean == clean);
             assert(!rec_on(2));
-            method(0, !(mode & 1));
+            method(0, fragment && !clean);
             assert(rec_on(1) == g_rec);
-            method(0, 1);
+            method(0, fragment);
             g_rp.open = 1;
             method(2, !(mode & 2));
             g_rp.open = 1;
@@ -139,7 +148,7 @@ int main(void) {
             g_rp.open = g_rp.fb = 1;
             method(4, 1);
             g_rp.open = 1;
-            method(0, 1);
+            method(0, fragment);
             int gen = g_vk.shader_generation;
             method(1, 0);
             method(3, 0);
@@ -147,12 +156,14 @@ int main(void) {
             method(5, 0);
             assert(g_vk.shader_generation == gen + 1);
             vk_barrier_mark_dirty();
+            method(0, fragment);
+            g_rp.open = g_rp.fb = 1;
             method(0, 1);
-            assert(g_method_barriers.kinds[0] == (mode ? 6 : 0));
+            assert(g_method_barriers.kinds[0] == (mode ? 7 : 0));
             assert(g_method_barriers.kinds[1] == (mode ? 3 : 0));
             assert(g_method_barriers.kinds[2] == (mode ? 3 : 0));
             assert(g_method_barriers.emitted == (mode ? (u64)(emitted - start) : 0));
-            assert(g_method_barriers.emitted + g_method_barriers.elided == (mode ? 12 : 0));
+            assert(g_method_barriers.emitted + g_method_barriers.elided == (mode ? 13 : 0));
             barrier_line();
             assert(!g_method_barriers.emitted && !g_method_barriers.elided);
         }

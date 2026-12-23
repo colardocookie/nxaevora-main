@@ -89,11 +89,11 @@ static int check_buffer_texture_rows(void) {
 /* Overflow blocks remain live through submission, then return with their slot. */
 static int check_staging_overflow(void)
 {
-	VkBuffer seen[VK_FRAMES][3] = {{0}};
+	VkBuffer seen[VK_FRAMES_MAX][3] = {{0}};
 	u64 saved_cap = g_vk.alloc_cap;
 
 	g_vk.alloc_cap = 1u << 20;
-	for (u32 frame = 0; frame < VK_FRAMES * 3; frame++) {
+	for (u32 frame = 0; frame < g_vk_frames * 3; frame++) {
 		VkBuffer rb, output, next_output;
 		VmaAllocation memory;
 		VkBufferCopy output_copy;
@@ -115,7 +115,7 @@ static int check_staging_overflow(void)
 			CHECK(data);
 			CHECK(buffer != output);
 			memset(data, frame * 3 + block + 1, 16);
-			if (frame < VK_FRAMES) {
+			if (frame < g_vk_frames) {
 				for (u32 before = 0; before < block; before++)
 					CHECK(seen[slot][before] != buffer);
 				seen[slot][block] = buffer;
@@ -1202,6 +1202,41 @@ static int all_bytes(const u8* p, u32 n, u8 v) {
         if (p[i] != v) return 0;
     return 1;
 }
+/* Read back the same clear through a load op and through a transfer with no intervening pass. */
+static int check_defer_clear(void) {
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    CHECK(ch && !g_perf_defer_clear);
+    g_perf_defer_clear = 1;
+    for (int load = 0; load < 2; load++) {
+        ch->r3d[0x43E] = 0x100;
+        ch->r3d[0x380] = 1;
+        ch->r3d[0x381] = ch->r3d[0x382] = (load ? 80u : 64u) << 16;
+        rt_clear(ch, DMA_GA, 64, 64, 2, !load);
+        Surf* s = vk_rt_find(DMA_GA);
+        CHECK(s && s->pending_clear == 1 && vk_surf_defined(s));
+        if (load) {
+            vk_render_clear(ch, 0); /* open the matching pass without writing any channels */
+            CHECK(vk_render_is_open() && !s->pending_clear);
+            vk_render_end();
+        }
+        VkBuffer buffer;
+        u8* data = vk_readback_buffer(4, &buffer);
+        CHECK(data);
+        VkCommandBuffer cb = vk_cmd();
+        vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT);
+        CHECK(!s->pending_clear);
+        VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {1, 1, 1}};
+        rec_CmdCopyImageToBuffer(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+        vk_finish();
+        vk_readback_ready();
+        CHECK(data[0] == (load ? 255 : 0) && !data[1] && data[2] == (load ? 0 : 255) && data[3] == 255);
+    }
+    free(ch);
+    g_perf_defer_clear = 0;
+    return 0;
+}
+
 /* Render targets over one another in the DMA test's region, as when a program frees an image and makes a bigger one
    there: a red 64 by 64 target 64 KiB into a blue 160 by 128 one cleared after it is its block columns 8 and 9 (pixels
    128 to 159 of every row). The newer one's pixels are on top in a DMA copy of it, and in guest memory once both are
@@ -1440,6 +1475,7 @@ int main(int argc, char** argv) {
     CHECK(!check_guest_read_gpu());
     g_perf_copyable_fast = 0;
     CHECK(!check_rt_overlap());
+    CHECK(!check_defer_clear());
     /* the pipeline workers: pipeline_threads when given, else a quarter of the CPUs, two to six */
     CHECK(vk_pipeline_worker_count(0, 8) == 6 && vk_pipeline_worker_count(0, 12) == 10 &&
           vk_pipeline_worker_count(0, 4) == 2 && vk_pipeline_worker_count(0, 0) == 2 &&

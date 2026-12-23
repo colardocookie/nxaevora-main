@@ -16,6 +16,9 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/blit2d_copy.h"
+#include "nx/gpu/vk/post_spv.h"
+#include "nx/gpu/vk/defer_clear.h"
 #include "nx/gpu/vk/rt_sample_hash.h"
 #include "nx/gpu/vk/zt_parts.h"
 #include "nx/gpu/perf_times.h"
@@ -147,6 +150,33 @@ static u32 surf_layer_count(const Surf* s) {
 
 void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineStageFlags2 stage,
                  VkAccessFlags2 access) {
+    if (s->pending_clear) {
+        const u8 kind = s->pending_clear;
+        const VkClearValue value = s->pending_clear_val;
+        const VkRect2D rect = s->pending_clear_rect;
+        s->pending_clear = 0;
+        vk_render_end();
+        vk_defer_clear_flush();
+        VkDcRect r = {rect.offset.x, rect.offset.y, rect.extent.width, rect.extent.height};
+        if (!vk_dc_rect_is_full(r, s->sw, s->sh)) {
+            vk_render_flush_subrect(cb, s, kind, value, rect);
+        } else {
+            vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            if (kind & VK_PC_COLOR) {
+                VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                rec_CmdClearColorImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.color, 1, &range);
+            } else {
+                VkImageAspectFlags aspect = ((kind & VK_PC_DEPTH) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+                                            ((kind & VK_PC_STENCIL) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+                if (aspect) {
+                    VkImageSubresourceRange range = {aspect, 0, 1, 0, 1};
+                    rec_CmdClearDepthStencilImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.depthStencil,
+                                                  1, &range);
+                }
+            }
+        }
+    }
     /* SNX_ARCEUS_UPSCALER=spatial: every use of the scene colour after its hook, before any return (vk.h) */
     if (s == g_vk_watch)
         vk_temporal_watch(s, access & (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
@@ -219,8 +249,8 @@ static void rt_image_info(VkImageCreateInfo* ii, VkViewFormats* vf, VkFmt f, u32
     VkImageUsageFlags usage =
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (is_rt) usage |= f.depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    /* the draws rendering to a color target can sample it, in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL (gpu/vk/render.c) */
-    if (is_rt && !f.depth && g_vk.has_feedback) usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+    if (is_rt && (!f.depth || g_perf_depth_feedback >= 2) && g_vk.has_feedback)
+        usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     VkFormatProperties format_props;
     vkGetPhysicalDeviceFormatProperties(g_vk.phys, f.vk, &format_props);
     if (format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) {
@@ -264,6 +294,7 @@ static Surf* surf_create(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 b
     VkImageCreateInfo ii;
     VkViewFormats vf; /* sRGB and linear views */
     rt_image_info(&ii, &vf, f, s->sw, s->sh, layers, is_rt, &s->storage_capable);
+    s->can_feedback = (ii.usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0;
     /* a scaled target can pass the allocation cap (4x of 4K is 506 MiB in RGBA8). Room is made for it under the
        budget: the caller holds only surfaces it used this present, which stay */
     if (!vk_cache_image_create(&ii, &s->img, &s->mem, &s->bytes)) {
@@ -358,7 +389,7 @@ static void group_move(Surf* g, Surf* m, u32 i) {
     perf_pass_why(PE_IMAGE);
     vk_render_end();
     VkCommandBuffer cb = vk_cmd();
-    if (m->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+    if (vk_surf_defined(m)) {
         vk_surf_use(cb, m, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
                     VK_ACCESS_2_TRANSFER_READ_BIT);
         vk_barrier_layers(cb, g->img, vk_aspect(&g->f), i, 1, VK_PIPELINE_STAGE_2_NONE, 0,
@@ -387,6 +418,7 @@ static void group_move(Surf* g, Surf* m, u32 i) {
     member_drop_views(m);
     if (was_member) group_leave(m);
     m->img = g->img;
+    m->can_feedback = g->can_feedback;
     m->mem = VK_NULL_HANDLE;
     m->base_layer = i;
     m->group = g;
@@ -428,6 +460,7 @@ static Surf* group_make(Surf* const* members, u32 n) {
     VkImageCreateInfo ii;
     VkViewFormats vf; /* sRGB and linear views */
     rt_image_info(&ii, &vf, g->f, g->sw, g->sh, n, 1, &g->storage_capable);
+    g->can_feedback = (ii.usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0;
     if (!vk_cache_image_create(&ii, &g->img, &g->mem, &g->bytes)) {
         LOG_LIMIT(8, "vulkan: no image for a group of %u render targets at %llx\n", n,
                   (unsigned long long)g->gva);
@@ -722,6 +755,7 @@ static void rt_reload_bl(Surf* s) {
 void vk_rt_reload(u64 gva) {
     Surf* s = vk_rt_find(gva);
     if (!s) return;
+    s->pending_clear = 0;
     vk_surf_wrote(s); /* the copies of it (crops) are out of date */
     if (s->f.depth || !s->f.raw || !moves_scaled(s)) {
         /* new memory over a target we can't load as is: memory is the truth. Its contents are undefined until it is
@@ -774,7 +808,7 @@ static int depth_copies_raw(const Surf* s) {
    pixels, or not drawn to since it was last written back or loaded (memory has it already, and a CPU write since then
    is newer than the target). A block linear target comes back in its guest layout, swizzled on the GPU */
 static u64 flush_bytes(const Surf* s) {
-    if (!s || (s->f.depth ? !depth_copies_raw(s) : !s->f.raw) || s->layout == VK_IMAGE_LAYOUT_UNDEFINED) return 0;
+    if (!s || (s->f.depth ? !depth_copies_raw(s) : !s->f.raw) || !vk_surf_defined(s)) return 0;
     if (s->mem_wgen == s->wgen || !moves_scaled(s)) return 0;
     return s->bl ? rt_bytes(s) : (u64)s->w * s->f.bpp * s->h * s->layers;
 }
@@ -1180,7 +1214,7 @@ static void zt_restore(Surf* s);
    parks (fresh: newer than memory) when they are newer than its own and both images hold the guest's bytes as they
    are, in the same shape. Memory, which neither target's draws wrote, doesn't have them. 1 when it took them */
 static int rt_take_pixels(Surf* to, Surf* from, int fresh) {
-    if (!from || from == to || !fresh || from->layout == VK_IMAGE_LAYOUT_UNDEFINED || from->wseq <= to->wseq ||
+    if (!from || from == to || !fresh || !vk_surf_defined(from) || from->wseq <= to->wseq ||
         from->f.depth || to->f.depth || !from->f.raw || !to->f.raw || from->f.bpp != to->f.bpp || from->w != to->w ||
         from->h != to->h || from->sw != to->sw || from->sh != to->sh || from->bl != to->bl || from->bh != to->bh ||
         from->bd != to->bd || from->pitch != to->pitch || from->layers != to->layers ||
@@ -1353,7 +1387,7 @@ Surf* vk_rt_for_cpu(u64 cpu_addr, u32 w, u32 h) {
     if (q.n <= RT_CPU_MAX) {
         for (u32 i = 0; i < q.n; i++) {
             Surf* s = vk_rt_find(q.gva[i]);
-            if (!s || s->f.depth || s->layout == VK_IMAGE_LAYOUT_UNDEFINED || gmmu_translate(s->gva) != cpu_addr)
+            if (!s || s->f.depth || !vk_surf_defined(s) || gmmu_translate(s->gva) != cpu_addr)
                 continue;
             int exact = s->w == w && s->h == h;
             if (rt_cpu_better(s, exact, best, best_exact)) {
@@ -1362,11 +1396,11 @@ Surf* vk_rt_for_cpu(u64 cpu_addr, u32 w, u32 h) {
             }
         }
         if (best) vk_rt_note_read(best);
-        return best && best->layout != VK_IMAGE_LAYOUT_UNDEFINED ? best : NULL;
+        return best && vk_surf_defined(best) ? best : NULL;
     }
     for (int list = VK_LRU_RT + LRU_AGED; list >= VK_LRU_RT; list -= LRU_AGED)
         for (Surf* s = g_lru[list].head; s; s = s->lru_next) {
-            if (s->f.depth || (s->gva >> 63) || s->layout == VK_IMAGE_LAYOUT_UNDEFINED ||
+            if (s->f.depth || (s->gva >> 63) || !vk_surf_defined(s) ||
                 gmmu_translate(s->gva) != cpu_addr)
                 continue;
             int exact = s->w == w && s->h == h;
@@ -1379,7 +1413,7 @@ Surf* vk_rt_for_cpu(u64 cpu_addr, u32 w, u32 h) {
             }
         }
     if (best) vk_rt_note_read(best);
-    return best && best->layout != VK_IMAGE_LAYOUT_UNDEFINED ? best : NULL;
+    return best && vk_surf_defined(best) ? best : NULL;
 }
 
 /* render targets drawn since they were made, for a texture made of them (gpu/vk/texture.c), in order of the address
@@ -1535,7 +1569,7 @@ void vk_rt_drawn_full(Surf* s) {
 }
 int vk_rt_drawn_fresh(Surf* s) {
     u64 size = rt_bytes(s);
-    if (!s->draw_wseen || s->layout == VK_IMAGE_LAYOUT_UNDEFINED || gpu_mem_dirty_since(s->draw_gw, s->gva, size))
+    if (!s->draw_wseen || !vk_surf_defined(s) || gpu_mem_dirty_since(s->draw_gw, s->gva, size))
         return 0;
     if (s->draw_has_hash) return rt_mem_hash(s) == s->draw_hash;
     int written = vk_written_since(gmem_host(s->gva, size), size, s->draw_wseen);
@@ -1603,7 +1637,7 @@ static u64 surf_free(Surf* s) {
    draws aren't tracked: a depth target holds one once anything left its layout defined */
 static int keeps_drawn(Surf* s) {
     if (!s->is_rt || (s->gva >> 63)) return 0;
-    return s->f.depth ? s->layout != VK_IMAGE_LAYOUT_UNDEFINED : vk_rt_drawn_fresh(s);
+    return s->f.depth ? vk_surf_defined(s) : vk_rt_drawn_fresh(s);
 }
 /* a surface whose pixels can be had again once it goes. A texture: loaded from memory, unless it took pixels from
    render targets since. A render target: without defined contents, or with memory holding what it holds (written back
@@ -1612,7 +1646,7 @@ static int keeps_drawn(Surf* s) {
    its own pixels, which memory, written by neither target's draws, doesn't have */
 static int lossless(const Surf* s) {
     if (!s->is_rt) return !s->took_drawn;
-    if (s->layout == VK_IMAGE_LAYOUT_UNDEFINED) return 1;
+    if (!vk_surf_defined(s)) return 1;
     return (!s->f.depth && s->f.raw && s->mem_wgen == s->wgen && moves_scaled(s)) || rt_superseded(s);
 }
 /* s out of the table and freed, with its copies (gpu/vk/texture.c rt_crop): the device memory that releases */
@@ -1680,7 +1714,7 @@ u64 vk_rt_reclaim_superseded(u32 before, u64 want) {
         for (Surf *s = g_lru[lru].head, *n; s && freed < want; s = n) {
             n = s->lru_next;
             if ((i32)((u32)s->last_used - before) >= 0) break;
-            if (s->layout != VK_IMAGE_LAYOUT_UNDEFINED && rt_superseded(s) && !vk_gfx_image_holds(s))
+            if (vk_surf_defined(s) && rt_superseded(s) && !vk_gfx_image_holds(s))
                 freed += surf_evict(s);
         }
     return freed;
@@ -1786,6 +1820,185 @@ int vk_cache_image_create(const VkImageCreateInfo* ii, VkImage* img, VmaAllocati
     return 0;
 }
 
+int g_perf_blit2d_copy = 0;
+
+typedef struct {
+    u32 src_rect[4], dst_rect[4], src_clamp[4];
+} DepthBlitPC;
+_Static_assert(sizeof(DepthBlitPC) == 48, "depth_blit.frag push constants");
+
+static VkDescriptorSetLayout g_dblt_dsl;
+static VkPipelineLayout g_dblt_layout;
+static VkSampler g_dblt_sampler;
+static struct {
+    VkFormat fmt;
+    VkPipeline pipe;
+    int tried;
+} g_dblt_pipes[4]; /* D16, D32F, D24S8 and D32FS8 */
+
+static int depth_blit_init(void) {
+    if (g_dblt_sampler) return 1;
+    VkDescriptorSetLayoutBinding binding = {.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                             .descriptorCount = 1,
+                                             .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT};
+    VkDescriptorSetLayoutCreateInfo dsl = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                           .bindingCount = 1,
+                                           .pBindings = &binding};
+    VkPushConstantRange pc = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(DepthBlitPC)};
+    VkPipelineLayoutCreateInfo layout = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                         .setLayoutCount = 1,
+                                         .pSetLayouts = &g_dblt_dsl,
+                                         .pushConstantRangeCount = 1,
+                                         .pPushConstantRanges = &pc};
+    VkSamplerCreateInfo sampler = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                                   .magFilter = VK_FILTER_NEAREST,
+                                   .minFilter = VK_FILTER_NEAREST,
+                                   .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                   .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                   .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                   .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+    if (!VK_OK(vkCreateDescriptorSetLayout(g_vk.dev, &dsl, NULL, &g_dblt_dsl))) return 0;
+    if (!VK_OK(vkCreatePipelineLayout(g_vk.dev, &layout, NULL, &g_dblt_layout))) {
+        vkDestroyDescriptorSetLayout(g_vk.dev, g_dblt_dsl, NULL);
+        return 0;
+    }
+    if (!VK_OK(vkCreateSampler(g_vk.dev, &sampler, NULL, &g_dblt_sampler))) {
+        g_dblt_sampler = VK_NULL_HANDLE;
+        vkDestroyPipelineLayout(g_vk.dev, g_dblt_layout, NULL);
+        vkDestroyDescriptorSetLayout(g_vk.dev, g_dblt_dsl, NULL);
+        return 0;
+    }
+    return 1;
+}
+
+static VkPipeline depth_blit_pipeline(VkFormat format) {
+    u32 i = 0;
+    while (i < 4 && g_dblt_pipes[i].tried) {
+        if (g_dblt_pipes[i].fmt == format) return g_dblt_pipes[i].pipe;
+        i++;
+    }
+    if (i == 4) return VK_NULL_HANDLE;
+    g_dblt_pipes[i].fmt = format;
+    g_dblt_pipes[i].tried = 1;
+    if (!depth_blit_init()) return VK_NULL_HANDLE;
+    VkShaderModule vs, fs;
+    VkPipelineShaderStageCreateInfo st[2] = {{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                              .stage = VK_SHADER_STAGE_VERTEX_BIT,
+                                              .pName = "main"},
+                                             {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                              .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+                                              .pName = "main"}};
+    VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                                                 .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineViewportStateCreateInfo vp = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
+    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                 .polygonMode = VK_POLYGON_MODE_FILL,
+                                                 .cullMode = VK_CULL_MODE_NONE,
+                                                 .lineWidth = 1};
+    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                               .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineDepthStencilStateCreateInfo depth = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+                                                   .depthTestEnable = VK_TRUE,
+                                                   .depthWriteEnable = VK_TRUE,
+                                                   .depthCompareOp = VK_COMPARE_OP_ALWAYS,
+                                                   .stencilTestEnable = VK_FALSE};
+    VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo ds = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn};
+    VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+                                        .depthAttachmentFormat = format};
+    VkGraphicsPipelineCreateInfo gci = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                                        .pNext = &ri,
+                                        .stageCount = 2,
+                                        .pStages = st,
+                                        .pVertexInputState = &vi,
+                                        .pInputAssemblyState = &ia,
+                                        .pViewportState = &vp,
+                                        .pRasterizationState = &rs,
+                                        .pMultisampleState = &ms,
+                                        .pDepthStencilState = &depth,
+                                        .pColorBlendState = &cb,
+                                        .layout = g_dblt_layout,
+                                        .pDynamicState = &ds};
+    VkPipeline pipe = VK_NULL_HANDLE;
+    vs = vk_module_spv(post_vs_spv, (size_t)(post_vs_spv_size / 4));
+    fs = vk_module_spv(depth_blit_fs_spv, (size_t)(depth_blit_fs_spv_size / 4));
+    st[0].module = vs;
+    st[1].module = fs;
+    int ok = vs && fs && VK_OK(vkCreateGraphicsPipelines(g_vk.dev, vk_pipeline_cache(), 1, &gci, NULL, &pipe));
+    if (vs) vkDestroyShaderModule(g_vk.dev, vs, NULL);
+    if (fs) vkDestroyShaderModule(g_vk.dev, fs, NULL);
+    if (ok) g_dblt_pipes[i].pipe = pipe;
+    return g_dblt_pipes[i].pipe;
+}
+
+static VkDescriptorSet depth_blit_set(VkImageView view) {
+    VkDescriptorSet set = vk_desc_alloc(g_dblt_dsl);
+    VkDescriptorImageInfo di = {g_dblt_sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet wr = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                               .dstSet = set,
+                               .descriptorCount = 1,
+                               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                               .pImageInfo = &di};
+    if (!set) return VK_NULL_HANDLE;
+    vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
+    return set;
+}
+
+/* Devices without depth blits can still sample depth and write it through a fragment shader.
+   Only depth-only formats qualify because this shader cannot export source stencil. */
+static int depth_blit_draw(Surf* st, Surf* dt, VkRect2D src, VkRect2D dst, int full) {
+    if (!dt->att || !vk_blit2d_depth_extents_ok(src.extent.width, src.extent.height, dst.extent.width,
+                                                dst.extent.height))
+        return 0;
+    const VkComponentMapping identity = {0};
+    VkImageView view = vk_tex_view(st, VK_IMAGE_VIEW_TYPE_2D, 0, &identity, 0);
+    if (!view) return 0;
+    VkPipeline pipe = depth_blit_pipeline(dt->f.vk);
+    if (!pipe) return 0;
+    VkDescriptorSet set = depth_blit_set(view);
+    if (!set) return 0;
+
+    /* Only discard a pending clear once the pass is ready to replace every pixel. */
+    if (full) dt->pending_clear = 0;
+    VkCommandBuffer cb = vk_cmd();
+    vk_surf_use(cb, st, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    vk_surf_use(cb, dt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    perf_pass_why(PE_IMAGE);
+    vk_render_end();
+
+    VkRenderingAttachmentInfo da = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                    .imageView = dt->att,
+                                    .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                    .loadOp = full ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                          .renderArea = {{0, 0}, {dt->sw, dt->sh}},
+                          .layerCount = 1,
+                          .pDepthAttachment = &da};
+    const u32 x = (u32)src.offset.x, y = (u32)src.offset.y;
+    DepthBlitPC pc = {{x, y, src.extent.width, src.extent.height},
+                      {(u32)dst.offset.x, (u32)dst.offset.y, dst.extent.width, dst.extent.height},
+                      {x, y, x + src.extent.width - 1, y + src.extent.height - 1}};
+    VkViewport vp = {0, 0, (float)dt->sw, (float)dt->sh, 0, 1};
+    rec_CmdBeginRendering(cb, &ri);
+    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dblt_layout, 0, 1, &set, 0, NULL);
+    rec_CmdPushConstants(cb, g_dblt_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+    rec_CmdSetViewport(cb, 0, 1, &vp);
+    rec_CmdSetScissor(cb, 0, 1, &dst);
+    rec_CmdDraw(cb, 3, 1, 0, 0);
+    rec_CmdEndRendering(cb);
+    vk_render_forget_state();
+    return 1;
+}
+
 /* A 2D blit whose source is a depth target: the game copies the depth buffer's texels as a color surface of their
    size (Pokemon Legends Z-A blits its D24S8 depth as BGRA8 into another depth buffer, which its lighting tests
    against, and halves it for half-size passes). The texels are copied whole on the console, so here the depth and
@@ -1793,12 +2006,19 @@ int vk_cache_image_create(const VkImageCreateInfo* ii, VkImage* img, VmaAllocati
    Depth targets don't reach guest memory, so a copy through memory would leave it undefined: black lighting. 0 when
    the surfaces don't describe that (another texel size, or a source of another size than the target) */
 static int blit_depth(Surf* st, const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy,
-                      double sdx, double sdy) {
+                      double sdx, double sdy, int* scaled) {
     u32 fmt = st->fkey & 0xFFFF, tile = (d->linear ? 0x1000u : 0) | (d->bh << 4);
     Surf* dt;
     if (vk_rt_format(s->format).bpp != vk_zt_format(fmt).bpp || s->format != d->format || s->width != st->w ||
-        s->height < st->h || !blit_ok(st->f.vk, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT))
+        s->height < st->h)
         return 0;
+    const int has_blit = blit_ok(st->f.vk, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT);
+    const int has_xfer = g_perf_blit2d_copy &&
+                         blit_ok(st->f.vk, VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
+    /* Both targets must have the same Vulkan format. Check its features only on the fallback path. */
+    const int sampled = g_perf_blit2d_copy >= 2 && !has_blit && blit_ok(st->f.vk, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+    const int ds_att = sampled && blit_ok(st->f.vk, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    if (!has_blit && !has_xfer && !ds_att) return 0;
     vk_surf_touch(st); /* used now: making the destination may evict what wasn't */
     dt = vk_zt_array(d->addr, d->width, d->height, fmt, tile, 1, 0);
     if (!dt || dt == st || dt->f.vk != st->f.vk) return 0;
@@ -1813,24 +2033,51 @@ static int blit_depth(Surf* st, const Surf2D* s, const Surf2D* d, int dx, int dy
     if (X1 > (i32)dt->sw) X1 = (i32)dt->sw;
     if (Y1 > (i32)dt->sh) Y1 = (i32)dt->sh;
     if (x1 <= x0 || y1 <= y0 || X1 <= dx || Y1 <= dy || x0 < 0 || y0 < 0 || dx < 0 || dy < 0) return 0;
+    const int unscaled = vk_blit2d_rect_unscaled(x0, y0, x1, y1, dx, dy, X1, Y1);
+    *scaled = !unscaled;
+    const int use_copy = vk_blit2d_use_depth_copy(g_perf_blit2d_copy, unscaled, has_xfer);
+    const int full = dx == 0 && dy == 0 && X1 == (i32)dt->sw && Y1 == (i32)dt->sh;
+    const int single = !st->member && !dt->member && st->layers == 1 && dt->layers == 1;
+    const int use_shader = vk_blit2d_use_depth_shader(g_perf_blit2d_copy, unscaled, has_blit, sampled, ds_att,
+                                                     single, full, vk_surf_defined(dt),
+                                                     st->f.stencil || dt->f.stencil);
+    if (!use_copy && !has_blit && !use_shader) return 0;
     vk_rt_note_read(st);
-    VkCommandBuffer cb = vk_cmd();
-    vk_surf_use(cb, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
-                VK_ACCESS_2_TRANSFER_READ_BIT);
-    vk_surf_use(cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
-                VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    /* one aspect a region; nearest, as filtering packed depth and stencil bits as color would only mix them */
-    VkImageBlit b[2] = {{.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, st->base_layer, 1},
-                         .srcOffsets = {{x0, y0, 0}, {x1, y1, 1}},
-                         .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, dt->base_layer, 1},
-                         .dstOffsets = {{dx, dy, 0}, {X1, Y1, 1}}}};
-    b[1] = b[0];
-    b[1].srcSubresource.aspectMask = b[1].dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
-    rec_CmdBlitImage(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                     st->f.stencil ? 2 : 1, b, VK_FILTER_NEAREST);
+    if (!vk_surf_defined(st)) return 0;
+    if (use_shader) {
+        VkRect2D src = {{x0, y0}, {(u32)(x1 - x0), (u32)(y1 - y0)}};
+        VkRect2D dst = {{dx, dy}, {(u32)(X1 - dx), (u32)(Y1 - dy)}};
+        if (!depth_blit_draw(st, dt, src, dst, full)) return 0;
+    } else {
+        VkCommandBuffer cb = vk_cmd();
+        VkPipelineStageFlags2 stage = use_copy ? VK_PIPELINE_STAGE_2_COPY_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT;
+        vk_surf_use(cb, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage, VK_ACCESS_2_TRANSFER_READ_BIT);
+        vk_surf_use(cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        /* Keep depth and stencil in separate regions for both commands. */
+        if (use_copy) {
+            VkImageCopy c[2] = {{.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, st->base_layer, 1},
+                                 .srcOffset = {x0, y0, 0},
+                                 .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, dt->base_layer, 1},
+                                 .dstOffset = {dx, dy, 0},
+                                 .extent = {(u32)(x1 - x0), (u32)(y1 - y0), 1}}};
+            c[1] = c[0];
+            c[1].srcSubresource.aspectMask = c[1].dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+            rec_CmdCopyImage(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dt->img,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, st->f.stencil ? 2 : 1, c);
+        } else {
+            VkImageBlit b[2] = {{.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, st->base_layer, 1},
+                                 .srcOffsets = {{x0, y0, 0}, {x1, y1, 1}},
+                                 .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, dt->base_layer, 1},
+                                 .dstOffsets = {{dx, dy, 0}, {X1, Y1, 1}}}};
+            b[1] = b[0];
+            b[1].srcSubresource.aspectMask = b[1].dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+            rec_CmdBlitImage(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dt->img,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, st->f.stencil ? 2 : 1, b, VK_FILTER_NEAREST);
+        }
+    }
     xfb_order_surf_write(dt, XFB_ORDER_SRC_COPY);
     vk_surf_wrote(dt);
-    if (dx == 0 && dy == 0 && X1 == (i32)dt->sw && Y1 == (i32)dt->sh)
+    if (full)
         vk_rt_drawn_full(dt);
     else
         vk_rt_drawn(dt);
@@ -1850,15 +2097,20 @@ static int blit_copies_bytes(const Surf* st, const Surf* dt, u32 src_format) {
 int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
               double sdy) {
     Surf* st = vk_rt_find(s->addr);
-    if (st && st->f.depth && st->layout != VK_IMAGE_LAYOUT_UNDEFINED && dw > 0 && dh > 0)
-        return blit_depth(st, s, d, dx, dy, dw, dh, sx, sy, sdx, sdy);
-    if (!st || st->f.depth || st->layout == VK_IMAGE_LAYOUT_UNDEFINED || dw <= 0 || dh <= 0) return 0;
+    const int depth = st && st->f.depth;
+    int scaled = sdx != 1.0 || sdy != 1.0; /* requested scale until both image rectangles are known */
+    if (!st || !vk_surf_defined(st) || dw <= 0 || dh <= 0) goto fallback;
+    if (depth) {
+        if (blit_depth(st, s, d, dx, dy, dw, dh, sx, sy, sdx, sdy, &scaled)) return 1;
+        goto fallback;
+    }
+    const int blit_src = blit_ok(st->f.vk, VK_FORMAT_FEATURE_BLIT_SRC_BIT);
+    const int xfer_src = g_perf_blit2d_copy && blit_ok(st->f.vk, VK_FORMAT_FEATURE_TRANSFER_SRC_BIT);
+    if (!blit_src && !xfer_src) goto fallback;
     vk_surf_touch(st); /* used now: making the destination may evict what wasn't */
     u32 tile = (d->linear ? 0x1000u : 0) | (d->bh << 4);
     Surf* dt = vk_rt(d->addr, d->width, d->height, d->format, tile, 0, d->pitch);
-    if (!dt || dt == st || dt->f.depth || st->f.is_int != dt->f.is_int) return 0;
-    if (!blit_ok(st->f.vk, VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !blit_ok(dt->f.vk, VK_FORMAT_FEATURE_BLIT_DST_BIT))
-        return 0;
+    if (!dt || dt == st || dt->f.depth || st->f.is_int != dt->f.is_int) goto fallback;
     /* in the images' pixels: targets are scaled */
     float S = g_vk_scale;
     i32 x0 = (i32)(sx * S), y0 = (i32)(sy * S), x1 = (i32)((sx + sdx * dw) * S + 0.5),
@@ -1871,23 +2123,28 @@ int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, 
     if (X1 > (i32)dt->sw) X1 = (i32)dt->sw;
     if (Y1 > (i32)dt->sh) Y1 = (i32)dt->sh;
     /* a region starting outside either image (the source's corner can be negative): the front end copies it */
-    if (x1 <= x0 || y1 <= y0 || X1 <= dx || Y1 <= dy || x0 < 0 || y0 < 0 || dx < 0 || dy < 0) return 0;
-    int scaled = x1 - x0 != X1 - dx || y1 - y0 != Y1 - dy;
+    if (x1 <= x0 || y1 <= y0 || X1 <= dx || Y1 <= dy || x0 < 0 || y0 < 0 || dx < 0 || dy < 0) goto fallback;
+    scaled = !vk_blit2d_rect_unscaled(x0, y0, x1, y1, dx, dy, X1, Y1);
     /* the 2D engine reads the source in its own format, which can differ from the target's in encoding only (an sRGB
        target read as UNORM): vkCmdBlitImage would convert from the image's format. An unscaled copy between equal 2D
        formats copies the bytes, as the hardware does */
     int other_format = st->f.vk != vk_rt_format(s->format).vk;
     int bytes = other_format && !scaled && blit_copies_bytes(st, dt, s->format);
+    const int same_or_raw = (!other_format && st->f.vk == dt->f.vk) || bytes;
+    const int has_xfer = xfer_src && blit_ok(dt->f.vk, VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
+    const int use_copy = vk_blit2d_use_color_copy(g_perf_blit2d_copy, !scaled, same_or_raw, has_xfer);
+    const int has_blit = blit_src && blit_ok(dt->f.vk, VK_FORMAT_FEATURE_BLIT_DST_BIT);
+    if (!use_copy && !has_blit) goto fallback;
     if (other_format && !bytes)
         LOG_LIMIT(4, "vulkan: a 2D blit reads the target at %llx (format %x) as format %x: converted from the target's\n",
                   (unsigned long long)st->gva, st->fkey & 0xFFFF, s->format);
     vk_rt_note_read(st);
-    if (st->layout == VK_IMAGE_LAYOUT_UNDEFINED) return 0;
+    if (!vk_surf_defined(st)) goto fallback;
     VkCommandBuffer cb = vk_cmd();
-    VkPipelineStageFlags2 stage = bytes ? VK_PIPELINE_STAGE_2_COPY_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT;
+    VkPipelineStageFlags2 stage = use_copy || bytes ? VK_PIPELINE_STAGE_2_COPY_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT;
     vk_surf_use(cb, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage, VK_ACCESS_2_TRANSFER_READ_BIT);
     vk_surf_use(cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    if (bytes) {
+    if (use_copy || bytes) {
         VkImageCopy c = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, st->base_layer, 1},
                          .srcOffset = {x0, y0, 0},
                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, dt->base_layer, 1},
@@ -1913,6 +2170,14 @@ int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, 
         vk_rt_drawn(dt);
     vk_surf_touch(dt);
     return 1;
+
+fallback:
+    if (g_perf_blit2d_copy >= 1)
+        LOG_LIMIT(8, "vulkan: blit2d fallback: src=%llx fmt=%x %ux%u dst=%llx fmt=%x %ux%u "
+                     "rect=%dx%d st=%d depth=%d scaled=%d\n",
+                  (unsigned long long)s->addr, s->format, s->width, s->height, (unsigned long long)d->addr,
+                  d->format, d->width, d->height, dw, dh, st != NULL, depth, scaled);
+    return 0;
 }
 
 /* a save state's load: every texture and render target goes, as guest memory under them is the state's now */
@@ -1925,7 +2190,7 @@ void vk_surf_forget_all(void) {
 /* a save state's save: every render target whose pixels memory doesn't hold yet writes them back, so the state's guest
    memory has them (one a format the CPU can't take, a depth target or a scaled one, can't: it has none to write) */
 static int flush_wanted(const Surf* s) {
-    return s->is_rt && !(s->gva >> 63) && s->layout != VK_IMAGE_LAYOUT_UNDEFINED && s->mem_wgen != s->wgen &&
+    return s->is_rt && !(s->gva >> 63) && vk_surf_defined(s) && s->mem_wgen != s->wgen &&
            flush_bytes(s);
 }
 u32 vk_rt_flush_all(void) {
@@ -1965,7 +2230,7 @@ static int zt_stencil(VkFormat f) {
 #define ZT_PART_BYTES (64ull << 20)
 static u64 zt_part_limit(void) { return g_vk.alloc_cap < ZT_PART_BYTES ? g_vk.alloc_cap : ZT_PART_BYTES; }
 static int zt_saved(const Surf* s) {
-    return s->is_rt && s->f.depth && !(s->gva >> 63) && s->layout != VK_IMAGE_LAYOUT_UNDEFINED && !s->volume &&
+    return s->is_rt && s->f.depth && !(s->gva >> 63) && vk_surf_defined(s) && !s->volume &&
            s->type != VK_IMAGE_VIEW_TYPE_3D;
 }
 static void zt_drop(void) {

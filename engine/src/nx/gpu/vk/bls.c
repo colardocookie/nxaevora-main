@@ -620,9 +620,9 @@ static VkSampler g_bls_diff_sampler;
 static VkDescriptorSetLayout g_bls_diff_dsl;
 static VkPipelineLayout g_bls_diff_pl;
 static VkPipeline g_bls_diff_pipe;
-static VkBuffer g_bls_diff_buf[VK_FRAMES];
-static VmaAllocation g_bls_diff_buf_mem[VK_FRAMES];
-static BlsDiffCounters* g_bls_diff_counters[VK_FRAMES];
+static VkBuffer g_bls_diff_buf[VK_FRAMES_MAX];
+static VmaAllocation g_bls_diff_buf_mem[VK_FRAMES_MAX];
+static BlsDiffCounters* g_bls_diff_counters[VK_FRAMES_MAX];
 static VkImage g_bls_diff_img;
 static VmaAllocation g_bls_diff_img_mem;
 static VkImageView g_bls_diff_img_view;
@@ -630,15 +630,15 @@ static u64 g_bls_diff_img_bytes;
 static VkImageLayout g_bls_diff_img_layout;
 static u32 g_bls_diff_w, g_bls_diff_h;
 static VkFormat g_bls_diff_fmt;
-static u64 g_bls_diff_slot_frame[VK_FRAMES];
-static u32 g_bls_diff_draws[VK_FRAMES];
-static u64 g_bls_diff_index[VK_FRAMES];
-static int g_bls_diff_frame_mode[VK_FRAMES];
+static u64 g_bls_diff_slot_frame[VK_FRAMES_MAX];
+static u32 g_bls_diff_draws[VK_FRAMES_MAX];
+static u64 g_bls_diff_index[VK_FRAMES_MAX];
+static int g_bls_diff_frame_mode[VK_FRAMES_MAX];
 static u64 g_bls_diff_frames;
 static u32 g_bls_diff_lines;
 static u32 g_bls_diff_fault_lines;
-static BlsDiffDrawState g_bls_diff_states[VK_FRAMES][BLS_DIFF_MAX_DRAW_STATES];
-static u32 g_bls_diff_state_total[VK_FRAMES];
+static BlsDiffDrawState g_bls_diff_states[VK_FRAMES_MAX][BLS_DIFF_MAX_DRAW_STATES];
+static u32 g_bls_diff_state_total[VK_FRAMES_MAX];
 
 /* Turns the diagnostic off for the run with one line: the lit draw then runs as without it. */
 int vk_bls_diff_off(const char* stage, const char* reason) {
@@ -706,7 +706,7 @@ static int bls_diff_objects(void) {
     vkDestroyShaderModule(g_vk.dev, mod, NULL);
     if (!VK_OK(made) || !g_bls_diff_pipe)
         return vk_bls_diff_off("pipeline", "the compare pipeline could not be made");
-    for (u32 i = 0; i < VK_FRAMES; ++i) {
+    for (u32 i = 0; i < g_vk_frames; ++i) {
         VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                   .size = sizeof(BlsDiffCounters),
                                   .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,

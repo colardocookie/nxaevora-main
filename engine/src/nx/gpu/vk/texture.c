@@ -653,7 +653,7 @@ static Surf* rt_crop(Surf* rt, u32 w, u32 h, const VkFmt* as, int guest) {
 }
 
 Surf* vk_rt_snapshot(Surf* rt) {
-    if (!rt || rt->layout == VK_IMAGE_LAYOUT_UNDEFINED) return rt;
+    if (!rt || !vk_surf_defined(rt)) return rt;
     return rt_crop(rt, rt->w, rt->h, NULL, 0);
 }
 
@@ -888,13 +888,13 @@ static Surf* tex_from_tic(const u32* tic, int raw, int storage) {
     Surf* rt = type == 6 ? NULL : vk_rt_find(gva);
     /* a texture of several levels isn't the target (its other levels are other targets' memory, a mip chain drawn level
        by level): loaded from memory */
-    if (rt && rt->layout != VK_IMAGE_LAYOUT_UNDEFINED && f.bw == 1 && (!f.conv || f.depth) && type != 2 && rt->w >= w &&
+    if (rt && vk_surf_defined(rt) && f.bw == 1 && (!f.conv || f.depth) && type != 2 && rt->w >= w &&
         rt->h >= h && (d == 1 || type == 1 || type == 7) && levels == 1) {
         /* a header of another texel size covers other memory than the target's pixels (depth is read through its
            own aspect, whatever the host format's size) */
         if (f.bpp == rt->f.bpp || f.depth || rt->f.depth) {
             vk_rt_note_read(rt);
-            if (rt->layout == VK_IMAGE_LAYOUT_UNDEFINED) goto texture_from_memory;
+            if (!vk_surf_defined(rt)) goto texture_from_memory;
             /* Crops are sampling snapshots, without storage usage or a guest
                layout for publishing writes. Resolve writable mismatches into
                a surface with the descriptor's own guest layout instead. */

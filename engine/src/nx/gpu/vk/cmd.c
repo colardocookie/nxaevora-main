@@ -47,7 +47,7 @@ typedef struct {
     VkCommandBuffer* cbs; /* one per submission in this use of the frame */
     u32 ncb, icb;         /* icb: the one recording, or the next to begin */
     u64 last;             /* the timeline value of the frame's last submission, 0 when it has none */
-    u64 hold;             /* the next frame's submission that reads buffers in this one's rings (vk_frame_hold), or 0 */
+    u64 hold;             /* latest submission reading this slot's rings from a later frame, or 0 */
     int recording, fresh; /* fresh: just ended up current, not yet reset for its new use */
     Ring stage;           /* uploads and draw data, written by the CPU and read by the GPU */
     Ring output;          /* GPU-written storage and draw state, near the GPU when its budget allows */
@@ -70,7 +70,9 @@ typedef struct {
     } spare[SPARE_LAYOUTS];
 } Frame;
 
-static Frame g_fr[VK_FRAMES];
+u32 g_vk_frames = VK_FRAMES_DEFAULT;
+int g_vk_recycle_prewait = 0;
+static Frame g_fr[VK_FRAMES_MAX];
 static u64 g_dead_bytes; /* every frame's dead_bytes */
 static u32 g_cur;
 static u32 g_cb_begun = 1; /* command buffers begun, so a command buffer's state is told from an earlier one's */
@@ -182,7 +184,7 @@ void vk_cmd_init(void) {
                                      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
     VkSemaphoreCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &tci};
     VK_OK(vkCreateSemaphore(g_vk.dev, &sci, NULL, &g_gsem));
-    for (int i = 0; i < VK_FRAMES; i++) {
+    for (u32 i = 0; i < g_vk_frames; i++) {
         VK_OK(vkCreateCommandPool(g_vk.dev, &pci, NULL, &g_fr[i].pool));
         g_fr[i].fresh = 1;
     }
@@ -376,8 +378,8 @@ static void frame_recycle(Frame* f) {
         f->istage = 0;
     }
     ring_reset(&f->back, NULL);
-    if (g_perf_times && g_frame_id >= VK_FRAMES) { /* the frame this slot held, two before the one it now records */
-        const u64 old = g_frame_id - VK_FRAMES;
+    if (g_perf_times && g_frame_id >= g_vk_frames) { /* the frame this slot last held */
+        const u64 old = g_frame_id - g_vk_frames;
         g_freed[old % 8].frame = old;
         g_freed[old % 8].submit = vk_submit_number();
     }
@@ -637,7 +639,7 @@ void vk_frame_next(void) {
         perf_submit_why(SW_FRAME);
         vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
     }
-    g_cur = (g_cur + 1) % VK_FRAMES;
+    g_cur = vk_frame_next_slot(g_cur, g_vk_frames);
     g_fr[g_cur].fresh = 1;
     g_frame_id++;
 }
@@ -651,7 +653,7 @@ void vk_frame_next(void) {
    waited for that frame's fence before submitting the next (34.7 fps, 40.3 with these). Earlier submissions also land
    their storage results sooner, so the pending results a draw's buffers are looked up in stay fewer. 2 ms and 0.5 ms
    were both slower. The limit on submissions leaves room for these in a slow frame: one that reaches it records
-   the rest in the other slot, and its present then waits for this one's work */
+   the rest in the next slot */
 void vk_frame_check(void) {
     const Frame* f = &g_fr[g_cur];
     if (f->icb >= 128 || f->ipool >= 32 || vk_rec_frame_sets(g_cur) >= 32 * 1024)
@@ -681,14 +683,23 @@ int vk_submit_completed(u64* done) {
     *done = 0;
     return g_gsem && vkGetSemaphoreCounterValue(g_vk.dev, g_gsem, done) == VK_SUCCESS;
 }
+u64 vk_frame_recycle_done(void) {
+    const Frame* f = &g_fr[g_cur];
+    return vk_frame_done_value(f->fresh, f->last, f->hold);
+}
+void vk_wait_submit_recycle(u64 value) { timeline_wait(value, PT_TL_RECYCLE); }
 void vk_wait_submit(u64 value) { timeline_wait(value, PT_TL_SUBMIT); }
 void vk_land_through(u64 value) { land_through(value < g_gval ? value : g_gval, 0); }
 /* the release thread's landing, the only one that may let go of vk_lock for a waiting thread */
 void vk_land_through_release(u64 value) { land_through(value < g_gval ? value : g_gval, 1); }
 u64 vk_frame_id(void) { return g_frame_id; }
 void vk_frame_hold(u64 frame_id) {
-    if (frame_id + 1 != g_frame_id) return; /* this frame's own rings, or an older frame's, landed when reused */
-    g_fr[(g_cur + VK_FRAMES - 1) % VK_FRAMES].hold = vk_submit_number();
+    if (frame_id >= g_frame_id) return;
+    const u64 age = g_frame_id - frame_id;
+    if (age >= g_vk_frames) return;
+    Frame* f = &g_fr[vk_frame_slot_age(g_cur, (u32)age, g_vk_frames)];
+    const u64 sub = vk_submit_number();
+    if (sub > f->hold) f->hold = sub;
 }
 u32 vk_frame_slot(void) { return g_cur; }
 int vk_frame_freed(u64 frame, u64* submit) {

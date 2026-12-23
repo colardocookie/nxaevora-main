@@ -45,6 +45,7 @@ static struct {
 } g_vk;
 static u32 r[4096], topo = 3;
 static int gs, tes, restart, indexed;
+static int g_perf_depth_feedback, zt_ro;
 static int recorded, transforms, faces, commands, clamps, discarded;
 static float vk_scf(float v) { transforms++; return v; }
 #define fatal(...) abort()
@@ -104,7 +105,14 @@ int main(void) {
     k->polygon = VK_POLYGON_MODE_LINE;
     zt = &target;
     zt->f.stencil = 1;
+    r[0x4E7] = 0xff;
     assert(draw(0) && g_dyn.bias_on && g_dyn.st);
+    assert(g_dyn.sfront[6] == 0xff && g_dyn.sback[6] == 0xff);
+    g_perf_depth_feedback = zt_ro = 1;
+    assert(draw(0) && !g_dyn.sfront[6] && !g_dyn.sback[6]);
+    zt_ro = 0;
+    assert(draw(0) && g_dyn.sfront[6] == 0xff && g_dyn.sback[6] == 0xff);
+    g_perf_depth_feedback = 0;
     zt = NULL;
     assert(draw(0) && !g_dyn.st);
     r[0x300] = 0;

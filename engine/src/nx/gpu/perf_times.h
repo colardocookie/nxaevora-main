@@ -861,6 +861,10 @@ extern int g_perf_rt_sample_hash;
 extern int g_perf_release_mask;
 /* A method barrier can be redundant when the command buffer has not changed or a resource tracks the hazard. */
 extern int g_perf_barrier_coalesce;
+extern int g_perf_blit2d_copy;
+extern int g_perf_depth_feedback;
+extern int g_perf_present_fast;
+extern int g_perf_defer_clear;
 /* Deferred compute results share the next submission unless SNX_ARCEUS_PERF_COMPUTE_SUBMIT=1. */
 extern int g_perf_compute_submit;
 

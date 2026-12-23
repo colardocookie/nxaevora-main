@@ -9,10 +9,10 @@
 #include "common/cpu/aarch64/cpu.h"
 #include "common/utilities/endian.h"
 #include "nx/runtime/platform/tracy.h"
+#include "nx/gpu/vk/frame_ring.h"
 #include <stdint.h>
 
 #define VK_NULL_HANDLE 0
-#define VK_FRAMES 2
 #define SNX_VKB_END 64
 typedef struct VkCommandBuffer_T* VkCommandBuffer;
 typedef struct VkBuffer_T* VkBuffer;
@@ -245,6 +245,8 @@ int vk_ok_(VkResult r, const char* what, const char* file, int line);
 #define VK_OK(call) vk_ok_((call), #call, __FILE__, __LINE__)
 void vk_wait_foreground(void);
 VkCommandBuffer vk_cmd(void);
+extern u8 g_full_barrier_clean;
+static inline void vk_barrier_mark_dirty(void) { g_full_barrier_clean = 0; }
 u32 vk_frame_slot(void);
 VkDescriptorSet vk_desc_alloc(VkDescriptorSetLayout layout);
 VkDescriptorPool vk_desc_pool_new(void);

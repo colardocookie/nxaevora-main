@@ -15,6 +15,11 @@
 #include "nx/gpu/nvn/diag/draw_record.h"
 #include "nx/gpu/nvn/nvn_cmdlist.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/blit2d_copy.h"
+#include "nx/gpu/vk/defer_clear.h"
+#include "nx/gpu/vk/depth_feedback.h"
+#include "nx/gpu/vk/present_fast.h"
+#include "nx/gpu/vk/frame_ring.h"
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/vk/uma_own.h"
@@ -950,6 +955,21 @@ int snx_main(int argc, char** argv) {
             LOG("perf-probes: on, a perf-p29 line with the hash callers, the replay's draws, the releases by kind and "
                 "the page index's lookups, a perf-mem line, a perf-waits line and a perf-vklock line\n");
         }
+        int defer_clear_bad;
+        g_perf_defer_clear = vk_defer_clear_parse(getenv("SNX_ARCEUS_PERF_DEFER_CLEAR"), &defer_clear_bad);
+        if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1, 2 or 3, keeping off\n");
+        int depth_fb_bad;
+        g_perf_depth_feedback = vk_depth_fb_parse(getenv("SNX_ARCEUS_PERF_DEPTH_FEEDBACK"), &depth_fb_bad);
+        if (depth_fb_bad) WARN("SNX_ARCEUS_PERF_DEPTH_FEEDBACK expects 0 through 2, keeping off\n");
+        int present_bad;
+        g_perf_present_fast = vk_present_fast_parse(getenv("SNX_ARCEUS_PERF_PRESENT_FAST"), &present_bad);
+        if (present_bad) WARN("SNX_ARCEUS_PERF_PRESENT_FAST expects 0 through 2, keeping off\n");
+        int frames_bad = 0;
+        g_vk_frames = vk_frames_parse(getenv("SNX_ARCEUS_PERF_FRAMES"), &g_vk_recycle_prewait, &frames_bad);
+        if (frames_bad) WARN("SNX_ARCEUS_PERF_FRAMES expects 0, 2 or 3, keeping 2\n");
+        int blit2d_bad;
+        g_perf_blit2d_copy = vk_blit2d_copy_parse(getenv("SNX_ARCEUS_PERF_BLIT2D_COPY"), &blit2d_bad);
+        if (blit2d_bad) WARN("SNX_ARCEUS_PERF_BLIT2D_COPY expects 0 through 2, keeping off\n");
         const char* draw_fast = getenv("SNX_ARCEUS_PERF_DRAW_FAST");
         g_perf_draw_fast = !draw_fast ? 7 :
                            *draw_fast >= '0' && *draw_fast <= '7' && !draw_fast[1] ? *draw_fast - '0' : 0;
@@ -993,7 +1013,7 @@ int snx_main(int argc, char** argv) {
         if (sample_peek_bad) WARN("SNX_ARCEUS_PERF_SAMPLE_PEEK expects 0 or 1, keeping off\n");
         int barrier_bad;
         g_perf_barrier_coalesce = vk_barrier_coalesce_parse(getenv("SNX_ARCEUS_PERF_BARRIER_COALESCE"), &barrier_bad);
-        if (barrier_bad) WARN("SNX_ARCEUS_PERF_BARRIER_COALESCE expects 0 through 7, keeping all barriers\n");
+        if (barrier_bad) WARN("SNX_ARCEUS_PERF_BARRIER_COALESCE expects 0 through 15, keeping all barriers\n");
         const char* compute_submit = getenv("SNX_ARCEUS_PERF_COMPUTE_SUBMIT");
         g_perf_compute_submit = compute_submit && !strcmp(compute_submit, "1");
         int const_fast_bad;

@@ -37,6 +37,7 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/sample_peek.h"
 #include "nx/gpu/vk/dyn_ubo.h"
+#include "nx/gpu/vk/frame_ring.h"
 #include "nx/gpu/vk/aa_label.h"
 #include "nx/runtime/platform/tracy.h"
 #include "volk.h"
@@ -44,7 +45,6 @@
 #include "nx/gpu/shader/shader.h"
 #include <string.h>
 
-#define VK_FRAMES 2  /* frames in flight */
 #define VK_SC_MAX 16 /* swapchain images */
 
 typedef struct {
@@ -229,7 +229,7 @@ void vk_defer_call(void (*fn)(void*), void* arg); /* fn(arg) then */
    VK_NULL_HANDLE) and freed */
 void vk_defer_pipeline_destroy(void* arg);
 /* the submission being recorded (a number that grows at every submit: what a submit may have changed, results landed,
-   is checked against it), and the frame (grows at vk_frame_next: frame f's work is done once f + VK_FRAMES started) */
+   is checked against it), and the frame (grows at vk_frame_next: frame f's work is done once f + g_vk_frames started) */
 u64 vk_submit_number(void);
 u64 vk_submit_done(void); /* the newest submission the GPU has finished, read without a wait */
 /* iOS takes the GPU from an app in the background: a submit then loses the device ("Insufficient Permission (to submit
@@ -241,8 +241,10 @@ u64 vk_frame_id(void);
 /* SNX_ARCEUS_PERF_TIMES (PERF-25): 1 when frame's staging rings were reused, at the submission in *submit */
 int vk_frame_freed(u64 frame, u64* submit);
 /* the submission being recorded reads buffers in frame frame_id's rings: that frame's slot isn't reused until it is
-   done. Only the frame before the current one can be held: older slots were reused already */
+   done. Any prior frame still in the ring can be held */
 void vk_frame_hold(u64 frame_id);
+u64 vk_frame_recycle_done(void);         /* snapshot the fresh slot under vk_lock */
+void vk_wait_submit_recycle(u64 value); /* wait for that snapshot after dropping vk_lock */
 u64 vk_last_submit(void);        /* the last submission's number, which its completion signals */
 void vk_submit_progress(u64* submitted, u64* done); /* the last submission and the last done (any thread) */
 int vk_submit_completed(u64* done); /* the last done, 0 when the timeline could not be read */
@@ -539,6 +541,7 @@ typedef struct Surf {
     struct Surf* crop;
     u32 crop_gen;
     u8 guest_copy; /* a copy at guest size (vk_rt_guest), refreshed by a blit, in padding: Surf stays its size */
+    u8 can_feedback; /* image created with VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT */
     struct Surf* next;
     /* the recency list it is in (surface.c): textures, render targets (parked ones too), or none (copies, the CPU
        frame), with the device memory its image takes. A list runs from the least recently used to the most */
@@ -549,7 +552,14 @@ typedef struct Surf {
     /* depth targets: undefined but for draws and clears predicated on the GPU, which may not have run, so they count
        as no draw (render.c zt_written) */
     int pred_undefined;
+    u8 pending_clear; /* bitmask: VK_PC_COLOR (1), VK_PC_DEPTH (2), VK_PC_STENCIL (4) */
+    VkClearValue pending_clear_val;
+    VkRect2D pending_clear_rect;
 } Surf;
+/* A first clear can define the pixels before the image's first layout transition. */
+static inline int vk_surf_defined(const Surf* s) {
+    return s->layout != VK_IMAGE_LAYOUT_UNDEFINED || s->pending_clear;
+}
 enum { VK_LRU_NONE, VK_LRU_TEX, VK_LRU_RT };
 /* render_resolution= in the .ini: render targets are made this much bigger (read once, at startup) */
 extern float g_vk_scale;
@@ -939,6 +949,10 @@ void vk_release_incr(u32 id);
    segments [first, end), once the GPU has done the submit being recorded */
 void vk_release_samples(u64 gva, u32 len, u32 counter, u64 first, u64 end, u64 ticks);
 void vk_release_queued(u64* n, u64* gate, u64* cgate); /* the queue's length and its oldest's gates (any thread) */
+void vk_depth_fb_line(u32 frames);
+void vk_defer_clear_line(u32 frames);
+void vk_defer_clear_flush(void);
+void vk_render_flush_subrect(VkCommandBuffer cb, Surf* s, u8 kind, VkClearValue value, VkRect2D rect);
 void vk_release_mask_line(u32 frames);
 void vk_release_submit(void); /* the GPFIFO submission ended or waits: a release gated on the recording submits */
 void vk_release_unhold_submitted(u64 submitted); /* let GPU-gated releases up to submitted drain asynchronously */
@@ -1111,7 +1125,7 @@ typedef struct {
     struct {
         u32 en, sc, dc, cop, sa, da, aop, mask;
     } blend[8];
-    u32 feedback; /* VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT, without the dynamic state for it */
+    u32 feedback; /* static feedback flags, bit 0 for color and bit 1 for depth/stencil */
     u32 provoking_last; /* the last vertex provokes (has_provoking_last) */
     u32 logic_op;       /* 0, or the VkLogicOp the color targets take in place of blending, plus 1 */
     u32 alpha_to_coverage; /* the 3D engine's ANTI_ALIAS_ALPHA_CONTROL bit 0: the fragment's alpha thins its coverage */
@@ -1211,6 +1225,10 @@ VkImage vk_postfx_apply(VkCommandBuffer cb, Surf* src, int mode, int for_samplin
    uv (corners u0, v0, u1, v1: swapped for a flip) of the image `from` (in SHADER_READ_ONLY_OPTIMAL) over the pixel
    rectangle dst (x, y, width, height) */
 enum { VK_SCALE_BILINEAR = 0, VK_SCALE_BICUBIC = 1 };
+int vk_postfx_present_ready(VkFormat sc_format);
+VkDescriptorSet vk_postfx_present_set(VkImageView from);
+void vk_postfx_present_record(VkCommandBuffer cb, VkDescriptorSet set, u32 sw, u32 sh, const float uv[4],
+                              const int dst[4], int direct);
 int vk_postfx_scale_ready(VkFormat sc_format, int mode);
 void vk_postfx_scale(VkCommandBuffer cb, VkImage sc, VkImageView sc_view, VkImageView from, u32 sw, u32 sh, int srgb,
                      const float uv[4], const int dst[4], int mode, float sharpness);
@@ -1218,6 +1236,12 @@ void vk_ui_swapchain_gone(void); /* its images' views go before the swapchain do
 VkImageView vk_ui_swapchain_view(VkImage sc); /* the view of a swapchain image that ui.c made (gpu/vk/imgui.c draws on it) */
 /* gpu/vk/imgui.c: Dear ImGui's windows over the image, under vk_lock; its backend ends with the swapchain. frame is the
    presented frame the label reports (g_vk_present + 1 for the game's, g_vk_present for vkr_refresh) */
+void vk_ui_barrier_direct(VkCommandBuffer cb, VkImage img, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+                          VkImageLayout from, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access,
+                          VkImageLayout to);
+int vk_imgui_prepare(VkCommandBuffer cb, u32 game_w, u32 game_h, u32 frame_no, int* menu_active);
+void vk_imgui_record_inpass(VkCommandBuffer cb);
+void vk_imgui_finish_legacy(VkCommandBuffer cb, VkImage sc, int menu_active);
 void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h, u32 frame);
 void vk_imgui_swapchain_gone(void);
 void vk_render_clear(GpuChannel* ch, u32 v);

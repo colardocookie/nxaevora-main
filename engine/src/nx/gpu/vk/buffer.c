@@ -1418,7 +1418,7 @@ void vk_buf_xfb_land_old(void) {
     }
     if (!g_held_count) return;
     const u64 frame_id = vk_frame_id();
-    while (g_held && g_held->frame_id + VK_FRAMES <= frame_id)
+    while (g_held && g_held->frame_id + g_vk_frames <= frame_id)
         held_land_one(g_held, 0, -1, 1);
 }
 /* Marks the result in g_prep with gva, size and buf as held; none when the capture reuses an older result. */
