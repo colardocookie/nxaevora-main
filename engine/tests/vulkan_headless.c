@@ -5,7 +5,9 @@
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
 #include "nx/gpu/renderer.h"
+#include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/maxwell/kepler_compute_regs.h"
 #include "nx/gpu/maxwell/engines_int.h"
 #include "nx/gpu/maxwell/maxwell_3d_regs.h"
@@ -961,6 +963,65 @@ static int check_nvdec_vic(void) {
 #define DMA_GA 0x200000000ull
 #define DMA_GB 0x300000000ull
 #define DMA_SPAN 0x100000u
+/* A pending draw output feeds both a fully covered slice and a wider read with
+   untouched RAM on each side. Neither read should make the producer land. */
+static int check_guest_read_gpu(void) {
+    const u64 addr = DMA_GA + 0x2000;
+    VkBuffer upload, output, staged, back;
+    u64 uoff, ooff, soff, stamp;
+    vk_lock();
+    g_perf_guest_read_gpu = 3;
+    memset(GP(DMA_A + 0x2000), 0x33, 256);
+    u8* input = vk_stage(128, vk_stage_align(), &upload, &uoff);
+    CHECK(input);
+    memset(input, 0xa5, 128);
+    CHECK(vk_buf_copy_writable(addr + 64, 128, &output, &ooff));
+    VkBufferCopy write = {uoff, ooff, 128};
+    rec_CmdCopyBuffer(vk_cmd(), upload, output, 1, &write);
+    vk_all_barrier(vk_cmd());
+    vk_buf_writable_commit();
+    gpu_mem_written(addr + 64, 128);
+    u8* p = vk_stage(320, vk_stage_align(), &staged, &soff);
+    u8* result = vk_readback_buffer(320, &back);
+    CHECK(p && result);
+    const u64 finishes = g_vk_finishes;
+    CHECK(vk_buf_pending_hash(addr, 256, &stamp));
+    CHECK(vk_sample_hash(addr, 256) == stamp);
+    GP(DMA_A + 0x2000)[255] ^= 1;
+    CHECK(vk_sample_hash(addr, 256) != stamp);
+    GP(DMA_A + 0x2000)[255] ^= 1;
+    CHECK(vk_sample_hash(addr, 256) == stamp);
+    CHECK(vk_buf_pending_hash(addr + 80, 64, &stamp));
+    CHECK(vk_sample_hash(addr + 80, 64) == stamp);
+    vk_guest_read(addr + 80, 64, p, staged, soff);
+    vk_guest_read(addr, 256, p + 64, staged, soff + 64);
+    CHECK(g_vk_finishes == finishes && vk_buf_pending(addr + 64, 128));
+    VkBufferCopy read = {soff, 0, 320};
+    rec_CmdCopyBuffer(vk_cmd(), staged, back, 1, &read);
+    vk_finish();
+    vk_readback_ready();
+    for (unsigned i = 0; i < 320; ++i)
+        CHECK(result[i] == (i < 64 || (i >= 128 && i < 256) ? 0xa5 : 0x33));
+    /* A contiguous hit skips the page walk. A hash covering more than the
+       inline map still needs those pages when it records the covered spans. */
+    const u32 bytes = 17 * 4096;
+    input = vk_stage(bytes, vk_stage_align(), &upload, &uoff);
+    CHECK(input);
+    memset(input, 0x91, bytes);
+    CHECK(vk_buf_copy_writable(addr, bytes, &output, &ooff));
+    write = (VkBufferCopy){uoff, ooff, bytes};
+    rec_CmdCopyBuffer(vk_cmd(), upload, output, 1, &write);
+    vk_all_barrier(vk_cmd());
+    vk_buf_writable_commit();
+    gpu_mem_written(addr, bytes);
+    CHECK(vk_buf_pending_hash(addr, bytes, &stamp));
+    CHECK(vk_sample_hash(addr, bytes) == stamp);
+    vk_finish();
+    g_perf_guest_read_gpu = 0;
+    vk_unlock();
+    return 0;
+}
+
 static int dma_case(GpuDmaOp o) {
     GpuDmaOp g = o, c = o;
     for (int k = 0; k < 2; k++) { /* the same bytes in both */
@@ -1064,6 +1125,14 @@ static int blit_case(GpuDmaSide src, GpuDmaSide dst, u32 bpp, u32 x0, u32 y0, u3
     g.src.addr += DMA_GA, g.dst.addr += DMA_GA;
     c.src.addr += DMA_GB, c.dst.addr += DMA_GB;
     CHECK(g_renderer->blit_mem(&g));
+    if (g_perf_blit_async) {
+        /* A read of the first byte should land the pending destination before the comparison. */
+        vk_lock();
+        int pending = vk_buf_pending(g.dst.addr, 1);
+        vk_unlock();
+        CHECK(pending);
+        gmem_need(g.dst.addr, 1);
+    }
     blit_mem_ref(&c);
     CHECK(!memcmp(GP(DMA_A), GP(DMA_B), DMA_SPAN));
     return 0;
@@ -1226,6 +1295,81 @@ static int check_rt_overlap(void) {
 #include "vulkan_mesh_inputs.inc"
 #include "vulkan_targetless_stores.inc"
 
+/* Compare the contiguous sampler with the original slice walk. On fallback, also check the
+   eligibility decision directly so an always-disabled fast path cannot pass by equality. */
+static int check_sample_path(u64 addr, u64 len, int fast) {
+    u8 tmp[VK_SAMPLE_TMP_SIZE];
+    u32 n = ~0u;
+    CHECK(vk_guest_peek_sample(addr, len, tmp, &n) == fast);
+    g_perf_sample_peek = 0;
+    u64 reference = vk_sample_hash(addr, len);
+    g_perf_sample_peek = 1;
+    CHECK(vk_sample_hash(addr, len) == reference);
+    if (fast) CHECK(n == (len <= sizeof tmp ? len : 2112) && vk_hash(tmp, n) == reference);
+    return 0;
+}
+
+static int check_sample_peek(void) {
+    const u64 cpu = HEAP_BASE + 0x720000, addr = 0xa200000;
+    const int saved = g_perf_sample_peek, saved_read = g_perf_guest_read_gpu;
+    g_perf_guest_read_gpu = 0;
+    gmmu_map(addr, cpu, 0x4000);
+    gmmu_map(addr + 0x4000, cpu + 0x6000, 0x1000);
+    for (u32 i = 0; i < 0x7000; i++) GP(cpu)[i] = (u8)(i * 131 + (i >> 8));
+    CHECK(!check_sample_path(addr, 0, 1));
+    CHECK(!check_sample_path(addr + 3, 2176, 1));
+    CHECK(!check_sample_path(addr + 3, 2177, 1));
+    CHECK(!check_sample_path(addr + 7, 12000, 1));
+    CHECK(!check_sample_path(addr + 0x3800, 4096, 0)); /* split */
+    CHECK(!check_sample_path(addr + 0x4800, 4096, 0)); /* unmapped tail */
+
+    vk_lock();
+    u8 tmp[VK_SAMPLE_TMP_SIZE];
+    u32 n;
+    CHECK(!vk_guest_peek_sample(~0ull - 7, 16, tmp, &n));
+    int watch = g_readwatch_on;
+    g_readwatch_on = 1;
+    CHECK(!vk_guest_peek_sample(addr, 64, tmp, &n));
+    g_readwatch_on = watch;
+
+    /* A write between samples must not be landed by the full-span check. A sample covering the
+       write must see the result, even though guest RAM still contains old bytes at entry. */
+    VkBuffer output;
+    u64 off;
+    CHECK(vk_buf_copy_writable(addr + 128, 16, &output, &off));
+    CHECK(!owned_test_fill(output, off, 16, 0xA5));
+    vk_buf_writable_commit();
+    gpu_mem_written(addr + 128, 16);
+    CHECK(vk_buf_pending(addr + 128, 16));
+    CHECK(!check_sample_path(addr, 0x4000, 0));
+    CHECK(vk_buf_pending(addr + 128, 16));
+    CHECK(!vk_guest_peek_sample(addr + 128, 16, tmp, &n));
+    g_perf_sample_peek = 1;
+    u64 hash = vk_sample_hash(addr + 128, 16);
+    g_perf_sample_peek = 0;
+    CHECK(hash == vk_sample_hash(addr + 128, 16));
+    memset(tmp, 0xA5, 16);
+    CHECK(hash == vk_hash(tmp, 16));
+    vk_finish();
+    if (own_traps()) {
+        VkOwnRes* owner = vk_own_res_new(256);
+        CHECK(owner && !owned_test_fill(owner->buf, 0, 256, 0x44));
+        vk_own_publish(cpu + 64, 256, owner, 0);
+        u64 lands = own_landings();
+        CHECK(!check_sample_path(addr, 32, 0)); /* disjoint bytes on the same host page */
+        CHECK(!check_sample_path(addr + 64, 4096, 0)); /* owner tags */
+        CHECK(own_landings() == lands && own_lookup(cpu + 64, 256, NULL, 0) == 1);
+        own_acquire(cpu + 64, 256);
+        vk_own_res_unref(owner);
+        CHECK(!check_sample_path(addr + 64, 4096, 1));
+    }
+    vk_unlock();
+    g_perf_guest_read_gpu = saved_read;
+    g_perf_sample_peek = saved;
+    puts("Sample hashes agree across contiguous, split, unmapped and pending ranges");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const u32 w = 32, h = 16;
     const u64 address = HEAP_BASE;
@@ -1253,6 +1397,7 @@ int main(int argc, char** argv) {
     }
     CHECK(!check_hash_copy());
     CHECK(!check_staging_overflow());
+    CHECK(!check_sample_peek());
     CHECK(!check_owned_readback());
     CHECK(!check_owned_writable());
     CHECK(!check_buffer_texture_rows());
@@ -1276,6 +1421,24 @@ int main(int argc, char** argv) {
     CHECK(!check_nvdec_vic());
     CHECK(!check_dma());
     CHECK(!check_blit());
+    if (!own_traps()) {
+        g_perf_blit_async = 1;
+        CHECK(!check_blit());
+        g_perf_copyable_fast = 3;
+        CHECK(!check_blit());
+        /* Whole rows with and without GOB padding, then a tight pitch destination. */
+        GpuDmaSide src = pitch_plane(0x3000, 64, 64, 16);
+        CHECK(!blit_case(src, bl_side(0x80000, 64, 16, 1, 0, 0), 4, 0, 0, 16, 16, 16, 16, 0));
+        CHECK(!blit_case(src, bl_side(0x80000, 60, 15, 1, 0, 0), 4, 0, 0, 15, 15, 16, 16, 0));
+        CHECK(!blit_case(src, pitch_plane(0x80000, 64, 64, 16), 4, 0, 0, 16, 16, 16, 16, 0));
+        g_perf_copyable_fast = 0;
+        g_perf_blit_async = 0;
+        puts("headless Vulkan: deferred memory blits match the CPU reference");
+    }
+    CHECK(!check_guest_read_gpu());
+    g_perf_copyable_fast = 1;
+    CHECK(!check_guest_read_gpu());
+    g_perf_copyable_fast = 0;
     CHECK(!check_rt_overlap());
     /* the pipeline workers: pipeline_threads when given, else a quarter of the CPUs, two to six */
     CHECK(vk_pipeline_worker_count(0, 8) == 6 && vk_pipeline_worker_count(0, 12) == 10 &&

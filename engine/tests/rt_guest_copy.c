@@ -137,6 +137,9 @@ Surf* vk_rt_group_for(u64 gva, u64 stride, u32 layers, u32 w, u32 h, const VkFmt
 }
 Surf* vk_rt_find(u64 gva) { return (void)gva, NULL; }
 void vk_rt_note_read(Surf* s) { (void)s; }
+u64 g_vk_out_write_gen;
+int vk_buf_pending(u64 gva, u64 len) { return (void)gva, (void)len, 0; }
+int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) { return (void)gva, (void)len, (void)hash, 0; }
 u64 vk_sample_hash(u64 gva, u64 len) { return (void)gva, len; }
 u8* vk_stage(u64 size, u64 align, VkBuffer* buf, u64* off) {
     return (void)size, (void)align, (void)buf, (void)off, NULL;

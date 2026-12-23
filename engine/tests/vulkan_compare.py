@@ -44,6 +44,11 @@ def between(text, first, last):
 HEAD = r'''
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/hold_walk.h"
+#include "nx/gpu/vk/copyable_fast.h"
+int g_perf_copyable_fast;
+static uint32_t g_vk_present;
+static uint32_t vk_buf_map_gen(void) { return 1; }
+static uint32_t vk_ww_epoch(void) { return 1; }
 static uint32_t g_perf_hold_walk;
 #include "nx/gpu/vk/landing.h"
 #include "nx/gpu/vk/readwatch.h"
@@ -979,7 +984,7 @@ static int held_index_empty(void) {
     return 1;
 }
 static void xfb_clear_lists(void) {
-    while (g_prep) vk_buf_writable_abort();
+    vk_buf_writable_abort();
     while (g_out) {
         GfxOut* o = g_out;
         g_out = o->next;
@@ -3034,7 +3039,11 @@ int main(void) {
     check_u2_t13();
     check_u2_t14();
     check_u2_t15();
-    for (g_perf_hold_walk = 0; g_perf_hold_walk <= 7; g_perf_hold_walk++) check_u2_t16();
+    for (int fast = 0; fast <= 1; fast++) {
+        g_perf_copyable_fast = fast ? 5 : 0;
+        for (g_perf_hold_walk = 0; g_perf_hold_walk <= 7; g_perf_hold_walk++) check_u2_t16();
+    }
+    g_perf_copyable_fast = 0;
     g_perf_hold_walk = 0;
     check_u2_t17();
     check_u2_t18();
@@ -3163,7 +3172,7 @@ def main():
     body += "static u64 g_held_count;\nstatic u64 g_held_landed_total;\n"
     body += between(buffer, "/* SNX_ARCEUS_XFB_HOLD: a capture copy passes over", "/* SNX_ARCEUS_PERF_TIMES (PERF-11)")
     body += function(buffer, "static u64 out_block(")
-    body += function(buffer, "static void gfx_out_release(")
+    body += between(buffer, "static GfxOut* g_rewrites;", "static GfxOut* gfx_out_new(")
     body += STUBS
     body += between(buffer, "/* SNX_ARCEUS_PERF_COMPARE=2 (PERF-28 3): the results not landed yet",
                     "/* e has landed")
@@ -3191,7 +3200,7 @@ def main():
     body += between(buffer, "typedef struct {\n    u64 page[16];", "static void range_pages(")
     for sig in ("static void range_pages(", "static u64* range_pages_map(", "static int out_has_unmapped(",
                 "static int held_has_unmapped(", "static int backing_overlap(", "static void any_span(",
-                "static int out_meets(const GfxOut* o,", "static int out_meets_range("):
+                "static int out_meets_known_overlap(", "static int out_meets(const GfxOut* o,", "static int out_meets_range("):
         body += function(buffer, sig)
     for sig in ("static int held_meeting_q(",
                 "static int held_meeting(u64 gva, u64 len, HeldSet* s) {",
@@ -3245,6 +3254,7 @@ def main():
     body += between(buffer, "typedef struct {\n    u64 a, b;\n} CoverRun;", "static int seq_desc_cmp(")
     body += between(buffer, "typedef struct {\n    CopyBatch* c;", "/* A draw or dispatch can read an earlier one's storage result")
     body += function(buffer, "static int out_any_meets(")
+    body += function(buffer, "static void copyable_seed(")
     body += function(buffer, "static int buf_copy_writable_body(")
     body += function(buffer, "int vk_buf_copy_writable(")
     body += function(buffer, "int vk_buf_copy_capture(")

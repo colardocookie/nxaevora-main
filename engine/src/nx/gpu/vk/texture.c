@@ -13,10 +13,13 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/pass_guest.h"
 #include "nx/gpu/vk/temporal_math.h"
 #include "nx/memory/own.h"
 #include "nx/runtime/platform/tracy.h"
+
+int g_perf_guest_read_gpu;
 
 /* the block height and depth (log2 GOBs) of a mip level of a block-linear texture. The hardware shrinks them for
    small levels: the height from the base level on, the depth only from level 1 on and by one step a level
@@ -432,6 +435,8 @@ static int tex_upload_(Surf* t) {
    sampled check for big long-stable textures is vk_sample_hash) */
 #define MEM_HASH_PIECE 4096u
 static u64 mem_hash(u64 gva, u64 size) {
+    u64 stamp;
+    if (vk_guest_read_gpu_hash(g_perf_guest_read_gpu) && vk_buf_pending_hash(gva, size, &stamp)) return stamp;
     u64 piece[MEM_HASH_PIECE / 8];
     u64 h = 1469598103934665603ull;
     /* bytes the GPU holds are trapped: they hash as their owner (vk_guest_peek), so the texture is read in pieces.
@@ -457,6 +462,7 @@ static int tex_rehash(Surf* t) {
 }
 
 void vk_tex_note_writeback(Surf* t) {
+    t->out_write_gen = g_vk_out_write_gen;
     t->hash = mem_hash(t->gva, t->size);
     t->gw = gpu_mem_generation();
     t->wseen = vk_ww_now();
@@ -734,7 +740,12 @@ static Surf* tex_check(Surf* t, u64 gva) {
        below says, as writes within a frame have to show in the same frame. Not written: it still matches as of
        now, so the next check asks only about later writes */
     int fresh = 0;
-    if (gpu_mem_dirty_since(t->gw, gva, t->size)) {
+    /* Only recorded writes advance this generation. A texture bound during writable buffer
+       setup can see the old bytes and must check again after the command commits. */
+    const int pending = vk_guest_read_gpu_hash(g_perf_guest_read_gpu) && t->out_write_gen != g_vk_out_write_gen &&
+                        vk_buf_pending(gva, t->size);
+    t->out_write_gen = g_vk_out_write_gen;
+    if (pending || gpu_mem_dirty_since(t->gw, gva, t->size)) {
         fresh = 1;
         if (tex_rehash(t)) t->stable = 0;
     } else
@@ -938,6 +949,7 @@ texture_from_memory:
     vk_written_since(gmem_host(gva, t->size), t->size, 0); /* starts tracking it */
     t->wseen = vk_ww_now();
     t->gw = gpu_mem_generation();
+    t->out_write_gen = g_vk_out_write_gen;
     t->hash = mem_hash(gva, t->size);
     t->checked = g_vk_present;
     t->ww_epoch = vk_ww_epoch(); /* hashed in this epoch */

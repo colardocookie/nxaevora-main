@@ -77,13 +77,12 @@ static void vkr_before_write(u64 gva, u64 size) {
     vk_rt_before_write(gva, size);
     vk_unlock();
 }
-/* pending compute and graphics results and queued releases all count their pages in g_pend_any (pending_pages.h);
-   storage images don't, so any of them pending answers yes */
+/* All mapped results share the page index. Only images with holes need the range walk on a miss. */
 static int vkr_mem_pending(u64 gva, u64 size) {
     int hit;
-    if (g_gfx_img_any) return 1;
     vk_lock();
-    hit = pend_hit(&g_pend_any, gva, size);
+    hit = pend_hit(&g_pend_any, gva, size) ||
+          (g_gfx_img_any && vk_gfx_image_has_unmapped() && vk_gfx_image_pending(gva, size));
     vk_unlock();
     return hit;
 }
@@ -772,6 +771,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
         vk_mem_trim(0, 0);
         if (g_vk_present % PRESENT_REPORT_FRAMES == 0) {
             if (g_perf_barrier_coalesce) barrier_line();
+            vk_release_mask_line(PRESENT_REPORT_FRAMES);
             char cs_why[256];
             u64 cs_skipped = vk_cs_skipped(cs_why, sizeof cs_why);
             LOG("vulkan: %llu draws, %llu skipped; %llu dispatches in %llu batches (%llu ms waiting), %llu skipped%s; "

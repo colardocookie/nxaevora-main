@@ -4,7 +4,15 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+static void* patterned_alloc(size_t size) {
+    void* p = malloc(size);
+    if (p) memset(p, 0xa5, size);
+    return p;
+}
+#define malloc patterned_alloc
 #include "nx/gpu/vk/out_pool.h"
+#undef malloc
 
 typedef struct {
     uint64_t a, b, c;
@@ -43,10 +51,10 @@ static void test_reuse_and_zero_hdr(void) {
     FakeHdr* h1 = out_pool_alloc(&p, 1500, sizeof(FakeHdr), &cap);
     assert(h1 != NULL && cap == 2048u);
     assert(p.misses == 1 && p.hits == 0 && p.bytes == 0);
-    /* First cold allocation is calloc-zeroed throughout. */
+    /* Cold allocations clear only the header, just like reused blocks. */
     assert(h1->a == 0 && h1->b == 0 && h1->c == 0);
     uint8_t* tail = (uint8_t*)(h1 + 1);
-    assert(tail[0] == 0 && tail[100] == 0);
+    assert(tail[0] == 0xa5 && tail[100] == 0xa5);
 
     h1->a = 0x1122334455667788ull;
     h1->b = 0xdeadbeefcafebabeull;
@@ -75,6 +83,8 @@ static void test_bypass_and_cap(void) {
     uint32_t cap = 99;
     void* big = out_pool_alloc(&p, OUT_POOL_MAX_BLOCK + 1u, sizeof(FakeHdr), &cap);
     assert(big != NULL && cap == 0 && p.bypass == 1);
+    for (size_t i = 0; i < sizeof(FakeHdr); ++i) assert(((uint8_t*)big)[i] == 0);
+    assert(((uint8_t*)big)[sizeof(FakeHdr)] == 0xa5);
     out_pool_free(&p, big, cap);
     assert(p.bytes == 0 && p.returns == 0);
 

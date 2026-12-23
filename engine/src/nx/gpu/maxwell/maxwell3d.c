@@ -8,6 +8,7 @@
    buffers' data and bindings, the 2D engine's blit, a clear in memory before the renderer runs, and the record of
    GPU-side writes the renderer's caches check */
 #include "nx/gpu/maxwell/engines_int.h"
+#include "nx/gpu/maxwell/alias_skip.h"
 #include "nx/gpu/maxwell/const_fast.h"
 #include "nx/gpu/maxwell/write_pages.h"
 #include "nx/gpu/perf_times.h"
@@ -28,6 +29,17 @@
 static PMutex g_wlk = PMUTEX_INIT;
 static WritePages g_wgpu, g_wcpu;
 static u64 g_wgen;
+int g_perf_alias_skip;
+int g_perf_write_subpage;
+
+/* Startup only. Both alias tables must use the same granularity for the lifetime of their leaves. */
+void gpu_set_write_subpage(int mode) {
+    if (g_wgpu.stamped || g_wcpu.stamped) return;
+    write_pages_set_subpage(&g_wgpu, mode >= 1);
+    write_pages_set_subpage(&g_wcpu, mode >= 1);
+    g_perf_write_subpage = mode;
+}
+
 static int g_wcheck = -1; /* SNX_ALIAS_CHECK, -1 until read */
 static int wcheck_on(void) {
     int c = __atomic_load_n(&g_wcheck, __ATOMIC_RELAXED);
@@ -74,6 +86,11 @@ static int stamp_run(u64 cpu, u64 n, void* ctx) {
     stamp_cpu(cpu, n, ctx);
     return 0;
 }
+static int stamp_wcpu_only(u64 cpu, u64 n, void* ctx) {
+    const Stamp* s = ctx;
+    if (s->kind != PSK_LANDED) write_pages_stamp(&g_wcpu, cpu, n, s->gen);
+    return 0;
+}
 /* the XFB_ORDER source of a write by who */
 static uint8_t xfb_writer_src(GpuWriter who) {
     switch (who) {
@@ -96,7 +113,12 @@ static void mem_written(u64 gva, u64 size, int kind, GpuWriter who) {
     pm_lock(&g_wlk);
     Stamp s = {g_wgen + 1, kind};
     stamp_gpu(gva, size, &s);
-    guest_runs(gva, size, stamp_run, &s);
+    if (g_perf_alias_skip && gpu_alias_skip_range_ok(gva, size)) {
+        gmmu_other_aliases(gva, size, stamp_alias, &s);
+        if (wcheck_on()) guest_runs(gva, size, stamp_wcpu_only, &s);
+    } else {
+        guest_runs(gva, size, stamp_run, &s);
+    }
     if (kind != PSK_LANDED) __atomic_store_n(&g_wgen, s.gen, __ATOMIC_RELEASE);
     pm_unlock(&g_wlk);
 }

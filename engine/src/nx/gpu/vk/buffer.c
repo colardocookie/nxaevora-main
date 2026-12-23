@@ -12,6 +12,7 @@
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/landing.h"
 #include "nx/gpu/vk/own_arena.h"
 #include "nx/gpu/renderer.h"
@@ -24,14 +25,18 @@
 #include "nx/runtime/platform/tracy.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/hold_walk.h"
+#include "nx/gpu/vk/copyable_fast.h"
 #include "nx/gpu/vk/out_pool.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/readwatch.h"
+#include "nx/gpu/vk/uma_own.h"
+#include "nx/gpu/maxwell/write_subpage.h"
 #include "nx/runtime/platform/tracy.h"
 
 u32 g_perf_hold_walk;
 int g_perf_own_defer;
 int g_perf_src_fast;
+int g_perf_uma_own;
 
 /* PERF-DRAW (issue #246): vk_buf_get_input's cache probe and its own miss, the GPU thread's */
 static int g_perf_input;
@@ -56,8 +61,9 @@ typedef struct {
     u32 host_gen; /* g_vb_map_gen when host_cpu was found: 0 never */
     u8 own;         /* buf is this entry's own buffer */
     u8 owned_stage; /* includes GPU-owned bytes, valid only within the original submit */
-    u8 sskip;     /* SNX_ARCEUS_PERF_SAMPLE: the last full check took no sample, shash is older (never set at 0) */
-    u8 patched;   /* SNX_ARCEUS_PATCH_HASH: a patch copied bytes since the hash, so hash is older (never set unset) */
+    u8 sskip : 1;     /* SNX_ARCEUS_PERF_SAMPLE: the last full check took no sample, shash is older (never set at 0) */
+    u8 patched : 1;   /* SNX_ARCEUS_PATCH_HASH: a patch copied bytes since the hash, so hash is older (never set unset) */
+    u8 shash_ok : 1;  /* the sample still describes the bytes of this entry */
     u64 host_cpu; /* the guest memory the range shows, ~0 for none (entry_host) */
     VkBuffer buf;
     VmaAllocation mem;
@@ -254,6 +260,8 @@ static void copy_note(u64 gva, u64 len) {
     if (!gva) g_copy_zero += len;
 }
 
+int g_perf_copyable_fast;
+
 typedef struct GfxOut {
     u64 addr, frame, frame_id; /* the submit that recorded it, and its frame (whose staging holds buf) */
     u32 size;
@@ -275,6 +283,9 @@ typedef struct GfxOut {
     int composed;
     /* the result passed over a held result of the same range, so its base must follow later landings */
     int passed_held;
+    u32 map_gen, copyable_present, copyable_epoch, copyable_wseen;
+    u64 copyable_gw;
+    u8 dup_pages, copyable_valid;
     u32 wseen; /* the write tracking clock before org was read (vk_ww_now): copyable_span skips comparing pages since */
     /* SNX_ARCEUS_PERF_COMPARE=2 (PERF-28 3): a composed result's places in the walk's index (walk_add), its order
        among the results and the stamp of the last landing that found it there */
@@ -282,12 +293,14 @@ typedef struct GfxOut {
     struct WalkRef* hrefs; /* its entries in the held index */
     u32 wdepth; /* the depth of the vk_buf_frame_done whose list holds it, 0 in g_out or g_prep */
     u64 seq, wstamp;
+    u64 write_rev; /* in-place writes change the bytes without changing result order */
     u64 gw0; /* PERF-35 (PERF_PROBES): the write generation before org was read */
     u64 hmark;         /* the lookup HeldSet that last marked this held result */
     u64 hmark_closure; /* the closure HeldSet that last marked this held result */
     u8 in_out; /* ordinary result in g_out (from its commit until a landing takes it out): gfx_gpu_src walks it */
     u8 held;   /* SNX_ARCEUS_XFB_HOLD: an XFB result that stays on the GPU until an access or its end needs it */
     u32 pool_cap; /* SNX_ARCEUS_PERF_OUT_POOL: bucket capacity in bytes, 0 when allocated directly */
+    struct GfxOut *rewrite_next, **rewrite_link; /* prepared in-place writes, independent of result order */
     struct GfxOut *next, *hprev; /* next in its list; hprev in g_held */
 } GfxOut;
 static GfxOut *g_prep, *g_prep_tail, *g_out, *g_out_tail;
@@ -397,8 +410,26 @@ static int perf_out_pool_on(void) {
     }
     return g_perf_out_pool;
 }
+/* A texture bound later in setup still samples the old bytes. Track each reused result once
+   until recording finishes. A landing during setup can retire it before the caller retries. */
+static GfxOut* g_rewrites;
+static void rewrite_prepare(GfxOut* o) {
+    if (o->rewrite_link) return;
+    o->rewrite_next = g_rewrites;
+    o->rewrite_link = &g_rewrites;
+    if (g_rewrites) g_rewrites->rewrite_link = &o->rewrite_next;
+    g_rewrites = o;
+}
+static void rewrite_remove(GfxOut* o) {
+    if (!o->rewrite_link) return;
+    *o->rewrite_link = o->rewrite_next;
+    if (o->rewrite_next) o->rewrite_next->rewrite_link = o->rewrite_link;
+    o->rewrite_link = NULL;
+    o->rewrite_next = NULL;
+}
 static void gfx_out_release(GfxOut* o) {
     if (!o) return;
+    rewrite_remove(o);
     if (g_perf_out_pool == 1 && o->pool_cap)
         out_pool_free(&g_out_pool, o, o->pool_cap);
     else
@@ -432,11 +463,18 @@ static GfxOut* gfx_out_new(u32 npages, u32 len) {
 static int page_cmp(const void* a, const void* b);
 /* o's page lists for its range at gva, as the GMMU maps it now */
 static void out_map(GfxOut* o, u64 gva) {
+    o->map_gen = vk_buf_map_gen();
+    o->dup_pages = o->copyable_valid = 0;
     for (u32 i = 0; i < o->npages; i++) {
         u64 cpu = gmmu_translate((gva & ~0xFFFull) + (u64)i * 0x1000);
         o->vmap[i] = o->pages[i] = cpu ? cpu >> 12 : ~0ull;
     }
     qsort(o->pages, o->npages, sizeof *o->pages, page_cmp);
+    for (u32 i = 1; i < o->npages; i++)
+        if (o->pages[i] != ~0ull && o->pages[i] == o->pages[i - 1]) {
+            o->dup_pages = 1;
+            break;
+        }
 }
 /* The bytes of [gva, gva + len) that are bytes of o: the same guest memory, through the same GPU address or another
    one mapping the same pages (an unmapped page only through the same address). rmap is the range's pages
@@ -459,7 +497,12 @@ static void out_spans(const GfxOut* o, u64 gva, u64 len, const u64* rmap, SpanFn
             if (same < n && o->vmap[same] == ~0ull) out_span_page(o, same, gva, gr, ra, rb, fn, user);
             continue;
         }
-        hit = bsearch(&page, o->pages, n, sizeof page, page_cmp);
+        if (!o->dup_pages && same < n && o->vmap[same] == page) {
+            out_span_page(o, same, gva, gr, ra, rb, fn, user);
+            continue;
+        }
+        hit = vk_copyable_fast_range(g_perf_copyable_fast) ? vk_pages_find(o->pages, o->npages, page)
+                                                          : bsearch(&page, o->pages, n, sizeof page, page_cmp);
         if (!hit) continue;
         if ((hit == o->pages || hit[-1] != page) && (hit + 1 == o->pages + n || hit[1] != page) && same < n &&
             o->vmap[same] == page) {
@@ -501,6 +544,7 @@ static int held_meeting(u64 gva, u64 len, HeldSet* s);
 static int held_on_cpu(const GuestSpan* cpu, int ncpu, HeldSet* s);
 static int held_blockers_closure(HeldSet* s, const GfxOut* target);
 void vk_buf_writable_abort(void) {
+    while (g_rewrites) rewrite_remove(g_rewrites);
     while (g_prep) {
         GfxOut* o = g_prep;
         g_prep = o->next;
@@ -514,6 +558,7 @@ void vk_buf_writable_abort(void) {
    writable result, new or rewritten in place, through any path (astra 02:46: the atlas's outputs too). A read skips
    the reuse barrier only when that index is below the last barrier's */
 static u64 g_out_write_work;
+u64 g_vk_out_write_gen;
 static void out_wrote(void) {
     const u64 work = g_vk_drawn + g_vk_dispatches;
     if (g_perf_inplace >= 3 && work > g_out_write_work) g_out_write_work = work;
@@ -622,6 +667,12 @@ void vk_buf_readwatch_bracket(u64 gva, u64 len, int end) { readwatch_gpu_bracket
 static void xfb_supersede(u64 gva, u32 size, u64 frame_id);
 void vk_buf_writable_commit(void) {
     unlocked_note(VKU_COMMIT);
+    if (!g_prep && !g_rewrites) return;
+    while (g_rewrites) {
+        g_rewrites->write_rev++;
+        rewrite_remove(g_rewrites);
+    }
+    g_vk_out_write_gen++;
     if (!g_prep) return;
     out_wrote(); /* every output a draw or dispatch prepared: copies of writable ranges, the atlas's pages */
     for (GfxOut* o = g_prep; o;) {
@@ -901,6 +952,10 @@ static void rebase_span(void* user, u64 at, u64 from, u64 n) {
     }
 }
 static void out_rebase(const GfxOut* e, GfxOut* o) {
+    /* Only some bytes change. Keep the original page baseline for untouched
+       bytes and stamp the new comparison epoch separately. */
+    o->copyable_valid = 0;
+    o->copyable_wseen = vk_ww_now();
     Rebase r = {e, o};
     out_spans(e, o->addr, o->size, o->vmap, rebase_span, &r);
 }
@@ -1653,14 +1708,20 @@ static int backing_overlap(const RangePages* q, const GfxOut* o) {
     if (q->hi < olo || ohi < q->lo) return 0;
     if (q->n <= 16) {
         for (i = 0; i < q->n; i++)
-            if (bsearch(&q->page[i], o->pages, o->npages, sizeof q->page[i], page_cmp)) return 1;
+            if (vk_copyable_fast_range(g_perf_copyable_fast)
+                    ? vk_pages_has(o->pages, o->npages, q->page[i])
+                    : bsearch(&q->page[i], o->pages, o->npages, sizeof q->page[i], page_cmp) != NULL)
+                return 1;
         return 0;
     }
     for (u64 ap = q->a >> 12, ae = (q->a + q->an - 1) >> 12; ap <= ae; ap++) {
         u64 ac = gmmu_translate(ap << 12);
         if (!ac) continue;
         u64 page = ac >> 12;
-        if (bsearch(&page, o->pages, o->npages, sizeof page, page_cmp)) return 1;
+        if (vk_copyable_fast_range(g_perf_copyable_fast)
+                ? vk_pages_has(o->pages, o->npages, page)
+                : bsearch(&page, o->pages, o->npages, sizeof page, page_cmp) != NULL)
+            return 1;
     }
     return 0;
 }
@@ -1677,9 +1738,21 @@ static void any_span(void* user, u64 at, u64 from, u64 n) {
 static int out_meets(const GfxOut* o, u64 gva, u64 len, const RangePages* q, u64** rmap, u64 local[16]) {
     int hit = 0;
     if (gva < o->addr + o->size && o->addr < gva + len) return 1;
+    if (vk_copyable_fast_range(g_perf_copyable_fast) && *rmap && o->npages == 1 && len && o->size &&
+        len <= 4096 - (gva & 4095ull))
+        return vk_single_page_bytes_meet(gva, len, (*rmap)[0], o->addr, o->size, o->vmap[0]);
     if (!backing_overlap(q, o)) return 0;
     if (!*rmap && !(*rmap = range_map(gva, len, local))) return 1;
     out_spans(o, gva, len, *rmap, any_span, &hit);
+    return hit;
+}
+/* The held index already matched one backing page. Only the byte overlap remains to check. */
+static int out_meets_known_overlap(const GfxOut* o, u64 gva, u64 len, u64 pages, const u64* rmap) {
+    int hit = 0;
+    if (gva < o->addr + o->size && o->addr < gva + len) return 1;
+    if (pages == 1 && o->npages == 1 && len && o->size)
+        return vk_single_page_bytes_meet(gva, len, rmap[0], o->addr, o->size, o->vmap[0]);
+    out_spans(o, gva, len, rmap, any_span, &hit);
     return hit;
 }
 /* SNX_ARCEUS_XFB_HOLD: the lookup range in pages past which held lookups walk g_held instead of the index */
@@ -1705,17 +1778,17 @@ static int held_meeting_q(u64 gva, u64 len, const RangePages* q, u64** rmap, u64
             for (WalkRef* r = *held_bucket(key); r && ok; r = r->next) {
                 perf_xfb_hold_add(&g_perf_xfb_hold, XH_VISITED, 1);
                 if (r->page != key) continue;
+                GfxOut* o = r->o;
                 if (fast_inline) {
-                    GfxOut* o = r->o;
                     u64* mk = held_set_mark(o, s);
                     if (*mk == s->mark) continue;
                     *mk = s->mark;
-                    if (!out_meets(o, gva, len, q, rmap, local)) continue;
-                    if (!held_set_push_unique(s, o, 0)) ok = 0;
-                } else {
-                    if (!out_meets(r->o, gva, len, q, rmap, local)) continue;
-                    if (!held_set_add(s, r->o, 0)) ok = 0;
                 }
+                const int meets = vk_copyable_fast_range(g_perf_copyable_fast)
+                                      ? out_meets_known_overlap(o, gva, len, pages, *rmap)
+                                      : out_meets(o, gva, len, q, rmap, local);
+                if (!meets) continue;
+                ok = fast_inline ? held_set_push_unique(s, o, 0) : held_set_add(s, o, 0);
             }
         }
     } else {
@@ -2381,11 +2454,63 @@ static int out_meets_range(const GfxOut* o, u64 gva, u64 len, const RangePages* 
     u64 lo = gva > o->addr ? gva : o->addr, hi = gva + len < o->addr + o->size ? gva + len : o->addr + o->size;
     return lo < hi || backing_overlap(q, o);
 }
+/* Only an ordinary, contiguous snapshot can certify the entire result at creation. */
+static void copyable_seed(GfxOut* o, u64 orig_gw, u32 orig_wseen, u32 orig_epoch) {
+    if (o->initial || o->dup_pages || !o->npages || o->pages[0] == ~0ull || o->map_gen != vk_buf_map_gen()) return;
+    if (o->npages > 1 && !gmem_host(o->addr, o->size)) return;
+    o->copyable_present = g_vk_present;
+    o->copyable_epoch = orig_epoch;
+    o->copyable_gw = orig_gw;
+    o->copyable_wseen = orig_wseen;
+    o->copyable_valid = 1;
+}
+/* -1 leaves non-contiguous ranges to the page walk. A successful subrange
+   comparison alone must never certify bytes outside that range. */
+static int copyable_contiguous(GfxOut* o, u64 gva, u64 len) {
+    if (o->initial || o->dup_pages || o->map_gen != vk_buf_map_gen() ||
+        gva < o->addr || len > o->size || gva - o->addr > o->size - len)
+        return -1;
+    const u32 present = g_vk_present, epoch = vk_ww_epoch(), wseen = vk_ww_now();
+    const u64 gw = gpu_mem_generation();
+    if (o->copyable_valid && o->copyable_present == present &&
+        o->copyable_epoch == epoch && o->copyable_wseen == wseen && vk_ww_current()) {
+        if (o->copyable_gw == gw) return 1;
+        if (vk_copyable_fast_range(g_perf_copyable_fast) &&
+            !gpu_mem_dirty_since(o->copyable_gw, o->addr, o->size)) {
+            o->copyable_gw = gw;
+            return 1;
+        }
+    }
+    o->copyable_valid = 0;
+    const u8* host = gmem_host(o->addr, o->size);
+    if (!host) return -1;
+    if (vk_written_since(host, o->size, o->wseen) != 0) {
+        readwatch_gpu_bracket(o->addr, o->size, 0);
+        host = gmem_ptr_untracked(o->addr, o->size);
+        const u64 offset = gva - o->addr;
+        const int full = host && !memcmp(host, o->org, o->size);
+        const int part = !full && host && len < o->size && !memcmp(host + offset, o->org + offset, len);
+        readwatch_gpu_bracket(o->addr, o->size, 1);
+        if (!host) return -1;
+        if (!full) return part;
+    }
+    o->copyable_present = present;
+    o->copyable_epoch = epoch;
+    o->copyable_gw = gw;
+    o->copyable_wseen = vk_ww_now();
+    o->copyable_valid = 1;
+    return 1;
+}
 /* whether the guest still holds o's original bytes in [gva, gva + len) (rmap: made on first use) */
-static int out_still_copyable(const GfxOut* o, u64 gva, u64 len, u64** rmap, u64 local[16]) {
-    Copyable c = {o, gva, o->frame_id + 1 >= vk_frame_id()};
-    if (c.ok && !*rmap && !(*rmap = range_map(gva, len, local))) c.ok = 0;
-    if (c.ok) out_spans(o, gva, len, *rmap, copyable_span, &c);
+static int out_still_copyable(GfxOut* o, u64 gva, u64 len, u64** rmap, u64 local[16]) {
+    if (o->frame_id + 1 < vk_frame_id()) return 0;
+    if (vk_copyable_fast_check(g_perf_copyable_fast)) {
+        int ok = copyable_contiguous(o, gva, len);
+        if (ok >= 0) return ok;
+    }
+    Copyable c = {o, gva, 1};
+    if (!*rmap && !(*rmap = range_map(gva, len, local))) return 0;
+    out_spans(o, gva, len, *rmap, copyable_span, &c);
     return c.ok;
 }
 /* SNX_ARCEUS_PERF_TIMES (PERF-17): whether o shares a byte with [gva, gva + len), as out_meets, without allocating:
@@ -2765,6 +2890,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
            either may read it next (a dispatch on the graphics queue binds like a draw) */
         static u64 barrier_frame = ~0ull, barrier_work = ~0ull;
         if (writable) {
+            rewrite_prepare(match);
             wmark_set(match); /* this draw writes it again */
             out_wrote();
             if (g_perf_times) vk_perf_made(PR_INPLACE);
@@ -3379,7 +3505,7 @@ static void cap_note(u64 gva, u32 len) {
     (void)gpu_mem_written_ask(gen[1], 0, gva, len, &outside, &kinds);
     perf_caps_add(&g_perf_caps, frame, gva, len, kinds & (1u << PSK_GPU | 1u << PSK_PUBLISH));
 }
-static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off) {
+static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off, u32 skip_bytes) {
     GfxOut* o;
     unlocked_note(VKU_COPY_WRITABLE);
     out_wrote(); /* every way out that hands a buffer is a write (SNX_ARCEUS_PERF_INPLACE=3), the zero one too */
@@ -3413,6 +3539,12 @@ static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off) {
         return 0;
     }
     wr_step(&wr_t, st, PWS_STAGE);
+    /* Snapshot both clocks after any staging landings, before reading the original bytes. */
+    const int seed_copyable = !pending && !owned && vk_copyable_fast_check(g_perf_copyable_fast) &&
+                              vk_copyable_fast_range(g_perf_copyable_fast);
+    const u64 orig_gw = seed_copyable ? gpu_mem_generation() : 0;
+    const u32 orig_epoch = seed_copyable ? vk_ww_epoch() : 0;
+    const u32 orig_wseen = seed_copyable ? vk_ww_now() : 0;
     if (pending == 2) { /* guest memory's bytes, with the earlier results copied over them below (out_rebase) */
         read_untracked(gva, o->org, len);
         o->composed = 1;
@@ -3434,8 +3566,11 @@ static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off) {
             gfx_out_release(o);
             return 0;
         }
-    } else
-        memcpy(o->ptr, o->org, len);
+    } else {
+        /* Composition needs the complete original, including bytes the blit will replace. */
+        u32 keep = pending == 2 ? 0 : (skip_bytes < len ? skip_bytes : len);
+        if (keep < len) memcpy((u8*)o->ptr + keep, o->org + keep, len - keep);
+    }
     wr_step(&wr_t, st, PWS_COPY);
     if (pending == 2 && (g_perf_inplace < 4 || out_any_meets(gva, len))) {
         if (g_perf_times) vk_perf_extra(PX_OVERLAY_ENTERED);
@@ -3451,6 +3586,7 @@ static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     o->off = *off;
     o->frame = vk_submit_number();
     o->frame_id = vk_frame_id();
+    if (seed_copyable) copyable_seed(o, orig_gw, orig_wseen, orig_epoch);
     o->passed_held = g_pass_over.on && g_pass_over.passed;
     wmark_set(o); /* the draw being prepared writes it */
     if (g_prep_tail)
@@ -3476,7 +3612,13 @@ static int buf_copy_writable_body(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     return 1;
 }
 int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
-    return buf_copy_writable_body(gva, len, buf, off);
+    return buf_copy_writable_body(gva, len, buf, off, 0);
+}
+int vk_buf_copy_writable_overwrite(u64 gva, u32 len, VkBuffer* buf, u64* off) {
+    return buf_copy_writable_body(gva, len, buf, off, len);
+}
+int vk_buf_copy_writable_skip(u64 gva, u32 len, u32 skip_bytes, VkBuffer* buf, u64* off) {
+    return buf_copy_writable_body(gva, len, buf, off, skip_bytes);
 }
 int vk_buf_copy_capture(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     vk_lock();
@@ -3485,7 +3627,7 @@ int vk_buf_copy_capture(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     g_pass_over.frame_id = vk_frame_id();
     g_pass_over.passed = 0;
     g_pass_over.on = 1;
-    const int ok = buf_copy_writable_body(gva, len, buf, off);
+    const int ok = buf_copy_writable_body(gva, len, buf, off, 0);
     memset(&g_pass_over, 0, sizeof g_pass_over);
     vk_unlock();
     return ok;
@@ -3871,7 +4013,24 @@ static struct {
     VkBuffer buf;
     VmaAllocation mem;
     OwnArena* slots;
+    u8* mapped;
 } g_own_arena;
+
+static int own_mapped(const VkBufferCreateInfo* info, VkBuffer* buf, VmaAllocation* mem, u8** mapped) {
+    VmaAllocationCreateInfo aci = {
+        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT};
+    VmaAllocationInfo ai = {0};
+    if (vmaCreateBuffer(g_vk.vma, info, &aci, buf, mem, &ai) != VK_SUCCESS) return 0;
+    if (!ai.pMappedData) {
+        vmaDestroyBuffer(g_vk.vma, *buf, *mem);
+        return 0;
+    }
+    *mapped = ai.pMappedData;
+    return 1;
+}
 
 static void arena_collect(void) {
     if (g_own_arena.slots && g_own_arena.slots->head) own_collect(g_own_arena.slots, vk_submit_done());
@@ -3882,7 +4041,9 @@ static int arena_take(VkBufferCreateInfo info, const VmaAllocationCreateInfo* al
         OwnArena* slots = calloc(1, sizeof *slots);
         if (!slots) return 0;
         info.size = OWN_BYTES;
-        if (vmaCreateBuffer(g_vk.vma, &info, alloc, &g_own_arena.buf, &g_own_arena.mem, NULL) != VK_SUCCESS) {
+        if (!(g_perf_uma_own && vk_is_uma() &&
+              own_mapped(&info, &g_own_arena.buf, &g_own_arena.mem, &g_own_arena.mapped)) &&
+            vmaCreateBuffer(g_vk.vma, &info, alloc, &g_own_arena.buf, &g_own_arena.mem, NULL) != VK_SUCCESS) {
             free(slots);
             return 0;
         }
@@ -3906,6 +4067,7 @@ void vk_buf_arena_destroy(void) {
 
 static void drop_own(u32 i) {
     Vb* e = &g_vb[i];
+    e->shash_ok = 0;
     if (e->own && g_perf_times) {
         u32* u = own_uses(i);
         vk_perf_own_drop(u ? *u : 0);
@@ -3986,6 +4148,7 @@ static int patch_apply(Vb* e, Patch* pt0) {
                  VK_ACCESS_2_MEMORY_READ_BIT);
     /* PATCH-HASH: the own buffer now holds bytes e->hash was not taken from. Bytes back as they were hashed would
        match it at the next full check, which instead takes the entry as changed */
+    e->shash_ok = 0;
     if (g_patch_hash) e->patched = 1;
     return 1;
 }
@@ -4025,15 +4188,15 @@ static int patch_dirty(u32 i, u64 gva, const u8* host, u64 gw, u32 ws) {
    buffers there crowded out the staging rings: one game's rings, made again in the window as they grew after loading,
    took writes at a twentieth of their speed for minutes (18 to 25 fps against 43). sb at so is the entry's bytes, in
    the staging ring already */
-static int make_own_(u32 i, VkBuffer sb, u64 so);
+static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged, int no_pass_split);
 /* a buffer of its own being made, as a profiler zone (SNX_TRACY builds) */
-static int make_own(u32 i, VkBuffer sb, u64 so) {
+static int make_own(u32 i, VkBuffer sb, u64 so, const u8* staged, int no_pass_split) {
     SNX_ZONE_V(z, "own buffer", g_vb[i].len);
-    int r = make_own_(i, sb, so);
+    int r = make_own_(i, sb, so, staged, no_pass_split);
     SNX_ZONE_END(z);
     return r;
 }
-static int make_own_(u32 i, VkBuffer sb, u64 so) {
+static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged, int no_pass_split) {
     Vb* e = &g_vb[i];
     u64 len = e->len;
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -4041,29 +4204,49 @@ static int make_own_(u32 i, VkBuffer sb, u64 so) {
                               .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                        VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
-                                       VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                       VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     VkBuffer b;
     VmaAllocation m = VK_NULL_HANDLE;
     u32 dst_off = 0;
     const u32 cap = g_perf_own_arena ? own_capacity(len, vk_stage_align()) : 0;
+    const int direct = vk_uma_own_should_direct(g_perf_uma_own, vk_is_uma(), staged, len);
+    if (no_pass_split && !direct) return 0;
+    if (no_pass_split && cap && g_own_arena.slots && !g_own_arena.mapped) return 0;
     const int shared = cap && arena_take(bci, &aci, cap, &dst_off);
+    u8* mapped = NULL;
     if (shared) {
         b = g_own_arena.buf;
+        mapped = g_own_arena.mapped;
+        if (no_pass_split && !mapped) {
+            /* The first arena allocation fell back to device memory. Return this unused slot. */
+            own_retire(g_own_arena.slots, dst_off, cap, vk_submit_number());
+            return 0;
+        }
     } else {
-        if (vmaCreateBuffer(g_vk.vma, &bci, &aci, &b, &m, NULL) != VK_SUCCESS) return 0;
+        if (!(direct && own_mapped(&bci, &b, &m, &mapped))) {
+            if (no_pass_split) return 0;
+            if (vmaCreateBuffer(g_vk.vma, &bci, &aci, &b, &m, NULL) != VK_SUCCESS) return 0;
+        }
         if (g_perf_probes && len >= 4096) perf_mem_alloc(&g_perf_mem, PMA_OWN, len);
         vk_mem_track(m);
     }
     if (copy_stats_on()) g_copy_owned += len;
-    vk_perf_copy(PK_OWN);
-    vk_render_end(); /* copies happen outside rendering passes */
-    if (g_perf_times) vk_perf_copy_bytes(len);
-    VkBufferCopy r = {so, dst_off, len};
-    rec_CmdCopyBuffer(vk_cmd(), sb, b, 1, &r);
-    copy_barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                 VK_ACCESS_2_MEMORY_READ_BIT);
+    if (direct && mapped) {
+        /* Only fresh or timeline-retired slots can be returned by arena_take. The coherent write
+           precedes queue submission even when the render pass is already open. */
+        memcpy(mapped + dst_off, staged, len);
+    } else {
+        vk_perf_copy(PK_OWN);
+        vk_render_end(); /* copies happen outside rendering passes */
+        if (g_perf_times) vk_perf_copy_bytes(len);
+        VkBufferCopy r = {so, dst_off, len};
+        rec_CmdCopyBuffer(vk_cmd(), sb, b, 1, &r);
+        copy_barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     VK_ACCESS_2_MEMORY_READ_BIT);
+    }
     drop_own(i);
     if (g_perf_times) {
         u32* u = own_uses(i);
@@ -4136,6 +4319,149 @@ static int range_owned(u64 gva, u64 len) {
 /* the same, for a reader outside the buffer cache that must know whether guest memory holds the bytes a draw binds
    (temporal.c, SNX_ARCEUS_UPSCALER=spatial), vk_lock held */
 int vk_buf_owned(u64 gva, u64 len) { return range_owned(gva, len); }
+
+/* vk_guest_read consumes the bytes on the GPU. Resolve other producers first, then use the
+   same source and frame holds as a read-only binding. Never overlay a second GPU writer on
+   top of the owned-memory copies that cpu_read may record. */
+int vk_buf_guest_read_prep(u64 gva, u64 len, VkBuffer* src, u64* off) {
+    if (g_cs_any) vk_compute_mem_need(gva, len);
+    if (g_gfx_img_any) vk_gfx_image_mem_need(gva, len);
+    vk_release_need(gva, len);
+    if (!gva || g_out_landing || range_owned(gva, len)) {
+        vk_buf_mem_need(gva, len);
+        return 0;
+    }
+    return gfx_gpu_src(gva, len, src, off, 0, 1, PB_READ);
+}
+int vk_buf_guest_overlay(u64 gva, u64 len, VkBuffer dst, u64 off) {
+    if (g_perf_inplace >= 4 && !out_any_meets(gva, len)) return 0;
+    return gfx_overlay(gva, len, dst, off, PK_COMPOSE);
+}
+
+/* Collect the same destination spans as gfx_overlay, including aliases. */
+typedef struct {
+    Covered cov;
+    u64 h, span_at, span_from;
+    int failed, added;
+} HashCoverage;
+
+static void hash_added(void* user, u64 a, u64 b) {
+    HashCoverage* c = user;
+    c->added = 1;
+    /* The same result can supply different pages after an alias remap. */
+    c->h = vk_guest_read_gpu_hash_span(c->h, a, c->span_from + (a - c->span_at), b - a);
+}
+static void hash_span(void* user, u64 at, u64 from, u64 n) {
+    HashCoverage* c = user;
+    c->span_at = at;
+    c->span_from = from;
+    if (!c->failed && !cover_take(&c->cov, at, at + n, hash_added, c)) c->failed = 1;
+}
+
+/* The GPU results describe only the covered bytes. Include every gap from guest RAM
+   without asking the renderer to land the pending results on those pages. */
+static u64 hash_gaps(u64 h, u64 gva, const Covered* cov) {
+    u8 chunk[4096];
+    u64 pos = 0;
+    for (u32 i = 0; i <= cov->n; i++) {
+        const u64 end = i < cov->n ? cov->v[i].a : cov->len;
+        while (pos < end) {
+            const u64 n = end - pos < sizeof chunk ? end - pos : sizeof chunk;
+            read_untracked(gva + pos, chunk, n);
+            h = vk_guest_read_gpu_hash_step(h, pos, n, vk_hash(chunk, n), 0);
+            pos += n;
+        }
+        if (i < cov->n) pos = cov->v[i].b;
+    }
+    return h;
+}
+
+/* Counts under vk_lock, reported as totals for the same window as the other buffer statistics. */
+enum {
+    PH_FULL, PH_PARTIAL, PH_CS, PH_IMG, PH_REL, PH_OWN, PH_OLD, PH_MOD, PH_OOM, PH_EMPTY, PH_COUNT
+};
+static unsigned long long g_pending_hash[PH_COUNT];
+
+static int pending_hash_result(int reason) {
+    if (g_perf_times && g_perf_guest_read_gpu) g_pending_hash[reason]++;
+    return reason == PH_FULL || reason == PH_PARTIAL;
+}
+
+static void pending_hash_line(void) {
+    if (!g_perf_times || !g_perf_guest_read_gpu || g_vk_present % PERF_TIMES_WINDOW) return;
+    LOG("perf-pending-hash: hit_full=%llu hit_partial=%llu miss_cs=%llu miss_img=%llu miss_rel=%llu "
+        "miss_own=%llu miss_old=%llu miss_mod=%llu miss_oom=%llu miss_empty=%llu over %u presents\n",
+        g_pending_hash[PH_FULL], g_pending_hash[PH_PARTIAL], g_pending_hash[PH_CS], g_pending_hash[PH_IMG],
+        g_pending_hash[PH_REL], g_pending_hash[PH_OWN], g_pending_hash[PH_OLD], g_pending_hash[PH_MOD],
+        g_pending_hash[PH_OOM], g_pending_hash[PH_EMPTY], PERF_TIMES_WINDOW);
+    memset(g_pending_hash, 0, sizeof g_pending_hash);
+}
+
+int vk_buf_pending_hash(u64 gva, u64 len, u64* hash) {
+    if ((!g_gfx_any && !g_held_count) || g_out_landing || !gva || !len) return pending_hash_result(PH_EMPTY);
+    if (!pend_hit(&g_out_pages, gva, len) && !pend_hit(&g_held_pages, gva, len)) return pending_hash_result(PH_EMPTY);
+    if (g_cs_any && vk_compute_pages_hit(gva, len)) return pending_hash_result(PH_CS);
+    if (g_gfx_img_any && vk_gfx_image_pending(gva, len)) return pending_hash_result(PH_IMG);
+    if (__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) && vk_release_pages_hit(gva, len))
+        return pending_hash_result(PH_REL);
+    if (range_owned(gva, len)) return pending_hash_result(PH_OWN);
+
+    RangePages q;
+    u64 local[16], pages, *rmap = range_pages_map(gva, len, &q, local, &pages);
+    HeldSet held;
+    if (!held_meeting_q(gva, len, &q, &rmap, local, pages, &held)) {
+        if (rmap && rmap != local) free(rmap);
+        return pending_hash_result(PH_OOM);
+    }
+    GfxOut* nlocal[64];
+    u32 n = 0;
+    GfxOut** newest = out_newest_first(nlocal, 64, &n, &held);
+    u64 h = vk_guest_read_gpu_hash_step(0x50454e4447465831ull, 0, gva, len, 0);
+    HashCoverage c;
+    c.h = h;
+    cover_init(&c.cov, len);
+    c.failed = 0;
+    int reason = newest ? PH_EMPTY : PH_OOM;
+    /* Match gfx_overlay. Once newer writes cover every byte, older results can no
+       longer affect this read, even if their frame has expired. */
+    for (u32 i = 0; i < n && !cover_full(&c.cov); i++) {
+        GfxOut* o = newest[i];
+        if (out_passed_over(o) || !out_meets(o, gva, len, &q, &rmap, local)) continue;
+        if (!out_still_copyable(o, gva, len, &rmap, local)) {
+            reason = PH_MOD;
+            if (g_perf_times && g_perf_guest_read_gpu) {
+                if (o->frame_id + 1 < vk_frame_id()) reason = PH_OLD;
+                else if (!rmap) reason = PH_OOM;
+            }
+            break;
+        }
+        /* A contiguous check can succeed without building the hash walk's map. */
+        if (!rmap && !(rmap = range_map(gva, len, local))) {
+            reason = PH_OOM;
+            break;
+        }
+        c.added = 0;
+        out_spans(o, gva, len, rmap, hash_span, &c);
+        if (c.failed) {
+            reason = PH_OOM;
+            break;
+        }
+        if (c.added) {
+            c.h = vk_guest_read_gpu_hash_step(c.h, o->seq, o->addr, o->size, o->write_rev);
+            reason = PH_PARTIAL;
+        }
+    }
+    if (newest != nlocal) free(newest);
+    held_set_free(&held);
+    if (rmap && rmap != local) free(rmap);
+    if (reason == PH_PARTIAL) {
+        if (cover_full(&c.cov)) reason = PH_FULL;
+        *hash = reason == PH_FULL ? c.h : hash_gaps(c.h, gva, &c.cov);
+    }
+    cover_free(&c.cov);
+    return pending_hash_result(reason);
+}
+
 /* A range over bytes the GPU holds: copied into this frame's staging ring, the CPU's bytes by the CPU and the owned
    ones from their owners by the GPU (vk_guest_read), with nothing landed. It isn't hashed (the CPU's copy of the
    owned bytes is stale) or given a buffer of its own: it is copied again when the GPU writes those bytes again
@@ -4452,24 +4778,13 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     else if (changed) {
         e->hash = h;
         e->stable = 0;
+        e->shash_ok = 0;
         drop_own(i);
     }
     e->epoch = e->chk_epoch = g_vk_epoch;
     if (strict) e->strict_epoch = g_vk_epoch;
     e->gw = gpu_mem_generation();
     e->wseen = wnow;
-    if (e->stable >= 63 && len >= 4096) {
-        if (g_perf_sample && g_ww > 0) { /* PERF-24: only the shortcut without write tracking reads the sample */
-            e->sskip = 1;
-            if (ot0) vk_perf_sample_skip();
-        } else {
-            const u64 s0 = ot0 ? plat_ns() : 0;
-            e->shash = vk_sample_hash(gva, len);
-            e->schk = g_vk_epoch;
-            e->sskip = 0;
-            if (s0) perf_step(st, ran, POS_SAMPLE, s0);
-        }
-    }
     if (!e->own) {
         const u64 c0 = ot0 ? plat_ns() : 0;
         if (!staged) { /* its own buffer was dropped above: the bytes changed */
@@ -4485,9 +4800,14 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
             st[POS_HASH] += now - c0;
         }
         /* a big range takes its own buffer at once when writes are tracked: changes then patch it (patch_own) */
+        const int rp_open = vk_render_is_open();
+        const int uma = g_perf_uma_own >= 2 && vk_is_uma();
+        const int inpass = vk_uma_own_allow_inpass(g_perf_uma_own, uma);
+        const int no_pass_split =
+            vk_uma_own_must_not_split(g_perf_uma_own, uma, g_perf_own_defer, rp_open, len, PATCH_MIN);
         const int try_own =
-            vk_own_should_promote(g_perf_own_defer, e->stable, len, PATCH_MIN, g_ww > 0, vk_render_is_open());
-        made = try_own && make_own(i, sb, so);
+            vk_own_should_promote(g_perf_own_defer, e->stable, len, PATCH_MIN, g_ww > 0, rp_open && !inpass);
+        made = try_own && make_own(i, sb, so, staged, no_pass_split);
         if (ot && try_own) {
             const u64 now = plat_ns();
             ons[POT_CREATE] += now - ot;
@@ -4506,6 +4826,23 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
             e->stage_frame = vk_frame_id();
             e->stage_map_gen = g_ww > 0 ? g_vb_map_gen : 0;
             e->owned_stage = 0;
+        }
+    }
+    if (vk_uma_own_need_sample_hash(g_perf_uma_own, e->own, e->stable, len)) {
+        if (g_perf_sample && g_ww > 0) { /* PERF-24: only the shortcut without write tracking reads the sample */
+            e->sskip = 1;
+            e->shash_ok = 0;
+            if (ot0) vk_perf_sample_skip();
+        } else if (vk_buf_can_reuse_shash(g_perf_write_subpage, e->own, changed, patched, e->shash_ok, e->sskip)) {
+            e->schk = g_vk_epoch;
+            e->sskip = 0;
+        } else {
+            const u64 s0 = ot0 ? plat_ns() : 0;
+            e->shash = vk_sample_hash(gva, len);
+            e->schk = g_vk_epoch;
+            e->sskip = 0;
+            e->shash_ok = 1;
+            if (s0) perf_step(st, ran, POS_SAMPLE, s0);
         }
     }
     const u64 u0 = ot0 ? plat_ns() : 0;
@@ -4663,6 +5000,7 @@ void vk_buf_stats(u32* count, u64* bytes) {
 void vk_buf_frame(void) {
     arena_collect();
     if (g_vk_present % 4) return;
+    pending_hash_line();
     if (copy_stats_on() && g_vk_present % 600 == 0) {
         LOG("vulkan: buffer bytes over 600 presents: uncached=%llu zero=%llu calls=%llu peak=%llu staged=%llu owned=%llu bound=%llu writeback=%llu/%llu waits=%llu/%llums reused=%llu\n",
             (unsigned long long)g_copy_uncached, (unsigned long long)g_copy_zero, (unsigned long long)g_copy_calls,
@@ -4710,6 +5048,7 @@ void vk_buf_frame(void) {
 
 /* a save state's load: every buffer kept of guest memory goes, and their host addresses with it */
 void vk_buf_forget_all(void) {
+    vk_buf_writable_abort();
     u32 i;
     for (i = 0; i < g_nvb; i++)
         if (g_vb[i].len) {

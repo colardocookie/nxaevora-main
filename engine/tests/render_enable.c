@@ -96,6 +96,7 @@ void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void
     fn(ctx, cpu, size);
     if (cpu >= VA && cpu < VA + sizeof vram) fn(ctx, cpu + 0x4000, size);
 }
+#include "support/other_aliases.h"
 u32 gpu_color_bpp(u32 format) {
     (void)format;
     return 4;

@@ -72,7 +72,17 @@ head += section("record.c", "#define REC_FN", "/* A graphics pipeline")
 for first in ("REC3(CmdDispatch,", "REC3(CmdBindIndexBuffer,", "REC7(CmdCopyQueryPoolResults,"):
     head += section("record.c", first, "\n") + "\n"
 head += r"""
+enum { VK_PIPELINE_STAGE_2_COPY_BIT = 16, VK_ACCESS_2_TRANSFER_WRITE_BIT = 4, VK_ACCESS_2_TRANSFER_READ_BIT = 8 };
+static int guest_barriers;
 static void rec_CmdPipelineBarrier2(int cb, const VkDependencyInfo* d) {
+    if (guest_barriers) {
+        const VkMemoryBarrier2* b = d->pMemoryBarriers;
+        assert(b->srcStageMask == VK_PIPELINE_STAGE_2_COPY_BIT && b->srcAccessMask == VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        assert(b->dstStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+        assert(b->dstAccessMask == (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT));
+        guest_barriers--;
+        return;
+    }
     assert(locked && ends == emitted + 1 && !g_rp.open);
     assert(rec_on(cb) == g_rec);
     assert(d->memoryBarrierCount == 1);
@@ -81,6 +91,7 @@ static void rec_CmdPipelineBarrier2(int cb, const VkDependencyInfo* d) {
     emitted++;
 }
 """
+head += function("owned.c", "static void read_barrier(")
 head += section("renderer.c", "int g_perf_barrier_coalesce;", "static int vkr_blit(")
 body = r"""
 static void method(int kind, int expected) {
@@ -90,6 +101,9 @@ static void method(int kind, int expected) {
     assert(g_rp.open == (expected ? 0 : open));
 }
 int main(void) {
+    guest_barriers = 1;
+    read_barrier(1, 0); /* a pitch-linear overlay can write the same staging bytes next */
+    assert(!guest_barriers);
     for (g_rec = 0; g_rec <= 1; g_rec++) {
         g_perf_barrier_coalesce = 1;
         directs = queued = 0;

@@ -9,6 +9,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 /* GPU page -> guest address | 1, for the GPU pages under 1 GiB */
 #define GPU_PAGES (1u << 18)
@@ -72,9 +73,9 @@ static void check(int ok, const char* what) {
     }
 }
 
-int main(void) {
-    /* tables that last, as the runtime's: none frees the leaves it makes */
-    static PendPages tables[3];
+static void suite(PendPages* tables, int mode) {
+    g_perf_pend_bitmap = mode;
+    memset(gmmu, 0, sizeof gmmu);
     PendPages* t = &tables[0];
     static char check_env[] = "SNX_ALIAS_CHECK=1"; /* every no is checked against the translated range */
     putenv(check_env);
@@ -84,6 +85,7 @@ int main(void) {
     check(!pend_hit(t, 0x100000, 0x10000) && pend_empty(t), "an empty table covers nothing");
 
     pend_add(t, 0x104000, 0x2000, 1);
+    check(t->mode_set && t->bitmap == mode, "first addition selects the requested layout");
     check(t->gain_gen == 1, "two new pages in a single run advance once");
     pend_add(t, 0x400020, 4, 1);
     check(t->gain_gen == 1 && t->adds == 2, "a second result on a pending page only advances adds");
@@ -188,6 +190,53 @@ int main(void) {
     /* a range to the top of the address space ends there */
     check(!pend_hit(t, ~0ull - 0xFFF, ~0ull), "a range that would wrap");
     check(!warnings, "no answer of the GPU pages missed a result");
+    g_perf_pend_bitmap = !mode;
+    map(0x9000000, 0xB0000000, 4096);
+    pend_add(t, 0x9000000, 1, 1);
+    check(t->bitmap == mode && pend_hit(t, 0x9000000, 1) && pend_hit_va(t, 0xB0000000, 1),
+          "new leaves keep the original layout after a global change");
+    pend_add(t, 0x9000000, 1, -1);
+}
+
+static void boundaries(PendPages* t) {
+    const u64 page = 4096, base = 0xA0000000, limit = 1ull << 40;
+    const u32 bits[] = {0, 1, 62, 63};
+    g_perf_pend_bitmap = 1;
+    map(0, base, 4097 * page);
+    pend_add(t, 160 * page, 1, 1); /* keep total positive while checking cleared bits */
+    for (unsigned i = 0; i < sizeof bits / sizeof *bits; i++) {
+        u64 a = bits[i] * page;
+        pend_add(t, a, 1, 1);
+        check(pend_hit(t, a, 1) && !pend_hit(t, (bits[i] ^ 1u) * page, 1), "only the selected bit is set");
+        pend_add(t, a, 1, 1);
+        pend_add(t, a, 1, -1);
+        check(pend_hit(t, a, page) && pend_hit_va(t, base + a, page), "two to one preserves presence");
+        pend_add(t, a, 1, -1);
+        check(!pend_hit(t, a, page) && !pend_hit_va(t, base + a, page), "one to zero clears presence");
+    }
+    pend_add(t, 75 * page, 1, 1);
+    check(pend_hit(t, 62 * page, 68 * page) && pend_hit_va(t, base + 62 * page, 68 * page),
+          "only the full interior group is occupied in this range");
+    check(!pend_hit(t, 62 * page, 13 * page) && !pend_hit(t, 76 * page, 54 * page), "partial group masks");
+    pend_add(t, 75 * page, 1, -1);
+    pend_add(t, 4095 * page, 2 * page, 1);
+    check(pend_hit(t, 4095 * page, 1) && pend_hit(t, 4096 * page, 1) &&
+          pend_hit_va(t, base + 4096 * page, 1), "both sides of a leaf boundary");
+    pend_add(t, 4095 * page, 2 * page, -1);
+    pend_add(t, 0, 1, 1);
+    check(pend_hit(t, limit, 1) && pend_hit(t, limit - page, 2 * page), "GPU ranges wrap at 40 bits");
+    check(!pend_hit(t, ~0ull - page, 2 * page), "GPU ranges stop at the address limit");
+    check(!pend_hit_va(t, limit, 1) && !pend_hit_va(t, base, 0), "VA queries neither wrap nor cover empty ranges");
+    pend_add(t, 0, 1, -1);
+    pend_add(t, 160 * page, 1, -1);
+    check(pend_empty(t) && !warnings, "boundary checks drain without alias warnings");
+}
+
+int main(void) {
+    static PendPages tables[2][3]; /* six permanent entries in the eight-slot remap registry */
+    suite(tables[0], 0);
+    suite(tables[1], 1);
+    boundaries(&tables[1][0]);
     if (failures) return 1;
     printf("pending pages: aliases, holes, large ranges and removals\n");
     return 0;

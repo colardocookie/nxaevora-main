@@ -1682,11 +1682,27 @@ typedef struct {
     u64 sub, back_off, back_size, wgen;
     u8* back;
     VmaAllocation back_mem;
+    u8 unmapped;
 } GfxImageOut;
 static GfxImageOut* g_img_out;
 static size_t g_img_count, g_img_cap;
 static _Thread_local int g_img_landing;
 _Atomic int g_gfx_img_any;
+static PendPages g_img_pages = {.also = &g_pend_any};
+static u32 g_img_unmapped;
+
+/* Count each backing page once per image, using the same saved runs on removal. */
+static void image_pages_track(const u64* pages, size_t n, int delta) {
+    for (size_t i = 0; i < n;) {
+        const u64 lo = pages[i++];
+        u64 hi = lo;
+        while (i < n && pages[i] <= hi + 1) hi = pages[i++];
+        pend_add_pages(&g_img_pages, lo, hi, delta);
+    }
+}
+
+/* Under vk_lock. Missing translations still need a direct GPU address check. */
+int vk_gfx_image_has_unmapped(void) { return g_img_unmapped != 0; }
 
 static int image_page_cmp(const void* a, const void* b) {
     u64 x = *(const u64*)a, y = *(const u64*)b;
@@ -1721,8 +1737,10 @@ static void image_record(Surf* surf, u8* original, u32 size) {
         if (cpu) pages[npages++] = cpu >> 12;
     }
     qsort(pages, npages, sizeof *pages, image_page_cmp);
+    image_pages_track(pages, npages, 1);
+    if (npages < max_pages) g_img_unmapped++;
     g_img_out[g_img_count++] = (GfxImageOut){.surf = surf, .original = original, .size = size, .pages = pages,
-                                             .npages = npages};
+                                             .npages = npages, .unmapped = npages < max_pages};
     g_gfx_img_any = 1;
 }
 static int image_overlaps(const GfxImageOut* out, u64 gva, u64 size) {
@@ -1738,8 +1756,11 @@ static int image_overlaps(const GfxImageOut* out, u64 gva, u64 size) {
     return 0;
 }
 static void image_remove(size_t index) {
-    free(g_img_out[index].original);
-    free(g_img_out[index].pages);
+    GfxImageOut* o = &g_img_out[index];
+    image_pages_track(o->pages, o->npages, -1);
+    if (o->unmapped) g_img_unmapped--;
+    free(o->original);
+    free(o->pages);
     memmove(g_img_out + index, g_img_out + index + 1, (g_img_count - index - 1) * sizeof *g_img_out);
     g_img_count--;
     g_gfx_img_any = g_img_count != 0;
@@ -1781,6 +1802,10 @@ void vk_gfx_image_mem_need(u64 gva, u64 size) {
     if (!g_gfx_img_any || g_img_landing || !size) return;
     SNX_ZONE(z, "vk image mem need");
     vk_lock();
+    if (!g_img_unmapped && !pend_hit(&g_img_pages, gva, size)) {
+        vk_unlock();
+        return;
+    }
     g_img_landing = 1;
     for (size_t i = 0; i < g_img_count;)
         if (image_overlaps(&g_img_out[i], gva, size))
@@ -1800,7 +1825,8 @@ int vk_gfx_image_pending(u64 gva, u64 size) {
     int hit = 0;
     if (!g_gfx_img_any || !size) return 0;
     vk_lock();
-    for (size_t i = 0; i < g_img_count && !hit; i++) hit = image_overlaps(&g_img_out[i], gva, size);
+    if (g_img_unmapped || pend_hit(&g_img_pages, gva, size))
+        for (size_t i = 0; i < g_img_count && !hit; i++) hit = image_overlaps(&g_img_out[i], gva, size);
     vk_unlock();
     return hit;
 }

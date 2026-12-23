@@ -42,13 +42,18 @@ static inline int out_pool_bucket(size_t need) {
     return -1;
 }
 
-/* Allocates a GfxOut block from the pool (or calloc fallback). Reused blocks zero only hdr_size. */
+/* Only the header is initialized. The caller supplies the payload, even on a pool miss. */
+static inline void* out_pool_block(size_t size, size_t hdr_size) {
+    void* mem = malloc(size);
+    if (mem && hdr_size) memset(mem, 0, hdr_size < size ? hdr_size : size);
+    return mem;
+}
 static inline void* out_pool_alloc(OutPool* p, size_t need, size_t hdr_size, uint32_t* out_cap) {
     int b = out_pool_bucket(need);
     if (b < 0) {
         p->bypass++;
         *out_cap = 0;
-        return calloc(1, need);
+        return out_pool_block(need, hdr_size);
     }
     size_t cap = out_pool_bucket_cap(b);
     if (p->head[b]) {
@@ -56,11 +61,11 @@ static inline void* out_pool_alloc(OutPool* p, size_t need, size_t hdr_size, uin
         p->head[b] = n->next;
         p->bytes -= cap;
         p->hits++;
-        memset(n, 0, hdr_size);
+        memset(n, 0, hdr_size < cap ? hdr_size : cap);
         *out_cap = (uint32_t)cap;
         return n;
     }
-    void* mem = calloc(1, cap);
+    void* mem = out_pool_block(cap, hdr_size);
     if (!mem) {
         *out_cap = 0;
         return NULL;

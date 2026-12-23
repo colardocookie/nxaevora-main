@@ -64,10 +64,23 @@ u8* g_mem = memory;
 u64 g_as_size = sizeof memory;
 static u64 mapping = 4096;
 static int writeback_direct;
-void pm_lock(PMutex* m) { (void)m; }
-void pm_unlock(PMutex* m) { (void)m; }
+static int queue_locked;
+void pm_lock(PMutex* m) {
+    if (m == &g_rlock) {
+        assert(!queue_locked);
+        queue_locked = 1;
+    }
+}
+void pm_unlock(PMutex* m) {
+    if (m == &g_rlock) {
+        assert(queue_locked);
+        queue_locked = 0;
+    }
+}
 u64 plat_ns(void) { return 0; } /* release.c times its holds only with SNX_ARCEUS_PERF_TIMES */
+void plat_thread_cpu(u64* kernel_ns, u64* user_ns) { *kernel_ns = *user_ns = 0; }
 void pc_init(PCond* c) { (void)c; }
+static unsigned translations;
 void pc_broadcast(PCond* c) {
     (void)c;
     broadcasts++;
@@ -88,9 +101,10 @@ void fatal(const char* fmt, ...) {
     (void)fmt;
     abort();
 }
+static unsigned mask_lines;
 void logf_(int level, const char* fmt, ...) {
     (void)level;
-    (void)fmt;
+    if (strstr(fmt, "perf-release-mask:")) mask_lines++;
 }
 void vk_lock(void) { lock_depth++; }
 /* as device.c's: the outermost unlock signals the event slots the releases under it reached */
@@ -98,14 +112,16 @@ void vk_unlock(void) {
     assert(lock_depth);
     if (!--lock_depth) vk_release_events();
 }
-/* check_release_walks' GPU pages 0x100000 to 0x140000: each page's guest page, 0 for an unmapped one */
+/* GPU pages starting at 0x100000. The extra pages exercise mask capacity. Zero means unmapped. */
 #define WALK_PAGES 64
-static u64 walk_map[WALK_PAGES];
+static u64 walk_map[REL_PM_SLOTS];
 static int walk_on;
 u64 gmmu_translate(u64 address) {
+    translations++;
     if (walk_on) {
         u64 p = (address >> 12) - 0x100;
-        return address >= 0x100000 && p < WALK_PAGES && walk_map[p] ? (walk_map[p] << 12) + (address & 4095) : 0;
+        if (p >= sizeof walk_map / sizeof *walk_map || !walk_map[p]) return 0;
+        return (walk_map[p] << 12) + (address & 4095);
     }
     if (address >= 0x10000 && address < 0x11000) return mapping + (address & 4095);
     if (address >= 0x20000 && address < 0x21000) return 4096 + (address & 4095);
@@ -149,9 +165,11 @@ void syncpt_events(void) {
     events_signaled++;
 }
 /* gmem_write's three steps, as gpu.c makes it of them: perform calls them one by one with the probes on (PERF-32) */
-static unsigned hook_calls, written_calls;
+static unsigned hook_calls, written_calls, last_payload_hooks;
 void gmem_before_write(u64 address, u64 size) {
     assert(lock_depth && vk_result_landing());
+    if (g_rperforming) assert(__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE));
+    if (g_rperforming && g_rtail == g_rhead) last_payload_hooks++;
     hook_calls++;
     vk_release_need(address, size); /* the real memory layer reenters here */
 }
@@ -167,6 +185,7 @@ void gmem_write_raw(u64 address, const void* data, u64 size) {
 }
 void gpu_mem_written(u64 address, u64 size) {
     (void)address, (void)size;
+    if (g_rperforming) assert(__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE));
     written_calls++;
 }
 void gpu_mem_written_by(u64 address, u64 size, GpuWriter who) {
@@ -407,14 +426,20 @@ static u32 walk_rand(u32* s) {
     *s = *s * 1103515245u + 12345u;
     return *s >> 8;
 }
-static void check_release_walks(void) {
+static void check_release_walks(int mask) {
+    g_perf_release_mask = mask;
     u32 seed = 0x5eed1234u;
     u64 tail0 = g_rtail, head0 = g_rhead;
+    const u64 misses = g_rpage_mask.stat_miss;
     unsigned many_one = 0, one_many = 0, latest_not_first = 0, overflowed = 0, matched = 0;
     walk_on = 1;
-    for (int trial = 0; trial < 4000; trial++) {
-        for (int p = 0; p < WALK_PAGES; p++) walk_map[p] = walk_rand(&seed) % 4 ? 1 + walk_rand(&seed) % 7 : 0;
-        u32 n = walk_rand(&seed) % 40;
+    for (int trial = 0; trial < 10000; trial++) {
+        for (int p = 0; p < WALK_PAGES; p++) {
+            const int mapped = (mask && trial % 2) || walk_rand(&seed) % 4;
+            walk_map[p] = mapped ? 1 + walk_rand(&seed) % (trial % 3 ? 7 : WALK_PAGES) : 0;
+        }
+        assert(!g_ractive_payloads);
+        u32 n = trial % 256 ? walk_rand(&seed) % 40 : RQ_N;
         g_rtail = g_rhead = walk_rand(&seed) % (3 * RQ_N); /* a queue that wraps */
         u64 gate = 0, cgate = 0;
         for (u32 i = 0; i < n; i++) {
@@ -429,10 +454,25 @@ static void check_release_walks(void) {
             if (walk_rand(&seed) % 6) { /* a payload, some across a page end, else a syncpoint increment */
                 r->len = 4 * (1 + walk_rand(&seed) % 4);
                 r->gva = 0x100000 + (walk_rand(&seed) % (WALK_PAGES * 4096 - 16));
+                if (mask) {
+                    if (!(trial % 8) && !i) r->gva = 0x100fff;
+                    rix_track(r, g_rhead, 1);
+                } else {
+                    g_ractive_payloads++;
+                }
             }
             g_rhead++;
         }
-        u32 hits_of[40] = {0};
+        if (mask) {
+            for (u64 i = g_rtail + 1; i < g_rhead; i++) {
+                Release* r = &g_rq[i % RQ_N];
+                if (r->gva && walk_rand(&seed) % 5 == 0) {
+                    rix_track(r, i, -1);
+                    r->gva = 0;
+                }
+            }
+        }
+        u32 hits_of[RQ_N] = {0};
         for (int k = 0; k < 6; k++) {
             u64 len = walk_rand(&seed) % 3 == 0 ? 1 + walk_rand(&seed) % (40 * 4096) : 1 + walk_rand(&seed) % 9000;
             u64 gva = 0x100000 + walk_rand(&seed) % (WALK_PAGES * 4096);
@@ -470,15 +510,289 @@ static void check_release_walks(void) {
         u64 g0 = 0, c0 = 0, g1 = 0, c1 = 0;
         int f0 = release_find(0, 0, 0, 1, &g0, &c0), f1 = release_find_runs(0, 0, 0, 1, &g1, &c1);
         assert(f0 == f1 && g0 == g1 && c0 == c1 && f0 == (n != 0));
+        for (u64 i = g_rtail; i < g_rhead; i++) {
+            Release* r = &g_rq[i % RQ_N];
+            if (!r->gva) continue;
+            if (mask)
+                rix_track(r, i, -1);
+            else
+                g_ractive_payloads--;
+        }
+        assert(!g_ractive_payloads && !g_rpage_mask.used && !g_rpage_mask.total && !g_rodd);
     }
     /* the cases the walk had to get right, each met many times */
     assert(many_one > 1000 && one_many > 1000 && latest_not_first > 300 && overflowed > 100 && matched > 3000);
-    walk_on = 0;
+    assert(mask ? g_rpage_mask.stat_miss > misses + 100 : g_rpage_mask.stat_miss == misses);
+    walk_on = g_perf_release_mask = 0;
     g_rtail = tail0;
     g_rhead = head0;
 }
 
-int main(void) {
+/* Synthetic slots let unmapped reports participate without writing guest memory. */
+static void mask_enqueue(u64 addr, u32 len) {
+    Release* r = &g_rq[g_rhead % RQ_N];
+    *r = (Release){.gva = addr, .len = len, .gate = g_rhead + 1, .cgate = g_rhead + 2};
+    rix_track(r, g_rhead++, 1);
+}
+
+static void mask_compare(u64 addr, u64 len) {
+    u64 g0 = 0, c0 = 0, g1 = 0, c1 = 0;
+    const int found = release_find(addr, len, 0, 0, &g0, &c0);
+    assert(release_find_runs(addr, len, 0, 0, &g1, &c1) == found && g0 == g1 && c0 == c1);
+    assert(release_read_runs(addr, len) == release_read_state(addr, len));
+}
+
+static void mask_retire(void) {
+    while (g_rtail < g_rhead) {
+        Release* r = &g_rq[g_rtail % RQ_N];
+        if (r->gva) rix_track(r, g_rtail, -1);
+        g_rtail++;
+    }
+    assert(!g_rpage_mask.used && !g_rpage_mask.untracked_count && !g_rpage_mask.total);
+    assert(!g_ractive_payloads && !g_rodd);
+}
+
+static void check_mixed_mask(void) {
+    const u64 saved = g_rhead;
+    RelPageMask* m = &g_rpage_mask;
+    g_rtail = g_rhead = 0;
+    g_perf_release_mask = 1;
+    mask_enqueue(0x10100, 4);
+    mask_compare(0x10100, 1); /* sequence zero */
+    for (int i = 1; i < 100; i++) mask_enqueue(0x10100 + i * 32, 4);
+    mask_enqueue(0x40000, 4);
+    mask_enqueue(0xffff, 4);
+    assert(m->used == 1 && m->untracked_count == 2 && m->total == 102);
+    const u64 misses = m->stat_miss, hits = m->stat_hit;
+    mask_compare(0x10110, 16);
+    assert(m->stat_miss == misses + 2);
+    mask_compare(0x40001, 1);
+    mask_compare(0x20000, 1);
+    assert(m->stat_hit == hits + 4);
+    mask_enqueue(0x20100, 4);
+    mask_compare(0x10100, 4);
+    mask_compare(0x20000, 0x104); /* newer mapped alias beats the cross-page entry */
+    mask_enqueue(0xffff, 4);
+    mask_compare(0x20000, 0x104); /* now the cross-page entry wins */
+    Release* middle = &g_rq[101];
+    rix_track(middle, 101, -1);
+    middle->gva = 0;
+    assert(!middle->pm_state && m->untracked_count == 2);
+    mask_compare(0x40001, 1);
+
+    const int times = g_perf_times;
+    g_perf_times = 0;
+    vk_release_mask_line(600);
+    g_perf_release_mask = 0;
+    g_perf_times = 1;
+    vk_release_mask_line(600);
+    assert(!mask_lines && m->stat_hit && m->stat_miss);
+    g_perf_release_mask = 1;
+    vk_release_mask_line(600);
+    assert(mask_lines == 1 && !m->stat_hit && !m->stat_miss && !queue_locked);
+    assert(m->pages_max == m->used && m->untracked_max == m->untracked_count);
+    g_perf_times = times;
+    mask_retire();
+
+    /* A mid-queue enable leaves a live payload outside the index. */
+    g_perf_release_mask = 0;
+    mask_enqueue(0x10100, 4);
+    g_perf_release_mask = 1;
+    mask_enqueue(0x10120, 4);
+    mask_compare(0x10100, 4);
+    assert(!m->stat_hit && !m->stat_miss);
+    mask_retire();
+
+    walk_on = 1;
+    for (u32 i = 0; i < RQ_N; i++) walk_map[i] = 2 * (i + 1);
+    const u64 start = g_rhead;
+    for (u32 i = 0; i < RQ_N; i++) {
+        const u32 page = (i + QUERY_RUNS) % RQ_N;
+        mask_enqueue(0x100000 + page * 4096, 4);
+        if (!i) {
+            QueryRuns q;
+            const u64 len = (QUERY_RUNS + 1) * 4096;
+            query_runs(0x100000, len, &q);
+            assert(q.all && !release_index_ready(&q));
+            mask_compare(0x100000, len);
+        }
+    }
+    assert(m->used == RQ_N && m->total == RQ_N && !m->untracked_count);
+    for (u64 i = start; i < g_rhead; i++) mask_compare(g_rq[i % RQ_N].gva, 1);
+    for (u64 i = start + 1; i < g_rhead; i += 3) {
+        Release* r = &g_rq[i % RQ_N];
+        rix_track(r, i, -1);
+        r->gva = 0;
+    }
+    for (u64 i = start; i < g_rhead; i++) mask_compare(g_rq[i % RQ_N].gva, 1);
+    mask_retire();
+    for (u32 h = 0; h < REL_PM_HT_N; h++) assert(!m->ht[h]);
+    g_rhead = g_rtail = saved;
+    walk_on = g_perf_release_mask = 0;
+}
+
+static void check_release_mask(void) {
+    const u64 addr = 0x10100;
+    const u32 value = 17;
+    u64 gate, cgate;
+    QueryRuns q;
+    mapping = 4096;
+    assert(!g_perf_release_mask && !g_rpage_mask.used && !g_rpage_mask.total);
+    for (int enabled = 0; enabled <= 1; enabled++) {
+        g_perf_release_mask = enabled;
+        for (int i = 0; i < 64; i++) vk_release_write(addr + i * 32, &value, 4);
+        assert(g_ractive_payloads == 64 && g_rpage_mask.total == (enabled ? 64 : 0));
+        assert(g_rpage_mask.used == (u32)enabled);
+        query_runs(addr + 16, 16, &q);
+        assert(release_index_ready(&q) == enabled);
+        for (int i = 0; i < 64; i++) {
+            mask_compare(addr + i * 32, 4);
+            mask_compare(addr + i * 32 + 4, 12);
+            mask_compare(addr + i * 32 + 16, 16);
+        }
+        assert(!release_find_runs(addr + 16, 16, 0, 0, &gate, &cgate) && !release_read_runs(addr + 16, 16));
+        assert(release_find_runs(0x20100, 4, 0, 0, &gate, &cgate) && release_read_runs(0x20100, 4) == -1);
+        assert(!release_find_runs(addr + 4, 1, 0, 0, &gate, &cgate)); /* same granule, different byte */
+        assert(g_rpage_mask.total == (enabled ? 64 : 0));
+        Release* oldest = &g_rq[g_rtail % RQ_N];
+        rix_track(oldest, g_rtail, -1);
+        assert(g_rpage_mask.total == (enabled ? 63 : 0));
+        rix_track(oldest, g_rtail, 1);
+        vk_release_drain();
+        assert(!g_rpage_mask.used && !g_rpage_mask.total && !g_ractive_payloads);
+    }
+
+    vk_release_write(addr + 1, &value, 3);
+    assert(g_rodd == 1 && g_rpage_mask.total == 1);
+    assert(release_find_runs(0x20102, 1, 0, 0, &gate, &cgate));
+    g_perf_release_mask = 0;
+    vk_release_drain(); /* a tracked slot still drops its reference */
+    assert(!g_rpage_mask.used && !g_rpage_mask.total && !g_rodd);
+    check_mixed_mask();
+}
+
+static void check_release_cache(void) {
+    const u32 value = 0x1234;
+    u64 gate, cgate;
+    QueryRuns q;
+    mapping = 4096;
+    assert(!g_ractive_payloads && g_rhead == g_rtail);
+    vk_release_write(0x10101, &value, 3); /* unaligned, still a single translation */
+    vk_release_write(0x10200, &value, 4);
+    assert(g_ractive_payloads == 2 && g_rodd == 1);
+    const u64 held = g_rheld;
+    const unsigned wakes = broadcasts;
+    vk_release_need(0x10300, 4);
+    assert(g_rheld == held && broadcasts == wakes);
+    translations = 0;
+    for (int i = 0; i < 100; i++)
+        assert(!release_find_runs(0x10300, 4, 0, 0, &gate, &cgate));
+    assert(translations == 100); /* only the query itself */
+    assert(release_find_runs(0x20103, 1, 0, 0, &gate, &cgate));
+    assert(!release_find_runs(0x20104, 1, 0, 0, &gate, &cgate));
+    vk_release_need(0x20101, 1);
+    assert(broadcasts > wakes && !g_ractive_payloads && !g_rodd);
+
+    /* Cached misses still match their own virtual range. A report spanning
+       two pages needs both translations, even if only the second aliases. */
+    Release r = {.gva = 0x40000, .len = 4};
+    rix_track(&r, 0, 1);
+    query_runs(0x20000, 4, &q);
+    translations = 0;
+    assert(!release_overlaps_runs(&r, &q) && !release_overlaps(&r, 0x20000, 4) && !translations);
+    assert(release_overlaps(&r, 0x40001, 1));
+    rix_track(&r, 0, -1);
+    r = (Release){.gva = 0xffff, .len = 4};
+    rix_track(&r, 0, 1);
+    assert(!r.cpu_valid && release_overlaps_runs(&r, &q) && release_overlaps(&r, 0x20000, 1));
+    rix_track(&r, 0, -1);
+
+    vk_release_incr(15);
+    translations = 0;
+    assert(!release_find_runs(0x10000, 4, 0, 0, &gate, &cgate) && !translations);
+    assert(release_find_runs(0, 0, 15, 0, &gate, &cgate));
+    vk_release_retire(15);
+    assert(!g_ractive_payloads && g_rhead == g_rtail);
+}
+
+static void unhold_submitted(u64 submitted) {
+    vk_lock();
+    vk_release_unhold_submitted(submitted);
+    vk_unlock();
+}
+
+static void check_unhold_submitted(void) {
+    const u64 addr = 0x10100;
+    const u32 value = 42;
+    unsigned wakes = broadcasts;
+    unhold_submitted(10);
+    assert(g_rtail == g_rheld && g_rheld == g_rhead && broadcasts == wakes);
+
+    {
+        const u64 first = g_rhead;
+        wakes = broadcasts;
+        pending = unsubmitted = 0;
+        vk_release_write(addr, &value, 4);
+        pending = unsubmitted = 1;
+        vk_release_write(addr + 4, &value, 4);
+        assert(g_rheld == first && broadcasts == wakes);
+        vk_submit(0, 0, 0);
+        unhold_submitted(next_graphics);
+        assert(g_rheld == first);
+        assert(broadcasts == wakes);
+        vk_release_drain();
+        assert(g_rtail == g_rheld && g_rheld == g_rhead && !g_gpu_releases);
+    }
+
+    const u64 first = g_rhead, gate = vk_submit_number();
+    wakes = broadcasts;
+    vk_release_write(addr, &value, 4);
+    vk_submit(0, 0, 0);
+    vk_release_samples(addr + 16, 16, 3, 10, 11, 0);
+    assert(g_rheld == first && broadcasts == wakes);
+    unhold_submitted(gate - 1);
+    assert(g_rheld == first && broadcasts == wakes);
+    unhold_submitted(gate);
+    assert(g_rheld == first + 1 && broadcasts == wakes + 1);
+    vk_submit(0, 0, 0);
+    unhold_submitted(gate + 1);
+    assert(g_rtail == first && g_rheld == g_rhead && broadcasts == wakes + 1);
+    vk_release_drain();
+    assert(g_rtail == g_rheld && g_rheld == g_rhead && !g_gpu_releases);
+
+    /* Compute alone before the first graphics submit. */
+    const u64 saved = next_graphics;
+    next_graphics = 0;
+    pending = unsubmitted = 0;
+    next_compute = 5;
+    wakes = broadcasts;
+    vk_release_write(addr, &value, 4);
+    assert(!g_rq[g_rtail % RQ_N].gate && g_rq[g_rtail % RQ_N].cgate == 5);
+    unhold_submitted(0);
+    assert(g_rheld == g_rhead && broadcasts == wakes + 1);
+    vk_release_drain();
+    assert(!g_gpu_releases);
+    next_graphics = saved;
+
+    /* Overflow drains the oldest gate synchronously. Only a remaining suffix needs a wake. */
+    pending = unsubmitted = 1;
+    for (int split = 0; split <= 1; split++) {
+        wakes = broadcasts;
+        for (unsigned i = 0; i < RQ_N; i++) {
+            if (split && i == RQ_N / 2) vk_submit(0, 0, 0);
+            vk_release_write(addr, &value, 4);
+        }
+        assert(g_rheld == g_rtail && broadcasts == wakes);
+        vk_release_write(addr, &value, 4);
+        assert(g_rheld == g_rhead - 1 && g_rheld - g_rtail == (split ? RQ_N / 2 : 0));
+        assert(broadcasts == wakes + split);
+        vk_release_drain();
+        assert(g_rtail == g_rheld && g_rheld == g_rhead && !g_gpu_releases);
+    }
+}
+
+int main(int argc, char** argv) {
+    g_perf_pend_bitmap = argc > 1 && !strcmp(argv[1], "--bitmap");
     g_perf_probes = getenv("SNX_TEST_PROBES") != NULL; /* the same checks again with perform's split (PERF-32) */
     if (g_perf_probes) g_perf.sub[0].carry_v = PERF_SUBS; /* slot 0 as in a long run: a gate 0 would show (PERF-33) */
     pending = 1;
@@ -487,9 +801,11 @@ int main(void) {
     next_compute = 0; /* older compute work has landed through another read */
     u8 value = 11;
     vk_release_write(0x10000, &value, 1);
+    assert(g_rpages.mode_set && g_rpages.bitmap == g_perf_pend_bitmap);
     assert(g_rq[1].cgate == 9 && vk_release_value(3) == 1);
     landing_probe = 1;
     vk_release_need(0x20000, 1); /* another GVA names the same backing */
+    assert(last_payload_hooks == 1 && !g_rperforming);
     assert(landing_calls == 1 && completed[3] == 1 && memory[4096] == 11);
     assert(events_signaled == 1 && !events_due); /* the increment's events, at the outermost unlock */
     assert(g_rhead == g_rtail && !g_gpu_releases && !vk_result_landing());
@@ -619,7 +935,8 @@ int main(void) {
     assert(lock_depth == 0 && events_signaled == 3 && !events_due); /* payload writes signal nothing */
 	check_writeback_merge();
     check_landed_record();
-    check_release_walks();
+    check_release_walks(0);
+    check_release_walks(1);
     check_tail();
     /* the release thread wakes only when g_rheld moves: a queued release does not wake it */
     pending = 0;
@@ -674,5 +991,13 @@ int main(void) {
     g_own_any = 0;
     assert(g_perf_probes ? g_perf_vkx.holds > holds && g_perf_vkx.holds_owned == g_perf_vkx.holds - holds
                          : !g_perf_vkx.holds && !g_perf_vkx.holds_owned);
+    check_release_mask();
+    check_release_cache();
+    assert(!g_ractive_payloads);
+    check_unhold_submitted();
+    g_perf_release_mask = 1;
+    check_unhold_submitted(); /* exercise real full-queue slot reuse with the index live */
+    assert(!g_rpage_mask.total && !g_rpage_mask.used && !g_rpage_mask.untracked_count);
+    g_perf_release_mask = 0;
     return 0;
 }
