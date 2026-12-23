@@ -298,6 +298,105 @@ int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, u
     return 1;
 }
 
+static int asagiri_reserve(NvnAsagiriBuffer* out, size_t add) {
+    if (add > (size_t)-1 - out->used) return 0;
+    const size_t need = out->used + add;
+    if (need <= out->cap) return 1;
+    size_t cap = out->cap ? out->cap : OPLIST_MIN_CAPACITY;
+    while (cap < need) {
+        if (cap > (size_t)-1 / 2) { cap = need; break; }
+        cap *= 2;
+    }
+    uint8_t* fresh = realloc(out->data, cap);
+    if (!fresh) return 0;
+    out->data = fresh;
+    out->cap = cap;
+    return 1;
+}
+static int asagiri_append(NvnAsagiriBuffer* out, uint32_t code, const void* raw, uint32_t raw_bytes,
+                          const void* native, uint32_t native_bytes) {
+    if ((raw_bytes && !raw) || (native_bytes && !native) || raw_bytes > UINT32_MAX - native_bytes) return 0;
+    const uint32_t bytes = raw_bytes + native_bytes;
+    const NvnAsagiriEntryHeader header = {code, bytes, raw_bytes, native_bytes};
+    if (!asagiri_reserve(out, sizeof header + (size_t)bytes)) return 0;
+    memcpy(out->data + out->used, &header, sizeof header);
+    if (raw_bytes) memcpy(out->data + out->used + sizeof header, raw, raw_bytes);
+    if (native_bytes) memcpy(out->data + out->used + sizeof header + raw_bytes, native, native_bytes);
+    out->used += sizeof header + bytes;
+    out->ops++;
+    return 1;
+}
+static void asagiri_report(const NvnAsagiriSerializer* ser, const char* what, uint64_t value) {
+    if (ser->log) ser->log(ser->ctx, what, value);
+}
+static int asagiri_list_at(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
+                           const NvnAsagiriSerializer* ser, uint32_t depth, uint32_t* ops_left) {
+    const NvnNativeSide* valid_side = side;
+    if (valid_side && !nvn_side_valid(valid_side)) {
+        if (ser->stats) ser->stats->malformed_sides++;
+        asagiri_report(ser, "side malformed", valid_side->bytes);
+        valid_side = NULL;
+    }
+    size_t side_pos = NVN_SIDE_HEADER_BYTES;
+    uint32_t side_ordinal = 0, side_bytes = 0;
+    const void* side_block = NULL;
+    int have_side = valid_side && nvn_side_next(valid_side, &side_pos, &side_ordinal, &side_block, &side_bytes);
+    size_t pos = 0;
+    uint32_t ordinal = 0;
+    NvnOpHeader header;
+    const void* payload;
+    while (nvn_oplist_next(list, &pos, &header, &payload)) {
+        if (*ops_left == 0) {
+            if (ser->stats) ser->stats->budget_exhausted = 1;
+            asagiri_report(ser, "op budget", NVN_ASAGIRI_OPS_BUDGET);
+            return 1;
+        }
+        (*ops_left)--;
+        while (have_side && side_ordinal < ordinal)
+            have_side = nvn_side_next(valid_side, &side_pos, &side_ordinal, &side_block, &side_bytes);
+        const int matched = have_side && side_ordinal == ordinal;
+        if (header.code == NVN_OP_CALL) {
+            if (header.bytes != sizeof(NvnOpCall)) {
+                if (ser->stats) ser->stats->bad_calls++;
+                asagiri_report(ser, "call size", header.bytes);
+            } else {
+                NvnOpCall call;
+                memcpy(&call, payload, sizeof call);
+                const NvnOpList* target = nvn_list_find(ser->store, call.handle);
+                if (!target) {
+                    if (ser->stats) ser->stats->dead_calls++;
+                    asagiri_report(ser, "call dead", call.handle);
+                } else if (depth >= NVN_CALL_DEPTH_MAX) {
+                    if (ser->stats) ser->stats->depth_skips++;
+                    asagiri_report(ser, "call depth", call.handle);
+                } else if (!asagiri_list_at(out, target, target->side, ser, depth + 1u, ops_left)) {
+                    return 0;
+                }
+            }
+        } else if (!asagiri_append(out, header.code, payload, header.bytes, matched ? side_block : NULL,
+                                   matched ? side_bytes : 0u)) {
+            return 0;
+        }
+        if (matched)
+            have_side = nvn_side_next(valid_side, &side_pos, &side_ordinal, &side_block, &side_bytes);
+        ordinal++;
+    }
+    return 1;
+}
+int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
+                               const NvnAsagiriSerializer* ser) {
+    if (!out || !list || !ser || !ser->store) return 0;
+    out->used = 0;
+    out->ops = 0;
+    uint32_t ops_left = NVN_ASAGIRI_OPS_BUDGET;
+    return asagiri_list_at(out, list, side, ser, 0u, &ops_left);
+}
+void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
+    if (!buffer) return;
+    free(buffer->data);
+    *buffer = (NvnAsagiriBuffer){0};
+}
+
 void nvn_oplist_free(NvnOpList* list) {
     free(list->data);
     free(list->marks); /* the only place marks go (publish moves them with the list) */
