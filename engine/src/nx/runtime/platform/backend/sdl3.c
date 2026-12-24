@@ -1616,7 +1616,27 @@ static void alt_track(const SDL_Event* e) {
     if (e->type != SDL_EVENT_KEY_DOWN && e->type != SDL_EVENT_KEY_UP) return;
     if (e->key.key == SDLK_LALT || e->key.key == SDLK_RALT) g_alt_held = e->type == SDL_EVENT_KEY_DOWN;
 }
+#ifdef __APPLE__
+static int mac_taps_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* opt = getenv("SNX_ARCEUS_MAC_TAPS");
+        enabled = opt && !strcmp(opt, "1");
+    }
+    return enabled;
+}
+#endif
+
 void video_poll(void) {
+#ifdef __APPLE__
+    const int taps = !g_opt_headless && mac_taps_enabled();
+    /* Keep only mapped downs that passed the event handlers. Check the slot again after hotplug. */
+    HidTaps edges = {0};
+    u32 edge_id[HID_PADS] = {0};
+    static int last_setting = -1;
+    int lost_focus = 0;
+    const int capturing = taps && __atomic_load_n(&g_keycap, __ATOMIC_ACQUIRE) == KEYCAP_WAIT;
+#endif
     SDL_Event e;
     char* left = __atomic_load_n(&g_fatal_left, __ATOMIC_ACQUIRE);
     if (left) { /* another thread's fatal error, left for this thread to show */
@@ -1634,6 +1654,9 @@ void video_poll(void) {
     overlay_actions_apply();
     overlay_about_apply();
     while (!g_opt_headless && SDL_PollEvent(&e)) {
+#ifdef __APPLE__
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) lost_focus = 1;
+#endif
         alt_track(&e);
         /* SDL3 puts the clipboard on the main thread: read a Ctrl+V of the software keyboard's ImGui dialog here and
            give it to the dialog as text, so the paste follows the same insert rule as the typed text */
@@ -1680,6 +1703,18 @@ void video_poll(void) {
                 if (input_mode_accept(input_mode_current(), INPUT_CLASS_MOUSE) && !mouse_look_event(&e)) touch_mouse(&e);
                 break;
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+#ifdef __APPLE__
+                if (taps && input_mode_accept(input_mode_current(), INPUT_CLASS_GAMEPAD)) {
+                    for (int i = 0; i < HID_PADS; i++) {
+                        if (gamepad_slot_id(i) != e.gbutton.which) continue;
+                        if (edge_id[i] != e.gbutton.which) edges.pad[i] = 0;
+                        edge_id[i] = e.gbutton.which;
+                        edges.pad[i] |= gamepad_button(e.gbutton.which, e.gbutton.button);
+                        break;
+                    }
+                }
+#endif
+                /* fall through */
             case SDL_EVENT_GAMEPAD_AXIS_MOTION:
                 if (input_mode_pad_releases_mouse(input_mode_current())) mouse_pad_input(&e);
                 break;
@@ -1709,6 +1744,9 @@ void video_poll(void) {
                 if (key_ok && !e.key.repeat) {
                     g_key_bits[e.key.scancode] = keymap(e.key.scancode);
                     keys_held |= g_key_bits[e.key.scancode];
+#ifdef __APPLE__
+                    if (taps) edges.keys |= g_key_bits[e.key.scancode] & 0xffffu;
+#endif
                 }
                 break;
             }
@@ -1758,6 +1796,11 @@ void video_poll(void) {
     int key_ok = input_mode_accept(mode, INPUT_CLASS_KEY);
     int mouse_ok = input_mode_accept(mode, INPUT_CLASS_MOUSE);
     int pad_ok = input_mode_accept(mode, INPUT_CLASS_GAMEPAD);
+#ifdef __APPLE__
+    const int quarantine = taps && (lost_focus || !g_win || SDL_GetKeyboardFocus() != g_win ||
+                                     prepare_screen_shown() || g_press.listening);
+    if (quarantine) keys_release_all();
+#endif
     u64 s = unattended_buttons(), k = (key_ok ? keys_held : 0) | s | (mouse_ok ? g_mouse_buttons : 0);
     if (s & ~script_was & SNX_SCRIPT_HOME) {
         ui_lock();
@@ -1771,6 +1814,11 @@ void video_poll(void) {
     input_key_sticks(k, st);
     pm_lock(&g_host.hid.input_lock);
     touch_lift();
+#ifdef __APPLE__
+    const int mode_changed = last_setting != -1 && last_setting != g_settings.input_mode;
+    last_setting = g_settings.input_mode;
+    if (taps && mode_changed) memset(&g_hid_taps, 0, sizeof g_hid_taps);
+#endif
     /* Each SDL slot is one guest Npad. Keyboard, scripted and on-screen input also drive No1. */
     static u32 previous_ids[SNX_GAMEPADS];
     pad0[0] = pad0[1] = pad0[2] = pad0[3] = 0;
@@ -1782,6 +1830,9 @@ void video_poll(void) {
         int connected = id != 0;
         /* A disconnect and replacement can happen in one poll. Do not send the old player's rumble to the new pad. */
         if (previous_ids[i] != id) {
+#ifdef __APPLE__
+            g_hid_taps.pad[i] = 0;
+#endif
             __atomic_store_n(&player->rumble[0], 0, __ATOMIC_RELAXED);
             __atomic_store_n(&player->rumble[1], 0, __ATOMIC_RELAXED);
             if (i)
@@ -1791,6 +1842,14 @@ void video_poll(void) {
             previous_ids[i] = id;
         }
         gamepad_state_slot(i, &one_buttons, one_sticks);
+#ifdef __APPLE__
+        if (taps) {
+            u64* held = i ? &g_menu_held_extra[i - 1] : &g_menu_held_pad0;
+            if (connected && pad_ok && edge_id[i] == id) g_hid_taps.pad[i] |= edges.pad[i] & ~*held;
+            if (quarantine || keycap_pad_hold()) *held |= one_buttons;
+            if (mode_changed) *held |= one_buttons & ~edges.pad[i];
+        }
+#endif
         if (!pad_ok) { /* the Keyboard and mouse mode: the pad has no effect on the game */
             one_buttons = 0;
             one_sticks[0] = one_sticks[1] = one_sticks[2] = one_sticks[3] = 0;
@@ -1843,6 +1902,16 @@ void video_poll(void) {
         if ((acts & SNX_VPAD_DO_BUZZ) && g_buzzer) SDL_PlayHapticRumble(g_buzzer, 0.5f, 15);
     }
     int menu_active = menu_had || vpad_editing() || overlay_keyboard_shown() || engine_menu_active();
+#ifdef __APPLE__
+    if (taps) {
+        /* A gate also cancels edges from earlier polls that HID has not sampled yet. */
+        if (quarantine || menu_active || capturing || capture_pad) {
+            memset(&g_hid_taps, 0, sizeof g_hid_taps);
+        } else if (key_ok) {
+            g_hid_taps.keys |= edges.keys & ~g_menu_held;
+        }
+    }
+#endif
     u64 pad0_buttons = g_hle.hid.pad1.buttons;
     InputPlayer1MergeIn merge_in = {
         .nonpad_buttons = nonpad,

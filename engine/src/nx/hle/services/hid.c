@@ -345,6 +345,10 @@ static void hid_six_axis(int e, u32 lifo, const HidSource* s, int dev, u64 dt) {
 }
 
 /* ============================================================ the update */
+#ifdef __APPLE__
+HidTaps g_hid_taps;
+#endif
+
 /* the frontend's players, taken at 60 Hz: a replaced controller ends the splits and merges it was in, and starts
    its sensors over */
 static void hid_take_input(TouchState* touch) {
@@ -353,6 +357,12 @@ static void hid_take_input(TouchState* touch) {
     pm_lock(&g_host.hid.input_lock);
     now[0] = g_hle.hid.pad1;
     memcpy(now + 1, g_hle.hid.pad_extra, sizeof g_hle.hid.pad_extra);
+#ifdef __APPLE__
+    /* Only the sampled copy gets the edge. A second sample sees the real held levels again. */
+    now[0].buttons |= g_hid_taps.keys;
+    for (p = 0; p < HID_PADS; p++) now[p].buttons |= g_hid_taps.pad[p];
+    memset(&g_hid_taps, 0, sizeof g_hid_taps);
+#endif
     *touch = g_hle.hid.touch;
     pm_unlock(&g_host.hid.input_lock);
     for (p = 0; p < HID_PADS; p++) {
