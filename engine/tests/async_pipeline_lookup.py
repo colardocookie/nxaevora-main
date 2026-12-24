@@ -151,12 +151,14 @@ int main(void) {
     VkSh stages[5] = {0};
     VkSh* v = stages;
     const char* value = NULL;
+#define apple_perf_env(name, fallback) getenv(name)
 #define getenv(name) (assert(!strcmp(name, "SNX_ARCEUS_ASYNC_PIPELINES")), value)
     for (int enabled = 0; enabled <= 1; enabled++) {
-        value = enabled ? "1" : NULL;
+        value = enabled ? "1" : "0";
 """ + startup + r"""
         assert(g_perf_async_pipelines == enabled);
     }
+#undef apple_perf_env
 #undef getenv
     assert(!draw_mesh(v, NULL, NULL, NULL, NULL, 0));
     assert(discarded == 1 && g_vk_skipped == 1);

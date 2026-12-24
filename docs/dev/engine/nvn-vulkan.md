@@ -321,7 +321,7 @@ The diagnostics are in `engine/src/nx/gpu/nvn/diag/`:
 
 The NVN settings and their defaults are in `engine/src/nx/runtime/settings.txt`: `nvn_trace` 0, `nvn_legacy` 0, `nvn_drawrec` 0, `nvn_measure` 0, `nvn_native_missing` 1, `nvn_selftest` 0, `nvn_selftest_mutate` empty and `nvn_exectest` 0.
 
-`SNX_ARCEUS_PERF_TEX_BIND_FAST` takes a single digit from 0 to 7 at startup. The default is 0.
+`SNX_ARCEUS_PERF_TEX_BIND_FAST` takes a single digit from 0 to 7 at startup. The default is 7 on Apple and 0 elsewhere.
 Set it to 0 to disable all three optimizations. Empty and invalid values also select 0.
 Add the values below to select a subset.
 
@@ -331,7 +331,7 @@ Add the values below to select a subset.
 | 2 | The sampler when those inputs, shadow comparison, anisotropy and mip bias match. |
 | 4 | A clean check for an uploaded texture in the same frame while GPU writes, CPU write tracking and the set of drawn targets stay unchanged. Pending compute work forces a recheck. |
 
-Native NVN replay reads `SNX_ARCEUS_PERF_BIND_DEDUPE` at startup. The default is 0. Use a single
+Native NVN replay reads `SNX_ARCEUS_PERF_BIND_DEDUPE` at startup. The default is 7 on Apple and 0 elsewhere. Use a single
 digit from 0 to 7 and add the values below to combine them. A repeated graphics bind can be skipped
 only after the same slot was sent successfully in this frame job. A replacement clears that record
 even if the next send fails. Compute and transform feedback keep their existing paths.
