@@ -1148,6 +1148,9 @@ static u64 finger_id(const SDL_TouchFingerEvent* f) {
     return (u64)f->fingerID | (f->touchID == SDL_PEN_TOUCHID ? 1ull << 63 : 0);
 }
 static u64 g_menu_pointer_finger; /* the finger that drives the engine menu's pointer, 0 when none */
+#ifdef __APPLE__
+static int g_menu_opened; /* It can also close in the same poll. */
+#endif
 /* The menu of this run: the engine menu while the Dear ImGui windows run, else none. */
 static int engine_choice(void) { return engine_menu_choice(imgui_input_state()); }
 /* One line, once per run: an opener found no menu because the engine menu's windows did not start. */
@@ -1163,6 +1166,9 @@ static void game_menu_toggle(void) {
     }
     int was = engine_menu_active();
     engine_menu_toggle();
+#ifdef __APPLE__
+    if (!was) g_menu_opened = 1;
+#endif
     if (!was) g_menu_pointer_finger = 0; /* a new open starts with no finger */
     vpad_release();
     keys_release_all();
@@ -1655,7 +1661,11 @@ void video_poll(void) {
     overlay_about_apply();
     while (!g_opt_headless && SDL_PollEvent(&e)) {
 #ifdef __APPLE__
-        if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) lost_focus = 1;
+        if (taps && e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+            /* Drop earlier presses, but allow fresh background pad events later in this poll. */
+            memset(&edges, 0, sizeof edges);
+            lost_focus = 1;
+        }
 #endif
         alt_track(&e);
         /* SDL3 puts the clipboard on the main thread: read a Ctrl+V of the software keyboard's ImGui dialog here and
@@ -1797,9 +1807,10 @@ void video_poll(void) {
     int mouse_ok = input_mode_accept(mode, INPUT_CLASS_MOUSE);
     int pad_ok = input_mode_accept(mode, INPUT_CLASS_GAMEPAD);
 #ifdef __APPLE__
-    const int quarantine = taps && (lost_focus || !g_win || SDL_GetKeyboardFocus() != g_win ||
-                                     prepare_screen_shown() || g_press.listening);
-    if (quarantine) keys_release_all();
+    const int unfocused = taps && (lost_focus || !g_win || SDL_GetKeyboardFocus() != g_win);
+    const int quarantine = taps && (prepare_screen_shown() || g_press.listening ||
+                                     (unfocused && !g_settings.background_input));
+    if (unfocused || quarantine) keys_release_all();
 #endif
     u64 s = unattended_buttons(), k = (key_ok ? keys_held : 0) | s | (mouse_ok ? g_mouse_buttons : 0);
     if (s & ~script_was & SNX_SCRIPT_HOME) {
@@ -1817,7 +1828,7 @@ void video_poll(void) {
 #ifdef __APPLE__
     const int mode_changed = last_setting != -1 && last_setting != g_settings.input_mode;
     last_setting = g_settings.input_mode;
-    if (taps && mode_changed) memset(&g_hid_taps, 0, sizeof g_hid_taps);
+    if (taps && (mode_changed || lost_focus)) memset(&g_hid_taps, 0, sizeof g_hid_taps);
 #endif
     /* Each SDL slot is one guest Npad. Keyboard, scripted and on-screen input also drive No1. */
     static u32 previous_ids[SNX_GAMEPADS];
@@ -1905,12 +1916,15 @@ void video_poll(void) {
 #ifdef __APPLE__
     if (taps) {
         /* A gate also cancels edges from earlier polls that HID has not sampled yet. */
-        if (quarantine || menu_active || capturing || capture_pad) {
+        if (quarantine || menu_active || g_menu_opened || capturing || capture_pad) {
             memset(&g_hid_taps, 0, sizeof g_hid_taps);
+        } else if (unfocused) {
+            g_hid_taps.keys = 0;
         } else if (key_ok) {
             g_hid_taps.keys |= edges.keys & ~g_menu_held;
         }
     }
+    g_menu_opened = 0;
 #endif
     u64 pad0_buttons = g_hle.hid.pad1.buttons;
     InputPlayer1MergeIn merge_in = {
