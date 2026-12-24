@@ -793,7 +793,7 @@ void vk_release_before_write(u64 gva, u64 len) {
         const Release* q = &g_rq[i % RQ_N];
         if (!release_overlaps(q, gva, len)) {
             /* A reader can poll a later payload or wait on a syncpoint before the overwrite lands. */
-            if (overlap && (q->gva ? !q->superseded : q->id < SYNC_N)) {
+            if (overlap && (q->gva ? !q->superseded : q->id < SYNCPT_IDS)) {
                 ordered = 1;
                 break;
             }

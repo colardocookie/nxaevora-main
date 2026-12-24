@@ -57,7 +57,7 @@ static unsigned lock_depth, landing_calls, payload_writes, submits, query_reads,
 static int events_due;
 static u64 next_compute, next_graphics = 1, waited_compute, waited_graphics;
 static int pending, unsubmitted, landing_probe, other_pending;
-static u32 completed[128];
+static u32 completed[SYNCPT_IDS];
 static u8 memory[0x8000];
 /* the guest address space is that memory: vk_write_changed refuses to compare bytes inside it */
 u8* g_mem = memory;
@@ -159,7 +159,7 @@ void syncpt_incr(u32 id) {
     assert(compute_landed && graphics_landed && !vk_result_landing());
     completed[id]++;
 }
-u32 syncpt_read(u32 id) { return id < 128 ? completed[id] : 0; }
+u32 syncpt_read(u32 id) { return id < SYNCPT_IDS ? completed[id] : 0; }
 /* under vk_lock, so the events it reaches wait for vk_unlock (memory/own.c's traps are answered under vk_lock) */
 void syncpt_add_quiet(u32 id, u32 n) {
     assert(lock_depth && vk_result_landing());
@@ -824,7 +824,7 @@ static void check_unhold_submitted(void) {
     }
 }
 
-static void check_supersede(int runs) {
+static void check_supersede(int runs, u32 sync_id) {
     g_perf_storage_walk = runs;
     job_known = 2;
     pending = unsubmitted = 1;
@@ -885,23 +885,23 @@ static void check_supersede(int runs) {
     /* The replacement is still unwritten when a waiter sees the increment. */
     memset(memory + mapping + 0x100, 0, 4);
     const u64 report = g_rhead;
-    const u32 count = completed[8];
+    const u32 count = completed[sync_id];
     vk_release_write(addr, &value, 4);
-    vk_release_incr(8);
+    vk_release_incr(sync_id);
     expected_report = value;
     vk_release_before_write(addr, 4);
     assert(!g_rq[report % RQ_N].superseded && payload_writes == writes + 7);
     vk_release_drain();
-    assert(completed[8] == count + 1);
+    assert(completed[sync_id] == count + 1);
     expected_report = 0;
 
     /* An older increment cannot observe this report. */
-    vk_release_incr(8);
+    vk_release_incr(sync_id);
     vk_release_write(addr, &value, 4);
     vk_release_before_write(addr, 4);
     assert(g_rq[(g_rhead - 1) % RQ_N].superseded);
     vk_release_drain();
-    assert(completed[8] == count + 2 && payload_writes == writes + 7);
+    assert(completed[sync_id] == count + 2 && payload_writes == writes + 7);
 
     /* A CPU polling the second address must see the first report when it wakes. */
     memset(memory + mapping + 0x100, 0, 8);
@@ -1200,8 +1200,10 @@ int main(int argc, char** argv) {
     g_perf_release_mask = 0;
     for (int mask = 0; mask <= 1; mask++) {
         g_perf_release_mask = mask;
-        check_supersede(0);
-        check_supersede(1);
+        check_supersede(0, 8);
+        check_supersede(1, 8);
+        check_supersede(0, SYNCPT_N);
+        check_supersede(1, SYNCPT_N);
         assert(!g_rpage_mask.total && !g_rpage_mask.used && !g_rpage_mask.untracked_count);
         assert(!g_ractive_payloads && !g_rperforming && !g_gpu_releases);
     }
