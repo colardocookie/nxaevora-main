@@ -1018,6 +1018,10 @@ if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME bind_dedupe_replay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/bind_dedupe_replay.py"
              "${CMAKE_C_COMPILER}")
 endif()
+
+add_executable(snx-test-rec-sync rec_sync.c)
+snx_test_target(snx-test-rec-sync 11)
+add_test(NAME rec_sync COMMAND snx-test-rec-sync)
 add_executable(snx-test-guest-read-gpu guest_read_gpu.c)
 snx_test_target(snx-test-guest-read-gpu 11)
 add_test(NAME guest_read_gpu COMMAND snx-test-guest-read-gpu)

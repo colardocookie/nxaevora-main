@@ -855,6 +855,7 @@ static inline int perf_level(const char* v, int lo, int top) {
 }
 extern int g_perf_ftz_unfused_fma;
 extern int g_perf_async_pipelines;
+extern int g_perf_rec_sync;
 extern int g_perf_uma_own;
 extern int g_perf_blit_async;
 extern int g_perf_pipe_overlap;

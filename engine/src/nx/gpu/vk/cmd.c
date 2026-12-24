@@ -6,6 +6,7 @@
    buffers), a ring its storage results are copied back into for the CPU, descriptor pools, and the resources to
    destroy once its work is done; none of them is reused before its last submission has finished. Ending a frame at a
    submit would reset them mid-draw, and wait for the GPU at every submit. */
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include "nx/runtime/platform/log.h"
@@ -17,6 +18,7 @@
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/vk/uma_own.h"
+#include "nx/gpu/vk/rec_sync.h"
 #include "nx/gpu/vk/land_sections.h"
 #include "nx/runtime/platform/plat.h"
 #include "common/utilities/common.h"
@@ -400,15 +402,18 @@ VkCommandBuffer vk_cmd(void) {
             /* the pool's command buffers may still be recording on the recording thread, and a pool is used by one
                thread at a time. A frame's slot only grows to its most submissions, so this is rare */
             vk_rec_sync();
+            const u32 add = vk_rec_cb_grow((u32)f->ncb, (g_perf_rec_sync & 2) != 0);
+            if ((u64)f->ncb + add > (u64)INT_MAX || (u64)(f->ncb + add) > SIZE_MAX / sizeof *f->cbs)
+                fatal("vulkan: out of memory for command buffers");
             VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
                                               .commandPool = f->pool,
                                               .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                                              .commandBufferCount = 1};
-            VkCommandBuffer* cbs = realloc(f->cbs, sizeof *cbs * (f->ncb + 1));
+                                              .commandBufferCount = add};
+            VkCommandBuffer* cbs = realloc(f->cbs, sizeof *cbs * (size_t)(f->ncb + (int)add));
             if (!cbs) fatal("vulkan: out of memory for command buffers");
             f->cbs = cbs;
             VK_OK(vkAllocateCommandBuffers(g_vk.dev, &ai, &f->cbs[f->ncb]));
-            f->ncb++;
+            f->ncb += (int)add;
         }
         vk_rec_begin(f->cbs[f->icb]);
         f->recording = 1;
