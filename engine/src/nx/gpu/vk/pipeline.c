@@ -1200,9 +1200,11 @@ VkPipeline vk_pipeline_get(const PipeKey* k) {
    frame and the recording thread waits for each pipeline when it reaches its bind (vk_pipeline_resolve). A burst of
    new pipelines (a first run makes hundreds as views come into sight, 87 ms each on one driver without its cache)
    is made by the workers side by side while the frame is decoded, where the GPU thread made them one after another
-   and stopped the game for 45 s once. No draw is skipped for them */
-VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
-    if (!vk_rec_threaded()) return vk_pipeline_get(k);
+   and stopped the game for 45 s once. With skipping enabled an eligible draw can instead leave the pipeline
+   queued for the next draw, without handing the recording thread a stand-in it would have to wait for. */
+VkPipeline vk_pipeline_get_async(const PipeKey* k, int allow_skip, int* skipped) {
+    if (skipped) *skipped = 0;
+    if (!allow_skip && !vk_rec_threaded()) return vk_pipeline_get(k);
     int found;
     Pipe* p = pipe_entry(k, &found);
     if (!p) return VK_NULL_HANDLE;
@@ -1228,9 +1230,25 @@ VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
             return p->p;
         }
     }
+    if (allow_skip) {
+        if (__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE)) return p->p;
+        if (g_vk.has_pipe_parts) {
+            VkPipeline fast = __atomic_load_n(&p->fast, __ATOMIC_ACQUIRE);
+            if (fast) return vk_rec_threaded() ? pipe_standin(p) : fast;
+        }
+        if (found) {
+            pm_lock(&g_pj_lock);
+            int workers = pipe_workers();
+            pm_unlock(&g_pj_lock);
+            if (!workers) return pipe_wait_here(p);
+        }
+        if (skipped) *skipped = 1;
+        return VK_NULL_HANDLE;
+    }
     VkPipeline s = pipe_standin(p);
     return s ? s : pipe_wait_here(p);
 }
+VkPipeline vk_pipeline_get_deferred(const PipeKey* k) { return vk_pipeline_get_async(k, 0, NULL); }
 /* 1 with the pipeline a stand-in names now in *out: the complete one once ready (VK_NULL_HANDLE when it couldn't be
    made), else its fast link. 0 while there is neither */
 static int pipe_now(Pipe* p, VkPipeline* out) {
@@ -1615,7 +1633,6 @@ static void pf_key(char* out, size_t n, size_t* guest) {
                   (u32)g_shader_tessellation,
                   (u32)g_shader_clock_scopes,
                   (u32)g_vk_flush_denorm,
-                  (u32)g_vk_ftz,
                   (u32)g_vk_preserve_infnan,
                   (u32)g_vk_preserve_infnan64,
                   (u32)g_vk_subgroup_stages,

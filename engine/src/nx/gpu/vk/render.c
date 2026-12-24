@@ -33,6 +33,9 @@
 #include "nx/gpu/vk/internal_spv.h"
 #include "nx/runtime/platform/tracy.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/async_pipelines.h"
+
+int g_perf_async_pipelines;
 #include "nx/gpu/vk/xfb_order.h"
 
 /* a GPU write to a target's guest range; an unknown size stays as len 0 */
@@ -3744,6 +3747,8 @@ static void record_draw_call(VkCommandBuffer cb, int indexed, VkBuffer ibuf, VkD
     pred_end(cb, pred);
 }
 
+static int shader_has_storage(const VkSh* s) { return s && (s->si.ngbuf || s->si.nimg); }
+
 static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,
                         u32 base_instance, u32 instances, PerfDrawSubOpen* perf_sub);
 /* a draw as a profiler zone (SNX_TRACY builds), around its many ways out */
@@ -4641,6 +4646,7 @@ retry:
        the key, where the table hashed all of it each draw. Pipelines and modules live as long as the run, so the
        handle stays good, a stand-in for one still being made too (vk_pipeline_get_deferred) */
     VkPipeline pipe;
+    int async_skipped = 0;
     PERF_SUB(PDS_NONE);
     PERF_DRAW_BEGIN(PD_PIPE);
     if (kept) {
@@ -4655,7 +4661,13 @@ retry:
         }
     } else if (g_draw.pipe && !memcmp(k, &g_draw.k, sizeof *k))
         pipe = g_draw.pipe;
-    else
+    else if (g_perf_async_pipelines) {
+        const int storage_access = shader_has_storage(vs) || shader_has_storage(fs) || shader_has_storage(gs) ||
+                                   shader_has_storage(tcs) || shader_has_storage(tes);
+        const int allow_skip = vk_async_pipelines_allow_skip(g_perf_async_pipelines, 0, xfb_on, bls_diff,
+                                                             storage_access, count, instances);
+        pipe = vk_pipeline_get_async(k, allow_skip, &async_skipped);
+    } else
         pipe = vk_pipeline_get_deferred(k);
     if (!pipe) {
         draw_images_discard(&images);

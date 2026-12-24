@@ -1142,6 +1142,8 @@ int vk_pipeline_worker_count(int setting, int cpus);
 /* a draw's pipeline: the pipeline, or a stand-in the recording thread waits for at its bind (vk_pipeline_resolve, the
    pipeline a stand-in names, or h itself) */
 VkPipeline vk_pipeline_get_deferred(const PipeKey* k);
+/* A skipped draw leaves the pipeline queued. A failed pipeline returns NULL without setting skipped. */
+VkPipeline vk_pipeline_get_async(const PipeKey* k, int allow_skip, int* skipped);
 VkPipeline vk_pipeline_resolve(VkPipeline h);
 /* the pipeline h names when it is ready, else h itself, without waiting: a stand-in and its pipeline are one */
 VkPipeline vk_pipeline_ready(VkPipeline h);

@@ -44,6 +44,7 @@
 #include "nx/gpu/vk/pend_gain.h"
 #include "nx/gpu/vk/dyn_ubo.h"
 #include "nx/gpu/vk/ftz_probe_check.h"
+#include "nx/gpu/vk/async_pipelines.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/landing.h"
@@ -973,6 +974,9 @@ int snx_main(int argc, char** argv) {
         int ftz_unfused_bad;
         g_perf_ftz_unfused_fma = vk_ftz_unfused_fma_parse(getenv("SNX_ARCEUS_PERF_FTZ_UNFUSED_FMA"), &ftz_unfused_bad);
         if (ftz_unfused_bad) WARN("SNX_ARCEUS_PERF_FTZ_UNFUSED_FMA expects 0 or 1, keeping off\n");
+        int async_bad;
+        g_perf_async_pipelines = vk_async_pipelines_parse(getenv("SNX_ARCEUS_ASYNC_PIPELINES"), &async_bad);
+        if (async_bad) WARN("SNX_ARCEUS_ASYNC_PIPELINES expects 0 or 1, keeping off\n");
         int defer_clear_bad;
         g_perf_defer_clear = vk_defer_clear_parse(apple_perf_env("SNX_ARCEUS_PERF_DEFER_CLEAR", "3"), &defer_clear_bad);
         if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1, 2 or 3, keeping off\n");
