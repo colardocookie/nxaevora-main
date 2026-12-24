@@ -5,6 +5,7 @@
    handler stops the game unless nvn_native_missing=0. The hook order and the trace are in nvn-design.md, 2-3 and
    2-6. */
 #include "nx/gpu/nvn/nvn_native.h"
+#include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_build.h"
 #include "nx/gpu/nvn/nvn_cmdlist.h"
 #include "nx/gpu/nvn/nvn_frame.h"
@@ -1319,10 +1320,21 @@ static void h_buffer_invalidate_mapped_range(CPU* c, u64 entry) {
     (void)entry;
     host_cache_range_noop("nvnBufferInvalidateMappedRange");
 }
+/* Caller holds objs_lock. A mapped flush moves no bytes, but cached images can still contain old data.
+   Snapshot the CPU address here and publish to its GPU aliases after releasing the lock. */
+static u64 mapped_flush_address(u64 handle, u64 offset, u64 size) {
+    const MemoryPoolRec* pool = known_record(handle, NVN_OBJ_MEMORY_POOL);
+    if (!pool || !size || !nvn_pool_range_fits(pool->size, offset, size)) return 0;
+    const u64 base = nvn_memory_pool_map(pool->flags, pool->storage);
+    return base ? base + offset : 0;
+}
 static void h_memory_pool_flush_mapped_range(CPU* c, u64 entry) {
-    (void)c;
     (void)entry;
-    host_cache_range_noop("nvnMemoryPoolFlushMappedRange");
+    const u64 size = c->x[2];
+    objs_lock_take();
+    const u64 cpu = mapped_flush_address(c->x[0], c->x[1], size);
+    pm_unlock(&objs_lock);
+    if (cpu) gpu_mem_written_cpu(cpu, size);
 }
 static void h_memory_pool_invalidate_mapped_range(CPU* c, u64 entry) {
     (void)c;
@@ -2980,22 +2992,25 @@ static void h_texture_finalize(CPU* c, u64 entry) {
     nvn_objtab_native_finalize(&objs, c->x[0], NVN_OBJ_TEXTURE);
     pm_unlock(&objs_lock);
 }
-/* The library flushes or invalidates the pool cache and moves no data; the host write tracking already covers the pool. */
-static void texture_cache_noop(CPU* c, const char* name) {
+static void h_texture_flush_texels(CPU* c, u64 entry) {
+    (void)entry;
+    /* The view/region can be absent. Bound the notice to the backing allocation of this texture. */
+    objs_lock_take();
+    const TextureRec* t = known_record(c->x[0], NVN_OBJ_TEXTURE);
+    const u64 size = t ? t->layout.size : 0;
+    const u64 cpu = t ? mapped_flush_address(t->builder.pool, t->builder.offset, size) : 0;
+    pm_unlock(&objs_lock);
+    if (cpu) gpu_mem_written_cpu(cpu, size);
+}
+static void h_texture_invalidate_texels(CPU* c, u64 entry) {
+    (void)entry;
+    const char* name = "nvnTextureInvalidateTexels";
     objs_lock_take();
     if (!known_record(c->x[0], NVN_OBJ_TEXTURE))
         LOG("nvn-native: %s unknown texture=%llx\n", name, (unsigned long long)c->x[0]);
     else
         LOG_LIMIT(1, "nvn-native: %s is a no-op (the renderer reads the same host memory)\n", name);
     pm_unlock(&objs_lock);
-}
-static void h_texture_flush_texels(CPU* c, u64 entry) {
-    (void)entry;
-    texture_cache_noop(c, "nvnTextureFlushTexels");
-}
-static void h_texture_invalidate_texels(CPU* c, u64 entry) {
-    (void)entry;
-    texture_cache_noop(c, "nvnTextureInvalidateTexels");
 }
 
 /* nvnTextureWriteTexels: texel data of a tightly packed linear source goes into the block linear bytes of a texture.
@@ -3237,9 +3252,18 @@ static void texture_transfer(CPU* c, const char* operation, int to_texture, uint
                              uint32_t image_stride) {
     objs_lock_take();
     TextureWriteCall call;
-    if (texture_write_check(c, &call, operation, to_texture, row_stride, image_stride))
+    u64 cpu = 0, size = 0;
+    if (texture_write_check(c, &call, operation, to_texture, row_stride, image_stride)) {
         for (uint32_t i = 0; i < call.layer_count; i++) texture_write_slice(&call, i, to_texture);
+        if (to_texture) {
+            /* One notice enclosing the validated levels, even for a multi-slice write. */
+            const u64 stride = call.texture->layout.dim == 3 ? 0 : call.texture->layout.layer_stride;
+            cpu = call.pool->storage + call.texture->builder.offset + call.level.offset + call.layer_first * stride;
+            size = call.level.size + (call.layer_count - 1) * stride;
+        }
+    }
     pm_unlock(&objs_lock);
+    if (size) gpu_mem_written_cpu(cpu, size);
 }
 static void h_texture_write_texels(CPU* c, u64 entry) {
     (void)entry;

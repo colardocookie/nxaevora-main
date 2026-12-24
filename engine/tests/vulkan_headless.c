@@ -17,6 +17,8 @@
 #include "nx/memory/own.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/backend.h"
+#include "nx/gpu/nvn/nvn_native.h"
+#include "atlas_probe_spv.h"
 #include "spirv_emitter_fixture.h"
 #include "support/dma_ref.h"
 #include "support/fermi2d_ref.h"
@@ -1330,6 +1332,8 @@ static int check_rt_overlap(void) {
 #include "vulkan_mesh_inputs.inc"
 #include "vulkan_xs1_pose.inc"
 #include "vulkan_targetless_stores.inc"
+#include "vulkan_atlas.inc"
+#include "vulkan_nvn_atlas.inc"
 
 /* Compare the contiguous sampler with the original slice walk. On fallback, also check the
    eligibility decision directly so an always-disabled fast path cannot pass by equality. */
@@ -1407,6 +1411,7 @@ static int check_sample_peek(void) {
 }
 
 int main(int argc, char** argv) {
+    if (getenv("SNX_TEST_ATLAS_ONLY")) setvbuf(stdout, NULL, _IONBF, 0);
     const u32 w = 32, h = 16;
     const u64 address = HEAP_BASE;
     const i32 full[4] = {0, 0, 0, 0}, crop[4] = {4, 2, 20, 10};
@@ -1424,6 +1429,17 @@ int main(int argc, char** argv) {
     g_settings.vulkan_video_decode = 1; /* a Vulkan Video decode queue where the device has one (lavapipe has none) */
     video_init("Headless Vulkan fixture", "");
     CHECK(g_opt_headless && g_renderer_up && g_vk.dev && !g_vk.surface && !g_vk.swapchain && !g_vk.sc_count);
+    if (getenv("SNX_TEST_ATLAS_ONLY")) {
+        const u32 startup_messages = g_vk_validation_messages;
+        CHECK(!check_atlas());
+        CHECK(!check_nvn_atlas());
+        const u32 atlas_messages = g_vk_validation_messages - startup_messages;
+        printf("headless Vulkan atlas: %u validation messages during atlas, %u at device startup\n",
+               atlas_messages, startup_messages);
+        CHECK(!atlas_messages);
+        puts("PASS headless Vulkan atlas");
+        return 0;
+    }
     if (getenv("SNX_TEST_XS1_POSE")) return check_xs1_pose();
     if (getenv("SNX_TEST_XS1_EMPTY_CONTROLS")) {
         if (!g_vk.feat.vertexPipelineStoresAndAtomics) return 77;

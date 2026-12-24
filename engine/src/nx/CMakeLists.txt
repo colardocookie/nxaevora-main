@@ -324,6 +324,11 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
         target_link_libraries(snx-test-vulkan PRIVATE m)
     endif()
     target_link_libraries(snx-test-vulkan PRIVATE SDL3::SDL3)
+    snx_glsl_spirv(snx-test-vulkan SOURCE "${PROJECT_SOURCE_DIR}/tests/atlas_probe.comp"
+                   NAME atlas_probe_spv HEADER "${PROJECT_SOURCE_DIR}/tests/atlas_probe_spv.h")
+    add_test(NAME vulkan_headless_atlas COMMAND snx-test-vulkan -H --vk_validation=1)
+    set_tests_properties(vulkan_headless_atlas PROPERTIES TIMEOUT 60 ENVIRONMENT "SNX_TEST_ATLAS_ONLY=1;SNX_NO_WW=1"
+        FAIL_REGULAR_EXPRESSION "failed: VK_ERROR")
     add_test(NAME vulkan_xs1_pose COMMAND snx-test-vulkan -H --vk_validation=1)
     add_test(NAME vulkan_xs1_pose_targetless COMMAND snx-test-vulkan -H --vk_validation=1)
     add_test(NAME vulkan_xs1_batch COMMAND snx-test-vulkan -H --vk_validation=1)
