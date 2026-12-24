@@ -20,6 +20,8 @@
 #define SNX_OS "Linux"
 #elif defined(__FreeBSD__)
 #define SNX_OS "FreeBSD"
+#elif defined(__APPLE__)
+#define SNX_OS "macOS"
 #else
 #define SNX_OS "unknown OS"
 #endif

@@ -49,6 +49,36 @@
 #include "common/utilities/common.h"
 #include "common/utilities/window_icon.h"
 #include "common/utilities/build_info.h"
+#ifdef __APPLE__
+#include <dlfcn.h>
+/* The Vulkan library for SDL and a run with no window, in this order: SDL_VULKAN_LIBRARY, the loader when
+   VK_DRIVER_FILES or VK_ICD_FILENAMES names a driver (KosmicKrisp), the MoltenVK beside the program, Homebrew's or
+   /usr/local's loader. SDL always gets a name: with none it first looks up vkGetInstanceProcAddr in the process,
+   where volk has a variable of that name */
+static char* apple_vulkan_library(void) {
+    static const char* const loaders[] = {"/opt/homebrew/lib/libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib"};
+    const size_t count = sizeof loaders / sizeof *loaders;
+    const char* named = getenv("SDL_VULKAN_LIBRARY");
+    char *self, *driver;
+    if (named && named[0]) return snx_strdup(named);
+    const char* var = "VK_DRIVER_FILES";
+    named = getenv(var);
+    if (!named || !named[0]) named = getenv(var = "VK_ICD_FILENAMES");
+    if (named && named[0]) {
+        for (size_t i = 0; i < count; i++)
+            if (snx_is_file(loaders[i])) return snx_strdup(loaders[i]);
+        WARN("vulkan: %s names a driver, but no Vulkan loader is in /opt/homebrew/lib or /usr/local/lib "
+             "(SDL_VULKAN_LIBRARY can name one): the MoltenVK beside the program runs, if there is one\n", var);
+    }
+    self = snx_executable(NULL);
+    driver = self ? snx_vulkan_driver(self) : NULL;
+    free(self);
+    if (driver) return driver;
+    for (size_t i = 0; i < count; i++)
+        if (snx_is_file(loaders[i])) return snx_strdup(loaders[i]);
+    return NULL;
+}
+#endif
 
 /* the mode of this moment: the frontend resolves it after gamepad_scan and on a change of input_mode, and the renderer
    reads it for the UI's hints. Atomic: the frontend writes it, the frontend and the renderer read it */
@@ -343,6 +373,14 @@ void video_init(const char* title, const char* addons) {
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     SDL_SetHint(SDL_HINT_PEN_MOUSE_EVENTS, "0");
+#ifdef __APPLE__
+    { /* the library apple_vulkan_library picks, which SDL's own search may not find */
+        char* library = apple_vulkan_library();
+        if (library && !SDL_GetHint(SDL_HINT_VULKAN_LIBRARY) && SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, library))
+            LOG("vulkan: the Vulkan library at %s\n", library);
+        free(library);
+    }
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) fatal("SDL could not start its video: %s", SDL_GetError());
     gamepad_scan();
     input_mode_refresh();
@@ -363,8 +401,16 @@ void video_init(const char* title, const char* addons) {
         snprintf(header, sizeof header, "%s (%s) - %s", title, addons, snx_build_info());
     else
         snprintf(header, sizeof header, "%s - %s", title, snx_build_info());
-    g_win = SDL_CreateWindow(header, w, h, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+    SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
+#ifdef __APPLE__
+    flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#endif
+    g_win = SDL_CreateWindow(header, w, h, flags);
     if (!g_win) fatal("SDL could not open a Vulkan window: %s", SDL_GetError());
+#ifdef __APPLE__
+    /* started from a terminal, the terminal stays the active app, with the keyboard, unless the window is raised */
+    SDL_RaiseWindow(g_win);
+#endif
     snx_window_icon(g_win);
     overlay_set_display_scale(SDL_GetWindowDisplayScale(g_win));
     vpad_set_store(ini_set);
@@ -388,7 +434,22 @@ void video_init(const char* title, const char* addons) {
 
 void* backend_vk_loader(void) { return (void*)SDL_Vulkan_GetVkGetInstanceProcAddr(); }
 void* backend_vk_driver(void) {
+#ifdef __APPLE__
+    /* the library apple_vulkan_library picks, for a run with no window: volk's own search misses Homebrew's loader.
+       It stays loaded for the run, as SDL's does */
+    static void* module;
+    static int looked;
+    if (!looked) {
+        char* library = apple_vulkan_library();
+        looked = 1;
+        if (library && (module = dlopen(library, RTLD_NOW | RTLD_LOCAL)) != NULL)
+            LOG("vulkan: the Vulkan library at %s\n", library);
+        free(library);
+    }
+    return module ? (void*)dlsym(module, "vkGetInstanceProcAddr") : NULL;
+#else
     return NULL;
+#endif
 }
 const char* const* backend_vk_extensions(u32* n) {
     Uint32 c = 0;
@@ -1603,6 +1664,38 @@ static void alt_track(const SDL_Event* e) {
     if (e->type != SDL_EVENT_KEY_DOWN && e->type != SDL_EVENT_KEY_UP) return;
     if (e->key.key == SDLK_LALT || e->key.key == SDLK_RALT) g_alt_held = e->type == SDL_EVENT_KEY_DOWN;
 }
+#ifdef __APPLE__
+/* Log the window's input focus, and the first key, pad button and joystick button a run
+   receives, before anything takes them. A game that sees no input says here whether the system delivered any */
+static void input_note(const SDL_Event* e) {
+    static int key_said, pad_said, joy_said;
+    switch (e->type) {
+        case SDL_EVENT_WINDOW_FOCUS_GAINED: LOG("input: the window has the input focus\n"); break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST: LOG("input: the window lost the input focus\n"); break;
+        case SDL_EVENT_KEY_DOWN:
+            if (!key_said) {
+                key_said = 1;
+                LOG("input: first key %s (scancode %d)\n", SDL_GetScancodeName(e->key.scancode), (int)e->key.scancode);
+            }
+            break;
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            if (!pad_said) {
+                pad_said = 1;
+                const char* name = SDL_GetGamepadStringForButton((SDL_GamepadButton)e->gbutton.button);
+                LOG("input: first pad button %s (gamepad %u)\n", name ? name : "?", (unsigned)e->gbutton.which);
+            }
+            break;
+        case SDL_EVENT_JOYSTICK_BUTTON_DOWN: /* a pad SDL does not take as a gamepad sends only these */
+            if (!joy_said) {
+                joy_said = 1;
+                LOG("input: first joystick button %u (joystick %u)\n", (unsigned)e->jbutton.button,
+                    (unsigned)e->jbutton.which);
+            }
+            break;
+        default: break;
+    }
+}
+#endif
 void video_poll(void) {
     SDL_Event e;
     char* left = __atomic_load_n(&g_fatal_left, __ATOMIC_ACQUIRE);
@@ -1621,6 +1714,9 @@ void video_poll(void) {
     overlay_actions_apply();
     overlay_about_apply();
     while (!g_opt_headless && SDL_PollEvent(&e)) {
+#ifdef __APPLE__
+        input_note(&e);
+#endif
         alt_track(&e);
         /* SDL3 puts the clipboard on the main thread: read a Ctrl+V of the software keyboard's ImGui dialog here and
            give it to the dialog as text, so the paste follows the same insert rule as the typed text */
