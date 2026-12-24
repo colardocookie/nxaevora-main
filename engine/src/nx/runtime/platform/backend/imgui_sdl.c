@@ -8,6 +8,7 @@
 enum { NO_MOUSE = -1000000000 };
 static int g_grabbed; /* the buttons whose press the windows took: bit n for SDL button n */
 static int g_was_captured = 1;
+static int g_was_hidden = -1;
 static int g_text_on; /* this file started the window's text input */
 static SDL_Rect g_area;
 
@@ -22,10 +23,11 @@ static void push_pos(float x, float y) {
    only in a menu with no gamepad player slot: else the pointer is for display only */
 static void follow_capture(int captured, float density) {
     float x, y;
-    if (captured == g_was_captured) return;
+    int hidden = input_mode_hides_imgui_mouse(input_mode_current(), input_mode_pad_connected());
+    if (captured == g_was_captured && hidden == g_was_hidden) return;
     g_was_captured = captured;
-    if (captured || !SDL_GetMouseFocus() ||
-        (input_mode_accept(input_mode_current(), INPUT_CLASS_GAMEPAD) && input_mode_pad_connected())) {
+    g_was_hidden = hidden;
+    if (captured || !SDL_GetMouseFocus() || hidden) {
         push_pos(NO_MOUSE, NO_MOUSE);
         return;
     }

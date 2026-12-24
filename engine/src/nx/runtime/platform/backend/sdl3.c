@@ -59,18 +59,29 @@ static int g_pad_connected;
 static void input_mode_release_all(void);
 int input_mode_current(void) { return __atomic_load_n(&g_input_mode, __ATOMIC_RELAXED); }
 int input_mode_pad_connected(void) { return __atomic_load_n(&g_pad_connected, __ATOMIC_RELAXED); }
-/* a pad's add or remove: the menu's rule and the hints read it, but the mode stays (Auto picks once) */
+static const char* input_mode_label(int mode) {
+    switch (mode) {
+        case INPUT_MODE_CONTROLLER: return "controller";
+        case INPUT_MODE_BOTH: return "keyboard, mouse and controller";
+        default: return "keyboard and mouse";
+    }
+}
+/* a pad's add or remove: the menu's rule and the hints read it, while the resolved mode stays */
 static void input_mode_pads_changed(void) {
     int pad = 0;
     for (int i = 0; i < SNX_GAMEPADS; i++) pad |= gamepad_slot_connected(i);
     __atomic_store_n(&g_pad_connected, pad, __ATOMIC_RELAXED);
 }
 static void input_mode_refresh(void) {
-    int first = g_input_mode_setting == -1, was = __atomic_load_n(&g_input_mode, __ATOMIC_RELAXED), now;
+    int first = g_input_mode_setting == -1, was = __atomic_load_n(&g_input_mode, __ATOMIC_RELAXED), now, pad;
     input_mode_pads_changed();
+    pad = __atomic_load_n(&g_pad_connected, __ATOMIC_RELAXED);
     g_input_mode_setting = g_settings.input_mode;
-    now = input_mode_resolve(g_settings.input_mode, __atomic_load_n(&g_pad_connected, __ATOMIC_RELAXED));
+    now = input_mode_resolve(g_settings.input_mode, pad);
     __atomic_store_n(&g_input_mode, now, __ATOMIC_RELAXED);
+    if (first || now != was)
+        LOG("input: mode %s (setting %d, pad %s)\n", input_mode_label(now), g_settings.input_mode,
+            pad ? "connected" : "none");
     /* the input of the old mode must not stay down in the new: the keys, the mouse look's buttons, the windows' keys
        and pad buttons */
     if (!first && now != was) input_mode_release_all();
@@ -1333,7 +1344,10 @@ static double g_mouse_vx, g_mouse_vy;
 /* a change of the resolved mode: let go of everything that the old mode held */
 static void input_mode_release_all(void) {
     keys_release_all();
+    g_use_mouse = 0;
     g_mouse_buttons = 0;
+    g_mouse_dx = g_mouse_dy = 0;
+    g_mouse_vx = g_mouse_vy = 0;
     imgui_sdl_release_all();
 }
 
@@ -1383,13 +1397,12 @@ static void mouse_pad_input(const SDL_Event* e) {
     if (e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION && abs(e->gaxis.value) < PAD_AXIS_SWITCH) return;
     g_use_mouse = 0;
 }
-/* the Controller mode hides the pointer, and shows it while Alt is held or in a menu with no gamepad player slot; else
-   captured while the mouse look is on, the mouse is in use, the window has the focus, no menu is open and Alt is up */
+/* Controller-only hides the pointer unless Alt is held or a menu has no gamepad. Mouse-accepting modes capture only
+   for focused gameplay mouse look */
 static void mouse_capture_update(int menu_shown) {
-    int want = input_mode_accept(input_mode_current(), INPUT_CLASS_GAMEPAD)
-                   ? !g_opt_headless && !g_alt_held && !(menu_shown && !input_mode_pad_connected())
-                   : g_settings.mouse_look && g_use_mouse && !g_opt_headless && !menu_shown && !g_alt_held &&
-                         (SDL_GetWindowFlags(g_win) & SDL_WINDOW_INPUT_FOCUS);
+    int want = input_mode_want_mouse_capture(input_mode_current(), input_mode_pad_connected(), g_settings.mouse_look,
+                                             g_use_mouse, g_opt_headless, menu_shown, g_alt_held,
+                                             (SDL_GetWindowFlags(g_win) & SDL_WINDOW_INPUT_FOCUS) != 0);
     if (want == g_mouse_captured) return;
     g_mouse_captured = want;
     SDL_SetWindowRelativeMouseMode(g_win, want != 0);
@@ -1668,7 +1681,7 @@ void video_poll(void) {
                 break;
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
             case SDL_EVENT_GAMEPAD_AXIS_MOTION:
-                if (input_mode_accept(input_mode_current(), INPUT_CLASS_GAMEPAD)) mouse_pad_input(&e);
+                if (input_mode_pad_releases_mouse(input_mode_current())) mouse_pad_input(&e);
                 break;
             case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
                 g_fullscreen = 1;
@@ -1706,6 +1719,7 @@ void video_poll(void) {
                 break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
                 keys_release_all();
+                g_mouse_buttons = 0;
                 keycap_cancel();
                 g_alt_held = 0;
                 ui_lock();
@@ -1752,10 +1766,9 @@ void video_poll(void) {
     }
     script_was = s;
     u64 nonpad = (k & 0xFFFFull) | (s & 0xFF0000ull), b;
-    i32 st[4], pad[4], pad0[4];
+    i32 st[4], pad[4], pad0[4], lx, ly, rx, ry;
     u64 pb;
     input_key_sticks(k, st);
-    i32 lx = st[0], ly = st[1], rx = st[2], ry = st[3];
     pm_lock(&g_host.hid.input_lock);
     touch_lift();
     /* Each SDL slot is one guest Npad. Keyboard, scripted and on-screen input also drive No1. */
@@ -1810,57 +1823,54 @@ void video_poll(void) {
         pb = 0;
         pad[0] = pad[1] = pad[2] = pad[3] = 0;
     }
-    if (!lx && !ly) {
-        lx = pad0[0];
-        ly = pad0[1];
-    }
-    if (!rx && !ry) {
-        rx = pad0[2];
-        ry = pad0[3];
-    }
+    i32 mx = 0, my = 0;
     int mouse_used = 0;
     if (mouse_ok) {
-        i32 mx, my;
         mouse_stick(&mx, &my);
         mouse_used = mx || my;
-        if (mouse_used) {
-            rx = mx;
-            ry = my;
-        }
     }
+    i32 vpad_sticks[4] = {0, 0, 0, 0};
     { /* the on-screen controls, as one more pad: their sticks over the others' while held */
         u64 vb;
-        i32 vs[4];
         unsigned acts;
         ui_lock();
-        vpad_state(&vb, vs);
+        vpad_state(&vb, vpad_sticks);
         acts = vpad_actions();
         if (acts & SNX_VPAD_DO_MENU) game_menu_toggle();
         ui_unlock();
         nonpad |= vb;
-        if (vs[0] || vs[1]) {
-            lx = vs[0];
-            ly = vs[1];
-        }
-        if (vs[2] || vs[3]) {
-            rx = vs[2];
-            ry = vs[3];
-        }
         if (acts & SNX_VPAD_DO_SHOT) g_shot_req = 1;
         if ((acts & SNX_VPAD_DO_BUZZ) && g_buzzer) SDL_PlayHapticRumble(g_buzzer, 0.5f, 15);
     }
+    int menu_active = menu_had || vpad_editing() || overlay_keyboard_shown() || engine_menu_active();
+    u64 pad0_buttons = g_hle.hid.pad1.buttons;
+    InputPlayer1MergeIn merge_in = {
+        .nonpad_buttons = nonpad,
+        .pad0_buttons = pad0_buttons,
+        .key_sticks = {st[0], st[1], st[2], st[3]},
+        .pad0_sticks = {pad0[0], pad0[1], pad0[2], pad0[3]},
+        .mouse_rx = mx,
+        .mouse_ry = my,
+        .mouse_used = mouse_used,
+        .vpad_sticks = {vpad_sticks[0], vpad_sticks[1], vpad_sticks[2], vpad_sticks[3]},
+        .press_listening = g_press.listening,
+        .menu_active = menu_active,
+        .capture_pad = capture_pad,
+    };
+    InputPlayer1MergeOut merge_out;
+    input_mode_merge_player1(&merge_in, &g_menu_held, &g_menu_held_pad0, &merge_out);
+    b = merge_out.buttons;
+    lx = merge_out.lx;
+    ly = merge_out.ly;
+    rx = merge_out.rx;
+    ry = merge_out.ry;
     input_stick_clamp(&lx, &ly);
-    if (!mouse_used) input_stick_clamp(&rx, &ry); /* the mouse look may go past the range (mouse_overdrive) */
+    if (merge_out.clamp_right) input_stick_clamp(&rx, &ry); /* mouse look may go past the range (mouse_overdrive) */
     if (g_press.listening) { /* the loading screen's: a pad's buttons held then reach the game only once let go */
-        g_menu_held_pad0 |= g_hle.hid.pad1.buttons;
         for (int i = 0; i < SNX_GAMEPADS - 1; i++) g_menu_held_extra[i] |= g_hle.hid.pad_extra[i].buttons;
     }
     /* the game's menu, the controls' edit mode, the keyboard's box or the engine menu has them */
-    if (menu_had || vpad_editing() || overlay_keyboard_shown() || engine_menu_active()) {
-        g_menu_held = nonpad;
-        g_menu_held_pad0 = g_hle.hid.pad1.buttons;
-        b = 0;
-        lx = ly = rx = ry = 0;
+    if (menu_active) {
         g_hle.hid.touch.down = 0;
         for (int i = 0; i < SNX_GAMEPADS - 1; i++) {
             g_menu_held_extra[i] = g_hle.hid.pad_extra[i].buttons;
@@ -1871,24 +1881,30 @@ void video_poll(void) {
         }
         memset(g_hle.hid.pad1.motion, 0, sizeof g_hle.hid.pad1.motion);
     } else {
-        g_menu_held &= nonpad;
-        g_menu_held_pad0 &= g_hle.hid.pad1.buttons;
-        b = (nonpad & ~g_menu_held) | (g_hle.hid.pad1.buttons & ~g_menu_held_pad0);
         for (int i = 0; i < SNX_GAMEPADS - 1; i++) {
             g_menu_held_extra[i] &= g_hle.hid.pad_extra[i].buttons;
             g_hle.hid.pad_extra[i].buttons &= ~g_menu_held_extra[i];
         }
-    }
-    if (capture_pad) {
-        /* the pad is the capture's until it ends, and its held buttons stay out until let go */
-        b = 0;
-        lx = ly = rx = ry = 0;
     }
     g_hle.hid.pad1.buttons = b;
     g_hle.hid.pad1.lx = lx;
     g_hle.hid.pad1.ly = ly;
     g_hle.hid.pad1.rx = rx;
     g_hle.hid.pad1.ry = ry;
+    {
+        static int key_delivered, pad_delivered;
+        u64 phys_km = ((key_ok ? keys_held : 0) | (mouse_ok ? g_mouse_buttons : 0)) & 0xFFFFull;
+        if (!key_delivered && (phys_km & ~g_menu_held & b)) {
+            key_delivered = 1;
+            LOG("input: first keyboard/mouse button to player 1 (buttons=0x%llx, mode=%s)\n", (unsigned long long)b,
+                input_mode_label(mode));
+        }
+        if (!pad_delivered && (pad0_buttons & ~g_menu_held_pad0 & b)) {
+            pad_delivered = 1;
+            LOG("input: first gamepad button to player 1 (buttons=0x%llx, id=%u, mode=%s)\n", (unsigned long long)b,
+                (unsigned)g_hle.hid.pad1.source_id, input_mode_label(mode));
+        }
+    }
     {
         i32 shown[4] = {lx, ly, rx, ry};
         ui_lock();
