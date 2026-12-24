@@ -43,6 +43,7 @@
 #include "nx/gpu/vk/hold_walk.h"
 #include "nx/gpu/vk/pend_gain.h"
 #include "nx/gpu/vk/dyn_ubo.h"
+#include "nx/gpu/vk/ftz_probe_check.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/landing.h"
@@ -969,6 +970,9 @@ int snx_main(int argc, char** argv) {
             LOG("perf-probes: on, a perf-p29 line with the hash callers, the replay's draws, the releases by kind and "
                 "the page index's lookups, a perf-mem line, a perf-waits line and a perf-vklock line\n");
         }
+        int ftz_unfused_bad;
+        g_perf_ftz_unfused_fma = vk_ftz_unfused_fma_parse(getenv("SNX_ARCEUS_PERF_FTZ_UNFUSED_FMA"), &ftz_unfused_bad);
+        if (ftz_unfused_bad) WARN("SNX_ARCEUS_PERF_FTZ_UNFUSED_FMA expects 0 or 1, keeping off\n");
         int defer_clear_bad;
         g_perf_defer_clear = vk_defer_clear_parse(apple_perf_env("SNX_ARCEUS_PERF_DEFER_CLEAR", "3"), &defer_clear_bad);
         if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1, 2 or 3, keeping off\n");
