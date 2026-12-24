@@ -6694,7 +6694,7 @@ static int crossing_pre(u64 o, u64 c, u32 state, int before) {
     return 1;
 }
 static void crossing_init(void) {
-    if (!arceus_switch_enabled("SNX_ARCEUS_TITLE_CROSSING", 0) || !main_base || main_base != circle_main_base() ||
+    if (!arceus_switch_enabled("SNX_ARCEUS_TITLE_CROSSING", 1) || !main_base || main_base != circle_main_base() ||
         __atomic_load_n(&cross_gate, __ATOMIC_ACQUIRE) != CROSS_OFF) return;
     if (!title_active()) {
         g_romfs_notice = title_notice;

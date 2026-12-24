@@ -4405,8 +4405,27 @@ static void test_title_crossing(void) {
     g_as_size = 65536;
     main_base = main_mod.base;
     g_mod = &test;
-    cx_setup(NULL, 62);
-    assert(!crossing_active() && cx_step(two) == 64 && cx_step(one) == 65);
+    /* The shipped defaults must leave no elapsed-time write at 65 for this title controller. */
+    unset_flag("SNX_ARCEUS_DEMO_TICK");
+    assert(demo_tick_enabled());
+    rel_log_reset();
+    cx_setup(NULL, 61);
+    assert(crossing_active());
+    assert(cx_step(one) == 62 && cx_step(one) == 63 && cx_step(one) == 64);
+    assert(cx_step(one) == 64 && crossing.defers == 1);
+    assert(demo_tick_states[0].budget == (int64_t)one);
+    assert(cx_step(one) == 66 && demo_tick_states[0].budget == 0);
+    assert(cross_gate == CROSS_DONE && strstr(rel_log, "retire reason=complete"));
+    for (unsigned fps = 16; fps <= 28; ++fps) {
+        const u64 frame = 1000000000ull / fps;
+        cx_setup(NULL, 61);
+        assert(cx_step(one) == 62 && cx_step(one) == 63);
+        assert(cx_step(frame) == 64 && crossing.defers == 1);
+        assert(demo_tick_states[0].budget == (int64_t)(frame - one));
+        assert(cx_step(frame) == 66 && cross_gate == CROSS_DONE);
+    }
+    cx_setup("0", 62);
+    assert(cross_gate == CROSS_OFF && cx_step(two) == 64 && cx_step(one) == 65);
     cx_setup("01", 62);
     assert(!crossing_active() && cx_step(one) == 63 && cx_step(two) == 65);
     cx_setup("1", 61);
