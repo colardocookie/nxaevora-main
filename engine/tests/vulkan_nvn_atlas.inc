@@ -27,12 +27,14 @@ enum {
     MAPPED_POOL,
     MAPPED_NONE,
     SAME_PRESENT,
+    MAPPED_BUFFER,
     CASES
 };
 static int check_nvn_atlas(void) {
     const char* names[] = {"fresh",      "write",          "write-flush", "strided-flush", "inside",
                            "notice",     "unrelated",      "unchanged",   "reject",        "read-only",
-                           "flush-only", "mapped-texture", "mapped-pool", "mapped-none",   "same-present"};
+                           "flush-only", "mapped-texture", "mapped-pool", "mapped-none",   "same-present",
+                           "mapped-buffer"};
     /* Only for differential runs against the parent without writer notices. */
     const bool baseline = getenv("SNX_TEST_NVN_EXPECT_STALE") != NULL;
     Surf* neighbor = NULL;
@@ -41,6 +43,7 @@ static int check_nvn_atlas(void) {
     const u64 storage = HEAP_BASE + 0x200000, pool_bytes = 0x200000;
     const u64 pb = HEAP_BASE + 0x10000, pool = pb + 0x1000, tb = pb + 0x2000, descriptors = pb + 0x3000;
     const u64 region = pb + 0x4000, src = pb + 0x5000, dst = pb + 0x6000, table = pb + 0x7000;
+    const u64 bb = pb + 0x20000, buffer = bb + 0x1000;
     CPU c = {0};
     /* Supply one synthetic R8 UNORM record in place of the guest format table. */
     CHECK(mem_map(0xe030000, 0x10000, MS_NORMAL, PERM_RW) == 0);
@@ -111,7 +114,7 @@ static int check_nvn_atlas(void) {
         vk_tex_stats(&u0, &b0);
         vk_unlock();
         const u64 before = gpu_mem_generation();
-        if (kind == MAPPED_TEXTURE || kind == MAPPED_POOL || unrelated) {
+        if (kind == MAPPED_TEXTURE || kind == MAPPED_POOL || kind == MAPPED_BUFFER || unrelated) {
             for (u32 i = 0; i < PATCH_PIXELS; i++) {
                 const u64 at = bl_offset(xy + i % 8, xy + i / 8, 0, ATLAS_SIDE, ATLAS_SIDE, bh, 0);
                 CHECK(at < 4096);
@@ -126,6 +129,17 @@ static int check_nvn_atlas(void) {
             ATLAS_CALL(TextureFlushTexels, tex, 0, region);
         if (kind == MAPPED_POOL || kind == UNRELATED)
             ATLAS_CALL(MemoryPoolFlushMappedRange, pool, kind == UNRELATED ? off + ATLAS_SIZE : off, 4096);
+        if (kind == MAPPED_BUFFER) {
+            ATLAS_CALL(BufferBuilderSetDefaults, bb);
+            ATLAS_CALL(BufferBuilderSetStorage, bb, pool, off - 4096, 8192);
+            ATLAS_CALL(BufferInitialize, buffer, bb);
+            CHECK(c.x[0]);
+            ATLAS_CALL(BufferFlushMappedRange, buffer, 0, 0);
+            ATLAS_CALL(BufferFlushMappedRange, buffer, 8191, 2);
+            ATLAS_CALL(BufferFlushMappedRange, buffer, UINT64_MAX, 8);
+            CHECK(gpu_mem_generation() == before);
+            ATLAS_CALL(BufferFlushMappedRange, buffer, 4096, 4096);
+        }
         if (kind == REJECT) {
             ATLAS_CALL(MemoryPoolFlushMappedRange, pool, off, 0);
             ATLAS_CALL(MemoryPoolFlushMappedRange, pool, pool_bytes - 1, 2);
@@ -141,7 +155,7 @@ static int check_nvn_atlas(void) {
         vk_lock();
         const bool dirty = gpu_mem_dirty_since(gw, gva, ATLAS_SIZE);
         CHECK(dirty == (kind == NOTICE || (publishes && !unrelated)));
-        if (kind == MAPPED_POOL) CHECK(!gpu_mem_dirty_since(gw, gva + 4096, ATLAS_SIZE - 4096));
+        if (kind == MAPPED_POOL || kind == MAPPED_BUFFER) CHECK(!gpu_mem_dirty_since(gw, gva + 4096, ATLAS_SIZE - 4096));
         CHECK(!gpu_mem_dirty_since(neighbor->gw, neighbor_gva, ATLAS_SIZE));
         CHECK(vk_tex_recheck(neighbor) == neighbor && neighbor->wgen == neighbor_gen);
         CHECK(gpu_mem_dirty_since(gw, pitch + off, ATLAS_SIZE) == dirty);
@@ -170,6 +184,14 @@ static int check_nvn_atlas(void) {
     vk_lock();
     CHECK(!atlas_observe(neighbor, neighbor_tic, 8, 8, true, "neighbor"));
     vk_unlock();
+    /* The same pool handle can name a new allocation. The old buffer must not dirty it. */
+    ATLAS_CALL(MemoryPoolFinalize, pool);
+    ATLAS_CALL(MemoryPoolInitialize, pool, pb);
+    CHECK(c.x[0]);
+    const u64 generation = gpu_mem_generation();
+    ATLAS_CALL(BufferFlushMappedRange, buffer, 4096, 4096);
+    CHECK(gpu_mem_generation() == generation);
+    ATLAS_CALL(MemoryPoolFinalize, pool);
     return 0;
 }
 #undef ATLAS_CALL

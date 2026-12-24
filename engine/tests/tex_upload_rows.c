@@ -569,6 +569,35 @@ int main(void) {
         }
         g_tracking.on = 0;
     }
+    /* An unannounced edit to a non-atlas texture is discovered by either the epoch
+       check or the scheduled check. Once discovered it bypasses the sampling budget. */
+    for (int epoch = 0; epoch <= 1; epoch++) {
+        Surf t = tex(8, 2, 1, 1, 4, 0, 0, 0);
+        t.size = t.pitch * t.h;
+        t.ww_epoch = g_tracking.epoch;
+        g_perf_atlas_fresh = 1;
+        copy_bpp = 4;
+        stage_used = copied_used = nregs = 0;
+        CHECK(tex_upload(&t));
+        t.hash = mem_hash(t.gva, t.size);
+        g_vk_present++;
+        g_tracking.epoch += epoch;
+        guest[0] ^= 0x5a;
+        CHECK(tex_check(&t, t.gva) == &t && t.cpu_mutated);
+        t.next_check = g_vk_present + 100;
+        g_vk_present++;
+        guest[0] ^= 0x5a;
+        stage_used = copied_used = nregs = 0;
+        CHECK(tex_check(&t, t.gva) == &t && nregs == 1 && copied[regs[0].bufferOffset] == guest[0]);
+        guest[0] ^= 0x5a;
+        CHECK(tex_check(&t, t.gva) == &t && nregs == 1);
+        g_tracking.on = 1;
+        g_vk_present++;
+        t.wseen = g_tracking.stamp;
+        CHECK(tex_check(&t, t.gva) == &t && nregs == 1);
+        g_tracking.on = g_perf_atlas_fresh = 0;
+        guest[0] ^= 0x5a;
+    }
     printf("tex_upload_rows: %u checks passed\n", checks);
     return 0;
 }

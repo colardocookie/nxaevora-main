@@ -1310,11 +1310,6 @@ static void h_event_signal(CPU* c, u64 entry) {
 static void host_cache_range_noop(const char* name) {
     LOG_LIMIT(1, "nvn-native: %s is a no-op (the renderer reads the same host memory)\n", name);
 }
-static void h_buffer_flush_mapped_range(CPU* c, u64 entry) {
-    (void)c;
-    (void)entry;
-    host_cache_range_noop("nvnBufferFlushMappedRange");
-}
 static void h_buffer_invalidate_mapped_range(CPU* c, u64 entry) {
     (void)c;
     (void)entry;
@@ -1565,6 +1560,18 @@ static void h_buffer_finalize(CPU* c, u64 entry) {
         nvn_objtab_native_finalize(&objs, c->x[0], NVN_OBJ_BUFFER);
     }
     pm_unlock(&objs_lock);
+}
+static void h_buffer_flush_mapped_range(CPU* c, u64 entry) {
+    (void)entry;
+    const u64 offset = c->x[1], size = c->x[2];
+    if (!size) return;
+    objs_lock_take();
+    const BufferRec* b = NULL;
+    u64 cpu = 0;
+    if (buffer_pool(c->x[0], "BufferFlushMappedRange", &b) && nvn_pool_range_fits(b->size, offset, size))
+        cpu = mapped_flush_address(b->pool, b->offset + offset, size);
+    pm_unlock(&objs_lock);
+    if (cpu) gpu_mem_written_cpu(cpu, size);
 }
 static void h_buffer_map(CPU* c, u64 entry) {
     (void)entry;

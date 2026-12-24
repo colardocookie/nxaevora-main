@@ -49,6 +49,11 @@ static int check_xs1_pose(void) {
     CHECK(ch && g_xfb_store == 1);
     ch->id = 124;
     gmmu_map(base, HEAP_BASE + 0x760000, 0x10000);
+    /* Match the producer's generic output even though rasterization is disabled. */
+    u64 passthrough[5];
+    for (u32 i = 0; i < 4; i++) passthrough[i] = 0xe000000000070000ull | (0x20ull + i) << 30 | i;
+    passthrough[4] = 0xe30000000007000full;
+    CHECK(mesh_program(base + 0x7000, passthrough, 5, 1));
     CHECK(mesh_program(base, producer, 5, 0));
     CHECK(mesh_program(base + 0x1000, consumer, 3, 0));
     CHECK(mesh_program(base + 0x2000, green, 5, 1));
@@ -62,7 +67,7 @@ static int check_xs1_pose(void) {
     r[0x582] = (u32)(base >> 32);
     r[0x583] = (u32)base;
     r[0x850] = 1;
-    r[0x851] = 0x2000;
+    r[0x851] = 0x7000;
     r[0x64b] = 1;
     r[0x286] = 0x6420;
     r[0x3fd] = r[0x3fe] = POSE_SIDE << 16;
@@ -104,6 +109,7 @@ static int check_xs1_pose(void) {
     /* No host read, manual barrier, finish or CPU copy between production and consumption. */
     r[0x1d1] = r[0xe0] = 0;
     r[MAXWELL3D_RASTERIZE_ENABLE] = 1;
+    r[0x851] = 0x2000; /* the consumer draws in green */
     r[0x811] = 0x1000;
     r[0x487] = 1;
     r[0x204] = 0xd5;
@@ -169,6 +175,7 @@ static int check_xs1_pose(void) {
         vk_lock();
         r[0x487] = r[0x204] = 0;
         r[0x811] = 0;
+        r[0x851] = 0x7000;
         r[MAXWELL3D_RASTERIZE_ENABLE] = 0;
         r[0x1d1] = 1;
         ch->xfb_reload = 1;

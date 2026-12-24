@@ -1068,6 +1068,11 @@ snx_test_target(snx-test-xfb-order 11)
 target_include_directories(snx-test-xfb-order PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME xfb_order COMMAND snx-test-xfb-order)
 
+add_executable(snx-test-atlas-fresh atlas_fresh.c)
+snx_test_target(snx-test-atlas-fresh 11)
+target_link_libraries(snx-test-atlas-fresh PRIVATE snx_nx_flags)
+add_test(NAME atlas_fresh COMMAND snx-test-atlas-fresh)
+
 add_executable(snx-test-frame-log frame_log.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/frame_log.c")
 snx_test_target(snx-test-frame-log 11)
 add_test(NAME frame_log COMMAND snx-test-frame-log)

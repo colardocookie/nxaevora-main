@@ -22,6 +22,7 @@ modes = {
     "PERF_DEPTH_FEEDBACK": (1, 2),
     "PERF_PRESENT_FAST": (2, 2),
     "PERF_XS_BATCH": (1, 1),
+    "ATLAS_FRESH": (1, 1),
     "PIPE_OVERLAP": (6, 7),
     "PERF_GUEST_READ_GPU": (3, 3),
     "PERF_BLIT_ASYNC": (1, 1),
@@ -40,6 +41,10 @@ env = os.environ.copy()
 for key in keys:
     env.pop(prefix + key, None)
 
+# Only the format checks in this header need Vulkan SDK types.
+atlas = (src / "nx/gpu/vk/atlas_fresh.h").read_text()
+start = atlas.index("static inline int vk_atlas_fresh_parse(")
+atlas_parse = atlas[start:atlas.index("\n}", start) + 2]
 headers = """
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,12 +70,13 @@ headers = """
 #include "nx/gpu/vk/submit_us.h"
 #define WARN(...) ((void)0)
 #undef __APPLE__
-"""
+""" + atlas_parse + "\n"
 program = """
 static int g_perf_write_subpage = -1;
 static void gpu_set_write_subpage(int mode) { g_perf_write_subpage = mode; }
 int main(void) {
     int g_perf_xs_batch;
+    int g_perf_atlas_fresh;
     int g_perf_pipe_overlap, g_perf_rt_sample_hash;
     int g_perf_blit_async, g_perf_guest_read_gpu, g_perf_uma_own;
     int g_perf_blit2d_copy, g_perf_release_mask;

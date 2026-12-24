@@ -7,6 +7,7 @@ typedef enum {
     ATLAS_OUTSIDE,
     ATLAS_INSIDE,
     ATLAS_NOTICE,
+    ATLAS_UNTRACKED,
 } AtlasCase;
 
 static u8 atlas_value(u32 offset) { return (u8)(offset * 3 + 17); }
@@ -66,7 +67,7 @@ static Surf* atlas_next(const u32* tic) {
 }
 
 static int check_atlas_case(bool tiled, AtlasCase kind) {
-    const u64 offset = ((u64)tiled * 4 + kind) * ATLAS_SIZE;
+    const u64 offset = ((u64)tiled * (ATLAS_UNTRACKED + 1) + kind) * ATLAS_SIZE;
     const u64 gva = 0x6000000 + offset, cpu = HEAP_BASE + 0x600000 + offset;
     const u32 xy = kind == ATLAS_INSIDE ? 0 : 8;
     /* R8 unorm, (1,1,1,R), 2D, one level, pitch 256 or four GOBs per block. */
@@ -110,10 +111,14 @@ static int check_atlas_case(bool tiled, AtlasCase kind) {
         CHECK(gpu_mem_dirty_since(texture->gw, gva, ATLAS_SIZE));
     }
 
+    g_perf_atlas_fresh = kind == ATLAS_UNTRACKED;
     CHECK(atlas_next(tic) == texture);
+    CHECK(!!texture->cpu_mutated == (kind == ATLAS_UNTRACKED));
+    g_perf_atlas_fresh = 0;
     const bool immediate = kind != ATLAS_OUTSIDE;
     CHECK((texture->wgen != original_generation) == immediate);
-    const char* phase = kind == ATLAS_INSIDE ? "inside-sample" : kind == ATLAS_NOTICE ? "dirty-notice" : "outside-1";
+    const char* phase = kind == ATLAS_UNTRACKED ? "untracked" :
+                        kind == ATLAS_INSIDE ? "inside-sample" : kind == ATLAS_NOTICE ? "dirty-notice" : "outside-1";
     CHECK(!atlas_observe(texture, tic, xy, xy, immediate, phase));
     if (!immediate) {
         while (g_vk_present - baseline < 120) {
@@ -132,7 +137,7 @@ static int check_atlas_case(bool tiled, AtlasCase kind) {
 
 static int check_atlas(void) {
     for (u32 layout = 0; layout <= 1; layout++) {
-        for (AtlasCase kind = ATLAS_FRESH; kind <= ATLAS_NOTICE; kind++) {
+        for (AtlasCase kind = ATLAS_FRESH; kind <= ATLAS_UNTRACKED; kind++) {
             CHECK(!check_atlas_case(layout != 0, kind));
         }
     }

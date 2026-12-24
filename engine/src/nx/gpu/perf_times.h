@@ -857,6 +857,7 @@ extern int g_perf_uma_own;
 extern int g_perf_blit_async;
 extern int g_perf_pipe_overlap;
 extern int g_perf_xs_batch;
+extern int g_perf_atlas_fresh;
 extern uint64_t g_perf_submit_ns;
 extern int g_perf_guest_read_gpu;
 extern int g_perf_copyable_fast;

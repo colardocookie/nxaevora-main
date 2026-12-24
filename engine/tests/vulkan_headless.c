@@ -1421,6 +1421,9 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) /* --vk_validation=1 as the runtime takes it: the Khronos validation layer */
         if (!strcmp(argv[i], "--vk_validation=1")) g_settings.vulkan_validation_layer = 1;
     snprintf(g_exedir, 1024, "%s/", root);
+    /* Keep unrelated cached pipelines out of each validation run. */
+    if (getenv("SNX_TEST_ATLAS_ONLY") || getenv("SNX_TEST_XS1_POSE") || getenv("SNX_TEST_XS1_EMPTY_CONTROLS"))
+        snprintf(g_cachedir, sizeof g_cachedir, "%s/", root);
     shot = snx_path_join(root, "frame");
     ppm = snx_format("%s.ppm", shot);
     mem_init(); /* the real reservation and alias pool: the renderer traps what the GPU owns where the host can */

@@ -543,6 +543,7 @@ typedef struct Surf {
     u32 crop_gen;
     u8 guest_copy; /* a copy at guest size (vk_rt_guest), refreshed by a blit, in padding: Surf stays its size */
     u8 can_feedback; /* image created with VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT */
+    u8 cpu_mutated; /* texture changed during an untracked CPU memory check */
     struct Surf* next;
     /* the recency list it is in (surface.c): textures, render targets (parked ones too), or none (copies, the CPU
        frame), with the device memory its image takes. A list runs from the least recently used to the most */

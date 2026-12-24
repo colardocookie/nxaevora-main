@@ -27,6 +27,7 @@
 #include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/vk/slice_begin.h"
 #include "nx/gpu/vk/xs_batch.h"
+#include "nx/gpu/vk/atlas_fresh.h"
 #include "nx/gpu/vk/submit_us.h"
 #include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/copyable_fast.h"
@@ -1003,6 +1004,9 @@ int snx_main(int argc, char** argv) {
         int xs_batch_bad;
         g_perf_xs_batch = vk_xs_batch_parse(apple_perf_env("SNX_ARCEUS_PERF_XS_BATCH", "1"), &xs_batch_bad);
         if (xs_batch_bad) WARN("SNX_ARCEUS_PERF_XS_BATCH expects 0 or 1, keeping off\n");
+        int atlas_fresh_bad;
+        g_perf_atlas_fresh = vk_atlas_fresh_parse(apple_perf_env("SNX_ARCEUS_ATLAS_FRESH", "1"), &atlas_fresh_bad);
+        if (atlas_fresh_bad) WARN("SNX_ARCEUS_ATLAS_FRESH expects 0 or 1, keeping off\n");
         int overlap_bad;
         g_perf_pipe_overlap = vk_pipe_overlap_parse(apple_perf_env("SNX_ARCEUS_PIPE_OVERLAP", "6"), &overlap_bad);
         if (overlap_bad) WARN("SNX_ARCEUS_PIPE_OVERLAP expects 0 to 7, keeping off\n");
