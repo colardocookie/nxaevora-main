@@ -728,6 +728,7 @@ void vk_own_res_unref(VkOwnRes* r);
 /* the guest CPU bytes [cpu, cpu + size) hold r's bytes from off on once the work recorded so far is done: owned, or,
    where the host can't trap them, landed at once (the GPU waited for). Under vk_lock */
 void vk_own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off);
+void vk_own_publish_gva(u64 gva, u64 size, VkOwnRes* r);
 /* guest bytes [gva, gva + size) (by GPU address) for the GPU to read, without landing what it holds: the CPU's
    copied into host (staging memory at `at` in buf), the GPU's copied into buf there by the GPU, recorded in the
    frame's command buffer with the barriers that order them. vk_cpu_read is the same by guest CPU address. Under

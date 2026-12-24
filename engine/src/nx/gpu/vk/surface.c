@@ -1054,7 +1054,7 @@ void vk_rt_flush(u64 gva) { vk_surf_flush(vk_rt_find(gva), NULL); }
    guest has them. 0 when it can't be (pitch-linear rows of part texels, or layers not a pitch's rows apart, no room):
    the caller flushes at once */
 int vk_surf_publish(Surf* s) {
-    u64 size = flush_bytes(s), at, off = 0;
+    u64 size = flush_bytes(s), at;
     u32 mem_wgen = s ? s->mem_wgen : 0;
     VkBuffer staged;
     VkOwnRes* r;
@@ -1095,15 +1095,7 @@ int vk_surf_publish(Surf* s) {
     /* The buffer now holds this image. Publishing it retires older images over
        the same backing, and must not flush this image a second time. */
     s->mem_wgen = s->wgen;
-    while (off < size) {
-        u64 cpu = 0, n = gmmu_run(s->gva + off, size - off, &cpu);
-        if (!n) { /* an unmapped page takes no write */
-            n = 0x1000 - ((s->gva + off) & 0xFFF);
-            if (n > size - off) n = size - off;
-        } else
-            vk_own_publish(cpu, n, r, off);
-        off += n;
-    }
+    vk_own_publish_gva(s->gva, size, r);
     gpu_mem_written_by(s->gva, size, GPU_WRITER_LANDING);
     vk_own_res_unref(r);
     /* guest memory (its owner) has the image's pixels now: the texture cache finds them current, by their owner */

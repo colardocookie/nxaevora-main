@@ -48,6 +48,7 @@
 #include "nx/gpu/vk/tex_bind_fast.h"
 #include "nx/gpu/nvn/bind_dedupe.h"
 #include "nx/gpu/vk/rec_sync.h"
+#include "nx/gpu/vk/own_publish_batch.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/landing.h"
@@ -989,6 +990,9 @@ int snx_main(int argc, char** argv) {
         int rec_sync_bad;
         g_perf_rec_sync = vk_rec_sync_parse(getenv("SNX_ARCEUS_PERF_REC_SYNC"), &rec_sync_bad);
         if (rec_sync_bad) WARN("SNX_ARCEUS_PERF_REC_SYNC expects 0 through 3, keeping off\n");
+        int own_pub_bad;
+        g_perf_own_publish_batch = vk_own_publish_batch_parse(getenv("SNX_ARCEUS_PERF_OWN_PUBLISH_BATCH"), &own_pub_bad);
+        if (own_pub_bad) WARN("SNX_ARCEUS_PERF_OWN_PUBLISH_BATCH expects 0 or 1, keeping off\n");
         int defer_clear_bad;
         g_perf_defer_clear = vk_defer_clear_parse(apple_perf_env("SNX_ARCEUS_PERF_DEFER_CLEAR", "3"), &defer_clear_bad);
         if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1, 2 or 3, keeping off\n");
