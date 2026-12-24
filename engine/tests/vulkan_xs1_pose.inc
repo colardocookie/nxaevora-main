@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/xs_batch.h"
 enum { POSE_SIDE = 16, POSE_RGBA = POSE_SIDE * POSE_SIDE * 4 };
 
 static void pose_stream(u32* r, u32 slot, u64 address, u32 size, u32 stride, u32 format) {
@@ -86,11 +87,13 @@ static int check_xs1_pose(void) {
     ch->r3d_dirty = ~0u;
     u64 drawn = g_vk_drawn;
     /* The headless fixture bypasses snx_main, which normally enables holding. */
+    g_perf_xs_batch = vk_xs_batch_parse(getenv("SNX_ARCEUS_PERF_XS_BATCH"), NULL);
     const char* hold = getenv("SNX_ARCEUS_XFB_HOLD");
     g_xfb_hold = !hold || !strcmp(hold, "1");
     const u64 held = __atomic_load_n(&g_perf_xfb_hold.v[XH_HELD], __ATOMIC_RELAXED);
     u64 skipped = g_vk_skipped;
     vk_render_draw(ch, 0, 0, 0, 4, 0, 0, 1);
+    CHECK(vk_render_is_open() == g_perf_xs_batch);
     printf("XS-1 producer: color targets %u, recorded %llu, skipped %llu\n", !targetless,
            (unsigned long long)(g_vk_drawn - drawn), (unsigned long long)(g_vk_skipped - skipped));
     CHECK(__atomic_load_n(&g_perf_xfb_hold.v[XH_HELD], __ATOMIC_RELAXED) == held + (u64)g_xfb_hold);

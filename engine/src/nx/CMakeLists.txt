@@ -326,13 +326,16 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     target_link_libraries(snx-test-vulkan PRIVATE SDL3::SDL3)
     add_test(NAME vulkan_xs1_pose COMMAND snx-test-vulkan -H --vk_validation=1)
     add_test(NAME vulkan_xs1_pose_targetless COMMAND snx-test-vulkan -H --vk_validation=1)
+    add_test(NAME vulkan_xs1_batch COMMAND snx-test-vulkan -H --vk_validation=1)
     add_test(NAME vulkan_xs1_empty_controls COMMAND snx-test-vulkan -H --vk_validation=1)
-    set_tests_properties(vulkan_xs1_pose vulkan_xs1_pose_targetless vulkan_xs1_empty_controls
+    set_tests_properties(vulkan_xs1_pose vulkan_xs1_pose_targetless vulkan_xs1_batch vulkan_xs1_empty_controls
         PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 ENVIRONMENT "SNX_ARCEUS_XFB_STORE=1"
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
     set_property(TEST vulkan_xs1_pose vulkan_xs1_pose_targetless APPEND PROPERTY ENVIRONMENT "SNX_TEST_XS1_POSE=1")
     set_property(TEST vulkan_xs1_empty_controls APPEND PROPERTY ENVIRONMENT "SNX_TEST_XS1_EMPTY_CONTROLS=1")
     set_property(TEST vulkan_xs1_pose_targetless APPEND PROPERTY ENVIRONMENT "SNX_TEST_XS1_NO_TARGET=1")
+    set_property(TEST vulkan_xs1_batch APPEND PROPERTY ENVIRONMENT
+        "SNX_TEST_XS1_POSE=1;SNX_TEST_XS1_NO_TARGET=1;SNX_ARCEUS_PERF_XS_BATCH=1")
     add_test(NAME vulkan_headless COMMAND snx-test-vulkan -H)
     set_tests_properties(vulkan_headless PROPERTIES TIMEOUT 60
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")

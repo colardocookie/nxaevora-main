@@ -21,6 +21,7 @@ modes = {
     "PERF_DEFER_CLEAR": (3, 3),
     "PERF_DEPTH_FEEDBACK": (1, 2),
     "PERF_PRESENT_FAST": (2, 2),
+    "PERF_XS_BATCH": (1, 1),
     "PIPE_OVERLAP": (6, 7),
     "PERF_GUEST_READ_GPU": (3, 3),
     "PERF_BLIT_ASYNC": (1, 1),
@@ -60,6 +61,7 @@ headers = """
 #include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/uma_own.h"
 #include "nx/gpu/maxwell/write_subpage.h"
+#include "nx/gpu/vk/xs_batch.h"
 #include "nx/gpu/vk/submit_us.h"
 #define WARN(...) ((void)0)
 #undef __APPLE__
@@ -68,6 +70,7 @@ program = """
 static int g_perf_write_subpage = -1;
 static void gpu_set_write_subpage(int mode) { g_perf_write_subpage = mode; }
 int main(void) {
+    int g_perf_xs_batch;
     int g_perf_pipe_overlap, g_perf_rt_sample_hash;
     int g_perf_blit_async, g_perf_guest_read_gpu, g_perf_uma_own;
     int g_perf_blit2d_copy, g_perf_release_mask;

@@ -35,6 +35,9 @@
 #include "nx/runtime/platform/tracy.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/xfb_order.h"
+#include "nx/gpu/vk/xs_batch.h"
+
+int g_perf_xs_batch;
 
 /* a GPU write to a target's guest range; an unknown size stays as len 0 */
 static void xfb_order_target_write(const Surf* s, uint8_t src) {
@@ -5265,10 +5268,14 @@ retry:
         /* kept for the stores too (XS-B2): a later draw that resumes from these buffers' counters falls back */
         ch->xfb_started = (u8)((ch->xfb_started | xbound) & 15);
         ch->xfb_reload = (u8)(ch->xfb_reload & ~xbound);
-        perf_pass_why(PE_XFB);
-        vk_render_end(); /* the next capture's begin waits for this end outside a pass, and readers for its writes */
-        /* output 0 of a capture is kept for a frame: a skinned character's positions (vk_temporal_skin) */
-        if ((xbound & 1) && vk_temporal_objects())
+        /* Vertex stores have no feedback counters. Buffer readers and overlapping writes end
+           the pass at their barriers. The temporal copy needs to run outside the pass here. */
+        const int temporal_skin_copy = (xbound & 1) && vk_temporal_objects();
+        if (!vk_xs_batch_keep_open(g_perf_xs_batch, xs_on, temporal_skin_copy)) {
+            perf_pass_why(PE_XFB);
+            vk_render_end();
+        }
+        if (temporal_skin_copy)
             vk_temporal_skin_keep(cb, xaddress0, (u32)xsize[0], xbuf[0], xoff[0]);
     }
     PERF_SUB(PDS_GAP_OBJECT);
