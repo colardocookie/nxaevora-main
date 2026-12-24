@@ -43,6 +43,8 @@ static char drp_bare_line[512]; /* the last bare start line, formatted */
 static unsigned throw_guard_logged, throw_guard_warnings;
 static char throw_guard_last[512];
 static unsigned log_calls;
+const RomfsMarker* g_romfs_markers;
+void (*g_romfs_notice)(unsigned bits);
 /* Only the event probes', the event tick's and the demo probe's lines are kept. */
 static char logged[8][512];
 static unsigned logged_count;
@@ -3935,6 +3937,101 @@ static void demo_tick_reset(int32_t clock) {
     gw32(DEMO_CONTEXT + 0x7ec, (u32)clock);
     demo_game_hold = demo_game_other = 0;
 }
+static void title_entry(CPU* c, u64 entry) {
+    gw32(c->x[0] + 0x3b8, 3);
+    c->x[0] = 1;
+    c->pc = c->x[30];
+    (void)entry;
+}
+static void title_test_start(unsigned bits, int32_t initial) {
+    title = (TitleTick){0};
+    title_init();
+    assert(g_romfs_markers == title_files);
+    gw64(DEMO_OBJECT + 0x3b0, DEMO_CONTEXT);
+    gw32(DEMO_OBJECT + 0x3b8, 2);
+    demo_tick_reset(initial);
+    g_romfs_notice(bits);
+    demo_tick_original = title_entry;
+    assert(demo_tick_call(DEMO_OBJECT, 16666667) == initial);
+    demo_tick_original = demo_game_step;
+}
+static void title_exit(CPU* c, u64 entry) {
+    demo_game_step(c, entry);
+    gw32(DEMO_OBJECT + 0x3b8, 5);
+}
+static void test_title_tick(void) {
+    const u64 ns = step.step;
+    memset(memory, 0, sizeof memory);
+    unset_flag("SNX_ARCEUS_TITLE_TICK");
+    title_init();
+    assert(!g_romfs_markers);
+    flag("SNX_ARCEUS_TITLE_TICK", "01");
+    title_init();
+    assert(!g_romfs_markers);
+    flag("SNX_ARCEUS_TITLE_TICK", "1");
+    for (unsigned bits = 0; bits <= TITLE_MENU; bits++) {
+        if (bits == TITLE_READY) continue;
+        title_test_start(bits, 0);
+        g_romfs_notice(TITLE_READY); /* stale callback cannot rearm */
+        assert(!g_romfs_markers && demo_tick_call(DEMO_OBJECT, 16666667) == 1);
+    }
+    title_test_start(TITLE_READY, 0);
+    demo_tick_original = title_exit;
+    assert(demo_tick_call(DEMO_OBJECT, 16666667) == 2 && !g_romfs_markers);
+    title_test_start(TITLE_READY, 1);
+    assert(!g_romfs_markers);
+    title_test_start(TITLE_READY, -1);
+    assert(title.object == DEMO_OBJECT && title.context == DEMO_CONTEXT);
+    g_romfs_notice(TITLE_LAYOUT);
+    for (int i = 1; i <= 66; i++) assert(demo_tick_call(DEMO_OBJECT, 16666667) == (i / 2) * 2);
+    gw64(DEMO_CONTEXT + 0x800, 0x00c24e161c977257ull);
+    demo_game_hold = 1;
+    for (int i = 0; i < 120; i++) assert(demo_tick_call(DEMO_OBJECT, 100000000) == 66);
+    assert(title.held && !title.tick.budget && gr64(DEMO_CONTEXT + 0x800) == 0x00c24e161c977257ull);
+    demo_game_hold = 0;
+    assert(demo_tick_call(DEMO_OBJECT, 16666667) == 66);
+    assert(demo_tick_call(DEMO_OBJECT, 16666667) == 68);
+    for (int i = 0; i < 8; i++) (void)demo_tick_call(DEMO_OBJECT, 100000000);
+    assert(title.tick.budget == 2 * SCRIPT_TICK_NS);
+    g_romfs_notice(TITLE_MENU);
+    assert(!g_romfs_markers && demo_tick_call(DEMO_OBJECT, 16666667) == 85);
+    title_test_start(TITLE_READY, 0);
+    gw32(DEMO_CONTEXT + 0x7ec, 67);
+    demo_game_hold = 1;
+    assert(demo_tick_call(DEMO_OBJECT, 33333334) == 67 && !g_romfs_markers);
+    for (int k = 0; k < 3; k++) {
+        title_test_start(TITLE_READY, 0);
+        if (!k) gw32(DEMO_OBJECT + 0x3b8, 5);
+        if (k == 1) gw64(DEMO_OBJECT + 0x3b0, 1152);
+        if (k == 2) {
+            gw64(1120 + 0x3b0, DEMO_CONTEXT);
+            gw32(1120 + 0x3b8, 3);
+        }
+        (void)demo_tick_call(k == 2 ? 1120 : DEMO_OBJECT, 16666667);
+        assert(!g_romfs_markers);
+        gw32(DEMO_OBJECT + 0x3b8, 3);
+        gw64(DEMO_OBJECT + 0x3b0, DEMO_CONTEXT);
+        demo_tick_reset(0);
+        assert(demo_tick_call(DEMO_OBJECT, 16666667) == 1);
+    }
+    title = (TitleTick){0};
+    title_init();
+    g_romfs_notice(TITLE_LAYOUT);
+    assert(!title_begin());
+    g_romfs_notice(TITLE_SEQUENCE);
+    title_finish(0, DEMO_OBJECT, DEMO_CONTEXT, 1, 2, 3, -1, -1);
+    assert(!g_romfs_markers); /* reads during the entry are too late */
+    title = (TitleTick){0};
+    title_init();
+    g_romfs_notice(TITLE_READY);
+    title_finish(title_begin(), DEMO_OBJECT, DEMO_CONTEXT, 1, 1, 2, -1, -1);
+    title_finish(title_begin(), 1120, DEMO_CONTEXT, 1, 2, 3, -1, -1);
+    assert(!g_romfs_markers && !title.object);
+    unset_flag("SNX_ARCEUS_TITLE_TICK");
+    demo_tick_original = NULL;
+    step.step = ns;
+    memset(memory, 0, sizeof memory);
+}
 static void test_demo_tick(void) {
     memset(memory, 0, sizeof memory);
     const u64 ns = step.step;
@@ -5229,6 +5326,7 @@ int main(void) {
     test_event_tick_decide();
     test_demo_probe();
     test_demo_tick();
+    test_title_tick();
     test_text_probe();
     test_text_probe_install();
     test_probe_compile_restore();

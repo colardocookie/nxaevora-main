@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
 #include "nx/runtime/arceus_clock.h"
+#include "nx/hle/filesystem/fs.h"
 #include "nx/runtime/loader.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/arceus_step.h"
@@ -6059,6 +6060,78 @@ static DemoTickState* demo_tick_state(u64 object, u64 context, u64 now) {
     if (free) *free = (DemoTickState){object, context, 0, now};
     return free;
 }
+/* SNX_ARCEUS_TITLE_TICK=1. One startup playback only. Never infer ownership from a
+   clock value or from the hold itself. All state transitions use demo_tick_lock. */
+enum { TITLE_LAYOUT = 1, TITLE_SEQUENCE = 2, TITLE_MENU = 4, TITLE_READY = 3 };
+static const RomfsMarker title_files[] = {
+    {"titlemenu_00_lyt.bin", "romfs:/bin/appli/titlemenu/bin/titlemenu_00_lyt.bin", 1340, TITLE_LAYOUT},
+    {"sd9010_title.bseq", "romfs:/bin/demo/sequence/sd9010_title.bseq", 16756, TITLE_SEQUENCE},
+    {"slidemenu.dat", NULL, 0, TITLE_MENU},
+    {0}
+};
+typedef struct {
+    unsigned files;
+    int retired, busy, held;
+    u64 candidate, owner, object, context;
+    int32_t clock;
+    ScriptTick tick;
+} TitleTick;
+static TitleTick title;
+static void title_retire(void) {
+    if (!title.retired) LOG("arceus-title-tick: retired files=%u bound=%d\n", title.files, !!title.object);
+    title.retired = 1;
+    title.tick = (ScriptTick){0};
+    __atomic_store_n(&g_romfs_markers, NULL, __ATOMIC_RELEASE);
+}
+static void title_notice(unsigned bits) {
+    pm_lock(&demo_tick_lock);
+    if (bits & TITLE_MENU) title_retire();
+    if (!title.retired && (bits & ~title.files)) {
+        title.files |= bits;
+        LOG("arceus-title-tick: files=%u\n", title.files);
+    }
+    pm_unlock(&demo_tick_lock);
+}
+static void title_init(void) {
+    if (!arceus_switch_enabled("SNX_ARCEUS_TITLE_TICK", 0)) return;
+    g_romfs_notice = title_notice;
+    __atomic_store_n(&g_romfs_markers, title_files, __ATOMIC_RELEASE);
+    LOG("arceus-title-tick: watching startup RomFS reads\n");
+}
+/* No lock across the guest step. A second concurrent candidate makes attribution ambiguous. */
+static int title_begin(void) {
+    pm_lock(&demo_tick_lock);
+    if (title.busy) title_retire();
+    int ready = !title.retired && title.files == TITLE_READY;
+    title.busy = 1;
+    pm_unlock(&demo_tick_lock);
+    return ready;
+}
+static void title_finish(int ready, u64 object, u64 context, int stable, u32 state, u32 next,
+                         int32_t before, int32_t after) {
+    title.busy = 0;
+    if (!title.retired) {
+        if (title.object) {
+            if (!stable || title.object != object || title.context != context || state != 3 || next != 3 ||
+                before != title.clock || (after != before && (int64_t)after != (before < 0 ? 0 : (int64_t)before) + 2))
+                title_retire();
+        } else if (state >= 3 || next >= 4 || (ready && !stable) ||
+                   (title.candidate && (object != title.candidate || context != title.owner))) {
+            title_retire();
+        } else if (next == 3) {
+            if (ready && stable && (before == -1 || before == 0) && (after == -1 || after == 0)) {
+                title.object = object;
+                title.context = context;
+                title.clock = after;
+                LOG("arceus-title-tick: bound object=%llx context=%llx clock=%d\n",
+                    (unsigned long long)object, (unsigned long long)context, after);
+            } else title_retire();
+        } else if (ready) {
+            title.candidate = object;
+            title.owner = context;
+        }
+    }
+}
 static void demo_tick_step(CPU* c, u64 entry) {
     const u64 object = c->x[0];
     const int known = readable(object + 0x3b0, 0x10);
@@ -6066,34 +6139,74 @@ static void demo_tick_step(CPU* c, u64 entry) {
     const int usable = context && readable(context + 0x7ec, 4);
     const u32 state = known ? gr32(object + 0x3b8) : 0;
     const int32_t before = usable ? (int32_t)gr32(context + 0x7ec) : 0;
+    const int watch = __atomic_load_n(&g_romfs_markers, __ATOMIC_ACQUIRE) == title_files;
+    const int ready = watch && title_begin();
     demo_tick_original(c, entry);
-    if (!usable || (state != 3 && state != 4) || !readable(object + 0x3b0, 8) || gr64(object + 0x3b0) != context ||
-        !readable(context + 0x7ec, 4))
+    if (!watch && (!usable || (state != 3 && state != 4))) return;
+    const int known_after = known && readable(object + 0x3b0, watch ? 12 : 8);
+    const int stable = usable && known_after && gr64(object + 0x3b0) == context && readable(context + 0x7ec, 4);
+    const int32_t after = stable ? (int32_t)gr32(context + 0x7ec) : 0, from = before < 0 ? 0 : before;
+    const u32 next = watch && known_after ? gr32(object + 0x3b8) : 0;
+    if (!stable || (state != 3 && state != 4)) {
+        if (watch) {
+            pm_lock(&demo_tick_lock);
+            title_finish(ready, object, context, stable, state, next, before, after);
+            pm_unlock(&demo_tick_lock);
+        }
         return;
-    const int32_t after = (int32_t)gr32(context + 0x7ec), from = before < 0 ? 0 : before;
+    }
     pm_lock(&step_lock);
     const u64 ns = step.step ? step.step : step.initial_ns;
     pm_unlock(&step_lock);
     pm_lock(&demo_tick_lock);
+    if (watch) {
+        const int bound = title.object == object && title.context == context;
+        title_finish(ready, object, context, stable, state, next, before, after);
+        /* Preserve the guest's last write on the call that ends this playback. */
+        if (bound && title.retired) {
+            pm_unlock(&demo_tick_lock);
+            return;
+        }
+    }
     const u64 now = plat_ns(); /* under the lock, so no state holds a later time */
     DemoTickState* st = demo_tick_state(object, context, now);
     if (st && before < 0) st->budget = 0; /* the clock restarted: nothing carried */
     unsigned n = 0;
     int changed = 0;
+    const int startup = watch && !title.retired && title.object == object && title.context == context;
     if (!st) {
+        if (startup) title_retire();
         if (after == from + 2 && __atomic_add_fetch(&demo_tick_full, 1, __ATOMIC_RELAXED) == 1)
             WARN("arceus-demo-tick: table of %u controllers full: controller %llx keeps the game's +2 a call\n",
                  DEMO_TICK_CONTROLLERS, (unsigned long long)object);
     } else if (after == from + 2) {
-        n = demo_tick_units_for(&st->budget, ns);
+        if (startup) {
+            u64 cut;
+            n = 2u * event_tick_decide(&title.tick, title.tick.frames + 1, ns, &cut);
+            title.clock = from + (int32_t)n;
+            gw32(context + 0x7ec, (u32)title.clock);
+        } else n = demo_tick_units_for(&st->budget, ns);
         changed = 1;
     } else if (after == before) { /* held: a held demo owes no time */
         st->budget = 0;
+        if (startup) {
+            title.tick = (ScriptTick){0};
+            if (!title.held) {
+                title.held = 1;
+                int slots = -1;
+                if (readable(context + 0x7f0, 40)) {
+                    slots = 0;
+                    for (unsigned i = 0; i < 5; i++)
+                        if (gr64(context + 0x7f0 + 8 * i) == 0x00c24e161c977257ull) slots |= 1 << i;
+                }
+                LOG("arceus-title-tick: first hold clock=%d title_wait_slots=%d\n", after, slots);
+            }
+        }
         __atomic_add_fetch(&demo_tick_held, 1, __ATOMIC_RELAXED);
     }
     pm_unlock(&demo_tick_lock);
     if (changed) {
-        gw32(context + 0x7ec, (u32)(from + (int32_t)n));
+        if (!startup) gw32(context + 0x7ec, (u32)(from + (int32_t)n));
         __atomic_add_fetch(&demo_tick_units, n, __ATOMIC_RELAXED);
     }
     const u64 calls = __atomic_add_fetch(&demo_tick_calls, 1, __ATOMIC_RELAXED);
@@ -6149,6 +6262,7 @@ static void demo_tick_init(void) {
         __atomic_store_n(&g_disp[(pc - g_code_lo) / 4], demo_tick_step, __ATOMIC_RELEASE);
     }
     demo_tick = 1;
+    title_init();
     LOG("arceus-demo-tick: EXPERIMENT: the demo clock C+7EC gains 1/60 s units of elapsed time, at most 2 a call, "
         "instead of 2 a call\n");
 }

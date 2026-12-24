@@ -1085,6 +1085,9 @@ static void romfs_setting_write(void) {
     CHECK(!snx_write_file("setting-romfs/one.bin", "first file", 10));
     CHECK(!snx_write_file("setting-romfs/dir/two.bin", "second", 6));
 }
+static unsigned marker_bits;
+static void test_marker(unsigned bits) { marker_bits |= bits; }
+
 static void test_extracted_romfs(SvcObj* proxy) {
     Request r;
     request(&r, 200);
@@ -1157,6 +1160,28 @@ static void test_extracted_romfs(SvcObj* proxy) {
     u8* bytes = fs_read_file("romfs/asset.bin", &size);
     CHECK(bytes != NULL && size == 10 && !memcmp(bytes, "romfs test", 10));
     free(bytes);
+    /* A first read may already have been logged. Only successful complete game reads identify an asset. */
+    RomfsMarker watch[] = {{"asset.bin", "romfs:/asset.bin", 10, 1}, {"zulu.bin", NULL, 0, 2}, {0}};
+    g_romfs_notice = test_marker;
+    __atomic_store_n(&g_romfs_markers, watch, __ATOMIC_RELEASE);
+    u8 buf[20];
+    CHECK(!romfs_read(header[9], buf, 10, 1) && !marker_bits);
+    CHECK(!romfs_read(header[9], buf, 9, 0) && !marker_bits);
+    CHECK(!romfs_read(header[9] + 1, buf, 9, 0) && !marker_bits);
+    watch[0].path = "romfs:/zulu.bin";
+    CHECK(!romfs_read(header[9], buf, 10, 0) && !marker_bits);
+    watch[0].path = "romfs:/asset.bin";
+    watch[0].size++;
+    CHECK(!romfs_read(header[9], buf, 10, 0) && !marker_bits);
+    watch[0].size--;
+    CHECK(!romfs_read(header[9], buf, 10, 0) && marker_bits == 1);
+    CHECK(!romfs_read(header[9] + 16, buf, 0, 0) && marker_bits == 1);
+    zulu->attached = 0; /* force rf_open to fail on the unmapped file */
+    CHECK(romfs_read(header[9] + 16, buf, 4, 0) == -1 && marker_bits == 1);
+    zulu->attached = 1;
+    CHECK(!romfs_read(header[9] + 16, buf, 4, 0) && marker_bits == 3);
+    __atomic_store_n(&g_romfs_markers, NULL, __ATOMIC_RELEASE);
+    g_romfs_notice = NULL;
     puts("PASS extracted RomFS metadata, padding, cross-file reads and zero-length shared offsets");
 }
 
