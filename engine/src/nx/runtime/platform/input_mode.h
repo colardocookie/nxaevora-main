@@ -11,6 +11,11 @@
 extern "C" {
 #endif
 
+/* The macOS event pump carries a short digital press across polls unless explicitly disabled. */
+static inline int input_mac_taps_enabled(const char* value) {
+    return !value || (value[0] == '1' && !value[1]);
+}
+
 /* the input_mode setting (0..2): Auto resolves to one of the resolved modes. On Apple, Auto resolves to BOTH */
 enum {
     INPUT_MODE_AUTO = 0,

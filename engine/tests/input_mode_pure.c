@@ -306,6 +306,10 @@ static void test_merge_player1(void) {
 }
 
 int main(void) {
+    check(input_mac_taps_enabled(NULL), "macOS short taps default on");
+    check(input_mac_taps_enabled("1"), "macOS short taps enabled");
+    check(!input_mac_taps_enabled("0"), "macOS short taps disabled");
+    check(!input_mac_taps_enabled("") && !input_mac_taps_enabled("01"), "macOS short taps invalid override");
     test_resolve();
     test_accept_and_menu();
     test_mouse_capture();

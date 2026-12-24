@@ -1627,7 +1627,7 @@ static int mac_taps_enabled(void) {
     static int enabled = -1;
     if (enabled < 0) {
         const char* opt = getenv("SNX_ARCEUS_MAC_TAPS");
-        enabled = opt && !strcmp(opt, "1");
+        enabled = input_mac_taps_enabled(opt);
     }
     return enabled;
 }
