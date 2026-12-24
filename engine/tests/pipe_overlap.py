@@ -97,12 +97,12 @@ int main(void) {
         env_value = inputs[i];
         warnings = 0;
         configure();
-        int expected = !i ? (TEST_APPLE ? 7 : 0) : (i <= 8 ? (int)i - 1 : 0);
+        int expected = !i ? (TEST_APPLE ? 6 : 0) : (i <= 8 ? (int)i - 1 : 0);
         assert(g_perf_pipe_overlap == expected && warnings == (i > 8));
     }
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < 64; i++) {
         assert(vk_pipe_overlap_can_fire(i & 1, i & 2, i & 4 ? 7 : 8, 8, i & 8 ? 0 : 1,
-                                         i & 16 ? 1ull << 32 : 0) == (i == 31));
+                                         i & 16 ? 1ull << 32 : 0, i & 32) == (i == 63));
     }
     for (int mode = 0; mode <= 7; mode++) {
         g_perf_pipe_overlap = mode;
@@ -113,7 +113,7 @@ int main(void) {
         assert(!gmem_write(8, &mode, 4));
         assert(!gmem_write_raw_if_changed(8, &mode, 4, NULL));
         assert(overwrites == (mode & 2) && needs + overwrites == 3);
-        assert(vk_pipe_overlap_can_fire(mode, 1, 0, 8, 0, 1) == (mode & 1));
+        assert(vk_pipe_overlap_can_fire(mode, 1, 0, 8, 0, 1, 1) == (mode & 1));
         assert(vk_pipe_overlap_supersede(mode) == !!(mode & 2));
         assert(!vk_pipe_overlap_slice_now(mode, 0, 99, 100));
         assert(vk_pipe_overlap_slice_now(mode, 0, 100, 100));

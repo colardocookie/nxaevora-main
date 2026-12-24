@@ -12,8 +12,8 @@ static inline int vk_pipe_overlap_parse(const char* value, int* bad) {
 }
 
 static inline int vk_pipe_overlap_can_fire(int mode, int is_present, uint32_t id, uint32_t sync_n,
-                                           uint32_t queued_incrs, uint64_t prev_gate) {
-    return (mode & 1) && is_present && id < sync_n && !queued_incrs && prev_gate;
+                                           uint32_t queued_incrs, uint64_t prev_gate, int idle) {
+    return (mode & 1) && is_present && id < sync_n && !queued_incrs && prev_gate && idle;
 }
 
 static inline int vk_pipe_overlap_supersede(int mode) { return (mode & 2) != 0; }

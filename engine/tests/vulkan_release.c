@@ -65,6 +65,9 @@ u64 g_as_size = sizeof memory;
 static u64 mapping = 4096;
 static int writeback_direct;
 static int queue_locked, overlap_wait;
+static u64 overlap_cgate;
+static int linear_published, images_saved, compute_landed, graphics_landed;
+static u32 expected_report;
 void pm_lock(PMutex* m) {
     if (m == &g_rlock) {
         assert(!queue_locked);
@@ -151,13 +154,16 @@ void gmmu_pieces(u64 gva, u64 size, void (*fn)(void* ctx, u64 gva, u64 cpu, u64 
         if (gmmu_translate((p << 12) + 0x800)) fn(ctx, p << 12, gmmu_translate((p << 12) + 0x800) & ~0xFFFull, 0x1000);
 }
 void syncpt_incr(u32 id) {
-    assert(!lock_depth && !queue_locked && overlap_wait && waited_graphics == next_graphics - 1);
+    assert(!lock_depth && !queue_locked && overlap_wait && waited_graphics == next_graphics);
+    assert(waited_compute == overlap_cgate);
+    assert(compute_landed && graphics_landed && !vk_result_landing());
     completed[id]++;
 }
 u32 syncpt_read(u32 id) { return id < 128 ? completed[id] : 0; }
 /* under vk_lock, so the events it reaches wait for vk_unlock (memory/own.c's traps are answered under vk_lock) */
 void syncpt_add_quiet(u32 id, u32 n) {
     assert(lock_depth && vk_result_landing());
+    if (expected_report) assert(!memcmp(memory + mapping + 0x100, &expected_report, sizeof expected_report));
     completed[id] += n;
     events_due = 1;
 }
@@ -234,6 +240,10 @@ void vk_compute_land_through(u64 gate) {
     phase_compute |= 1u << g_vk_hold_phase;
     assert(lock_depth && vk_result_landing());
     assert(waited_compute >= gate);
+    if (overlap_wait && gate) {
+        assert(!queue_locked && gate == overlap_cgate);
+        compute_landed = 1;
+    }
     landing_calls++;
     if (landing_probe) {
         landing_probe = 0;
@@ -247,24 +257,41 @@ void vk_land_through(u64 gate) {
     assert(waited_graphics >= gate);
 }
 void vk_land_through_release(u64 gate) {
+    if (overlap_wait && gate) {
+        assert(lock_depth && !queue_locked && vk_result_landing());
+        assert(compute_landed && gate == next_graphics);
+        graphics_landed = 1;
+    }
     phase_graphics |= 1u << g_vk_hold_phase;
     assert(waited_graphics >= gate);
 }
 void vk_wait_submit(u64 gate) {
-    if (overlap_wait) assert(!lock_depth && !queue_locked && gate == next_graphics - 1);
+    if (overlap_wait) assert(!lock_depth && !queue_locked && gate == next_graphics);
     if (gate > waited_graphics) waited_graphics = gate;
 }
 void vk_compute_wait(u64 gate) {
+    if (overlap_wait) assert(!lock_depth && !queue_locked && gate == overlap_cgate);
     if (gate > waited_compute) waited_compute = gate;
 }
 void vk_gfx_image_land(void) {}
-void vk_gfx_image_put_aside(void) {}
-void vk_rt_publish_linear(void) {}
+void vk_gfx_image_put_aside(void) {
+    if (overlap_wait) {
+        assert(lock_depth && !queue_locked && linear_published);
+        images_saved = 1;
+    }
+}
+void vk_rt_publish_linear(void) {
+    if (overlap_wait) {
+        assert(lock_depth && !queue_locked);
+        linear_published = 1;
+    }
+}
 int vk_gfx_image_in_flight(int unsubmitted) {
     (void)unsubmitted;
     return 0;
 }
 u64 vk_compute_put_aside(void) {
+    if (overlap_wait) assert(lock_depth && !queue_locked);
     u64 value = next_compute;
     next_compute = 0;
     return value;
@@ -294,6 +321,7 @@ void vk_submit(u64 a, u64 b, u64 c) {
     (void)a;
     (void)b;
     (void)c;
+    if (overlap_wait) assert(linear_published && images_saved);
     submits++;
     next_graphics++;
 }
@@ -853,6 +881,45 @@ static void check_supersede(int runs) {
     assert(g_rodd == 1 && count_queued(addr) == -1);
     vk_release_drain();
     assert(!g_rodd && payload_writes == writes + 6 && !vk_release_pages_hit(addr, 32));
+
+    /* The replacement is still unwritten when a waiter sees the increment. */
+    memset(memory + mapping + 0x100, 0, 4);
+    const u64 report = g_rhead;
+    const u32 count = completed[8];
+    vk_release_write(addr, &value, 4);
+    vk_release_incr(8);
+    expected_report = value;
+    vk_release_before_write(addr, 4);
+    assert(!g_rq[report % RQ_N].superseded && payload_writes == writes + 7);
+    vk_release_drain();
+    assert(completed[8] == count + 1);
+    expected_report = 0;
+
+    /* An older increment cannot observe this report. */
+    vk_release_incr(8);
+    vk_release_write(addr, &value, 4);
+    vk_release_before_write(addr, 4);
+    assert(g_rq[(g_rhead - 1) % RQ_N].superseded);
+    vk_release_drain();
+    assert(completed[8] == count + 2 && payload_writes == writes + 7);
+
+    /* A CPU polling the second address must see the first report when it wakes. */
+    memset(memory + mapping + 0x100, 0, 8);
+    const u64 first = g_rhead;
+    vk_release_write(addr, &value, 4);
+    vk_release_write(addr + 4, &value, 4);
+    vk_release_before_write(addr, 4);
+    assert(!g_rq[first % RQ_N].superseded && !memcmp(memory + mapping + 0x100, &value, 4));
+    vk_release_drain();
+    assert(payload_writes == writes + 9);
+
+    /* A discarded second payload cannot wake a reader. */
+    vk_release_write(addr, &value, 4);
+    vk_release_write(addr + 4, &value, 4);
+    vk_release_before_write(addr + 4, 4);
+    vk_release_before_write(addr, 4);
+    vk_release_drain();
+    assert(payload_writes == writes + 9);
 }
 
 static void prime(u32 id) {
@@ -874,11 +941,15 @@ static void check_overlap(void) {
     const u64 head = g_rhead;
     overlap_wait = g_perf_times = 1;
     for (unsigned i = 0; i < 2; i++) {
+        pending = unsubmitted = 1;
+        linear_published = images_saved = compute_landed = graphics_landed = 0;
+        next_compute = overlap_cgate = (1ull << 32) + 15 + i;
         perf_tail_arm(&g_perf);
         assert(vk_release_incr_overlap(id));
         assert(!perf_tail_take(&g_perf));
         assert(completed[id] == start + i + 2 && g_rhead == head);
     }
+    pending = unsubmitted = 0;
     overlap_wait = g_perf_times = 0;
     vk_release_incr(id); /* a flush, even on this same channel */
     vk_release_submit();
@@ -893,6 +964,30 @@ static void check_overlap(void) {
     g_rincr[id] = 1;
     assert(!vk_release_incr_overlap(id) && !g_overlap_prev_gate);
     g_rincr[id] = 0;
+
+    prime(id);
+    const u32 count = completed[id];
+    pm_lock(&g_rlock);
+    g_rperforming = 1; /* the report left the FIFO but has not landed */
+    pm_unlock(&g_rlock);
+    assert(g_rhead == g_rtail && !vk_release_incr_overlap(id) && completed[id] == count);
+    pm_lock(&g_rlock);
+    g_rperforming = 0;
+    pm_unlock(&g_rlock);
+    vk_release_incr(id);
+    vk_release_drain();
+
+    prime(id);
+    pending = unsubmitted = 1;
+    expected_report = 0x3456;
+    const unsigned writes = payload_writes;
+    vk_release_write(0x10100, &expected_report, 4);
+    assert(g_rtail < g_rhead && !g_rincr[id] && g_overlap_prev_gate);
+    assert(!vk_release_incr_overlap(id) && completed[id] == count + 2 && payload_writes == writes);
+    vk_release_incr(id);
+    vk_release_drain();
+    assert(completed[id] == count + 3 && payload_writes == writes + 1);
+    expected_report = 0;
 }
 
 int main(int argc, char** argv) {

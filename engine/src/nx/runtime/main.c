@@ -1000,7 +1000,7 @@ int snx_main(int argc, char** argv) {
         g_perf_uma_own = vk_uma_own_parse(apple_perf_env("SNX_ARCEUS_PERF_UMA_OWN", "2"), &uma_own_bad);
         if (uma_own_bad) WARN("SNX_ARCEUS_PERF_UMA_OWN expects 0 through 2, keeping off\n");
         int overlap_bad;
-        g_perf_pipe_overlap = vk_pipe_overlap_parse(apple_perf_env("SNX_ARCEUS_PIPE_OVERLAP", "7"), &overlap_bad);
+        g_perf_pipe_overlap = vk_pipe_overlap_parse(apple_perf_env("SNX_ARCEUS_PIPE_OVERLAP", "6"), &overlap_bad);
         if (overlap_bad) WARN("SNX_ARCEUS_PIPE_OVERLAP expects 0 to 7, keeping off\n");
         int submit_us_bad;
         g_perf_submit_ns = vk_submit_us_parse(apple_perf_env("SNX_ARCEUS_PERF_SUBMIT_US", "6000"), &submit_us_bad);

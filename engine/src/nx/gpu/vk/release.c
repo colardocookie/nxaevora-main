@@ -440,7 +440,7 @@ void vk_release_queued(u64* n, u64* gate, u64* cgate) {
 }
 int g_perf_pipe_overlap;
 /* Protected by g_rlock. A new stream needs one normally queued present before
-   it can signal the CPU on completion of the previous graphics submission. */
+   it can signal directly. The saved gate only identifies a primed stream. */
 static u64 g_overlap_prev_gate;
 static u32 g_overlap_id = SYNC_N;
 static int g_overlap_priming;
@@ -457,13 +457,17 @@ static void overlap_reset(u32 id) {
 int vk_release_incr_overlap(u32 id) {
     vk_release_submit();
     vk_lock();
+    vk_rt_publish_linear();
+    vk_gfx_image_put_aside();
+    const u64 cur_cgate = vk_compute_put_aside();
     /* Even an empty release queue can have a recorded frame tail. */
     submit_through(vk_submit_number());
     const u64 cur_gate = vk_last_submit();
     pm_lock(&g_rlock);
     const u32 queued = id < SYNC_N ? g_rincr[id] : 1;
     const u64 prev = id == g_overlap_id ? g_overlap_prev_gate : 0;
-    const int fire = vk_pipe_overlap_can_fire(g_perf_pipe_overlap, 1, id, SYNC_N, queued, prev);
+    const int idle = g_rtail == g_rhead && !g_rperforming;
+    const int fire = vk_pipe_overlap_can_fire(g_perf_pipe_overlap, 1, id, SYNC_N, queued, prev, idle);
     g_overlap_prev_gate = !queued && (g_perf_pipe_overlap & 1) ? cur_gate : 0;
     g_overlap_id = id;
     g_overlap_priming = !fire && g_overlap_prev_gate;
@@ -471,10 +475,16 @@ int vk_release_incr_overlap(u32 id) {
     vk_unlock();
     if (!fire) return 0;
 
-    /* The release FIFO would clamp the previous gate to this frame's tail.
-       With no earlier increment pending on this syncpoint, signal directly. */
+    /* QueueFinish can return as soon as this increment becomes visible. */
     if (g_perf_times) (void)perf_tail_take(&g_perf); /* no FIFO entry to consume the armed tail */
-    vk_wait_submit(prev);
+    vk_wait_submit(cur_gate);
+    vk_compute_wait(cur_cgate);
+    vk_lock();
+    vk_result_begin();
+    vk_compute_land_through(cur_cgate);
+    vk_land_through_release(cur_gate);
+    vk_result_end();
+    vk_unlock();
     syncpt_incr(id);
     return 1;
 }
@@ -778,16 +788,24 @@ void vk_release_before_write(u64 gva, u64 len) {
         return;
     }
     pm_lock(&g_rlock);
-    int partial = 0;
+    int ordered = 0, overlap = 0;
     for (u64 i = g_rtail; i < g_rhead; i++) {
         const Release* q = &g_rq[i % RQ_N];
-        if (!release_overlaps(q, gva, len)) continue;
+        if (!release_overlaps(q, gva, len)) {
+            /* A reader can poll a later payload or wait on a syncpoint before the overwrite lands. */
+            if (overlap && (q->gva ? !q->superseded : q->id < SYNC_N)) {
+                ordered = 1;
+                break;
+            }
+            continue;
+        }
+        overlap = 1;
         if (q->gva < gva || q->len > len || q->gva - gva > len - q->len) {
-            partial = 1;
+            ordered = 1;
             break;
         }
     }
-    if (!partial) {
+    if (!ordered) {
         for (u64 i = g_rtail; i < g_rhead; i++) {
             Release* q = &g_rq[i % RQ_N];
             if (!q->gva || !q->len || q->superseded || q->gva < gva || q->len > len || q->gva - gva > len - q->len)
@@ -799,7 +817,7 @@ void vk_release_before_write(u64 gva, u64 len) {
     }
     pm_unlock(&g_rlock);
     vk_unlock();
-    if (partial) vk_release_need(gva, len);
+    if (ordered) vk_release_need(gva, len);
 }
 void vk_release_drain(void) {
     overlap_reset(SYNC_N);

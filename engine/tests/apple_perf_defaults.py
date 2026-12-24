@@ -21,7 +21,7 @@ modes = {
     "PERF_DEFER_CLEAR": (3, 3),
     "PERF_DEPTH_FEEDBACK": (1, 2),
     "PERF_PRESENT_FAST": (2, 2),
-    "PIPE_OVERLAP": (7, 7),
+    "PIPE_OVERLAP": (6, 7),
     "PERF_GUEST_READ_GPU": (3, 3),
     "PERF_BLIT_ASYNC": (1, 1),
     "PERF_BLIT2D_COPY": (2, 2),
