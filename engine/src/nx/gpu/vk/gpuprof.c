@@ -16,7 +16,12 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 
-#define GP_QUERIES 8192 /* timestamps per frame slot: two per pass */
+/* Two timestamps per pass. Metal limits each counter sample buffer to 4096. */
+#ifdef __APPLE__
+#define GP_QUERIES 4096
+#else
+#define GP_QUERIES 8192
+#endif
 #define GP_KEYS    1024 /* targets summed over 600 presents */
 
 typedef struct {

@@ -24,6 +24,9 @@
 #include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/vk/uma_own.h"
 #include "nx/gpu/vk/blit_async.h"
+#include "nx/gpu/vk/pipe_overlap.h"
+#include "nx/gpu/vk/slice_begin.h"
+#include "nx/gpu/vk/submit_us.h"
 #include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/copyable_fast.h"
 #include "nx/gpu/vk/rt_sample_hash.h"
@@ -790,6 +793,17 @@ static int upscaler_selftest(const char* adapter, int argc, char** argv) {
     return result;
 }
 
+/* Explicit settings, including empty and invalid strings, always reach the parser. */
+static const char* apple_perf_env(const char* name, const char* fallback) {
+    const char* value = getenv(name);
+#ifdef __APPLE__
+    if (!value) return fallback;
+#else
+    (void)fallback;
+#endif
+    return value;
+}
+
 int snx_main(int argc, char** argv) {
     char module[sizeof g_exedir + sizeof g_exename + 16], ini[sizeof g_confdir + sizeof g_exename + 8];
     char base[sizeof g_exename];
@@ -956,19 +970,20 @@ int snx_main(int argc, char** argv) {
                 "the page index's lookups, a perf-mem line, a perf-waits line and a perf-vklock line\n");
         }
         int defer_clear_bad;
-        g_perf_defer_clear = vk_defer_clear_parse(getenv("SNX_ARCEUS_PERF_DEFER_CLEAR"), &defer_clear_bad);
+        g_perf_defer_clear = vk_defer_clear_parse(apple_perf_env("SNX_ARCEUS_PERF_DEFER_CLEAR", "3"), &defer_clear_bad);
         if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1, 2 or 3, keeping off\n");
         int depth_fb_bad;
-        g_perf_depth_feedback = vk_depth_fb_parse(getenv("SNX_ARCEUS_PERF_DEPTH_FEEDBACK"), &depth_fb_bad);
+        g_perf_depth_feedback = vk_depth_fb_parse(apple_perf_env("SNX_ARCEUS_PERF_DEPTH_FEEDBACK", "1"), &depth_fb_bad);
         if (depth_fb_bad) WARN("SNX_ARCEUS_PERF_DEPTH_FEEDBACK expects 0 through 2, keeping off\n");
         int present_bad;
-        g_perf_present_fast = vk_present_fast_parse(getenv("SNX_ARCEUS_PERF_PRESENT_FAST"), &present_bad);
+        g_perf_present_fast = vk_present_fast_parse(apple_perf_env("SNX_ARCEUS_PERF_PRESENT_FAST", "2"), &present_bad);
         if (present_bad) WARN("SNX_ARCEUS_PERF_PRESENT_FAST expects 0 through 2, keeping off\n");
         int frames_bad = 0;
-        g_vk_frames = vk_frames_parse(getenv("SNX_ARCEUS_PERF_FRAMES"), &g_vk_recycle_prewait, &frames_bad);
+        g_vk_frames =
+            vk_frames_parse(apple_perf_env("SNX_ARCEUS_PERF_FRAMES", "3"), &g_vk_recycle_prewait, &frames_bad);
         if (frames_bad) WARN("SNX_ARCEUS_PERF_FRAMES expects 0, 2 or 3, keeping 2\n");
         int blit2d_bad;
-        g_perf_blit2d_copy = vk_blit2d_copy_parse(getenv("SNX_ARCEUS_PERF_BLIT2D_COPY"), &blit2d_bad);
+        g_perf_blit2d_copy = vk_blit2d_copy_parse(apple_perf_env("SNX_ARCEUS_PERF_BLIT2D_COPY", "2"), &blit2d_bad);
         if (blit2d_bad) WARN("SNX_ARCEUS_PERF_BLIT2D_COPY expects 0 through 2, keeping off\n");
         const char* draw_fast = getenv("SNX_ARCEUS_PERF_DRAW_FAST");
         g_perf_draw_fast = !draw_fast ? 7 :
@@ -982,37 +997,50 @@ int snx_main(int argc, char** argv) {
         g_perf_src_fast = vk_src_fast_parse(getenv("SNX_ARCEUS_PERF_SRC_FAST"), &src_fast_bad);
         if (src_fast_bad) WARN("SNX_ARCEUS_PERF_SRC_FAST expects 0 or 1, using 0\n");
         int uma_own_bad;
-        g_perf_uma_own = vk_uma_own_parse(getenv("SNX_ARCEUS_PERF_UMA_OWN"), &uma_own_bad);
+        g_perf_uma_own = vk_uma_own_parse(apple_perf_env("SNX_ARCEUS_PERF_UMA_OWN", "2"), &uma_own_bad);
         if (uma_own_bad) WARN("SNX_ARCEUS_PERF_UMA_OWN expects 0 through 2, keeping off\n");
+        int overlap_bad;
+        g_perf_pipe_overlap = vk_pipe_overlap_parse(apple_perf_env("SNX_ARCEUS_PIPE_OVERLAP", "6"), &overlap_bad);
+        if (overlap_bad) WARN("SNX_ARCEUS_PIPE_OVERLAP expects 0 to 7, keeping off\n");
+        int submit_us_bad;
+        g_perf_submit_ns = vk_submit_us_parse(apple_perf_env("SNX_ARCEUS_PERF_SUBMIT_US", "6000"), &submit_us_bad);
+        if (submit_us_bad) WARN("SNX_ARCEUS_PERF_SUBMIT_US expects 0 or 100 through 100000, keeping 1000 us\n");
         int blit_bad;
-        g_perf_blit_async = vk_blit_async_parse(getenv("SNX_ARCEUS_PERF_BLIT_ASYNC"), &blit_bad);
+        g_perf_blit_async = vk_blit_async_parse(apple_perf_env("SNX_ARCEUS_PERF_BLIT_ASYNC", "1"), &blit_bad);
         if (blit_bad) WARN("SNX_ARCEUS_PERF_BLIT_ASYNC expects 0 or 1, keeping off\n");
         int guest_read_bad;
-        g_perf_guest_read_gpu = vk_guest_read_gpu_parse(getenv("SNX_ARCEUS_PERF_GUEST_READ_GPU"), &guest_read_bad);
+        g_perf_guest_read_gpu =
+            vk_guest_read_gpu_parse(apple_perf_env("SNX_ARCEUS_PERF_GUEST_READ_GPU", "3"), &guest_read_bad);
         if (guest_read_bad) WARN("SNX_ARCEUS_PERF_GUEST_READ_GPU expects 0 through 3, keeping off\n");
         int copyable_bad;
-        g_perf_copyable_fast = vk_copyable_fast_parse(getenv("SNX_ARCEUS_PERF_COPYABLE_FAST"), &copyable_bad);
+        g_perf_copyable_fast =
+            vk_copyable_fast_parse(apple_perf_env("SNX_ARCEUS_PERF_COPYABLE_FAST", "7"), &copyable_bad);
         if (copyable_bad) WARN("SNX_ARCEUS_PERF_COPYABLE_FAST expects 0 through 7, keeping off\n");
         int rt_sample_bad;
         g_perf_rt_sample_hash = vk_rt_sample_hash_parse(getenv("SNX_ARCEUS_PERF_RT_SAMPLE_HASH"), &rt_sample_bad);
         if (rt_sample_bad) WARN("SNX_ARCEUS_PERF_RT_SAMPLE_HASH expects 0 or 1, keeping off\n");
         int release_mask_bad;
-        g_perf_release_mask = vk_release_mask_parse(getenv("SNX_ARCEUS_PERF_RELEASE_MASK"), &release_mask_bad);
+        g_perf_release_mask =
+            vk_release_mask_parse(apple_perf_env("SNX_ARCEUS_PERF_RELEASE_MASK", "1"), &release_mask_bad);
         if (release_mask_bad) WARN("SNX_ARCEUS_PERF_RELEASE_MASK expects 0 or 1, keeping off\n");
         int subpage_bad;
-        gpu_set_write_subpage(write_subpage_parse(getenv("SNX_ARCEUS_PERF_WRITE_SUBPAGE"), &subpage_bad));
+        gpu_set_write_subpage(write_subpage_parse(apple_perf_env("SNX_ARCEUS_PERF_WRITE_SUBPAGE", "2"), &subpage_bad));
         if (subpage_bad) WARN("SNX_ARCEUS_PERF_WRITE_SUBPAGE expects 0 through 2, keeping off\n");
         int pend_bitmap_bad;
-        g_perf_pend_bitmap = vk_pend_bitmap_parse(getenv("SNX_ARCEUS_PERF_PEND_BITMAP"), &pend_bitmap_bad);
+        g_perf_pend_bitmap = vk_pend_bitmap_parse(apple_perf_env("SNX_ARCEUS_PERF_PEND_BITMAP", "1"), &pend_bitmap_bad);
         if (pend_bitmap_bad) WARN("SNX_ARCEUS_PERF_PEND_BITMAP expects 0 or 1, keeping off\n");
         int alias_skip_bad;
-        g_perf_alias_skip = gpu_alias_skip_parse(getenv("SNX_ARCEUS_PERF_ALIAS_SKIP"), &alias_skip_bad);
+        g_perf_alias_skip = gpu_alias_skip_parse(apple_perf_env("SNX_ARCEUS_PERF_ALIAS_SKIP", "1"), &alias_skip_bad);
         if (alias_skip_bad) WARN("SNX_ARCEUS_PERF_ALIAS_SKIP expects 0 or 1, keeping off\n");
+        int slice_begin_bad;
+        g_perf_slice_begin = vk_slice_begin_parse(getenv("SNX_ARCEUS_PERF_SLICE_BEGIN"), &slice_begin_bad);
+        if (slice_begin_bad) WARN("SNX_ARCEUS_PERF_SLICE_BEGIN expects 0 or 1, keeping off\n");
         int sample_peek_bad;
-        g_perf_sample_peek = vk_sample_peek_parse(getenv("SNX_ARCEUS_PERF_SAMPLE_PEEK"), &sample_peek_bad);
+        g_perf_sample_peek = vk_sample_peek_parse(apple_perf_env("SNX_ARCEUS_PERF_SAMPLE_PEEK", "1"), &sample_peek_bad);
         if (sample_peek_bad) WARN("SNX_ARCEUS_PERF_SAMPLE_PEEK expects 0 or 1, keeping off\n");
         int barrier_bad;
-        g_perf_barrier_coalesce = vk_barrier_coalesce_parse(getenv("SNX_ARCEUS_PERF_BARRIER_COALESCE"), &barrier_bad);
+        g_perf_barrier_coalesce =
+            vk_barrier_coalesce_parse(apple_perf_env("SNX_ARCEUS_PERF_BARRIER_COALESCE", "15"), &barrier_bad);
         if (barrier_bad) WARN("SNX_ARCEUS_PERF_BARRIER_COALESCE expects 0 through 15, keeping all barriers\n");
         const char* compute_submit = getenv("SNX_ARCEUS_PERF_COMPUTE_SUBMIT");
         g_perf_compute_submit = compute_submit && !strcmp(compute_submit, "1");

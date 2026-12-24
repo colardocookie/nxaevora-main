@@ -11,8 +11,11 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/slice_begin.h"
+#include "nx/gpu/vk/submit_us.h"
 #include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/vk/uma_own.h"
 #include "nx/gpu/vk/land_sections.h"
 #include "nx/runtime/platform/plat.h"
@@ -84,7 +87,8 @@ static struct {
 static VkSemaphore g_gsem; /* graphics timeline: submission n signals n */
 static u64 g_gval;         /* the last submission */
 static u64 g_landed;       /* submissions whose storage results vk_buf_frame_done has landed */
-static u64 g_sub_ns;       /* when the last submission was made */
+int g_perf_slice_begin;
+static u64 g_sub_ns;       /* last submission, or start of recording with SLICE_BEGIN */
 static VkSemaphoreSubmitInfo g_after[2]; /* vk_submit_after's wait and signal, for the next submission (semaphore 0: none) */
 u32 g_vk_epoch, g_vk_present;
 
@@ -408,6 +412,7 @@ VkCommandBuffer vk_cmd(void) {
         }
         vk_rec_begin(f->cbs[f->icb]);
         f->recording = 1;
+        if (g_perf_slice_begin) g_sub_ns = plat_ns();
         g_cb_begun++;
     }
     return f->cbs[f->icb];
@@ -644,10 +649,10 @@ void vk_frame_next(void) {
     g_frame_id++;
 }
 /* the GPU thread's recording time a submission holds at most */
-#define SUBMIT_EVERY_NS 1000000
+uint64_t g_perf_submit_ns = VK_SUBMIT_DEFAULT_NS;
 /* A frame that goes long without a present (a loading screen) still has to hand its pools and rings back: one with
    many submissions or descriptor pools ends here, at the start of a draw or dispatch, before anything is set up.
-   Otherwise what was recorded goes to the GPU once it holds a millisecond of the GPU thread's work. Submissions came
+   By default the GPU gets the recorded commands after a millisecond of work on the GPU thread. Submissions came
    only when something needed results, so in one game the GPU sat idle through the first 12 ms of the frame's 21 ms
    on the GPU thread, got all of it in a burst at the end and finished 6 ms after the GPU thread, while the game
    waited for that frame's fence before submitting the next (34.7 fps, 40.3 with these). Earlier submissions also land
@@ -658,7 +663,11 @@ void vk_frame_check(void) {
     const Frame* f = &g_fr[g_cur];
     if (f->icb >= 128 || f->ipool >= 32 || vk_rec_frame_sets(g_cur) >= 32 * 1024)
         vk_frame_next();
-    else if (f->recording && plat_ns() - g_sub_ns >= SUBMIT_EVERY_NS) {
+    else if (f->recording && vk_pipe_overlap_slice_now(g_perf_pipe_overlap,
+                                                       (g_perf_pipe_overlap & 4) && vk_render_is_open(),
+                                                       g_perf_slice_begin ? vk_slice_elapsed_ns(plat_ns(), g_sub_ns)
+                                                                          : plat_ns() - g_sub_ns,
+                                                       g_perf_submit_ns)) {
         perf_submit_why(SW_SLICE);
         submit(NULL, NULL, 1);
     }

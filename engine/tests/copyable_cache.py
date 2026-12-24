@@ -9,6 +9,8 @@ import tempfile
 src = Path(__file__).resolve().parents[1] / "src"
 buffer = (src / "nx/gpu/vk/buffer.c").read_text()
 main = (src / "nx/runtime/main.c").read_text()
+start = main.index("static const char* apple_perf_env(")
+helper = main[start:main.index("\n}", start) + 2]
 parse = main[main.index("        int copyable_bad;"):main.index("\n", main.index("        if (copyable_bad)"))]
 
 
@@ -48,7 +50,8 @@ static int gpu_mem_dirty_since(u64 since, u64 a, u64 n) {
 #define vk_ww_epoch() test_epoch
 #define vk_ww_now() stamp
 #define gpu_mem_generation() gpu
-#define getenv(name) (assert(!strcmp(name,"SNX_ARCEUS_PERF_COPYABLE_FAST")), (const char*)NULL)
+static const char* env_value;
+#define getenv(name) (assert(!strcmp(name,"SNX_ARCEUS_PERF_COPYABLE_FAST")), env_value)
 #define WARN(...) abort()
 #define bsearch(...) (searches++, bsearch(__VA_ARGS__))
 static u64 gmmu_translate(u64 a) { return pages[a / 4096] << 12; }
@@ -225,8 +228,20 @@ static void overlap_checks(void) {
                 parity(sizes[i], flags & 1, flags & 2, flags & 4, flags & 8, offsets[j]);
 }
 
-int main(void) {
+#undef __APPLE__
+#if TEST_APPLE
+#define __APPLE__ 1
+#endif
+''' + helper + r'''
+static void configure(const char* value) {
+    env_value = value;
 ''' + parse + r'''
+}
+int main(void) {
+    configure(NULL);
+    assert(g_perf_copyable_fast == (TEST_APPLE ? 7 : 0));
+    configure("0");
+    assert(!g_perf_copyable_fast);
     u64 vmap[3], sorted[3];
     GfxOut o = {.size=sizeof bytes, .frame_id=1, .npages=3, .org=org, .pages=sorted, .vmap=vmap};
     out_map(&o, 0);
@@ -300,6 +315,8 @@ with tempfile.TemporaryDirectory() as temp:
     source = Path(temp) / "cache.c"
     source.write_text(code)
     exe = source.with_suffix(".exe")
-    subprocess.run((sys.argv[1:] or ["cc"]) + ["-I", str(src), str(source), "-o", str(exe)], check=True)
-    subprocess.run([exe], check=True)
+    for apple in (0, 1):
+        subprocess.run((sys.argv[1:] or ["cc"]) + [f"-DTEST_APPLE={apple}", "-I", str(src),
+                                                   str(source), "-o", str(exe)], check=True)
+        subprocess.run([exe], check=True)
 print("copyable_cache PASS")

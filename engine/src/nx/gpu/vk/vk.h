@@ -212,6 +212,7 @@ int vk_zt_load(struct StateIo* io);
 void vk_zt_forget(void);
 extern u64 g_vk_finishes, g_vk_finish_ns; /* statistics: vk_finish calls and their wait (the GPU thread idles) */
 void vk_frame_next(void);                 /* ends the frame (a present): the next records in the other slot */
+extern int g_perf_slice_begin;
 void vk_frame_check(void);                /* at the start of a draw or dispatch: ends a frame that has grown too big */
 /* a buffer for GPU -> host copies: record the copy into it, vk_finish(), vk_readback_ready(), then read */
 u8* vk_readback_buffer(u64 size, VkBuffer* buf);
@@ -945,6 +946,7 @@ void vk_release_write(u64 gva, const void* data, u32 len);
    vk_lock. Every producer calls it, with SNX_ARCEUS_PERF_PROBES for now (PERF-33) */
 void vk_release_result(u64 sub, int kind);
 void vk_release_incr(u32 id);
+int vk_release_incr_overlap(u32 id);
 /* a samples-passed report: len bytes at gva (4, or 16 with ticks after the count), the count of query.c's counter's
    segments [first, end), once the GPU has done the submit being recorded */
 void vk_release_samples(u64 gva, u32 len, u32 counter, u64 first, u64 end, u64 ticks);
@@ -957,6 +959,7 @@ void vk_release_mask_line(u32 frames);
 void vk_release_submit(void); /* the GPFIFO submission ended or waits: a release gated on the recording submits */
 void vk_release_unhold_submitted(u64 submitted); /* let GPU-gated releases up to submitted drain asynchronously */
 void vk_release_need(u64 gva, u64 len);
+void vk_release_before_write(u64 gva, u64 len);
 int vk_release_read(u64 gva, void* dst, u64 len);
 extern u64 g_vk_release_forwards;           /* statistics: reads vk_release_read answered */
 extern u64 g_vk_dset_new, g_vk_dset_reused; /* statistics: descriptor sets written, reused for the same contents */

@@ -52,7 +52,7 @@
 GpuState g_gpu;
 volatile u64 g_gpu_submits;
 void (*g_gpu_mem_changed)(u64 cpu_addr, u64 len);
-void (*g_gpu_before_write)(u64 gva, u64 size);
+void (*g_gpu_before_write)(u64 gva, u64 size, int overwrite);
 int g_gpu_releases;
 int g_vk_sync_validation;
 void (*g_gpu_mapping_begin)(const GpuMapChange* ch);
@@ -126,7 +126,8 @@ void gmem_need(u64 gva, u64 size) {
 /* the renderer's hook (vkr_before_write) makes a release queued over the bytes happen first, with everything else
    pending there: dma.c and the inline-to-memory path call it directly */
 void gmem_before_write(u64 gva, u64 size) {
-    if (size && g_gpu_before_write) g_gpu_before_write(gva, size);
+    /* A span of block-linear runs can include bytes the upload leaves alone. */
+    if (size && g_gpu_before_write) g_gpu_before_write(gva, size, 0);
 }
 int gmem_read(u64 gva, void* dst, u64 size) {
     if ((__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_held_any ||
@@ -152,13 +153,13 @@ int gmem_read(u64 gva, void* dst, u64 size) {
 int gmem_write_raw_if_changed(u64 gva, const void* src, u64 size, int* changed) {
     if (changed) *changed = 0;
     if (!size) return 0;
-    gmem_before_write(gva, size);
+    if (g_gpu_before_write) g_gpu_before_write(gva, size, 1);
     return copy_runs_checked(gva, NULL, src, size, changed) ? 0 : -1;
 }
 int gmem_write_by(u64 gva, const void* src, u64 size, GpuWriter who) {
     int all;
     if (!size) return 0;
-    gmem_before_write(gva, size);
+    if (g_gpu_before_write) g_gpu_before_write(gva, size, 1);
     all = copy_runs(gva, NULL, (const u8*)src, size);
     gpu_mem_written_by(gva, size, who);
     return all ? 0 : -1;
@@ -256,7 +257,7 @@ u32 gpu_color_bpp(u32 format) {
 
 /* ------------------------------------------------------------ what the game can observe */
 void gpu_signal_point(void) {
-    if (g_gpu_before_write) g_gpu_before_write(0, 0);
+    if (g_gpu_before_write) g_gpu_before_write(0, 0, 0);
 }
 void gpu_release_write(u64 gva, const void* data, u32 len) {
     if (g_renderer->release_write) {
