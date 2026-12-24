@@ -321,6 +321,16 @@ The diagnostics are in `engine/src/nx/gpu/nvn/diag/`:
 
 The NVN settings and their defaults are in `engine/src/nx/runtime/settings.txt`: `nvn_trace` 0, `nvn_legacy` 0, `nvn_drawrec` 0, `nvn_measure` 0, `nvn_native_missing` 1, `nvn_selftest` 0, `nvn_selftest_mutate` empty and `nvn_exectest` 0.
 
+`SNX_ARCEUS_PERF_TEX_BIND_FAST` takes a single digit from 0 to 7 at startup. The default is 0.
+Set it to 0 to disable all three optimizations. Empty and invalid values also select 0.
+Add the values below to select a subset.
+
+| Value | What a repeated texture binding can reuse |
+| --- | --- |
+| 1 | The image view for the same handle, surface, view type and numeric format. |
+| 2 | The sampler when those inputs, shadow comparison, anisotropy and mip bias match. |
+| 4 | A clean check for an uploaded texture in the same frame while GPU writes, CPU write tracking and the set of drawn targets stay unchanged. Pending compute work forces a recheck. |
+
 An unset switch uses the default in the table. Set a switch to one of its listed levels to override the default. Other values select 0.
 
 | Switch | Default | What it changes |

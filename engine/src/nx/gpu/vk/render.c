@@ -17,6 +17,7 @@
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/tex_bind_fast.h"
 #include "nx/gpu/vk/defer_clear.h"
 #include "nx/gpu/vk/depth_feedback.h"
 #include "nx/gpu/vk/ao.h"
@@ -1164,10 +1165,12 @@ static u32 tex_handle(const GpuChannel* ch, int stage, u32 tcb, const ShTex* st)
 }
 
 /* a texture binding of a draw: the headers its handle names, and the texture */
+typedef struct TexMemo TexMemo;
 typedef struct {
     u32 handle, have;
     u32 tic[8], tsc[8];
     Surf* t;
+    TexMemo* memo;
 } TexRes;
 
 /* The frame pass census (SNX_PASS_CENSUS=1), read-only: every 1200 presents from the 900th, up to 10 times, the
@@ -1440,7 +1443,7 @@ void vk_pass_census_present(const Surf* shown) {
    (vk_rt_note_read) and whether its contents are defined. Those were a twentieth of the GPU thread in one game,
    which samples its targets in most draws. A crop of a target, or a texture over a target's memory read from memory,
    isn't kept (their contents change with drawing) */
-typedef struct {
+struct TexMemo {
     const GpuChannel* ch;
     u64 tic_base, tsc_base, gw, adds, gain_gen;
     u32 handle, surf_epoch, ww_epoch;
@@ -1448,7 +1451,16 @@ typedef struct {
     Surf* t;
     u8 disjoint;
     int rt; /* t is the render target itself, read whole */
-} TexMemo;
+    VkImageView view;
+    Surf* view_t;
+    int view_want, view_num;
+    VkSampler smp;
+    Surf* smp_t;
+    int smp_want, smp_num, smp_shadow, smp_aniso;
+    u32 smp_shift_bits;
+    u64 drawn_adds;
+    u8 drawn_clean;
+};
 int g_perf_pend_gain;
 static int tex_pending_valid(const TexMemo* m) {
     return (g_perf_pend_gain & 1) && m->disjoint
@@ -1470,6 +1482,7 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
     u64 gw = gpu_mem_generation();
     x->handle = handle;
     x->have = 1;
+    x->memo = NULL;
     /* an index past its pool's limit (0x55F the headers', 0x559 the samplers') names no header: no texture, or the
        default sampler, as Eden's VisitImageView and the sampler table have it. One game's movie overlay hands
        texture indices 0x2000 past a 2048-entry pool, where shader code lies */
@@ -1500,13 +1513,19 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
             if (vk_surf_defined(m->t)) vk_rt_note_read(m->t);
             if (vk_surf_defined(m->t)) {
                 x->t = m->t;
+                x->memo = m;
                 if (g_perf_draw) g_perf.tex_hit++; /* PERF-DRAW */
                 return;
             }
             m->t = NULL; /* undefined: memory has its texels, resolved below */
         } else {
-            x->t = vk_tex_recheck(m->t);
-            if (!x->t) m->t = NULL;
+            x->t = vk_tex_bind_fast_recheck(g_perf_tex_bind_fast)
+                       ? vk_tex_recheck_memo(m->t, gw, &m->drawn_adds, &m->drawn_clean)
+                       : vk_tex_recheck(m->t);
+            if (!x->t)
+                m->t = NULL;
+            else
+                x->memo = m;
             if (g_perf_draw) g_perf.tex_hit++;
             return;
         }
@@ -1516,6 +1535,11 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
     vk_gmem_words(tsc_at, x->tsc, 8);
     x->t = vk_tex_from_tic(x->tic);
     m->t = NULL;
+    m->view = VK_NULL_HANDLE;
+    m->view_t = NULL;
+    m->smp = VK_NULL_HANDLE;
+    m->smp_t = NULL;
+    m->drawn_clean = 0;
     Surf* at = x->t ? vk_rt_find(x->t->gva) : NULL;
     if (x->t && (x->t->is_rt ? x->t == at : !at)) {
         m->rt = x->t->is_rt;
@@ -1530,6 +1554,7 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
         vk_pend_copy_header(g_perf_pend_gain, m->tic, x->tic);
         vk_pend_copy_header(g_perf_pend_gain, m->tsc, x->tsc);
         m->t = x->t;
+        x->memo = m;
         if (g_perf_pend_gain & 1) {
             m->gain_gen = __atomic_load_n(&g_pend_any.gain_gen, __ATOMIC_RELAXED);
             m->disjoint = !pend_hit(&g_pend_any, tic_at, 32) && !pend_hit(&g_pend_any, tsc_at, 32) &&
@@ -2665,7 +2690,21 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
             }
         } else {
             if (g_pg_draw && stage == 4) t = pass_guest_source(t);
-            view = vk_tex_bind_view(t, want, x->tic, x->tsc, num);
+            TexMemo* tm = x->memo;
+            if (vk_tex_bind_fast_view(g_perf_tex_bind_fast) && tm && tm->handle == x->handle && t == tm->t &&
+                vk_tex_view_memo_hit(tm->view != VK_NULL_HANDLE, tm->view_t == t, tm->view_want, (int)want,
+                                     tm->view_num, num)) {
+                view = tm->view;
+            } else {
+                view = vk_tex_bind_view(t, want, x->tic, x->tsc, num);
+                if (vk_tex_bind_fast_view(g_perf_tex_bind_fast) && tm && tm->handle == x->handle && t == tm->t &&
+                    view != VK_NULL_HANDLE) {
+                    tm->view = view;
+                    tm->view_t = t;
+                    tm->view_want = (int)want;
+                    tm->view_num = num;
+                }
+            }
         }
         const Surf* sampled = view ? t : NULL; /* the texture whose own view is bound, for the sampler */
         if (scaled && sampled && (sampled->sw != sampled->w || sampled->sh != sampled->h))
@@ -2691,7 +2730,32 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
             layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
         if (!view) return VK_NULL_HANDLE;
-        VkSampler smp = vk_tex_bind_sampler(x->tsc, x->tic, st, num, sampled, want);
+        VkSampler smp;
+        TexMemo* sm = x->memo;
+        if (vk_tex_bind_fast_sampler(g_perf_tex_bind_fast) && sm && sm->handle == x->handle && sampled &&
+            sampled == sm->t) {
+            u32 shift_bits;
+            memcpy(&shift_bits, &g_scene_shift, 4);
+            const int shadow = st->shadow != 0;
+            if (vk_tex_smp_memo_hit(sm->smp != VK_NULL_HANDLE, sm->smp_t == sampled, sm->smp_want, (int)want,
+                                    sm->smp_num, num, sm->smp_shadow, shadow, sm->smp_aniso, g_vk_anisotropy,
+                                    sm->smp_shift_bits, shift_bits)) {
+                smp = sm->smp;
+            } else {
+                smp = vk_tex_bind_sampler(x->tsc, x->tic, st, num, sampled, want);
+                if (smp != VK_NULL_HANDLE) {
+                    sm->smp = smp;
+                    sm->smp_t = (Surf*)sampled;
+                    sm->smp_want = (int)want;
+                    sm->smp_num = num;
+                    sm->smp_shadow = shadow;
+                    sm->smp_aniso = g_vk_anisotropy;
+                    sm->smp_shift_bits = shift_bits;
+                }
+            }
+        } else {
+            smp = vk_tex_bind_sampler(x->tsc, x->tic, st, num, sampled, want);
+        }
         if (!smp) return VK_NULL_HANDLE;
         if (stage == ST_FS && vk_temporal_enabled()) vk_temporal_sampler(i, smp); /* read only, for the log */
         u32 b = SNX_VKB_TEX + i;

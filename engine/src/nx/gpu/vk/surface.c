@@ -1597,6 +1597,7 @@ int vk_rt_drawn_in(u64 lo, u64 hi, Surf** out, int max) {
     }
     return n;
 }
+u64 vk_rt_drawn_adds(void) { return g_drawn_pages.adds; }
 
 /* A surface's image and views go when the frame being recorded is done (descriptors in it may name them). Returns
    the device bytes that go now: a member's image goes with its group, and only the last member frees it */
