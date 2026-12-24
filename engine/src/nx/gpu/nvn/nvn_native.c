@@ -9,6 +9,7 @@
 #include "nx/gpu/nvn/nvn_cmdlist.h"
 #include "nx/gpu/nvn/nvn_frame.h"
 #include "nx/gpu/nvn/nvn_dirty.h"
+#include "nx/gpu/nvn/bind_dedupe.h"
 #include "nx/gpu/nvn/diag/nvn_measure.h"
 #include "nx/gpu/nvn/diag/nvn_measure_calc.h"
 #include "nx/gpu/nvn/nvn_objtab.h"
@@ -5739,9 +5740,31 @@ static int native_descriptor_pool_valid(const NvnOpPool* pool, NvnObjKind kind) 
                                                    d->memory_pool_generation);
 }
 
+u32 g_perf_bind_dedupe;
+/* The 3D register at +0xD18 holds the GPU address of the driver constants buffer that macro 0xE20 reads. */
+#define NVN_MME_DRIVER_CONSTANTS_REGISTER 0xD18u
+
+/* Texture and storage macros write the same driver buffer. A new base invalidates both tables. */
+static uint32_t replay_bind_base(NvnNativeReplayHost* host) {
+    const uint32_t base = host->channel ? host->channel->r3d[NVN_MME_DRIVER_CONSTANTS_REGISTER] : 0;
+    if (base != host->const_base_sent) {
+        memset(host->texture_sent, 0, sizeof host->texture_sent);
+        memset(host->storage_sent, 0, sizeof host->storage_sent);
+        host->const_base_sent = base;
+    }
+    return base;
+}
+
 static int replay_host_bind_texture_store(NvnNativeReplayHost* host, uint32_t stage, uint32_t slot, uint64_t handle,
                                           uint32_t plural) {
     if (stage > NVN_BIND_STAGE_MAX || slot >= NVN_BIND_SLOT_MAX) return 0;
+    if (nvn_bind_dedupe_tex_storage(g_perf_bind_dedupe) && stage < NVN_BIND_STAGE_COMPUTE) {
+        const uint32_t base = replay_bind_base(host);
+        if (nvn_bind_tex_same(host->texture_sent[stage][slot], host->texture_dirty[stage][slot],
+                              host->texture_bound[stage][slot], host->texture_handle[stage][slot], handle,
+                              host->texture_plural[stage][slot], plural, host->const_base_sent, base)) return 1;
+        host->texture_sent[stage][slot] = 0;
+    }
     host->texture_handle[stage][slot] = handle;
     host->texture_bound[stage][slot] = 1;
     host->texture_plural[stage][slot] = (uint8_t)plural;
@@ -5768,6 +5791,38 @@ static int replay_host_send_xfb_bind(NvnNativeReplayHost* host, const NvnOpBindB
     }
     return 1;
 }
+static int replay_buffer_same(uint8_t* sent, uint8_t dirty, const NvnBindEntry* entry, const NvnOpBindBuffer* op,
+                              int eligible) {
+    const int bound = nvn_bind_buffer_active((NvnBindKind)op->kind, op->addr, op->size);
+    if (eligible && (op->kind != NVN_BIND_VERTEX || bound) &&
+        nvn_bind_buf_same(*sent, dirty, entry->addr, op->addr, entry->size, op->size, entry->bound, bound,
+                          entry->plural, op->plural != 0)) return 1;
+    *sent = 0;
+    return 0;
+}
+
+/* bind_storage_stage_base in nvn_params.c spaces stages only 16 slots apart. A high slot can
+   alias another stage. Restore any repeats skipped for this draw and stop skipping storage
+   binds for the job. The normal stage walk then preserves the order of overlapping writes. */
+#define NVN_STORAGE_STAGE_STRIDE 16u
+static int replay_storage_same(NvnNativeReplayHost* host, const NvnOpBindBuffer* op) {
+    if (host->storage_alias) return 0;
+    if (op->slot >= NVN_STORAGE_STAGE_STRIDE) {
+        host->storage_alias = 1;
+        for (uint32_t stage = 0; stage < NVN_BIND_STAGE_COMPUTE; ++stage)
+            for (uint32_t i = 0; i < NVN_STORAGE_STAGE_STRIDE; ++i)
+                if (host->storage_skipped[stage] & (1u << i))
+                    nvn_dirty_mark(&host->storage_dirty[stage][i], &host->storage_dirty_n[stage]);
+        memset(host->storage_sent, 0, sizeof host->storage_sent);
+        return 0;
+    }
+    const uint32_t stage = op->stage, slot = op->slot;
+    if (!replay_buffer_same(&host->storage_sent[stage][slot], host->storage_dirty[stage][slot],
+                            &host->storage[stage][slot], op, replay_bind_base(host) != 0)) return 0;
+    host->storage_skipped[stage] |= (uint16_t)(1u << slot);
+    return 1;
+}
+
 /* The replay stores addr and size even when the bind is not active, so that a bind that disables the slot replaces the
    old one. The host refuses a kind, stage or slot that its bind table cannot hold. */
 static int replay_host_bind_buffer(void* ctx, const NvnOpBindBuffer* op) {
@@ -5781,6 +5836,8 @@ static int replay_host_bind_buffer(void* ctx, const NvnOpBindBuffer* op) {
         entry = &host->uniform[op->stage][op->slot];
         dirty = &host->uniform_dirty[op->stage][op->slot];
         dirty_n = &host->uniform_dirty_n[op->stage];
+        if (op->stage < NVN_BIND_STAGE_COMPUTE && nvn_bind_dedupe_uniform_vertex(g_perf_bind_dedupe) &&
+            replay_buffer_same(&host->uniform_sent[op->stage][op->slot], *dirty, entry, op, 1)) return 1;
         if (op->stage < NVN_BIND_STAGE_COMPUTE) host->dirty_groups |= NVN_DG_UNIFORMS;
         break;
     case NVN_BIND_STORAGE:
@@ -5788,6 +5845,8 @@ static int replay_host_bind_buffer(void* ctx, const NvnOpBindBuffer* op) {
         entry = &host->storage[op->stage][op->slot];
         dirty = &host->storage_dirty[op->stage][op->slot];
         dirty_n = &host->storage_dirty_n[op->stage];
+        if (op->stage < NVN_BIND_STAGE_COMPUTE && nvn_bind_dedupe_tex_storage(g_perf_bind_dedupe) &&
+            replay_storage_same(host, op)) return 1;
         if (op->stage < NVN_BIND_STAGE_COMPUTE) host->dirty_groups |= NVN_DG_STORAGES;
         break;
     case NVN_BIND_VERTEX:
@@ -5795,6 +5854,8 @@ static int replay_host_bind_buffer(void* ctx, const NvnOpBindBuffer* op) {
         entry = &host->vertex[op->slot];
         dirty = &host->vertex_dirty[op->slot];
         dirty_n = &host->vertex_dirty_n;
+        if (nvn_bind_dedupe_uniform_vertex(g_perf_bind_dedupe) &&
+            replay_buffer_same(&host->vertex_sent[op->slot], *dirty, entry, op, 1)) return 1;
         host->dirty_groups |= NVN_DG_VERTEX;
         break;
     case NVN_BIND_TRANSFORM_FEEDBACK:
@@ -5851,6 +5912,12 @@ static int replay_host_bind_state(void* ctx, const NvnOpBindState* op) {
     NvnNativeReplayHost* host = ctx;
     if (op->kind >= (uint32_t)NVN_STATE_COUNT || op->words > NVN_STATE_WORDS_MAX) return 0;
     NvnBoundState* state = &host->state[op->kind];
+    if (nvn_bind_dedupe_state(g_perf_bind_dedupe)) {
+        if (op->kind != NVN_STATE_MULTISAMPLE && !(g_nvn_blend_targets && op->kind == NVN_STATE_BLEND) &&
+            nvn_bind_state_same(host->state_sent[op->kind], host->state_dirty[op->kind], state->bound,
+                                state->w, op->w, op->words, NVN_STATE_WORDS_MAX)) return 1;
+        host->state_sent[op->kind] = 0;
+    }
     memset(state->w, 0, sizeof state->w);
     for (uint32_t i = 0; i < op->words; i++) state->w[i] = op->w[i];
     state->bound = 1;
@@ -5974,6 +6041,8 @@ static void replay_bind_send_state(NvnNativeReplayHost* host, uint32_t kind) {
     }
     if (!count || !replay_bind_send(host, out, count))
         replay_bind_refuse(host, replay_bind_group[kind], -1, -1, w[0]);
+    else if (nvn_bind_dedupe_state(g_perf_bind_dedupe))
+        host->state_sent[kind] = 1;
 }
 /* Only a format-set attribute reads the game's format table; the others get format word 0, which the builder
    replaces with its default. */
@@ -5999,6 +6068,8 @@ static void replay_bind_send_vertex_attrib(NvnNativeReplayHost* host) {
     uint32_t words = nvn_bind_vertex_attrib_words(count, s, fmt, out);
     if (!words || !replay_bind_send(host, out, words))
         replay_bind_refuse(host, "vertex attrib", -1, -1, s[0]);
+    else if (nvn_bind_dedupe_state(g_perf_bind_dedupe))
+        host->vattrib_sent = 1;
 }
 /* The builder zeroes the stride of each stream above the highest enabled one, so the group is always sent whole. */
 static void replay_bind_send_vertex_stream(NvnNativeReplayHost* host) {
@@ -6016,6 +6087,8 @@ static void replay_bind_send_vertex_stream(NvnNativeReplayHost* host) {
     uint32_t words = nvn_bind_vertex_stream_words(count, stride, divisor, out);
     if (!words || !replay_bind_send(host, out, words))
         replay_bind_refuse(host, "vertex stream", -1, -1, count ? stride[0] : 0);
+    else if (nvn_bind_dedupe_state(g_perf_bind_dedupe))
+        host->vstream_sent = 1;
 }
 /* Decision 7: only a bound slot is sent. A later size 0 bind disables the slot in the host table but sends nothing. */
 static void replay_bind_send_vertex_buffers(NvnNativeReplayHost* host) {
@@ -6027,6 +6100,8 @@ static void replay_bind_send_vertex_buffers(NvnNativeReplayHost* host) {
             nvn_bind_vertex_buffer_words(i, host->vertex[i].addr, host->vertex[i].size, out);
         if (!words || !replay_bind_send(host, out, words))
             replay_bind_refuse(host, "vertex buffer", -1, (int32_t)i, (uint32_t)host->vertex[i].addr);
+        else if (nvn_bind_dedupe_uniform_vertex(g_perf_bind_dedupe))
+            host->vertex_sent[i] = 1;
     }
 }
 /* A size 0 uniform bind is sent too: the builder writes the invalid bind word for it. */
@@ -6045,6 +6120,8 @@ static void replay_bind_send_uniforms(NvnNativeReplayHost* host) {
                 nvn_bind_uniform_buffer_words(stage, slot, entry->addr, (uint32_t)entry->size, out);
             if (!words || !replay_bind_send(host, out, words))
                 replay_bind_refuse(host, "uniform buffer", (int32_t)stage, (int32_t)slot, (uint32_t)entry->addr);
+            else if (nvn_bind_dedupe_uniform_vertex(g_perf_bind_dedupe))
+                host->uniform_sent[stage][slot] = 1;
         }
     }
 }
@@ -6061,15 +6138,31 @@ static void replay_bind_send_storages(NvnNativeReplayHost* host) {
                 continue;
             }
             uint32_t out[NVN_BIND_STORAGE_BUFFERS_WORDS_MAX];
-            uint32_t words;
+            uint32_t words, run = 1;
+            const int fast = nvn_bind_dedupe_tex_storage(g_perf_bind_dedupe);
             if (entry->plural) {
-                const uint64_t range[2] = {entry->addr, entry->size};
-                words = nvn_bind_storage_buffers_words(stage, slot, 1, range, out);
+                uint64_t ranges[NVN_STORAGE_SLOT_MAX * 2];
+                ranges[0] = entry->addr;
+                ranges[1] = entry->size;
+                while (fast && slot + run < NVN_STORAGE_SLOT_MAX) {
+                    const uint32_t next = slot + run;
+                    const NvnBindEntry* e = &host->storage[stage][next];
+                    if (!host->storage_dirty[stage][next] || !e->plural || e->size > UINT32_MAX) break;
+                    host->storage_dirty[stage][next] = 0;
+                    host->storage_dirty_n[stage]--;
+                    ranges[2 * run] = e->addr;
+                    ranges[2 * run + 1] = e->size;
+                    ++run;
+                }
+                words = nvn_bind_storage_buffers_words(stage, slot, run, ranges, out);
             } else {
                 words = nvn_bind_storage_buffer_words(stage, slot, entry->addr, (uint32_t)entry->size, out);
             }
             if (!words || !replay_bind_send(host, out, words))
                 replay_bind_refuse(host, "storage buffer", (int32_t)stage, (int32_t)slot, (uint32_t)entry->addr);
+            else if (fast && replay_bind_base(host) && !host->storage_alias)
+                memset(&host->storage_sent[stage][slot], 1, run);
+            slot += run - 1u;
         }
     }
 }
@@ -6095,6 +6188,8 @@ static void replay_bind_send_textures(NvnNativeReplayHost* host) {
                 words = nvn_bind_textures_words(stage, slot, run, handles, NVN_TEXTURE_DESCRIPTOR_FLAG, out);
                 if (!words || !replay_bind_send(host, out, words))
                     replay_bind_refuse(host, "texture", (int32_t)stage, (int32_t)slot, (uint32_t)handles[0]);
+                else if (nvn_bind_dedupe_tex_storage(g_perf_bind_dedupe) && replay_bind_base(host))
+                    memset(&host->texture_sent[stage][slot], 1, run);
                 slot += run - 1u;
                 continue;
             }
@@ -6104,11 +6199,15 @@ static void replay_bind_send_textures(NvnNativeReplayHost* host) {
                         : nvn_bind_texture_words(stage, slot, handle, NVN_TEXTURE_DESCRIPTOR_FLAG, out);
             if (!words || !replay_bind_send(host, out, words))
                 replay_bind_refuse(host, "texture", (int32_t)stage, (int32_t)slot, (uint32_t)handle);
+            else if (nvn_bind_dedupe_tex_storage(g_perf_bind_dedupe) && replay_bind_base(host))
+                host->texture_sent[stage][slot] = 1;
         }
     }
 }
 /* Sends each dirty graphics group once. The compute stage stays dirty for the dispatch work. */
 static void replay_bind_send_all(NvnNativeReplayHost* host) {
+    if (nvn_bind_dedupe_tex_storage(g_perf_bind_dedupe))
+        memset(host->storage_skipped, 0, sizeof host->storage_skipped);
     if (gpu_const_fast_tex_runs(g_perf_const_fast)) {
         const uint32_t dg = host->dirty_groups;
         if (!dg) return;
@@ -6149,9 +6248,6 @@ static void replay_bind_send_all(NvnNativeReplayHost* host) {
     replay_bind_send_storages(host);
     replay_bind_send_textures(host);
 }
-/* The 3D register at +0xD18 holds the GPU address of the driver constants buffer that macro 0xE20 reads. */
-#define NVN_MME_DRIVER_CONSTANTS_REGISTER 0xD18u
-
 /* The replay thread writes these without a lock. The first draw and the first dispatch of the run get one log line. */
 static int replay_host_draw_sent(void* ctx, const NvnOpDraw* op) {
     NvnNativeReplayHost* host = ctx;
@@ -6428,6 +6524,16 @@ static int replay_host_bind_program(void* ctx, const NvnOpBindProgram* op) {
 static int replay_host_bind_vertex_attrib(void* ctx, const NvnOpBindVertexAttrib* op) {
     NvnNativeReplayHost* host = ctx;
     if (op->count > NVN_VERTEX_ATTRIB_MAX) return 0;
+    host->vattrib_binds++;
+    if (nvn_bind_dedupe_state(g_perf_bind_dedupe)) {
+        if (host->vattrib_sent && !host->vertex_attrib_dirty) {
+            uint32_t i;
+            for (i = 0; i < NVN_VERTEX_ATTRIB_MAX; ++i)
+                if (host->vertex_attrib[i].w != (i < op->count ? op->w[i] : 0)) break;
+            if (i == NVN_VERTEX_ATTRIB_MAX) return 1;
+        }
+        host->vattrib_sent = 0;
+    }
     for (uint32_t i = 0; i < NVN_VERTEX_ATTRIB_MAX; i++) {
         uint32_t w = i < op->count ? op->w[i] : 0;
         host->vertex_attrib[i].w = w;
@@ -6435,13 +6541,24 @@ static int replay_host_bind_vertex_attrib(void* ctx, const NvnOpBindVertexAttrib
     }
     host->vertex_attrib_dirty = NVN_BIND_DIRTY;
     host->dirty_groups |= NVN_DG_VATTRIB;
-    host->vattrib_binds++;
     return 1;
 }
 /* The stride is masked as the library masks it; the divisor keeps its raw value. Unused entries go back to zero. */
 static int replay_host_bind_vertex_stream(void* ctx, const NvnOpBindVertexStream* op) {
     NvnNativeReplayHost* host = ctx;
     if (op->count > NVN_VERTEX_STREAM_MAX) return 0;
+    host->vstream_binds++;
+    if (nvn_bind_dedupe_state(g_perf_bind_dedupe)) {
+        if (host->vstream_sent && !host->vertex_stream_dirty) {
+            uint32_t i;
+            for (i = 0; i < NVN_VERTEX_STREAM_MAX; ++i)
+                if (host->vertex_stream[i].enabled != (i < op->count) ||
+                    host->vertex_stream[i].stride != (i < op->count ? op->stride[i] & 0xFFFu : 0) ||
+                    host->vertex_stream[i].divisor != (i < op->count ? op->divisor[i] : 0)) break;
+            if (i == NVN_VERTEX_STREAM_MAX) return 1;
+        }
+        host->vstream_sent = 0;
+    }
     for (uint32_t i = 0; i < NVN_VERTEX_STREAM_MAX; i++) {
         host->vertex_stream[i].stride = i < op->count ? op->stride[i] & 0xFFFu : 0;
         host->vertex_stream[i].divisor = i < op->count ? op->divisor[i] : 0;
@@ -6449,7 +6566,6 @@ static int replay_host_bind_vertex_stream(void* ctx, const NvnOpBindVertexStream
     }
     host->vertex_stream_dirty = NVN_BIND_DIRTY;
     host->dirty_groups |= NVN_DG_VSTREAM;
-    host->vstream_binds++;
     return 1;
 }
 static int replay_host_descriptor_pool(void* ctx, NvnOpCode op, const NvnOpPool* pool, uint64_t* gpu_base, uint32_t* count) {

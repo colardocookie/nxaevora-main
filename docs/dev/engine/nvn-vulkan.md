@@ -331,6 +331,21 @@ Add the values below to select a subset.
 | 2 | The sampler when those inputs, shadow comparison, anisotropy and mip bias match. |
 | 4 | A clean check for an uploaded texture in the same frame while GPU writes, CPU write tracking and the set of drawn targets stay unchanged. Pending compute work forces a recheck. |
 
+Native NVN replay reads `SNX_ARCEUS_PERF_BIND_DEDUPE` at startup. The default is 0. Use a single
+digit from 0 to 7 and add the values below to combine them. A repeated graphics bind can be skipped
+only after the same slot was sent successfully in this frame job. A replacement clears that record
+even if the next send fails. Compute and transform feedback keep their existing paths.
+
+| Value | Binding changes |
+| --- | --- |
+| 1 | Reuse texture and storage binds while the driver constants address stays nonzero and unchanged. Send consecutive slots from plural storage binds together. |
+| 2 | Reuse uniform and vertex buffers. Unbinding a vertex buffer forces the next bind to send. |
+| 4 | Reuse state objects, vertex attributes and vertex streams. Multisample and per-target blend binds keep their existing paths. |
+
+The storage packet offsets of consecutive hardware stages are only 16 slots apart. If a graphics
+storage bind reaches slot 16 or higher, replay restores any storage binds skipped for that draw
+and stops skipping storage binds for the rest of the job.
+
 An unset switch uses the default in the table. Set a switch to one of its listed levels to override the default. Other values select 0.
 
 | Switch | Default | What it changes |
