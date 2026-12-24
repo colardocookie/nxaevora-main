@@ -57,8 +57,14 @@ set(snx_openssl_args
     no-docs
     no-tests
     no-autoload-config)
-# The build's compiler, with a cross build's target flags
+# The build's compiler, with a cross build's target flags. On macOS also the architecture, SDK and oldest system
+# version CMake's compiles get (cmake/apple.cmake): in CC, not among the arguments, where Configure reads a bare word
+# such as the arm64 of -arch arm64 as its target
 set(snx_openssl_cc "${CMAKE_C_COMPILER}")
+if(SNX_APPLE_FLAGS)
+    list(JOIN SNX_APPLE_FLAGS " " snx_openssl_apple_flags)
+    string(APPEND snx_openssl_cc " ${snx_openssl_apple_flags}")
+endif()
 if(SNX_TARGET_FLAGS)
     list(JOIN SNX_TARGET_FLAGS " " snx_openssl_target_flags)
     string(APPEND snx_openssl_cc " ${snx_openssl_target_flags}")

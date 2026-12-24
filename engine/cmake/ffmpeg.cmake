@@ -9,8 +9,8 @@
 # libswresample, which is why that library is in), and for the Vita AAC, ATRAC9, the MP4 demuxer and H.264's Annex B
 # filter: no programs, other formats, filters, devices, network or autodetected system libraries, so the result needs
 # nothing but libc and builds the same everywhere. All of it is LGPL (no --enable-gpl). It needs a POSIX shell and make
-# (gmake on the BSDs), and NASM for the x86-64 assembly. This file is included into the top-level scope: its variables
-# carry the snx_ffmpeg_ prefix.
+# (gmake on the BSDs), and NASM for the x86-64 assembly. macOS builds it with Xcode's Clang and SDK (cmake/apple.cmake).
+# This file is included into the top-level scope: its variables carry the snx_ffmpeg_ prefix.
 set(snx_ffmpeg_src "${PROJECT_BINARY_DIR}/_deps/ffmpeg-patched")
 set(snx_ffmpeg_prefix "${PROJECT_BINARY_DIR}/ffmpeg")
 # FFmpeg's configure stops on a source path with a space in it, which would only show at build time
@@ -96,6 +96,12 @@ if(WIN32 OR CMAKE_CROSSCOMPILING)
         string(TOLOWER "${CMAKE_SYSTEM_NAME}" snx_ffmpeg_os)
     endif()
     list(APPEND snx_ffmpeg_args --target-os=${snx_ffmpeg_os} --arch=${snx_ffmpeg_arch})
+endif()
+if(SNX_APPLE_FLAGS)
+    # the architecture, SDK and oldest system version CMake gives its own compiles (cmake/apple.cmake), which configure
+    # does not get from --cc. Its tests link programs, so the linker gets them too
+    list(JOIN SNX_APPLE_FLAGS " " snx_ffmpeg_apple_flags)
+    list(APPEND snx_ffmpeg_args "--extra-cflags=${snx_ffmpeg_apple_flags}" "--extra-ldflags=${snx_ffmpeg_apple_flags}")
 endif()
 if(SNX_TARGET_FLAGS)
     # a Linux cross build's target and sysroot and the CPU baseline (cmake/cross.cmake), which configure does not get

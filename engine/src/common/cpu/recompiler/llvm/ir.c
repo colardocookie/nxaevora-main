@@ -117,10 +117,29 @@ static LLVMCodeGenOptLevel codegen_level(char opt) {
     }
 }
 
-/* The host's triple, for objects the JIT loader loads when jit is nonzero. The loader reads ELF (and Windows' COFF) */
+/* The host's triple, for objects the JIT loader loads when jit is nonzero. The loader reads ELF (and Windows' COFF),
+   and Darwin's objects are Mach-O: there the triple names ELF as its object format (arm64-apple-darwin<version>-elf),
+   and the code stays Darwin's. LLVM's AArch64 backend picks the calling convention, the reserved registers and the
+   library calls by the operating system, not by the object format: DarwinPCS (variadic arguments on the stack, small
+   arguments extended by the caller), x18 and x29 never allocated, bzero and memset_pattern16 for memset (libc.inc).
+   Only the sections, relocations and symbol names (no leading underscore) are ELF's */
 static char* host_triple(int jit) {
     char* triple = LLVMGetDefaultTargetTriple();
+#ifdef __APPLE__
+    if (jit && !strstr(triple, "-elf")) {
+        size_t n = strlen(triple);
+        char* elf = (char*)malloc(n + sizeof("-elf"));
+        if (elf) {
+            memcpy(elf, triple, n);
+            memcpy(elf + n, "-elf", sizeof("-elf"));
+            LLVMDisposeMessage(triple);
+            triple = LLVMCreateMessage(elf);
+            free(elf);
+        }
+    }
+#else
     (void)jit;
+#endif
     return triple;
 }
 

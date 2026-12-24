@@ -20,6 +20,7 @@ endfunction()
 function(deploy games windows)
     execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=XDG_DATA_HOME --unset=HOME ${ARGN}
                             "${CMAKE_COMMAND}" "-DRUNTIME=${dir}/bin/scarletnx" "-DGAMES=${games}" "-DWINDOWS=${windows}"
+                            -DMACOS=0
                             -P "${script}"
                     RESULT_VARIABLE result OUTPUT_VARIABLE out ERROR_VARIABLE out)
     set(result "${result}" PARENT_SCOPE)

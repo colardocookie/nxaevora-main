@@ -4,6 +4,9 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE 1 /* sched_getaffinity: the CPUs this process may run on */
 #endif
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include "common/cpu/recompiler/llvm/jit_service.h"
 #include "common/utilities/common.h"
 #include "common/utilities/ascii.h"
@@ -1214,6 +1217,9 @@ static size_t take(SnxJitService* s, SnxU64* pcs, SnxU64* taken, int* queue) {
 /* A compile thread: batch after batch until the service stops. A batch that leaves pcs queued wakes another thread
    for them */
 static void worker(SnxJitService* s) {
+#ifdef __APPLE__
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
     SnxU64* pcs = (SnxU64*)malloc(s->config.batch * sizeof(*pcs));
     /* below the guest threads: when the host has no idle CPU, a compile waits, not the game */
 #if defined(__linux__)
@@ -1263,7 +1269,19 @@ static void* worker_main(void* s) {
     return NULL;
 }
 static int thread_start(JitThread* t, SnxJitService* s) {
+#ifdef __APPLE__
+    /* LLVM's passes recurse deeply (BasicAA's alias): macOS gives a secondary thread 512 KiB of stack where Linux
+       gives 8 MiB. 64 MiB of address space, used only as it is touched */
+    pthread_attr_t attr;
+    int failed = pthread_attr_init(&attr);
+    if (!failed) {
+        failed = pthread_attr_setstacksize(&attr, (size_t)64 << 20);
+        if (!failed) failed = pthread_create(t, &attr, worker_main, s);
+        pthread_attr_destroy(&attr);
+    }
+#else
     int failed = pthread_create(t, NULL, worker_main, s);
+#endif
     if (failed) errno = failed; /* the reason, for what the caller says */
     return failed ? -1 : 0;
 }

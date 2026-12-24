@@ -92,7 +92,20 @@ static inline void snx_run_workers(unsigned jobs, void (*worker)(void* arg), voi
         if (!h) break;
         threads[created++] = h;
 #else
+#ifdef __APPLE__
+        /* LLVM's passes recurse deeply (BasicAA's alias): macOS gives a secondary thread 512 KiB of stack where Linux
+           gives 8 MiB. 64 MiB of address space, used only as it is touched */
+        pthread_attr_t attr;
+        int failed = pthread_attr_init(&attr);
+        if (!failed) {
+            failed = pthread_attr_setstacksize(&attr, (size_t)64 << 20);
+            if (!failed) failed = pthread_create(&threads[created], &attr, snx_workers_main, &w);
+            pthread_attr_destroy(&attr);
+        }
+        if (failed) break;
+#else
         if (pthread_create(&threads[created], NULL, snx_workers_main, &w)) break;
+#endif
         ++created;
 #endif
     }

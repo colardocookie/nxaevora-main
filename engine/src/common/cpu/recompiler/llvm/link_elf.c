@@ -17,8 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
-/* Windows loads PE: it has no <elf.h>, and an ELF module would not load there */
+#if defined(_WIN32) || defined(__APPLE__)
+/* Windows loads PE and Darwin Mach-O: neither has <elf.h>, and an ELF module would not load there */
 int snx_link_elf(const SnxLinkInput* inputs, size_t count, const char* const* exports, size_t export_count,
                  const char* soname, SnxLinkOutput* output, char* error, size_t error_size) {
     (void)inputs;
