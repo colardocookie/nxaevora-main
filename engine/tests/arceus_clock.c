@@ -27,11 +27,42 @@ const SnxModule* g_mod;
 GuestFn* g_disp;
 u64 g_code_lo, g_code_hi;
 int g_opt_fps;
-void pm_lock(PMutex* m) { (void)m; }
+/* Deterministic interleavings at the two sides of the demo clock store. */
+static void (*demo_unlock_hook)(void), (*title_lock_hook)(void);
+static int cx_locked, cx_contended;
+static unsigned cx_tries, cx_locks, cx_unlocks;
+int pm_trylock(PMutex* m) {
+    assert(m == &demo_tick_lock && !cx_locked);
+    cx_tries++;
+    if (cx_contended) return 0;
+    cx_locked = 1;
+    return 1;
+}
+void pm_lock(PMutex* m) {
+    if (m == &demo_tick_lock) {
+        assert(!cx_locked);
+        cx_locked = 1;
+        cx_locks++;
+    }
+    if (m == &title_lock && title_lock_hook) {
+        void (*hook)(void) = title_lock_hook;
+        title_lock_hook = NULL;
+        hook();
+    }
+}
 /* a test's step run once at the next unlock, as another thread that takes the lock then would */
 static void (*unlock_hook)(void);
 void pm_unlock(PMutex* m) {
-    (void)m;
+    if (m == &demo_tick_lock) {
+        assert(cx_locked);
+        cx_locked = 0;
+        cx_unlocks++;
+    }
+    if (m == &demo_tick_lock && demo_unlock_hook) {
+        void (*hook)(void) = demo_unlock_hook;
+        demo_unlock_hook = NULL;
+        hook();
+    }
     void (*hook)(void) = unlock_hook;
     unlock_hook = NULL;
     if (hook) hook();
@@ -46,6 +77,8 @@ static unsigned log_calls;
 const RomfsMarker* g_romfs_markers;
 void (*g_romfs_notice)(unsigned bits);
 /* Only the event probes', the event tick's and the demo probe's lines are kept. */
+static char rel_log[8192];
+static void rel_log_reset(void) { rel_log[0] = 0; }
 static char logged[8][512];
 static unsigned logged_count;
 void logf_(int level, const char* fmt, ...) {
@@ -71,7 +104,15 @@ void logf_(int level, const char* fmt, ...) {
         else throw_guard_logged++;
     }
     log_calls++;
-    if ((!strncmp(fmt, "arceus-event-probe: ", 20) || !strncmp(fmt, "arceus-event-tick: calls", 24) ||
+    if (!strncmp(fmt, "arceus-title-", 13)) {
+        va_list args;
+        va_start(args, fmt);
+        size_t used = strlen(rel_log);
+        vsnprintf(rel_log + used, sizeof rel_log - used, fmt, args);
+        va_end(args);
+    }
+    if ((!strncmp(fmt, "arceus-title-entry: call=", 25) ||
+         !strncmp(fmt, "arceus-event-probe: ", 20) || !strncmp(fmt, "arceus-event-tick: calls", 24) ||
          !strncmp(fmt, "arceus-demo-probe: s", 20) || !strncmp(fmt, "arceus-demo-probe: p", 20) ||
          !strncmp(fmt, "arceus-demo-tick: s", 19) || !strncmp(fmt, "arceus-text-probe: ", 19)) &&
         logged_count < 8) {
@@ -87,8 +128,10 @@ void logf_(int level, const char* fmt, ...) {
 }
 static u64 host_ns = 1000000000;
 u64 plat_ns(void) { return host_ns; }
+static void (*cx_query_hook)(u64);
 void mem_query(u64 address, MemBlock* out) {
-    (void)address;
+    assert(!cx_locked);
+    if (cx_query_hook) cx_query_hook(address);
     *out = (MemBlock){.addr = 1, .size = g_as_size - 1, .perm = PERM_RW};
 }
 u64 mem_find_free(u64 lo, u64 hi, u64 size, u64 align) {
@@ -3937,100 +3980,537 @@ static void demo_tick_reset(int32_t clock) {
     gw32(DEMO_CONTEXT + 0x7ec, (u32)clock);
     demo_game_hold = demo_game_other = 0;
 }
-static void title_entry(CPU* c, u64 entry) {
-    gw32(c->x[0] + 0x3b8, 3);
-    c->x[0] = 1;
-    c->pc = c->x[30];
-    (void)entry;
-}
-static void title_test_start(unsigned bits, int32_t initial) {
-    title = (TitleTick){0};
-    title_init();
-    assert(g_romfs_markers == title_files);
-    gw64(DEMO_OBJECT + 0x3b0, DEMO_CONTEXT);
-    gw32(DEMO_OBJECT + 0x3b8, 2);
-    demo_tick_reset(initial);
-    g_romfs_notice(bits);
-    demo_tick_original = title_entry;
-    assert(demo_tick_call(DEMO_OBJECT, 16666667) == initial);
-    demo_tick_original = demo_game_step;
-}
-static void title_exit(CPU* c, u64 entry) {
-    demo_game_step(c, entry);
-    gw32(DEMO_OBJECT + 0x3b8, 5);
-}
-static void test_title_tick(void) {
-    const u64 ns = step.step;
-    memset(memory, 0, sizeof memory);
-    unset_flag("SNX_ARCEUS_TITLE_TICK");
-    title_init();
-    assert(!g_romfs_markers);
-    flag("SNX_ARCEUS_TITLE_TICK", "01");
-    title_init();
-    assert(!g_romfs_markers);
-    flag("SNX_ARCEUS_TITLE_TICK", "1");
-    for (unsigned bits = 0; bits <= TITLE_MENU; bits++) {
-        if (bits == TITLE_READY) continue;
-        title_test_start(bits, 0);
-        g_romfs_notice(TITLE_READY); /* stale callback cannot rearm */
-        assert(!g_romfs_markers && demo_tick_call(DEMO_OBJECT, 16666667) == 1);
+static int entry_calls, entry_scenario;
+static void entry_body(CPU* c, u64 entry) {
+    entry_calls++;
+    const u64 object = c->x[0];
+    if (entry_scenario == 1) gw64(object + 0x3b0, DEMO_CONTEXT);
+    if (entry_scenario == 2) g_romfs_notice(TITLE_SEQUENCE);
+    if (entry_scenario == 3) g_romfs_notice(TITLE_MENU);
+    if (entry_scenario == 4) gw32(DEMO_CONTEXT + 0x7ec, 1);
+    if (entry_scenario == 5) {
+        entry_scenario = 0;
+        CPU inner = *c;
+        title_entry_step(&inner, entry);
     }
-    title_test_start(TITLE_READY, 0);
-    demo_tick_original = title_exit;
-    assert(demo_tick_call(DEMO_OBJECT, 16666667) == 2 && !g_romfs_markers);
-    title_test_start(TITLE_READY, 1);
-    assert(!g_romfs_markers);
-    title_test_start(TITLE_READY, -1);
-    assert(title.object == DEMO_OBJECT && title.context == DEMO_CONTEXT);
-    g_romfs_notice(TITLE_LAYOUT);
-    for (int i = 1; i <= 66; i++) assert(demo_tick_call(DEMO_OBJECT, 16666667) == (i / 2) * 2);
+    if (gr32(object + 0x3b8) == 2) {
+        gw32(object + 0x3b8, 3);
+        c->x[0] = 1;
+        c->pc = c->x[30];
+    } else demo_game_step(c, entry);
+}
+static void entry_setup(unsigned files, int scenario) {
+    memset(memory, 0, sizeof memory);
+    title = (TitleTrace){0};
+    entry_scenario = scenario;
+    entry_calls = logged_count = 0;
+    demo_tick_ns = 0;
+    demo_tick_original = title_wrap(entry_body);
+    assert(demo_tick_original == title_entry_step);
+    g_romfs_notice(files);
+    gw64(DEMO_OBJECT + 0x3b0, scenario == 1 ? 0 : DEMO_CONTEXT);
+    gw32(DEMO_OBJECT + 0x3b8, 2);
+    demo_tick_reset(0);
+}
+static void test_title_entry(void) {
+    const u64 ns = step.step;
+    unset_flag("SNX_ARCEUS_TITLE_ENTRY");
+    flag("SNX_ARCEUS_TITLE_TICK", "1");
+    assert(title_wrap(entry_body) == entry_body);
+    flag("SNX_ARCEUS_TITLE_ENTRY", "01");
+    assert(title_wrap(entry_body) == entry_body);
+    unset_flag("SNX_ARCEUS_TITLE_TICK");
+    flag("SNX_ARCEUS_TITLE_ENTRY", "1");
+    entry_setup(TITLE_READY, 0);
+    assert(!demo_tick_call(DEMO_OBJECT, 16666667));
+    assert(logged_count == 1 && strstr(logged[0], "gate=would-bind"));
+    /* An unrelated controller passes both file checks. It must keep the ordinary +1. */
+    assert(demo_tick_call(DEMO_OBJECT, 16666667) == 1);
+    assert(strstr(logged[1], "clock=0/2"));
+    gw64(1152 + 0x3b0, DEMO_CONTEXT);
+    gw32(1152 + 0x3b8, 2);
+    assert(demo_tick_call(1152, 16666667) == 1 && entry_calls == 3);
+    assert(strstr(logged[2], "gate=observing"));
+    entry_setup(TITLE_READY, 1);
+    assert(!demo_tick_call(DEMO_OBJECT, 16666667));
+    assert(strstr(logged[0], "gate=context-transition") && strstr(logged[0], "clock_ok=0/1"));
+    entry_scenario = 0;
+    gw32(DEMO_CONTEXT + 0x7ec, 67);
     gw64(DEMO_CONTEXT + 0x800, 0x00c24e161c977257ull);
     demo_game_hold = 1;
-    for (int i = 0; i < 120; i++) assert(demo_tick_call(DEMO_OBJECT, 100000000) == 66);
-    assert(title.held && !title.tick.budget && gr64(DEMO_CONTEXT + 0x800) == 0x00c24e161c977257ull);
-    demo_game_hold = 0;
-    assert(demo_tick_call(DEMO_OBJECT, 16666667) == 66);
-    assert(demo_tick_call(DEMO_OBJECT, 16666667) == 68);
-    for (int i = 0; i < 8; i++) (void)demo_tick_call(DEMO_OBJECT, 100000000);
-    assert(title.tick.budget == 2 * SCRIPT_TICK_NS);
-    g_romfs_notice(TITLE_MENU);
-    assert(!g_romfs_markers && demo_tick_call(DEMO_OBJECT, 16666667) == 85);
-    title_test_start(TITLE_READY, 0);
-    gw32(DEMO_CONTEXT + 0x7ec, 67);
-    demo_game_hold = 1;
-    assert(demo_tick_call(DEMO_OBJECT, 33333334) == 67 && !g_romfs_markers);
-    for (int k = 0; k < 3; k++) {
-        title_test_start(TITLE_READY, 0);
-        if (!k) gw32(DEMO_OBJECT + 0x3b8, 5);
-        if (k == 1) gw64(DEMO_OBJECT + 0x3b0, 1152);
-        if (k == 2) {
-            gw64(1120 + 0x3b0, DEMO_CONTEXT);
-            gw32(1120 + 0x3b8, 3);
-        }
-        (void)demo_tick_call(k == 2 ? 1120 : DEMO_OBJECT, 16666667);
-        assert(!g_romfs_markers);
-        gw32(DEMO_OBJECT + 0x3b8, 3);
-        gw64(DEMO_OBJECT + 0x3b0, DEMO_CONTEXT);
-        demo_tick_reset(0);
-        assert(demo_tick_call(DEMO_OBJECT, 16666667) == 1);
+    assert(demo_tick_call(DEMO_OBJECT, 16666667) == 67);
+    assert(strstr(logged[1], "title_wait_slots=4/4 held=1") && gr64(DEMO_CONTEXT + 0x800) == 0x00c24e161c977257ull);
+    for (unsigned i = 2; i < TITLE_CALLS + 2; ++i) assert(demo_tick_call(DEMO_OBJECT, 16666667) == 67);
+    assert(!title_active() && title.calls == TITLE_CALLS && entry_calls == TITLE_CALLS + 2);
+    entry_setup(TITLE_LAYOUT, 2);
+    (void)demo_tick_call(DEMO_OBJECT, 16666667);
+    assert(strstr(logged[0], "files=1/3") && strstr(logged[0], "gate=late-assets"));
+    entry_setup(TITLE_READY, 3);
+    (void)demo_tick_call(DEMO_OBJECT, 16666667);
+    assert(!title_active() && !title.rows && entry_calls == 1);
+    entry_setup(TITLE_READY, 4);
+    assert(demo_tick_call(DEMO_OBJECT, 16666667) == 1 && strstr(logged[0], "gate=entry-clock"));
+    entry_setup(TITLE_READY, 5);
+    (void)demo_tick_call(DEMO_OBJECT, 16666667);
+    assert(!title_active() && !title.rows && entry_calls == 2);
+    entry_setup(TITLE_READY, 0);
+    for (unsigned i = 0; i < TITLE_ROWS + 2; i++) {
+        gw32(DEMO_OBJECT + 0x3bc, i);
+        (void)demo_tick_call(DEMO_OBJECT, 33333334);
     }
-    title = (TitleTick){0};
-    title_init();
-    g_romfs_notice(TITLE_LAYOUT);
-    assert(!title_begin());
-    g_romfs_notice(TITLE_SEQUENCE);
-    title_finish(0, DEMO_OBJECT, DEMO_CONTEXT, 1, 2, 3, -1, -1);
-    assert(!g_romfs_markers); /* reads during the entry are too late */
-    title = (TitleTick){0};
-    title_init();
-    g_romfs_notice(TITLE_READY);
-    title_finish(title_begin(), DEMO_OBJECT, DEMO_CONTEXT, 1, 1, 2, -1, -1);
-    title_finish(title_begin(), 1120, DEMO_CONTEXT, 1, 2, 3, -1, -1);
-    assert(!g_romfs_markers && !title.object);
-    unset_flag("SNX_ARCEUS_TITLE_TICK");
+    assert(!title_active() && title.rows == TITLE_ROWS && title.calls == TITLE_ROWS && entry_calls == TITLE_ROWS + 2);
+    assert(!title_sample(UINT64_MAX).object_ok);
+    gw64(DEMO_OBJECT + 0x3b0, UINT64_MAX);
+    assert(!title_sample(DEMO_OBJECT).clock_ok && title_sample(DEMO_OBJECT).wait == -1);
+    unset_flag("SNX_ARCEUS_TITLE_ENTRY");
     demo_tick_original = NULL;
     step.step = ns;
+    logged_count = 0;
     memset(memory, 0, sizeof memory);
+}
+/* Synthetic indirect dispatch at the two real offsets. No game bytes other than
+   the instruction guards. The stand-in alone removes a slot or sets a flag. */
+enum { REL_BASE = 0x1000, REL_C = 0x2000, REL_P = 0x3000, REL_U = 0x4000 };
+static unsigned rel_calls;
+static void rel_body(CPU* c, u64 entry) {
+    rel_calls++;
+    int alt = entry == REL_BASE + 0x147d83c;
+    if (!*GP(0x7000)) *GP(0x7000) = 1;
+    gw64(0x7020, REL_P);
+    if (alt ? (gr32(REL_P + 0x110) & 0x2006) == 0x2006 : (gr64(REL_P + 0x118) >> 33) & 1) {
+        *GP(REL_C + 0x819 + alt) = 1;
+        gw64(REL_C + 0x800, DEMO_EMPTY_NAME);
+    }
+    c->x[0] = 17;
+    c->x[8] = 91;
+    c->pc = c->x[30];
+}
+static void rel_new_wait(CPU* c, u64 entry) {
+    demo_game_step(c, entry);
+    gw64(REL_C + 0x800, 0x00c24e161c977257ull);
+}
+static void rel_ordinal_body(CPU* c, u64 entry) {
+    if (c->x[0] == DEMO_OBJECT) {
+        demo_game_step(c, entry);
+        if (gr32(REL_C + 0x7ec) == 67) gw64(REL_C + 0x800, 0x00c24e161c977257ull);
+    } else c->pc = c->x[30];
+}
+static void rel_other_entry(void) {
+    CPU other = {.x = {[0] = 0xb000, [30] = return_pc}};
+    title_entry_step(&other, entry_pc);
+}
+static void rel_later_body(void) {
+    assert(gr32(REL_C + 0x7ec) == 65);
+    CPU other = {.x = {[0] = DEMO_OBJECT, [30] = return_pc}};
+    title_entry_step(&other, entry_pc);
+}
+static void rel_after_write(void) { title_lock_hook = rel_later_body; }
+static void test_release_ordinal(void) {
+    title_original = rel_ordinal_body;
+    for (int later = 0; later < 2; later++) {
+        title = (TitleTrace){.files = TITLE_READY};
+        release_counts = (ReleaseCounts){0};
+        g_romfs_markers = title_files;
+        demo_tick_reset(0);
+        gw32(REL_C + 0x7ec, 64);
+        gw64(REL_C + 0x800, DEMO_EMPTY_NAME);
+        rel_log_reset();
+        demo_unlock_hook = later ? rel_after_write : rel_other_entry;
+        assert(demo_tick_call(DEMO_OBJECT, 16666667) == (later ? 67 : 65));
+        assert(!demo_unlock_hook && !title_lock_hook && title.calls == 2);
+        const char* second = strstr(rel_log, "arceus-title-entry: call=2 ");
+        assert(second && strstr(second, "arceus-title-budget: call=1 C=2000 before=64 raw=66 n=1 written=65 "));
+        assert(strstr(second, later ? "sample_valid=1 sampled=67 sampled_title_wait_slots=4" :
+                                      "sample_valid=1 sampled=65 sampled_title_wait_slots=0"));
+    }
+    rel_log_reset();
+    release_budget(1, UINT64_MAX, 64, 66, 1, 65);
+    assert(strstr(rel_log, "written=65 sample_valid=0 sampled=0 sampled_title_wait_slots=-1"));
+    g_romfs_notice(TITLE_MENU);
+}
+static void test_title_release(void) {
+    u64 lo[] = {REL_BASE+0x147c77c, REL_BASE+0x147d83c, REL_BASE+0x1414928};
+    u32 len[] = {0x174, 0x180, 0x644};
+    u8 stale[3] = {0};
+    GuestFn bodies[] = {rel_body, rel_body, jit_compiled};
+    SnxModInfo main_mod = {.name = "main", .base = REL_BASE};
+    memcpy(main_mod.build_id, arceus_main_id, sizeof main_mod.build_id);
+    SnxModule mod = {.nmods = 1, .mods = &main_mod, .nfns = 3, .fn_lo = lo, .fn_len = len,
+                     .fn = bodies, .stale = stale};
+    const SnxModule* old_mod = g_mod;
+    GuestFn* old_disp = g_disp;
+    u8* old_mem = g_mem;
+    const u64 old_size = g_as_size, old_lo = g_code_lo, old_hi = g_code_hi, old_calls = pad_repeat_calls;
+    GuestFn old_pad = pad_repeat_original;
+    g_mod = &mod;
+    g_as_size = REL_BASE + 0x427a000;
+    g_mem = calloc(1, g_as_size);
+    g_code_lo = lo[2];
+    g_code_hi = lo[1] + len[1];
+    g_disp = calloc((g_code_hi - g_code_lo)/4, sizeof *g_disp);
+    assert(g_disp && g_mem);
+    GuestFn* slot[] = {&g_disp[(lo[0]-g_code_lo)/4], &g_disp[(lo[1]-g_code_lo)/4]};
+    *slot[0] = *slot[1] = rel_body;
+    static const u32 guard[][2] = {
+        {0x1414ebc,0xd63f0100}, {0x147c77c,0xd10183ff}, {0x147c790,0xf9400013}, {0x147c7b8,0x39447108},
+        {0x147c7bc,0x370800a8}, {0x147c7cc,0xd65f03c0}, {0x147c850,0x94002536}, {0x147c8ec,0x17ffffad},
+        {0x147d83c,0xd10183ff}, {0x147d850,0xf9400013}, {0x147d878,0xb9411108}, {0x147d898,0xd65f03c0},
+        {0x147d91c,0x94002103}, {0x147d9b8,0x17ffffc7}
+    };
+    for (unsigned i=0; i<sizeof guard/sizeof *guard; i++) gw32(REL_BASE+guard[i][0], guard[i][1]);
+    title = (TitleTrace){0};
+    g_romfs_markers = NULL;
+    unset_flag("SNX_ARCEUS_TITLE_ENTRY");
+    assert(title_wrap(rel_new_wait) == rel_new_wait && *slot[0] == rel_body && *slot[1] == rel_body);
+    for (unsigned i=0; i<sizeof guard/sizeof *guard; i++) {
+        gw32(REL_BASE+guard[i][0], guard[i][1]^1);
+        assert(!release_install());
+        gw32(REL_BASE+guard[i][0], guard[i][1]);
+    }
+    len[1]--; assert(!release_install()); len[1]++;
+    stale[0]=1; assert(!release_install()); stale[0]=0;
+    *slot[1]=jit_compiled; assert(!release_install()); *slot[1]=rel_body;
+    assert(!release_base && *slot[0]==rel_body);
+    flag("SNX_ARCEUS_TITLE_ENTRY","1");
+    demo_tick_original = title_wrap(rel_new_wait);
+    assert(*slot[0]==release_confirm && *slot[1]==release_system);
+    g_romfs_notice(TITLE_READY);
+    gw64(REL_BASE+0x42796b8,0x7000);
+    gw64(REL_BASE+0x42796c0,0x7010);
+    gw64(REL_BASE+0x42796c8,0x7020);
+    gw64(0x7010,REL_P);
+    assert(release_pad().pressed33 == -1);
+    *GP(0x7000)=1;
+    const u64 collector = REL_P+0x70;
+    pad_repeat_original=whole_pad_stock;
+    CPU cp = {.x = {[0]=collector,[30]=REL_BASE+0xc8ee88}};
+    pad_repeat_update(&cp,16);
+    gw64(collector+0x118,1ull<<33);
+    assert(release_pad().collector==collector && release_pad().pressed33==0);
+    gw64(collector+0xa8,1ull<<33);
+    gw64(collector+0xa0,0x12006);
+    assert(release_pad().pressed33==1 && release_pad().held==0x2006);
+    gw64(0x7010,UINT64_MAX);
+    assert(release_pad().held==-1);
+    gw64(0x7010,REL_P);
+    gw64(REL_C+0x1c0,0x7100);
+    gw64(0x7118,0x7200);
+    gw64(0x7430,0x7500);
+    gw64(0x7438,3);
+    for (unsigned i=0;i<3;i++) {
+        u64 u=REL_U+i*0x800, link=0x7600+i*0x40;
+        gw64(0x7500+8*i,u);
+        gw64(u,REL_BASE+release_kind[i].vptr);
+        gw64(u+0x70,release_kind[i].hash);
+        gw32(u+0x78,66); gw32(u+0x7c,i==2?66:67);
+        gw64(u+0x98,link); gw32(link+12,1); gw64(link+0x18,REL_C+0x50);
+        gw32(u+0xac,2); gw32(u+0xbc,UINT32_MAX); gw32(u+0xc0,UINT32_MAX);
+        gw64(u+0x2d0,REL_BASE+release_kind[i].callback); gw64(u+0x2f0,u);
+        gw64(u+0x480,0x00c24e161c977257ull);
+        assert(release_match(release_unit(u),REL_C));
+    }
+    ReleaseScan scan=release_scan(REL_C);
+    assert(scan.exact==7 && scan.complete && !scan.duplicates && scan.units[0].bc==-1 && scan.units[2].c0==-1);
+    for(unsigned i=0;i<3;i++) {
+        u64 l=0x7600+i*0x40;
+        gw32(l+12,0); gw32(l+16,1);
+        assert(release_scan(REL_C).exact==(7u^(1u<<i)));
+        gw32(l+12,1); gw64(l+0x18,REL_C+0x58);
+        assert(release_scan(REL_C).exact==(7u^(1u<<i)));
+        gw64(l+0x18,REL_C+0x50);
+    }
+    gw64(REL_U+0x1480,0x01c24e161c977257ull); assert(release_scan(REL_C).exact==3);
+    gw64(REL_U+0x1480,0x00c24e161c977257ull);
+    gw64(REL_U+0x2d0,lo[1]); assert(release_scan(REL_C).exact==6); gw64(REL_U+0x2d0,lo[0]);
+    gw64(0x7100,0x7100); assert(!release_scan(REL_C).complete); gw64(0x7100,0);
+    gw64(0x7438,UINT64_MAX); assert(!release_scan(REL_C).complete); gw64(0x7438,3);
+    gw64(0x7508,REL_U); assert(release_scan(REL_C).duplicates==1); gw64(0x7508,REL_U+0x800);
+    assert(!release_unit(UINT64_MAX).valid && !release_context(UINT64_MAX).valid);
+    gw64(DEMO_OBJECT+0x3b0,REL_C); gw32(DEMO_OBJECT+0x3b8,3);
+    demo_tick_reset(0);
+    for (unsigned i=0;i<5;i++) gw64(REL_C+0x7f0+8*i,DEMO_EMPTY_NAME);
+    gw32(REL_C+0x7ec,64);
+    demo_tick_ns=0;
+    rel_log_reset();
+    assert(demo_tick_call(DEMO_OBJECT,16666667)==65);
+    assert(strstr(rel_log,"triple=1") && strstr(rel_log,"added=1 raw_plus2=1") &&
+           strstr(rel_log,"raw=66 n=1 written=65 sample_valid=1 sampled=65") && strstr(rel_log,"K_match=1/1"));
+    gw32(REL_C+0x7ec,67);
+    demo_game_hold=1;
+    rel_log_reset();
+    assert(demo_tick_call(DEMO_OBJECT,16666667)==67);
+    assert(strstr(rel_log,"named_hold=1") && strstr(rel_log,"dispatch=3 confirm=0 SystemTitle=0"));
+    demo_game_hold=0;
+    for (unsigned i=0;i<2;i++) for (unsigned input=0;input<4;input++) {
+        u64 u=REL_U+i*0x800;
+        gw32(REL_C+0x7ec,66); gw64(REL_C+0x800,0x00c24e161c977257ull);
+        gw32(REL_C+0x819,0); gw32(u+0xbc,0); gw32(u+0xc0,0);
+        gw64(collector+0xa8,(input&1)?1ull<<33:0);
+        gw64(collector+0xa0,(input&2)?0x2006:0x2004);
+        *GP(0x7000)=input!=3;
+        CPU a={.x={[0]=u+0x2f0,[30]=REL_BASE+0x1414ec0},.pc=lo[i]}, b=a;
+        u8 before[0x8000], expected[0x8000];
+        memcpy(before,g_mem,sizeof before);
+        rel_body(&a,lo[i]);
+        memcpy(expected,g_mem,sizeof expected);
+        memcpy(g_mem,before,sizeof before);
+        rel_log_reset();
+        (*slot[i])(&b,lo[i]);
+        assert(!memcmp(expected,g_mem,sizeof expected) && !memcmp(&a,&b,sizeof a));
+        assert(strstr(rel_log,"bound=1 returned=1 same=1"));
+        assert(strstr(rel_log,"arceus-title-release: ambient_demo=2 ") &&
+               strstr(rel_log,"arceus-title-unit: ambient_demo=2 ") &&
+               strstr(rel_log,"arceus-title-pad: ambient_demo=2 ") &&
+               strstr(rel_log,"arceus-title-context: ambient_demo=2 ") && !strstr(rel_log,": call="));
+        if(input==3) assert(strstr(rel_log,"ready=0/1") && strstr(rel_log,"pressed33=-1/1"));
+        if(input & (1u<<i)) assert(strstr(rel_log,"title_wait_slots=4/0") &&
+                                  strstr(rel_log,i?"f81a=0/1":"f819=0/1"));
+        else assert(strstr(rel_log,"title_wait_slots=4/4"));
+    }
+    assert(release_counts.known[0]==3 && release_counts.known[1]==3 &&
+           release_counts.hit[0]==1 && release_counts.hit[1]==1);
+    assert(rel_calls==16 && release_counts.calls[0]==4 && release_counts.calls[1]==4);
+    g_romfs_notice(TITLE_MENU);
+    CPU idle={.x={[30]=REL_BASE+0x1414ec0}};
+    (*slot[0])(&idle,lo[0]);
+    assert(rel_calls==17 && release_counts.calls[0]==4 && !title_active());
+    for(unsigned trial=0;trial<3;trial++) {
+        title=(TitleTrace){.files=TITLE_READY};
+        release_counts=(ReleaseCounts){0};
+        g_romfs_markers=title_files;
+        CPU unit_cpu={.x={[0]=REL_U+0x2f0,[30]=REL_BASE+0x1414ec0}};
+        if(trial==0) {
+            release_counts.rows=RELEASE_ROWS-1;
+            (*slot[0])(&unit_cpu,lo[0]);
+            assert(!title_active() && release_counts.rows==RELEASE_ROWS);
+        } else if(trial==1) {
+            release_counts.calls[0]=RELEASE_CALLS;
+            (*slot[0])(&unit_cpu,lo[0]);
+            assert(!title_active() && release_counts.calls[0]==RELEASE_CALLS);
+        } else {
+            release_counts.frames=RELEASE_FRAMES-1;
+            demo_game_hold=1;
+            assert(demo_tick_call(DEMO_OBJECT,16666667)==66);
+            assert(!title_active() && release_counts.frames==RELEASE_FRAMES);
+        }
+    }
+    assert(rel_calls==19);
+    test_release_ordinal();
+    demo_game_hold=0;
+    release_base=release_collector=0;
+    release_counts=(ReleaseCounts){0};
+    title=(TitleTrace){0};
+    unset_flag("SNX_ARCEUS_TITLE_ENTRY");
+    pad_repeat_calls=old_calls;
+    pad_repeat_original=old_pad;
+    demo_tick_original=NULL;
+    free(g_mem); free(g_disp);
+    g_mem=old_mem; g_as_size=old_size; g_disp=old_disp; g_mod=old_mod; g_code_lo=old_lo; g_code_hi=old_hi;
+    logged_count=0;
+}
+
+/* Three distinct live links and a fourth neighbor. Only the guest stand-in
+   adds two, installs a wait, changes topology or exits. */
+enum { CX_O = 64, CX_C = 2048, CX_U = 0x4000, CX_L = 0x6000, CX_V = 0x3000 };
+static int cx_action, cx_fault;
+static void cx_during_walk(u64 address) {
+    if (address != CX_L + 96) return; /* last neighbor, after the root read */
+    cx_query_hook = NULL;
+    if (cx_fault == 6) gw64(CX_C + 0x1c0, 0);
+    else gw64(CX_C + 0x800, 0x00c24e161c977257ull);
+}
+static void cx_after_step_unlock(void) {
+    assert(!cx_locked && !crossing.defers);
+    switch (cx_fault) {
+    case 0: gw64(CX_C + 0x800, 0x00c24e161c977257ull); break;
+    case 1: gw64(CX_O + 0x3b0, 0x9000); gw32(0x9000 + 0x7ec, 17); break;
+    case 2: gw32(CX_C + 0x7ec, 68); break;
+    case 3: case 6: cx_query_hook = cx_during_walk; break;
+    case 4: gw64(CX_U + 0x98, CX_L + 96); break;
+    case 5: gw64(CX_C + 0x800, DEMO_EMPTY_NAME); break;
+    }
+}
+static void cx_interleave(CPU* c, u64 entry) {
+    demo_game_step(c, entry);
+    if (cx_fault == 5) gw64(CX_C + 0x800, 0x00c24e161c977257ull);
+    unlock_hook = cx_after_step_unlock;
+}
+static void cx_body(CPU* c, u64 entry) {
+    demo_game_step(c, entry);
+    switch (cx_action) {
+    case 1: gw64(CX_C + 0x800, 0x00c24e161c977257ull); break;
+    case 2: gw32(CX_O + 0x3b8, 5); break;
+    case 3: gw64(CX_U + 0x98, CX_L + 96); break;
+    case 4: g_romfs_notice(TITLE_MENU); break;
+    case 5: {
+        cx_action = 0;
+        CPU other = {.x = {[0] = 0x8000, [30] = return_pc}};
+        demo_tick_step(&other, entry);
+        break;
+    }
+    }
+}
+static void cx_setup(const char* setting, int clock) {
+    memset(g_mem, 0, g_as_size);
+    memset(&crossing, 0, sizeof crossing);
+    cross_gate = CROSS_OFF;
+    g_romfs_markers = NULL;
+    demo_tick_original = cx_body;
+    demo_game_hold = demo_game_other = cx_action = 0;
+    memset(demo_tick_states, 0, sizeof demo_tick_states);
+    host_ns = 1000000000;
+    gw64(CX_O + 0x3b0, CX_C);
+    gw32(CX_O + 0x3b8, 3);
+    gw32(CX_C + 0x7ec, clock);
+    for (int i = 0; i < 5; i++) gw64(CX_C + 0x7f0 + 8*i, DEMO_EMPTY_NAME);
+    gw64(CX_C + 0x1c0, 0x2000);
+    gw64(0x2018, 0x2100);
+    gw64(0x2330, CX_V);
+    gw64(0x2338, 4);
+    for (int i = 0; i < 4; i++) {
+        const u64 u = CX_U + 0x500*i, l = CX_L + 32*i;
+        gw64(CX_V + 8*i, u);
+        gw64(u + 0x98, l);
+        gw32(l + 12, 1);
+        gw64(l + 24, CX_C + 0x50);
+        if (i == 3) break;
+        const unsigned off = i == 2 ? 0xd0 : 0x2d0;
+        gw64(u, main_base + release_kind[i].vptr);
+        gw64(u + 0x70, release_kind[i].hash);
+        gw32(u + 0x78, 66);
+        gw32(u + 0x7c, i == 2 ? 66 : 67);
+        gw32(u + 0xac, 2);
+        gw64(u + off, main_base + (i == 2 ? 0x147befc : release_kind[i].callback));
+        gw64(u + off + 32, u);
+        if (i == 2) gw64(u + 0x480, 0x00c24e161c977257ull);
+    }
+    if (setting) flag("SNX_ARCEUS_TITLE_CROSSING", setting);
+    else unset_flag("SNX_ARCEUS_TITLE_CROSSING");
+    crossing_init();
+}
+static int cx_step(u64 ns) {
+    host_ns += ns;
+    return demo_tick_call(CX_O, ns);
+}
+static void test_title_crossing(void) {
+    const u64 one = DEMO_TICK_UNIT, two = 2 * one;
+    u8* saved = g_mem;
+    const u64 size = g_as_size, base = main_base, now = host_ns, ns = step.step;
+    const SnxModule* module = g_mod;
+    SnxModInfo main_mod = {.name = "main", .base = 0x8005000};
+    memcpy(main_mod.build_id, arceus_main_id, sizeof main_mod.build_id);
+    SnxModule test = {.nmods = 1, .mods = &main_mod};
+    g_mem = calloc(1, 65536);
+    assert(g_mem);
+    g_as_size = 65536;
+    main_base = main_mod.base;
+    g_mod = &test;
+    cx_setup(NULL, 62);
+    assert(!crossing_active() && cx_step(two) == 64 && cx_step(one) == 65);
+    cx_setup("01", 62);
+    assert(!crossing_active() && cx_step(one) == 63 && cx_step(two) == 65);
+    cx_setup("1", 61);
+    assert(cx_step(two) == 63 && cx_step(two) == 64 && crossing.defers == 1);
+    assert(demo_tick_states[0].budget == (int64_t)one);
+    assert(cx_step(one) == 66 && !crossing_active());
+    crossing_init();
+    assert(!crossing_active());
+    cx_setup("1", 62);
+    assert(cx_step(two) == 64 && cx_step(one) == 64 && crossing.defers == 1);
+    assert(cx_step(one/4) == 64 && crossing.defers == 2);
+    assert(demo_tick_states[0].budget == (int64_t)(one + one/4));
+    assert(cx_step(two) == 66 && !crossing_active());
+    cx_setup("1", 62);
+    gw64(0x8000 + 0x3b0, 0x9000);
+    gw32(0x8000 + 0x3b8, 3);
+    gw32(0x9000 + 0x7ec, 70);
+    assert(demo_tick_call(0x8000, two) == 72 && !crossing.object);
+    assert(cx_step(two) == 64 && cx_step(one) == 64 && crossing.defers == 1);
+    cx_setup("1", 62);
+    assert(cx_step(two) == 64);
+    for (unsigned k = 0; k < DEMO_TICK_CONTROLLERS; k++)
+        demo_tick_states[k] = (DemoTickState){0x8000 + k, 0x9000, 0, host_ns};
+    assert(cx_step(one) == 66 && !crossing_active() && !crossing.defers);
+    cx_setup("1", 62);
+    assert(cx_step(two) == 64 && cx_step(one/2) == 64 && !crossing.defers);
+    assert(cx_step(one/2) == 64 && crossing.defers == 1);
+    cx_setup("1", 63);
+    assert(cx_step(two) == 65 && !crossing.object);
+    gw32(CX_C + 0x7ec, 62);
+    assert(cx_step(two) == 64 && cx_step(one) == 65 && !crossing.object);
+    /* No ENTRY here. The next unlock after the original is step_lock.
+       Preserve the ordinary parent store, even for a stale parent sample. */
+    for (cx_fault = 0; cx_fault < 7; cx_fault++) {
+        cx_setup("1", 62);
+        assert(cx_step(two) == 64);
+        demo_tick_original = cx_interleave;
+        (void)cx_step(one);
+        assert(!unlock_hook && !cx_query_hook && !crossing_active() && !crossing.defers);
+        assert(gr32(CX_C + 0x7ec) == 65 && !demo_tick_states[0].budget);
+        if (cx_fault == 1) assert(gr64(CX_O + 0x3b0) == 0x9000 && gr32(0x9000 + 0x7ec) == 17);
+        if (cx_fault == 0 || cx_fault == 3) assert(gr64(CX_C + 0x800) == 0x00c24e161c977257ull);
+    }
+    cx_setup("1", 62);
+    cx_fault = 3;
+    demo_tick_original = cx_interleave;
+    assert(cx_step(two) == 64 && !cx_query_hook && !crossing_active()); /* bind call */
+    cx_setup("1", 62);
+    assert(cx_step(two) == 64);
+    demo_tick_original = cx_interleave;
+    assert(cx_step(one/4) == 64 && !cx_query_hook && !crossing_active()); /* n=0 */
+    cx_setup("1", 62);
+    cx_tries = cx_locks = cx_unlocks = 0;
+    assert(cx_step(two) == 64 && cx_tries == 1 && !cx_locks && cx_unlocks == 1);
+    cx_contended = 1;
+    assert(cx_step(one) == 65 && !crossing_active() && !crossing.defers);
+    cx_contended = 0;
+    assert(cx_tries == 2 && cx_locks == 1 && cx_unlocks == 2 && !cx_locked);
+    gw32(CX_C + 0x7ec, 64);
+    assert(cx_step(one) == 65 && cx_tries == 2 && cx_locks == 2 && cx_unlocks == 3);
+    for (int action = 1; action <= 5; action++) {
+        cx_setup("1", 62);
+        assert(cx_step(two) == 64);
+        cx_action = action;
+        assert(cx_step(one) == 65 && !crossing_active() && !crossing.defers);
+        if (action == 1) assert(gr64(CX_C + 0x800) == 0x00c24e161c977257ull);
+    }
+    for (int fault = 0; fault < 12; fault++) {
+        cx_setup("1", 62);
+        assert(cx_step(two) == 64);
+        const u64 neighbor = CX_U + 0xf00;
+        switch (fault) {
+        case 0: gw32(CX_L + 96 + 12, 0); break;
+        case 1: gw32(CX_L + 96 + 12, 0); *GP(neighbor + 0xc6) = 1; break;
+        case 2: gw64(neighbor, main_base + release_kind[0].vptr); break;
+        case 3: gw64(neighbor + 0x70, release_kind[1].hash); break;
+        case 4: gw64(CX_U + 0xa00 + 0xd0, 0); break;
+        case 5: gw64(CX_U + 0xa00 + 0x480, 0x01c24e161c977257ull); break;
+        case 6: gw64(0x2000, 0x2000); break;
+        case 7: gw64(0x2338, 257); break;
+        case 8: gw64(CX_L + 24, CX_C + 0x58); break;
+        case 9: gw32(CX_O + 0x428, 1); break;
+        case 10: *GP(CX_C + 0x81c) = 1; break;
+        case 11: host_ns += 1000000001; break;
+        }
+        assert(cx_step(one) == 65 && !crossing_active());
+    }
+    cx_setup("1", 62);
+    assert(cx_step(two) == 64);
+    demo_game_hold = 1;
+    assert(cx_step(two) == 64 && !crossing_active());
+    demo_game_hold = 0;
+    assert(cx_step(one) == 65);
+    cx_setup("1", 62);
+    assert(cx_step(two) == 64);
+    gw32(CX_C + 0x7ec, 63);
+    assert(cx_step(two) == 65 && !crossing_active());
+    unset_flag("SNX_ARCEUS_TITLE_CROSSING");
+    free(g_mem);
+    g_mem = saved; g_as_size = size; g_mod = module; main_base = base;
+    host_ns = now; step.step = ns; demo_tick_original = NULL;
+    cross_gate = CROSS_OFF;
+    g_romfs_markers = NULL;
+    logged_count = 0;
 }
 static void test_demo_tick(void) {
     memset(memory, 0, sizeof memory);
@@ -5326,7 +5806,9 @@ int main(void) {
     test_event_tick_decide();
     test_demo_probe();
     test_demo_tick();
-    test_title_tick();
+    test_title_entry();
+    test_title_release();
+    test_title_crossing();
     test_text_probe();
     test_text_probe_install();
     test_probe_compile_restore();
