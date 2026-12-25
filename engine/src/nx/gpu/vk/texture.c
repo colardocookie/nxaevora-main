@@ -14,6 +14,7 @@
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/guest_read_gpu.h"
+#include "nx/gpu/vk/tex_bind_fast.h"
 #include "nx/gpu/vk/atlas_fresh.h"
 #include "nx/gpu/vk/pass_guest.h"
 #include "nx/gpu/vk/temporal_math.h"
@@ -22,6 +23,7 @@
 
 int g_perf_atlas_fresh;
 int g_perf_guest_read_gpu;
+u32 g_perf_tex_bind_fast;
 
 /* the block height and depth (log2 GOBs) of a mip level of a block-linear texture. The hardware shrinks them for
    small levels: the height from the base level on, the depth only from level 1 on and by one step a level
@@ -747,11 +749,13 @@ static Surf* tex_check(Surf* t, u64 gva) {
     const int pending = vk_guest_read_gpu_hash(g_perf_guest_read_gpu) && t->out_write_gen != g_vk_out_write_gen &&
                         vk_buf_pending(gva, t->size);
     t->out_write_gen = g_vk_out_write_gen;
-    if (pending || gpu_mem_dirty_since(t->gw, gva, t->size)) {
-        fresh = 1;
-        if (tex_rehash(t)) t->stable = 0;
-    } else
-        t->gw = gpu_mem_generation();
+    if (pending || !vk_tex_bind_fast_recheck(g_perf_tex_bind_fast) || t->gw != gpu_mem_generation()) {
+        if (pending || gpu_mem_dirty_since(t->gw, gva, t->size)) {
+            fresh = 1;
+            if (tex_rehash(t)) t->stable = 0;
+        } else
+            t->gw = gpu_mem_generation();
+    }
     /* the CPU's writes, once a frame and again after each submission or stream wait that can make new ones the
        stream's to see (vk_ww_epoch): write tracking proves the memory unchanged without hashing its texels */
     if (t->checked != g_vk_present || t->ww_epoch != vk_ww_epoch()) {
@@ -1387,7 +1391,8 @@ static void copy_layers(VkCommandBuffer cb, Surf* s, Surf* t, u32 l, u32 dst, u3
    sampled several frames later. Targets are never block compressed, but a compressed texture takes a target whose
    texels are as many bytes as its blocks, a texel for a block: a game compressing on the GPU draws the blocks so (one
    game's text labels, BC5 drawn as RGBA32UI) */
-static void tex_take_drawn(Surf* t) {
+static void tex_take_drawn_checked(Surf* t, int* hit) {
+    if (hit) *hit = 0;
     /* a converted format's texels differ from its host image's, but a depth texture takes its targets' host images
        as they are (the same format, below): D24S8's guest packing is converted only when it is loaded from memory */
     if (!t || t->is_rt || (t->f.conv && !t->f.depth)) return;
@@ -1396,6 +1401,7 @@ static void tex_take_drawn(Surf* t) {
     u64 stride = t->layer_size;
     u64 hi = t->gva + t->size;
     int n = vk_rt_drawn_in(t->gva, hi, d, 32);
+    if (hit) *hit = n > 0;
     if (n > 32) {
         d = malloc((size_t)n * sizeof *d);
         if (d)
@@ -1527,6 +1533,7 @@ static void tex_take_drawn(Surf* t) {
     }
     if (d != small) free(d);
 }
+static void tex_take_drawn(Surf* t) { tex_take_drawn_checked(t, NULL); }
 Surf* vk_tex_from_tic(const u32* tic) {
     Surf* t = tex_from_tic(tic, 0, 0);
     tex_take_drawn(t);
@@ -1541,6 +1548,27 @@ Surf* vk_tex_recheck(Surf* t) {
     if (g_cs_any) vk_compute_mem_need(t->gva, t->layer_size * t->layers);
     t = tex_check(t, t->gva);
     tex_take_drawn(t);
+    return t;
+}
+Surf* vk_tex_recheck_memo(Surf* t, u64 gw, u64* drawn_adds, u8* drawn_clean) {
+    if (!vk_tex_bind_fast_recheck(g_perf_tex_bind_fast)) return vk_tex_recheck(t);
+    const u64 cur_adds = vk_rt_drawn_adds();
+    if (t->out_write_gen == g_vk_out_write_gen &&
+        vk_tex_recheck_clean(g_cs_any, t->upload_valid, t->gw, gw, t->checked, g_vk_present, t->ww_epoch, vk_ww_epoch(),
+                             *drawn_clean, *drawn_adds, cur_adds)) {
+        vk_surf_touch(t);
+        return t;
+    }
+    if (g_cs_any) vk_compute_mem_need(t->gva, t->layer_size * t->layers);
+    t = tex_check(t, t->gva);
+    const u64 adds_before = vk_rt_drawn_adds();
+    int hit = 0;
+    tex_take_drawn_checked(t, &hit);
+    if (t) {
+        *drawn_clean = (u8)(!hit);
+        *drawn_adds = adds_before;
+    } else
+        *drawn_clean = 0;
     return t;
 }
 Surf* vk_tex_from_tic_raw(const u32* tic) {

@@ -22,6 +22,9 @@
 #include "nx/runtime/platform/tracy.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/perf_sample.h"
+#include "nx/gpu/vk/rec_sync.h"
+
+int g_perf_rec_sync;
 
 typedef void (*RecFn)(const void* args);
 typedef struct {
@@ -47,6 +50,9 @@ static char g_pad1[64];
 static int g_sleep; /* the consumer waits on g_cv for more */
 static PMutex g_m;
 static PCond g_cv;
+static PMutex g_sync_m;
+static PCond g_sync_cv;
+static u32 g_sync_waiters;
 
 static void rec_thread(void* arg) {
     u64 tail = 0;
@@ -79,7 +85,16 @@ static void rec_thread(void* arg) {
         }
         SNX_ZONE_VALUE(z_rec, records);
         SNX_ZONE_END(z_rec);
-        __atomic_store_n(&g_tail, tail, __ATOMIC_RELEASE);
+        if (g_perf_rec_sync & 1) {
+            __atomic_store_n(&g_tail, tail, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&g_sync_waiters, __ATOMIC_SEQ_CST)) {
+                pm_lock(&g_sync_m);
+                pc_broadcast(&g_sync_cv);
+                pm_unlock(&g_sync_m);
+            }
+        } else {
+            __atomic_store_n(&g_tail, tail, __ATOMIC_RELEASE);
+        }
     }
 }
 
@@ -90,6 +105,8 @@ static int rec_enabled(void) {
             g_ring = malloc(REC_CAP);
             pm_init(&g_m);
             pc_init(&g_cv);
+            pm_init(&g_sync_m);
+            pc_init(&g_sync_cv);
             if (!g_ring || plat_thread(rec_thread, NULL, (size_t)1 << 20)) {
                 char why[256];
                 WARN("vulkan: could not start the command recording thread (%s): recording on the GPU thread\n",
@@ -175,9 +192,28 @@ static void rec_commit(void) {
 void vk_rec_sync(void) {
     if (g_rec <= 0) return;
     vk_lock(); /* no command is added meanwhile */
+    if ((g_perf_rec_sync & 1) && __atomic_load_n(&g_tail, __ATOMIC_ACQUIRE) == g_pending) {
+        vk_unlock();
+        return;
+    }
     publish();
     const u64 t0 = g_perf_times && gpu_on_gpu_thread() ? plat_ns() : 0;
-    while (__atomic_load_n(&g_tail, __ATOMIC_ACQUIRE) != g_pending) plat_yield();
+    if (g_perf_rec_sync & 1) {
+        for (int spin = 0; spin < VK_REC_SYNC_SPIN; spin++) {
+            if (__atomic_load_n(&g_tail, __ATOMIC_ACQUIRE) == g_pending) goto synced;
+            plat_yield();
+        }
+        if (__atomic_load_n(&g_tail, __ATOMIC_ACQUIRE) != g_pending) {
+            pm_lock(&g_sync_m);
+            __atomic_add_fetch(&g_sync_waiters, 1, __ATOMIC_SEQ_CST);
+            while (__atomic_load_n(&g_tail, __ATOMIC_SEQ_CST) != g_pending) pc_wait(&g_sync_cv, &g_sync_m, -1);
+            __atomic_sub_fetch(&g_sync_waiters, 1, __ATOMIC_SEQ_CST);
+            pm_unlock(&g_sync_m);
+        }
+    } else {
+        while (__atomic_load_n(&g_tail, __ATOMIC_ACQUIRE) != g_pending) plat_yield();
+    }
+synced:
     if (t0) perf_time_add(&g_perf, PT_REC_SYNC, plat_ns() - t0);
     vk_unlock();
 }

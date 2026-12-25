@@ -194,7 +194,8 @@ static u8 g_guest[1 << 16], g_stage[1 << 16];
 static u32 g_map[256];
 static u64 compute_page, release_page, image_addr, gap_bytes;
 static u64 g_vk_present;
-int g_perf_guest_read_gpu;
+#include "nx/gpu/vk/tex_bind_fast.h"
+int g_perf_guest_read_gpu, g_perf_tex_bind_fast;
 static char hash_line[512];
 static int vk_gfx_image_pending(u64 a, u64 n) { return a <= image_addr && image_addr < a + n; }
 static int cover_oom;

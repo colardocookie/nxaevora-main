@@ -30,6 +30,7 @@
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/vk/uma_own.h"
+#include "nx/gpu/vk/stage_hash_skip.h"
 #include "nx/gpu/maxwell/write_subpage.h"
 #include "nx/runtime/platform/tracy.h"
 
@@ -37,6 +38,7 @@ u32 g_perf_hold_walk;
 int g_perf_own_defer;
 int g_perf_src_fast;
 int g_perf_uma_own;
+int g_perf_stage_hash_skip;
 
 /* PERF-DRAW (issue #246): vk_buf_get_input's cache probe and its own miss, the GPU thread's */
 static int g_perf_input;
@@ -64,6 +66,7 @@ typedef struct {
     u8 sskip : 1;     /* SNX_ARCEUS_PERF_SAMPLE: the last full check took no sample, shash is older (never set at 0) */
     u8 patched : 1;   /* SNX_ARCEUS_PATCH_HASH: a patch copied bytes since the hash, so hash is older (never set unset) */
     u8 shash_ok : 1;  /* the sample still describes the bytes of this entry */
+    u8 churn; /* dynamic staging uploads since the last stable hash, capped at 18 */
     u64 host_cpu; /* the guest memory the range shows, ~0 for none (entry_host) */
     VkBuffer buf;
     VmaAllocation mem;
@@ -71,7 +74,7 @@ typedef struct {
     u32 own_prev, own_next; /* own buffers, from the least recently used to the most (vk_buf_reclaim); a free entry's
                                next free one in own_next */
 } Vb;
-/* The four byte flags fit after host_gen. */
+/* The flags and change counter fit after host_gen. */
 _Static_assert(sizeof(void*) != 8 || sizeof(Vb) == 168, "Vb's flags must fill the hole after host_gen");
 /* The cache of guest ranges as buffers: its entries in one array by index (0 is none), and an index of them by range,
    open addressed. Entries live twenty seconds after their last use, and draws make new ranges all the time (constant
@@ -4253,6 +4256,7 @@ static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged, int no_pass_s
         if (u) *u = 0;
     }
     e->own = 1;
+    e->churn = 0;
     e->buf = b;
     e->mem = m;
     e->off = dst_off;
@@ -4745,11 +4749,18 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     VkBuffer sb = VK_NULL_HANDLE;
     u64 so = 0, h;
     u8* staged = NULL;
+    int skip_hash = 0;
     if (!e || !e->own) {
         if (e) e->buf = VK_NULL_HANDLE; /* a failed allocation must not leave the old snapshot reusable */
         if (!(staged = vk_stage_upload(len, vk_stage_align(), &sb, &so))) return 0;
+        skip_hash = e && vk_stage_hash_skip_now(g_perf_stage_hash_skip, 0, len >= PATCH_MIN && g_ww > 0, e->churn);
         readwatch_gpu_bracket(gva, len, 0);
-        h = vk_hash_copy(staged, src, len);
+        if (skip_hash) {
+            memcpy(staged, src, len);
+            h = e->hash ^ 1;
+        } else {
+            h = vk_hash_copy(staged, src, len);
+        }
         readwatch_gpu_bracket(gva, len, 1);
     } else {
         readwatch_gpu_bracket(gva, len, 0);
@@ -4776,11 +4787,12 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     if (!changed && e->stable < 100000)
         e->stable++;
     else if (changed) {
-        e->hash = h;
+        if (!skip_hash) e->hash = h;
         e->stable = 0;
         e->shash_ok = 0;
         drop_own(i);
     }
+    if (g_perf_stage_hash_skip) e->churn = vk_stage_hash_next_churn(e->churn, skip_hash, changed);
     e->epoch = e->chk_epoch = g_vk_epoch;
     if (strict) e->strict_epoch = g_vk_epoch;
     e->gw = gpu_mem_generation();

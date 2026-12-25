@@ -4,6 +4,9 @@
    Every stage has a descriptor set of the same bindings, one set per stage
    (shader_vk_set). Pipelines are made per PipeKey: the shaders, vertex layout, attachment formats and blend state;
    everything else is dynamic state. */
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -998,6 +1001,11 @@ static void pipe_cs_job(CsPrepareJob* job, const CsPrepareWork* work) {
     if (g_perf_pipes) pipe_cs_job_log(work, ok, plat_ns());
 }
 static void pipe_worker(void* arg) {
+#ifdef __APPLE__
+    /* One pool serves both background compilation and pipelines a draw is waiting for. */
+    qos_class_t current = QOS_CLASS_UTILITY;
+    (void)pthread_set_qos_class_self_np(current, 0);
+#endif
     (void)arg;
     SNX_THREAD_NAME("Vulkan pipelines");
     for (;;) {
@@ -1006,6 +1014,9 @@ static void pipe_worker(void* arg) {
         CsPrepareWork cw;
         CsPrepareJob* job = NULL;
         int cs = 0, parts = 0;
+#ifdef __APPLE__
+        qos_class_t requested = QOS_CLASS_UTILITY;
+#endif
         u32 parts_i = 0;
         pm_lock(&g_pj_lock);
         for (;;) {
@@ -1015,6 +1026,9 @@ static void pipe_worker(void* arg) {
                 break;
             }
             if (g_pj_head) {
+#ifdef __APPLE__
+                requested = QOS_CLASS_USER_INTERACTIVE;
+#endif
                 e = g_pj_head;
                 g_pj_head = e->job;
                 if (!g_pj_head) g_pj_tail = NULL;
@@ -1033,8 +1047,12 @@ static void pipe_worker(void* arg) {
             }
             pc_wait(&g_pj_work, &g_pj_lock, -1);
         }
+        if (e) e->queued = 0;
+        pm_unlock(&g_pj_lock);
+#ifdef __APPLE__
+        if (current != requested && !pthread_set_qos_class_self_np(requested, 0)) current = requested;
+#endif
         if (cs) {
-            pm_unlock(&g_pj_lock);
             pipe_cs_job(job, &cw);
             pm_lock(&g_pj_lock);
             g_pj_cs_active--;
@@ -1042,12 +1060,9 @@ static void pipe_worker(void* arg) {
             continue;
         }
         if (parts) {
-            pm_unlock(&g_pj_lock);
             parts_library(&g_pf.idx[parts_i]);
             continue;
         }
-        e->queued = 0;
-        pm_unlock(&g_pj_lock);
         p = pipe_make(e, 0);
         pm_lock(&g_pj_lock);
         e->p = p;
@@ -1200,9 +1215,11 @@ VkPipeline vk_pipeline_get(const PipeKey* k) {
    frame and the recording thread waits for each pipeline when it reaches its bind (vk_pipeline_resolve). A burst of
    new pipelines (a first run makes hundreds as views come into sight, 87 ms each on one driver without its cache)
    is made by the workers side by side while the frame is decoded, where the GPU thread made them one after another
-   and stopped the game for 45 s once. No draw is skipped for them */
-VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
-    if (!vk_rec_threaded()) return vk_pipeline_get(k);
+   and stopped the game for 45 s once. With skipping enabled an eligible draw can instead leave the pipeline
+   queued for the next draw, without handing the recording thread a stand-in it would have to wait for. */
+VkPipeline vk_pipeline_get_async(const PipeKey* k, int allow_skip, int* skipped) {
+    if (skipped) *skipped = 0;
+    if (!allow_skip && !vk_rec_threaded()) return vk_pipeline_get(k);
     int found;
     Pipe* p = pipe_entry(k, &found);
     if (!p) return VK_NULL_HANDLE;
@@ -1228,9 +1245,25 @@ VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
             return p->p;
         }
     }
+    if (allow_skip) {
+        if (__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE)) return p->p;
+        if (g_vk.has_pipe_parts) {
+            VkPipeline fast = __atomic_load_n(&p->fast, __ATOMIC_ACQUIRE);
+            if (fast) return vk_rec_threaded() ? pipe_standin(p) : fast;
+        }
+        if (found) {
+            pm_lock(&g_pj_lock);
+            int workers = pipe_workers();
+            pm_unlock(&g_pj_lock);
+            if (!workers) return pipe_wait_here(p);
+        }
+        if (skipped) *skipped = 1;
+        return VK_NULL_HANDLE;
+    }
     VkPipeline s = pipe_standin(p);
     return s ? s : pipe_wait_here(p);
 }
+VkPipeline vk_pipeline_get_deferred(const PipeKey* k) { return vk_pipeline_get_async(k, 0, NULL); }
 /* 1 with the pipeline a stand-in names now in *out: the complete one once ready (VK_NULL_HANDLE when it couldn't be
    made), else its fast link. 0 while there is neither */
 static int pipe_now(Pipe* p, VkPipeline* out) {

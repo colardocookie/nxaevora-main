@@ -111,9 +111,7 @@ VkOwnRes* vk_own_res_new(u64 size) {
     return fail == 4 ? NULL : &stock;
 }
 void vk_own_res_unref(VkOwnRes* o) { assert(o == &stock); mark('X'); }
-u64 gmmu_run(u64 a, u64 n, u64* cpu) { *cpu = a; return n; }
-void vk_own_publish(u64 a, u64 n, VkOwnRes* o, u64 off) {
-    assert(!off);
+void vk_own_publish_gva(u64 a, u64 n, VkOwnRes* o) {
     assert(!pending && a == DST && n && o == &stock);
     mark('P');
 }

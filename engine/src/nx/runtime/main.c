@@ -45,6 +45,13 @@
 #include "nx/gpu/vk/hold_walk.h"
 #include "nx/gpu/vk/pend_gain.h"
 #include "nx/gpu/vk/dyn_ubo.h"
+#include "nx/gpu/vk/ftz_probe_check.h"
+#include "nx/gpu/vk/async_pipelines.h"
+#include "nx/gpu/vk/tex_bind_fast.h"
+#include "nx/gpu/nvn/bind_dedupe.h"
+#include "nx/gpu/vk/rec_sync.h"
+#include "nx/gpu/vk/own_publish_batch.h"
+#include "nx/gpu/vk/stage_hash_skip.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/landing.h"
@@ -972,6 +979,32 @@ int snx_main(int argc, char** argv) {
             LOG("perf-probes: on, a perf-p29 line with the hash callers, the replay's draws, the releases by kind and "
                 "the page index's lookups, a perf-mem line, a perf-waits line and a perf-vklock line\n");
         }
+        int ftz_unfused_bad;
+        g_perf_ftz_unfused_fma =
+            vk_ftz_unfused_fma_parse(apple_perf_env("SNX_ARCEUS_PERF_FTZ_UNFUSED_FMA", "1"), &ftz_unfused_bad);
+        if (ftz_unfused_bad) WARN("SNX_ARCEUS_PERF_FTZ_UNFUSED_FMA expects 0 or 1, keeping off\n");
+        int async_bad;
+        g_perf_async_pipelines =
+            vk_async_pipelines_parse(apple_perf_env("SNX_ARCEUS_ASYNC_PIPELINES", "1"), &async_bad);
+        if (async_bad) WARN("SNX_ARCEUS_ASYNC_PIPELINES expects 0 or 1, keeping off\n");
+        int tex_bind_bad;
+        g_perf_tex_bind_fast =
+            vk_tex_bind_fast_parse(apple_perf_env("SNX_ARCEUS_PERF_TEX_BIND_FAST", "7"), &tex_bind_bad);
+        if (tex_bind_bad) WARN("SNX_ARCEUS_PERF_TEX_BIND_FAST expects 0 through 7, using 0\n");
+        int dedupe_bad;
+        g_perf_bind_dedupe = nvn_bind_dedupe_parse(apple_perf_env("SNX_ARCEUS_PERF_BIND_DEDUPE", "7"), &dedupe_bad);
+        if (dedupe_bad) WARN("SNX_ARCEUS_PERF_BIND_DEDUPE expects 0 through 7, using 0\n");
+        int rec_sync_bad;
+        g_perf_rec_sync = vk_rec_sync_parse(apple_perf_env("SNX_ARCEUS_PERF_REC_SYNC", "3"), &rec_sync_bad);
+        if (rec_sync_bad) WARN("SNX_ARCEUS_PERF_REC_SYNC expects 0 through 3, keeping off\n");
+        int own_pub_bad;
+        g_perf_own_publish_batch =
+            vk_own_publish_batch_parse(apple_perf_env("SNX_ARCEUS_PERF_OWN_PUBLISH_BATCH", "1"), &own_pub_bad);
+        if (own_pub_bad) WARN("SNX_ARCEUS_PERF_OWN_PUBLISH_BATCH expects 0 or 1, keeping off\n");
+        int hash_skip_bad;
+        g_perf_stage_hash_skip =
+            vk_stage_hash_skip_parse(apple_perf_env("SNX_ARCEUS_PERF_STAGE_HASH_SKIP", "1"), &hash_skip_bad);
+        if (hash_skip_bad) WARN("SNX_ARCEUS_PERF_STAGE_HASH_SKIP expects 0 or 1, keeping off\n");
         int defer_clear_bad;
         g_perf_defer_clear = vk_defer_clear_parse(apple_perf_env("SNX_ARCEUS_PERF_DEFER_CLEAR", "3"), &defer_clear_bad);
         if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1, 2 or 3, keeping off\n");

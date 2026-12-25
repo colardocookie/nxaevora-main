@@ -13,6 +13,7 @@
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/sample_peek.h"
+#include "nx/gpu/vk/own_publish_batch.h"
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/guest_read_gpu.h"
@@ -20,6 +21,8 @@
 #include "nx/memory/own.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/log.h"
+
+int g_perf_own_publish_batch;
 
 #define CPU_READ_SLOTS 4096
 static struct {
@@ -240,6 +243,67 @@ void vk_own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off) {
     o.res_off = off;
     d = GP(cpu);
     own_land(&o, &d, 1);
+}
+
+void vk_own_publish_gva(u64 gva, u64 size, VkOwnRes* r) {
+    u64 off = 0;
+    if (!vk_own_publish_should_batch(g_perf_own_publish_batch, g_owned.traps)) {
+        while (off < size) {
+            u64 cpu = 0, n = gmmu_run(gva + off, size - off, &cpu);
+            if (!n)
+                n = vk_own_publish_gap(gva + off, size - off);
+            else
+                vk_own_publish(cpu, n, r, off);
+            off += n;
+        }
+        return;
+    }
+    OwnRange s_r[VK_OWN_PUB_STACK_CAP];
+    u8* s_d[VK_OWN_PUB_STACK_CAP];
+    OwnRange* ranges = s_r;
+    u8** dsts = s_d;
+    u32 n = 0, cap = VK_OWN_PUB_STACK_CAP;
+    while (off < size) {
+        u64 cpu = 0, k = gmmu_run(gva + off, size - off, &cpu);
+        if (!k) {
+            off += vk_own_publish_gap(gva + off, size - off);
+            continue;
+        }
+        vk_rt_before_write_cpu(cpu, k);
+        gpu_mem_written_cpu(cpu, k);
+        own_drop(cpu, k);
+        own_acquire(cpu, k);
+        if (n == cap) {
+            u32 ncap = cap <= UINT32_MAX / 2u ? cap * 2u : 0;
+            OwnRange* nr = ncap ? (OwnRange*)malloc(sizeof *nr * (size_t)ncap) : NULL;
+            u8** nd = nr ? (u8**)malloc(sizeof *nd * (size_t)ncap) : NULL;
+            if (nr && nd) {
+                memcpy(nr, ranges, sizeof *nr * (size_t)n);
+                memcpy(nd, dsts, sizeof *nd * (size_t)n);
+                if (ranges != s_r) {
+                    free(ranges);
+                    free(dsts);
+                }
+                ranges = nr;
+                dsts = nd;
+                cap = ncap;
+            } else {
+                free(nr);
+                free(nd);
+                own_land(ranges, dsts, n);
+                n = 0;
+            }
+        }
+        ranges[n] = (OwnRange){.addr = cpu, .size = k, .res = r, .res_off = off};
+        dsts[n] = GP(cpu);
+        n++;
+        off += k;
+    }
+    if (n) own_land(ranges, dsts, n);
+    if (ranges != s_r) {
+        free(ranges);
+        free(dsts);
+    }
 }
 
 /* ---------------------------------------------------------------- reading guest memory without landing it */

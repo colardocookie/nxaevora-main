@@ -26,7 +26,10 @@ host = r"""
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint8_t u8;
-typedef int VkBuffer;
+typedef int VkBuffer, VkImageView, VkSampler;
+#define VK_NULL_HANDLE 0
+#define vk_tex_bind_fast_recheck(mask) 0
+#define vk_tex_recheck_memo(t, ...) (t)
 static int copies;
 static void* counted(void* d, const void* s, size_t n) { copies++; return memcpy(d, s, n); }
 #define memcpy counted
@@ -71,8 +74,8 @@ static void vk_gmem_words(u64 a, u32* dst, int count) {
 """
 host += section(buffer, "u64 vk_buf_adds(void) {", "int vk_buf_pending_unsubmitted(")
 host += section(header, "typedef struct {\n    u64 adds, gain_gen;", "int vk_buf_pending_any(")
-host += section(render, "typedef struct {\n    u32 handle, have;", "/* The frame pass census")
-host += section(render, "typedef struct {\n    const GpuChannel* ch;\n    u64 tic_base,", "static void tex_resolve(")
+host += section(render, "typedef struct TexMemo TexMemo;", "/* The frame pass census")
+host += section(render, "struct TexMemo {", "static void tex_resolve(")
 host += section(render, "static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {", "/* The surface of the first fragment")
 host += section(render, "static int cb_get(", "\n}\n") + "\n}\n"
 

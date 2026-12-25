@@ -44,6 +44,8 @@ def between(text, first, last):
 HEAD = r'''
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/uma_own.h"
+#include "nx/gpu/vk/stage_hash_skip.h"
+int g_perf_stage_hash_skip;
 #include "nx/gpu/maxwell/write_subpage.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
@@ -426,7 +428,21 @@ static void sample_reuse(void) {
     }
     g_perf_write_subpage = 0;
 }
+static void stage_hash_skip(void) {
+    for (int mode = 0; mode <= 1; ++mode) {
+        reset(0, 1);
+        g_perf_stage_hash_skip = mode;
+        for (int i = 0; i < 19; ++i) {
+            fill(64, i == 18 ? 2 : i);
+            assert(!memcmp(draw(64, 1), g_guest, 64));
+            assert(g_hashes == (unsigned)(mode && i >= 3 ? 3 + (i == 18) : i + 1));
+        }
+        assert(!mode || (!g_vb[1].churn && g_vb[1].stable == 1));
+    }
+    g_perf_stage_hash_skip = 0;
+}
 int main(void) {
+    stage_hash_skip();
     sample_reuse();
     inpass_promotion();
     pending_reuse();
