@@ -543,6 +543,7 @@ typedef struct Surf {
     u32 crop_gen;
     u8 guest_copy; /* a copy at guest size (vk_rt_guest), refreshed by a blit, in padding: Surf stays its size */
     u8 can_feedback; /* image created with VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT */
+    u8 cpu_mutated; /* texture changed during an untracked CPU memory check */
     struct Surf* next;
     /* the recency list it is in (surface.c): textures, render targets (parked ones too), or none (copies, the CPU
        frame), with the device memory its image takes. A list runs from the least recently used to the most */
@@ -895,7 +896,17 @@ typedef struct {
     int n[2];
     VkBuffer map_buf[2];
     u64 map_off[2], map_size[2];
+    /* XS-1: a capture by stores, bound after the vertex program's own storage buffers (stage_set_): the capture
+       buffers by bit 0 to 3 of xs_mask, the store's words by bit 4 (SNX_SH_XFB_STORE) */
+    u32 xs_mask;
+    VkBuffer xs_buf[5];
+    u64 xs_off[5], xs_size[5];
 } VkDrawStorage;
+/* XS-1 (SNX_ARCEUS_XFB_STORE): 1 captures by vertex-stage stores where the device has no transform feedback (or
+   forced), 0 off. vk_xfb_store_init decides it once the device is made and says so in a start line */
+extern int g_xfb_store;
+void vk_xfb_store_init(void);
+void vk_xfb_store_line(void);
 int vk_buf_draw_has_alias(const VkDrawStorage* draw);
 int vk_buf_draw_prepare(VkDrawStorage* draw);
 /* Commit after recording the draw, dispatch or copy. Abort abandoned bindings, including in-place writes. */
@@ -1069,6 +1080,7 @@ typedef struct VkSh {
     VkShaderModule mod;
     int indexed; /* it reads indexed textures: its set needs the texture array bindings (vk_playout) */
     int failed;
+    int xs_refused; /* XS-1: a capture-by-stores variant whose pipeline was refused: lookups take the plain one */
     int shipped; /* a program the game ships, translated before a draw asked for it: 2 once one found it */
     u32 clen, clen_a;
     u64 qh, qh_a;

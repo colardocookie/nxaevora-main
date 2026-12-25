@@ -86,14 +86,14 @@ static void reset(void) {
     exists = queued = saved = promoted = fail = link_fast = g_vk.has_pipe_parts = 0;
     threaded = workers = 1;
 }
-typedef struct { struct { int ngbuf, nimg; } si; } VkSh;
+typedef struct { struct { int ngbuf, nimg; } si; int xs_refused; } VkSh;
 static int g_perf_async_pipelines, g_vk_skipped, discarded;
 #define draw_images_discard(x) (++discarded)
 #define PERF_DRAW_RETURN() return 0
 #define WARN(...) ((void)0)
 """
 tests = r"""
-static int draw_mesh(VkSh* vs, VkSh* fs, VkSh* gs, VkSh* tcs, VkSh* tes, int xfb_on) {
+static int draw_mesh(VkSh* vs, VkSh* fs, VkSh* gs, VkSh* tcs, VkSh* tes, int xs_on, int xfb_on) {
     int bls_diff = 0, count = 36, instances = 1, async_skipped = 0;
     VkPipeline pipe;
     PipeKey key = 0;
@@ -160,19 +160,20 @@ int main(void) {
     }
 #undef apple_perf_env
 #undef getenv
-    assert(!draw_mesh(v, NULL, NULL, NULL, NULL, 0));
-    assert(discarded == 1 && g_vk_skipped == 1);
-    assert(draw_mesh(v, NULL, NULL, NULL, NULL, 1) == STANDIN);
+    assert(!draw_mesh(v, NULL, NULL, NULL, NULL, 0, 0));
+    assert(discarded == 1 && g_vk_skipped == 1 && !v->xs_refused);
+    assert(draw_mesh(v, NULL, NULL, NULL, NULL, 0, 1) == STANDIN);
+    assert(draw_mesh(v, NULL, NULL, NULL, NULL, 1, 0) == STANDIN);
     for (int i = 0; i < 5; ++i) {
         v[i].si.ngbuf = 1;
-        assert(draw_mesh(v, v+1, v+2, v+3, v+4, 0) == STANDIN);
+        assert(draw_mesh(v, v+1, v+2, v+3, v+4, 0, 0) == STANDIN);
         v[i].si.ngbuf = 0;
         v[i].si.nimg = 1;
-        assert(draw_mesh(v, v+1, v+2, v+3, v+4, 0) == STANDIN);
+        assert(draw_mesh(v, v+1, v+2, v+3, v+4, 0, 0) == STANDIN);
         v[i].si.nimg = 0;
     }
     fail = 1;
-    assert(!draw_mesh(v, NULL, NULL, NULL, NULL, 1));
+    assert(!draw_mesh(v, NULL, NULL, NULL, NULL, 1, 0) && v->xs_refused);
     assert(discarded == 2 && g_vk_skipped == 2 && !locked);
     return 0;
 }

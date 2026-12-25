@@ -16,6 +16,7 @@
 #include "nx/gpu/shader/shader.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/log.h"
+#include "nx/gpu/vk/xfb_store.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/tex_bind_fast.h"
 #include "nx/gpu/vk/defer_clear.h"
@@ -38,6 +39,9 @@
 
 int g_perf_async_pipelines;
 #include "nx/gpu/vk/xfb_order.h"
+#include "nx/gpu/vk/xs_batch.h"
+
+int g_perf_xs_batch;
 
 /* a GPU write to a target's guest range; an unknown size stays as len 0 */
 static void xfb_order_target_write(const Surf* s, uint8_t src) {
@@ -2581,6 +2585,13 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
         if (!ok) return VK_NULL_HANDLE;
         dw_buffer(&d, set, SNX_VKB_SSBO + i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, b, o, gb->aliased ? gb->range : size);
     }
+    /* XS-1 (D1-a): a capture by stores, its buffers and words after the program's own, in these writes so the cached
+       set is keyed by them */
+    if (!stage && draw->xs_mask)
+        for (u32 b = 0; b < SNX_XS_BUFFERS; b++)
+            if (draw->xs_mask >> b & 1)
+                dw_buffer(&d, set, SNX_VKB_SSBO + (u32)s->si.ngbuf + b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                          draw->xs_buf[b], draw->xs_off[b], draw->xs_size[b]);
     if (s->si.ngbuf)
         dw_buffer(&d, set, SNX_VKB_SMAP, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, draw->map_buf[stage ? 1 : 0],
                   draw->map_off[stage ? 1 : 0], draw->map_size[stage ? 1 : 0]);
@@ -3048,6 +3059,45 @@ static VkPrimitiveTopology topology_vk(u32 topology) {
     }
 }
 /* ------------------------------------------------------------ a draw's shaders and pipeline, kept between draws */
+/* XS-1 (SNX_ARCEUS_XFB_STORE, coord/mac-xs1-spec.md): a capture made by the capturing vertex program's own stores into
+   the capture buffers, where the device has no transform feedback. The draws it cannot take as transform feedback
+   numbers its vertices fall back to the draw without a capture, counted by reason */
+int g_xfb_store;
+enum { XS_NO_OUTPUT = -2, XS_CAPTURE = -1 };
+enum { XSF_INDEXED, XSF_INSTANCED, XSF_TOPOLOGY, XSF_TAIL, XSF_RESUME, XSF_PAST, XSF_BUFFERS, XSF_PIPELINE, XSF_N };
+static u64 g_xs_fallback[XSF_N], g_xs_stored;
+static void xs_count(int why) { __atomic_fetch_add(&g_xs_fallback[why], 1, __ATOMIC_RELAXED); }
+static int xs_wanted(const u32* r, int tes_on, int gs_on) { return g_xfb_store == 1 && r[0x1D1] && !tes_on && !gs_on; }
+void vk_xfb_store_init(void) {
+    const char* v = getenv("SNX_ARCEUS_XFB_STORE");
+    int mode = !v ? !g_vk.has_xfb : !strcmp(v, "0") ? 0 : !strcmp(v, "1") ? 1 : !strcmp(v, "2") ? 2 : -1;
+    const char* why = !v ? (mode ? "on (no transform feedback on this device)" : "off (the device has transform feedback)")
+                      : mode == 1 ? "forced (SNX_ARCEUS_XFB_STORE=1)"
+                      : mode == 0 ? "off (SNX_ARCEUS_XFB_STORE=0)"
+                                  : "off (SNX_ARCEUS_XFB_STORE is not 0, 1 or 2)";
+    if (mode == 2) { /* the check, with both ways in a draw, is the next step: until it is built, off */
+        mode = 0;
+        why = "off (SNX_ARCEUS_XFB_STORE=2, the check, is not in this build)";
+    }
+    if (mode < 0) mode = 0;
+    if (mode && !g_vk.feat.vertexPipelineStoresAndAtomics) {
+        mode = 0;
+        why = "off (the device has no vertex-stage stores)";
+    }
+    g_xfb_store = mode;
+    LOG("vulkan: transform feedback by stores: %s\n", why);
+}
+/* every 600 presents with the stores on: the captures stored and the fallbacks by reason, taken */
+void vk_xfb_store_line(void) {
+    if (!g_xfb_store) return;
+    u64 f[XSF_N];
+    for (int i = 0; i < XSF_N; i++) f[i] = __atomic_exchange_n(&g_xs_fallback[i], 0, __ATOMIC_RELAXED);
+    LOG("vulkan: captures by stores: stored %llu; fallbacks indexed %llu, instanced %llu, topology %llu, tail %llu, "
+        "resume %llu, past the buffer %llu, buffers %llu, pipeline %llu\n",
+        (unsigned long long)__atomic_exchange_n(&g_xs_stored, 0, __ATOMIC_RELAXED), (unsigned long long)f[0],
+        (unsigned long long)f[1], (unsigned long long)f[2], (unsigned long long)f[3], (unsigned long long)f[4],
+        (unsigned long long)f[5], (unsigned long long)f[6], (unsigned long long)f[7]);
+}
 /* the register groups a draw's shaders and pipeline key are made from */
 #define DRAW_GROUPS (R3D_SHADER | R3D_VATTR | R3D_VFORMAT | R3D_RTFORMAT | R3D_BLEND | R3D_PIPEMISC | R3D_XFB)
 /* the programs a draw's registers select */
@@ -3058,6 +3108,7 @@ typedef struct {
     u32 rt_int, rt_sint;       /* the integer color targets the registers name (rt_int_targets) */
     u32 topology;              /* the draw's, every primitive a patch with tessellation */
     int xfb_on;                /* transform feedback captures */
+    int xs_on;                 /* XS-1: the vertex program captures by stores instead */
 } DrawShaders;
 /* the vertex bindings a pipeline key describes, for finding their buffers each draw: binding b reads guest stream
    key[b] & 31 from its base offset key[b] >> 5 on, with pad bytes past its last stride when still inside the stream's
@@ -3197,7 +3248,10 @@ static int draw_kept(const GpuChannel* ch, u32 topology, u32 epoch) {
         if (!vertex_regs_hold(ch->r3d, s)) return 0;
         g_draw.pend &= ~pend;
     }
-    if (s->xfb_on != (g_vk.has_xfb && ch->r3d[0x1D1] && xfb_counters())) return 0; /* the counters were made since */
+    if (s->xs_on != xs_wanted(ch->r3d, s->tes != NULL, s->gs != NULL)) return 0; /* XS-1 */
+    if (s->xs_on && s->vs->xs_refused) return 0; /* XS-B3: refused since it was kept: looked up again, the plain one */
+    if (s->xfb_on != (!s->xs_on && g_vk.has_xfb && ch->r3d[0x1D1] && xfb_counters()))
+        return 0; /* the counters were made since */
     const VkSh* used[6] = {s->vs, s->tcs, s->tes, s->gs, s->fs0, g_draw.fs};
     for (int i = 0; i < 6; i++)
         if (used[i] && used[i]->cbr.n && !vk_shader_cb_hold(ch, used[i])) return 0;
@@ -3205,9 +3259,18 @@ static int draw_kept(const GpuChannel* ch, u32 topology, u32 epoch) {
 }
 static int draw_shaders_same(const DrawShaders* a, const DrawShaders* b) {
     return a->vs == b->vs && a->tcs == b->tcs && a->tes == b->tes && a->gs == b->gs && a->fs0 == b->fs0 &&
-           a->attr_int == b->attr_int && a->attr_sint == b->attr_sint && a->rt_int == b->rt_int && a->rt_sint == b->rt_sint && a->topology == b->topology && a->xfb_on == b->xfb_on;
+           a->attr_int == b->attr_int && a->attr_sint == b->attr_sint && a->rt_int == b->rt_int && a->rt_sint == b->rt_sint && a->topology == b->topology && a->xfb_on == b->xfb_on && a->xs_on == b->xs_on;
 }
 /* the shaders of ch's registers for a draw of topology: 0 when the draw is skipped */
+static void xfb_key(const u32* r, ShXfb* x) {
+    memset(x, 0, sizeof *x);
+    for (int i = 0; i < 4; i++) {
+        u32 words = r[0x1C1 + 4 * i];
+        x->count[i] = (u8)(words > 128 ? 128 : words);
+        x->stride[i] = (u16)r[0x1C2 + 4 * i];
+        memcpy(x->layout[i], &r[0xA00 + 0x20 * i], sizeof x->layout[i]); /* word n / 4's byte n % 4 */
+    }
+}
 static int draw_shaders(GpuChannel* ch, u32 topology, DrawShaders* o) {
     const u32* r = ch->r3d;
     /* shaders: VertexB always runs (after VertexA when that is on), the fragment stage when enabled */
@@ -3239,30 +3302,32 @@ static int draw_shaders(GpuChannel* ch, u32 topology, DrawShaders* o) {
        (0x1C0 + 4 * i: its stream, the words of a vertex, their stride in bytes) and the layout of those words
        (0xA00 + 0x20 * i, a byte each: an attribute word, as Eden's MakeTransformFeedbackVaryings reads them) */
     ShXfb xfb;
-    int xfb_on = g_vk.has_xfb && r[0x1D1] && xfb_counters();
-    if (xfb_on) {
-        memset(&xfb, 0, sizeof xfb);
-        for (int i = 0; i < 4; i++) {
-            u32 words = r[0x1C1 + 4 * i];
-            xfb.count[i] = (u8)(words > 128 ? 128 : words);
-            xfb.stride[i] = (u16)r[0x1C2 + 4 * i];
-            memcpy(xfb.layout[i], &r[0xA00 + 0x20 * i], sizeof xfb.layout[i]); /* word n / 4's byte n % 4 */
-        }
-    }
+    /* XS-1: without transform feedback (or forced), a vertex program that is the last stage captures by stores */
+    int xs = xs_wanted(r, tes_on, gs_on);
+    int xfb_on = !xs && g_vk.has_xfb && r[0x1D1] && xfb_counters();
+    if (xfb_on || xs) xfb_key(r, &xfb);
     o->topology = topology;
-    o->xfb_on = xfb_on;
     o->attr_int = attr_int;
     o->attr_sint = attr_sint;
     o->vs = vk_shader_get(ch, code + r[0x811], (r[0x800] & 1) ? code + r[0x801] : 0, ST_VS, attr_int, attr_sint, 0, 0,
-                          tes_on || gs_on ? SNX_SH_NOT_LAST : clip, 0, 0, 0,
-                          xfb_on && !tes_on && !gs_on ? &xfb : NULL, NULL);
+                          (tes_on || gs_on ? SNX_SH_NOT_LAST : clip) | (xs ? SNX_SH_XFB_STORE : 0), 0, 0, 0,
+                          (xfb_on || xs) && !tes_on && !gs_on ? &xfb : NULL, NULL);
+    if (xs && o->vs && o->vs->xs_refused) { /* its store variant's pipeline was refused: the plain one, no capture */
+        xs = 0;
+        o->vs = vk_shader_get(ch, code + r[0x811], (r[0x800] & 1) ? code + r[0x801] : 0, ST_VS, attr_int, attr_sint, 0,
+                              0, clip, 0, 0, 0, NULL, NULL);
+        xs_count(XSF_PIPELINE);
+    }
+    o->xfb_on = xfb_on;
+    o->xs_on = xs;
     /* a vertex program's images pick its variant as a fragment program's do (fs_key) */
     u32 vs_signed_images = 0;
     u32 vs_images = o->vs && !o->vs->failed && o->vs->si.nimg ? image_variant(ch, 0, o->vs, &vs_signed_images) : 0;
     if (vs_images || vs_signed_images)
         o->vs = vk_shader_get(ch, code + r[0x811], (r[0x800] & 1) ? code + r[0x801] : 0, ST_VS, attr_int, attr_sint,
-                              vs_images << 8, vs_signed_images << 8, tes_on || gs_on ? SNX_SH_NOT_LAST : clip, 0, 0, 0,
-                              xfb_on && !tes_on && !gs_on ? &xfb : NULL, NULL);
+                              vs_images << 8, vs_signed_images << 8,
+                              (tes_on || gs_on ? SNX_SH_NOT_LAST : clip) | (xs ? SNX_SH_XFB_STORE : 0), 0, 0, 0,
+                              (xfb_on || xs) && !tes_on && !gs_on ? &xfb : NULL, NULL);
     o->tcs =
         tcs_on ? vk_shader_get(ch, code + r[0x821], 0, ST_TCS, 0, 0, 0, 0, SNX_SH_NOT_LAST, 0, 0, 0, NULL, NULL)
                : NULL;
@@ -4044,6 +4109,93 @@ static void xfb_order_draw(int capture, u64 prog, const VkSh* vs, const VkSh* tc
     xfb_order_target_write(zt, XFB_ORDER_SRC_DRAW);
     xfb_order_draw_end();
 }
+
+/* the draw's capture buffers (0xE0 + 8 * i: enable, address, size, start offset), from the start offset on as Eden's
+   UpdateTransformFeedbackBuffer binds them: a writable copy of guest memory each, which lands there and which later
+   draws read on the GPU until then (vk_buf_copy_writable). staged: a geometry or tessellation stage captures. 0 when
+   one cannot be had: the caller skips the draw */
+static int capture_take(GpuChannel* ch, int staged, u32 topology, int indexed, u32 count, u32 instances,
+                        const VkSh* last, const ShXfb* xs_key, VkBuffer* xbuf, VkDeviceSize* xoff,
+                        VkDeviceSize* xsize, u64* xaddress0, u32* xbound) {
+    const u32* r = ch->r3d;
+    _Static_assert(PERF_XFB_MASK_WORDS == SH_XFB_MASK_WORDS && PERF_XFB_SLOT_BYTES == SH_XFB_SLOT_BYTES,
+                   "perf_times and shader.h xfb constants agree");
+    for (int i = 0; i < 4; i++) {
+        const u32* t = &r[0xE0 + 8 * i];
+        i32 size = (i32)t[3];
+        u64 a = (((u64)(t[1] & 0xFF) << 32) | t[2]) + t[4];
+        if (!t[0] || size <= 0 || (!r[0x1C1 + 4 * i] && !r[0x1C2 + 4 * i])) continue;
+        const int perf = g_perf_times && perf_here();
+        int whole = 0;
+        if (perf || g_xfb_hold) { /* PERF-20: TRANSFORM_FEEDBACK_CONTROL's stride (0x1C2 + 4 * i) */
+            u64 captured = 0;
+            const int cls = perf_xfb_class(staged, (ch->xfb_started & ~ch->xfb_reload) >> i & 1, topology,
+                                           indexed && r[0x591], count, instances, r[0x1C2 + 4 * i], (u64)size,
+                                           ch->render_pred != 0, last ? last->si.xfb_slots[i] : NULL, &captured);
+            if (perf) perf_xfb(cls, (u64)size, captured);
+            whole = g_xfb_hold && cls == PXF_WHOLE;
+        }
+        if (xs_key && xs_slots(xs_key, (u32)i, (u32)size) < count) whole = 0;
+        perf_bind(PBK_XFB, 0);
+        const int got = whole ? vk_buf_copy_capture(a, (u32)size, &xbuf[i], &xoff[i])
+                              : vk_buf_copy_writable(a, (u32)size, &xbuf[i], &xoff[i]);
+        if (got && whole) vk_buf_xfb_hold(a, (u32)size, xbuf[i]);
+        perf_bind(PBK_OTHER, 0);
+        if (!got) return 0;
+        xsize[i] = (u32)size;
+        *xbound |= 1u << i;
+        if (vk_temporal_objects()) vk_temporal_feedback(a, (u32)size, (u32)i);
+        if (!i) *xaddress0 = a;
+    }
+    return 1;
+}
+/* XS-1 (R3): XS_CAPTURE if a bound output can be written, XS_NO_OUTPUT if none, or an XSF_* fallback. The slot
+   is VertexIndex - first only for a non-indexed list of one instance, whose count is whole primitives and whose
+   vertices all fit each bound buffer, none resumed from its counter */
+static int xs_capture_status(const GpuChannel* ch, const VkSh* vs, const ShXfb* key, u32 topology, int indexed,
+                             u32 count, u32 instances) {
+    const u32* r = ch->r3d;
+    if (!(vs->si.clip_enable & SNX_SH_XFB_STORE) || vs->si.ngbuf + (int)SNX_XS_BUFFERS > 16) return XSF_BUFFERS;
+    if (indexed) return XSF_INDEXED;
+    if (instances > 1) return XSF_INSTANCED;
+    if (topology != 0 && topology != 1 && topology != 4) return XSF_TOPOLOGY; /* point, line and triangle lists */
+    if ((topology == 1 && count % 2) || (topology == 4 && count % 3)) return XSF_TAIL;
+    int status = XS_NO_OUTPUT;
+    for (u32 b = 0; b < 4; b++) {
+        const u32* t = &r[0xE0 + 8 * b];
+        const i32 size = (i32)t[3];
+        if (!xs_declared(key, b) || !t[0] || size <= 0) continue;
+        if ((ch->xfb_started & ~ch->xfb_reload) >> b & 1) return XSF_RESUME;
+        if ((u64)count * key->stride[b] > (u64)size) return XSF_PAST;
+        if ((u32)size >= 4u * key->count[b]) status = XS_CAPTURE; /* at least one writable slot in xs_bind */
+    }
+    return status;
+}
+/* XS-1: the store's bindings for the vertex set. The words (first_vertex, slots[4]) in the frame's staging memory,
+   aligned for a storage buffer (D1-b), live to its fence. slots[b] is how many whole vertices bound buffer b holds:
+   (size - 4 * words) / stride + 1, 0 under one vertex, and 0 for a buffer not taken (stored: the buffers taken). A
+   declared buffer not taken is bound to the words, which its 0 slots never store to. 0 when there is no memory */
+static int xs_bind(VkDrawStorage* draw, const ShXfb* key, u32 first, u32 stored, const VkBuffer* xbuf,
+                   const VkDeviceSize* xoff, const VkDeviceSize* xsize) {
+    VkBuffer wb;
+    u64 wo;
+    u8* p = vk_stage(32, vk_stage_align(), &wb, &wo);
+    if (!p) return 0;
+    u32 words[8] = {first};
+    draw->xs_mask = 1u << 4;
+    draw->xs_buf[4] = wb, draw->xs_off[4] = wo, draw->xs_size[4] = 32;
+    for (u32 b = 0; b < 4; b++) {
+        if (!xs_declared(key, b)) continue;
+        draw->xs_mask |= 1u << b;
+        if (stored >> b & 1) {
+            words[1 + b] = xs_slots(key, b, xsize[b]);
+            draw->xs_buf[b] = xbuf[b], draw->xs_off[b] = xoff[b], draw->xs_size[b] = xsize[b];
+        } else
+            draw->xs_buf[b] = wb, draw->xs_off[b] = wo, draw->xs_size[b] = 32;
+    }
+    memcpy(p, words, sizeof words);
+    return 1;
+}
 static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,
                         u32 base_instance, u32 instances, PerfDrawSubOpen* perf_sub) {
     u32* r = ch->r3d;
@@ -4088,6 +4240,7 @@ static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u3
     } while (0)
 #define PERF_DRAW_RETURN()                                                                                             \
     do {                                                                                                               \
+        vk_buf_writable_abort();                                                                                       \
         PERF_SUB(PDS_TAIL_EXIT);                                                                                       \
         PERF_DRAW_END();                                                                                               \
         return;                                                                                                        \
@@ -4132,7 +4285,7 @@ retry:
     tcs = sh.tcs;
     tes = sh.tes;
     gs = sh.gs;
-    int xfb_on = sh.xfb_on;
+    int xfb_on = sh.xfb_on, xs_on = sh.xs_on;
     /* the temporal probe runs before the draw that first reads the scene colour, while its textures are unresolved */
     if (sh.fs0 && vk_temporal_enabled()) vk_temporal_before(sh.fs0->hash);
     /* the fragment shader's variant, keyed on its textures each draw: they are resolved for stage_set anyway. fres is
@@ -4292,7 +4445,15 @@ retry:
     /* nothing drawn to, captured or stored. A program's stores to memory or images still run in a pass without
        attachments: a per-pixel pass may set every target's format to 0 and keep only what it stores */
     int stores = vs->si.gbuf_wmask || vs->si.nimg || (fs && (fs->si.gbuf_wmask || fs->si.nimg));
-    if (!n && !zt && !xfb_on && !stores) {
+    ShXfb xkey;
+    int xs_status = XS_NO_OUTPUT;
+    if (xs_on) {
+        xfb_key(r, &xkey);
+        xs_status = xs_capture_status(ch, vs, &xkey, topology, indexed, count, instances);
+    }
+    /* Generated vertex stores are another side effect when a capture can write a bound output. */
+    if (!n && !zt && !xfb_on && !stores && xs_status != XS_CAPTURE) {
+        if (xs_status >= 0) xs_count(xs_status);
         g_vk_skipped++;
         PERF_DRAW_RETURN();
     }
@@ -4475,6 +4636,31 @@ retry:
                                         stages[st]->hash);
     }
     g_scene_shift = vk_temporal_enabled() ? vk_temporal_mip_bias(zt) : 0.0f;
+    /* the transform feedback buffers (0xE0 + 8 * i: enable, address, size, start offset), from the start offset on as
+       Eden's UpdateTransformFeedbackBuffer binds them: a writable copy of guest memory each, which lands there and
+       which later draws read on the GPU until then (vk_buf_copy_writable) */
+    VkBuffer xbuf[4];
+    VkDeviceSize xoff[4], xsize[4];
+    u64 xaddress0 = 0; /* output 0's guest address, for the temporal passes' copy of a skinned character */
+    u32 xbound = 0;
+    if (xs_on) {
+        if (xs_status == XS_CAPTURE &&
+            !capture_take(ch, gs || tes, topology, indexed, count, instances, last, &xkey, xbuf, xoff, xsize,
+                          &xaddress0, &xbound)) {
+            draw_images_discard(&images);
+            g_vk_skipped++;
+            PERF_DRAW_RETURN();
+        }
+        if (xs_status != XSF_BUFFERS && !xs_bind(&storage, &xkey, first, xbound, xbuf, xoff, xsize)) {
+            draw_images_discard(&images);
+            g_vk_skipped++;
+            PERF_DRAW_RETURN();
+        }
+        if (xs_status == XS_CAPTURE)
+            __atomic_fetch_add(&g_xs_stored, 1, __ATOMIC_RELAXED);
+        else if (xs_status >= 0)
+            xs_count(xs_status);
+    }
     /* Pack VS then FS without padding. Each retry starts with zero offsets for unused bindings. */
     const u32 nd_vs = vk_dyn_ubo_count_stage(g_perf_dyn_ubo, shader_vk_set(ST_VS), g_perf_own_arena);
     const u32 nd_fs = vk_dyn_ubo_count_stage(g_perf_dyn_ubo, shader_vk_set(ST_FS), g_perf_own_arena);
@@ -4649,46 +4835,13 @@ retry:
     PERF_DRAW_END();
     PERF_SUB(PDS_GAP_XFBPRE);
 
-    /* the transform feedback buffers (0xE0 + 8 * i: enable, address, size, start offset), from the start offset on as
-       Eden's UpdateTransformFeedbackBuffer binds them: a writable copy of guest memory each, which lands there and
-       which later draws read on the GPU until then (vk_buf_copy_writable) */
-    VkBuffer xbuf[4];
-    VkDeviceSize xoff[4], xsize[4];
-    u64 xaddress0 = 0; /* output 0's guest address, for the temporal passes' copy of a skinned character */
-    u32 xbound = 0;
     PERF_SUB(PDS_NONE);
     PERF_DRAW_BEGIN(PD_XFB);
-    _Static_assert(PERF_XFB_MASK_WORDS == SH_XFB_MASK_WORDS && PERF_XFB_SLOT_BYTES == SH_XFB_SLOT_BYTES,
-                   "perf_times and shader.h xfb constants agree");
-    for (int i = 0; i < 4 && xfb_on; i++) {
-        const u32* t = &r[0xE0 + 8 * i];
-        i32 size = (i32)t[3];
-        u64 a = (((u64)(t[1] & 0xFF) << 32) | t[2]) + t[4];
-        if (!t[0] || size <= 0 || (!r[0x1C1 + 4 * i] && !r[0x1C2 + 4 * i])) continue;
-        const int perf = g_perf_times && perf_here();
-        int whole = 0;
-        if (perf || g_xfb_hold) { /* PERF-20: TRANSFORM_FEEDBACK_CONTROL's stride (0x1C2 + 4 * i) */
-            u64 captured = 0;
-            const int cls = perf_xfb_class(gs || tes, (ch->xfb_started & ~ch->xfb_reload) >> i & 1, topology,
-                                           indexed && r[0x591], count, instances, r[0x1C2 + 4 * i], (u64)size,
-                                           ch->render_pred != 0, last ? last->si.xfb_slots[i] : NULL, &captured);
-            if (perf) perf_xfb(cls, (u64)size, captured);
-            whole = g_xfb_hold && cls == PXF_WHOLE;
-        }
-        perf_bind(PBK_XFB, 0);
-        const int got = whole ? vk_buf_copy_capture(a, (u32)size, &xbuf[i], &xoff[i])
-                              : vk_buf_copy_writable(a, (u32)size, &xbuf[i], &xoff[i]);
-        if (got && whole) vk_buf_xfb_hold(a, (u32)size, xbuf[i]);
-        perf_bind(PBK_OTHER, 0);
-        if (!got) {
-            draw_images_discard(&images);
-            g_vk_skipped++;
-            PERF_DRAW_RETURN();
-        }
-        xsize[i] = (u32)size;
-        xbound |= 1u << i;
-        if (vk_temporal_objects()) vk_temporal_feedback(a, (u32)size, (u32)i);
-        if (!i) xaddress0 = a;
+    if (xfb_on && !capture_take(ch, gs || tes, topology, indexed, count, instances, last, NULL, xbuf, xoff,
+                                xsize, &xaddress0, &xbound)) {
+        draw_images_discard(&images);
+        g_vk_skipped++;
+        PERF_DRAW_RETURN();
     }
     PERF_DRAW_END();
     PERF_SUB(PDS_GAP_PKEY);
@@ -4728,12 +4881,13 @@ retry:
     else if (g_perf_async_pipelines) {
         const int storage_access = shader_has_storage(vs) || shader_has_storage(fs) || shader_has_storage(gs) ||
                                    shader_has_storage(tcs) || shader_has_storage(tes);
-        const int allow_skip = vk_async_pipelines_allow_skip(g_perf_async_pipelines, 0, xfb_on, bls_diff,
+        const int allow_skip = vk_async_pipelines_allow_skip(g_perf_async_pipelines, xs_on, xfb_on, bls_diff,
                                                              storage_access, count, instances);
         pipe = vk_pipeline_get_async(k, allow_skip, &async_skipped);
     } else
         pipe = vk_pipeline_get_deferred(k);
     if (!pipe) {
+        if (xs_on && !async_skipped) vs->xs_refused = 1; /* XS-1 (D1-c): the next lookups take the plain program, no capture */
         draw_images_discard(&images);
         g_vk_skipped++;
         PERF_DRAW_RETURN();
@@ -5097,7 +5251,7 @@ retry:
     /* the buffers from 0 to the last one bound, as begin and end take the counters of: one between that isn't bound
        gets another's memory for 4 bytes, which nothing captures into (its layout has no words) */
     u32 xcount = xbound & 8 ? 4 : xbound & 4 ? 3 : xbound & 2 ? 2 : xbound & 1 ? 1 : 0;
-    if (xcount) {
+    if (xcount && !xs_on) { /* XS-1's capture is the vertex program's own stores: no transform feedback */
         VkBuffer from[4];
         int first = xbound & 1 ? 0 : xbound & 2 ? 1 : xbound & 4 ? 2 : 3;
         for (u32 i = 0; i < xcount; i++) {
@@ -5186,13 +5340,18 @@ retry:
     PERF_DRAW_END();
     PERF_SUB(PDS_GAP_XEND);
     if (xcount) {
-        rec_CmdEndTransformFeedbackEXT(cb, 0, xcount, counters, counter_offs);
+        if (!xs_on) rec_CmdEndTransformFeedbackEXT(cb, 0, xcount, counters, counter_offs);
+        /* kept for the stores too (XS-B2): a later draw that resumes from these buffers' counters falls back */
         ch->xfb_started = (u8)((ch->xfb_started | xbound) & 15);
         ch->xfb_reload = (u8)(ch->xfb_reload & ~xbound);
-        perf_pass_why(PE_XFB);
-        vk_render_end(); /* the next capture's begin waits for this end outside a pass, and readers for its writes */
-        /* output 0 of a capture is kept for a frame: a skinned character's positions (vk_temporal_skin) */
-        if ((xbound & 1) && vk_temporal_objects())
+        /* Vertex stores have no feedback counters. Buffer readers and overlapping writes end
+           the pass at their barriers. The temporal copy needs to run outside the pass here. */
+        const int temporal_skin_copy = (xbound & 1) && vk_temporal_objects();
+        if (!vk_xs_batch_keep_open(g_perf_xs_batch, xs_on, temporal_skin_copy)) {
+            perf_pass_why(PE_XFB);
+            vk_render_end();
+        }
+        if (temporal_skin_copy)
             vk_temporal_skin_keep(cb, xaddress0, (u32)xsize[0], xbuf[0], xoff[0]);
     }
     PERF_SUB(PDS_GAP_OBJECT);

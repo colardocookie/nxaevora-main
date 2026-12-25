@@ -370,8 +370,10 @@ TEXTURE = r'''
 typedef struct {
     u64 gva, size, hash, gw, out_write_gen, shash;
     u32 checked, ww_epoch, wseen, stable, next_check, tfull;
-    int upload_valid;
+    int upload_valid, cpu_mutated;
 } Surf;
+int g_perf_atlas_fresh;
+#define vk_atlas_fresh_check(...) (abort(), 0)
 static int uploads, rehashes;
 static u64 mem_hash(u64 addr, u64 size) {
     u64 h;

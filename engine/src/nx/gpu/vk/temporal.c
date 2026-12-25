@@ -10,6 +10,7 @@
 #include <string.h>
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/upscaler_depth.h"
 #include "nx/gpu/vk/post_spv.h"
 #include "nx/gpu/vk/temporal_spv.h"
 #include "nx/gpu/vk/temporal_math.h"
@@ -2660,9 +2661,13 @@ void vk_temporal_skin_keep(VkCommandBuffer cb, u64 address, u32 size, VkBuffer s
         s->capacity = size;
     }
     /* the capture's writes before the copy reads them, the copy's before a draw reads the vertices */
+    /* XS-1: with the stores on, a capture is also the vertex program's own stores (and transform feedback's flags are
+       invalid on a device without it) */
     VkMemoryBarrier2 before = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                               .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
-                               .srcAccessMask = VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT,
+                               .srcStageMask = (g_vk.has_xfb ? VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT : 0) |
+                                               (g_xfb_store ? VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT : 0),
+                               .srcAccessMask = (g_vk.has_xfb ? VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT : 0) |
+                                                (g_xfb_store ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT : 0),
                                .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
                                .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT};
     VkMemoryBarrier2 after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -3062,7 +3067,7 @@ static int upscaler_key(const Surf* depth, const TemporalUpscalerColour* colour,
        at the gate's draw too, the colour target's are in its description */
     if (!depth || depth->layers != 1 || depth->group || depth->base_layer || colour->layers != 1) return 0;
     if ((int)depth->sw != colour->w || (int)depth->sh != colour->h) return 0;
-    if (colour->format != (unsigned)VK_FORMAT_B10G11R11_UFLOAT_PACK32 || depth->f.vk != VK_FORMAT_D24_UNORM_S8_UINT)
+    if (colour->format != (unsigned)VK_FORMAT_B10G11R11_UFLOAT_PACK32 || !is_depth_fmt(depth->f.vk))
         return 0;
     if (temporal_projection_camera(m, projection) != TEMPORAL_PROJECTION_OK) return 0;
     *flags = SNX_UPSCALER_COLOUR_LINEAR_HDR | SNX_UPSCALER_DEPTH_REVERSED | SNX_UPSCALER_VECTORS_UNJITTERED |

@@ -15,11 +15,13 @@
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/vk/tex_bind_fast.h"
+#include "nx/gpu/vk/atlas_fresh.h"
 #include "nx/gpu/vk/pass_guest.h"
 #include "nx/gpu/vk/temporal_math.h"
 #include "nx/memory/own.h"
 #include "nx/runtime/platform/tracy.h"
 
+int g_perf_atlas_fresh;
 int g_perf_guest_read_gpu;
 u32 g_perf_tex_bind_fast;
 
@@ -784,9 +786,24 @@ static Surf* tex_check(Surf* t, u64 gva) {
         if (epoch && !tex_settled(t)) {
             int first = t->checked != g_vk_present;
             t->checked = g_vk_present;
-            if (!fresh) tex_settle(t, gva, tex_rehash(t), first);
+            if (!fresh) {
+                int changed = tex_rehash(t);
+                if (g_perf_atlas_fresh && changed) t->cpu_mutated = 1;
+                tex_settle(t, gva, changed, first);
+            }
             return t->upload_valid ? t : NULL;
         }
+    }
+    /* A new glyph can miss every sample in a settled atlas. On hosts without write
+       tracking, check the whole texture once per present before the sampled schedule. */
+    if (t->checked != g_vk_present &&
+        vk_atlas_fresh_check(g_perf_atlas_fresh, t->cpu_mutated, t->f.vk, t->levels, t->layers, t->type, t->size)) {
+        t->checked = g_vk_present;
+        if (!fresh && tex_rehash(t)) {
+            t->cpu_mutated = 1;
+            t->stable = 0;
+        }
+        return t->upload_valid ? t : NULL;
     }
     /* without it: often at first, backing off while the texture stays the same, within a per-frame budget */
     if (t->checked != g_vk_present && (i32)(g_vk_present - t->next_check) >= 0) {
@@ -805,7 +822,9 @@ static Surf* tex_check(Surf* t, u64 gva) {
         if (g_bud > 0 || t->stable < 4) {
             t->checked = g_vk_present;
             g_bud -= (i64)(t->size >> (t->size > 65536 ? 1 : 0));
-            tex_settle(t, gva, tex_rehash(t), 1);
+            int changed = tex_rehash(t);
+            if (g_perf_atlas_fresh && !fresh && changed) t->cpu_mutated = 1;
+            tex_settle(t, gva, changed, 1);
             t->next_check = g_vk_present + (t->stable < 4 ? 4 : t->stable < 12 ? 8 : 20) + ((u32)(gva >> 9) & 3);
         }
     }

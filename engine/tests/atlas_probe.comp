@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) buffer Result {
+    uvec2 origin;
+    uint rgba[64];
+} result;
+layout(set = 0, binding = 1) uniform sampler2D atlas;
+
+void main() {
+    uvec2 offset = gl_LocalInvocationID.xy;
+    vec2 pixel = vec2(result.origin + offset) + vec2(0.5);
+    vec2 uv = pixel / vec2(textureSize(atlas, 0));
+    result.rgba[offset.y * 8 + offset.x] = packUnorm4x8(textureLod(atlas, uv, 0.0));
+}
