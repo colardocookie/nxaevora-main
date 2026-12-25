@@ -887,6 +887,16 @@ add_executable(snx-test-nvn-marks nvn/nvn_marks.c "${PROJECT_SOURCE_DIR}/src/nx/
 snx_test_target(snx-test-nvn-marks 11)
 add_test(NAME nvn_marks COMMAND snx-test-nvn-marks)
 
+add_executable(snx-test-asagiri-link nvn/asagiri_link.c)
+snx_test_target(snx-test-asagiri-link 11)
+add_test(NAME asagiri_link COMMAND snx-test-asagiri-link)
+if(SNX_ASAGIRI AND TARGET asagiri)
+    # the Asagiri C header is reachable from the engine's C test, and the library refuses a NULL instance
+    target_compile_definitions(snx-test-asagiri-link PRIVATE SNX_HAVE_ASAGIRI=1)
+    target_link_libraries(snx-test-asagiri-link PRIVATE asagiri)
+    set_target_properties(snx-test-asagiri-link PROPERTIES LINKER_LANGUAGE CXX)
+endif()
+
 add_executable(snx-test-nvn-frame nvn/nvn_frame.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_frame.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmdlist.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_side.c")
 snx_test_target(snx-test-nvn-frame 11)
 add_test(NAME nvn_frame COMMAND snx-test-nvn-frame)

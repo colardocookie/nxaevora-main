@@ -68,6 +68,10 @@ snx_component(gpu gpu/gpu.c gpu/perf_times.c gpu/frame_log.c gpu/first_use.c gpu
               gpu/nvn/diag/nvn_trace.c gpu/nvn/diag/nvn_enum_trace.c gpu/nvn/nvn_native.c gpu/nvn/nvn_build.c gpu/nvn/nvn_objtab.c gpu/nvn/nvn_resolve.c gpu/nvn/nvn_cmdlist.c gpu/nvn/nvn_side.c gpu/nvn/nvn_frame.c gpu/nvn/nvn_replay.c gpu/nvn/nvn_rt.c gpu/nvn/nvn_params.c gpu/nvn/diag/nvn_measure.c gpu/nvn/diag/nvn_measure_calc.c gpu/nvn/diag/draw_record.c gpu/nvn/diag/draw_record_sig.c gpu/nvn/test/nvn_selftest.c gpu/nvn/test/nvn_selftest_obj.c gpu/nvn/test/nvn_selftest_res.c gpu/nvn/test/nvn_selftest_cmp.c gpu/nvn/test/nvn_selftest_mem.c gpu/nvn/test/nvn_selftest_rec.c gpu/nvn/test/nvn_selftest_dec.c gpu/nvn/test/nvn_selftest_regdiff.c gpu/nvn/test/nvn_selftest_cmd.c gpu/nvn/test/nvn_selftest_cbstate.c gpu/nvn/test/nvn_exectest.c gpu/shipped_pass.c)
 # mme_jit.c compiles the macros mme_hle.c has no implementation for with the LLVM backend
 target_link_libraries(snx_gpu PRIVATE snx_llvm)
+if(SNX_ASAGIRI AND TARGET asagiri)
+    target_compile_definitions(snx_gpu PRIVATE SNX_HAVE_ASAGIRI=1)
+    target_link_libraries(snx_gpu PRIVATE asagiri)
+endif()
 include("${PROJECT_SOURCE_DIR}/cmake/ship_walk.cmake")
 snx_ship_walk(gpu/shipped_pass.c)
 
