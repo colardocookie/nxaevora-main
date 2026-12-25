@@ -35,7 +35,7 @@ static int mock_instance_marker;
 static asagiri_submission mock_submission;
 static asagiri_command_list mock_submission_lists[MOCK_MAX_LISTS];
 
-static int mock_find_calls, mock_serialize_calls, mock_buffer_free_calls;
+static int mock_find_calls, mock_serialize_calls, mock_buffer_free_calls, mock_serialize_budget_exhausted;
 static NvnListStore mock_store;
 static PMutex mock_lists_lock = PMUTEX_INIT;
 static int mock_lists_lock_depth;
@@ -109,6 +109,7 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
     out->ops = 1;
     mock_expected_data[idx] = out->data;
     mock_expected_used[idx] = bytes;
+    if (mock_serialize_budget_exhausted && ser->stats) ser->stats->budget_exhausted = 1;
     return 1;
 }
 
@@ -338,12 +339,39 @@ static void test_unsupported_and_fallback(void) {
     CHECK(mock_submit_calls == submit_before);
 }
 
+static void test_budget_exhausted_and_fallback(void) {
+    const uint64_t handles[1] = {0x4001};
+    __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+    mock_find_calls = mock_serialize_calls = mock_buffer_free_calls = 0;
+    mock_fence_create_calls = mock_fence_destroy_calls = 0;
+    mock_submit_calls = 0;
+    mock_warn_calls = 0;
+    mock_last_warn[0] = '\0';
+    mock_created_fence = (VkFence)(uintptr_t)0x3333;
+    mock_serialize_budget_exhausted = 1;
+    CHECK(nvn_asagiri_submit_frame(handles, 1, 1) == 0);
+    mock_serialize_budget_exhausted = 0;
+    CHECK(mock_find_calls == 1);
+    CHECK(mock_serialize_calls == 1);
+    CHECK(mock_fence_create_calls == 1);
+    CHECK(mock_fence_destroy_calls == 1);
+    CHECK(mock_destroyed_fence == mock_created_fence);
+    CHECK(mock_submit_calls == 0);
+    CHECK(mock_buffer_free_calls == 1);
+    CHECK(mock_warn_calls == 1);
+    CHECK(strstr(mock_last_warn, "op budget exhausted") != NULL);
+    CHECK(nvn_asagiri_fallen_back() == 1);
+    CHECK(g_asagiri_in_flight == NULL);
+    CHECK(g_asagiri_active_submissions == 0);
+}
+
 int main(void) {
     set_vulkan_handles();
     test_inactive();
     start_asagiri();
     test_submit_ok();
     test_unsupported_and_fallback();
+    test_budget_exhausted_and_fallback();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

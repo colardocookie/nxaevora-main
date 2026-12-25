@@ -7,10 +7,17 @@
 #if defined(SNX_HAVE_ASAGIRI) && SNX_HAVE_ASAGIRI
 #include <asagiri/asagiri.h>
 #include <stdlib.h>
+#include <time.h>
 #include "nx/gpu/vk/vk.h"
 #include "nx/runtime/platform/log.h"
 
 extern int g_nvn_asagiri_native; /* defined in nvn_cmdlist.c, set from SNX_ARCEUS_ASAGIRI_NATIVE */
+
+enum {
+    NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT = 10000,
+    NVN_ASAGIRI_SHUTDOWN_WAIT_MS = 1,
+    NVN_ASAGIRI_SHUTDOWN_WAIT_NS = 100000,
+};
 
 typedef struct AsagiriInFlight {
     uint64_t sync_token;
@@ -21,9 +28,22 @@ typedef struct AsagiriInFlight {
 static asagiri* g_asagiri_instance;
 static int g_asagiri_active;
 static int g_asagiri_fallen_back; /* atomic: 1 after an unsupported submission or serialization failure */
+static int g_asagiri_shutting_down; /* atomic: 1 from shutdown until the instance is destroyed */
+static int g_asagiri_active_submissions; /* atomic: submissions between admission and return */
 static AsagiriInFlight* g_asagiri_in_flight;
 static PMutex g_asagiri_in_flight_lock = PMUTEX_INIT;
 static uint64_t g_asagiri_sync_token, g_asagiri_frame_number; /* GPU thread only */
+
+/* Gives an active submission a short time to finish. */
+static void asagiri_shutdown_wait_step(void) {
+#if defined(_WIN32)
+    Sleep(NVN_ASAGIRI_SHUTDOWN_WAIT_MS);
+#else
+    const struct timespec pause = {.tv_sec = 0, .tv_nsec = NVN_ASAGIRI_SHUTDOWN_WAIT_NS};
+    const int result = nanosleep(&pause, NULL);
+    (void)result;
+#endif
+}
 
 static void asagiri_in_flight_add(AsagiriInFlight* entry) {
     pm_lock(&g_asagiri_in_flight_lock);
@@ -143,6 +163,10 @@ static void asagiri_cb_command_buffers_ready(void* user_data, uint64_t sync_toke
 
 int nvn_asagiri_start(void) {
     if (!g_nvn_asagiri_native) return 1;
+    if (__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST)) {
+        WARN("asagiri: start refused: shutdown has begun\n");
+        return 1;
+    }
     if (g_asagiri_instance) return 1;
     if (!g_vk.dev || !g_vk.gfx) {
         WARN("asagiri: Vulkan device or graphics queue is missing, the renderer cannot start\n");
@@ -189,9 +213,20 @@ int nvn_asagiri_start(void) {
 }
 
 void nvn_asagiri_shutdown(void) {
+    __atomic_store_n(&g_asagiri_shutting_down, 1, __ATOMIC_SEQ_CST);
+    int wait = 0;
+    while (__atomic_load_n(&g_asagiri_active_submissions, __ATOMIC_SEQ_CST) != 0 &&
+           wait < NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT) {
+        asagiri_shutdown_wait_step();
+        wait++;
+    }
+    const int active = __atomic_load_n(&g_asagiri_active_submissions, __ATOMIC_SEQ_CST);
+    if (active != 0)
+        WARN("asagiri: shutdown timed out with %d active submissions, destroying anyway\n", active);
     asagiri* instance = g_asagiri_instance;
     if (!instance) {
         g_asagiri_active = 0;
+        if (active == 0) __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
         return;
     }
     const asagiri_result result = asagiri_destroy(instance);
@@ -201,6 +236,7 @@ void nvn_asagiri_shutdown(void) {
         LOG("asagiri: instance destroyed\n");
     g_asagiri_instance = NULL;
     g_asagiri_active = 0;
+    if (active == 0) __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
 }
 
 int nvn_asagiri_active(void) { return g_asagiri_active; }
@@ -209,7 +245,7 @@ int nvn_asagiri_fallen_back(void) {
     return __atomic_load_n(&g_asagiri_fallen_back, __ATOMIC_ACQUIRE) != 0;
 }
 
-int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_frame_last) {
+static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_frame_last) {
     if (!g_asagiri_instance || !g_asagiri_active || nvn_asagiri_fallen_back()) return 0;
     if (count == 0) return 0;
     if (!handles) {
@@ -238,7 +274,8 @@ int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_fra
     }
     NvnListStore* store = nvn_asagiri_lists_store();
     PMutex* lists_lock = nvn_asagiri_lists_lock();
-    const NvnAsagiriSerializer serializer = {.store = store};
+    NvnAsagiriStats stats = {0};
+    const NvnAsagiriSerializer serializer = {.store = store, .stats = &stats};
     int serialized = 1;
     for (uint32_t i = 0; i < count; i++) {
         pm_lock(lists_lock);
@@ -250,8 +287,12 @@ int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_fra
             serialized = 0;
             break;
         }
-        if (!ok) {
-            WARN("asagiri: serialize failed for frame handle %llx\n", (unsigned long long)handles[i]);
+        if (!ok || stats.budget_exhausted) {
+            if (stats.budget_exhausted)
+                WARN("asagiri: serialize failed for frame handle %llx: op budget exhausted\n",
+                     (unsigned long long)handles[i]);
+            else
+                WARN("asagiri: serialize failed for frame handle %llx\n", (unsigned long long)handles[i]);
             serialized = 0;
             break;
         }
@@ -309,6 +350,19 @@ int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_fra
     pm_unlock(&g_asagiri_in_flight_lock);
     if (failed_fence != VK_NULL_HANDLE) vkDestroyFence(g_vk.dev, failed_fence, NULL);
     return 0;
+}
+
+int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_frame_last) {
+    if (__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST)) return 0;
+    __atomic_add_fetch(&g_asagiri_active_submissions, 1, __ATOMIC_SEQ_CST);
+    /* The second load closes the race with shutdown's store: seq_cst orders the flag and the counter. */
+    if (__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST)) {
+        __atomic_sub_fetch(&g_asagiri_active_submissions, 1, __ATOMIC_SEQ_CST);
+        return 0;
+    }
+    const int submitted = asagiri_submit_frame(handles, count, is_frame_last);
+    __atomic_sub_fetch(&g_asagiri_active_submissions, 1, __ATOMIC_SEQ_CST);
+    return submitted;
 }
 #else
 int nvn_asagiri_start(void) { return 1; }
