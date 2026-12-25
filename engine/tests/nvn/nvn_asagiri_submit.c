@@ -1,0 +1,359 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright 2026 the NXAevora contributors */
+/* The Asagiri submission path (gpu/nvn/nvn_asagiri.c): frame serialization, the fence lifecycle, the ready callback
+   and the fallback latch, with mocks for the Asagiri and Vulkan calls. */
+#include "nx/gpu/nvn/nvn_asagiri.h"
+#include <stdio.h>
+
+#if defined(SNX_HAVE_ASAGIRI) && SNX_HAVE_ASAGIRI
+#include <asagiri/asagiri.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nx/gpu/nvn/nvn_asagiri.c"
+
+enum { MOCK_MAX_LISTS = 8, MOCK_MAX_CBS = 8, MOCK_SERIALIZED_BASE_BYTES = 24 };
+
+static int failures;
+#define CHECK(cond)                                                                                                    \
+    do {                                                                                                               \
+        if (!(cond)) {                                                                                                 \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                                     \
+            failures++;                                                                                                \
+        }                                                                                                              \
+    } while (0)
+
+/* ------------------------------------------------------------ Asagiri and list mocks */
+static int mock_create_calls, mock_destroy_calls, mock_submit_calls;
+static asagiri_result mock_create_result, mock_submit_result;
+static asagiri_create_info mock_info;
+static asagiri* mock_created;
+static asagiri* mock_destroyed;
+static asagiri* mock_submitted_instance;
+static int mock_instance_marker;
+static asagiri_submission mock_submission;
+static asagiri_command_list mock_submission_lists[MOCK_MAX_LISTS];
+
+static int mock_find_calls, mock_serialize_calls, mock_buffer_free_calls;
+static NvnListStore mock_store;
+static PMutex mock_lists_lock = PMUTEX_INIT;
+static int mock_lists_lock_depth;
+static NvnOpList mock_oplist;
+static const void* mock_expected_data[MOCK_MAX_LISTS];
+static size_t mock_expected_used[MOCK_MAX_LISTS];
+
+asagiri_result asagiri_create(const asagiri_create_info* info, asagiri** out_instance) {
+    mock_create_calls++;
+    if (info) mock_info = *info;
+    if (mock_create_result != ASAGIRI_RESULT_OK) return mock_create_result;
+    if (!out_instance) return ASAGIRI_RESULT_INVALID_ARGUMENT;
+    mock_created = (asagiri*)&mock_instance_marker;
+    *out_instance = mock_created;
+    return ASAGIRI_RESULT_OK;
+}
+
+asagiri_result asagiri_destroy(asagiri* instance) {
+    mock_destroy_calls++;
+    mock_destroyed = instance;
+    return ASAGIRI_RESULT_OK;
+}
+
+asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submission* submission,
+                                         const char** out_reason) {
+    mock_submit_calls++;
+    mock_submitted_instance = instance;
+    CHECK(mock_lists_lock_depth == 0);
+    if (submission) {
+        mock_submission = *submission;
+        uint32_t n = submission->command_list_count < MOCK_MAX_LISTS ? submission->command_list_count : MOCK_MAX_LISTS;
+        for (uint32_t i = 0; i < n; i++) mock_submission_lists[i] = submission->command_lists[i];
+    }
+    if (mock_submit_result == ASAGIRI_RESULT_UNSUPPORTED && out_reason) *out_reason = "unsupported op";
+    return mock_submit_result;
+}
+
+void pm_lock(PMutex* m) {
+    if (m == &mock_lists_lock) mock_lists_lock_depth++;
+}
+
+void pm_unlock(PMutex* m) {
+    if (m == &mock_lists_lock) mock_lists_lock_depth--;
+}
+
+NvnListStore* nvn_asagiri_lists_store(void) { return &mock_store; }
+PMutex* nvn_asagiri_lists_lock(void) { return &mock_lists_lock; }
+
+const NvnOpList* nvn_list_find(const NvnListStore* store, uint64_t handle) {
+    (void)store;
+    (void)handle;
+    mock_find_calls++;
+    CHECK(mock_lists_lock_depth > 0);
+    return &mock_oplist;
+}
+
+int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
+                               const NvnAsagiriSerializer* ser) {
+    (void)list;
+    (void)side;
+    CHECK(mock_lists_lock_depth > 0);
+    CHECK(ser && ser->store == &mock_store);
+    if (!out || mock_serialize_calls >= MOCK_MAX_LISTS) return 0;
+    const int idx = mock_serialize_calls++;
+    const size_t bytes = (size_t)MOCK_SERIALIZED_BASE_BYTES + (size_t)idx;
+    out->data = malloc(bytes);
+    if (!out->data) return 0;
+    memset(out->data, 0x5a, bytes);
+    out->used = bytes;
+    out->cap = bytes;
+    out->ops = 1;
+    mock_expected_data[idx] = out->data;
+    mock_expected_used[idx] = bytes;
+    return 1;
+}
+
+void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
+    if (!buffer) return;
+    mock_buffer_free_calls++;
+    free(buffer->data);
+    *buffer = (NvnAsagiriBuffer){0};
+}
+
+/* ------------------------------------------------------------ Vulkan and runtime mocks */
+VkState g_vk;
+int g_nvn_asagiri_native;
+
+static int mock_log_calls, mock_warn_calls;
+static char mock_last_warn[256];
+static int mock_fatal_calls;
+
+void logf_(int lvl, const char* fmt, ...) {
+    mock_log_calls++;
+    if (lvl == 0) mock_warn_calls++;
+    va_list ap;
+    va_start(ap, fmt);
+    if (lvl == 0 && fmt) vsnprintf(mock_last_warn, sizeof mock_last_warn, fmt, ap);
+    va_end(ap);
+}
+
+void fatal(const char* fmt, ...) {
+    (void)fmt;
+    mock_fatal_calls++;
+    exit(1);
+}
+
+static VkFence mock_created_fence = (VkFence)(uintptr_t)0x1111;
+static VkFence mock_destroyed_fence;
+static int mock_fence_create_calls, mock_fence_destroy_calls;
+static VkResult mock_fence_create_result;
+
+VkResult vkCreateFence(VkDevice device, const VkFenceCreateInfo* info, const VkAllocationCallbacks* alloc,
+                       VkFence* out) {
+    (void)device;
+    (void)info;
+    (void)alloc;
+    mock_fence_create_calls++;
+    if (mock_fence_create_result != VK_SUCCESS) return mock_fence_create_result;
+    if (out) *out = mock_created_fence;
+    return VK_SUCCESS;
+}
+
+void vkDestroyFence(VkDevice device, VkFence fence, const VkAllocationCallbacks* alloc) {
+    (void)device;
+    (void)alloc;
+    mock_fence_destroy_calls++;
+    mock_destroyed_fence = fence;
+}
+
+static int mock_vk_lock_calls, mock_vk_unlock_calls, mock_vk_rec_queue_calls, mock_vk_lock_depth;
+static VkQueue mock_rec_queue_arg;
+
+void vk_lock(void) {
+    mock_vk_lock_calls++;
+    mock_vk_lock_depth++;
+}
+
+void vk_unlock(void) {
+    mock_vk_unlock_calls++;
+    mock_vk_lock_depth--;
+}
+
+void vk_rec_queue(VkQueue q) {
+    mock_vk_rec_queue_calls++;
+    mock_rec_queue_arg = q;
+    CHECK(mock_vk_lock_depth > 0);
+}
+
+static int mock_queue_submit_calls;
+static VkQueue mock_submit_queue;
+static uint32_t mock_submit_submit_count, mock_submit_cb_count;
+static VkCommandBuffer mock_submit_cbs[MOCK_MAX_CBS];
+static VkFence mock_submit_fence;
+static VkResult mock_queue_submit_result;
+
+VkResult vkQueueSubmit2(VkQueue queue, uint32_t submit_count, const VkSubmitInfo2* submits, VkFence fence) {
+    mock_queue_submit_calls++;
+    mock_submit_queue = queue;
+    mock_submit_submit_count = submit_count;
+    mock_submit_cb_count = 0;
+    mock_submit_fence = fence;
+    CHECK(mock_vk_lock_depth > 0);
+    CHECK(mock_vk_rec_queue_calls > 0);
+    if (submits && submit_count > 0) {
+        const VkSubmitInfo2* s = &submits[0];
+        mock_submit_cb_count = s->commandBufferInfoCount;
+        if (s->commandBufferInfoCount) CHECK(s->pCommandBufferInfos != NULL);
+        const uint32_t n = s->commandBufferInfoCount < MOCK_MAX_CBS ? s->commandBufferInfoCount : MOCK_MAX_CBS;
+        for (uint32_t i = 0; i < n; i++) mock_submit_cbs[i] = s->pCommandBufferInfos[i].commandBuffer;
+    }
+    return mock_queue_submit_result;
+}
+
+/* ------------------------------------------------------------ tests */
+static void set_vulkan_handles(void) {
+    memset(&g_vk, 0, sizeof g_vk);
+    g_vk.dev = (VkDevice)(uintptr_t)0x5a;
+    g_vk.gfx = (VkQueue)(uintptr_t)0x6b;
+    g_vk.gfx_family = 7u;
+}
+
+static void test_inactive(void) {
+    const uint64_t handles[1] = {0x1001};
+    CHECK(nvn_asagiri_active() == 0);
+    CHECK(nvn_asagiri_fallen_back() == 0);
+    CHECK(nvn_asagiri_submit_frame(handles, 1, 1) == 0);
+    CHECK(mock_find_calls == 0);
+    CHECK(mock_serialize_calls == 0);
+    CHECK(mock_fence_create_calls == 0);
+    CHECK(mock_submit_calls == 0);
+}
+
+static void start_asagiri(void) {
+    g_nvn_asagiri_native = 1;
+    mock_create_calls = 0;
+    mock_create_result = ASAGIRI_RESULT_OK;
+    mock_created = NULL;
+    mock_destroyed = NULL;
+    memset(&mock_info, 0, sizeof mock_info);
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_create_calls == 1);
+    CHECK(nvn_asagiri_active() == 1);
+    CHECK(mock_info.callbacks.command_buffers_ready != NULL);
+    CHECK(mock_info.callbacks.submission_done != NULL);
+}
+
+static void test_submit_ok(void) {
+    const uint64_t handles[2] = {0x2001, 0x2002};
+    mock_find_calls = mock_serialize_calls = mock_buffer_free_calls = 0;
+    mock_fence_create_calls = mock_fence_destroy_calls = 0;
+    mock_submit_calls = 0;
+    mock_lists_lock_depth = 0;
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    mock_created_fence = (VkFence)(uintptr_t)0x1111;
+    const int log_before = mock_log_calls;
+    CHECK(nvn_asagiri_submit_frame(handles, 2, 1) == 1);
+    CHECK(mock_find_calls == 2);
+    CHECK(mock_serialize_calls == 2);
+    CHECK(mock_lists_lock_depth == 0);
+    CHECK(mock_fence_create_calls == 1);
+    CHECK(mock_fence_destroy_calls == 0);
+    CHECK(mock_submit_calls == 1);
+    CHECK(mock_submitted_instance == mock_created);
+    CHECK(mock_submission.size == sizeof(asagiri_submission));
+    CHECK(mock_submission.version == ASAGIRI_INTERFACE_VERSION);
+    CHECK(mock_submission.command_list_count == 2);
+    CHECK(mock_submission.sync_token != 0);
+    CHECK(mock_submission.frame_number != 0);
+    CHECK(mock_submission.wait_semaphores == NULL);
+    CHECK(mock_submission.wait_semaphore_count == 0);
+    CHECK(mock_submission.signal_semaphores == NULL);
+    CHECK(mock_submission.signal_semaphore_count == 0);
+    CHECK(mock_submission.targets == NULL);
+    CHECK(mock_submission.target_count == 0);
+    CHECK(mock_submission.completion_fence == (asagiri_vulkan_handle)(uintptr_t)mock_created_fence);
+    CHECK(mock_submission.is_frame_last == 1);
+    for (uint32_t i = 0; i < 2; i++) {
+        CHECK(mock_submission_lists[i].size == sizeof(asagiri_command_list));
+        CHECK(mock_submission_lists[i].version == ASAGIRI_INTERFACE_VERSION);
+        CHECK(mock_submission_lists[i].data == mock_expected_data[i]);
+        CHECK(mock_submission_lists[i].length == mock_expected_used[i]);
+    }
+    CHECK(mock_buffer_free_calls == 2);
+    CHECK(mock_log_calls == log_before);
+    const uint64_t token = mock_submission.sync_token;
+
+    const asagiri_vulkan_handle cbs[2] = {0xa1, 0xa2};
+    mock_vk_lock_calls = mock_vk_unlock_calls = mock_vk_rec_queue_calls = 0;
+    mock_vk_lock_depth = 0;
+    mock_queue_submit_calls = 0;
+    mock_queue_submit_result = VK_SUCCESS;
+    mock_info.callbacks.command_buffers_ready(NULL, token, cbs, 2);
+    CHECK(mock_vk_lock_calls == 1);
+    CHECK(mock_vk_unlock_calls == 1);
+    CHECK(mock_vk_lock_depth == 0);
+    CHECK(mock_vk_rec_queue_calls == 1);
+    CHECK(mock_rec_queue_arg == g_vk.gfx);
+    CHECK(mock_queue_submit_calls == 1);
+    CHECK(mock_submit_queue == g_vk.gfx);
+    CHECK(mock_submit_submit_count == 1);
+    CHECK(mock_submit_cb_count == 2);
+    CHECK(mock_submit_cbs[0] == (VkCommandBuffer)(uintptr_t)cbs[0]);
+    CHECK(mock_submit_cbs[1] == (VkCommandBuffer)(uintptr_t)cbs[1]);
+    CHECK(mock_submit_fence == mock_created_fence);
+    CHECK(mock_fatal_calls == 0);
+
+    mock_info.callbacks.submission_done(NULL, token);
+    CHECK(mock_fence_destroy_calls == 1);
+    CHECK(mock_destroyed_fence == mock_created_fence);
+    CHECK(g_asagiri_in_flight == NULL);
+}
+
+static void test_unsupported_and_fallback(void) {
+    const uint64_t handles[1] = {0x3001};
+    mock_find_calls = mock_serialize_calls = mock_buffer_free_calls = 0;
+    mock_fence_create_calls = mock_fence_destroy_calls = 0;
+    mock_submit_calls = 0;
+    mock_warn_calls = 0;
+    mock_last_warn[0] = '\0';
+    mock_created_fence = (VkFence)(uintptr_t)0x2222;
+    mock_submit_result = ASAGIRI_RESULT_UNSUPPORTED;
+    CHECK(nvn_asagiri_submit_frame(handles, 1, 1) == 0);
+    CHECK(mock_fence_create_calls == 1);
+    CHECK(mock_submit_calls == 1);
+    CHECK(mock_fence_destroy_calls == 1);
+    CHECK(mock_destroyed_fence == mock_created_fence);
+    CHECK(mock_buffer_free_calls == 1);
+    CHECK(mock_warn_calls == 1);
+    CHECK(strstr(mock_last_warn, "unsupported op") != NULL);
+    CHECK(nvn_asagiri_fallen_back() == 1);
+    CHECK(g_asagiri_in_flight == NULL);
+
+    const int find_before = mock_find_calls, serialize_before = mock_serialize_calls;
+    const int fence_before = mock_fence_create_calls, submit_before = mock_submit_calls;
+    CHECK(nvn_asagiri_submit_frame(handles, 1, 1) == 0);
+    CHECK(nvn_asagiri_fallen_back() == 1);
+    CHECK(mock_find_calls == find_before);
+    CHECK(mock_serialize_calls == serialize_before);
+    CHECK(mock_fence_create_calls == fence_before);
+    CHECK(mock_submit_calls == submit_before);
+}
+
+int main(void) {
+    set_vulkan_handles();
+    test_inactive();
+    start_asagiri();
+    test_submit_ok();
+    test_unsupported_and_fallback();
+    if (failures) {
+        printf("%d failures\n", failures);
+        return 1;
+    }
+    printf("nvn_asagiri_submit: ok\n");
+    return 0;
+}
+#else
+int main(void) {
+    printf("nvn_asagiri_submit: SNX_HAVE_ASAGIRI is not set\n");
+    return 0;
+}
+#endif

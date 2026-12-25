@@ -908,6 +908,17 @@ if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
     target_link_libraries(snx-test-nvn-asagiri-lifecycle PRIVATE snx_nx_flags)
 endif()
 
+# The Asagiri submission path (gpu/nvn/nvn_asagiri.c) with mocks for the Asagiri and Vulkan calls, always built
+add_executable(snx-test-nvn-asagiri-submit nvn/nvn_asagiri_submit.c)
+snx_test_target(snx-test-nvn-asagiri-submit 11)
+add_test(NAME nvn_asagiri_submit COMMAND snx-test-nvn-asagiri-submit)
+if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
+    target_compile_definitions(snx-test-nvn-asagiri-submit PRIVATE SNX_HAVE_ASAGIRI=1)
+    target_include_directories(snx-test-nvn-asagiri-submit PRIVATE
+        "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
+    target_link_libraries(snx-test-nvn-asagiri-submit PRIVATE snx_nx_flags)
+endif()
+
 add_executable(snx-test-nvn-frame nvn/nvn_frame.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_frame.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmdlist.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_side.c")
 snx_test_target(snx-test-nvn-frame 11)
 add_test(NAME nvn_frame COMMAND snx-test-nvn-frame)
