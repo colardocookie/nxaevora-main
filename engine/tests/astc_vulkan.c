@@ -52,6 +52,18 @@ int vk_ok_(VkResult r, const char* what, const char* file, int line) {
     return 1;
 }
 void vk_render_end(void) {}
+void vk_render_forget_state(void) {}
+void vk_temporal_gputime_poll(void) {}
+void vk_temporal_upscaler_poll(void) {}
+int gpu_on_gpu_thread(void) { return 1; }
+int vk_lock_depth(void) { return 0; }
+int vk_lock_waiters(void) { return 0; }
+void vk_lock_handoff(void) { abort(); }
+void vk_buf_xfb_land_old(void) {}
+int vk_buf_frame_land_one(u64 frame) {
+    (void)frame;
+    return 0;
+}
 int vk_render_is_open(void) { return 0; }
 /* The standalone upload test has no guest buffer cache to flush or retire. */
 void vk_buf_frame_done(u64 frame) { (void)frame; }

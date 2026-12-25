@@ -17,6 +17,8 @@
 #include "nx/memory/own.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/backend.h"
+#include "nx/gpu/nvn/nvn_native.h"
+#include "atlas_probe_spv.h"
 #include "spirv_emitter_fixture.h"
 #include "support/dma_ref.h"
 #include "support/fermi2d_ref.h"
@@ -429,8 +431,8 @@ static int check_multisample_shader_gate(void) {
     ShaderInfo info = {0};
     size_t words = 0;
     guest[10] = 0x001f8000fc0007e0ull; /* scheduler */
-    guest[11] = 0xd000000000000000ull | 6ull << 53 | 1ull << 57 | 0x10ull << 36 | 0xffull << 28 | 4ull << 20 |
-                7ull << 16 | 2ull << 8; /* TLDS.MS */
+    guest[11] = 0xd800000000000000ull | 6ull << 53 | 1ull << 57 | 0x10ull << 36 | 0xffull << 28 | 4ull << 20 |
+                7ull << 16 | 2ull << 8; /* TLDS.MS, FP32 so the Float16 capability gate cannot reject it first */
     guest[12] = 0xe30000000007000full;  /* EXIT */
     u32* spirv = vk_translate_spirv((const u8*)guest, sizeof guest, ST_FS, &info, &words, NULL, NULL);
     CHECK(!spirv && info.unsupported);
@@ -1328,7 +1330,10 @@ static int check_rt_overlap(void) {
 #include "vulkan_surface_loads.inc"
 #include "vulkan_owned_readback.inc"
 #include "vulkan_mesh_inputs.inc"
+#include "vulkan_xs1_pose.inc"
 #include "vulkan_targetless_stores.inc"
+#include "vulkan_atlas.inc"
+#include "vulkan_nvn_atlas.inc"
 
 /* Compare the contiguous sampler with the original slice walk. On fallback, also check the
    eligibility decision directly so an always-disabled fast path cannot pass by equality. */
@@ -1406,6 +1411,7 @@ static int check_sample_peek(void) {
 }
 
 int main(int argc, char** argv) {
+    if (getenv("SNX_TEST_ATLAS_ONLY")) setvbuf(stdout, NULL, _IONBF, 0);
     const u32 w = 32, h = 16;
     const u64 address = HEAP_BASE;
     const i32 full[4] = {0, 0, 0, 0}, crop[4] = {4, 2, 20, 10};
@@ -1415,6 +1421,9 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) /* --vk_validation=1 as the runtime takes it: the Khronos validation layer */
         if (!strcmp(argv[i], "--vk_validation=1")) g_settings.vulkan_validation_layer = 1;
     snprintf(g_exedir, 1024, "%s/", root);
+    /* Keep unrelated cached pipelines out of each validation run. */
+    if (getenv("SNX_TEST_ATLAS_ONLY") || getenv("SNX_TEST_XS1_POSE") || getenv("SNX_TEST_XS1_EMPTY_CONTROLS"))
+        snprintf(g_cachedir, sizeof g_cachedir, "%s/", root);
     shot = snx_path_join(root, "frame");
     ppm = snx_format("%s.ppm", shot);
     mem_init(); /* the real reservation and alias pool: the renderer traps what the GPU owns where the host can */
@@ -1423,6 +1432,23 @@ int main(int argc, char** argv) {
     g_settings.vulkan_video_decode = 1; /* a Vulkan Video decode queue where the device has one (lavapipe has none) */
     video_init("Headless Vulkan fixture", "");
     CHECK(g_opt_headless && g_renderer_up && g_vk.dev && !g_vk.surface && !g_vk.swapchain && !g_vk.sc_count);
+    if (getenv("SNX_TEST_ATLAS_ONLY")) {
+        const u32 startup_messages = g_vk_validation_messages;
+        CHECK(!check_atlas());
+        CHECK(!check_nvn_atlas());
+        const u32 atlas_messages = g_vk_validation_messages - startup_messages;
+        printf("headless Vulkan atlas: %u validation messages during atlas, %u at device startup\n",
+               atlas_messages, startup_messages);
+        CHECK(!atlas_messages);
+        puts("PASS headless Vulkan atlas");
+        return 0;
+    }
+    if (getenv("SNX_TEST_XS1_POSE")) return check_xs1_pose();
+    if (getenv("SNX_TEST_XS1_EMPTY_CONTROLS")) {
+        if (!g_vk.feat.vertexPipelineStoresAndAtomics) return 77;
+        CHECK(g_xfb_store == 1);
+        return check_targetless_stores();
+    }
     if (getenv("SNX_TEST_VIC_ONLY")) { /* the validation test: VIC's bindings, none of the other checks' traffic */
         CHECK(!check_vic());
         CHECK(!check_vic_chain(shot));
