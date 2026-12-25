@@ -645,9 +645,12 @@ static void blend_outputs(void) {
             u32 width = code[i] >> 16;
             if (!width || width > words - i) break;
             if ((code[i] & 0xffff) == 71 && width == 4) { /* OpDecorate */
-                if (code[i + 2] == 30 && count < 2) {
-                    ids[count] = code[i + 1];
-                    locations[count++] = code[i + 3];
+                if (code[i + 2] == 30) {
+                    if (count < 2) {
+                        ids[count] = code[i + 1];
+                        locations[count] = code[i + 3];
+                    }
+                    count++;
                 }
                 if (code[i + 2] == 32 && code[i + 3] == 1) indexed = code[i + 1];
             }
