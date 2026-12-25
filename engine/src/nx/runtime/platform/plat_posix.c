@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* The platform layer on Linux and FreeBSD: threads, condition variables, the guest's address
+/* The platform layer on Linux, FreeBSD and Apple systems: threads, condition variables, the guest's address
    space with written-page tracking, file reads and maps, the environment and the crash handler
    (plat_sdl.c has the clocks, sleeping, libraries and path queries) */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE /* REG_RIP, pipe2 */
+#endif
+#ifdef __APPLE__
+#include <pthread/qos.h>
 #endif
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/main.h"
@@ -26,7 +29,12 @@
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <sys/ucontext.h>
+#else
 #include <ucontext.h>
+#endif
 #if defined(__linux__)
 #include <linux/falloc.h>
 #include <linux/fs.h>
@@ -37,7 +45,10 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #endif
-#if defined(__FreeBSD__)
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+#if defined(__APPLE__) || defined(__FreeBSD__)
 #include <sys/sysctl.h>
 #endif
 
@@ -58,11 +69,15 @@
 
 /* ================================================================ condition variables */
 void pc_init(PCond* c) {
+#if defined(__APPLE__)
+    pthread_cond_init(&c->c, NULL); /* Darwin has no clock attribute: timed waits are relative there */
+#else
     pthread_condattr_t a;
     pthread_condattr_init(&a);
     pthread_condattr_setclock(&a, CLOCK_MONOTONIC); /* deadlines don't move when the wall clock is set */
     pthread_cond_init(&c->c, &a);
     pthread_condattr_destroy(&a);
+#endif
 }
 /* the wait hook (PERF-32) times the call: a wake that finds a sleeper is a system call */
 #define PC_WAKE_TIMED(call)                                                                                            \
@@ -85,6 +100,11 @@ static int cond_wait(PCond* c, PMutex* m, i64 timeout_ns) {
         pthread_cond_wait(&c->c, &m->l);
         return 0;
     }
+#if defined(__APPLE__)
+    ts.tv_sec = (time_t)(timeout_ns / 1000000000);
+    ts.tv_nsec = (long)(timeout_ns % 1000000000);
+    r = pthread_cond_timedwait_relative_np(&c->c, &m->l, &ts);
+#else
     {
         u64 sec;
         clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -97,6 +117,7 @@ static int cond_wait(PCond* c, PMutex* m, i64 timeout_ns) {
         ts.tv_sec = (time_t)((u64)ts.tv_sec + sec);
     }
     r = pthread_cond_timedwait(&c->c, &m->l, &ts);
+#endif
     return r == ETIMEDOUT;
 }
 /* the wait noted while it lasts, for a hang report (pm_waits) */
@@ -139,6 +160,9 @@ __attribute__((noinline)) static void run_with_alt_stack(PThreadFn fn, void* arg
 }
 
 static void* thread_start(void* p) {
+#ifdef __APPLE__
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     ThreadStart s = *(ThreadStart*)p;
     free(p);
     if (s.alt_stack)
@@ -171,6 +195,12 @@ int plat_thread(PThreadFn fn, void* arg, size_t stack) {
     if (stack) {
         /* smaller than the minimum, setstacksize fails and the default would be used silently */
         if (stack < THREAD_STACK_FLOOR) stack = THREAD_STACK_FLOOR;
+#if defined(__APPLE__)
+        {
+            size_t page = (size_t)sysconf(_SC_PAGESIZE); /* 16 KiB on Apple silicon; Darwin wants whole pages */
+            stack = (stack + page - 1) / page * page;
+        }
+#endif
         pthread_attr_setstacksize(&a, stack);
     }
     r = pthread_create(&t, &a, thread_start, s);
@@ -244,7 +274,7 @@ static void file_value(const char* path, const char* key, char* out, size_t cap)
     fclose(f);
 }
 #endif
-#if defined(__FreeBSD__)
+#if defined(__APPLE__) || defined(__FreeBSD__)
 static void sysctl_text(const char* name, char* out, size_t cap) {
     size_t n = cap;
     if (sysctlbyname(name, out, &n, NULL, 0) || !n) n = 1;
@@ -267,6 +297,13 @@ void plat_system_parts(PlatSystemParts* out) {
         snprintf(out->os, sizeof out->os, "%s (Linux %s)", name[0] ? name : "Linux", u.release);
         /* x86's; Arm's /proc/cpuinfo names no model */
         file_value("/proc/cpuinfo", "model name", out->cpu, sizeof out->cpu);
+    }
+#elif defined(__APPLE__)
+    {
+        char v[32];
+        sysctl_text("kern.osproductversion", v, sizeof v);
+        snprintf(out->os, sizeof out->os, "%s %s (Darwin %s)", TARGET_OS_IPHONE ? "iOS" : "macOS", v, u.release);
+        sysctl_text("machdep.cpu.brand_string", out->cpu, sizeof out->cpu);
     }
 #else
     snprintf(out->os, sizeof out->os, "%s %s", u.sysname, u.release);
@@ -469,6 +506,21 @@ int plat_address_space(u64* mapped, u64* largest_free) {
         last = hi;
     }
     fclose(f);
+#elif defined(__APPLE__)
+    vm_address_t at = 0;
+    for (;;) {
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count,
+                         &object) != KERN_SUCCESS)
+            break;
+        total += size;
+        if (last && at > last && at - last > hole) hole = at - last;
+        last = at + size;
+        at = last;
+    }
 #else
     (void)last;
 #endif
@@ -494,7 +546,7 @@ void plat_vm_decommit(u8* p, u64 size) {
     madvise(p, (size_t)size, MADV_DONTNEED);
     mprotect(p, (size_t)size, PROT_NONE);
 #else
-    /* only Linux's MADV_DONTNEED drops the contents (FreeBSD's does not): fresh pages over the
+    /* only Linux's MADV_DONTNEED drops the contents (Darwin's may keep them, FreeBSD's does): fresh pages over the
        range are certain to read zero */
     mmap(p, (size_t)size, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 #endif
@@ -503,7 +555,8 @@ void plat_vm_decommit(u8* p, u64 size) {
 /* The alias pool (Linux): one memfd, as large as asked and sparse, whose pages mem.c maps at guest
    addresses with MAP_SHARED, so two addresses of the reservation (and a service's mapping outside it) are the same
    pages, and a freed range is punched out so it reads zero when handed out again. The other systems here keep mem.c's
-   copies: the pool is untested there (FreeBSD has memfd_create and, from 14, fspacectl to free a range) */
+   copies: the pool is untested there (FreeBSD has memfd_create and, from 14, fspacectl to free a range; Apple has
+   shm_open, whose descriptors can't be read or written, and no way to free part of one) */
 static int g_alias = -1;
 static u64 g_alias_size;
 
@@ -893,9 +946,12 @@ static __thread void* t_frz_retried; /* the address a thawed write was let go ag
 static int frozen_wait(void* a, int access);
 
 /* A SIGSEGV or SIGBUS no access raised but sent (kill, tgkill, sigqueue), told by its code's name: si_code <= 0 is
-   Linux's alone. A debugger has one sent when it detaches passing a
+   Linux's alone, and on Darwin x86_64 a real fault may carry 0. A debugger has one sent when it detaches passing a
    fault it held: the kernel then delivers it as SI_USER from the tracer, si_addr holding the sender's pid and uid
-   instead of the fault's address. The access behind it, if any, faults again as the thread goes on */
+   instead of the fault's address. The access behind it, if any, faults again as the thread goes on. Darwin can't
+   tell: its sendsig fills every SIGSEGV's and SIGBUS's code and address from the thread's last fault, sent or not
+   (SEGV_ACCERR and BUS_ADRALN on arm64), so there one sent is reported as a crash. Its debuggers take faults as Mach exceptions
+   and leave none behind */
 static int sent_signal(const siginfo_t* si) {
     return si->si_code == SI_USER || si->si_code == SI_QUEUE
 #ifdef SI_TKILL
@@ -924,7 +980,7 @@ static void note_sent(int sig, const siginfo_t* si) {
     msg[n++] = '\n';
     if (write(STDERR_FILENO, msg, n) < 0) return;
 }
-/* SIGSEGV or SIGBUS of a write that may be the freeze's: a protection fault */
+/* SIGSEGV or SIGBUS of a write that may be the freeze's: a protection fault (Darwin reports one as SIGBUS) */
 static int access_fault(int sig, const siginfo_t* si) { return sig == SIGBUS || si->si_code == SEGV_ACCERR; }
 
 /* a process without the crash handler (a test): faults outside a frozen range end it as they would have */
@@ -954,14 +1010,25 @@ void plat_freeze(u8* p, u64 size) {
         sigaction(SIGBUS, &sa, NULL);
         __atomic_store_n(&g_fault_handler, 1, __ATOMIC_RELEASE);
     }
+#ifdef __APPLE__
+    __atomic_store_n(&g_frz_lo, p, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_frz_hi, p + size, __ATOMIC_RELEASE);
+#else
     g_frz_lo = p;
     g_frz_hi = p + size;
+#endif
     __atomic_store_n(&g_frozen, 1, __ATOMIC_SEQ_CST);
     mprotect(p, (size_t)size, PROT_READ);
 }
 void plat_thaw(void) {
     /* readable and writable whatever is mapped there now (the copy's pages, or the old ones when it failed) */
+#ifdef __APPLE__
+    u8* lo = __atomic_load_n(&g_frz_lo, __ATOMIC_ACQUIRE);
+    u8* hi = __atomic_load_n(&g_frz_hi, __ATOMIC_ACQUIRE);
+    mprotect(lo, (size_t)(hi - lo), PROT_READ | PROT_WRITE);
+#else
     mprotect(g_frz_lo, (size_t)(g_frz_hi - g_frz_lo), PROT_READ | PROT_WRITE);
+#endif
     __atomic_store_n(&g_frozen, 0, __ATOMIC_SEQ_CST);
 #if defined(__linux__)
     syscall(SYS_futex, &g_frozen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
@@ -1079,6 +1146,10 @@ static void* context_pc(void* ctx) {
     return (void*)(uintptr_t)uc->uc_mcontext.mc_rip;
 #elif defined(__FreeBSD__) && defined(__aarch64__)
     return (void*)(uintptr_t)uc->uc_mcontext.mc_gpregs.gp_elr;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    return (void*)(uintptr_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+#elif defined(__APPLE__) && defined(__x86_64__)
+    return (void*)(uintptr_t)uc->uc_mcontext->__ss.__rip;
 #else
     (void)uc;
     return NULL;

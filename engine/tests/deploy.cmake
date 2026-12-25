@@ -17,9 +17,11 @@ function(game games)
 endfunction()
 # deploy.cmake with SNX_RECOMPILED_DIR games and WINDOWS=windows, in an environment without HOME and XDG_DATA_HOME
 # but for ARGN's NAME=VALUE
+set(macos 0)
 function(deploy games windows)
     execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=XDG_DATA_HOME --unset=HOME ${ARGN}
                             "${CMAKE_COMMAND}" "-DRUNTIME=${dir}/bin/scarletnx" "-DGAMES=${games}" "-DWINDOWS=${windows}"
+                            "-DMACOS=${macos}"
                             -P "${script}"
                     RESULT_VARIABLE result OUTPUT_VARIABLE out ERROR_VARIABLE out)
     set(result "${result}" PARENT_SCOPE)
@@ -53,6 +55,11 @@ deployed("${dir}/xdg/nxaevora/recompiled" "the user's data folder")
 game("${dir}/home/.local/share/nxaevora/recompiled")
 deploy("" 0 "XDG_DATA_HOME=relative" "HOME=${dir}/home")
 deployed("${dir}/home/.local/share/nxaevora/recompiled" "a relative XDG_DATA_HOME")
+set(macos 1)
+game("${dir}/home/Library/Application Support/nxaevora/recompiled")
+deploy("" 0 "HOME=${dir}/home" "XDG_DATA_HOME=${dir}/xdg")
+deployed("${dir}/home/Library/Application Support/nxaevora/recompiled" "macOS Application Support")
+set(macos 0)
 game("${dir}/bin/.nxaevora/recompiled")
 deploy("" 0 "XDG_DATA_HOME=${dir}/xdg")
 deployed("${dir}/bin/.nxaevora/recompiled" "a portable copy's")

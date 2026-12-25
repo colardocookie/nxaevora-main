@@ -402,18 +402,20 @@ static void test_masked(void) {
 
 /* A result and its guest bytes that each end where an unmapped page starts: no step reads or writes past the end */
 static void test_canary(void) {
-    const size_t page = 4096; /* res in page 0, guest memory in page 2, pages 1 and 3 unmapped */
+    /* res in page 0, guest memory in page 2, pages 1 and 3 unmapped. The host's pages: 16 KiB on Apple silicon */
 #if defined(_WIN32)
+    const size_t page = 4096;
     uint8_t* map = VirtualAlloc(NULL, 4 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     DWORD was;
     CHECK(map && VirtualProtect(map + page, page, PAGE_NOACCESS, &was) &&
           VirtualProtect(map + 3 * page, page, PAGE_NOACCESS, &was));
 #else
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
     uint8_t* map = mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(map != MAP_FAILED && !mprotect(map + page, page, PROT_NONE) && !mprotect(map + 3 * page, page, PROT_NONE));
 #endif
     static uint8_t o[4096];
-    for (uint32_t size = 1; size <= page; size = size < 200 ? size + 1 : size * 2 + 7) {
+    for (uint32_t size = 1; size <= sizeof o; size = size < 200 ? size + 1 : size * 2 + 7) {
         uint8_t *r = map + page - size, *d = map + 3 * page - size;
         for (uint32_t i = 0; i < size; i++) o[i] = (uint8_t)i, r[i] = (uint8_t)(i % 3 ? i : i + 1), d[i] = o[i];
         Out out = {.dst = d, .res = r};

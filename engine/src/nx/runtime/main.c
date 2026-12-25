@@ -3,6 +3,9 @@
 /* The runtime's startup: which game to run, its recompiled code, its folders and settings, the console's parts in the
    order they depend on each other, the shaders made before the game draws (prepare_wait), the game's main thread;
    then the frontend's loop at the display's rate until the run ends, saving what outlives it */
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include "nx/runtime/main.h"
 #include "nx/runtime/arceus_clock.h"
 #include "common/cpu/recompiler/llvm/gdb_jit.h"
@@ -100,6 +103,8 @@
 /* The old user data folder, named without the account's path in the log */
 #ifdef _WIN32
 #define SNX_OLD_USER_FOLDER_TEXT "the old user data folder (%APPDATA%\\scarletnx)"
+#elif defined(__APPLE__)
+#define SNX_OLD_USER_FOLDER_TEXT "the old user data folder (~/Library/Application Support/scarletnx)"
 #else
 #define SNX_OLD_USER_FOLDER_TEXT "the old user data folder ($XDG_DATA_HOME/scarletnx or ~/.local/share/scarletnx)"
 #endif
@@ -815,6 +820,9 @@ static const char* apple_perf_env(const char* name, const char* fallback) {
 }
 
 int snx_main(int argc, char** argv) {
+#ifdef __APPLE__
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     char module[sizeof g_exedir + sizeof g_exename + 16], ini[sizeof g_confdir + sizeof g_exename + 8];
     char base[sizeof g_exename];
     const char *game, *title;

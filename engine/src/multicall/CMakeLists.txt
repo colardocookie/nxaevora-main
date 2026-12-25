@@ -2,7 +2,7 @@
 # Copyright 2026 the ScarletNX contributors
 # nxaevora-engine, the program, wherever the build has a driver: its main (main.c), the only one, and every driver the build
 # has, each a library of its own folder, linked by name (the folders are configured after this one), run by the name the
-# program is started under or by that name as its first argument. On Linux each driver's name is a link to it
+# program is started under or by that name as its first argument. On Linux and macOS each driver's name is a link to it
 # beside it. Windows has none: its launcher runs a driver with its name first, and its build folder alone has hard
 # links, for the tests and a developer's shell.
 add_executable(scarletnx main.c)
@@ -61,8 +61,10 @@ else()
     target_link_libraries(scarletnx PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m)
     # but GDB's two JIT names (gdb_jit.c), which it finds by name: kept where a strip (quick-sharun's, the AppImage's)
     # leaves no .symtab. A shared libLLVM's references to them bind to these already
-    target_link_options(scarletnx PRIVATE "LINKER:--export-dynamic-symbol=__jit_debug_descriptor"
-                        "LINKER:--export-dynamic-symbol=__jit_debug_register_code")
+    if(NOT APPLE) # ld64 has no --export-dynamic-symbol
+        target_link_options(scarletnx PRIVATE "LINKER:--export-dynamic-symbol=__jit_debug_descriptor"
+                            "LINKER:--export-dynamic-symbol=__jit_debug_register_code")
+    endif()
 endif()
 
 # a sanitized build (SNX_TEST_SANITIZERS) is a test build, its runtime instrumented: it doesn't go next to the games.
@@ -73,7 +75,7 @@ if(SNX_DEPLOY AND SNX_TEST_SANITIZERS AND BUILD_TESTING)
 elseif(SNX_DEPLOY AND snx_deployed)
     add_custom_command(TARGET scarletnx POST_BUILD
         COMMAND "${CMAKE_COMMAND}" ${snx_deployed} "-DGAMES=${SNX_RECOMPILED_DIR}" "-DWINDOWS=${WIN32}"
-                -P "${PROJECT_SOURCE_DIR}/cmake/deploy.cmake"
+                "-DMACOS=${APPLE}" -P "${PROJECT_SOURCE_DIR}/cmake/deploy.cmake"
         VERBATIM)
 endif()
 

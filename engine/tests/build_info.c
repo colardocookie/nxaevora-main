@@ -16,6 +16,8 @@ int main(void) {
     os = "Linux";
 #elif defined(__FreeBSD__)
     os = "FreeBSD";
+#elif defined(__APPLE__)
+    os = "macOS";
 #else
     os = "unknown OS";
 #endif
