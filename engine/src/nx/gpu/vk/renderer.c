@@ -35,6 +35,7 @@
 #include "nx/gpu/vk/upscaler_state.h"
 #include "nx/gpu/vk/debug_stats.h"
 #include "nx/gpu/vk/pass_guest.h"
+#include "nx/gpu/nvn/nvn_asagiri.h"
 #include "nx/gpu/nvn/diag/nvn_measure.h"
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
@@ -165,6 +166,7 @@ static int vkr_start(void) {
     if (!g_opt_headless)
         for (u32 i = 0; i < g_vk_frames; i++)
             if (!VK_OK(vkCreateSemaphore(g_vk.dev, &sci, NULL, &g_acquired[i]))) return 0;
+    if (!nvn_asagiri_start()) return 0;
     g_renderer_up = 1; /* a renderer is active */
     return 1;
 }
@@ -1220,6 +1222,7 @@ static void vkr_reset(void) {
 const Renderer vk_renderer = {
     .name = "Vulkan",
     .start = vkr_start,
+    .shutdown = nvn_asagiri_shutdown,
     .mem_may_have_changed = vkr_mem_may_have_changed,
     .stream_run = vk_ww_stream,
     .clear = vkr_clear,

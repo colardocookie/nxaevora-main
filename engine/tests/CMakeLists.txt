@@ -897,6 +897,17 @@ if(SNX_ASAGIRI AND TARGET asagiri)
     set_target_properties(snx-test-asagiri-link PROPERTIES LINKER_LANGUAGE CXX)
 endif()
 
+# The Asagiri instance lifecycle (gpu/nvn/nvn_asagiri.c) with mocks for the Asagiri calls, always built
+add_executable(snx-test-nvn-asagiri-lifecycle nvn/nvn_asagiri_lifecycle.c)
+snx_test_target(snx-test-nvn-asagiri-lifecycle 11)
+add_test(NAME nvn_asagiri_lifecycle COMMAND snx-test-nvn-asagiri-lifecycle)
+if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
+    target_compile_definitions(snx-test-nvn-asagiri-lifecycle PRIVATE SNX_HAVE_ASAGIRI=1)
+    target_include_directories(snx-test-nvn-asagiri-lifecycle PRIVATE
+        "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
+    target_link_libraries(snx-test-nvn-asagiri-lifecycle PRIVATE snx_nx_flags)
+endif()
+
 add_executable(snx-test-nvn-frame nvn/nvn_frame.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_frame.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmdlist.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_side.c")
 snx_test_target(snx-test-nvn-frame 11)
 add_test(NAME nvn_frame COMMAND snx-test-nvn-frame)
