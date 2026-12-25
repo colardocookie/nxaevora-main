@@ -239,7 +239,40 @@ static void test_out_key(void) {
     OUT_DIFF(blend[1].aop = VK_BLEND_OP_MIN);
     OUT_DIFF(blend[1].mask = 1);
     OUT_DIFF(logic_op = 1);
+    OUT_DIFF(dual_src = 1);
 #undef OUT_DIFF
+}
+
+static void test_dual_src(void) {
+    const u32 factors[] = {VK_BLEND_FACTOR_SRC1_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR,
+                           VK_BLEND_FACTOR_SRC1_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA};
+    g_vk.props.limits.maxFragmentDualSrcAttachments = 1;
+    g_vk.feat.dualSrcBlend = 1;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            u32 f[4] = {0};
+            f[j] = factors[i];
+            CHECK(vk_dual_src(0xff, 1, f[0], f[1], f[2], f[3]));
+            CHECK(!vk_dual_src(0xff, 0, f[0], f[1], f[2], f[3]));
+        }
+    CHECK(!vk_dual_src(0xff, 1, VK_BLEND_FACTOR_SRC_COLOR, 0, 0, 0));
+    CHECK(!vk_dual_src(0xfff, 1, factors[0], 0, 0, 0));
+    CHECK(!vk_dual_src(0xf, 1, factors[0], 0, 0, 0));
+    PipeKey normal = example_key();
+    normal.ncolor = 1;
+    normal.blend[0].sc = factors[0];
+    PipeKey dual = normal;
+    dual.dual_src = vk_dual_src(0xff, 1, factors[0], 0, 0, 0);
+    CHECK(memcmp(&dual, &normal, sizeof dual));
+    PipePartsOutState state;
+    pipe_parts_fill_out(&dual, &state);
+    CHECK(state.cba[0].srcColorBlendFactor == VK_BLEND_FACTOR_SRC1_COLOR);
+    pipe_parts_fill_out(&normal, &state);
+    CHECK(state.cba[0].srcColorBlendFactor == VK_BLEND_FACTOR_SRC_COLOR);
+    g_vk.feat.dualSrcBlend = 0;
+    CHECK(!vk_dual_src(0xff, 1, factors[0], 0, 0, 0));
+    pipe_parts_fill_out(&dual, &state);
+    CHECK(state.cba[0].srcColorBlendFactor == VK_BLEND_FACTOR_SRC_COLOR);
 }
 
 static void test_fill(void) {
@@ -568,6 +601,7 @@ int main(void) {
     test_parts_key();
     test_vi_key();
     test_out_key();
+    test_dual_src();
     test_fill();
     test_stages_and_robustness();
     test_lib_table();

@@ -36,7 +36,7 @@ typedef uint32_t u32;
 typedef int VkPipeline, PipeKey, PfSource, PfPipe, ShXfb, ShaderInfo, PfShader;
 typedef struct {
     unsigned vendorID, deviceID, driverVersion, apiVersion, pipelineCacheUUID[16];
-    struct { unsigned maxPerStageDescriptorStorageImages, maxDescriptorSetStorageImages; } limits;
+    struct { unsigned maxPerStageDescriptorStorageImages, maxDescriptorSetStorageImages, maxFragmentDualSrcAttachments; } limits;
 } VkPhysicalDeviceProperties;
 static struct {
     VkPhysicalDeviceProperties props;
@@ -48,7 +48,7 @@ static int g_shader_float16, g_shader_tessellation, g_shader_clock_scopes, g_vk_
 static int g_vk_preserve_infnan, g_vk_preserve_infnan64;
 static int g_vk_subgroup_stages, g_vk_stage_sets, g_vk_buffer_image_slots, g_shader_quad;
 typedef struct { void* data; size_t size; } PFileMap;
-#define PF_GUEST_VERSION 1
+#define PF_GUEST_VERSION 2
 #define snx_build_commit() "test"
 #define snx_build_info() "host"
 #define snx_executable(x) NULL
@@ -110,6 +110,10 @@ int main(void) {
     pf_key(b, sizeof b, &nb);
     assert(na && na == nb && !memcmp(a, b, na));
     assert(strstr(a + na, " ftz=0 ") && strstr(b + nb, " ftz=2 "));
+    g_vk.props.limits.maxFragmentDualSrcAttachments = 1;
+    pf_key(b, sizeof b, &nb);
+    assert(memcmp(a, b, na));
+    g_vk.props.limits.maxFragmentDualSrcAttachments = 0;
     g_vk_flush_denorm = 1;
     pf_key(b, sizeof b, &nb);
     assert(memcmp(a, b, na));

@@ -231,6 +231,7 @@ PipePartsOutKey pipe_parts_out_key(const PipeKey* k) {
     memset(&out, 0, sizeof out);
     if (!k) return out;
     out.ncolor = k->ncolor;
+    out.dual_src = k->dual_src;
     out.depth = k->depth;
     out.stencil = k->stencil;
     out.logic_op = k->logic_op;
@@ -365,7 +366,7 @@ void pipe_parts_fill_out(const PipeKey* k, PipePartsOutState* s) {
             .dstAlphaBlendFactor = (VkBlendFactor)k->blend[i].da,
             .alphaBlendOp = (VkBlendOp)k->blend[i].aop,
             .colorWriteMask = k->fs ? k->blend[i].mask : 0};
-        if (!g_vk.feat.dualSrcBlend) {
+        if (!g_vk.feat.dualSrcBlend || !k->dual_src || i != 0) {
             VkBlendFactor* f[4] = {&s->cba[i].srcColorBlendFactor, &s->cba[i].dstColorBlendFactor,
                                    &s->cba[i].srcAlphaBlendFactor, &s->cba[i].dstAlphaBlendFactor};
             for (int j = 0; j < 4; j++) {
@@ -385,7 +386,7 @@ void pipe_parts_fill_out(const PipeKey* k, PipePartsOutState* s) {
             s->cba[i] = s->cba[0];
         }
     if (changed)
-        LOG_LIMIT(1, "vulkan: blending that needs dual-source or independent blend, which this GPU lacks, is simplified\n");
+        LOG_LIMIT(1, "vulkan: unsupported dual-source or independent blending is simplified\n");
     s->cb = (VkPipelineColorBlendStateCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .logicOpEnable = k->logic_op != 0,
