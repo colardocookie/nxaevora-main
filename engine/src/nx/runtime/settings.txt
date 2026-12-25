@@ -123,7 +123,7 @@ setting Input mode
     choice 0 Controller when one is connected
     choice 1 The keyboard and the mouse
     choice 2 A connected controller
-    help Which input the game and the menu take. Auto picks Controller when a controller is connected.
+    help Which input the game and the menu take. Auto accepts gamepad, keyboard and mouse on macOS, or picks Controller when connected elsewhere.
 
 table g_display_ini
 setting Fullscreen

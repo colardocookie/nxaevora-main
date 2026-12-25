@@ -902,12 +902,32 @@ static int rfile_read(RFile* rf, u64 rel, u8* dst, u64 size, int quiet) {
              (unsigned long long)rel, (unsigned long long)size);
     return -1;
 }
+const RomfsMarker* g_romfs_markers;
+void (*g_romfs_notice)(unsigned bits);
+/* Resolve the canonical owner under the tree lock, never holding it into the observer. */
+static unsigned romfs_marker(const RomfsMarker* markers, const RFile* rf, u64 off, u64 size) {
+    if (!rf->node || g_hle.fs.rimage || g_hle.fs.rraw || g_hle.fs.rlayered) return 0;
+    for (const RomfsMarker* m = markers; m->name; m++) {
+        if (strcmp(rf->node->name, m->name)) continue;
+        if (!m->path) return m->bit;
+        if (off != rf->off || size != rf->size || size != m->size) return 0;
+        FsNode* owner;
+        pm_lock(&g_hle.fs.tree.lock);
+        int match = !fs_tree_lookup(&g_hle.fs.tree, NULL, m->path, &owner) && owner == rf->node &&
+                    !owner->is_virtual && owner->size == size;
+        pm_unlock(&g_hle.fs.tree.lock);
+        return match ? m->bit : 0;
+    }
+    return 0;
+}
 /* size bytes of the image at off into dst. The caller checked the range against rtotal. 0, or -1 when part of it
    couldn't be read from the host, that part zeroed. quiet: as rfile_read's */
 static int romfs_read(u64 off, void* dst, u64 size, int quiet) {
     u8* out = dst;
     int rc = 0;
     int lo, hi, k;
+    const RomfsMarker* watch = quiet ? NULL : __atomic_load_n(&g_romfs_markers, __ATOMIC_ACQUIRE);
+    unsigned markers = 0;
     if (!size) return 0;
     if (!g_hle.fs.rlayered && (g_hle.fs.rimage || g_hle.fs.rraw))
         return image_read(off, dst, size, 0, quiet);
@@ -937,6 +957,7 @@ static int romfs_read(u64 off, void* dst, u64 size, int quiet) {
             n = rf->off + rf->size - off;
             if (n > size) n = size;
             if (rfile_read(rf, off - rf->off, out, n, quiet)) rc = -1;
+            else if (watch) markers |= romfs_marker(watch, rf, off, n);
         } else { /* padding up to the next file, or past the last */
             n = k + 1 < g_hle.fs.nrfiles ? g_hle.fs.rfiles[k + 1].off - off : size;
             if (n > size) n = size;
@@ -946,6 +967,7 @@ static int romfs_read(u64 off, void* dst, u64 size, int quiet) {
         off += n;
         size -= n;
     }
+    if (!rc && markers) g_romfs_notice(markers);
     return rc;
 }
 /* whether [off, off + size) lies in the image */

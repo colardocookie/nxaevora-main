@@ -17,6 +17,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #define MIB (1ull << 20)
@@ -38,8 +39,16 @@ void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }
 void pm_lock_announce(PMutex* m, const char* name) { (void)m, (void)name; }
 
-/* the host page mem.c works in: 4 KiB, as the Windows host and most x86-64 hosts have */
-u64 plat_vm_page(void) { return 0x1000; }
+/* Commit and decommit use whole host pages, including 16 KiB pages on Apple silicon. */
+u64 plat_vm_page(void) {
+#ifdef _WIN32
+    return 0x1000;
+#else
+    long page = sysconf(_SC_PAGESIZE);
+    CHECK(page > 0);
+    return (u64)page;
+#endif
+}
 /* address space reserved only, a page aligned run; committed on demand and zero again after a decommit */
 static u8* reservation;
 #ifndef _WIN32
