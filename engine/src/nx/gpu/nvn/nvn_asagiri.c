@@ -13,11 +13,16 @@
 
 extern int g_nvn_asagiri_native; /* defined in nvn_cmdlist.c, set from SNX_ARCEUS_ASAGIRI_NATIVE */
 
-enum {
-    NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT = 10000,
-    NVN_ASAGIRI_SHUTDOWN_WAIT_MS = 1,
-    NVN_ASAGIRI_SHUTDOWN_WAIT_NS = 100000,
-};
+/* Overridable so the timeout test does not wait the full bound. */
+#ifndef NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT
+#define NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT 10000
+#endif
+#ifndef NVN_ASAGIRI_SHUTDOWN_WAIT_MS
+#define NVN_ASAGIRI_SHUTDOWN_WAIT_MS 1
+#endif
+#ifndef NVN_ASAGIRI_SHUTDOWN_WAIT_NS
+#define NVN_ASAGIRI_SHUTDOWN_WAIT_NS 100000
+#endif
 
 typedef struct AsagiriInFlight {
     uint64_t sync_token;
@@ -221,12 +226,14 @@ void nvn_asagiri_shutdown(void) {
         wait++;
     }
     const int active = __atomic_load_n(&g_asagiri_active_submissions, __ATOMIC_SEQ_CST);
-    if (active != 0)
-        WARN("asagiri: shutdown timed out with %d active submissions, destroying anyway\n", active);
+    if (active != 0) {
+        WARN("asagiri: shutdown timed out with %d active submissions, instance leaked\n", active);
+        return;
+    }
     asagiri* instance = g_asagiri_instance;
     if (!instance) {
         g_asagiri_active = 0;
-        if (active == 0) __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
         return;
     }
     const asagiri_result result = asagiri_destroy(instance);
@@ -236,7 +243,7 @@ void nvn_asagiri_shutdown(void) {
         LOG("asagiri: instance destroyed\n");
     g_asagiri_instance = NULL;
     g_asagiri_active = 0;
-    if (active == 0) __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
 }
 
 int nvn_asagiri_active(void) { return g_asagiri_active; }

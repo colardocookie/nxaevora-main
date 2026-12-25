@@ -12,7 +12,7 @@
    when the Vulkan device or graphics queue is missing and the renderer cannot start. */
 int nvn_asagiri_start(void);
 /* Closes submission admission, waits for active submissions, destroys the instance when there is one, then clears it
-   and the active flag. */
+   and the active flag. On wait timeout it logs a warning, leaks the instance and keeps admission closed. */
 void nvn_asagiri_shutdown(void);
 /* 1 when the Asagiri instance was created successfully, else 0. */
 int nvn_asagiri_active(void);

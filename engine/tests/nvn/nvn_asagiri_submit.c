@@ -11,6 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Shorter shutdown wait bound so the timeout test does not sleep. */
+#define NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT 1
+#define NVN_ASAGIRI_SHUTDOWN_WAIT_MS 0
+#define NVN_ASAGIRI_SHUTDOWN_WAIT_NS 0
 #include "nx/gpu/nvn/nvn_asagiri.c"
 
 enum { MOCK_MAX_LISTS = 8, MOCK_MAX_CBS = 8, MOCK_SERIALIZED_BASE_BYTES = 24 };
@@ -365,6 +369,22 @@ static void test_budget_exhausted_and_fallback(void) {
     CHECK(g_asagiri_active_submissions == 0);
 }
 
+static void test_shutdown_timeout_leaks(void) {
+    __atomic_store_n(&g_asagiri_active_submissions, 1, __ATOMIC_SEQ_CST);
+    const int destroy_before = mock_destroy_calls;
+    mock_warn_calls = 0;
+    mock_last_warn[0] = '\0';
+    nvn_asagiri_shutdown();
+    CHECK(mock_destroy_calls == destroy_before);
+    CHECK(g_asagiri_instance != NULL);
+    CHECK(nvn_asagiri_active() == 1);
+    CHECK(g_asagiri_shutting_down == 1);
+    CHECK(mock_warn_calls == 1);
+    CHECK(strstr(mock_last_warn, "instance leaked") != NULL);
+    __atomic_store_n(&g_asagiri_active_submissions, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
+}
+
 int main(void) {
     set_vulkan_handles();
     test_inactive();
@@ -372,6 +392,7 @@ int main(void) {
     test_submit_ok();
     test_unsupported_and_fallback();
     test_budget_exhausted_and_fallback();
+    test_shutdown_timeout_leaks();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;
