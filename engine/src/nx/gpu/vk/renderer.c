@@ -863,6 +863,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
             if (g_perf_times) vk_depth_fb_line(PRESENT_REPORT_FRAMES);
             if (g_perf_times && g_perf_defer_clear) vk_defer_clear_line(PRESENT_REPORT_FRAMES);
             vk_release_mask_line(PRESENT_REPORT_FRAMES);
+            vk_xfb_store_line(); /* XS-1, with the stores on */
             char cs_why[256];
             u64 cs_skipped = vk_cs_skipped(cs_why, sizeof cs_why);
             LOG("vulkan: %llu draws, %llu skipped; %llu dispatches in %llu batches (%llu ms waiting), %llu skipped%s; "
