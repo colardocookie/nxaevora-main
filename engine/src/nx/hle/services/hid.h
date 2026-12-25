@@ -43,13 +43,11 @@ typedef struct {
     float angle[3];
     int was_valid;
 } HidMotionState;
-#ifdef __APPLE__
 /* Under input_lock. Physical presses waiting for one sample, separate from held and scripted state. */
 typedef struct {
     u64 keys, pad[HID_PADS];
 } HidTaps;
 extern HidTaps g_hid_taps;
-#endif
 
 /* a vibration value as the game sent it (nn::hid::VibrationValue, laid out as hid.swipc's) */
 typedef struct {

@@ -306,10 +306,24 @@ static void test_merge_player1(void) {
 }
 
 int main(void) {
-    check(input_mac_taps_enabled(NULL), "macOS short taps default on");
-    check(input_mac_taps_enabled("1"), "macOS short taps enabled");
-    check(!input_mac_taps_enabled("0"), "macOS short taps disabled");
-    check(!input_mac_taps_enabled("") && !input_mac_taps_enabled("01"), "macOS short taps invalid override");
+    check(input_mac_taps_enabled_for(NULL, 1), "macOS default short taps on when unset");
+    check(input_mac_taps_enabled_for("1", 1), "macOS default short taps enabled");
+    check(!input_mac_taps_enabled_for("0", 1), "macOS default short taps disabled");
+    check(!input_mac_taps_enabled_for("", 1) && !input_mac_taps_enabled_for("01", 1),
+          "macOS default short taps invalid override");
+    check(!input_mac_taps_enabled_for(NULL, 0), "non-Apple default short taps off when unset");
+    check(input_mac_taps_enabled_for("1", 0), "non-Apple default short taps opt-in enabled");
+    check(!input_mac_taps_enabled_for("0", 0), "non-Apple default short taps disabled");
+    check(!input_mac_taps_enabled_for("", 0) && !input_mac_taps_enabled_for("01", 0),
+          "non-Apple default short taps invalid override");
+#ifdef __APPLE__
+    check(input_mac_taps_enabled(NULL), "short taps default on on Apple");
+#else
+    check(!input_mac_taps_enabled(NULL), "short taps default off outside Apple");
+#endif
+    check(input_mac_taps_enabled("1"), "short taps explicit enable");
+    check(!input_mac_taps_enabled("0"), "short taps explicit disable");
+    check(!input_mac_taps_enabled("") && !input_mac_taps_enabled("01"), "short taps invalid override");
     test_resolve();
     test_accept_and_menu();
     test_mouse_capture();

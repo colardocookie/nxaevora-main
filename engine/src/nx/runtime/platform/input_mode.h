@@ -11,9 +11,19 @@
 extern "C" {
 #endif
 
-/* The macOS event pump carries a short digital press across polls unless explicitly disabled. */
+/* Carry a short digital press across polls until one HID sample reads it.
+   Defaults on for macOS and off on other platforms; "1" enables and "0" or invalid disables everywhere. */
+static inline int input_mac_taps_enabled_for(const char* value, int default_on) {
+    if (!value) return default_on ? 1 : 0;
+    return value[0] == '1' && !value[1];
+}
+
 static inline int input_mac_taps_enabled(const char* value) {
-    return !value || (value[0] == '1' && !value[1]);
+#ifdef __APPLE__
+    return input_mac_taps_enabled_for(value, 1);
+#else
+    return input_mac_taps_enabled_for(value, 0);
+#endif
 }
 
 /* the input_mode setting (0..2): Auto resolves to one of the resolved modes. On Apple, Auto resolves to BOTH */
