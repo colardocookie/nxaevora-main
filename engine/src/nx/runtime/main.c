@@ -652,6 +652,7 @@ static void frontend_loop(void) {
     readwatch_exit();
     LOG("Exit.\n");
     snx_tracy_shutdown();
+    if (g_renderer && g_renderer->shutdown) g_renderer->shutdown();
     snx_progress_done(SNX_PROGRESS_STAGE_RUN);
     plat_exit_now(SNX_EXIT_OK);
 }

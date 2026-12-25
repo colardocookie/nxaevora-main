@@ -194,6 +194,9 @@ u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem);
    Either semaphore may be VK_NULL_HANDLE */
 void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore signal);
 void vk_submit_for_readback(void);
+/* Submits count command buffers to the graphics queue with fence, under vk_lock and ordered after the recorder. Any
+   thread. Returns vkQueueSubmit2's result. */
+VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence);
 /* the next submission waits for a timeline semaphore of someone else's (FFmpeg's picture's) at one value and signals
    it at another: whichever submit comes next takes them, so commands recorded from now on never run before the wait */
 void vk_submit_after(VkSemaphore sem, u64 wait, u64 signal);

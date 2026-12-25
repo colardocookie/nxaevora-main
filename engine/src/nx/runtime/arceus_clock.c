@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
 #include "nx/runtime/arceus_clock.h"
+#include "nx/hle/filesystem/fs.h"
 #include "nx/runtime/loader.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/arceus_step.h"
@@ -721,6 +722,8 @@ static void camera_rate_init(void) {
 /* This collector updates held/pressed/released masks every render. Only its
    autorepeat countdown is authored in 30-Hz ticks. Do not throttle the collector
    itself: that would lose short presses and slow analog movement/camera input. */
+static u64 release_base, release_collector;
+static int title_active(void);
 static GuestFn pad_repeat_original;
 static u64 pad_repeat_calls;
 static void pad_repeat_update(CPU* c, u64 entry) {
@@ -730,6 +733,8 @@ static void pad_repeat_update(CPU* c, u64 entry) {
     pm_unlock(&step_lock);
     pad_repeat_original(c, entry);
     if (c->pc != return_pc || !readable(object, 0x104)) return;
+    if (release_base && return_pc == release_base + 0xc8ee88 && title_active())
+        __atomic_store_n(&release_collector, object, __ATOMIC_RELEASE);
     u32 counter = gr32(object + 0x18);
     u64 repeat = gr64(object + 0xb8);
     if (!ticks) {
@@ -5619,6 +5624,522 @@ static void text_probe_init(u64 base) {
     LOG("arceus-text-probe: read-only, the text reveal FBFBD0 and its glyph step 2B315E8, a line every 5 s and one "
         "when a text ends%s\n", clocks_installed ? "" : ", frames not counted without the clock wrappers");
 }
+/* SNX_ARCEUS_TITLE_ENTRY=1. Observe the original guest body inside the existing
+   demo tick or demo probe. Resource reads are timing markers, never proof of identity. */
+enum { TITLE_LAYOUT = 1, TITLE_SEQUENCE = 2, TITLE_MENU = 4, TITLE_READY = 3 };
+static const RomfsMarker title_files[] = {
+    {"titlemenu_00_lyt.bin", "romfs:/bin/appli/titlemenu/bin/titlemenu_00_lyt.bin", 1340, TITLE_LAYOUT},
+    {"sd9010_title.bseq", "romfs:/bin/demo/sequence/sd9010_title.bseq", 16756, TITLE_SEQUENCE},
+    {"slidemenu.dat", NULL, 0, TITLE_MENU},
+    {0}
+};
+typedef struct {
+    u64 context;
+    u32 state, sub;
+    int32_t clock;
+    int object_ok, clock_ok, wait;
+} TitleSample;
+enum { TITLE_CALLS = 512, TITLE_ROWS = 64 };
+typedef struct {
+    unsigned calls, rows, files, busy;
+    u64 candidate, owner, last_object;
+    TitleSample last;
+    int decided, held;
+} TitleTrace;
+static TitleTrace title;
+static PMutex title_lock = PMUTEX_INIT;
+static GuestFn title_original;
+
+static int title_active(void) {
+    return __atomic_load_n(&g_romfs_markers, __ATOMIC_ACQUIRE) == title_files;
+}
+/* The correction is independent of the optional entry trace. If tracing
+   finishes first, keep only the menu cancellation until crossing retires. */
+enum { CROSS_OFF, CROSS_OPEN, CROSS_BUSY, CROSS_DONE };
+static int cross_gate;
+static const RomfsMarker cross_menu[] = {{"slidemenu.dat", NULL, 0, TITLE_MENU}, {0}};
+static int crossing_active(void) {
+    const int state = __atomic_load_n(&cross_gate, __ATOMIC_ACQUIRE);
+    return state == CROSS_OPEN || state == CROSS_BUSY;
+}
+static void crossing_unwatch(void) {
+    const RomfsMarker* expected = cross_menu;
+    __atomic_compare_exchange_n(&g_romfs_markers, &expected, NULL, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static void crossing_retire(const char* reason) {
+    if (crossing_active() && __atomic_exchange_n(&cross_gate, CROSS_DONE, __ATOMIC_ACQ_REL) != CROSS_DONE) {
+        crossing_unwatch();
+        LOG("arceus-title-crossing: retire reason=%s\n", reason);
+    }
+}
+static void release_summary(void);
+static void title_stop(const char* reason) {
+    release_summary();
+    __atomic_store_n(&g_romfs_markers, crossing_active() ? cross_menu : NULL, __ATOMIC_RELEASE);
+    if (!crossing_active()) crossing_unwatch();
+    LOG("arceus-title-entry: stop=%s calls=%u rows=%u files=%u\n", reason, title.calls, title.rows, title.files);
+}
+/* Two indirect callbacks at 1414EBC. Only wrap the existing dispatch entries.
+   No instruction substitution, JIT invalidation or calls into guest helpers. */
+enum { RELEASE_CALLS = 512, RELEASE_ROWS = 48, RELEASE_FRAMES = 32 };
+static const struct { u32 vptr, callback, length; u64 hash; const char* name; } release_kind[] = {
+    {0x411da88, 0x147c77c, 0x174, 0x720b31386a169978ull, "confirm"},
+    {0x411dc28, 0x147d83c, 0x180, 0x7b1090484f0bc45aull, "SystemTitle"},
+    {0x411d9b8, 0, 0, 0x9d9f98afefa5e451ull, "SystemWaitSignal"}
+};
+typedef struct {
+    u64 addr, context, hash, callback, self, key;
+    int kind, valid, start, end, bc, c0;
+    u32 ac, b8, c6, c8;
+} ReleaseUnit;
+typedef struct {
+    u64 p, mirror, collector;
+    int ready, pressed33, held;
+} ReleasePad;
+typedef struct {
+    int valid, clock, slots, occupied, f819, f81a, f81c;
+} ReleaseContext;
+typedef struct {
+    unsigned calls[2], known[2], hit[2], rows, frames, other, named, budgets;
+    int busy, last_held;
+    u64 last_context;
+} ReleaseCounts;
+static ReleaseCounts release_counts;
+static void release_summary(void) {
+    ReleaseCounts* s = &release_counts;
+    LOG("arceus-title-release: end confirm=%u SystemTitle=%u other=%u in_flight=%d named_holds=%u "
+        "rows=%u frames=%u budgets=%u bound_pad_known=%u/%u hits=%u/%u\n", s->calls[0], s->calls[1], s->other, s->busy, s->named,
+        s->rows, s->frames, s->budgets, s->known[0], s->known[1], s->hit[0], s->hit[1]);
+}
+static GuestFn release_original[2];
+
+static int release_field(u64 p, u64 off, u64 size) {
+    return p && p <= UINT64_MAX - off && readable(p + off, size);
+}
+static u64 release_ptr(u64 p, u64 off) {
+    return release_field(p, off, 8) ? gr64(p + off) : 0;
+}
+static ReleasePad release_pad(void) {
+    /* C8EE80 passes K=P+70 to the collector. K+A8 and K+A0 alias these
+       consumer fields. Never infer pressed from the unrelated K+118. */
+    ReleasePad s = {.ready = -1, .pressed33 = -1, .held = -1};
+    s.collector = __atomic_load_n(&release_collector, __ATOMIC_ACQUIRE);
+    u64 guard = release_ptr(release_base, 0x42796b8);
+    if (!release_field(guard, 0, 1)) return s;
+    s.ready = __atomic_load_n((const u8*)GP(guard), __ATOMIC_ACQUIRE) & 1;
+    if (!s.ready) return s; /* first lazy initialization may run inside the callback */
+    s.p = release_ptr(release_ptr(release_base, 0x42796c0), 0);
+    s.mirror = release_ptr(release_ptr(release_base, 0x42796c8), 0);
+    if (release_field(s.p, 0x110, 16)) {
+        s.pressed33 = (int)((gr64(s.p + 0x118) >> 33) & 1);
+        s.held = (int)(gr32(s.p + 0x110) & 0x2006);
+    }
+    return s;
+}
+static ReleaseContext release_context(u64 c) {
+    ReleaseContext r = {.slots = -1, .occupied = -1};
+    if (!release_field(c, 0x7ec, 0x31)) return r;
+    r.valid = 1;
+    r.clock = (int32_t)gr32(c + 0x7ec);
+    r.slots = r.occupied = 0;
+    for (unsigned i = 0; i < 5; i++) {
+        const u64 key = gr64(c + 0x7f0 + 8 * i);
+        if (key == 0x00c24e161c977257ull) r.slots |= 1 << i;
+        if (key != 0xcbf29ce484222645ull) r.occupied |= 1 << i;
+    }
+    r.f819 = *GP(c + 0x819);
+    r.f81a = *GP(c + 0x81a);
+    r.f81c = *GP(c + 0x81c);
+    return r;
+}
+static ReleaseUnit release_unit(u64 u) {
+    ReleaseUnit r = {.addr = u, .kind = -1};
+    if (!release_field(u, 0, 8)) return r;
+    u64 v = gr64(u);
+    for (int i = 0; i < 3; i++) if (v == release_base + release_kind[i].vptr) r.kind = i;
+    if (r.kind < 0 || !release_field(u, 0x70, 0x59)) return r;
+    r.hash = gr64(u + 0x70);
+    r.start = (int32_t)gr32(u + 0x78);
+    r.end = (int32_t)gr32(u + 0x7c);
+    r.ac = gr32(u + 0xac);
+    r.b8 = gr32(u + 0xb8);
+    r.bc = (int32_t)gr32(u + 0xbc);
+    r.c0 = (int32_t)gr32(u + 0xc0);
+    r.c6 = *GP(u + 0xc6);
+    r.c8 = *GP(u + 0xc8);
+    u64 link = gr64(u + 0x98);
+    if (!release_field(link, 0xc, 0x14) || (link & 7) ||
+        !__atomic_load_n((const u32*)GP(link + 0xc), __ATOMIC_ACQUIRE)) return r;
+    u64 owner = gr64(link + 0x18);
+    if (owner > 0x50 && release_field(owner - 0x50, 0x7ec, 0x31)) r.context = owner - 0x50;
+    if (r.kind == 2) {
+        if (!release_field(u, 0x480, 8)) return r;
+        r.key = gr64(u + 0x480);
+    } else {
+        if (!release_field(u, 0x2d0, 0x28)) return r;
+        r.callback = gr64(u + 0x2d0);
+        r.self = gr64(u + 0x2f0);
+    }
+    r.valid = 1;
+    return r;
+}
+static int release_match(ReleaseUnit u, u64 c) {
+    if (!c || !u.valid || u.context != c || u.hash != release_kind[u.kind].hash || u.start != 66) return 0;
+    if (u.kind == 2) return u.end == 66 && u.key == 0x00c24e161c977257ull;
+    return u.end == 67 && u.self == u.addr && u.callback == release_base + release_kind[u.kind].callback;
+}
+typedef struct {
+    ReleaseUnit units[3];
+    unsigned seen, exact, duplicates, count;
+    int complete;
+} ReleaseScan;
+/* A capped snapshot, never retain unit pointers for later dereference. Unknown
+   and truncated traversals cannot establish a unique same-context triple. */
+static ReleaseScan release_scan(u64 c) {
+    ReleaseScan r = {0};
+    if (!release_field(c, 0x1c0, 8)) return r;
+    u64 n = gr64(c + 0x1c0);
+    for (unsigned j = 0; n && j < 32; j++) {
+        if (!release_field(n, 0, 0x20)) return r;
+        u64 t = gr64(n + 0x18);
+        if (!release_field(t, 0x230, 16)) return r;
+        u64 vector = gr64(t + 0x230), count = gr64(t + 0x238);
+        if (count > 256 - r.count || (count && !release_field(vector, 0, count * 8))) return r;
+        for (unsigned k = 0; k < count; k++) {
+            u64 p = gr64(vector + 8*k);
+            if (!release_field(p, 0, 8)) return r;
+            ReleaseUnit u = release_unit(p);
+            r.count++;
+            if (u.kind < 0) continue;
+            unsigned bit = 1u << u.kind;
+            if (r.seen & bit) r.duplicates |= bit;
+            else r.units[u.kind] = u;
+            r.seen |= bit;
+            if (release_match(u, c)) r.exact |= bit;
+        }
+        n = gr64(n);
+    }
+    r.complete = !n;
+    return r;
+}
+#define REL64(x) ((unsigned long long)(x))
+static void release_log_unit(const char* ordinal, unsigned call, const char* source, ReleaseUnit u) {
+    LOG("arceus-title-unit: %s=%u source=%s kind=%s U=%llx C=%llx valid=%d hash=%llx window=%d/%d "
+        "callback=%llx self=%llx key=%llx ac=%x b8=%x bc=%d c0=%d c6=%u c8=%u\n",
+        ordinal, call, source, u.kind < 0 ? "unknown" : release_kind[u.kind].name, REL64(u.addr), REL64(u.context), u.valid,
+        REL64(u.hash), u.start, u.end, REL64(u.callback), REL64(u.self), REL64(u.key), u.ac, u.b8, u.bc, u.c0, u.c6, u.c8);
+}
+static void release_log_pad(const char* ordinal, unsigned call, const char* source, ReleasePad p, ReleasePad q) {
+    LOG("arceus-title-pad: %s=%u source=%s ready=%d/%d P=%llx/%llx expected_K=%llx/%llx mirror=%llx/%llx "
+        "last_K=%llx/%llx K_match=%d/%d pressed33=%d/%d held2006=%d/%d\n", ordinal, call, source, p.ready, q.ready, REL64(p.p), REL64(q.p),
+        REL64(p.pressed33 < 0 ? 0 : p.p + 0x70), REL64(q.pressed33 < 0 ? 0 : q.p + 0x70),
+        REL64(p.mirror), REL64(q.mirror), REL64(p.collector), REL64(q.collector),
+        p.pressed33 < 0 || !p.collector ? -1 : p.collector == p.p + 0x70,
+        q.pressed33 < 0 || !q.collector ? -1 : q.collector == q.p + 0x70, p.pressed33, q.pressed33, p.held, q.held);
+}
+static void release_log_context(const char* ordinal, unsigned call, const char* source, u64 c, ReleaseContext a, ReleaseContext b) {
+    LOG("arceus-title-context: %s=%u source=%s C=%llx valid=%d/%d clock=%d/%d title_wait_slots=%d/%d "
+        "occupied=%d/%d f819=%d/%d f81a=%d/%d f81c=%d/%d\n", ordinal, call, source, REL64(c), a.valid, b.valid, a.clock, b.clock,
+        a.slots, b.slots, a.occupied, b.occupied, a.f819, b.f819, a.f81a, b.f81a, a.f81c, b.f81c);
+}
+static void release_call(CPU* c, u64 entry, unsigned k) {
+    GuestFn body = release_original[k];
+    if (!title_active()) {
+        body(c, entry);
+        return;
+    }
+    const u64 arg = c->x[0], lr = c->x[30];
+    pm_lock(&title_lock);
+    ReleaseCounts* s = &release_counts;
+    int watch = title_active() && title.files == TITLE_READY;
+    if (watch && (s->busy || s->calls[0] + s->calls[1] + s->other >= RELEASE_CALLS)) {
+        title_stop(s->busy ? "release-overlap" : "release-limit");
+        watch = 0;
+    }
+    if (watch && (entry != release_base + release_kind[k].callback || lr != release_base + 0x1414ec0)) {
+        s->other++;
+        watch = 0;
+    }
+    if (!watch) {
+        pm_unlock(&title_lock);
+        body(c, entry);
+        return;
+    }
+    const unsigned ambient = title.calls, seq = ++s->calls[k];
+    s->busy = 1;
+    pm_unlock(&title_lock);
+    const u64 u = release_ptr(arg, 0);
+    const ReleaseUnit unit = release_unit(u);
+    const ReleaseContext a = release_context(unit.context);
+    const int bound = a.valid && unit.kind == (int)k && unit.valid && arg == u + 0x2f0 &&
+                      release_match(unit, unit.context);
+    const ReleasePad p = release_pad();
+    const u64 ns = plat_ns();
+    body(c, entry);
+    const int returned = c->pc == lr;
+    const ReleaseUnit post = returned ? release_unit(release_ptr(arg, 0)) : (ReleaseUnit){.kind = -1};
+    const int same = returned && unit.valid && post.valid && post.addr == u && post.context == unit.context &&
+                     post.kind == unit.kind && post.hash == unit.hash;
+    const ReleaseContext b = release_context(same ? post.context : 0);
+    const ReleasePad q = returned ? release_pad() : (ReleasePad){.ready = -1, .pressed33 = -1, .held = -1};
+    pm_lock(&title_lock);
+    s->busy = 0;
+    if (title_active() && bound && p.pressed33 >= 0) {
+        s->known[k]++;
+        if (k ? p.held == 0x2006 : p.pressed33) s->hit[k]++;
+    }
+    if (title_active() && (seq <= 2 || !(seq % 60) || !same || !bound || p.pressed33 == 1 ||
+        p.held == 0x2006 || p.pressed33 != q.pressed33 || p.held != q.held || p.ready != q.ready ||
+        p.p != q.p || a.slots != b.slots ||
+        !a.valid || !b.valid || a.f819 != b.f819 || a.f81a != b.f81a || a.f81c != b.f81c)) {
+        const char* name = release_kind[k].name;
+        LOG("arceus-title-release: ambient_demo=%u source=%s seq=%u ns=%llu arg=%llx bound=%d returned=%d same=%d\n",
+            ambient, name, seq, REL64(ns), REL64(arg), bound, returned, same);
+        release_log_unit("ambient_demo", ambient, "callback-pre", unit);
+        release_log_unit("ambient_demo", ambient, "callback-post", post);
+        release_log_pad("ambient_demo", ambient, name, p, q);
+        release_log_context("ambient_demo", ambient, name, unit.context, a, b);
+        if (++s->rows == RELEASE_ROWS) title_stop("release-rows");
+    }
+    pm_unlock(&title_lock);
+}
+static void release_confirm(CPU* c, u64 entry) { release_call(c, entry, 0); }
+static void release_system(CPU* c, u64 entry) { release_call(c, entry, 1); }
+static const GuestFn release_wrappers[] = {release_confirm, release_system};
+static u64 circle_main_base(void);
+static int release_install(void) {
+    if (!g_mod || !g_mod->mods) return 0;
+    const u64 base = circle_main_base();
+    if (!base || base > UINT64_MAX - 0x42796d0 || !g_disp || !g_mod->fn_lo || !g_mod->fn_len ||
+        !g_mod->fn || !g_mod->stale || base + 0x1414ebc < g_code_lo || base + 0x147d9bc > g_code_hi) return 0;
+    static const u32 words[][2] = {
+        {0x1414ebc,0xd63f0100}, {0x147c77c,0xd10183ff}, {0x147c790,0xf9400013}, {0x147c7b8,0x39447108},
+        {0x147c7bc,0x370800a8}, {0x147c7cc,0xd65f03c0}, {0x147c850,0x94002536}, {0x147c8ec,0x17ffffad},
+        {0x147d83c,0xd10183ff}, {0x147d850,0xf9400013}, {0x147d878,0xb9411108}, {0x147d898,0xd65f03c0},
+        {0x147d91c,0x94002103}, {0x147d9b8,0x17ffffc7}
+    };
+    for (unsigned i = 0; i < sizeof words / sizeof *words; i++)
+        if (!readable(base + words[i][0], 4) || gr32(base + words[i][0]) != words[i][1]) return 0;
+    unsigned caller = 0;
+    for (u32 i = 0; i < g_mod->nfns; i++)
+        if (g_mod->fn_lo[i] == base + 0x1414928)
+            caller += g_mod->fn_len[i] == 0x644 && !g_mod->stale[i] ? 1 : 2;
+    if (caller != 1) return 0;
+    GuestFn* slots[2];
+    for (unsigned k = 0; k < 2; k++) {
+        const u64 pc = base + release_kind[k].callback;
+        slots[k] = &g_disp[(pc - g_code_lo) / 4];
+        unsigned found = 0;
+        for (u32 i = 0; i < g_mod->nfns; i++) {
+            if (g_mod->fn_lo[i] != pc) continue;
+            if (g_mod->fn_len[i] != release_kind[k].length || !g_mod->fn[i] || g_mod->stale[i] ||
+                g_mod->fn[i] != *slots[k]) return 0;
+            found++;
+        }
+        if (found != 1) return 0;
+    }
+    release_base = base;
+    for (unsigned k = 0; k < 2; k++) {
+        release_original[k] = *slots[k];
+        __atomic_store_n(slots[k], release_wrappers[k], __ATOMIC_RELEASE);
+    }
+    return 1;
+}
+typedef struct {
+    ReleasePad pad;
+    ReleaseContext context;
+    ReleaseScan scan;
+    u64 ns;
+    int active, scanned;
+} ReleaseFrame;
+static ReleaseFrame release_before(unsigned files, TitleSample a) {
+    ReleaseFrame f = {0};
+    if (!release_base || files != TITLE_READY || !a.clock_ok || a.state != 3) return f;
+    f.active = 1;
+    f.context = release_context(a.context);
+    f.pad = release_pad();
+    f.ns = plat_ns();
+    if ((a.clock >= 60 && a.clock <= 67 && a.wait <= 0) ||
+        (a.wait > 0 && (release_counts.named < 2 || f.pad.pressed33 == 1 ||
+         !(release_counts.named % 60) || a.context != release_counts.last_context))) {
+        f.scan = release_scan(a.context);
+        f.scanned = 1;
+    }
+    return f;
+}
+static void release_after(unsigned call, TitleSample a, TitleSample b, const ReleaseFrame* f) {
+    if (!f->active) return;
+    ReleaseCounts* s = &release_counts;
+    int stable = b.object_ok && b.clock_ok && b.state == 3 && a.context == b.context;
+    int held = stable && a.clock == b.clock && a.wait > 0 && b.wait > 0 && (a.wait & b.wait);
+    int added = stable && a.wait >= 0 && b.wait > 0 && (b.wait & ~a.wait);
+    if (held) s->named++;
+    int edge = f->pad.pressed33 == 1 || (f->pad.held == 0x2006 && s->last_held != 0x2006);
+    s->last_held = f->pad.held;
+    if (!f->scanned && !added && !(held && (edge || s->named <= 2 || !(s->named % 60) ||
+        s->last_context != a.context || call == TITLE_CALLS)) && !(a.wait > 0 && !held)) return;
+    s->last_context = a.context;
+    const ReleaseScan* r = &f->scan;
+    unsigned live = 0;
+    for (unsigned k = 0; k < 2; k++) {
+        u64 pc = release_base + release_kind[k].callback;
+        if (__atomic_load_n(&g_disp[(pc - g_code_lo) / 4], __ATOMIC_ACQUIRE) == release_wrappers[k]) live |= 1u << k;
+    }
+    const ReleasePad post_pad = release_pad();
+    const ReleaseContext post = release_context(stable ? b.context : 0);
+    LOG("arceus-title-frame: call=%u source=1458300 ns=%llu state=%u/%u C=%llx/%llx named_hold=%d added=%d "
+        "raw_plus2=%d dispatch=%u confirm=%u SystemTitle=%u other=%u "
+        "bound_pad_known=%u/%u hits=%u/%u scan=%d complete=%d count=%u seen=%u "
+        "exact=%u duplicates=%u triple=%d\n", call, REL64(f->ns), a.state, b.state, REL64(a.context), REL64(b.context),
+        held, added, stable && (int64_t)b.clock == (a.clock < 0 ? 0 : (int64_t)a.clock) + 2, live,
+        s->calls[0], s->calls[1], s->other, s->known[0], s->known[1], s->hit[0], s->hit[1],
+        f->scanned, r->complete, r->count, r->seen, r->exact,
+        r->duplicates, r->complete && r->exact == 7 && !r->duplicates);
+    for (unsigned i = 0; i < 3; i++)
+        if (r->seen & (1u << i)) release_log_unit("call", call, "1458300-pre", r->units[i]);
+    release_log_pad("call", call, "1458300", f->pad, post_pad);
+    release_log_context("call", call, "1458300", a.context, f->context, post);
+    if (++s->frames == RELEASE_FRAMES) title_stop("release-frames");
+}
+/* The store belongs to this invocation. The later context sample may already
+   include another step, even when the context address is unchanged. */
+static void release_budget(unsigned origin, u64 c, int before, int raw, unsigned n, u32 written) {
+    pm_lock(&title_lock);
+    if (title_active() && release_base && title.files == TITLE_READY && release_counts.budgets < 32) {
+        ReleaseContext b = release_context(c);
+        if ((before >= 60 && before <= 67) || b.slots > 0) {
+            LOG("arceus-title-budget: call=%u C=%llx before=%d raw=%d n=%u written=%u "
+                "sample_valid=%d sampled=%d sampled_title_wait_slots=%d\n",
+                origin, REL64(c), before, raw, n, written, b.valid, b.clock, b.slots);
+            release_counts.budgets++;
+        }
+    }
+    pm_unlock(&title_lock);
+}
+#undef REL64
+
+static void title_notice(unsigned bits) {
+    if (bits & TITLE_MENU) crossing_retire("menu");
+    pm_lock(&title_lock);
+    if (title_active()) {
+        if (bits & TITLE_MENU) title_stop("menu");
+        else if (bits & ~title.files) {
+            title.files |= bits;
+            LOG("arceus-title-entry: files=%u calls=%u\n", title.files, title.calls);
+        }
+    }
+    pm_unlock(&title_lock);
+}
+static TitleSample title_sample(u64 object) {
+    TitleSample s = {.wait = -1};
+    if (!object || object > UINT64_MAX - 0x3c0 || !readable(object + 0x3b0, 16)) return s;
+    s.object_ok = 1;
+    s.context = gr64(object + 0x3b0);
+    s.state = gr32(object + 0x3b8);
+    s.sub = gr32(object + 0x3bc);
+    if (!s.context || s.context > UINT64_MAX - 0x818 || !readable(s.context + 0x7ec, 4)) return s;
+    s.clock_ok = 1;
+    s.clock = (int32_t)gr32(s.context + 0x7ec);
+    if (readable(s.context + 0x7f0, 40)) {
+        s.wait = 0;
+        for (unsigned i = 0; i < 5; i++)
+            if (gr64(s.context + 0x7f0 + 8 * i) == 0x00c24e161c977257ull) s.wait |= 1 << i;
+    }
+    return s;
+}
+/* Explain the old selector's first decision. Continue observing after a rejection
+   so that a context first created inside the step can be followed to playback. */
+static const char* title_decision(unsigned files, u64 object, TitleSample a, TitleSample b) {
+    if (title.decided) return "observing";
+    if (a.state >= 3) return "already-playing-or-later";
+    if (b.state >= 4 && a.object_ok) return "past-entry";
+    if (files == TITLE_READY) {
+        if (!a.object_ok || !b.object_ok) return "object-unreadable";
+        if (a.context != b.context) return "context-transition";
+        if (!a.context) return "no-context";
+        if (!a.clock_ok || !b.clock_ok) return "clock-unreadable";
+    }
+    if (title.candidate && (object != title.candidate || a.context != title.owner)) return "different-owner";
+    if (a.object_ok && b.state == 3) {
+        if (files != TITLE_READY) return "late-assets";
+        if (a.clock != -1 && a.clock != 0) return "initial-clock";
+        if (b.clock != -1 && b.clock != 0) return "entry-clock";
+        return "would-bind";
+    }
+    if (files == TITLE_READY) {
+        title.candidate = object;
+        title.owner = a.context;
+    }
+    return NULL;
+}
+static int title_changed(TitleSample a, TitleSample b) {
+    return a.object_ok != b.object_ok || a.context != b.context || a.clock_ok != b.clock_ok ||
+           a.state != b.state || a.sub != b.sub || a.wait != b.wait;
+}
+/* Pass the originating demo ordinal on this invocation's stack. The probe-only
+   path still uses the ordinary GuestFn interface. Zero means no observation. */
+static unsigned title_entry_observe(CPU* c, u64 entry) {
+    if (!title_active()) {
+        title_original(c, entry);
+        return 0;
+    }
+    const u64 object = c->x[0], lr = c->x[30];
+    pm_lock(&title_lock);
+    if (!title_active() || title.busy) {
+        if (title_active()) title_stop("overlap");
+        pm_unlock(&title_lock);
+        title_original(c, entry);
+        return 0;
+    }
+    title.busy = 1;
+    const unsigned files = title.files, call = ++title.calls;
+    pm_unlock(&title_lock);
+    const TitleSample a = title_sample(object);
+    const ReleaseFrame frame = release_before(files, a);
+    title_original(c, entry);
+    const TitleSample b = title_sample(object);
+    pm_lock(&title_lock);
+    title.busy = 0;
+    if (title_active()) {
+        const char* reason = title_decision(files, object, a, b);
+        const int first = !title.decided && reason;
+        if (first) title.decided = 1;
+        const int held = a.state == 3 && a.clock_ok && b.clock_ok && a.context == b.context && a.clock == b.clock;
+        if (call <= 6 || first || files != title.files || object != title.last_object ||
+            title_changed(title.last, a) || title_changed(a, b) || held != title.held ||
+            (!held && a.clock_ok && a.clock >= 60 && a.clock <= 70)) {
+            title.rows++;
+            LOG("arceus-title-entry: call=%u files=%u/%u object=%llx lr=%llx obj_ok=%d/%d "
+                "state=%u/%u sub=%u/%u context=%llx/%llx clock_ok=%d/%d clock=%d/%d "
+                "title_wait_slots=%d/%d held=%d gate=%s\n",
+                call, files, title.files, (unsigned long long)object, (unsigned long long)lr, a.object_ok, b.object_ok,
+                a.state, b.state, a.sub, b.sub, (unsigned long long)a.context, (unsigned long long)b.context,
+                a.clock_ok, b.clock_ok, a.clock, b.clock, a.wait, b.wait, held, reason ? reason : "pending");
+        }
+        title.last = b;
+        title.last_object = object;
+        title.held = held;
+        release_after(call, a, b, &frame);
+        if (title_active() && (title.rows == TITLE_ROWS || call == TITLE_CALLS)) title_stop("limit");
+    }
+    pm_unlock(&title_lock);
+    return call;
+}
+static void title_entry_step(CPU* c, u64 entry) {
+    (void)title_entry_observe(c, entry);
+}
+static GuestFn title_wrap(GuestFn body) {
+    if (!arceus_switch_enabled("SNX_ARCEUS_TITLE_ENTRY", 0)) return body;
+    title_original = body;
+    if (release_install())
+        LOG("arceus-title-release: observing confirm 147C77C and SystemTitle 147D83C via 1414EBC\n");
+    else LOG("arceus-title-release: unavailable, module, instruction or dispatch guard failed\n");
+    g_romfs_notice = title_notice;
+    __atomic_store_n(&g_romfs_markers, title_files, __ATOMIC_RELEASE);
+    LOG("arceus-title-entry: observing guest steps, limit %u calls and %u rows\n", TITLE_CALLS, TITLE_ROWS);
+    return title_entry_step;
+}
+
 /* SNX_ARCEUS_DEMO_PROBE=1, read-only (recon 11:12, research): the demo controller's step 1458300 adds 2 to the demo
    clock C+7EC ([this +3B0]) once a call while playing (state +3B8 == 3), unless a name slot C+7F0..810 holds it.
    Every 5 s a line with its calls and frames a second, the state, the clock and its growth a second, and whether the
@@ -5713,6 +6234,7 @@ static void demo_probe_init(u64 base) {
         WARN("arceus-demo-probe: compile failed\n");
         return;
     }
+    demo_probe_original = title_wrap(demo_probe_original);
     __atomic_store_n(&g_disp[(pc - g_code_lo) / 4], demo_probe_step, __ATOMIC_RELEASE);
     demo_probe = 1;
     LOG("arceus-demo-probe: read-only, the demo controller's step 1458300 and its clock C+7EC, a line every 5 s and "
@@ -6059,42 +6581,218 @@ static DemoTickState* demo_tick_state(u64 object, u64 context, u64 now) {
     if (free) *free = (DemoTickState){object, context, 0, now};
     return free;
 }
+/* SNX_ARCEUS_TITLE_CROSSING=1. One boot window. The command triple, including
+   bound arguments, is the evidence. Neither file order nor budget state is.
+   The owner of BUSY alone uses this scratch. Never follow saved pointers. */
+typedef struct {
+    u64 node[32], track[32], vector[32], count[32], unit[256], link[256];
+} CrossingIdentity;
+static struct {
+    u64 object, context, last_ns;
+    int expected;
+    unsigned calls, defers, excluded;
+    u64 excluded_object[8];
+    CrossingIdentity proof, current;
+} crossing;
+
+static int crossing_span(u64 p, u64 size) {
+    return p && !(p & 7) && p <= UINT64_MAX - size && readable(p, size);
+}
+static int crossing_root(u64 o, u64 c, int clock) {
+    if (!main_base || main_base > UINT64_MAX - 0x411dc28 || !crossing_span(o, 0x430) ||
+        !crossing_span(c, 0x820) || gr64(o + 0x3b0) != c || gr32(o + 0x3b8) != 3 ||
+        gr32(o + 0x428) || (int32_t)gr32(c + 0x7ec) != clock || gr32(c + 0x818) || *GP(c + 0x81c)) return 0;
+    for (unsigned i = 0; i < 5; i++)
+        if (gr64(c + 0x7f0 + 8 * i) != DEMO_EMPTY_NAME) return 0;
+    return 1;
+}
+static int crossing_identity(u64 o, u64 c, int clock, CrossingIdentity* id) {
+    if (!crossing_root(o, c, clock)) return 0;
+    memset(id, 0, sizeof *id);
+    unsigned nodes = 0, units = 0, mask = 0;
+    for (u64 p = gr64(c + 0x1c0); p; p = gr64(p)) {
+        if (nodes == 32 || !crossing_span(p, 32)) return 0;
+        for (unsigned j = 0; j < nodes; j++) if (p == id->node[j]) return 0;
+        const u64 t = gr64(p + 24);
+        if (!crossing_span(t, 0x240)) return 0;
+        const u64 v = gr64(t + 0x230), count = gr64(t + 0x238);
+        if (count > 256 - units || ((count || v) && !crossing_span(v, count ? count * 8 : 8))) return 0;
+        id->node[nodes] = p;
+        id->track[nodes] = t;
+        id->vector[nodes] = v;
+        id->count[nodes++] = count;
+        for (unsigned j = 0; j < count; j++) {
+            const u64 u = gr64(v + 8 * j);
+            if (!crossing_span(u, 0xd0)) return 0;
+            const u64 l = gr64(u + 0x98);
+            if (!crossing_span(l, 32) || !__atomic_load_n((const u32*)GP(l + 12), __ATOMIC_ACQUIRE) ||
+                gr64(l + 24) != c + 0x50) return 0;
+            id->unit[units] = u;
+            id->link[units++] = l;
+            const u64 vp = gr64(u), hash = gr64(u + 0x70);
+            for (unsigned i = 0; i < 3; i++) {
+                const int type = vp == main_base + release_kind[i].vptr, command = hash == release_kind[i].hash;
+                if (!type && !command) continue;
+                const int wait = i == 2;
+                const unsigned off = wait ? 0xd0 : 0x2d0;
+                if (!type || !command || (mask & (1u << i)) || !crossing_span(u, wait ? 0x488 : 0x2f8) ||
+                    gr32(u + 0x78) != 66 || gr32(u + 0x7c) != (wait ? 66u : 67u) ||
+                    gr32(u + 0xac) != 2 || (gr32(u + 0xc4) & 0xffffff) || *GP(u + 0xc8) ||
+                    gr64(u + off) != main_base + (wait ? 0x147befc : release_kind[i].callback) ||
+                    gr64(u + off + 32) != u || (wait && gr64(u + 0x480) != 0x00c24e161c977257ull)) return 0;
+                mask |= 1u << i;
+            }
+        }
+    }
+    return mask == 7;
+}
+static int crossing_same(u64 o, u64 c, int clock) {
+    return crossing_identity(o, c, clock, &crossing.current) &&
+           !memcmp(&crossing.current, &crossing.proof, sizeof crossing.proof);
+}
+static int crossing_take(void) {
+    int old = CROSS_OPEN;
+    if (!__atomic_compare_exchange_n(&cross_gate, &old, CROSS_BUSY, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        if (old == CROSS_BUSY) crossing_retire("overlap");
+        return 0;
+    }
+    if (++crossing.calls > 512) {
+        crossing_retire("boot-limit");
+        return 0;
+    }
+    return 1;
+}
+static void crossing_release(void) {
+    int old = CROSS_BUSY;
+    __atomic_compare_exchange_n(&cross_gate, &old, CROSS_OPEN, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+static void crossing_exclude(u64 o) {
+    for (unsigned i = 0; i < crossing.excluded; i++) if (crossing.excluded_object[i] == o) return;
+    if (crossing.excluded == 8) crossing_retire("uncertain");
+    else crossing.excluded_object[crossing.excluded++] = o;
+}
+static int crossing_pre(u64 o, u64 c, u32 state, int before) {
+    if (crossing.object) {
+        if (o != crossing.object || c != crossing.context || state != 3 || before != crossing.expected ||
+            !crossing_same(o, c, before)) {
+            crossing_retire("continuity");
+            return 0;
+        }
+        return 1;
+    }
+    if (state != 3 || before < 61) return 0;
+    for (unsigned i = 0; i < crossing.excluded; i++) if (crossing.excluded_object[i] == o) return 0;
+    if (before >= 63) {
+        crossing_exclude(o);
+        return 0;
+    }
+    if (!crossing_identity(o, c, before, &crossing.proof)) return 0;
+    crossing.object = o;
+    crossing.context = c;
+    LOG("arceus-title-crossing: bind call=%u O=%llx C=%llx before=%d\n", crossing.calls,
+        (unsigned long long)o, (unsigned long long)c, before);
+    return 1;
+}
+static void crossing_init(void) {
+    if (!arceus_switch_enabled("SNX_ARCEUS_TITLE_CROSSING", 1) || !main_base || main_base != circle_main_base() ||
+        __atomic_load_n(&cross_gate, __ATOMIC_ACQUIRE) != CROSS_OFF) return;
+    if (!title_active()) {
+        g_romfs_notice = title_notice;
+        __atomic_store_n(&g_romfs_markers, cross_menu, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&cross_gate, CROSS_OPEN, __ATOMIC_RELEASE);
+    LOG("arceus-title-crossing: enabled, strict 61/62 PRE, one boot window\n");
+}
 static void demo_tick_step(CPU* c, u64 entry) {
+    const int watching = crossing_active() && crossing_take();
+    const u64 lr = c->x[30];
     const u64 object = c->x[0];
     const int known = readable(object + 0x3b0, 0x10);
     const u64 context = known ? gr64(object + 0x3b0) : 0;
     const int usable = context && readable(context + 0x7ec, 4);
     const u32 state = known ? gr32(object + 0x3b8) : 0;
     const int32_t before = usable ? (int32_t)gr32(context + 0x7ec) : 0;
-    demo_tick_original(c, entry);
+    const int bound = watching && crossing_pre(object, context, state, before);
+    unsigned origin = 0;
+    if (demo_tick_original == title_entry_step) origin = title_entry_observe(c, entry);
+    else demo_tick_original(c, entry);
     if (!usable || (state != 3 && state != 4) || !readable(object + 0x3b0, 8) || gr64(object + 0x3b0) != context ||
-        !readable(context + 0x7ec, 4))
+        !readable(context + 0x7ec, 4)) {
+        if (bound) crossing_retire("lost-owner");
+        if (watching) crossing_release();
         return;
+    }
     const int32_t after = (int32_t)gr32(context + 0x7ec), from = before < 0 ? 0 : before;
+    const int advanced = (int64_t)after == (int64_t)from + 2;
+    if (bound && (c->pc != lr || !advanced || !crossing_same(object, context, after)))
+        crossing_retire(after == before ? "held" : "raw-mismatch");
+    if (watching && !bound && state == 3 && before >= 0 && !advanced) crossing_exclude(object);
     pm_lock(&step_lock);
     const u64 ns = step.step ? step.step : step.initial_ns;
     pm_unlock(&step_lock);
-    pm_lock(&demo_tick_lock);
+    /* step_lock may have blocked since RAW. Recheck the complete witness
+       and then the root again after the walk. Never query guest mappings
+       under demo_tick_lock or authorize a deferral across a lock wait.
+       This samples guest state, it does not serialize guest writes. */
+    int locked = 0;
+    if (bound && crossing_active()) {
+        if (!crossing_same(object, context, after) || !crossing_root(object, context, after) ||
+            gr64(context + 0x1c0) != crossing.proof.node[0])
+            crossing_retire("decision-mismatch");
+        else if (pm_trylock(&demo_tick_lock))
+            locked = 1;
+        else
+            crossing_retire("contention");
+    }
+    if (!locked) pm_lock(&demo_tick_lock);
     const u64 now = plat_ns(); /* under the lock, so no state holds a later time */
     DemoTickState* st = demo_tick_state(object, context, now);
     if (st && before < 0) st->budget = 0; /* the clock restarted: nothing carried */
     unsigned n = 0;
     int changed = 0;
     if (!st) {
-        if (after == from + 2 && __atomic_add_fetch(&demo_tick_full, 1, __ATOMIC_RELAXED) == 1)
+        if (advanced && __atomic_add_fetch(&demo_tick_full, 1, __ATOMIC_RELAXED) == 1)
             WARN("arceus-demo-tick: table of %u controllers full: controller %llx keeps the game's +2 a call\n",
                  DEMO_TICK_CONTROLLERS, (unsigned long long)object);
-    } else if (after == from + 2) {
+    } else if (advanced) {
         n = demo_tick_units_for(&st->budget, ns);
         changed = 1;
     } else if (after == before) { /* held: a held demo owes no time */
         st->budget = 0;
         __atomic_add_fetch(&demo_tick_held, 1, __ATOMIC_RELAXED);
     }
+    const char* stop = NULL;
+    unsigned deferred = 0;
+    if (bound && crossing_active()) {
+        if (!st || !changed) stop = "no-budget";
+        else if (crossing.last_ns && (now < crossing.last_ns || past_second(now, crossing.last_ns))) stop = "gap";
+        else {
+            /* Keep the guest's raw step. Only adjust the existing elapsed-time
+               store. The next call can revisit 64 while the unit is carried. */
+            if ((before == 63 || before == 64) && n && (int64_t)from + n == 65) {
+                n--;
+                st->budget += DEMO_TICK_UNIT;
+                if (st->budget > 4 * DEMO_TICK_UNIT) st->budget = 4 * DEMO_TICK_UNIT;
+                deferred = ++crossing.defers;
+            }
+            crossing.expected = from + (int)n;
+            crossing.last_ns = now;
+            if (crossing.expected >= 66) stop = "complete";
+        }
+    }
     pm_unlock(&demo_tick_lock);
     if (changed) {
-        gw32(context + 0x7ec, (u32)(from + (int32_t)n));
+        const u32 written = (u32)(from + (int32_t)n);
+        gw32(context + 0x7ec, written);
         __atomic_add_fetch(&demo_tick_units, n, __ATOMIC_RELAXED);
+        if (origin && title_active()) release_budget(origin, context, before, after, n, written);
+    }
+    if (watching) {
+        if (deferred && deferred <= 8)
+            LOG("arceus-title-crossing: defer call=%u before=%d raw=%d proposed=65 written=%d\n",
+                crossing.calls, before, after, from + (int)n);
+        if (stop) crossing_retire(stop);
+        crossing_release();
     }
     const u64 calls = __atomic_add_fetch(&demo_tick_calls, 1, __ATOMIC_RELAXED);
     u64 last = __atomic_load_n(&demo_tick_ns, __ATOMIC_RELAXED);
@@ -6129,6 +6827,7 @@ static void demo_tick_init(void) {
     if (demo_probe_original) {
         /* inside the probe, so that the probe reads the clock as the tick left it */
         demo_tick_original = demo_probe_original;
+        crossing_init();
         __atomic_store_n(&demo_probe_original, demo_tick_step, __ATOMIC_RELEASE);
     } else {
         int covered = 0;
@@ -6146,6 +6845,8 @@ static void demo_tick_init(void) {
             WARN("arceus-demo-tick: compile failed\n");
             return;
         }
+        demo_tick_original = title_wrap(demo_tick_original);
+        crossing_init();
         __atomic_store_n(&g_disp[(pc - g_code_lo) / 4], demo_tick_step, __ATOMIC_RELEASE);
     }
     demo_tick = 1;

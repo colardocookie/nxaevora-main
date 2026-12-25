@@ -8,6 +8,7 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_build.h"
 #include "nx/gpu/nvn/nvn_cmdlist.h"
+#include "nx/gpu/nvn/nvn_asagiri.h"
 #include "nx/gpu/nvn/nvn_frame.h"
 #include "nx/gpu/nvn/nvn_dirty.h"
 #include "nx/gpu/nvn/bind_dedupe.h"
@@ -120,6 +121,9 @@ static void objs_lock_take_shared(void) {
 static PCond frame_done_cv;
 static NvnListStore lists; /* the command lists of the game, guarded by lists_lock */
 static PMutex lists_lock = PMUTEX_INIT;
+/* The live list store and its lock, for the Asagiri submission path (gpu/nvn/nvn_asagiri.c). */
+NvnListStore* nvn_asagiri_lists_store(void) { return &lists; }
+PMutex* nvn_asagiri_lists_lock(void) { return &lists_lock; }
 /* The frame line counters (3c decision 12). The four guarded by objs_lock are read and written with it; the other two
    are atomic because missing_handler and the recorder run without it. */
 static uint32_t frame_acquires, frame_submitted_lists, frame_skipped_lists, frame_unmet_event_waits;
@@ -7573,17 +7577,25 @@ static void frame_replay_lists(const FrameJob* job, NvnReplayStats* stats, uint6
     NvnNativeReplayHost host = {job->channel, NVN_REPLAY_CLIP_LIMIT};
     NvnReplayEnv env;
     nvn_native_replay_env(&host, job->window_origin_flip, &env);
-    for (uint32_t i = 0; i < job->frame.handle_count; i++) {
-        pm_lock(&lists_lock);
-        const NvnOpList* list = nvn_list_find(&lists, job->frame.handles[i]);
-        pm_unlock(&lists_lock);
-        if (!list) {
-            stats->faults++;
-            LOG_LIMIT(FRAME_LOG_LIMIT, "nvn-native: frame handle=%llx is not a live list\n",
-                      (unsigned long long)job->frame.handles[i]);
-            continue;
+    const int submitted = job->kind == NVN_FRAME_PRESENT
+                              ? nvn_asagiri_submit_frame(job->frame.handles, job->frame.handle_count, 1)
+                              : 0;
+    if (submitted) {
+        host.dispatches = 0;
+        host.dispatch_refusals = 0;
+    } else {
+        for (uint32_t i = 0; i < job->frame.handle_count; i++) {
+            pm_lock(&lists_lock);
+            const NvnOpList* list = nvn_list_find(&lists, job->frame.handles[i]);
+            pm_unlock(&lists_lock);
+            if (!list) {
+                stats->faults++;
+                LOG_LIMIT(FRAME_LOG_LIMIT, "nvn-native: frame handle=%llx is not a live list\n",
+                          (unsigned long long)job->frame.handles[i]);
+                continue;
+            }
+            nvn_replay_list(&env, list, stats);
         }
-        nvn_replay_list(&env, list, stats);
     }
     if (g_nvn_blend_targets) blend_targets_line(job, &host.blend);
     if (dispatches) *dispatches = host.dispatches;

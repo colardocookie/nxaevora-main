@@ -624,6 +624,30 @@ void vk_submit_for_readback(void) {
         __atomic_store_n(&g_perf_submit_why, SW_OTHER, __ATOMIC_RELAXED); /* no submission: no site left over */
     vk_rec_sync(); /* the immediate copy must follow the recorder's queue calls */
 }
+VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
+    if (!cbs || count == 0) {
+        WARN("vulkan: external submit without command buffers\n");
+        return VK_ERROR_UNKNOWN;
+    }
+    VkCommandBufferSubmitInfo* infos = calloc(count, sizeof *infos);
+    if (!infos) {
+        WARN("vulkan: out of memory for %u external command buffers\n", count);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    for (u32 i = 0; i < count; i++) {
+        infos[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+        infos[i].commandBuffer = cbs[i];
+    }
+    const VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                              .commandBufferInfoCount = count,
+                              .pCommandBufferInfos = infos};
+    vk_lock();
+    vk_rec_queue(g_vk.gfx);
+    const VkResult result = vkQueueSubmit2(g_vk.gfx, 1, &si, fence);
+    vk_unlock();
+    free(infos);
+    return result;
+}
 void vk_submit_after(VkSemaphore sem, u64 wait, u64 signal) {
     g_after[0] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = sem,
                                          .value = wait, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};

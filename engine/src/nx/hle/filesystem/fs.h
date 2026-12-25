@@ -12,6 +12,14 @@
 /* Indexes the game's data folder and maps RomFS and ExeFS for the run. Called once, before any guest file is loaded */
 void fs_init(void);
 extern u64 g_fs_bytes_read, g_fs_bytes_written; /* the game's file I/O, for the rate plot */
+/* Optional startup observer. A NULL path is a stop marker in any language. */
+typedef struct {
+    const char *name, *path;
+    u64 size;
+    unsigned bit;
+} RomfsMarker;
+extern const RomfsMarker* g_romfs_markers;
+extern void (*g_romfs_notice)(unsigned bits);
 /* Lookups by a path in the index. *size is 0 when the file isn't there */
 FILE* fs_open_read(const char* path, u64* size);
 /* save states (runtime/state.c): the open file systems, files and folders by path into the state, and what is open

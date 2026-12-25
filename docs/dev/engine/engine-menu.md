@@ -231,7 +231,7 @@ The Input mode row is the first row of the Game page. It sets the setting `input
 
 A change of the value applies at once, so the row has no restart mark.
 
-Auto picks a mode once, at the start of the run. It picks Controller when a gamepad has a player slot at that time, and Keyboard and mouse otherwise. A gamepad that connects or disconnects later does not change the mode. When the value changes, the mode is resolved again.
+On macOS, Auto accepts keyboard, mouse and gamepad together, including gamepads connected during play. On other platforms, Auto picks a mode once, at the start of the run. It picks Controller when a gamepad has a player slot at that time, and Keyboard and mouse otherwise. A gamepad that connects or disconnects later does not change the mode. When the value changes, the mode is resolved again.
 
 Each mode takes this input:
 - Keyboard and mouse: the keys and the mouse work in the game and in the engine menu. The gamepad has no effect in either.
