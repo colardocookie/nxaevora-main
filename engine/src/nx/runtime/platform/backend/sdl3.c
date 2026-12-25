@@ -1807,7 +1807,7 @@ void video_poll(void) {
     int mouse_ok = input_mode_accept(mode, INPUT_CLASS_MOUSE);
     int pad_ok = input_mode_accept(mode, INPUT_CLASS_GAMEPAD);
 #ifdef __APPLE__
-    const int unfocused = taps && (lost_focus || !g_win || SDL_GetKeyboardFocus() != g_win);
+    const int unfocused = taps && (!g_win || SDL_GetKeyboardFocus() != g_win);
     const int quarantine = taps && (prepare_screen_shown() || g_press.listening ||
                                      (unfocused && !g_settings.background_input));
     if (unfocused || quarantine) keys_release_all();
