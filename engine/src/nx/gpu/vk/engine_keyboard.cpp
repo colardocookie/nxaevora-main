@@ -558,10 +558,11 @@ float HintGroup(ImDrawList* draw, float x, float center_y, const char* glyph, co
 }
 
 void UpdateHintDevice() {
-    // The hint line follows the input mode, not the last input device: the Controller mode types with the pad, the
-    // Keyboard and mouse mode with the keys.
-    g_hint_device = input_mode_accept(input_mode_current(), INPUT_CLASS_GAMEPAD) ? HintDevice::Gamepad
-                                                                                : HintDevice::Keyboard;
+    // The hint line follows the input mode and connected pad state, matching engine_menu.cpp: gamepad hints when the
+    // mode takes a gamepad and one has a player slot, else keyboard hints.
+    g_hint_device = input_mode_accept(input_mode_current(), INPUT_CLASS_GAMEPAD) && input_mode_pad_connected()
+                        ? HintDevice::Gamepad
+                        : HintDevice::Keyboard;
 }
 
 void DrawHintLine(float width, const md3::Theme& theme) {

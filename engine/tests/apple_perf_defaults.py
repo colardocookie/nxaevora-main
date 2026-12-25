@@ -11,10 +11,17 @@ src = Path(__file__).resolve().parents[1] / "src"
 main = (src / "nx/runtime/main.c").read_text()
 start = main.index("static const char* apple_perf_env(")
 helper = main[start:main.index("\n}", start) + 2]
-settings = main[main.index("        int defer_clear_bad;"):main.index("        const char* draw_fast =")]
+settings = main[main.index("        int ftz_unfused_bad;"):main.index("        const char* draw_fast =")]
 settings += main[main.index("        int uma_own_bad;"):main.index("        const char* compute_submit =")]
 # (Apple default, highest valid mode). Non-Apple mode defaults are zero except for barriers.
 modes = {
+    "PERF_FTZ_UNFUSED_FMA": (1, 1),
+    "ASYNC_PIPELINES": (1, 1),
+    "PERF_TEX_BIND_FAST": (7, 7),
+    "PERF_BIND_DEDUPE": (7, 7),
+    "PERF_REC_SYNC": (3, 3),
+    "PERF_OWN_PUBLISH_BATCH": (1, 1),
+    "PERF_STAGE_HASH_SKIP": (1, 1),
     "PERF_BARRIER_COALESCE": (15, 15),
     "PERF_RT_SAMPLE_HASH": (0, 1),
     "PERF_COPYABLE_FAST": (7, 7),
@@ -48,6 +55,13 @@ atlas_parse = atlas[start:atlas.index("\n}", start) + 2]
 headers = """
 #include <stdio.h>
 #include <stdlib.h>
+#include "nx/gpu/vk/ftz_probe_check.h"
+#include "nx/gpu/vk/async_pipelines.h"
+#include "nx/gpu/vk/tex_bind_fast.h"
+#include "nx/gpu/nvn/bind_dedupe.h"
+#include "nx/gpu/vk/rec_sync.h"
+#include "nx/gpu/vk/own_publish_batch.h"
+#include "nx/gpu/vk/stage_hash_skip.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/vk/rt_sample_hash.h"
@@ -75,6 +89,8 @@ program = """
 static int g_perf_write_subpage = -1;
 static void gpu_set_write_subpage(int mode) { g_perf_write_subpage = mode; }
 int main(void) {
+    int g_perf_ftz_unfused_fma, g_perf_async_pipelines, g_perf_tex_bind_fast, g_perf_bind_dedupe;
+    int g_perf_rec_sync, g_perf_own_publish_batch, g_perf_stage_hash_skip;
     int g_perf_xs_batch;
     int g_perf_atlas_fresh;
     int g_perf_pipe_overlap, g_perf_rt_sample_hash;

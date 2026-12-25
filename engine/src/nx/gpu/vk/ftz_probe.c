@@ -13,7 +13,11 @@
 #include <string.h>
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/ftz_probe_check.h"
 #include "nx/gpu/vk/ftz_probe_spv.h"
+
+int g_perf_ftz_unfused_fma;
 
 #define PROBE_N 8 /* the shader's invocations (ftz_probe.comp) */
 /* each invocation's a, b and c, and what the console's FADD.FTZ (a + c), FMUL.FTZ (a * b) and FFMA.FTZ give for them:
@@ -136,17 +140,23 @@ int vk_ftz_native(void) {
     done = VK_OK(vkWaitForFences(g_vk.dev, 1, &fence, VK_TRUE, 5000000000ull));
     if (!done || !VK_OK(vmaInvalidateAllocation(g_vk.vma, memory, 0, VK_WHOLE_SIZE))) goto out;
     native = 1;
+    int used_unfused = 0;
     for (int i = 0; i < PROBE_N; i++)
         for (int k = 0; k < 3; k++) {
             u32 got = words[(3 + k) * PROBE_N + i], want = g_probe[i][3 + k];
-            if (!probe_same(got, want)) {
+            if (!vk_ftz_probe_ok(i, k, got, want, NAN_ANY, g_perf_ftz_unfused_fma)) {
                 if (native)
                     LOG("vulkan: FP32 subnormals: %s of %08x, %08x and %08x gave %08x where the console gives %08x\n",
                         k == 0 ? "a * b" : k == 1 ? "a + c" : "fma", g_probe[i][0], g_probe[i][1], g_probe[i][2],
                         got, want);
                 native = 0;
+            } else if (!probe_same(got, want)) {
+                used_unfused = 1;
             }
         }
+    if (native && used_unfused)
+        LOG("vulkan: FP32 subnormals: accepted unfused FMA on row 3 (SNX_ARCEUS_PERF_FTZ_UNFUSED_FMA=1); "
+            "all other 23 ops matched console\n");
 out:
     /* a submission that never ended leaves everything it uses as it is: a device that slow is lost */
     if (submitted && !done) return 0;

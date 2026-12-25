@@ -61,6 +61,15 @@ typedef struct {
     NvnBoundState state[NVN_STATE_COUNT];
     uint8_t state_dirty[NVN_STATE_COUNT];
     uint32_t dirty_groups; /* 16-bit state mask + bits 16..21 for vertex/uniform/storage/texture graphics binds */
+    /* Per-job confirmations. Any replacement clears its flag until the send succeeds. */
+    uint8_t texture_sent[NVN_BIND_STAGE_COMPUTE][NVN_BIND_SLOT_MAX];
+    uint8_t storage_sent[NVN_BIND_STAGE_COMPUTE][NVN_STORAGE_SLOT_MAX];
+    uint8_t uniform_sent[NVN_BIND_STAGE_COMPUTE][NVN_UNIFORM_SLOT_MAX];
+    uint8_t vertex_sent[NVN_VERTEX_SLOT_MAX], state_sent[NVN_STATE_COUNT];
+    uint8_t vattrib_sent, vstream_sent;
+    uint32_t const_base_sent;
+    uint16_t storage_skipped[NVN_BIND_STAGE_COMPUTE]; /* low slots skipped since the last draw */
+    uint8_t storage_alias;
     /* The blend binds by colour target, unused with SNX_ARCEUS_NVN_BLEND_TARGETS=0 */
     NvnBlendSlots blend;
     /* The draws, dispatches and program binds of one frame job. The replay thread writes them without a lock. */

@@ -168,18 +168,8 @@ static int blit(const GpuBlit* b) {
     if (ok) {
         if (async_dst)
             vk_buf_writable_commit();
-        else {
-            u64 off = 0;
-            while (off < dspan) {
-                u64 cpu = 0, k = gmmu_run(b->dst.addr + off, dspan - off, &cpu);
-                if (!k) {
-                    k = 0x1000 - ((b->dst.addr + off) & 0xFFF);
-                    if (k > dspan - off) k = dspan - off;
-                } else
-                    vk_own_publish(cpu, k, d, off);
-                off += k;
-            }
-        }
+        else
+            vk_own_publish_gva(b->dst.addr, dspan, d);
         gpu_mem_written_by(b->dst.addr, dspan, GPU_WRITER_COPY);
     } else {
         if (async_dst) vk_buf_writable_abort();

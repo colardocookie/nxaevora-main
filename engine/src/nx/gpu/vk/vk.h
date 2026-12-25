@@ -194,6 +194,9 @@ u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem);
    Either semaphore may be VK_NULL_HANDLE */
 void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore signal);
 void vk_submit_for_readback(void);
+/* Submits count command buffers to the graphics queue with fence, under vk_lock and ordered after the recorder. Any
+   thread. Returns vkQueueSubmit2's result. */
+VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence);
 /* the next submission waits for a timeline semaphore of someone else's (FFmpeg's picture's) at one value and signals
    it at another: whichever submit comes next takes them, so commands recorded from now on never run before the wait */
 void vk_submit_after(VkSemaphore sem, u64 wait, u64 signal);
@@ -647,6 +650,7 @@ void vk_rt_drawn(Surf* s);      /* a render target was drawn to (gpu/vk/render.c
 void vk_rt_drawn_full(Surf* s); /* a full clear or blit replaced every pixel */
 int vk_rt_drawn_fresh(Surf* s); /* no guest-memory write has replaced the target since its last draw */
 int vk_rt_drawn_in(u64 lo, u64 hi, Surf** out, int max); /* count drawn in [lo, hi), write up to max */
+u64 vk_rt_drawn_adds(void);
 void vk_rt_reload(u64 gva);
 /* textures share the surface table. g_vk_surf_epoch changes whenever a surface enters it, leaves it or moves (a
    target parked or taken back), so what was found there can be kept until it changes */
@@ -728,6 +732,7 @@ void vk_own_res_unref(VkOwnRes* r);
 /* the guest CPU bytes [cpu, cpu + size) hold r's bytes from off on once the work recorded so far is done: owned, or,
    where the host can't trap them, landed at once (the GPU waited for). Under vk_lock */
 void vk_own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off);
+void vk_own_publish_gva(u64 gva, u64 size, VkOwnRes* r);
 /* guest bytes [gva, gva + size) (by GPU address) for the GPU to read, without landing what it holds: the CPU's
    copied into host (staging memory at `at` in buf), the GPU's copied into buf there by the GPU, recorded in the
    frame's command buffer with the barriers that order them. vk_cpu_read is the same by guest CPU address. Under
@@ -838,6 +843,7 @@ Surf* vk_tex_from_tic_storage(const u32* tic);
 /* a texture vk_tex_from_tic returned for an unchanged header, checked again as it would be: memory written since, what
    targets drew into it. NULL when it can't be drawn now */
 Surf* vk_tex_recheck(Surf* t);
+Surf* vk_tex_recheck_memo(Surf* t, u64 gw, u64* drawn_adds, u8* drawn_clean);
 Surf* vk_tex_from_tic_raw(const u32* tic); /* UINT view of raw RGBA8 texel bytes */
 /* a view of s as the shader declares it, sRGB or linear (color formats that have both), with a component mapping;
    VK_NULL_HANDLE when the image can't be viewed that way */
@@ -1154,6 +1160,8 @@ int vk_pipeline_worker_count(int setting, int cpus);
 /* a draw's pipeline: the pipeline, or a stand-in the recording thread waits for at its bind (vk_pipeline_resolve, the
    pipeline a stand-in names, or h itself) */
 VkPipeline vk_pipeline_get_deferred(const PipeKey* k);
+/* A skipped draw leaves the pipeline queued. A failed pipeline returns NULL without setting skipped. */
+VkPipeline vk_pipeline_get_async(const PipeKey* k, int allow_skip, int* skipped);
 VkPipeline vk_pipeline_resolve(VkPipeline h);
 /* the pipeline h names when it is ready, else h itself, without waiting: a stand-in and its pipeline are one */
 VkPipeline vk_pipeline_ready(VkPipeline h);

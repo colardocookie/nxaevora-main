@@ -242,7 +242,10 @@ int vk_rt_drawn_fresh(Surf* s) {
     (void)s;
     return 0;
 }
+static int drawn_queries, touches, dirty_queries;
+static u64 drawn_generation;
 int vk_rt_drawn_in(u64 lo, u64 hi, Surf** out, int max) {
+    ++drawn_queries;
     (void)lo, (void)hi, (void)out, (void)max;
     return 0;
 }
@@ -255,6 +258,7 @@ Surf* vk_rt_group_for(u64 gva, u64 stride, u32 layers, u32 w, u32 h, const VkFmt
     (void)f;
     return NULL;
 }
+u64 vk_rt_drawn_adds(void) { return drawn_generation; }
 Surf* vk_rt_find(u64 gva) {
     (void)gva;
     return NULL;
@@ -281,7 +285,10 @@ VkFormat vk_srgb_as(VkFormat f, int srgb) {
     return f;
 }
 void vk_surf_add(Surf* s) { (void)s; }
-void vk_surf_touch(Surf* s) { (void)s; }
+void vk_surf_touch(Surf* s) {
+    (void)s;
+    ++touches;
+}
 void vk_surf_relist(Surf* s) { (void)s; }
 u32 vk_surf_gen(void) {
     static u32 gen;
@@ -325,6 +332,7 @@ int vk_written_since(const u8* host, u64 len, u32 since) {
 u32 vk_ww_now(void) { return g_tracking.clock; }
 u32 vk_ww_epoch(void) { return g_tracking.epoch; }
 int gpu_mem_dirty_since(u64 since, u64 a, u64 sz) {
+    ++dirty_queries;
     (void)since, (void)a, (void)sz;
     return 0;
 }
@@ -416,7 +424,25 @@ static void upload_and_check(Surf* t, u64 limit, u32 bands) {
     CHECK(first == nregs);
 }
 
+static void check_repeated_bind(void) {
+    Surf t = {.upload_valid = 1, .size = 64};
+    u64 adds = 0;
+    u8 clean = 0;
+    g_perf_tex_bind_fast = vk_tex_bind_fast_parse("7", NULL);
+    CHECK(vk_tex_recheck_memo(&t, 0, &adds, &clean) == &t);
+    CHECK(clean && touches == 1 && drawn_queries == 1 && !dirty_queries);
+    CHECK(vk_tex_recheck_memo(&t, 0, &adds, &clean) == &t);
+    CHECK(touches == 2 && drawn_queries == 1 && !dirty_queries);
+    ++drawn_generation;
+    CHECK(vk_tex_recheck_memo(&t, 0, &adds, &clean) == &t);
+    CHECK(touches == 3 && drawn_queries == 2 && adds == drawn_generation);
+    g_perf_tex_bind_fast = vk_tex_bind_fast_parse("0", NULL);
+    CHECK(vk_tex_recheck_memo(&t, 0, &adds, &clean) == &t);
+    CHECK(touches == 4 && drawn_queries == 3 && dirty_queries == 1);
+}
+
 int main(void) {
+    check_repeated_bind();
     fill();
     g_vk.alloc_cap = 256ull << 20;
     /* the video's picture: 1920 wide in 4 byte pixels, rows of whole pieces, 16 GOBs a block */
@@ -537,7 +563,12 @@ int main(void) {
         CHECK(tex_check(&t, t.gva) == &t && !stamp_checks && !nregs);
         pending_stamp++;
         g_vk_out_write_gen++;
-        CHECK(tex_check(&t, t.gva) == &t && stamp_checks == 1 && nregs == 1 && t.hash == pending_stamp);
+        u64 adds = drawn_generation;
+        u8 clean = 1;
+        g_perf_tex_bind_fast = 7;
+        CHECK(vk_tex_recheck_memo(&t, t.gw, &adds, &clean) == &t);
+        CHECK(stamp_checks == 1 && nregs == 1 && t.hash == pending_stamp);
+        g_perf_tex_bind_fast = 0;
         CHECK(tex_check(&t, t.gva) == &t && stamp_checks == 1);
         g_perf_guest_read_gpu = pending_stamp = 0;
     }
@@ -571,11 +602,13 @@ int main(void) {
     }
     /* An unannounced edit to a non-atlas texture is discovered by either the epoch
        check or the scheduled check. Once discovered it bypasses the sampling budget. */
-    for (int epoch = 0; epoch <= 1; epoch++) {
+    for (int mode = 0; mode < 4; mode++) {
+        const int epoch = mode & 1;
         Surf t = tex(8, 2, 1, 1, 4, 0, 0, 0);
         t.size = t.pitch * t.h;
         t.ww_epoch = g_tracking.epoch;
         g_perf_atlas_fresh = 1;
+        g_perf_tex_bind_fast = mode & 2 ? 7 : 0;
         copy_bpp = 4;
         stage_used = copied_used = nregs = 0;
         CHECK(tex_upload(&t));
@@ -588,13 +621,18 @@ int main(void) {
         g_vk_present++;
         guest[0] ^= 0x5a;
         stage_used = copied_used = nregs = 0;
-        CHECK(tex_check(&t, t.gva) == &t && nregs == 1 && copied[regs[0].bufferOffset] == guest[0]);
+        /* A clean binding from the previous present must still refresh the atlas. */
+        u64 adds = drawn_generation;
+        u8 clean = 1;
+        CHECK(vk_tex_recheck_memo(&t, t.gw, &adds, &clean) == &t);
+        CHECK(nregs == 1 && copied[regs[0].bufferOffset] == guest[0]);
         guest[0] ^= 0x5a;
         CHECK(tex_check(&t, t.gva) == &t && nregs == 1);
         g_tracking.on = 1;
         g_vk_present++;
         t.wseen = g_tracking.stamp;
         CHECK(tex_check(&t, t.gva) == &t && nregs == 1);
+        g_perf_tex_bind_fast = 0;
         g_tracking.on = g_perf_atlas_fresh = 0;
         guest[0] ^= 0x5a;
     }

@@ -131,16 +131,7 @@ static int dma(const GpuDmaOp* o) {
         vk_all_barrier(cb);
     }
     if (ok) { /* the destination's span is the buffer's from now on, run by run of guest memory */
-        u64 off = 0;
-        while (off < dspan) {
-            u64 cpu = 0, n = gmmu_run(o->dst.addr + off, dspan - off, &cpu);
-            if (!n) { /* an unmapped page takes no write */
-                n = 0x1000 - ((o->dst.addr + off) & 0xFFF);
-                if (n > dspan - off) n = dspan - off;
-            } else
-                vk_own_publish(cpu, n, d, off);
-            off += n;
-        }
+        vk_own_publish_gva(o->dst.addr, dspan, d);
         gpu_mem_written_by(o->dst.addr, dspan, GPU_WRITER_COPY);
     } else
         LOG_LIMIT(4, "gpu: a DMA copy of %u lines of %u bytes exceeds the device's limits: skipped\n", lines,

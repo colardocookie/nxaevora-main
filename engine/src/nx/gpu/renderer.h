@@ -30,6 +30,8 @@ typedef struct RendererPrepare {
 typedef struct Renderer {
     const char* name;
     int (*start)(void); /* 0 when it can't run here */
+    /* frees what the renderer keeps before the process ends; NULL when it has nothing to release */
+    void (*shutdown)(void);
     /* guest memory may have changed since the renderer's caches last checked it: a submission came (on the
        submitting thread), or a stream goes on after a wait (gpu_park, on the GPU thread) that the CPU may have ended
        after writing data. Caches read guest memory again. Any thread */

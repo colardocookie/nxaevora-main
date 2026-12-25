@@ -132,6 +132,7 @@ void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
 u32 vk_present_before(u64 ago_ns, u32 presents) { return (void)ago_ns, (void)presents, 0; }
 int vk_rt_drawn_fresh(Surf* s) { return (void)s, 0; }
 int vk_rt_drawn_in(u64 lo, u64 hi, Surf** out, int max) { return (void)lo, (void)hi, (void)out, (void)max, 0; }
+u64 vk_rt_drawn_adds(void) { return 0; }
 Surf* vk_rt_group_for(u64 gva, u64 stride, u32 layers, u32 w, u32 h, const VkFmt* f) {
     return (void)gva, (void)stride, (void)layers, (void)w, (void)h, (void)f, NULL;
 }

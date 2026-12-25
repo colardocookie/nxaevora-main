@@ -6,6 +6,7 @@
    buffers), a ring its storage results are copied back into for the CPU, descriptor pools, and the resources to
    destroy once its work is done; none of them is reused before its last submission has finished. Ending a frame at a
    submit would reset them mid-draw, and wait for the GPU at every submit. */
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include "nx/runtime/platform/log.h"
@@ -17,6 +18,7 @@
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/vk/uma_own.h"
+#include "nx/gpu/vk/rec_sync.h"
 #include "nx/gpu/vk/land_sections.h"
 #include "nx/runtime/platform/plat.h"
 #include "common/utilities/common.h"
@@ -400,15 +402,18 @@ VkCommandBuffer vk_cmd(void) {
             /* the pool's command buffers may still be recording on the recording thread, and a pool is used by one
                thread at a time. A frame's slot only grows to its most submissions, so this is rare */
             vk_rec_sync();
+            const u32 add = vk_rec_cb_grow((u32)f->ncb, (g_perf_rec_sync & 2) != 0);
+            if ((u64)f->ncb + add > (u64)INT_MAX || (u64)(f->ncb + add) > SIZE_MAX / sizeof *f->cbs)
+                fatal("vulkan: out of memory for command buffers");
             VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
                                               .commandPool = f->pool,
                                               .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                                              .commandBufferCount = 1};
-            VkCommandBuffer* cbs = realloc(f->cbs, sizeof *cbs * (f->ncb + 1));
+                                              .commandBufferCount = add};
+            VkCommandBuffer* cbs = realloc(f->cbs, sizeof *cbs * (size_t)(f->ncb + (int)add));
             if (!cbs) fatal("vulkan: out of memory for command buffers");
             f->cbs = cbs;
             VK_OK(vkAllocateCommandBuffers(g_vk.dev, &ai, &f->cbs[f->ncb]));
-            f->ncb++;
+            f->ncb += (int)add;
         }
         vk_rec_begin(f->cbs[f->icb]);
         f->recording = 1;
@@ -618,6 +623,30 @@ void vk_submit_for_readback(void) {
     else
         __atomic_store_n(&g_perf_submit_why, SW_OTHER, __ATOMIC_RELAXED); /* no submission: no site left over */
     vk_rec_sync(); /* the immediate copy must follow the recorder's queue calls */
+}
+VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
+    if (!cbs || count == 0) {
+        WARN("vulkan: external submit without command buffers\n");
+        return VK_ERROR_UNKNOWN;
+    }
+    VkCommandBufferSubmitInfo* infos = calloc(count, sizeof *infos);
+    if (!infos) {
+        WARN("vulkan: out of memory for %u external command buffers\n", count);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    for (u32 i = 0; i < count; i++) {
+        infos[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+        infos[i].commandBuffer = cbs[i];
+    }
+    const VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                              .commandBufferInfoCount = count,
+                              .pCommandBufferInfos = infos};
+    vk_lock();
+    vk_rec_queue(g_vk.gfx);
+    const VkResult result = vkQueueSubmit2(g_vk.gfx, 1, &si, fence);
+    vk_unlock();
+    free(infos);
+    return result;
 }
 void vk_submit_after(VkSemaphore sem, u64 wait, u64 signal) {
     g_after[0] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = sem,

@@ -107,6 +107,20 @@ if(SNX_TRACY AND SNX_DEPLOY)
     message(STATUS "SNX_TRACY: no post-build deploy of the profiling runtime (a run of the profiled driver still puts "
                    "it beside its game)")
 endif()
+option(SNX_ASAGIRI "Build the runtime with the Asagiri renderer library" OFF)
+set(SNX_ASAGIRI_DIR "D:/.Developments/nxaevora/asagiri-renderer/asagiri-renderer" CACHE PATH
+    "Path to the Asagiri renderer library")
+if(SNX_ASAGIRI)
+    if(EXISTS "${SNX_ASAGIRI_DIR}/CMakeLists.txt")
+        # Asagiri's own tests are not part of the engine's tests
+        set(ASAGIRI_BUILD_TESTS OFF)
+        add_subdirectory("${SNX_ASAGIRI_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/asagiri")
+        message(STATUS "SNX_ASAGIRI: building the Asagiri renderer from ${SNX_ASAGIRI_DIR}")
+    else()
+        message(WARNING "SNX_ASAGIRI=ON, and ${SNX_ASAGIRI_DIR} has no CMakeLists.txt: "
+                        "the build continues without Asagiri")
+    endif()
+endif()
 # A project that adds ScarletNX (CPM, add_subdirectory) builds none of its tests unless it asks: a plain variable here
 # rather than BUILD_TESTING in the cache, which the including project's own tests read
 option(SNX_BUILD_TESTING "Build ScarletNX's tests (off when another project includes it)" ${PROJECT_IS_TOP_LEVEL})
