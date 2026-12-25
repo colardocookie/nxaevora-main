@@ -64,6 +64,13 @@ typedef struct {
     u32 branch_cond; /* with structured flow, the condition of the branch that ends the block, 0 for always */
     u32 branch_target; /* and the word a BRX that ends it goes to */
     u64 offset_size_mask; /* the slots whose size direct_offset_coords reads (ShaderInfo.tex_offset_size_mask) */
+    /* XS-1: the capture stored (SNX_SH_XFB_STORE): its buffers, the words buffer, the vertex index, each output
+       word's buffer and byte offset (the translator's xfb_buf and xfb_off), the strides and the position */
+    int xs_on;
+    u32 (*xs_slots)[SH_XFB_MASK_WORDS];
+    u32 xs_buf[4], xs_words, xs_pointer, xs_vertex, xs_position, xs_stride[4];
+    const u8* xs_bufmap;
+    const u16* xs_offmap;
 } DirectCtx;
 
 int g_shader_texture_arrays;
@@ -1076,12 +1083,61 @@ static void vertex_depth_fix(DirectCtx* c, u32 position, u32 push, u32 push_poin
 
 /* Transform feedback: each captured output's private vec4 (ShaderInfo.xfb) copied into its component outputs, the
    variables that carry the capture's offsets, before the program ends or emits a vertex */
+/* set the capture slot of one 4-byte word in a transform feedback buffer's mask */
+static void xfb_slot_set(u32 slots[4][SH_XFB_MASK_WORDS], u32 buffer, u32 offset) {
+    const u32 slot = offset / SH_XFB_SLOT_BYTES;
+    if (!slots || buffer >= 4 || slot >= SH_XFB_SLOTS) return;
+    slots[buffer][slot / SH_XFB_SLOT_BITS] |= 1u << (slot % SH_XFB_SLOT_BITS);
+}
+
 static void xfb_store(DirectCtx* c, u32 vec4, const u32* output_attrs, const u8* attr_private, u32 (*components)[4]) {
+    u32 values[32] = {0};
     for (u32 i = 0; i < 32; i++) {
         if (!attr_private[i]) continue;
-        u32 value = spv_emit_load(&c->emit, vec4, output_attrs[i]);
+        u32 value = values[i] = spv_emit_load(&c->emit, vec4, output_attrs[i]);
         for (u32 k = 0; k < 4; k++)
             spv_emit_store(&c->emit, components[i][k], spv_emit_vec4_extract(&c->emit, c->f32_type, value, k));
+    }
+    if (!c->xs_on) return;
+    /* XS-1: each captured word stored as transform feedback would write it, at slot * stride + offset of its buffer,
+       slot the vertex's place in the draw (VertexIndex - first_vertex). Only where slot < slots[b], the whole vertices
+       the bound buffer holds: a compare with no product, so no wrap. Every value is loaded before the branches */
+    u32 position = c->xs_position ? spv_emit_load(&c->emit, vec4, c->xs_position) : 0;
+    u32 vertex = spv_emit_load(&c->emit, c->u32_type, c->xs_vertex);
+    u32 first = spv_emit_load(&c->emit, c->u32_type,
+                              spv_emit_storage_access_u32(&c->emit, c->xs_pointer, c->xs_words, c->zero, c->zero));
+    u32 slot = spv_emit_isub_u32(&c->emit, c->u32_type, vertex, first);
+    for (u32 b = 0; b < 4; b++) {
+        if (!c->xs_buf[b]) continue;
+        u32 slots = spv_emit_load(&c->emit, c->u32_type,
+                                  spv_emit_storage_access_u32(&c->emit, c->xs_pointer, c->xs_words, c->zero,
+                                                              spv_emit_constant_u32(&c->emit, c->u32_type, 1 + b)));
+        u32 test = spv_emit_u_less(&c->emit, c->bool_type, slot, slots);
+        u32 yes = spv_emit_id(&c->emit), merge = spv_emit_id(&c->emit);
+        spv_emit_selection_merge(&c->emit, merge);
+        spv_emit_branch_conditional(&c->emit, test, yes, merge);
+        spv_emit_label(&c->emit, yes);
+        u32 base = spv_emit_imul_u32(&c->emit, c->u32_type, slot,
+                                     spv_emit_constant_u32(&c->emit, c->u32_type, c->xs_stride[b] / 4));
+        for (u32 word = 28; word < 160; word++) {
+            if (c->xs_bufmap[word] != b) continue;
+            u32 value;
+            if (word < 32) {
+                if (!position) continue;
+                value = spv_emit_vec4_extract(&c->emit, c->f32_type, position, word - 28);
+            } else {
+                if (!values[(word - 32) / 4]) continue; /* an output the program never writes: nothing to store */
+                value = spv_emit_vec4_extract(&c->emit, c->f32_type, values[(word - 32) / 4], (word - 32) % 4);
+            }
+            /* Count only actual stores, after the buffer and output checks above. */
+            xfb_slot_set(c->xs_slots, b, c->xs_offmap[word]);
+            u32 index = spv_emit_iadd_u32(&c->emit, c->u32_type, base,
+                                          spv_emit_constant_u32(&c->emit, c->u32_type, c->xs_offmap[word] / 4u));
+            spv_emit_store(&c->emit, spv_emit_storage_access_u32(&c->emit, c->xs_pointer, c->xs_buf[b], c->zero, index),
+                           spv_emit_bitcast(&c->emit, c->u32_type, value));
+        }
+        spv_emit_branch(&c->emit, merge);
+        spv_emit_label(&c->emit, merge);
     }
 }
 
@@ -3432,13 +3488,6 @@ static int structure_step(DirectCtx* c, StructEmit* se) {
     return SE_DONE;
 }
 
-/* set the capture slot of one 4-byte word in a transform feedback buffer's mask */
-static void xfb_slot_set(u32 slots[4][SH_XFB_MASK_WORDS], u32 buffer, u32 offset) {
-    const u32 slot = offset / SH_XFB_SLOT_BYTES;
-    if (!slots || buffer >= 4 || slot >= SH_XFB_SLOTS) return;
-    slots[buffer][slot / SH_XFB_SLOT_BITS] |= 1u << (slot % SH_XFB_SLOT_BITS);
-}
-
 static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, ShaderInfo* si, size_t* word_count,
                      int can_flush, int can_preserve, int can_preserve_f64, int can_subgroup) {
     u32 clip;
@@ -4758,7 +4807,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
     u16 xfb_off[160] = {0};
     u32 xfb_components[32][4] = {{0}};
     u32 xfb_slots[4][SH_XFB_MASK_WORDS] = {{0}};
-    int xfb_on = 0;
+    int xfb_on = 0, xs_mode = 0; /* XS-1: the capture stored, with no transform feedback decorations */
     memset(xfb_buf, 0xFF, sizeof xfb_buf);
     u32 clip_output = 0, clip_count = 0;
     u32 depth_output = 0, interfaces[384], count = 0;
@@ -4833,12 +4882,13 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
                     xfb_off[word] = (u16)(w * 4);
                     xfb_on = 1;
                 }
+        xs_mode = xfb_on && stage == ST_VS && (si->clip_enable & SNX_SH_XFB_STORE);
         if (position_used) {
             position = per_vertex ? spv_emit_interface_variable(&c->emit, 3, vec4, c->u32_type, per_vertex, 0, 0, 0)
                                   : spv_emit_position_output(&c->emit, vec4);
             interfaces[count++] = position;
             /* the position is a built-in: captured only whole, its four words in order in one buffer */
-            if (xfb_buf[28] != 0xFF && xfb_buf[29] == xfb_buf[28] && xfb_buf[30] == xfb_buf[28] &&
+            if (!xs_mode && xfb_buf[28] != 0xFF && xfb_buf[29] == xfb_buf[28] && xfb_buf[30] == xfb_buf[28] &&
                 xfb_buf[31] == xfb_buf[28] && xfb_off[29] == xfb_off[28] + 4 && xfb_off[30] == xfb_off[28] + 8 &&
                 xfb_off[31] == xfb_off[28] + 12) {
                 spv_emit_xfb_capture(&c->emit, position, xfb_buf[28], si->xfb.stride[xfb_buf[28]], xfb_off[28]);
@@ -4861,7 +4911,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
                         u32 word = 32 + 4 * i + k;
                         xfb_components[i][k] = spv_emit_output_component(&c->emit, c->f32_type, i, k);
                         interfaces[count++] = xfb_components[i][k];
-                        if (xfb_buf[word] != 0xFF) {
+                        if (!xs_mode && xfb_buf[word] != 0xFF) {
                             spv_emit_xfb_capture(&c->emit, xfb_components[i][k], xfb_buf[word],
                                                  si->xfb.stride[xfb_buf[word]], xfb_off[word]);
                             xfb_slot_set(xfb_slots, xfb_buf[word], xfb_off[word]);
@@ -5098,6 +5148,32 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
             interfaces[count++] = c->smap;
         }
     }
+    /* XS-1: the capture buffers and the store's words in the storage buffer bindings after the program's own. A
+       program whose own leave no room for them is translated without the stores (the renderer falls back) */
+    if (xs_mode && ngbuf + (int)SNX_XS_BUFFERS <= 16) {
+        u32 array = spv_emit_type_runtime_array(&c->emit, c->u32_type, 4);
+        u32 structure = spv_emit_type_struct_one(&c->emit, array);
+        c->xs_pointer = spv_emit_type_storage_pointer(&c->emit, c->u32_type);
+        for (u32 b = 0; b < 4; b++) {
+            if (!si->xfb.count[b] || si->xfb.stride[b] < 4) continue;
+            c->xs_buf[b] = spv_emit_storage_buffer(&c->emit, structure, shader_vk_set(stage),
+                                                   SNX_VKB_SSBO + (u32)ngbuf + b);
+            c->xs_stride[b] = si->xfb.stride[b];
+            interfaces[count++] = c->xs_buf[b];
+        }
+        c->xs_words = spv_emit_storage_buffer(&c->emit, structure, shader_vk_set(stage), SNX_VKB_SSBO + (u32)ngbuf + 4);
+        interfaces[count++] = c->xs_words;
+        if (!vertex_index) {
+            vertex_index = spv_emit_builtin_input_u32(&c->emit, c->u32_type, 42);
+            interfaces[count++] = vertex_index;
+        }
+        c->xs_vertex = vertex_index;
+        c->xs_position = position;
+        c->xs_bufmap = xfb_buf;
+        c->xs_offmap = xfb_off;
+        c->xs_slots = xfb_slots;
+        c->xs_on = 1;
+    }
     u32 shared_array = 0, shared_element_pointer = 0, shared_words = 0;
     if (needs_shared) {
         shared_words = ((u32)si->shared_size + 3) / 4;
@@ -5115,7 +5191,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         interfaces[count++] = push;
     }
     spv_emit_entry_str(&c->emit, (SpvShaderStage)stage, fn, "main", interfaces, count); /* ST_ is SPIR-V's model */
-    if (xfb_on) {
+    if (xfb_on && !xs_mode) {
         spv_emit_capability(&c->emit, 53);               /* TransformFeedback */
         spv_emit_execution_mode(&c->emit, fn, 11, 0, 0); /* Xfb */
     }

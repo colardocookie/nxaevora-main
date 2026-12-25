@@ -168,6 +168,10 @@ extern int g_shader_maximal_reconvergence;
 /* in clip_enable: a later stage before rasterization (tessellation or geometry) follows, and the last one applies
    the depth mode and the clip distances */
 #define SNX_SH_NOT_LAST (1u << 31)
+/* in clip_enable, a vertex program's only (XS-1): its capture is stored to storage buffers, not by transform feedback.
+   The capture buffer b is at SNX_VKB_SSBO + ngbuf + b and the store's words (first_vertex, slots[4]) at + 4 */
+#define SNX_SH_XFB_STORE (1u << 30)
+#define SNX_XS_BUFFERS   5u /* the store's bindings after the program's own: four buffers and the words */
 /* the descriptor set of a stage's bindings */
 int shader_vk_set(int stage);
 /* can_flush: how the module gets the console's FP32 flush to zero (FTZ on FADD, FMUL and FFMA). SH_FTZ_EMULATE: a

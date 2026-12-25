@@ -804,6 +804,11 @@ add_dependencies(snx-test-temporal-upscaler-boundary snx-test-upscaler-standin-0
                  snx-test-upscaler-standin-2 snx-test-upscaler-standin-3 snx-test-upscaler-standin-4)
 add_test(NAME upscaler_boundary COMMAND snx-test-temporal-upscaler-boundary ${snx_upscaler_standins})
 # NGX's lifetimes in DLSS's module (msvc/upscaler_dlss/dlss_core.h) against a stand-in NGX, with no SDK
+add_executable(snx-test-upscaler-depth upscaler_depth.c)
+snx_test_target(snx-test-upscaler-depth 11)
+target_link_libraries(snx-test-upscaler-depth PRIVATE Vulkan::Headers)
+add_test(NAME upscaler_depth COMMAND snx-test-upscaler-depth)
+
 add_executable(snx-test-temporal-dlss-core upscaler_boundary/dlss_core.cpp)
 target_sources(snx-test-temporal-dlss-core PRIVATE upscaler_boundary/dlss_eval.cpp upscaler_boundary/dlss_record.cpp)
 target_link_libraries(snx-test-temporal-dlss-core PRIVATE Vulkan::Headers)
@@ -1023,7 +1028,7 @@ add_test(NAME sample_peek COMMAND snx-test-sample-peek)
 add_executable(snx-test-barrier-coalesce barrier_coalesce.c)
 snx_test_target(snx-test-barrier-coalesce 11)
 add_test(NAME barrier_coalesce COMMAND snx-test-barrier-coalesce)
-foreach(t dyn_ubo own_arena submit_us slice_begin)
+foreach(t dyn_ubo own_arena xs_batch submit_us slice_begin)
     string(REPLACE "_" "-" suffix "${t}")
     add_executable(snx-test-${suffix} ${t}.c)
     snx_test_target(snx-test-${suffix} 11)
@@ -1062,6 +1067,11 @@ add_executable(snx-test-xfb-order xfb_order.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/
 snx_test_target(snx-test-xfb-order 11)
 target_include_directories(snx-test-xfb-order PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME xfb_order COMMAND snx-test-xfb-order)
+
+add_executable(snx-test-atlas-fresh atlas_fresh.c)
+snx_test_target(snx-test-atlas-fresh 11)
+target_link_libraries(snx-test-atlas-fresh PRIVATE snx_nx_flags)
+add_test(NAME atlas_fresh COMMAND snx-test-atlas-fresh)
 
 add_executable(snx-test-frame-log frame_log.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/frame_log.c")
 snx_test_target(snx-test-frame-log 11)

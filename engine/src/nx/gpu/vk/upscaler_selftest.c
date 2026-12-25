@@ -12,6 +12,7 @@
 #include "nx/gpu/vk/vk.h"
 #include "common/gpu/vk/vk_common.h"
 #include "nx/gpu/vk/upscaler.h"
+#include "nx/gpu/vk/upscaler_depth.h"
 #include "nx/gpu/vk/upscaler_selftest.h"
 #include "nx/runtime/arceus_graphics.h"
 #include "nx/gpu/vk/temporal_math.h"
@@ -57,6 +58,7 @@ static struct {
     u8* staging_bytes;
     u64 staging_size;
     const SnxUpscalerApi* api;
+    VkFormat depth_format;
     VkFormat motion_format; /* the vectors' images: two halves for dlss, four for the others */
     VkFormat output_format; /* the adapter's own since ABI 5: four 32 bit floats, or B10G11R11 */
     int render_preset; /* SNX_UPSCALER_PRESET_*: what the self-test hands NGX, as the game does */
@@ -572,6 +574,12 @@ static int device_make(void) {
     }
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(g.physical, &props);
+    /* Match vk_zt_format(0x14) on the self-test's own device. The renderer and g_vk.phys are not initialized. */
+    VkFormatProperties depth;
+    vkGetPhysicalDeviceFormatProperties(g.physical, VK_FORMAT_D24_UNORM_S8_UINT, &depth);
+    g.depth_format = depth.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
+                         ? VK_FORMAT_D24_UNORM_S8_UINT
+                         : VK_FORMAT_D32_SFLOAT_S8_UINT;
     /* the device is asked for 1.2 features and made at 1.2 (1.3 for XeSS): the physical device must be that */
     if (props.apiVersion < (g.at13 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2)) {
         LOG(ST "FAIL: the physical device %s is Vulkan %u.%u, below %s\n", props.deviceName,
@@ -702,7 +710,7 @@ static int device_make(void) {
 }
 
 static int picture_make(Picture* p, VkFormat format, u32 w, u32 h, VkImageUsageFlags usage) {
-    const int is_depth = format == VK_FORMAT_D24_UNORM_S8_UINT;
+    const int is_depth = is_depth_fmt(format);
     const VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                                   .imageType = VK_IMAGE_TYPE_2D,
                                   .format = format,
@@ -744,7 +752,7 @@ static void picture_free(Picture* p) {
 }
 
 static VkImageAspectFlags aspects(const Picture* p) {
-    return p->format == VK_FORMAT_D24_UNORM_S8_UINT ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
+    return is_depth_fmt(p->format) ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
                                                     : VK_IMAGE_ASPECT_COLOR_BIT;
 }
 
@@ -854,7 +862,7 @@ static int submit(void) {
 static void upload(const Picture* p, u64 offset, VkImageLayout then) {
     const VkBufferImageCopy region = {
         .bufferOffset = offset,
-        .imageSubresource = {p->format == VK_FORMAT_D24_UNORM_S8_UINT ? VK_IMAGE_ASPECT_DEPTH_BIT
+        .imageSubresource = {is_depth_fmt(p->format) ? VK_IMAGE_ASPECT_DEPTH_BIT
                                                                         : VK_IMAGE_ASPECT_COLOR_BIT,
                              0, 0, 1},
         .imageExtent = {p->w, p->h, 1}};
@@ -867,7 +875,7 @@ static void upload(const Picture* p, u64 offset, VkImageLayout then) {
    adapter that reads from the first texel only */
 static void crop(const Picture* from, const Picture* to, int x, int y) {
     const VkImageAspectFlags aspect =
-        to->format == VK_FORMAT_D24_UNORM_S8_UINT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        is_depth_fmt(to->format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     const VkImageCopy region = {.srcSubresource = {aspect, 0, 0, 1},
                                 .srcOffset = {x, y, 0},
                                 .dstSubresource = {aspect, 0, 0, 1},
@@ -1031,14 +1039,14 @@ static int pictures_make(Session* s, const Inputs* in, const SnxUpscalerTraits* 
     if (stopped() || !idle()) return 0; /* no pictures are made after the run stopped */
     pictures_free(s);
     if (!picture_make(&s->colour, VK_FORMAT_B10G11R11_UFLOAT_PACK32, rw, rh, traits->colour_usage) ||
-        !picture_make(&s->depth, VK_FORMAT_D24_UNORM_S8_UINT, rw, rh, traits->depth_usage) ||
+        !picture_make(&s->depth, g.depth_format, rw, rh, traits->depth_usage) ||
         !picture_make(&s->motion, g.motion_format, rw, rh, traits->motion_usage) ||
         !output_supported(in, traits->output_usage) ||
         !picture_make(&s->output, g.output_format, (u32)in->ow, (u32)in->oh, traits->output_usage))
         return 0;
     if (in->whole || (in->w == in->rw && in->h == in->rh)) return 1;
     return picture_make(&s->wide_colour, VK_FORMAT_B10G11R11_UFLOAT_PACK32, (u32)in->w, (u32)in->h, 0) &&
-           picture_make(&s->wide_depth, VK_FORMAT_D24_UNORM_S8_UINT, (u32)in->w, (u32)in->h, 0) &&
+           picture_make(&s->wide_depth, g.depth_format, (u32)in->w, (u32)in->h, 0) &&
            picture_make(&s->wide_motion, g.motion_format, (u32)in->w, (u32)in->h, 0);
 }
 
@@ -1103,7 +1111,7 @@ static int context_ready(Session* s, const Inputs* in, const TemporalUpscalerCon
                                     .queue_family = g.family,
                                     .flags = flags,
                                     .colour_format = VK_FORMAT_B10G11R11_UFLOAT_PACK32,
-                                    .depth_format = VK_FORMAT_D24_UNORM_S8_UINT,
+                                    .depth_format = g.depth_format,
                                     .motion_format = g.motion_format,
                                     .output_format = g.output_format,
                                     .folder = ".",
@@ -1234,7 +1242,7 @@ static int frame_run(Session* s, const Inputs* in, int i, const Variant* v, int 
     numbers.reset = temporal_upscaler_reset(numbers.reset, s->published, &s->evaluated_with);
     /* the frame's three images, frozen, into the pictures the adapter reads */
     memcpy(g.staging_bytes, in->colour + (size_t)i * pixels, pixels * 4);
-    memcpy(g.staging_bytes + pixels * 4, in->depth + (size_t)i * pixels, pixels * 4);
+    upscaler_depth_pack(g.staging_bytes + pixels * 4, in->depth + (size_t)i * pixels, pixels, g.depth_format);
     /* the vectors as the image's format takes them: four halves a texel, or two for a two-channel image */
     selftest_motion_pack((u16*)(void*)(g.staging_bytes + pixels * 8), in->motion + (size_t)i * pixels * 4, pixels,
                          g.motion_format == VK_FORMAT_R16G16_SFLOAT);
