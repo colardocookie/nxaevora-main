@@ -44,7 +44,8 @@ static const char* xfb_path;
 static const char* passthrough_paths[6];
 static const char* structured_paths[2];
 static const char* fswzadd_path;
-static char* fixture_paths[94];
+static const char* blend_paths[2];
+static char* fixture_paths[96];
 static size_t fixture_count;
 
 static const char* fixture_path(const char* directory, const char* name) {
@@ -132,7 +133,7 @@ static u32* translate_with_rt_masks(const u64* instructions, int count, int stag
     memset(info, 0, sizeof *info);
     info->rt_int_mask = rt_mask;
     info->rt_sint_mask = rt_signed;
-    if (stage == ST_VS) info->clip_enable = rt_mask;
+    if (stage == ST_VS) info->stage_key.clip_enable = rt_mask;
     if (stage == ST_CS) {
         info->cs_local[0] = info->cs_local[1] = info->cs_local[2] = 1;
         info->shared_size = 16;
@@ -622,6 +623,47 @@ static void save_fixture(const char* path, const u32* code, size_t words) {
     }
     int closed = fclose(out) == 0;
     check(written && closed, "shader fixture written");
+}
+
+static void blend_outputs(void) {
+    size_t slots;
+    u64* program = guest_program(NULL, 0, NULL, &slots);
+    if (!program) {
+        check(0, "blend program allocated");
+        return;
+    }
+    set_sph(program, 18, 0xff);
+    for (u32 dual = 0; dual < 2; dual++) {
+        ShaderInfo info = {.stage_key.dual_src = dual};
+        size_t words = 0;
+        u32* code = spirv_of(program, slots * sizeof *program, ST_FS, &info, &words, 1, 1, 1, 1);
+        check_translated(code, &info, "two fragment colors translate");
+        if (!code) continue;
+        check(info.stage_key.dual_src == dual, "the translated shader retains its blend key");
+        u32 ids[2] = {0}, locations[2] = {0}, count = 0, indexed = 0;
+        for (size_t i = 5; i < words;) {
+            u32 width = code[i] >> 16;
+            if (!width || width > words - i) break;
+            if ((code[i] & 0xffff) == 71 && width == 4) { /* OpDecorate */
+                if (code[i + 2] == 30) {
+                    if (count < 2) {
+                        ids[count] = code[i + 1];
+                        locations[count] = code[i + 3];
+                    }
+                    count++;
+                }
+                if (code[i + 2] == 32 && code[i + 3] == 1) indexed = code[i + 1];
+            }
+            i += width;
+        }
+        check(count == 2 && ids[0] != ids[1] && locations[0] == 0 && locations[1] == 1 - dual,
+              "only the secondary blend source shares location zero");
+        check(count_opcode(code, words, 71, 32) == (int)dual && indexed == (dual ? ids[1] : 0),
+              "only the secondary blend source has Index 1");
+        save_fixture(blend_paths[dual], code, words);
+        free(code);
+    }
+    free(program);
 }
 
 static int has_glsl_abs(const u32* code, size_t words) {
@@ -1619,7 +1661,7 @@ static u32* translate_stage(const u64* instructions, int count, int stage, const
     if (!code) return NULL;
     memset(info, 0, sizeof *info);
     info->rt_int_mask = primitive;
-    if (stage == ST_TCS) info->clip_enable = SNX_SH_NOT_LAST;
+    if (stage == ST_TCS) info->stage_key.clip_enable = SNX_SH_NOT_LAST;
     u32* result = spirv_of(code, slots * sizeof *code, stage, info, words, 1, 1, 1, 1);
     free(code);
     return result;
@@ -3221,11 +3263,14 @@ int main(int argc, char** argv) {
             structured_paths[i] = fixture_path(argv[1], name);
         }
         fswzadd_path = fixture_path(argv[1], "fswzadd");
-        if (fixture_count != 94) {
+        blend_paths[0] = fixture_path(argv[1], "mrt");
+        blend_paths[1] = fixture_path(argv[1], "dual_src");
+        if (fixture_count != 96) {
             fprintf(stderr, "failed to allocate fixture paths\n");
             return 2;
         }
     }
+    blend_outputs();
     audit_shader_regressions();
     dc_color_compare();
     unfed_fragment_input();

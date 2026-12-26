@@ -1115,7 +1115,8 @@ extern u32 g_vk_stage_sets; /* sets in the pipeline layout: 5, or 2 without the 
      VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT | VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)
 void vk_pipeline_init(void);
 /* the shader at gva (after a VertexA program at gva_a, or 0), keyed by its integer attributes (vertex) or textures and
-   targets (fragment), rt_int the tessellation and geometry primitives, clip the clip distances and SNX_SH_NOT_LAST,
+   targets (fragment), rt_int the tessellation and geometry primitives, clip the clip distances and SNX_SH_NOT_LAST
+   (for fragments the dual-source flag instead),
    xfb what transform feedback captures (ShaderInfo.xfb, or NULL), txq ShaderInfo.txq_fixed (fragment, or NULL). The
    translator reads ch's bound constant buffers (ch->cbind) to resolve indirect branches */
 VkSh* vk_shader_get(const GpuChannel* ch, u64 gva, u64 gva_a, int stage, u64 int_mask, u64 sint_mask, u32 rt_int,
@@ -1141,6 +1142,7 @@ typedef struct {
         u32 stride;  /* only without has_dynamic_stride, else 0 */
     } bind[33];      /* bindings 0..nbind-1: a binding per attribute at most, and one for constant attributes */
     u32 ncolor;
+    u32 dual_src; /* fragment color 1 feeds the blend on attachment 0 */
     u32 color[8];
     u32 depth, stencil;
     struct {
@@ -1152,6 +1154,22 @@ typedef struct {
     u32 alpha_to_coverage; /* the 3D engine's ANTI_ALIAS_ALPHA_CONTROL bit 0: the fragment's alpha thins its coverage */
     u32 arrays;   /* the sets with texture arrays: its layout, vk_playout(arrays) */
 } PipeKey;
+
+static inline int vk_src1_factor(u32 f) {
+    return f == VK_BLEND_FACTOR_SRC1_COLOR || f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR ||
+           f == VK_BLEND_FACTOR_SRC1_ALPHA || f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+}
+/* Color 1 moves to location 0. Higher statically used locations must still fit the dual-source limit. */
+static inline int vk_dual_src(u32 outputs, u32 enabled, u32 sc, u32 dc, u32 color_op, u32 sa, u32 da, u32 alpha_op) {
+    const u32 limit = g_vk.props.limits.maxFragmentDualSrcAttachments;
+    if (!enabled || !g_vk.feat.dualSrcBlend || !limit || !(outputs & 0xf0)) return 0;
+    if (limit < 8 && ((outputs & ~0xffu) >> (4 * limit))) return 0;
+    const int color = color_op == VK_BLEND_OP_ADD || color_op == VK_BLEND_OP_SUBTRACT;
+    const int alpha = alpha_op == VK_BLEND_OP_ADD || alpha_op == VK_BLEND_OP_SUBTRACT;
+    return (color && (vk_src1_factor(sc) || vk_src1_factor(dc))) ||
+           (alpha && (vk_src1_factor(sa) || vk_src1_factor(da)));
+}
+
 /* the pipeline for k, made when new and waited for while a worker makes it: NULL only when it can't be made */
 VkPipeline vk_pipeline_get(const PipeKey* k);
 /* the threads making new pipelines: setting (pipeline_threads) when it is one or more, else a quarter of cpus, two

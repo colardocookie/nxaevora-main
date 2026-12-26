@@ -68,8 +68,10 @@ typedef struct {
     u32 in_mask;       /* generic attributes 0-31 read */
     u32 attr_int_mask; /* key: vertex attributes of integer formats, and of those the signed ones */
     u32 attr_sint_mask;
-    u32 clip_enable; /* key: the clip distances the 3D engine enables (SetUserClipEnable), the only ones written, and
-                        SNX_SH_NOT_LAST */
+    union { /* stage-specific key word 6, shared with the on-disk shader records */
+        u32 clip_enable; /* pre-rasterization: SetUserClipEnable, SNX_SH_NOT_LAST and SNX_SH_XFB_STORE */
+        u32 dual_src;    /* fragment: color 1 is the second blend source for attachment 0 */
+    } stage_key;
     int uses_position_in, uses_clip_mask, writes_layer, writes_point_size;
     /* FP32 arithmetic asking to flush denormals (FTZ/FMZ), and FP32 arithmetic that doesn't. Only flush in every
        FADD, FMUL and FFMA lets the module declare flushing, as Eden declares DenormFlushToZero */
