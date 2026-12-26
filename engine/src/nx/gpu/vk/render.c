@@ -1654,7 +1654,7 @@ static u32 image_variant(const GpuChannel* ch, int stage, const VkSh* s, u32* si
    is drawn */
 typedef struct {
     u64 tm, ts, dm;
-    u32 rm, rs, df, unfed;
+    u32 rm, rs, df, unfed, dual_src;
     u32 txq[3]; /* ShaderInfo.txq_fixed: nothing sets it yet */
 } FsKey;
 /* the integer color targets (rm, signed rs) the registers name, which key the fragment shader's outputs */
@@ -1759,14 +1759,14 @@ static struct {
 } g_spatial;
 /* the fragment shader at addr in the variant fk names, s0 when it names none */
 static VkSh* fs_variant(GpuChannel* ch, u64 addr, VkSh* s0, const FsKey* fk) {
-    if (!fk->tm && !fk->rm && !fk->rs && !fk->dm && !fk->unfed && !fk->txq[0]) return s0;
-    return vk_shader_get(ch, addr, 0, ST_FS, fk->tm, fk->ts, fk->rm, fk->rs, 0, fk->dm, fk->df, fk->unfed, NULL,
-                         fk->txq);
+    if (!fk->tm && !fk->rm && !fk->rs && !fk->dm && !fk->unfed && !fk->txq[0] && !fk->dual_src) return s0;
+    return vk_shader_get(ch, addr, 0, ST_FS, fk->tm, fk->ts, fk->rm, fk->rs, fk->dual_src, fk->dm, fk->df,
+                         fk->unfed, NULL, fk->txq);
 }
 /* 1 when no variant key selects another program: every field of fk is zero. */
 static int fs_key_zero(const FsKey* fk) {
     return !fk->tm && !fk->ts && !fk->dm && !fk->rm && !fk->rs && !fk->df && !fk->unfed && !fk->txq[0] &&
-           !fk->txq[1] && !fk->txq[2];
+           !fk->txq[1] && !fk->txq[2] && !fk->dual_src;
 }
 
 VkImageViewType vk_tex_view_type(const ShTex* st) {
@@ -3407,6 +3407,7 @@ static int draw_key(const GpuChannel* ch, const DrawShaders* sh, const VkSh* fs,
     memset(pl, 0, sizeof *pl);
     k->vs = vs->mod;
     k->fs = fs ? fs->mod : VK_NULL_HANDLE;
+    k->dual_src = fs && fs->si.stage_key.dual_src;
     k->depth_clamp = g_vk.feat.depthClamp && vk_render_depth_clamp(r);
     /* PROVOKING_VERTEX (0x5A1): 1 the last vertex, GL's and NVN's default, 0 the first, Vulkan's */
     k->provoking_last = (r[0x5A1] & 1) && g_vk.has_provoking_last;
@@ -3565,6 +3566,7 @@ static int draw_key(const GpuChannel* ch, const DrawShaders* sh, const VkSh* fs,
                            ((cm & 0xF0) ? VK_COLOR_COMPONENT_G_BIT : 0) |
                            ((cm & 0xF00) ? VK_COLOR_COMPONENT_B_BIT : 0) |
                            ((cm & 0xF000) ? VK_COLOR_COMPONENT_A_BIT : 0);
+        if (k->dual_src && i == 1) k->blend[i].mask = 0;
         AoBlend blend = {0};
         if (slot_blend(r, i, rt[i], &blend)) {
             k->blend[i].en = blend.enable;
@@ -4155,7 +4157,7 @@ static int capture_take(GpuChannel* ch, int staged, u32 topology, int indexed, u
 static int xs_capture_status(const GpuChannel* ch, const VkSh* vs, const ShXfb* key, u32 topology, int indexed,
                              u32 count, u32 instances) {
     const u32* r = ch->r3d;
-    if (!(vs->si.clip_enable & SNX_SH_XFB_STORE) || vs->si.ngbuf + (int)SNX_XS_BUFFERS > 16) return XSF_BUFFERS;
+    if (!(vs->si.stage_key.clip_enable & SNX_SH_XFB_STORE) || vs->si.ngbuf + (int)SNX_XS_BUFFERS > 16) return XSF_BUFFERS;
     if (indexed) return XSF_INDEXED;
     if (instances > 1) return XSF_INSTANCED;
     if (topology != 0 && topology != 1 && topology != 4) return XSF_TOPOLOGY; /* point, line and triangle lists */
@@ -4306,8 +4308,20 @@ retry:
     const int foliage_on = vk_foliage_on();
     const int vfog_on = vk_vfog_on();
     const int bls_on = vk_bls_on();
-    const int targets_early = g_vk_watch != NULL || ao_on || foliage_on || vfog_on || bls_on;
+    const int check_src1 = sh.fs0 && (sh.fs0->si.sph[18] & 0xf0) && r[0x4D8] && g_vk.feat.dualSrcBlend &&
+                           !((r[0x671] & 1) && g_vk.feat.logicOp);
+    const int targets_early = g_vk_watch != NULL || ao_on || foliage_on || vfog_on || bls_on || check_src1;
     if (targets_early) draw_targets(ch, rt, &zt, &n);
+    int dual_src = 0;
+    if (check_src1 && n) {
+        AoBlend b;
+        if (slot_blend(r, 0, rt[0], &b))
+            dual_src = vk_dual_src(sh.fs0->si.sph[18], b.enable, b.color_src, b.color_dst, b.color_op,
+                                   b.alpha_src, b.alpha_dst, b.alpha_op);
+        /* Keep rendering and pipeline attachment counts identical. Only unused trailing slots can exceed the limit. */
+        if (dual_src && n > g_vk.props.limits.maxFragmentDualSrcAttachments)
+            n = g_vk.props.limits.maxFragmentDualSrcAttachments;
+    }
     /* the AO hook: the draw's targets, before its textures are resolved. It records the AO passes before this draw. */
     if (ao_on) {
         AoBlend blends[8] = {{0}};
@@ -4325,6 +4339,11 @@ retry:
     PERF_DRAW_BEGIN(PD_FRAG);
     if (sh.fs0) {
         fs_key(ch, sh.fs0, fres, last->si.out_mask, sh.rt_int, sh.rt_sint, &fk);
+        if (dual_src) {
+            fk.dual_src = 1;
+            fk.rm &= ~2u; /* both blend sources use the floating-point format of target 0 */
+            fk.rs &= ~2u;
+        }
         /* BLS: the lit program's draw state, once and again when a printed value changes. Reads only. */
         if (bls_on) bls_lit_diag(r, sh.fs0, fres, n ? rt[0] : NULL, zt, n, count, indexed, draw_topo);
         static int ao_probed;
@@ -4886,6 +4905,8 @@ retry:
         pipe = vk_pipeline_get_async(k, allow_skip, &async_skipped);
     } else
         pipe = vk_pipeline_get_deferred(k);
+    /* The recorder may skip a pending bind even for a cached stand-in. Capture writes are needed by later draws. */
+    if ((xfb_on || xs_on) && g_settings.async_pipelines && pipe) pipe = vk_pipeline_resolve(pipe);
     if (!pipe) {
         if (xs_on && !async_skipped) vs->xs_refused = 1; /* XS-1 (D1-c): the next lookups take the plain program, no capture */
         draw_images_discard(&images);
@@ -5439,7 +5460,7 @@ retry:
             sk.depth = sk.stencil = 0;
             memset(sk.blend, 0, sizeof sk.blend);
             sk.blend[0].mask = 0xF;
-            sk.feedback = sk.logic_op = sk.alpha_to_coverage = 0;
+            sk.dual_src = sk.feedback = sk.logic_op = sk.alpha_to_coverage = 0;
             for (u32 i = 0; i < skin_made_n && !spipe; i++)
                 if (!memcmp(&skin_made[i].k, &sk, sizeof sk)) spipe = skin_made[i].pipe;
             if (!spipe && (spipe = vk_pipeline_get(&sk)) && skin_made_n < 32) {
@@ -5508,7 +5529,7 @@ retry:
             ok.color[0] = object.format;
             memset(ok.blend, 0, sizeof ok.blend);
             ok.blend[0].mask = 0xF;
-            ok.feedback = ok.logic_op = ok.alpha_to_coverage = 0;
+            ok.dual_src = ok.feedback = ok.logic_op = ok.alpha_to_coverage = 0;
             for (u32 i = 0; i < made_n && !opipe; i++)
                 if (!memcmp(&made[i].k, &ok, sizeof ok)) opipe = made[i].pipe;
             /* past the 64 kept here the pipeline table is asked each time: it keeps every one it made */

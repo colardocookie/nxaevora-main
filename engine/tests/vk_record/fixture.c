@@ -91,10 +91,13 @@ VkDescriptorSet vk_desc_alloc(VkDescriptorSetLayout layout) {
     return VK_NULL_HANDLE;
 }
 VkDescriptorPool vk_desc_pool_new(void) { return VK_NULL_HANDLE; }
-VkPipeline vk_pipeline_resolve(VkPipeline h) { return h; }
+#define DEFAULT_PIPE ((VkPipeline)1)
+#define PENDING_PIPE ((VkPipeline)2)
+#define FAILED_PIPE ((VkPipeline)3)
+VkPipeline vk_pipeline_resolve(VkPipeline h) { return h == FAILED_PIPE ? VK_NULL_HANDLE : h; }
 VkPipeline vk_pipeline_now(VkPipeline h, int* pending) {
-    *pending = 0;
-    return h;
+    *pending = h == PENDING_PIPE;
+    return *pending ? VK_NULL_HANDLE : vk_pipeline_resolve(h);
 }
 
 /* ------------------------------------------------------------ the list of what was made, and by whom */
@@ -190,6 +193,10 @@ void vkUpdateDescriptorSets(VkDevice dev, u32 n, const VkWriteDescriptorSet* wri
     (void)copies;
     (void)none;
 }
+void vkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pipe) {
+    assert(bp == VK_PIPELINE_BIND_POINT_GRAPHICS && pipe);
+    if (pipe != DEFAULT_PIPE) note(COMMAND, cb, "vkCmdBindPipeline", 0);
+}
 void vkCmdDraw(VkCommandBuffer cb, u32 vertices, u32 instances, u32 first_vertex, u32 first_instance) {
     (void)instances;
     (void)first_vertex;
@@ -225,6 +232,7 @@ static int g_threaded;
 static void begin(VkCommandBuffer cb) {
     memset(cb, 0, sizeof *cb);
     vk_rec_begin(cb);
+    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, DEFAULT_PIPE);
 }
 static void submit(VkCommandBuffer cb, u64 value) {
     const VkSemaphoreSubmitInfo none = {0}, signal = {.semaphore = (VkSemaphore)0x30, .value = value};
@@ -632,6 +640,51 @@ static void scenario_barrier(void) {
     CHECK(at == g_count && lock_is_free());
 }
 
+static void scenario_xfb(void) {
+    struct VkCommandBuffer_T buffer;
+    VkCommandBuffer cb = &buffer;
+    const VkBuffer buf = (VkBuffer)1;
+    const VkDeviceSize off = 0, size = 64;
+    const int who = queued_by(1);
+    size_t at = 0;
+    vk_lock();
+    begin(cb);
+    if (g_threaded) {
+        /* A skipped bind leaves an older, non-capturing pipeline in Vulkan. Neither draw may use it. */
+        rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, PENDING_PIPE);
+        rec_CmdBindTransformFeedbackBuffersEXT(cb, 0, 1, &buf, &off, &size);
+        rec_CmdBeginTransformFeedbackEXT(cb, 0, 0, NULL, NULL);
+        rec_CmdDraw(cb, 1, 1, 0, 0);
+        rec_CmdDrawIndexed(cb, 1, 1, 0, 0, 0);
+        rec_CmdEndTransformFeedbackEXT(cb, 0, 0, NULL, NULL);
+        /* A later successful bind cannot turn a suppressed begin into a matching end. */
+        rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, FAILED_PIPE);
+        rec_CmdBeginTransformFeedbackEXT(cb, 0, 0, NULL, NULL);
+        rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, DEFAULT_PIPE);
+        rec_CmdEndTransformFeedbackEXT(cb, 0, 0, NULL, NULL);
+    }
+    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)4);
+    rec_CmdBindTransformFeedbackBuffersEXT(cb, 0, 1, &buf, &off, &size);
+    rec_CmdBeginTransformFeedbackEXT(cb, 0, 0, NULL, NULL);
+    rec_CmdDraw(cb, 2, 1, 0, 0);
+    rec_CmdEndTransformFeedbackEXT(cb, 0, 1, &buf, &off);
+    rec_CmdDraw(cb, 3, 1, 0, 0);
+    submit(cb, 1);
+    vk_rec_sync();
+    vk_unlock();
+    expect(&at, BEGIN, NULL, who);
+    if (g_threaded) expect(&at, COMMAND, "vkCmdBindTransformFeedbackBuffersEXT", who);
+    expect(&at, COMMAND, "vkCmdBindPipeline", who);
+    expect(&at, COMMAND, "vkCmdBindTransformFeedbackBuffersEXT", who);
+    expect(&at, COMMAND, "vkCmdBeginTransformFeedbackEXT", who);
+    expect_draws(&at, cb, 2, 1, who);
+    expect(&at, COMMAND, "vkCmdEndTransformFeedbackEXT", who);
+    expect_draws(&at, cb, 3, 1, who);
+    expect(&at, END, NULL, who);
+    expect(&at, SUBMIT, NULL, who);
+    CHECK(at == g_count && lock_is_free());
+}
+
 int main(int argc, char** argv) {
     static const struct {
         const char* name;
@@ -643,7 +696,8 @@ int main(int argc, char** argv) {
                  {"unknown", scenario_unknown},
                  {"no-buffer", scenario_no_buffer},
                  {"wrap", scenario_wrap},
-                 {"barrier", scenario_barrier}};
+                 {"barrier", scenario_barrier},
+                 {"xfb", scenario_xfb}};
     if (argc != 3 || (strcmp(argv[1], "thread") && strcmp(argv[1], "once"))) {
         fprintf(stderr, "usage: fixture thread|once <scenario>\n");
         return 2;
@@ -651,6 +705,7 @@ int main(int argc, char** argv) {
     g_threaded = !strcmp(argv[1], "thread");
     g_settings.vulkan_recording_thread = g_threaded;
     t_who = 1;
+    g_settings.async_pipelines = !strcmp(argv[2], "xfb");
     vk_rec_init();
     CHECK(vk_rec_threaded() == g_threaded);
     if (!strcmp(argv[2], "failed-end")) scenario_failed_earlier(0);
