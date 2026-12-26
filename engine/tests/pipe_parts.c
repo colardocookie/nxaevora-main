@@ -252,17 +252,20 @@ static void test_dual_src(void) {
         for (int j = 0; j < 4; j++) {
             u32 f[4] = {0};
             f[j] = factors[i];
-            CHECK(vk_dual_src(0xff, 1, f[0], f[1], f[2], f[3]));
-            CHECK(!vk_dual_src(0xff, 0, f[0], f[1], f[2], f[3]));
+            CHECK(vk_dual_src(0xff, 1, f[0], f[1], VK_BLEND_OP_ADD, f[2], f[3], VK_BLEND_OP_MIN) == (j < 2));
+            CHECK(vk_dual_src(0xff, 1, f[0], f[1], VK_BLEND_OP_MIN, f[2], f[3], VK_BLEND_OP_ADD) == (j >= 2));
+            CHECK(vk_dual_src(0xff, 1, f[0], f[1], VK_BLEND_OP_SUBTRACT, f[2], f[3], VK_BLEND_OP_MAX) == (j < 2));
+            CHECK(vk_dual_src(0xff, 1, f[0], f[1], VK_BLEND_OP_MAX, f[2], f[3], VK_BLEND_OP_SUBTRACT) == (j >= 2));
+            CHECK(!vk_dual_src(0xff, 0, f[0], f[1], VK_BLEND_OP_ADD, f[2], f[3], VK_BLEND_OP_ADD));
         }
-    CHECK(!vk_dual_src(0xff, 1, VK_BLEND_FACTOR_SRC_COLOR, 0, 0, 0));
-    CHECK(!vk_dual_src(0xfff, 1, factors[0], 0, 0, 0));
-    CHECK(!vk_dual_src(0xf, 1, factors[0], 0, 0, 0));
+    CHECK(!vk_dual_src(0xff, 1, VK_BLEND_FACTOR_SRC_COLOR, 0, VK_BLEND_OP_ADD, 0, 0, VK_BLEND_OP_ADD));
+    CHECK(!vk_dual_src(0xfff, 1, factors[0], 0, VK_BLEND_OP_ADD, 0, 0, VK_BLEND_OP_ADD));
+    CHECK(!vk_dual_src(0xf, 1, factors[0], 0, VK_BLEND_OP_ADD, 0, 0, VK_BLEND_OP_ADD));
     PipeKey normal = example_key();
     normal.ncolor = 1;
     normal.blend[0].sc = factors[0];
     PipeKey dual = normal;
-    dual.dual_src = vk_dual_src(0xff, 1, factors[0], 0, 0, 0);
+    dual.dual_src = vk_dual_src(0xff, 1, factors[0], 0, VK_BLEND_OP_ADD, 0, 0, VK_BLEND_OP_ADD);
     CHECK(memcmp(&dual, &normal, sizeof dual));
     PipePartsOutState state;
     pipe_parts_fill_out(&dual, &state);
@@ -270,7 +273,7 @@ static void test_dual_src(void) {
     pipe_parts_fill_out(&normal, &state);
     CHECK(state.cba[0].srcColorBlendFactor == VK_BLEND_FACTOR_SRC_COLOR);
     g_vk.feat.dualSrcBlend = 0;
-    CHECK(!vk_dual_src(0xff, 1, factors[0], 0, 0, 0));
+    CHECK(!vk_dual_src(0xff, 1, factors[0], 0, VK_BLEND_OP_ADD, 0, 0, VK_BLEND_OP_ADD));
     pipe_parts_fill_out(&dual, &state);
     CHECK(state.cba[0].srcColorBlendFactor == VK_BLEND_FACTOR_SRC_COLOR);
 }

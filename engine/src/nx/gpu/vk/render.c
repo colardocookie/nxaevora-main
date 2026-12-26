@@ -4308,14 +4308,16 @@ retry:
     const int foliage_on = vk_foliage_on();
     const int vfog_on = vk_vfog_on();
     const int bls_on = vk_bls_on();
-    const int check_src1 = sh.fs0 && (sh.fs0->si.sph[18] & 0xf0) && r[0x4D8] && g_vk.feat.dualSrcBlend;
+    const int check_src1 = sh.fs0 && (sh.fs0->si.sph[18] & 0xf0) && r[0x4D8] && g_vk.feat.dualSrcBlend &&
+                           !((r[0x671] & 1) && g_vk.feat.logicOp);
     const int targets_early = g_vk_watch != NULL || ao_on || foliage_on || vfog_on || bls_on || check_src1;
     if (targets_early) draw_targets(ch, rt, &zt, &n);
     int dual_src = 0;
     if (check_src1 && n) {
         AoBlend b;
         if (slot_blend(r, 0, rt[0], &b))
-            dual_src = vk_dual_src(sh.fs0->si.sph[18], b.enable, b.color_src, b.color_dst, b.alpha_src, b.alpha_dst);
+            dual_src = vk_dual_src(sh.fs0->si.sph[18], b.enable, b.color_src, b.color_dst, b.color_op,
+                                   b.alpha_src, b.alpha_dst, b.alpha_op);
         /* Keep rendering and pipeline attachment counts identical. Only unused trailing slots can exceed the limit. */
         if (dual_src && n > g_vk.props.limits.maxFragmentDualSrcAttachments)
             n = g_vk.props.limits.maxFragmentDualSrcAttachments;

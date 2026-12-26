@@ -1160,11 +1160,14 @@ static inline int vk_src1_factor(u32 f) {
            f == VK_BLEND_FACTOR_SRC1_ALPHA || f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
 }
 /* Color 1 moves to location 0. Higher statically used locations must still fit the dual-source limit. */
-static inline int vk_dual_src(u32 outputs, u32 enabled, u32 sc, u32 dc, u32 sa, u32 da) {
+static inline int vk_dual_src(u32 outputs, u32 enabled, u32 sc, u32 dc, u32 color_op, u32 sa, u32 da, u32 alpha_op) {
     const u32 limit = g_vk.props.limits.maxFragmentDualSrcAttachments;
     if (!enabled || !g_vk.feat.dualSrcBlend || !limit || !(outputs & 0xf0)) return 0;
     if (limit < 8 && ((outputs & ~0xffu) >> (4 * limit))) return 0;
-    return vk_src1_factor(sc) || vk_src1_factor(dc) || vk_src1_factor(sa) || vk_src1_factor(da);
+    const int color = color_op == VK_BLEND_OP_ADD || color_op == VK_BLEND_OP_SUBTRACT;
+    const int alpha = alpha_op == VK_BLEND_OP_ADD || alpha_op == VK_BLEND_OP_SUBTRACT;
+    return (color && (vk_src1_factor(sc) || vk_src1_factor(dc))) ||
+           (alpha && (vk_src1_factor(sa) || vk_src1_factor(da)));
 }
 
 /* the pipeline for k, made when new and waited for while a worker makes it: NULL only when it can't be made */
