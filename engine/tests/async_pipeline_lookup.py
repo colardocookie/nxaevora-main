@@ -88,17 +88,20 @@ static void reset(void) {
 }
 typedef struct { struct { int ngbuf, nimg; } si; int xs_refused; } VkSh;
 static int g_perf_async_pipelines, g_vk_skipped, discarded;
+static struct { int async_pipelines; } g_settings;
+static VkPipeline vk_pipeline_resolve(VkPipeline h) { return h == STANDIN ? WAIT : h; }
 #define draw_images_discard(x) (++discarded)
 #define PERF_DRAW_RETURN() return 0
 #define WARN(...) ((void)0)
 """
 tests = r"""
+static VkPipeline cached;
 static int draw_mesh(VkSh* vs, VkSh* fs, VkSh* gs, VkSh* tcs, VkSh* tes, int xs_on, int xfb_on) {
     int bls_diff = 0, count = 36, instances = 1, async_skipped = 0;
     VkPipeline pipe;
     PipeKey key = 0;
     const PipeKey* k = &key;
-    if (0) return 0;
+    if (cached) pipe = cached;
 """ + draw + r"""
     return pipe;
 }
@@ -168,6 +171,16 @@ int main(void) {
     assert(discarded == 1 && g_vk_skipped == 1 && !v->xs_refused);
     assert(draw_mesh(v, NULL, NULL, NULL, NULL, 0, 1) == STANDIN);
     assert(draw_mesh(v, NULL, NULL, NULL, NULL, 1, 0) == STANDIN);
+    g_settings.async_pipelines = 1;
+    for (g_perf_async_pipelines = 0; g_perf_async_pipelines <= 1; ++g_perf_async_pipelines) {
+        for (cached = 0; cached <= STANDIN; cached += STANDIN) {
+            assert(draw_mesh(v, NULL, NULL, NULL, NULL, 0, 1) == WAIT);
+            assert(draw_mesh(v, NULL, NULL, NULL, NULL, 1, 0) == WAIT);
+            if (cached) assert(draw_mesh(v, NULL, NULL, NULL, NULL, 0, 0) == STANDIN);
+        }
+    }
+    cached = 0;
+    g_perf_async_pipelines = 1;
     for (int i = 0; i < 5; ++i) {
         v[i].si.ngbuf = 1;
         assert(draw_mesh(v, v+1, v+2, v+3, v+4, 0, 0) == STANDIN);

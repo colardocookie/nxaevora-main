@@ -4903,6 +4903,8 @@ retry:
         pipe = vk_pipeline_get_async(k, allow_skip, &async_skipped);
     } else
         pipe = vk_pipeline_get_deferred(k);
+    /* The recorder may skip a pending bind even for a cached stand-in. Capture writes are needed by later draws. */
+    if ((xfb_on || xs_on) && g_settings.async_pipelines && pipe) pipe = vk_pipeline_resolve(pipe);
     if (!pipe) {
         if (xs_on && !async_skipped) vs->xs_refused = 1; /* XS-1 (D1-c): the next lookups take the plain program, no capture */
         draw_images_discard(&images);
