@@ -235,7 +235,11 @@ int vk_rec_unknown(void) { return __atomic_load_n(&g_rec_unknown, __ATOMIC_ACQUI
 /* the run ends at once, nothing released: after a state a library left undefined (temporal.c upscaler_stop) */
 void vk_rec_end_run(int code) { plat_exit_now(code); }
 void vk_rec_mark_failed(void) { __atomic_store_n(&g_submit_failed, 1, __ATOMIC_RELEASE); }
+/* Recorder state belongs to a single command buffer. Graphics bindings survive a render pass boundary. */
+static int g_rec_unbound, g_rec_xfb_active;
 static void begin_run(const void* p) {
+    g_rec_unbound = 1;
+    g_rec_xfb_active = 0;
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (!VK_OK(vkBeginCommandBuffer(*(const VkCommandBuffer*)p, &bi))) vk_rec_mark_failed();
@@ -439,7 +443,6 @@ VkResult vk_rec_present_result(void) {
    dropped, as the GPU thread drops a draw without its pipeline (the recording thread's own flag: 1). With
    async_pipelines one still being made isn't waited for: its draws are dropped the same way (2) until a later frame
    binds it made. A new shader's compile, 60 to 400 ms on one driver, stalled the frame it first appeared in */
-static int g_rec_unbound;
 static u64 g_rec_dropped, g_rec_skipped;
 typedef struct {
     VkCommandBuffer cb;
@@ -706,10 +709,14 @@ static void xfb_run(const void* p) {
     const VkDeviceSize* offs = (const void*)(q + bn);
     if (x->what == 0)
         vkCmdBindTransformFeedbackBuffersEXT(x->cb, x->first, x->n, bufs, offs, (const void*)(q + bn + dn));
-    else if (x->what == 1)
+    else if (x->what == 1) {
+        if (g_rec_unbound || g_rec_xfb_active) return;
         vkCmdBeginTransformFeedbackEXT(x->cb, x->first, x->n, x->counters ? bufs : NULL, x->counters ? offs : NULL);
-    else
+        g_rec_xfb_active = 1;
+    } else if (g_rec_xfb_active) {
         vkCmdEndTransformFeedbackEXT(x->cb, x->first, x->n, x->counters ? bufs : NULL, x->counters ? offs : NULL);
+        g_rec_xfb_active = 0;
+    }
 }
 static void xfb_rec(VkCommandBuffer cb, int what, u32 first, u32 n, const VkBuffer* bufs, const VkDeviceSize* offs,
                     const VkDeviceSize* sizes) {
@@ -1021,6 +1028,7 @@ static void rendering_run(const void* p) {
                           .pColorAttachments = a,
                           .pDepthAttachment = x->depth ? &a[x->n] : NULL,
                           .pStencilAttachment = x->stencil ? &a[x->n + 1] : NULL};
+    g_rec_xfb_active = 0;
     vkCmdBeginRendering(x->cb, &ri);
 }
 void rec_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) {
