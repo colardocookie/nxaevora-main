@@ -372,8 +372,8 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 | `SNX_ARCEUS_PERF_OUT_POOL` | 1 | Reuse allocations for graphics results up to 64 KiB. Set 0 to disable. |
 | `SNX_ARCEUS_PERF_NVN_UNREF` | 1 | Release command lists before locking the object table at frame completion. Set 0 to disable. |
 | `SNX_ARCEUS_PERF_HOLD_WALK` | 7 | Add 1 for inline storage, 2 to skip disjoint lists and 4 to share page translations. Set 0 to disable. |
-| `SNX_ARCEUS_PERF_SUBMIT_US` | 1000 | Vulkan submission interval in microseconds, from 100 to 100000. The default is 1000 on Windows and Linux, and 6000 on Apple. Set 0 to use the platform default. |
-| `SNX_ARCEUS_PIPE_OVERLAP` | 0 | Pipeline overlap controls. Add 1 to signal the present syncpoint directly after the GPU result publish, wait and land when the release queue is empty and idle. Add 2 to supersede overwritten reports when no later live payload or syncpoint increment follows. Add 4 for bounded mid-pass slice deferral. The default is 0 on Windows and Linux, and 6 (bits 1 and 2) on Apple. Set 0 to disable all. |
+| `SNX_ARCEUS_PERF_SUBMIT_US` | 1000 (Apple: 6000) | Vulkan submission interval in microseconds, from 100 to 100000. An unset switch uses 1000 on Windows and Linux, and 6000 on Apple. An explicit 0 selects 1000 on every platform. |
+| `SNX_ARCEUS_PIPE_OVERLAP` | 0 (Apple: 6) | Pipeline overlap controls. Add 1 to signal the present syncpoint directly after the GPU result publish, wait and land when the release queue is empty and idle. Add 2 to supersede overwritten reports when no later live payload or syncpoint increment follows. Add 4 for bounded mid-pass slice deferral. An unset switch uses 0 on Windows and Linux, and 6 (bits 1 and 2) on Apple. An explicit 0 disables all bits on every platform. |
 | `SNX_ARCEUS_PERF_SLICE_BEGIN` | 0 | Recording-start slice timing. Set 1 to enable the slice timer from the start of recording. The default is 0 on all platforms. |
 
 The draw filter compares push constants, vertex buffer bindings and the index buffer within one command
