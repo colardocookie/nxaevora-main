@@ -45,6 +45,7 @@
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/maxwell/const_fast.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
+#include "nx/gpu/vk/ww_fast.h"
 #include "nx/gpu/vk/hold_walk.h"
 #include "nx/gpu/vk/pend_gain.h"
 #include "nx/gpu/vk/dyn_ubo.h"
@@ -819,6 +820,12 @@ static const char* apple_perf_env(const char* name, const char* fallback) {
     return value;
 }
 
+/* Cross-platform switches use the fallback only when the variable is absent. */
+static const char* default_perf_env(const char* name, const char* fallback) {
+    const char* value = getenv(name);
+    return value ? value : fallback;
+}
+
 int snx_main(int argc, char** argv) {
 #ifdef __APPLE__
     (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -997,21 +1004,21 @@ int snx_main(int argc, char** argv) {
         if (async_bad) WARN("SNX_ARCEUS_ASYNC_PIPELINES expects 0 or 1, keeping off\n");
         int tex_bind_bad;
         g_perf_tex_bind_fast =
-            vk_tex_bind_fast_parse(apple_perf_env("SNX_ARCEUS_PERF_TEX_BIND_FAST", "7"), &tex_bind_bad);
+            vk_tex_bind_fast_parse(default_perf_env("SNX_ARCEUS_PERF_TEX_BIND_FAST", "7"), &tex_bind_bad);
         if (tex_bind_bad) WARN("SNX_ARCEUS_PERF_TEX_BIND_FAST expects 0 through 7, using 0\n");
         int dedupe_bad;
-        g_perf_bind_dedupe = nvn_bind_dedupe_parse(apple_perf_env("SNX_ARCEUS_PERF_BIND_DEDUPE", "7"), &dedupe_bad);
+        g_perf_bind_dedupe = nvn_bind_dedupe_parse(default_perf_env("SNX_ARCEUS_PERF_BIND_DEDUPE", "7"), &dedupe_bad);
         if (dedupe_bad) WARN("SNX_ARCEUS_PERF_BIND_DEDUPE expects 0 through 7, using 0\n");
         int rec_sync_bad;
         g_perf_rec_sync = vk_rec_sync_parse(apple_perf_env("SNX_ARCEUS_PERF_REC_SYNC", "3"), &rec_sync_bad);
         if (rec_sync_bad) WARN("SNX_ARCEUS_PERF_REC_SYNC expects 0 through 3, keeping off\n");
         int own_pub_bad;
         g_perf_own_publish_batch =
-            vk_own_publish_batch_parse(apple_perf_env("SNX_ARCEUS_PERF_OWN_PUBLISH_BATCH", "1"), &own_pub_bad);
+            vk_own_publish_batch_parse(default_perf_env("SNX_ARCEUS_PERF_OWN_PUBLISH_BATCH", "1"), &own_pub_bad);
         if (own_pub_bad) WARN("SNX_ARCEUS_PERF_OWN_PUBLISH_BATCH expects 0 or 1, keeping off\n");
         int hash_skip_bad;
         g_perf_stage_hash_skip =
-            vk_stage_hash_skip_parse(apple_perf_env("SNX_ARCEUS_PERF_STAGE_HASH_SKIP", "1"), &hash_skip_bad);
+            vk_stage_hash_skip_parse(default_perf_env("SNX_ARCEUS_PERF_STAGE_HASH_SKIP", "1"), &hash_skip_bad);
         if (hash_skip_bad) WARN("SNX_ARCEUS_PERF_STAGE_HASH_SKIP expects 0 or 1, keeping off\n");
         int defer_clear_bad;
         g_perf_defer_clear = vk_defer_clear_parse(apple_perf_env("SNX_ARCEUS_PERF_DEFER_CLEAR", "3"), &defer_clear_bad);
@@ -1056,32 +1063,35 @@ int snx_main(int argc, char** argv) {
         g_perf_submit_ns = vk_submit_us_parse(apple_perf_env("SNX_ARCEUS_PERF_SUBMIT_US", "6000"), &submit_us_bad);
         if (submit_us_bad) WARN("SNX_ARCEUS_PERF_SUBMIT_US expects 0 or 100 through 100000, keeping 1000 us\n");
         int blit_bad;
-        g_perf_blit_async = vk_blit_async_parse(apple_perf_env("SNX_ARCEUS_PERF_BLIT_ASYNC", "1"), &blit_bad);
+        g_perf_blit_async = vk_blit_async_parse(default_perf_env("SNX_ARCEUS_PERF_BLIT_ASYNC", "1"), &blit_bad);
         if (blit_bad) WARN("SNX_ARCEUS_PERF_BLIT_ASYNC expects 0 or 1, keeping off\n");
         int guest_read_bad;
         g_perf_guest_read_gpu =
-            vk_guest_read_gpu_parse(apple_perf_env("SNX_ARCEUS_PERF_GUEST_READ_GPU", "3"), &guest_read_bad);
+            vk_guest_read_gpu_parse(default_perf_env("SNX_ARCEUS_PERF_GUEST_READ_GPU", "3"), &guest_read_bad);
         if (guest_read_bad) WARN("SNX_ARCEUS_PERF_GUEST_READ_GPU expects 0 through 3, keeping off\n");
         int copyable_bad;
         g_perf_copyable_fast =
-            vk_copyable_fast_parse(apple_perf_env("SNX_ARCEUS_PERF_COPYABLE_FAST", "7"), &copyable_bad);
+            vk_copyable_fast_parse(default_perf_env("SNX_ARCEUS_PERF_COPYABLE_FAST", "7"), &copyable_bad);
         if (copyable_bad) WARN("SNX_ARCEUS_PERF_COPYABLE_FAST expects 0 through 7, keeping off\n");
         int rt_sample_bad;
         g_perf_rt_sample_hash = vk_rt_sample_hash_parse(getenv("SNX_ARCEUS_PERF_RT_SAMPLE_HASH"), &rt_sample_bad);
         if (rt_sample_bad) WARN("SNX_ARCEUS_PERF_RT_SAMPLE_HASH expects 0 or 1, keeping off\n");
         int release_mask_bad;
         g_perf_release_mask =
-            vk_release_mask_parse(apple_perf_env("SNX_ARCEUS_PERF_RELEASE_MASK", "1"), &release_mask_bad);
+            vk_release_mask_parse(default_perf_env("SNX_ARCEUS_PERF_RELEASE_MASK", "1"), &release_mask_bad);
         if (release_mask_bad) WARN("SNX_ARCEUS_PERF_RELEASE_MASK expects 0 or 1, keeping off\n");
         int subpage_bad;
-        gpu_set_write_subpage(write_subpage_parse(apple_perf_env("SNX_ARCEUS_PERF_WRITE_SUBPAGE", "2"), &subpage_bad));
+        gpu_set_write_subpage(write_subpage_parse(default_perf_env("SNX_ARCEUS_PERF_WRITE_SUBPAGE", "2"), &subpage_bad));
         if (subpage_bad) WARN("SNX_ARCEUS_PERF_WRITE_SUBPAGE expects 0 through 2, keeping off\n");
         int pend_bitmap_bad;
-        g_perf_pend_bitmap = vk_pend_bitmap_parse(apple_perf_env("SNX_ARCEUS_PERF_PEND_BITMAP", "1"), &pend_bitmap_bad);
+        g_perf_pend_bitmap = vk_pend_bitmap_parse(default_perf_env("SNX_ARCEUS_PERF_PEND_BITMAP", "1"), &pend_bitmap_bad);
         if (pend_bitmap_bad) WARN("SNX_ARCEUS_PERF_PEND_BITMAP expects 0 or 1, keeping off\n");
         int alias_skip_bad;
-        g_perf_alias_skip = gpu_alias_skip_parse(apple_perf_env("SNX_ARCEUS_PERF_ALIAS_SKIP", "1"), &alias_skip_bad);
+        g_perf_alias_skip = gpu_alias_skip_parse(default_perf_env("SNX_ARCEUS_PERF_ALIAS_SKIP", "1"), &alias_skip_bad);
         if (alias_skip_bad) WARN("SNX_ARCEUS_PERF_ALIAS_SKIP expects 0 or 1, keeping off\n");
+        int ww_fast_bad;
+        g_perf_ww_fast = vk_ww_fast_parse(getenv("SNX_ARCEUS_PERF_WW_FAST"), &ww_fast_bad);
+        if (ww_fast_bad) WARN("SNX_ARCEUS_PERF_WW_FAST expects 0 through 3, keeping off\n");
         int slice_begin_bad;
         g_perf_slice_begin = vk_slice_begin_parse(getenv("SNX_ARCEUS_PERF_SLICE_BEGIN"), &slice_begin_bad);
         if (slice_begin_bad) WARN("SNX_ARCEUS_PERF_SLICE_BEGIN expects 0 or 1, keeping off\n");

@@ -321,7 +321,7 @@ The diagnostics are in `engine/src/nx/gpu/nvn/diag/`:
 
 The NVN settings and their defaults are in `engine/src/nx/runtime/settings.txt`: `nvn_trace` 0, `nvn_legacy` 0, `nvn_drawrec` 0, `nvn_measure` 0, `nvn_native_missing` 1, `nvn_selftest` 0, `nvn_selftest_mutate` empty and `nvn_exectest` 0.
 
-`SNX_ARCEUS_PERF_TEX_BIND_FAST` takes a single digit from 0 to 7 at startup. The default is 7 on Apple and 0 elsewhere.
+`SNX_ARCEUS_PERF_TEX_BIND_FAST` takes a single digit from 0 to 7 at startup. The default is 7 on all platforms.
 Set it to 0 to disable all three optimizations. Empty and invalid values also select 0.
 Add the values below to select a subset.
 
@@ -331,7 +331,7 @@ Add the values below to select a subset.
 | 2 | The sampler when those inputs, shadow comparison, anisotropy and mip bias match. |
 | 4 | A clean check for an uploaded texture in the same frame while GPU writes, CPU write tracking and the set of drawn targets stay unchanged. Pending compute work forces a recheck. |
 
-Native NVN replay reads `SNX_ARCEUS_PERF_BIND_DEDUPE` at startup. The default is 7 on Apple and 0 elsewhere. Use a single
+Native NVN replay reads `SNX_ARCEUS_PERF_BIND_DEDUPE` at startup. The default is 7 on all platforms. Use a single
 digit from 0 to 7 and add the values below to combine them. A repeated graphics bind can be skipped
 only after the same slot was sent successfully in this frame job. A replacement clears that record
 even if the next send fails. Compute and transform feedback keep their existing paths.
@@ -350,6 +350,16 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 
 | Switch | Default | What it changes |
 | --- | --- | --- |
+| `SNX_ARCEUS_PERF_BLIT_ASYNC` | 1 | Allow eligible blits to defer readback when host page traps are unavailable. |
+| `SNX_ARCEUS_PERF_OWN_PUBLISH_BATCH` | 1 | Batch publication of mapped ranges into one landing when host page traps are unavailable. |
+| `SNX_ARCEUS_PERF_GUEST_READ_GPU` | 3 | Use pending GPU results for copies (1) and hashes (2). |
+| `SNX_ARCEUS_PERF_RELEASE_MASK` | 1 | Narrow release queries to pending writes on matching pages. |
+| `SNX_ARCEUS_PERF_COPYABLE_FAST` | 7 | Cache copyability checks and narrow invalidation to overlapping writes. |
+| `SNX_ARCEUS_PERF_PEND_BITMAP` | 1 | Check pending pages in groups of 64 with a bitmap. |
+| `SNX_ARCEUS_PERF_ALIAS_SKIP` | 1 | Skip redundant write stamps on mappings without aliases. |
+| `SNX_ARCEUS_PERF_WRITE_SUBPAGE` | 2 | Track writes in 64-byte regions and reuse unchanged sample hashes. |
+| `SNX_ARCEUS_PERF_STAGE_HASH_SKIP` | 1 | Skip repeated hashes of frequently changing staged buffers between periodic checks. |
+| `SNX_ARCEUS_PERF_WW_FAST` | 0 | With native write tracking, skip clean 64 KiB groups within 4 MiB leaves (1), advance the last checked generation of clean contiguous staged and owned buffers (2), or do both (3). Multi-run checks and patches keep their existing baselines. |
 | `SNX_ARCEUS_PERF_LANDING` | 3 | Storage results land with one of three passes, chosen at start, as [Storage result landing](#storage-result-landing) describes. The only level is 3. |
 | `SNX_ARCEUS_PERF_CONST_FAST` | 5 | Add 1 to skip unchanged constant writes and 4 to group graphics binds. Set 0 to disable both. |
 | `SNX_ARCEUS_PERF_REPLAY` | 3 | The replay's bind walks stop at their last set flag (1), a draw's words go to the engine as they are written (2), and the header helpers set the decoder's state themselves (3). The levels are 1 to 3. |

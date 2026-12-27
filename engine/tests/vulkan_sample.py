@@ -45,7 +45,9 @@ HEAD = r'''
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/uma_own.h"
 #include "nx/gpu/vk/stage_hash_skip.h"
-int g_perf_stage_hash_skip;
+#include "nx/gpu/vk/ww_fast.h"
+int g_perf_stage_hash_skip, g_perf_ww_fast;
+static int advance_during_patch;
 #include "nx/gpu/maxwell/write_subpage.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
@@ -150,6 +152,7 @@ static void rec_CmdCopyBuffer(int cb, VkBuffer src, VkBuffer dst, u32 n, const V
     (void)cb, (void)src;
     assert(dst == 77);
     for (u32 k = 0; k < n; k++) memcpy(g_own + r[k].dstOffset, g_stage + r[k].srcOffset, r[k].size);
+    if (advance_during_patch) ++g_wclock;
     g_patches++;
 }
 static void copy_barrier(int a, int b, int c, int d) { (void)a, (void)b, (void)c, (void)d; }
@@ -441,7 +444,43 @@ static void stage_hash_skip(void) {
     }
     g_perf_stage_hash_skip = 0;
 }
+static void clean_baseline(void) {
+    g_perf_cpu_fast = 1;
+    for (int mode = 0; mode <= 3; ++mode) {
+        g_perf_ww_fast = mode;
+        for (int own = 0; own <= 1; ++own) {
+            u64 len = own ? LEN_MAX : 64;
+            for (int split = 0; split <= 1; ++split) {
+                reset(0, 1);
+                fill(len, 1);
+                assert(draw(len, 1) == (own ? g_own : g_stage));
+                u32 before = g_vb[1].wseen;
+                ++g_wclock; /* unrelated page */
+                no_host = split;
+                u64 uploads = g_uploads;
+                assert(!memcmp(draw(len, 1), g_guest, len) && uploads == g_uploads);
+                assert(g_vb[1].wseen == ((mode & 2) && !split ? g_wclock : before));
+                no_host = 0;
+                fill(len, 2);
+                before = g_wclock;
+                advance_during_patch = own;
+                assert(!memcmp(draw(len, 1), g_guest, len));
+                assert(g_vb[1].wseen == before); /* a patch keeps its pre-copy baseline */
+                advance_during_patch = 0;
+            }
+        }
+    }
+    reset(0, 1);
+    fill(LEN_MAX, 3);
+    assert(draw(LEN_MAX, 1) == g_own);
+    u32 before = g_vb[1].wseen;
+    g_ww = -1; /* a clean result without native write tracking */
+    ++g_wclock;
+    assert(draw(LEN_MAX, 1) == g_own && g_vb[1].wseen == before);
+    g_perf_ww_fast = g_perf_cpu_fast = 0;
+}
 int main(void) {
+    clean_baseline();
     stage_hash_skip();
     sample_reuse();
     inpass_promotion();

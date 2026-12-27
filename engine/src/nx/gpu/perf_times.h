@@ -858,6 +858,7 @@ extern int g_perf_async_pipelines;
 extern int g_perf_rec_sync;
 extern int g_perf_own_publish_batch;
 extern int g_perf_stage_hash_skip;
+extern int g_perf_ww_fast;
 extern int g_perf_uma_own;
 extern int g_perf_blit_async;
 extern int g_perf_pipe_overlap;

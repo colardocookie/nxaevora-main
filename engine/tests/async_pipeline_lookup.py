@@ -21,6 +21,7 @@ def section(text, start, end):
 lookup = section(pipeline, "VkPipeline vk_pipeline_get_async(", "/* 1 with the pipeline a stand-in")
 storage = section(render, "static int shader_has_storage(", "static void render_draw(")
 draw = section(render, "    else if (g_perf_async_pipelines)", "    PERF_DRAW_END();")
+helper = section(main, "static const char* apple_perf_env(", "\n}") + "\n}\n"
 startup = section(main, "        int async_bad;", "\n        if (async_bad)")
 key = section(pipeline, "static void pf_key(", "\n}") + "\n}\n"
 
@@ -105,6 +106,14 @@ static int draw_mesh(VkSh* vs, VkSh* fs, VkSh* gs, VkSh* tcs, VkSh* tes, int xs_
 """ + draw + r"""
     return pipe;
 }
+static const char* env_value;
+#define getenv(key) (assert(!strcmp(key, "SNX_ARCEUS_ASYNC_PIPELINES")), env_value)
+#undef __APPLE__
+#if TEST_APPLE
+#define __APPLE__ 1
+#endif
+""" + helper + r"""
+#undef getenv
 int main(void) {
     char a[512], b[512];
     size_t na, nb;
@@ -157,16 +166,13 @@ int main(void) {
     reset();
     VkSh stages[5] = {0};
     VkSh* v = stages;
-    const char* value = NULL;
-#define apple_perf_env(name, fallback) getenv(name)
-#define getenv(name) (assert(!strcmp(name, "SNX_ARCEUS_ASYNC_PIPELINES")), value)
-    for (int enabled = 0; enabled <= 1; enabled++) {
-        value = enabled ? "1" : "0";
+    const char* inputs[] = {NULL, "0", "", "2", "01", "1"};
+    for (unsigned i = 0; i < sizeof inputs / sizeof *inputs; ++i) {
+        env_value = inputs[i];
 """ + startup + r"""
-        assert(g_perf_async_pipelines == enabled);
+        assert(g_perf_async_pipelines == (i ? i == 5 : TEST_APPLE));
+        assert(async_bad == (i >= 2 && i <= 4));
     }
-#undef apple_perf_env
-#undef getenv
     assert(!draw_mesh(v, NULL, NULL, NULL, NULL, 0, 0));
     assert(discarded == 1 && g_vk_skipped == 1 && !v->xs_refused);
     assert(draw_mesh(v, NULL, NULL, NULL, NULL, 0, 1) == STANDIN);
@@ -199,6 +205,8 @@ with tempfile.TemporaryDirectory() as temp:
     source = Path(temp) / "lookup.c"
     source.write_text(stubs + key + lookup + storage + tests)
     exe = source.with_suffix(".exe")
-    subprocess.run((sys.argv[1:] or ["cc"]) + ["-I", str(src), str(source), "-o", str(exe)], check=True)
-    subprocess.run([exe], check=True)
+    for apple in (0, 1):
+        subprocess.run((sys.argv[1:] or ["cc"]) + [f"-DTEST_APPLE={apple}", "-I", str(src),
+                                                   str(source), "-o", str(exe)], check=True)
+        subprocess.run([exe], check=True)
 print("async_pipeline_lookup PASS")

@@ -10,10 +10,16 @@ import tempfile
 src = Path(__file__).resolve().parents[1] / "src"
 main = (src / "nx/runtime/main.c").read_text()
 start = main.index("static const char* apple_perf_env(")
-helper = main[start:main.index("\n}", start) + 2]
+end = main.index("static const char* default_perf_env(")
+helper = main[start:main.index("\n}", end) + 2]
 settings = main[main.index("        int ftz_unfused_bad;"):main.index("        const char* draw_fast =")]
 settings += main[main.index("        int uma_own_bad;"):main.index("        const char* compute_submit =")]
-# (Apple default, highest valid mode). Non-Apple mode defaults are zero except for barriers.
+# (Apple default, highest valid mode). These settings also use the Apple value on other platforms.
+shared = {
+    "PERF_BLIT_ASYNC", "PERF_OWN_PUBLISH_BATCH", "PERF_GUEST_READ_GPU", "PERF_RELEASE_MASK",
+    "PERF_COPYABLE_FAST", "PERF_PEND_BITMAP", "PERF_ALIAS_SKIP", "PERF_WRITE_SUBPAGE",
+    "PERF_STAGE_HASH_SKIP", "PERF_TEX_BIND_FAST", "PERF_BIND_DEDUPE",
+}
 modes = {
     "PERF_FTZ_UNFUSED_FMA": (1, 1),
     "ASYNC_PIPELINES": (1, 1),
@@ -36,6 +42,7 @@ modes = {
     "PERF_BLIT2D_COPY": (2, 2),
     "PERF_RELEASE_MASK": (1, 1),
     "PERF_WRITE_SUBPAGE": (2, 2),
+    "PERF_WW_FAST": (0, 3),
     "PERF_SLICE_BEGIN": (0, 1),
     "PERF_SAMPLE_PEEK": (1, 1),
     "PERF_ALIAS_SKIP": (1, 1),
@@ -68,6 +75,7 @@ headers = """
 #include "nx/gpu/vk/copyable_fast.h"
 #include "nx/gpu/maxwell/alias_skip.h"
 #include "nx/gpu/vk/slice_begin.h"
+#include "nx/gpu/vk/ww_fast.h"
 #include "nx/gpu/vk/sample_peek.h"
 #include "nx/gpu/vk/pend_bitmap.h"
 #include "nx/gpu/vk/defer_clear.h"
@@ -96,7 +104,7 @@ int main(void) {
     int g_perf_pipe_overlap, g_perf_rt_sample_hash;
     int g_perf_blit_async, g_perf_guest_read_gpu, g_perf_uma_own;
     int g_perf_blit2d_copy, g_perf_release_mask;
-    int g_perf_slice_begin, g_perf_sample_peek, g_perf_alias_skip, g_perf_pend_bitmap;
+    int g_perf_ww_fast, g_perf_slice_begin, g_perf_sample_peek, g_perf_alias_skip, g_perf_pend_bitmap;
     int g_perf_copyable_fast, g_perf_barrier_coalesce, g_perf_defer_clear, g_perf_depth_feedback, g_perf_present_fast;
     uint32_t g_vk_frames;
     int g_vk_recycle_prewait;
@@ -135,6 +143,7 @@ with tempfile.TemporaryDirectory() as tmp:
         off = dict.fromkeys(modes, 0)
         off.update(PERF_SUBMIT_US=1000000, PERF_FRAMES=2, prewait=0)
         defaults = dict(off, PERF_BARRIER_COALESCE=7)
+        defaults.update({name: modes[name][0] for name in shared})
         if apple:
             defaults.update({name: default for name, (default, _) in modes.items()})
             defaults.update(PERF_SUBMIT_US=6000000, PERF_FRAMES=3, prewait=1)

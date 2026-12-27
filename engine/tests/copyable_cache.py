@@ -9,7 +9,7 @@ import tempfile
 src = Path(__file__).resolve().parents[1] / "src"
 buffer = (src / "nx/gpu/vk/buffer.c").read_text()
 main = (src / "nx/runtime/main.c").read_text()
-start = main.index("static const char* apple_perf_env(")
+start = main.index("static const char* default_perf_env(")
 helper = main[start:main.index("\n}", start) + 2]
 parse = main[main.index("        int copyable_bad;"):main.index("\n", main.index("        if (copyable_bad)"))]
 
@@ -52,7 +52,8 @@ static int gpu_mem_dirty_since(u64 since, u64 a, u64 n) {
 #define gpu_mem_generation() gpu
 static const char* env_value;
 #define getenv(name) (assert(!strcmp(name,"SNX_ARCEUS_PERF_COPYABLE_FAST")), env_value)
-#define WARN(...) abort()
+static int warnings;
+#define WARN(...) (++warnings)
 #define bsearch(...) (searches++, bsearch(__VA_ARGS__))
 static u64 gmmu_translate(u64 a) { return pages[a / 4096] << 12; }
 static u64* range_map(u64 a, u64 n, u64* local) {
@@ -239,7 +240,9 @@ static void configure(const char* value) {
 }
 int main(void) {
     configure(NULL);
-    assert(g_perf_copyable_fast == (TEST_APPLE ? 7 : 0));
+    assert(g_perf_copyable_fast == 7 && !warnings);
+    configure("8");
+    assert(!g_perf_copyable_fast && warnings == 1);
     configure("0");
     assert(!g_perf_copyable_fast);
     u64 vmap[3], sorted[3];
