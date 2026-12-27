@@ -211,6 +211,8 @@ static int create_instance(void) {
     }
     g_vk.instance = made.instance;
     g_vk.debug = made.messenger;
+    g_vk.sync_validation_active = made.validation && made.synchronization && made.messenger_asked &&
+                                  made.messenger_result == VK_SUCCESS && made.messenger != VK_NULL_HANDLE;
     return 1;
 }
 

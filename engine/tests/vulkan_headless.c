@@ -376,6 +376,7 @@ static int check_depth_blit(u64 base, u32 fmt, u32 sw, u32 sh, u32 dw, u32 dh) {
 }
 
 static int check_depth_blits(void) {
+    CHECK(g_vk.sync_validation_active);
     const u32 messages = g_vk_validation_messages;
     vk_lock();
     CHECK(!check_depth_blit(0x4000000, 0x14, 1920, 1080, 480, 270));

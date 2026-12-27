@@ -50,6 +50,7 @@
 typedef struct {
     VkInstance instance;
     VkDebugUtilsMessengerEXT debug;
+    int sync_validation_active;
     VkSurfaceKHR surface;
     VkPhysicalDevice phys;
     VkPhysicalDeviceProperties props;
