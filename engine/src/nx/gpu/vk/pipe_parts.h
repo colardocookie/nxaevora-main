@@ -51,7 +51,7 @@ typedef struct {
 } PipePartsViKey;
 
 typedef struct {
-    u32 ncolor;
+    u32 ncolor, dual_src;
     u32 color[PIPE_PARTS_COLOR_MAX];
     u32 depth, stencil;
     PipePartsBlend blend[PIPE_PARTS_COLOR_MAX];

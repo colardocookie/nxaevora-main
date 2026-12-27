@@ -919,6 +919,21 @@ if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
     target_link_libraries(snx-test-nvn-asagiri-submit PRIVATE snx_nx_flags)
 endif()
 
+# The Asagiri object_find callback (gpu/nvn/nvn_asagiri.c) with the real object table and parameter helpers, always built
+add_executable(snx-test-nvn-asagiri-objects nvn/nvn_asagiri_objects.c
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_objtab.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c")
+snx_test_target(snx-test-nvn-asagiri-objects 11)
+if(NOT WIN32)
+    target_link_libraries(snx-test-nvn-asagiri-objects PRIVATE m)
+endif()
+add_test(NAME nvn_asagiri_objects COMMAND snx-test-nvn-asagiri-objects)
+if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
+    target_compile_definitions(snx-test-nvn-asagiri-objects PRIVATE SNX_HAVE_ASAGIRI=1)
+    target_include_directories(snx-test-nvn-asagiri-objects PRIVATE
+        "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
+    target_link_libraries(snx-test-nvn-asagiri-objects PRIVATE snx_nx_flags)
+endif()
+
 add_executable(snx-test-nvn-frame nvn/nvn_frame.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_frame.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmdlist.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_side.c")
 snx_test_target(snx-test-nvn-frame 11)
 add_test(NAME nvn_frame COMMAND snx-test-nvn-frame)
@@ -929,6 +944,24 @@ if(NOT WIN32)
     target_link_libraries(snx-test-nvn-replay PRIVATE m)
 endif()
 add_test(NAME nvn_replay COMMAND snx-test-nvn-replay)
+
+if(SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
+    # The native handlers use the runtime's object tables, guest memory and channel interfaces.
+    add_executable(snx-test-nvn-native nvn/nvn_native.c
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_build.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmdlist.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_side.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_replay.c")
+    snx_test_target(snx-test-nvn-native 11)
+    target_link_libraries(snx-test-nvn-native PRIVATE scarletnx-nx SDL3::SDL3 ${CMAKE_DL_LIBS})
+    if(WIN32)
+        target_link_libraries(snx-test-nvn-native PRIVATE user32 advapi32)
+    else()
+        target_link_libraries(snx-test-nvn-native PRIVATE m)
+    endif()
+    set_target_properties(snx-test-nvn-native PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME nvn_native COMMAND snx-test-nvn-native)
+endif()
 
 add_executable(snx-test-nvn-rt nvn/nvn_rt.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_rt.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c")
 snx_test_target(snx-test-nvn-rt 11)
@@ -1098,7 +1131,7 @@ endforeach()
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME perf_draw_fast COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/perf_draw_fast.py"
              "${CMAKE_C_COMPILER}")
-    foreach(t perf_slice_begin perf_frames barrier_record compute_submit dyn_ubo_bind own_arena_cache defer_clear copyable_cache image_pages rt_sample_hash rt_blit_src async_pipeline_lookup pipe_overlap apple_perf_defaults)
+    foreach(t perf_slice_begin perf_frames barrier_record compute_submit dyn_ubo_bind own_arena_cache defer_clear copyable_cache image_pages rt_sample_hash rt_blit_src async_pipeline_lookup dual_src_key pipe_overlap apple_perf_defaults)
         add_test(NAME ${t} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/${t}.py"
                  "${CMAKE_C_COMPILER}")
     endforeach()

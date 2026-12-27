@@ -19,7 +19,7 @@ static void capture(u32 word, u32 n, u32 stride, int expected, const char* path)
     u8 guest[sizeof program];
     for (size_t i = 0; i < 18; i++) snx_st_le64(guest + i * 8, program[i]);
     ShaderInfo si = {0};
-    si.clip_enable = SNX_SH_XFB_STORE;
+    si.stage_key.clip_enable = SNX_SH_XFB_STORE;
     si.xfb.count[0] = (u8)n;
     si.xfb.stride[0] = (u16)stride;
     for (u32 i = 0; i < n; i++) si.xfb.layout[0][i] = (u8)(word + i);

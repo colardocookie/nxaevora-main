@@ -458,6 +458,7 @@ static void sh_key_info(ShaderInfo* si, int stage, const u32 mask[20], const ShX
         si->tex_sint_mask = sints;
         si->rt_int_mask = mask[4];
         si->rt_sint_mask = mask[5];
+        si->stage_key.dual_src = mask[6]; /* also part of the shipped fragment library index (idx_slot) */
         si->tex_dc_color_mask = mask[7] | (u64)mask[8] << 32;
         si->tex_dc_color_funcs = mask[9];
         si->in_unfed_mask = mask[10];
@@ -467,7 +468,7 @@ static void sh_key_info(ShaderInfo* si, int stage, const u32 mask[20], const ShX
         si->attr_int_mask = ints;
         si->attr_sint_mask = sints;
         si->rt_int_mask = mask[4]; /* the tessellation or geometry primitive */
-        si->clip_enable = mask[6];
+        si->stage_key.clip_enable = mask[6];
         memcpy(si->gp_skip_mask, mask + 12, sizeof si->gp_skip_mask);
         if (xfb) si->xfb = *xfb;
     }
@@ -1623,7 +1624,7 @@ static void pf_load_pipe(void* ctx, const u64 m[5], const void* key, u32 keylen)
 /* PF_GUEST_VERSION: what a PF_SOURCE or PF_PIPE record means, beyond the sizes the key holds. Raised when a PipeKey
    field or a key word (vk_shader_get's mask) comes to mean something else, so that the records of an earlier build
    are dropped rather than made into pipelines and shaders of the wrong state */
-#define PF_GUEST_VERSION 1
+#define PF_GUEST_VERSION 2
 /* The file's key: whatever changes the SPIR-V translation makes or what a PipeKey means. First its guest part, which
    the PF_SOURCE and PF_PIPE records depend on (pf_open): the device; the features and limits the translator,
    vk_shader_get and pipe_create consult; the sizes of what those records hold whole. Then the rest, which only the
@@ -1635,7 +1636,8 @@ static void pf_key(char* out, size_t n, size_t* guest) {
     const char* commit = snx_build_commit();
     size_t len = strlen(commit);
     char exe[64] = "", uuid[33];
-    u32 caps[] = {(u32)g_vk.has_divisor,
+    u32 caps[] = {d->limits.maxFragmentDualSrcAttachments,
+                  (u32)g_vk.has_divisor,
                   (u32)g_vk.has_dynamic_stride,
                   (u32)g_vk.has_shader_draw_parameters,
                   (u32)g_vk.has_feedback,

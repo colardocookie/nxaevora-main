@@ -3521,7 +3521,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
     u32 in_vertices = stage == ST_GS ? si->rt_int_mask : 32, out_vertices = stage == ST_TCS ? sph[2] >> 24 : 0;
     u8 patch_used[30] = {0};
     int levels_used = 0, position_in_used = 0, primitive_id_used = 0, tess_coord_used = 0, invocation_used = 0;
-    int last = stage != ST_TCS && !(si->clip_enable & SNX_SH_NOT_LAST); /* before rasterization */
+    int last = stage != ST_TCS && !(si->stage_key.clip_enable & SNX_SH_NOT_LAST); /* before rasterization */
     u32 clip_used = 0;
     u8 cbuf_used[18] = {0};
     u32 cbuf_max[18] = {0};
@@ -3795,7 +3795,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
                     point_size_used = 1;
                 else if (location >= 0x2c0 && location < 0x2e0) {
                     u32 bit = 1u << ((location - 0x2c0) / 4);
-                    if (si->clip_enable & bit) clip_used |= bit;
+                    if (si->stage_key.clip_enable & bit) clip_used |= bit;
                 } else if (location >= 0x80)
                     outputs_used[(location - 0x80) >> 4] = 1;
                 else
@@ -4831,7 +4831,9 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
             if ((target >> (rt * 4)) & 15) {
                 u32 color_type =
                     (si->rt_int_mask & (1u << rt)) ? (si->rt_sint_mask & (1u << rt)) ? vec4_i32 : vec4_u32 : vec4;
-                outputs[count] = spv_emit_output_vec4(&c->emit, color_type, rt);
+                const int secondary = rt == 1 && si->stage_key.dual_src;
+                outputs[count] = spv_emit_output_vec4(&c->emit, color_type, secondary ? 0 : rt);
+                if (secondary) spv_emit_decorate(&c->emit, outputs[count], SPV_DECORATION_INDEX, (const u32[]){1}, 1);
                 interfaces[count] = outputs[count];
                 count++;
             }
@@ -4873,7 +4875,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         }
         /* transform feedback, in the last stage before rasterization: the buffer and offset of each output word the
            key captures (a word captured twice goes to its first place) */
-        if (!per_vertex && !(si->clip_enable & SNX_SH_NOT_LAST))
+        if (!per_vertex && !(si->stage_key.clip_enable & SNX_SH_NOT_LAST))
             for (u32 b = 0; b < 4; b++)
                 for (u32 w = 0; w < si->xfb.count[b] && w < 128; w++) {
                     u32 word = si->xfb.layout[b][w];
@@ -4882,7 +4884,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
                     xfb_off[word] = (u16)(w * 4);
                     xfb_on = 1;
                 }
-        xs_mode = xfb_on && stage == ST_VS && (si->clip_enable & SNX_SH_XFB_STORE);
+        xs_mode = xfb_on && stage == ST_VS && (si->stage_key.clip_enable & SNX_SH_XFB_STORE);
         if (position_used) {
             position = per_vertex ? spv_emit_interface_variable(&c->emit, 3, vec4, c->u32_type, per_vertex, 0, 0, 0)
                                   : spv_emit_position_output(&c->emit, vec4);
@@ -8598,7 +8600,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
     next.shared_size = si->shared_size;
     next.attr_int_mask = si->attr_int_mask;
     next.attr_sint_mask = si->attr_sint_mask;
-    next.clip_enable = si->clip_enable;
+    next.stage_key = si->stage_key;
     memcpy(next.gp_skip_mask, si->gp_skip_mask, sizeof next.gp_skip_mask);
     next.uses_clip_mask = clip_used;
     next.writes_viewport = viewport_used;

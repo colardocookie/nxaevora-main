@@ -276,6 +276,15 @@ VkResult vk_rec_present_result(void);
 VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWriteDescriptorSet* w);
 void vk_rec_frame_reset(u32 slot);
 u32 vk_rec_frame_sets(u32 slot);
+void rec_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pipe);
+void rec_CmdDrawIndexed(VkCommandBuffer cb, u32 count, u32 instances, u32 first, i32 vertex_offset,
+                        u32 first_instance);
+void rec_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* bufs,
+                                            const VkDeviceSize* offs, const VkDeviceSize* sizes);
+void rec_CmdBeginTransformFeedbackEXT(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* counters,
+                                      const VkDeviceSize* offs);
+void rec_CmdEndTransformFeedbackEXT(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* counters,
+                                    const VkDeviceSize* offs);
 void rec_CmdDraw(VkCommandBuffer cb, u32 vertices, u32 instances, u32 first_vertex, u32 first_instance);
 void rec_CmdEndRendering(VkCommandBuffer cb);
 void rec_CmdDispatch(VkCommandBuffer cb, u32 x, u32 y, u32 z);
@@ -306,7 +315,7 @@ void fake_command(VkCommandBuffer cb, const char* name, ...);
 #define vkCmdBindTransformFeedbackBuffersEXT(cb, ...) \
     fake_command((cb), "vkCmdBindTransformFeedbackBuffersEXT", ##__VA_ARGS__)
 #define vkCmdBindDescriptorSets(cb, ...) fake_command((cb), "vkCmdBindDescriptorSets", ##__VA_ARGS__)
-#define vkCmdBindPipeline(cb, ...) fake_command((cb), "vkCmdBindPipeline", ##__VA_ARGS__)
+void vkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pipe);
 #define vkCmdBindVertexBuffers2(cb, ...) fake_command((cb), "vkCmdBindVertexBuffers2", ##__VA_ARGS__)
 #define vkCmdBindIndexBuffer(cb, ...) fake_command((cb), "vkCmdBindIndexBuffer", ##__VA_ARGS__)
 #define vkCmdBlitImage(cb, ...) fake_command((cb), "vkCmdBlitImage", ##__VA_ARGS__)
