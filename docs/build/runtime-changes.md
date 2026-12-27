@@ -9,6 +9,7 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| perf-times-tail-test | The `perf_times` test wakes a pending tail after it observes writer completion. This keeps the count check valid even when the writer finishes before the waker runs. |
 | scaled-depth-stencil-blit | With `SNX_ARCEUS_PERF_BLIT2D_COPY=2`, Vulkan devices without native depth blits scale packed depth and stencil together on the GPU. Both aspects use the same nearest texel. Buffer barriers cover only the scratch bytes used for stencil. Memory blits can stay asynchronous when overlapping targets have no pending writeback. |
 | fix-312-dual-src-blend | Vulkan fragment shaders send the second blend source to location 0, index 1. Shader and pipeline keys distinguish this from a second render target. Unsupported blends use primary source factors. Tests check SPIR-V outputs, device limits and cache keys. |
 | fix-313-xfb-async | Vulkan capture draws wait for their graphics pipeline under both async settings. The recorder skips transform feedback around dropped draws and ends only a capture it started. Tests cover pending and failed binds, recovery and cached pipelines. |
