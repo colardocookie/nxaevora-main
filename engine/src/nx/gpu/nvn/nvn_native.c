@@ -5856,7 +5856,10 @@ static int replay_host_bind_texture_store(NvnNativeReplayHost* host, uint32_t st
         const uint32_t base = replay_bind_base(host);
         if (nvn_bind_tex_same(host->texture_sent[stage][slot], host->texture_dirty[stage][slot],
                               host->texture_bound[stage][slot], host->texture_handle[stage][slot], handle,
-                              host->texture_plural[stage][slot], plural, host->const_base_sent, base)) return 1;
+                              host->texture_plural[stage][slot], plural, host->const_base_sent, base)) {
+            if (slot >= NVN_BIND_IMAGE_TEXTURE_FIRST) host->texture_skipped[stage][slot / 64] |= 1ull << (slot % 64);
+            return 1;
+        }
         host->texture_sent[stage][slot] = 0;
     }
     host->texture_handle[stage][slot] = handle;
@@ -6007,7 +6010,10 @@ static int replay_host_bind_state(void* ctx, const NvnOpBindState* op) {
     if (op->kind >= (uint32_t)NVN_STATE_COUNT || op->words > NVN_STATE_WORDS_MAX) return 0;
     NvnBoundState* state = &host->state[op->kind];
     if (nvn_bind_dedupe_state(g_perf_bind_dedupe)) {
-        if (op->kind != NVN_STATE_MULTISAMPLE && !(g_nvn_blend_targets && op->kind == NVN_STATE_BLEND) &&
+        /* Rewriting a conditional mode evaluates the report again, even at the same address. */
+        const int conditional = op->kind == NVN_STATE_RENDER_ENABLE && op->words &&
+                                op->w[0] == NVN_RENDER_ENABLE_FORM_CONDITIONAL;
+        if (!conditional && op->kind != NVN_STATE_MULTISAMPLE && !(g_nvn_blend_targets && op->kind == NVN_STATE_BLEND) &&
             nvn_bind_state_same(host->state_sent[op->kind], host->state_dirty[op->kind], state->bound,
                                 state->w, op->w, op->words, NVN_STATE_WORDS_MAX)) return 1;
         host->state_sent[op->kind] = 0;
@@ -6300,8 +6306,10 @@ static void replay_bind_send_textures(NvnNativeReplayHost* host) {
 }
 /* Sends each dirty graphics group once. The compute stage stays dirty for the dispatch work. */
 static void replay_bind_send_all(NvnNativeReplayHost* host) {
-    if (nvn_bind_dedupe_tex_storage(g_perf_bind_dedupe))
+    if (nvn_bind_dedupe_tex_storage(g_perf_bind_dedupe)) {
         memset(host->storage_skipped, 0, sizeof host->storage_skipped);
+        memset(host->texture_skipped, 0, sizeof host->texture_skipped);
+    }
     if (gpu_const_fast_tex_runs(g_perf_const_fast)) {
         const uint32_t dg = host->dirty_groups;
         if (!dg) return;
@@ -6855,6 +6863,18 @@ static int replay_host_bind_image(NvnNativeReplayHost* host, const NvnOpBindImag
     uint32_t words[NVN_BIND_IMAGE_WORDS_MAX];
     uint32_t count = nvn_bind_image_words(op->stage, op->first, op->count, op->handle,
                                           NVN_TEXTURE_DESCRIPTOR_FLAG, (int)op->plural, words);
+    /* Images write immediately, even partially on a send failure. A texture repeat
+       skipped since the last draw would have been sent after this image at the next draw. */
+    if (count && nvn_bind_dedupe_tex_storage(g_perf_bind_dedupe)) {
+        const uint64_t first = (uint64_t)op->first + NVN_BIND_IMAGE_TEXTURE_FIRST;
+        for (uint64_t slot = first; slot < first + op->count && slot < NVN_BIND_SLOT_MAX; ++slot) {
+            host->texture_sent[op->stage][slot] = 0;
+            if (host->texture_skipped[op->stage][slot / 64] & (1ull << (slot % 64))) {
+                nvn_dirty_mark(&host->texture_dirty[op->stage][slot], &host->texture_dirty_n[op->stage]);
+                host->dirty_groups |= NVN_DG_TEXTURES;
+            }
+        }
+    }
     if (!count || !replay_bind_send(host, words, count)) {
         replay_bind_refuse(host, "image bind", (int32_t)op->stage, (int32_t)op->first, op->count);
         return 1;

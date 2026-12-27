@@ -1144,6 +1144,38 @@ static GpuDmaSide pitch_plane(u64 addr, u32 pitch, u32 wb, u32 h) { /* as fermi2
     s.wb = wb, s.h = h;
     return s;
 }
+/* An earlier draw sets every byte to one. A later copy restores the first word
+   to the draw's original zero, so comparing guest bytes alone cannot order the writes. */
+static int check_copy_after_draw(void) {
+    GpuDmaSide src = pitch_plane(DMA_GB, 4, 4, 1), dst = pitch_plane(DMA_GA, 64, 64, 1);
+    u32 zero = 0;
+    GpuBlit blit = {src, dst, 4, 0, 1, 0, 1, &zero, &zero, 0};
+    GpuDmaOp dma = {.src = src, .dst = dst, .width = 4, .line_in = 4, .line_out = 4, .lines = 1};
+    g_perf_guest_read_gpu = 3;
+    memset(GP(DMA_B), 0, 4);
+    for (int i = 0; i < 2; ++i) {
+        memset(GP(DMA_A), 0, 64);
+        vk_lock();
+        VkBuffer upload, output;
+        u64 from, to;
+        u8* bytes = vk_stage(64, vk_stage_align(), &upload, &from);
+        CHECK(bytes && vk_buf_copy_writable(DMA_GA, 64, &output, &to));
+        memset(bytes, 1, 64);
+        VkBufferCopy fill = {from, to, 64};
+        rec_CmdCopyBuffer(vk_cmd(), upload, output, 1, &fill);
+        vk_all_barrier(vk_cmd());
+        vk_buf_writable_commit();
+        gpu_mem_written(DMA_GA, 64);
+        CHECK(vk_buf_pending(DMA_GA, 64));
+        CHECK(i ? g_renderer->blit_mem(&blit) : g_renderer->dma_copy(&dma));
+        CHECK(!vk_buf_pending(DMA_GA, 64));
+        vk_finish();
+        vk_unlock();
+        for (u32 j = 0; j < 64; ++j) CHECK(GP(DMA_A)[j] == (j >= 4));
+    }
+    g_perf_guest_read_gpu = 0;
+    return 0;
+}
 static int check_blit(void) {
     /* block linear halved into block linear, an odd window */
     CHECK(!blit_case(bl_side(0x1000, 128 * 4, 64, 2, 0, 0), bl_side(0x80000, 64 * 4, 32, 1, 0, 0), 4, 5, 3, 21, 9,
@@ -1291,6 +1323,26 @@ static int check_rt_overlap(void) {
     CHECK(g_renderer->dma_copy(&o));
     CHECK(all_bytes(GP(DMA_A + 0x10000), 512, 0x6d));
     CHECK(all_blue(GP(DMA_A), 512));
+    if (!own_traps()) {
+        /* The blit only changes the first word. A save must keep that word and
+           the rest of the earlier clear through the other mapping. */
+        const u64 off = 0x80000;
+        rt_clear(ch, alias + off, 160, 256, 4, 1);
+        u32 zero = 0;
+        GpuBlit blit = {pitch_plane(DMA_GB, 4, 4, 1), pitch_plane(DMA_GA + off, 64, 64, 1),
+                        4, 0, 1, 0, 1, &zero, &zero, 0};
+        g_perf_blit_async = 1;
+        CHECK(g_renderer->blit_mem(&blit));
+        g_perf_blit_async = 0;
+        vk_lock();
+        CHECK(vk_buf_pending(DMA_GA + off, 64));
+        Surf* cleared = vk_rt_find(alias + off);
+        CHECK(cleared && cleared->mem_wgen == cleared->wgen);
+        vk_finish();
+        vk_rt_flush_all();
+        vk_unlock();
+        CHECK(all_bytes(GP(DMA_A + off), 4, 0x6d) && all_blue(GP(DMA_A + off + 4), 60));
+    }
     /* Replacing a GPU mapping must resolve the old target against its old
        backing, before an image read can reach the replacement buffer. */
     rt_clear(ch, alias, 160, 256, 4, 1);
@@ -1481,6 +1533,7 @@ int main(int argc, char** argv) {
     CHECK(!check_vic_chain(shot));
     CHECK(!check_nvdec_vic());
     CHECK(!check_dma());
+    CHECK(!check_copy_after_draw());
     CHECK(!check_blit());
     if (!own_traps()) {
         g_perf_blit_async = 1;

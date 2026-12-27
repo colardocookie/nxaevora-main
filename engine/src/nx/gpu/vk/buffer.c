@@ -3349,7 +3349,7 @@ int vk_written_since(const u8* host, u64 len, u32 since) {
             }
         }
         /* ww_take_changed may have used the last generation in this same query. */
-        if (g_perf_ww_fast && g_wclock == UINT32_MAX) {
+        if (g_wclock == UINT32_MAX) {
             g_ww = 0;
             return -1;
         }

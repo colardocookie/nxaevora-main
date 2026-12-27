@@ -167,18 +167,26 @@ static void sparse(void) {
     assert(g_wres_n && !vk_ww_current());
     assert(vk_written_since(g_mem, last, since) == 1 && vk_ww_now() == since + 1);
     assert(page_written(1, since) && vk_ww_current());
+}
+static void wrap(int mode) {
+    g_perf_ww_fast = mode;
     vk_ww_new_epoch();
-    vk_mem_changed(last, 1);
+    vk_mem_changed(4096, 1);
     scan(g_mem);
     g_wclock = UINT32_MAX - 1;
-    assert(vk_written_since(g_mem, last, g_wclock) == -1);
+    assert(g_wchg_n && g_wres_n);
+    assert(vk_written_since(g_mem, 8192, g_wclock) == -1);
     assert(!g_ww && g_wclock == UINT32_MAX && g_wres_n);
 }
-int main(void) {
-    parse();
+int main(int argc, char** argv) {
     g_ww = 1;
-    differential();
-    sparse();
+    if (argc == 2) {
+        wrap(atoi(argv[1]));
+    } else {
+        parse();
+        differential();
+        sparse();
+    }
     for (size_t i = 0; i < AS_MAX >> WW_LEAF_SHIFT; ++i) free(g_wleaf[i]);
     return 0;
 }
@@ -190,3 +198,5 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run((args or ["cc"]) + ["-std=gnu11", "-pthread", "-I", str(src), str(source), "-o", str(exe)],
                    check=True)
     subprocess.run([exe], check=True)
+    for mode in range(4):
+        subprocess.run([exe, str(mode)], check=True)

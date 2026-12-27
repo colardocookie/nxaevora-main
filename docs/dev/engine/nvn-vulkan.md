@@ -340,7 +340,11 @@ even if the next send fails. Compute and transform feedback keep their existing 
 | --- | --- |
 | 1 | Reuse texture and storage binds while the driver constants address stays nonzero and unchanged. Send consecutive slots from plural storage binds together. |
 | 2 | Reuse uniform and vertex buffers. Unbinding a vertex buffer forces the next bind to send. |
-| 4 | Reuse state objects, vertex attributes and vertex streams. Multisample and per-target blend binds keep their existing paths. |
+| 4 | Reuse state objects, vertex attributes and vertex streams. Multisample and per-target blend binds keep their existing paths. Conditional render enables always resend so the engine reads the current report. |
+
+An image bind writes immediately into the same stage constants as texture slot 32 plus the image slot.
+Replay invalidates the overlapping texture bindings. If it skipped a matching texture bind since the previous
+draw, it sends that bind at the next draw, preserving the order of deferred texture writes.
 
 The storage packet offsets of consecutive hardware stages are only 16 slots apart. If a graphics
 storage bind reaches slot 16 or higher, replay restores any storage binds skipped for that draw
@@ -350,16 +354,16 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 
 | Switch | Default | What it changes |
 | --- | --- | --- |
-| `SNX_ARCEUS_PERF_BLIT_ASYNC` | 1 | Allow eligible blits to defer readback when host page traps are unavailable. |
+| `SNX_ARCEUS_PERF_BLIT_ASYNC` | 1 | Allow eligible blits to defer readback when host page traps are unavailable. Flush older render targets through all mappings of each destination range first. |
 | `SNX_ARCEUS_PERF_OWN_PUBLISH_BATCH` | 1 | Batch publication of mapped ranges into one landing when host page traps are unavailable. |
-| `SNX_ARCEUS_PERF_GUEST_READ_GPU` | 3 | Use pending GPU results for copies (1) and hashes (2). |
+| `SNX_ARCEUS_PERF_GUEST_READ_GPU` | 3 | Use pending GPU results for copies (1) and hashes (2). DMA and synchronous blits retire pending destination writes before staging a separate result. |
 | `SNX_ARCEUS_PERF_RELEASE_MASK` | 1 | Narrow release queries to pending writes on matching pages. |
 | `SNX_ARCEUS_PERF_COPYABLE_FAST` | 7 | Cache copyability checks and narrow invalidation to overlapping writes. |
 | `SNX_ARCEUS_PERF_PEND_BITMAP` | 1 | Check pending pages in groups of 64 with a bitmap. |
 | `SNX_ARCEUS_PERF_ALIAS_SKIP` | 1 | Skip redundant write stamps on mappings without aliases. |
 | `SNX_ARCEUS_PERF_WRITE_SUBPAGE` | 2 | Track writes in 64-byte regions and reuse unchanged sample hashes. |
 | `SNX_ARCEUS_PERF_STAGE_HASH_SKIP` | 1 | Skip repeated hashes of frequently changing staged buffers between periodic checks. |
-| `SNX_ARCEUS_PERF_WW_FAST` | 0 | With native write tracking, skip clean 64 KiB groups within 4 MiB leaves (1), advance the last checked generation of clean contiguous staged and owned buffers (2), or do both (3). Multi-run checks and patches keep their existing baselines. |
+| `SNX_ARCEUS_PERF_WW_FAST` | 0 | With native write tracking, skip clean 64 KiB groups within 4 MiB leaves (1), advance the last checked generation of clean contiguous staged and owned buffers (2), or do both (3). Multi-run checks and patches keep their existing baselines. All modes fall back to content checks before the generation counter wraps. |
 | `SNX_ARCEUS_PERF_LANDING` | 3 | Storage results land with one of three passes, chosen at start, as [Storage result landing](#storage-result-landing) describes. The only level is 3. |
 | `SNX_ARCEUS_PERF_CONST_FAST` | 5 | Add 1 to skip unchanged constant writes and 4 to group graphics binds. Set 0 to disable both. |
 | `SNX_ARCEUS_PERF_REPLAY` | 3 | The replay's bind walks stop at their last set flag (1), a draw's words go to the engine as they are written (2), and the header helpers set the decoder's state themselves (3). The levels are 1 to 3. |

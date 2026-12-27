@@ -2739,8 +2739,8 @@ uint32_t nvn_report_value_words(uint32_t value, uint64_t address, uint32_t* out)
 #define NVN_BIND_IMAGE_METHOD_DESCRIPTOR 0x68Bu
 #define NVN_BIND_IMAGE_METHOD_HANDLE 0x8E3u
 #define NVN_BIND_IMAGE_DATA_COUNT 3u
-#define NVN_BIND_IMAGE_SLOT_STEP 8u
-#define NVN_BIND_IMAGE_SLOT_BASE 0x120u
+#define NVN_BIND_IMAGE_SLOT_STEP NVN_BIND_TEXTURE_SLOT_STEP
+#define NVN_BIND_IMAGE_SLOT_BASE (NVN_BIND_TEXTURE_SLOT_BASE + NVN_BIND_IMAGE_TEXTURE_FIRST * NVN_BIND_TEXTURE_SLOT_STEP)
 
 uint32_t nvn_bind_image_words(uint32_t stage, uint32_t first, uint32_t count, const uint64_t* handles,
                               int descriptor_flag, int plural, uint32_t* out) {
