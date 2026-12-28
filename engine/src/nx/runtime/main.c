@@ -55,6 +55,7 @@
 #include "nx/gpu/vk/rec_sync.h"
 #include "nx/gpu/vk/own_publish_batch.h"
 #include "nx/gpu/vk/stage_hash_skip.h"
+#include "nx/gpu/vk/ww_fast.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/landing.h"
@@ -1013,6 +1014,9 @@ int snx_main(int argc, char** argv) {
         g_perf_stage_hash_skip =
             vk_stage_hash_skip_parse(apple_perf_env("SNX_ARCEUS_PERF_STAGE_HASH_SKIP", "1"), &hash_skip_bad);
         if (hash_skip_bad) WARN("SNX_ARCEUS_PERF_STAGE_HASH_SKIP expects 0 or 1, keeping off\n");
+        int ww_fast_bad;
+        g_perf_ww_fast = vk_ww_fast_parse(getenv("SNX_ARCEUS_PERF_WW_FAST"), &ww_fast_bad);
+        if (ww_fast_bad) WARN("SNX_ARCEUS_PERF_WW_FAST expects 0 through 15, keeping off\n");
         int defer_clear_bad;
         g_perf_defer_clear = vk_defer_clear_parse(apple_perf_env("SNX_ARCEUS_PERF_DEFER_CLEAR", "3"), &defer_clear_bad);
         if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1, 2 or 3, keeping off\n");

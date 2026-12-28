@@ -9,6 +9,7 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| ww-scan | SNX_ARCEUS_PERF_WW_FAST defaults to 0. Bit 2 (4) widens Windows write-watch scans and history to 64 leaves and epochs. Bit 3 (8) scans up to 16 more wanted leaves without waiting. Values 0 through 15 reserve bits 0 and 1 for sub-leaf checks and baseline advancement. |
 | fix-312-dual-src-blend | Vulkan fragment shaders send the second blend source to location 0, index 1. Shader and pipeline keys distinguish this from a second render target. Unsupported blends use primary source factors. Tests check SPIR-V outputs, device limits and cache keys. |
 | fix-313-xfb-async | Vulkan capture draws wait for their graphics pipeline under both async settings. The recorder skips transform feedback around dropped draws and ends only a capture it started. Tests cover pending and failed binds, recovery and cached pipelines. |
 | arceus-mac-perf-switches | On Apple, `engine/src/nx/runtime/main.c` sets `SNX_ARCEUS_ASYNC_PIPELINES=1` and uses the `SNX_ARCEUS_PERF_` prefix for `FTZ_UNFUSED_FMA=1`, `TEX_BIND_FAST=7`, `BIND_DEDUPE=7`, `REC_SYNC=3`, `OWN_PUBLISH_BATCH=1` and `STAGE_HASH_SKIP=1`. Set any switch to `0` to disable it. All seven default to 0 elsewhere. Apple pipeline workers prioritize draws over background compilation. Tests cover both platform defaults, shader keys, eligible draw skips, binding reuse, recorder batches, ownership and upload hashes. |

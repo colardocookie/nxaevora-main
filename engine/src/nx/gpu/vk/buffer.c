@@ -31,6 +31,7 @@
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/vk/uma_own.h"
 #include "nx/gpu/vk/stage_hash_skip.h"
+#include "nx/gpu/vk/ww_fast.h"
 #include "nx/gpu/maxwell/write_subpage.h"
 #include "nx/runtime/platform/tracy.h"
 
@@ -39,6 +40,7 @@ int g_perf_own_defer;
 int g_perf_src_fast;
 int g_perf_uma_own;
 int g_perf_stage_hash_skip;
+int g_perf_ww_fast;
 
 /* PERF-DRAW (issue #246): vk_buf_get_input's cache probe and its own miss, the GPU thread's */
 static int g_perf_input;
@@ -3057,12 +3059,10 @@ static void ww_take_changed(void) {
    for a leaf the scanner is scanning right then: a lock over all scans had checks waiting out whole passes, 0.5 ms
    each */
 #define WW_RES_N       4096
-#define WW_RUN_MAX     8 /* leaves the scanner scans in one call at most */
-#define WW_USED_EPOCHS 4 /* the scanner scans the leaves the checks of the last epochs needed */
 static u32 g_wleaf_done[AS_MAX >> WW_LEAF_SHIFT]; /* atomic, stored by the leaf's claimer */
 static u32 g_wleaf_used[AS_MAX >> WW_LEAF_SHIFT]; /* atomic: only a hint for the scanner */
 static u8 g_wleaf_busy[AS_MAX >> WW_LEAF_SHIFT];  /* atomic: 1 while a scan has claimed the leaf */
-static u32 g_ww_used[WW_USED_EPOCHS];             /* the last epochs + 1 checks needed leaves in, under vk_lock */
+static u32 g_ww_used[VK_WW_USED_MAX];             /* the last epochs + 1 checks needed leaves in, under vk_lock */
 static u32 g_ww_used_i;
 static u32 g_ww_used_from; /* atomic: the oldest of them */
 /* a scan's written pages before they go to g_wres: the scanner's, and the checks' (under vk_lock) */
@@ -3226,6 +3226,7 @@ static int ww_wanted(u64 l, u32 seen, u32 from) {
 /* Scans the leaves the checks of the last epochs needed each time an epoch starts, up through memory, and starts over
    for a newer epoch. A check that comes before the scanner got to its leaf scans it itself */
 static void ww_scanner(void* arg) {
+    const u64 run_max = vk_ww_scanner_run_max(g_perf_ww_fast);
     u32 last = 0;
     (void)arg;
     SNX_THREAD_NAME("Vulkan write scans");
@@ -3244,7 +3245,7 @@ static void ww_scanner(void* arg) {
                 continue;
             }
             u64 lo = l;
-            while (l < n && l - lo < WW_RUN_MAX && ww_wanted(l, seen, from) && ww_claim(l)) l++;
+            while (l < n && l - lo < run_max && ww_wanted(l, seen, from) && ww_claim(l)) l++;
             if (l == lo) { /* a check is scanning it */
                 l++;
                 continue;
@@ -3270,10 +3271,11 @@ void vk_ww_stream(int on) {
 }
 /* a check in the epoch seen - 1 needs leaves: the scanner's next passes scan what the last epochs needed */
 static void ww_used_epoch(u32 seen) {
-    u32 cur = g_ww_used[g_ww_used_i % WW_USED_EPOCHS];
+    const u32 win = vk_ww_used_window(g_perf_ww_fast);
+    u32 cur = g_ww_used[g_ww_used_i % win];
     if (cur && (i32)(seen - cur) <= 0) return; /* this one, or an older one's check (another thread's) */
-    g_ww_used[++g_ww_used_i % WW_USED_EPOCHS] = seen;
-    u32 oldest = g_ww_used[(g_ww_used_i + 1) % WW_USED_EPOCHS];
+    g_ww_used[++g_ww_used_i % win] = seen;
+    u32 oldest = g_ww_used[(g_ww_used_i + 1) % win];
     __atomic_store_n(&g_ww_used_from, oldest ? oldest : seen, __ATOMIC_RELAXED);
 }
 
@@ -3307,7 +3309,7 @@ int vk_written_since(const u8* host, u64 len, u32 since) {
     ww_take_changed();
     if (l <= hi) {
         /* the leaves not taken in for this epoch: scanned in it by the scanner already, or here */
-        u64 first = hi + 1, last = 0, a;
+        u64 first = hi + 1, last = 0, scan_hi = hi, a;
         ww_used_epoch(seen);
         for (a = l; a <= hi; a++) {
             if ((i32)(g_wleaf_seen[a] - seen) >= 0) continue;
@@ -3326,15 +3328,31 @@ int vk_written_since(const u8* host, u64 len, u32 since) {
                 __atomic_store_n(&g_wleaf_busy[first], 0, __ATOMIC_RELEASE);
             for (; last > first && (i32)(__atomic_load_n(&g_wleaf_done[last], __ATOMIC_RELAXED) - seen) >= 0; last--)
                 __atomic_store_n(&g_wleaf_busy[last], 0, __ATOMIC_RELEASE);
-            if (first <= last) r = ww_scan_leaves(first, last, seen, &g_wstage_check);
+            if (first <= last) {
+                /* Never wait for the scanner on a leaf wanted only for read-ahead. */
+                const u64 coal = vk_ww_coalesce_limit(g_perf_ww_fast);
+                if (coal) {
+                    const u64 nleaves = AS_SIZE >> WW_LEAF_SHIFT;
+                    const u64 max_hi = last + coal < nleaves ? last + coal : nleaves - 1;
+                    const u32 from = __atomic_load_n(&g_ww_used_from, __ATOMIC_RELAXED);
+                    while (last < max_hi && ww_wanted(last + 1, seen, from) && ww_claim(last + 1)) last++;
+                }
+                r = ww_scan_leaves(first, last, seen, &g_wstage_check);
+                if (r == 0 && last > scan_hi) scan_hi = last;
+            }
             if (r < 0) {
                 g_ww = 0;
                 LOG("vulkan: write tracking failed, caches check contents\n");
                 return -1;
             }
         }
+        /* ww_take_changed may have advanced the clock to its last value. */
+        if (g_wclock == UINT32_MAX) {
+            g_ww = 0;
+            return -1;
+        }
         ww_take_scanned();
-        for (a = l; a <= hi; a++)
+        for (a = l; a <= scan_hi; a++)
             if ((i32)(g_wleaf_seen[a] - seen) < 0) g_wleaf_seen[a] = seen;
     }
     for (u64 pg = o >> 12, e = (o + len - 1) >> 12; pg <= e;) {
