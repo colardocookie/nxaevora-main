@@ -2921,6 +2921,14 @@ u64 g_vk_drawn, g_vk_skipped;
 /* Compute work between rendering passes can replace graphics push constants. */
 static void draw_pass_end(void) { g_dyn.pc_valid = 0; }
 
+static void draw_bind_pipeline(VkCommandBuffer cb, VkPipeline pipe) {
+    g_dyn.pipe = pipe;
+    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    /* Binding a pipeline with static strides invalidates dynamic strides. Bind the vertex buffers again
+       (VUID-vkCmdDrawIndexed-pStrides-04913). */
+    g_dyn.vb_valid = 0;
+}
+
 static int draw_push(const float* pc) {
     if (g_dyn.pc_valid && !memcmp(g_dyn.pc, pc, sizeof g_dyn.pc)) return 0;
     memcpy(g_dyn.pc, pc, sizeof g_dyn.pc);
@@ -5039,13 +5047,7 @@ retry:
         memset(&g_dyn, 0, sizeof g_dyn);
         g_dyn.cb = vk_cb_begun();
     }
-    if (fresh || g_dyn.pipe != pipe) {
-        g_dyn.pipe = pipe;
-        rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-        /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
-           (VUID-vkCmdDrawIndexed-pStrides-04913). */
-        g_dyn.vb_valid = 0;
-    }
+    if (fresh || g_dyn.pipe != pipe) draw_bind_pipeline(cb, pipe);
     if (g_vk.has_feedback_dynamic) {
         VkImageAspectFlags aspects = vk_depth_fb_aspects(fb, zt && zt->f.stencil);
         DYN(fb, aspects, rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, aspects));
@@ -5305,13 +5307,7 @@ retry:
         vk_bls_diff_record_draw(k->blend[0].en, img_diffuse, img_size, bls_bank3_ok, bls_bank3_word);
         const VkPipeline bls_second = bls_diff == BLS_DIFF_SELF ? bls_game_pipe : pipe;
         /* a. the game program: the host set's interface is the same, so only the pipeline changes */
-        if (g_dyn.pipe != bls_game_pipe) {
-            g_dyn.pipe = bls_game_pipe;
-            rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bls_game_pipe);
-            /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
-               (VUID-vkCmdDrawIndexed-pStrides-04913). */
-            g_dyn.vb_valid = 0;
-        }
+        if (g_dyn.pipe != bls_game_pipe) draw_bind_pipeline(cb, bls_game_pipe);
         record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex, base_instance,
                          quads_indexed, ch->render_pred);
         /* b. copy the game result, then begin again with the attachments loaded */
@@ -5324,25 +5320,13 @@ retry:
             /* the copy failed and the diagnostic is off: draw the substituted program once, as without it */
             bls_diff = 0;
             cb = vk_cmd();
-            if (g_dyn.pipe != pipe) {
-                g_dyn.pipe = pipe;
-                rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-                /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
-                   (VUID-vkCmdDrawIndexed-pStrides-04913). */
-                g_dyn.vb_valid = 0;
-            }
+            if (g_dyn.pipe != pipe) draw_bind_pipeline(cb, pipe);
             record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex,
                              base_instance, quads_indexed, ch->render_pred);
         } else {
             /* c. the host program */
             cb = vk_cmd();
-            if (g_dyn.pipe != bls_second) {
-                g_dyn.pipe = bls_second;
-                rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bls_second);
-                /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
-                   (VUID-vkCmdDrawIndexed-pStrides-04913). */
-                g_dyn.vb_valid = 0;
-            }
+            if (g_dyn.pipe != bls_second) draw_bind_pipeline(cb, bls_second);
             record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex,
                              base_instance, quads_indexed, ch->render_pred);
             /* d. compare the copy and the host result, then begin again */

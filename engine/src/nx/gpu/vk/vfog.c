@@ -222,6 +222,8 @@ enum {
 };
 
 static struct {
+    int setting_valid; /* independent of frame_valid, which stays clear while fog is off */
+    int setting_on;
     int frame_valid;
     uint32_t frame;
     int tried;      /* a lit program was seen this frame */
@@ -301,7 +303,12 @@ static struct {
 
 int vk_vfog_on(void) {
     if (g_vfog.disabled) return 0;
-    return __atomic_load_n(&g_settings.volumetric_fog, __ATOMIC_RELAXED) != 0;
+    /* Target selection, the bank 3 mute and the later apply must agree even if the menu changes mid-frame. */
+    if (!g_vfog.setting_valid) {
+        g_vfog.setting_on = __atomic_load_n(&g_settings.volumetric_fog, __ATOMIC_RELAXED) != 0;
+        g_vfog.setting_valid = 1;
+    }
+    return g_vfog.setting_on;
 }
 
 /* The text of a refusal cause. */
@@ -1875,6 +1882,7 @@ void vk_vfog_free(void) {
     g_vfog.cur = 0;
     g_vfog.clock_started = 0;
     g_vfog.cut_valid = 0;
+    g_vfog.setting_valid = 0;
     g_vfog.frame_valid = 0;
     g_vfog.tried = 0;
     g_vfog.captured = 0;
@@ -1888,6 +1896,7 @@ void vk_vfog_free(void) {
 void vk_vfog_present(void) {
     /* a frame that did not run the inject breaks the history chain */
     if (!g_vfog.ran_frame) g_vfog.have_history = 0;
+    g_vfog.setting_valid = 0;
     g_vfog.frame_valid = 0;
     g_vfog.tried = 0;
     g_vfog.captured = 0;
