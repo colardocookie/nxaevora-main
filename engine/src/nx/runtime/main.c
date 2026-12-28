@@ -31,6 +31,10 @@
 #include "nx/gpu/vk/blit_async.h"
 #include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/vk/slice_begin.h"
+#include "nx/gpu/vk/tex_memo_fast.h"
+#include "nx/gpu/vk/buf_fast.h"
+#include "nx/gpu/vk/stage_memo.h"
+#include "nx/gpu/vk/capture_batch.h"
 #include "nx/gpu/vk/xs_batch.h"
 #include "nx/gpu/vk/atlas_fresh.h"
 #include "nx/gpu/vk/submit_us.h"
@@ -1002,6 +1006,15 @@ int snx_main(int argc, char** argv) {
         int small_bad;
         g_perf_small = vk_perf_small_mode(vk_perf_small_parse(getenv("SNX_ARCEUS_PERF_SMALL"), &small_bad), g_perf_times);
         if (small_bad) WARN("SNX_ARCEUS_PERF_SMALL expects 0 through 15, keeping off\n");
+        int tex_memo_bad;
+        g_perf_tex_memo_fast = vk_tex_memo_fast_parse(getenv("SNX_ARCEUS_PERF_TEX_MEMO_FAST"), &tex_memo_bad);
+        if (tex_memo_bad) WARN("SNX_ARCEUS_PERF_TEX_MEMO_FAST expects 0 or 1, keeping off\n");
+        int memo_bad;
+        g_perf_stage_memo = vk_stage_memo_parse(getenv("SNX_ARCEUS_PERF_STAGE_MEMO"), &memo_bad);
+        if (memo_bad) WARN("SNX_ARCEUS_PERF_STAGE_MEMO expects 0 through 3, keeping off\n");
+        int batch_bad;
+        g_perf_capture_batch = vk_xfb_batch_parse(getenv("SNX_ARCEUS_PERF_CAPTURE_BATCH"), &batch_bad);
+        if (batch_bad) WARN("SNX_ARCEUS_PERF_CAPTURE_BATCH expects 0, 1 or 2, keeping off\n");
         int ftz_unfused_bad;
         g_perf_ftz_unfused_fma =
             vk_ftz_unfused_fma_parse(apple_perf_env("SNX_ARCEUS_PERF_FTZ_UNFUSED_FMA", "1"), &ftz_unfused_bad);
@@ -1028,6 +1041,9 @@ int snx_main(int argc, char** argv) {
         g_perf_stage_hash_skip =
             vk_stage_hash_skip_parse(apple_perf_env("SNX_ARCEUS_PERF_STAGE_HASH_SKIP", "1"), &hash_skip_bad);
         if (hash_skip_bad) WARN("SNX_ARCEUS_PERF_STAGE_HASH_SKIP expects 0 or 1, keeping off\n");
+        int buf_fast_bad;
+        g_perf_buf_fast = vk_buf_fast_parse(getenv("SNX_ARCEUS_PERF_BUF_FAST"), &buf_fast_bad);
+        if (buf_fast_bad) WARN("SNX_ARCEUS_PERF_BUF_FAST expects 0 through 7, keeping off\n");
         int defer_clear_bad;
         g_perf_defer_clear = vk_defer_clear_parse(apple_perf_env("SNX_ARCEUS_PERF_DEFER_CLEAR", "3"), &defer_clear_bad);
         if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1, 2 or 3, keeping off\n");

@@ -275,7 +275,7 @@ static void release_through(u64 gate, u64 cgate) {
             if (r.id < SYNC_N) g_rincr[r.id]--;
             if (g_perf_times) perf_tail_performed(&g_perf, g_rtail - 1, plat_ns());
         }
-        if (r.gva && !r.superseded) g_rperforming++;
+        if (r.gva && !r.superseded) __atomic_store_n(&g_rperforming, g_rperforming + 1, __ATOMIC_RELEASE);
         if (g_rtail == g_rhead && !g_rperforming) __atomic_store_n(&g_gpu_releases, 0, __ATOMIC_RELEASE);
         pm_unlock(&g_rlock);
         if (r.superseded) continue;
@@ -284,7 +284,7 @@ static void release_through(u64 gate, u64 cgate) {
             /* Write hooks can reenter. Keep readers taking vk_lock until the stamp is visible. */
             perform(&r);
             pm_lock(&g_rlock);
-            g_rperforming--;
+            __atomic_store_n(&g_rperforming, g_rperforming - 1, __ATOMIC_RELEASE);
             if (g_rtail == g_rhead && !g_rperforming) __atomic_store_n(&g_gpu_releases, 0, __ATOMIC_RELEASE);
             pm_unlock(&g_rlock);
         }
@@ -307,6 +307,7 @@ static void release_through(u64 gate, u64 cgate) {
     vk_unlock();
     if (g_perf_times) perf_tail_freed(&g_perf, plat_ns());
 }
+u64 vk_release_gain_gen(void) { return __atomic_load_n(&g_rpages.gain_gen, __ATOMIC_ACQUIRE); }
 int vk_release_pages_hit(u64 gva, u64 len) { return len && pend_hit(&g_rpages, gva, len); } /* PERF-37 */
 static void release_thread(void* p) {
     (void)p;
@@ -408,7 +409,7 @@ static void release(Release* r) {
         perf_tail_queued(&g_perf, g_rhead, r->gate, submitted, done, plat_ns());
     }
     g_rq[g_rhead % RQ_N] = *r;
-    g_rhead++;
+    __atomic_store_n(&g_rhead, g_rhead + 1, __ATOMIC_RELAXED);
     if (r->gva) pend_add(&g_rpages, r->gva, r->len, 1);
     if (!r->gva && r->id < SYNC_N) g_rincr[r->id]++;
     __atomic_store_n(&g_gpu_releases, 1, __ATOMIC_RELEASE);
@@ -447,6 +448,10 @@ void vk_release_submit(void) {
     submit_through(gate);
     vk_unlock();
 }
+/* The stage cache checks for new enqueues and for payloads between dequeue and publication. */
+u64 vk_release_head(void) { return __atomic_load_n(&g_rhead, __ATOMIC_RELAXED); }
+int vk_release_writing(void) { return __atomic_load_n(&g_rperforming, __ATOMIC_ACQUIRE) != 0; }
+
 /* A graphics submit completed recording through submitted: let already-submitted
    GPU-gated releases drain on release_thread while keeping ungated ones held.
    Caller holds vk_lock and does not hold g_rlock. */

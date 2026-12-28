@@ -103,6 +103,7 @@ typedef struct Renderer {
        clears under it run on (the channel's render_pred), held until render_predicate_drop */
     int (*render_predicate)(u64 a, int equal, u32* pred);
     void (*render_predicate_drop)(u32 pred);
+    void (*xfb_drop)(u32 channel); /* release the closed channel's transform feedback counters */
     /* the 3D engine's samples-passed counter (occlusion queries), one per channel: it counts from its reset, while
        SampleCounterEnable is on. A report writes the count at gva as a release, len 4 (the count's low word) or 16 (the
        count, then ticks). samples_report 0: no count to give (no reset yet), and the caller writes a value of its own */
