@@ -29,6 +29,7 @@
 #include "nx/gpu/vk/blit_async.h"
 #include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/vk/slice_begin.h"
+#include "nx/gpu/vk/buf_fast.h"
 #include "nx/gpu/vk/stage_memo.h"
 #include "nx/gpu/vk/capture_batch.h"
 #include "nx/gpu/vk/xs_batch.h"
@@ -1021,6 +1022,9 @@ int snx_main(int argc, char** argv) {
         g_perf_stage_hash_skip =
             vk_stage_hash_skip_parse(apple_perf_env("SNX_ARCEUS_PERF_STAGE_HASH_SKIP", "1"), &hash_skip_bad);
         if (hash_skip_bad) WARN("SNX_ARCEUS_PERF_STAGE_HASH_SKIP expects 0 or 1, keeping off\n");
+        int buf_fast_bad;
+        g_perf_buf_fast = vk_buf_fast_parse(getenv("SNX_ARCEUS_PERF_BUF_FAST"), &buf_fast_bad);
+        if (buf_fast_bad) WARN("SNX_ARCEUS_PERF_BUF_FAST expects 0 through 7, keeping off\n");
         int defer_clear_bad;
         g_perf_defer_clear = vk_defer_clear_parse(apple_perf_env("SNX_ARCEUS_PERF_DEFER_CLEAR", "3"), &defer_clear_bad);
         if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1, 2 or 3, keeping off\n");

@@ -39,6 +39,7 @@
 
 int g_perf_async_pipelines;
 #include "nx/gpu/vk/xfb_order.h"
+#include "nx/gpu/vk/buf_fast.h"
 #include "nx/gpu/vk/stage_memo.h"
 #include "nx/gpu/vk/capture_batch.h"
 #include "nx/gpu/vk/xs_batch.h"
@@ -3802,6 +3803,9 @@ static struct {
     int ww_ok;
     u64 cs_adds;
     u64 gfx_adds;
+    VkBufPending gfx;
+    u64 rel_head;
+    const u8* host;
 } g_top_memo[4096];
 static u32 top_memo_slot(u64 a) { return (u32)((a * 0x9E3779B97F4A7C15ull) >> 52); }
 /* A draw's entry above and its indices' range in the buffer cache, fetched when the draw starts: each was a cache miss
@@ -3866,21 +3870,39 @@ static u64 draw_last_vertex(GpuChannel* ch, int indexed, u32 first, u32 count, u
         u32 ones = isz == 1 ? 0xFFu : isz == 2 ? 0xFFFFu : 0xFFFFFFFFu, ri = r[0x591] ? r[0x592] & ones : ones;
         u32 skip = r[0x591] ? ones : 0;
         typeof(g_top_memo[0])* entry = &g_top_memo[top_memo_slot(a)];
-        const int fast = g_perf_draw_fast & 4;
+        const int ranged = g_perf_buf_fast & VK_BUF_FAST_TOP_MEMO;
+        const int fast = ranged || (g_perf_draw_fast & 4);
         const u32 map_gen = fast ? vk_buf_map_gen() : 0;
         const int same = entry->a == a && entry->n == n && entry->isz == isz && entry->ri == ri && entry->skip == skip &&
                          (!fast || entry->map_gen == map_gen);
-        if (fast && same && entry->ww_ok && entry->ww_epoch == vk_ww_epoch() && entry->ws == vk_ww_now() &&
+        if (ranged && same && entry->ww_ok && entry->surf_epoch == g_vk_surf_epoch &&
+            entry->cs_adds == vk_compute_adds() && vk_buf_pending_valid(&entry->gfx)) {
+            const u64 head = vk_release_head(), gw = gpu_mem_generation();
+            const u32 epoch = vk_ww_epoch();
+            if (!vk_release_writing() && (entry->rel_head == head || !vk_release_pages_hit(a, n * isz)) &&
+                (entry->gw == gw || !gpu_mem_dirty_since(entry->gw, a, n * isz)) &&
+                ((entry->ww_epoch == epoch && entry->ws == vk_ww_now() && vk_ww_current()) ||
+                 (entry->host && vk_written_since(entry->host, n * isz, entry->ws) == 0))) {
+                entry->gw = gw;
+                entry->rel_head = head;
+                entry->ww_epoch = epoch;
+                entry->ws = vk_ww_now();
+                return last_with_base(entry->top, base_vertex);
+            }
+        }
+        if (!ranged && fast && same && entry->ww_ok && entry->ww_epoch == vk_ww_epoch() && entry->ws == vk_ww_now() &&
             entry->surf_epoch == g_vk_surf_epoch && entry->gw == gpu_mem_generation() &&
             entry->cs_adds == vk_compute_adds() && entry->gfx_adds == vk_buf_adds() && vk_ww_current())
             return last_with_base(entry->top, base_vertex);
         if (fast) entry->ww_ok = 0;
+        if (ranged) vk_release_need(a, n * isz);
         if (vk_buf_pending(a, n * isz)) {
             g_last_pending = 1;
             return ~0ull;
         }
         if (vk_compute_gpu_src(a, n * isz, &tb, &to)) return ~0ull;
         vk_compute_mem_need(a, n * isz);
+        const u64 rel_head = ranged ? vk_release_head() : 0;
         u32 ws = vk_ww_now();
         u32 epoch = fast ? vk_ww_epoch() : 0;
         u64 gw = gpu_mem_generation();
@@ -3935,6 +3957,11 @@ static u64 draw_last_vertex(GpuChannel* ch, int indexed, u32 first, u32 count, u
             entry->cs_adds = vk_compute_adds();
             entry->gfx_adds = vk_buf_adds();
             entry->ww_ok = ws && vk_written_since(p, 1, ws) == 0;
+            if (ranged) {
+                entry->host = p;
+                entry->rel_head = rel_head;
+                vk_buf_pending_stamp(&entry->gfx, a, n * isz);
+            }
         }
     }
     return last_with_base(top, base_vertex);
@@ -4819,13 +4846,23 @@ retry:
         /* SNX_ARCEUS_PERF_INPLACE >= 2 (research 02:42): a stream with pending results on its pages is looked up at
            the bytes it reads, so one result covering them can be bound in place. The vertices read are the same */
         u64 qlen = vq[q].len;
-        if (vq[q].exact && g_perf_inplace >= 2 && vk_buf_pending(vq[q].gva, vq[q].len)) {
-            qlen = vq[q].exact;
-            if (g_perf_times) vk_perf_extra(PX_EXACT);
+        int got;
+        if ((g_perf_buf_fast & VK_BUF_FAST_EXACT_FUSED) && vq[q].exact && g_perf_inplace >= 2) {
+            int used_exact;
+            got = vk_buf_get_input_exact(vq[q].gva, qlen, vq[q].exact, 4, &vbuf[vq[q].b], &voff[vq[q].b], &used_exact);
+            if (used_exact) {
+                qlen = vq[q].exact;
+                if (g_perf_times) vk_perf_extra(PX_EXACT);
+            }
+        } else {
+            if (vq[q].exact && g_perf_inplace >= 2 && vk_buf_pending(vq[q].gva, vq[q].len)) {
+                qlen = vq[q].exact;
+                if (g_perf_times) vk_perf_extra(PX_EXACT);
+            }
+            perf_bind(PBK_VERTEX, qlen == vq[q].len ? vq[q].exact : 0);
+            /* vertex formats have components of up to 4 bytes, which each attribute's address must be a multiple of */
+            got = vk_buf_get_input(vq[q].gva, qlen, 4, &vbuf[vq[q].b], &voff[vq[q].b]);
         }
-        perf_bind(PBK_VERTEX, qlen == vq[q].len ? vq[q].exact : 0);
-        /* vertex formats have components of up to 4 bytes, which each attribute's address must be a multiple of */
-        const int got = vk_buf_get_input(vq[q].gva, qlen, 4, &vbuf[vq[q].b], &voff[vq[q].b]);
         perf_bind(PBK_OTHER, 0);
         if (!got) {
             g_vk_skipped++;

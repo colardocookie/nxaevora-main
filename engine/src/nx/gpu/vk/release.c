@@ -258,6 +258,7 @@ static void release_through(u64 gate, u64 cgate) {
     vk_unlock();
     if (g_perf_times) perf_tail_freed(&g_perf, plat_ns());
 }
+u64 vk_release_gain_gen(void) { return __atomic_load_n(&g_rpages.gain_gen, __ATOMIC_ACQUIRE); }
 int vk_release_pages_hit(u64 gva, u64 len) { return len && pend_hit(&g_rpages, gva, len); } /* PERF-37 */
 static void release_thread(void* p) {
     (void)p;

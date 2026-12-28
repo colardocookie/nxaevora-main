@@ -617,6 +617,7 @@ int vk_gfx_image_in_flight(int unsubmitted);
 void vk_gfx_image_frame_done(u64 sub);
 int vk_rt_pages_hit(u64 gva, u64 size); /* PERF-37: a render target pending over the range */
 /* PERF-37: a queued release, a graphics result, a compute result pending over the range's pages (vk_lock held) */
+u64 vk_release_gain_gen(void);
 int vk_release_pages_hit(u64 gva, u64 len);
 int vk_buf_pages_hit(u64 gva, u64 len);
 int vk_compute_pages_hit(u64 a, u64 n);
@@ -876,6 +877,7 @@ void vk_tex_frame(void);    /* a frame was presented: evicts what wasn't used fo
 /* gpu/vk/buffer.c: guest memory [gva, gva + len) as a buffer the GPU reads, valid until the next submit */
 int vk_buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off);
 /* the same for a vertex or index buffer, whose offset needs only to be a multiple of align (a power of two) */
+int vk_buf_get_input_exact(u64 gva, u64 len, u64 exact, u64 align, VkBuffer* buf, u64* off, int* used_exact);
 int vk_buf_get_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off);
 /* the same inside a window shared with the ranges it overlaps (a storage buffer with no size of its own): *off is the
    range's offset in it, a multiple of minStorageBufferOffsetAlignment */

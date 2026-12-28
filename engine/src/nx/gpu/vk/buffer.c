@@ -30,6 +30,7 @@
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/vk/uma_own.h"
+#include "nx/gpu/vk/buf_fast.h"
 #include "nx/gpu/vk/stage_hash_skip.h"
 #include "nx/gpu/maxwell/write_subpage.h"
 #include "nx/runtime/platform/tracy.h"
@@ -39,6 +40,7 @@ int g_perf_own_defer;
 int g_perf_src_fast;
 int g_perf_uma_own;
 int g_perf_stage_hash_skip;
+int g_perf_buf_fast;
 
 /* PERF-DRAW (issue #246): vk_buf_get_input's cache probe and its own miss, the GPU thread's */
 static int g_perf_input;
@@ -60,12 +62,16 @@ typedef struct {
     u64 stage_frame; /* the frame whose staging ring holds buf/off */
     u32 stage_map_gen; /* a remap can change the backing without a write to the new pages */
     u32 wseen; /* write-tracking clock when it last matched memory */
+    u64* page_hash;
+    u32 page_hash_n, page_hash_gen;
+    u64 rel_gain;
     u32 host_gen; /* g_vb_map_gen when host_cpu was found: 0 never */
     u8 own;         /* buf is this entry's own buffer */
     u8 owned_stage; /* includes GPU-owned bytes, valid only within the original submit */
     u8 sskip : 1;     /* SNX_ARCEUS_PERF_SAMPLE: the last full check took no sample, shash is older (never set at 0) */
     u8 patched : 1;   /* SNX_ARCEUS_PATCH_HASH: a patch copied bytes since the hash, so hash is older (never set unset) */
     u8 shash_ok : 1;  /* the sample still describes the bytes of this entry */
+    u8 rel_disjoint : 1;
     u8 churn; /* dynamic staging uploads since the last stable hash, capped at 18 */
     u64 host_cpu; /* the guest memory the range shows, ~0 for none (entry_host) */
     VkBuffer buf;
@@ -75,7 +81,7 @@ typedef struct {
                                next free one in own_next */
 } Vb;
 /* The flags and change counter fit after host_gen. */
-_Static_assert(sizeof(void*) != 8 || sizeof(Vb) == 168, "Vb's flags must fill the hole after host_gen");
+_Static_assert(sizeof(void*) != 8 || sizeof(Vb) == 192, "Vb's flags must fill the hole after host_gen");
 /* The cache of guest ranges as buffers: its entries in one array by index (0 is none), and an index of them by range,
    open addressed. Entries live twenty seconds after their last use, and draws make new ranges all the time (constant
    buffers streamed through a ring, vertices at new offsets): chained buckets of separately allocated entries grew
@@ -4068,8 +4074,14 @@ void vk_buf_arena_destroy(void) {
     memset(&g_own_arena, 0, sizeof g_own_arena);
 }
 
+static void own_pagehash_free(Vb* e) {
+    free(e->page_hash);
+    e->page_hash = NULL;
+    e->page_hash_n = e->page_hash_gen = 0;
+}
 static void drop_own(u32 i) {
     Vb* e = &g_vb[i];
+    if (e->page_hash) own_pagehash_free(e);
     e->shash_ok = 0;
     if (e->own && g_perf_times) {
         u32* u = own_uses(i);
@@ -4152,6 +4164,7 @@ static int patch_apply(Vb* e, Patch* pt0) {
     /* PATCH-HASH: the own buffer now holds bytes e->hash was not taken from. Bytes back as they were hashed would
        match it at the next full check, which instead takes the entry as changed */
     e->shash_ok = 0;
+    if (e->page_hash) own_pagehash_free(e);
     if (g_patch_hash) e->patched = 1;
     return 1;
 }
@@ -4280,6 +4293,8 @@ void vk_buf_mapping_changed(void) {
    pending results were checked already, and the bytes aren't read */
 static const u8* entry_host(Vb* e, u64 gva, u64 len) {
     if (e->host_gen != g_vb_map_gen) {
+        if (e->page_hash) own_pagehash_free(e);
+        e->rel_disjoint = 0;
         const u8* p = gmem_host(gva, len);
         e->host_cpu = p ? (u64)(p - g_mem) : ~0ull;
         e->host_gen = g_vb_map_gen;
@@ -4574,16 +4589,66 @@ static u64 written_pages_note(u64 gva, u64 len, u32 since) {
     }
     return bytes;
 }
-static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 align) {
+/* Seed from a snapshot matching the full hash. A second read of live guest memory
+   could otherwise cache newer bytes than the ones in the GPU buffer. */
+static void own_pagehash_seed(Vb* e, const u8* host) {
+    const u64 start = (u64)(host - g_mem);
+    const u32 n = vk_own_pagehash_count(start, e->len);
+    u8* bytes = malloc(e->len);
+    if (!bytes) return;
+    readwatch_gpu_bracket(e->start, e->len, 0);
+    memcpy(bytes, host, e->len);
+    readwatch_gpu_bracket(e->start, e->len, 1);
+    if (vk_hash(bytes, e->len) == e->hash && (e->page_hash = malloc(n * sizeof *e->page_hash))) {
+        for (u32 p = 0; p < n; p++) {
+            u64 off, len;
+            vk_own_pagehash_slice(start, e->len, p, &off, &len);
+            e->page_hash[p] = vk_hash(bytes + off, len);
+        }
+        e->page_hash_n = n;
+        e->page_hash_gen = g_vb_map_gen;
+    }
+    free(bytes);
+}
+
+/* vk_written_since already scanned the entire range. Only compare slices of pages it marked. */
+static int own_pagehash_same(Vb* e, const u8* host) {
+    const u64 start = (u64)(host - g_mem);
+    if (e->page_hash_gen != g_vb_map_gen || e->page_hash_n != vk_own_pagehash_count(start, e->len)) return 0;
+    for (u32 p = 0; p < e->page_hash_n; p++) {
+        if (!page_written((start >> 12) + p, e->wseen)) continue;
+        u64 off, len;
+        vk_own_pagehash_slice(start, e->len, p, &off, &len);
+        readwatch_gpu_bracket(e->start + off, len, 0);
+        const u64 h = vk_hash(host + off, len);
+        readwatch_gpu_bracket(e->start + off, len, 1);
+        if (h != e->page_hash[p]) return 0;
+    }
+    return 1;
+}
+
+static u32 buf_index(u64 gva, u64 len) {
+    return g_vbi && len && len <= UINT32_MAX ? g_vbi[vb_slot(gva, (u32)len)].idx : 0;
+}
+
+static int buf_get_slot(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 align, u32 i) {
     int pending;
-    u32 i = 0;
-    Vb* e = NULL;
+    Vb* e = i ? &g_vb[i] : NULL;
     u64 pre_written = 0, pre_patch = 0; /* PERF-23: the written check, and a patch that failed, before the slow path */
     int seen_w = 2, pre_ran = 0;        /* the written check's answer (2: not asked); bit 0 a patch tried, 1 asked */
     if (!len || len > 0xFFFFFFFFull) return 0; /* no buffer the GPU reads is 4 GB */
-    if (g_vbi) {
-        u32 sl = vb_slot(gva, (u32)len);
-        if ((i = g_vbi[sl].idx)) e = &g_vb[i];
+    if (g_perf_buf_fast) {
+        const int memo = (g_perf_buf_fast & VK_BUF_FAST_TOP_MEMO) && e;
+        if (!memo || !e->rel_disjoint || e->host_gen != g_vb_map_gen ||
+            e->rel_gain != vk_release_gain_gen() || vk_release_writing()) {
+            vk_release_need(gva, len);
+            if (memo) {
+                e = &g_vb[i];
+                entry_host(e, gva, len);
+                e->rel_gain = vk_release_gain_gen();
+                e->rel_disjoint = !vk_release_pages_hit(gva, len);
+            }
+        }
     }
     /* Pending results over the range, unless none was added since they were last checked for here (only the sweep in
        vk_buf_frame frees entries, and only this function adds them, so e stays good meanwhile) */
@@ -4632,6 +4697,17 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
             pre_ran |= 2;
         }
         seen_w = w;
+        if (w == 1 && host && e->page_hash &&
+            vk_own_pagehash_eligible(g_perf_buf_fast, e->own, e->patched, (u64)(host - g_mem), len, PATCH_MIN,
+                                     g_ww > 0) && !range_owned(gva, len)) {
+            const u32 now = vk_ww_now();
+            if (own_pagehash_same(e, host)) {
+                e->wseen = now;
+                w = 0;
+            } else {
+                own_pagehash_free(e);
+            }
+        }
         if (w == 1 && host && len >= PATCH_MIN) { /* the written pages, not the whole range again */
             u32 wnow = vk_ww_now();
             const u64 pt0 = g_perf_times ? plat_ns() : 0;
@@ -4784,6 +4860,12 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     const int patched = e->patched;
     if (patched) e->patched = 0;
     int changed = e->hash != h || patched, made = 0, own_before = e->own;
+    if ((g_perf_buf_fast & VK_BUF_FAST_OWN_PAGEHASH) && own_before && !changed) {
+        const u8* host = entry_host(e, gva, len);
+        if (host && !e->page_hash &&
+            vk_own_pagehash_eligible(g_perf_buf_fast, e->own, patched, (u64)(host - g_mem), len, PATCH_MIN, g_ww > 0))
+            own_pagehash_seed(e, host);
+    }
     if (!changed && e->stable < 100000)
         e->stable++;
     else if (changed) {
@@ -4894,24 +4976,45 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     return 1;
 }
 
+static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 align) {
+    return buf_get_slot(gva, len, buf, off, strict, align, buf_index(gva, len));
+}
+
 int vk_buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off) { return buf_get(gva, len, buf, off, 0, vk_stage_align()); }
 /* Vertex and index buffers bind at any offset that keeps their elements aligned, not only at the uniform and storage
    bindings' alignment: a draw reading an earlier draw's storage result at another offset reads its buffer in place
    instead of composing it over guest memory. In one game 216,000 vertex buffer bindings in 600 frames were composed
    that way, each a copy of its range into staging and a GPU copy of the result over it */
-int vk_buf_get_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
+static int buf_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off, u32 i) {
     const int probe = g_perf_draw != 0; /* PERF-DRAW: one test when the switch is off */
     if (probe) {
         g_perf_input = 1;
         g_perf_input_missed = 0;
     }
-    const int got = buf_get(gva, len, buf, off, 0, align);
+    const int got = buf_get_slot(gva, len, buf, off, 0, align, i);
     if (probe) {
         if (g_perf_input_missed) g_perf.input_miss++;
         else if (got) g_perf.input_hit++;
         g_perf_input = 0;
     }
     return got;
+}
+
+int vk_buf_get_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
+    return buf_input(gva, len, align, buf, off, buf_index(gva, len));
+}
+
+int vk_buf_get_input_exact(u64 gva, u64 len, u64 exact, u64 align, VkBuffer* buf, u64* off, int* used_exact) {
+    u32 i = buf_index(gva, len);
+    const Vb* e = i ? &g_vb[i] : NULL;
+    *used_exact = 0;
+    if (exact && (!e || !vk_buf_pending_valid(&e->gfx) || e->cs_adds != vk_compute_adds()) &&
+        vk_buf_pending_pages_hit(gva, len) && vk_buf_pending(gva, len)) {
+        *used_exact = 1;
+        if (len != exact) i = buf_index(gva, exact);
+    }
+    perf_bind(PBK_VERTEX, *used_exact && len != exact ? 0 : exact);
+    return buf_input(gva, *used_exact ? exact : len, align, buf, off, i);
 }
 
 /* Windows: guest ranges that storage buffers with no size of their own (a bare address in a program's constant buffer,
