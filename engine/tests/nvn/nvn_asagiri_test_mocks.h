@@ -14,15 +14,22 @@
 #include <string.h>
 
 /* ------------------------------------------------------------ Asagiri event mocks (called from nvn_asagiri.c) */
+static int mock_object_changed_calls, mock_object_removed_calls;
+static void (*mock_object_event_hook)(void);
+
 asagiri_result asagiri_object_changed(asagiri* instance, const asagiri_object_event* object) {
     (void)instance;
     (void)object;
+    mock_object_changed_calls++;
+    if (mock_object_event_hook) mock_object_event_hook();
     return ASAGIRI_RESULT_OK;
 }
 
 asagiri_result asagiri_object_removed(asagiri* instance, const asagiri_object_event* object) {
     (void)instance;
     (void)object;
+    mock_object_removed_calls++;
+    if (mock_object_event_hook) mock_object_event_hook();
     return ASAGIRI_RESULT_OK;
 }
 
@@ -78,7 +85,7 @@ int g_perf_dyn_ubo;
 int g_perf_own_arena;
 
 /* ------------------------------------------------------------ Memory and shader mocks */
-void gmem_read_code(u64 gva, void* dst, u64 size) {
+void gmem_read_code_raw(u64 gva, void* dst, u64 size) {
     (void)gva;
     if (dst && size) memset(dst, 0, (size_t)size);
 }
@@ -146,5 +153,44 @@ VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence f
     (void)fence;
     return VK_SUCCESS;
 }
+
+/* ------------------------------------------------------------ Range and alias mocks
+   Tests that supply their own mocks for these four symbols define SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM
+   before this header. */
+#ifndef SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM
+/* The two mapped ranges of the memory tests: [0x100000, 0x102000) and [0x104000, 0x105000). */
+static u8 mock_gmem_ptr_buffer[0x3000];
+
+u8* gmem_ptr_untracked(u64 gva, u64 size) {
+    if (gva >= 0x100000ull && gva - 0x100000ull < 0x2000ull && size <= 0x2000ull - (gva - 0x100000ull))
+        return mock_gmem_ptr_buffer + (gva - 0x100000ull);
+    if (gva >= 0x104000ull && gva - 0x104000ull < 0x1000ull && size <= 0x1000ull - (gva - 0x104000ull))
+        return mock_gmem_ptr_buffer + 0x2000ull + (gva - 0x104000ull);
+    return NULL;
+}
+
+void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
+    (void)cpu;
+    (void)size;
+    (void)fn;
+    (void)ctx;
+}
+
+static int mock_range_read_calls, mock_range_write_calls;
+
+asagiri_result asagiri_range_need_read(asagiri* instance, const asagiri_range* range) {
+    (void)instance;
+    (void)range;
+    mock_range_read_calls++;
+    return ASAGIRI_RESULT_OK;
+}
+
+asagiri_result asagiri_range_need_write(asagiri* instance, const asagiri_range* range) {
+    (void)instance;
+    (void)range;
+    mock_range_write_calls++;
+    return ASAGIRI_RESULT_OK;
+}
+#endif /* SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM */
 
 #endif /* SNX_NVN_ASAGIRI_TEST_MOCKS_H */
