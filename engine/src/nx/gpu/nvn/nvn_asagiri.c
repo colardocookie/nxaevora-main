@@ -9,8 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/log.h"
 
 extern int g_nvn_asagiri_native; /* defined in nvn_cmdlist.c, set from SNX_ARCEUS_ASAGIRI_NATIVE */
@@ -195,6 +197,12 @@ typedef struct AsagiriInFlight {
 
 static asagiri* g_asagiri_instance;
 static int g_asagiri_active;
+static asagiri* asagiri_instance_load(void) { return __atomic_load_n(&g_asagiri_instance, __ATOMIC_ACQUIRE); }
+static void asagiri_instance_store(asagiri* instance) {
+    __atomic_store_n(&g_asagiri_instance, instance, __ATOMIC_RELEASE);
+}
+static int asagiri_active_load(void) { return __atomic_load_n(&g_asagiri_active, __ATOMIC_ACQUIRE); }
+static void asagiri_active_store(int active) { __atomic_store_n(&g_asagiri_active, active, __ATOMIC_RELEASE); }
 static int g_asagiri_fallen_back; /* atomic: 1 after an unsupported submission or serialization failure */
 static int g_asagiri_shutting_down; /* atomic: 1 from shutdown until the instance is destroyed */
 static int g_asagiri_active_submissions; /* atomic: submissions between admission and return */
@@ -262,9 +270,8 @@ static VkFence asagiri_in_flight_take(uint64_t sync_token) {
 
 static void* asagiri_cb_memory_find(void* user_data, uint64_t address, uint64_t length) {
     (void)user_data;
-    (void)address;
-    (void)length;
-    return NULL;
+    if (address == 0 || length == 0 || address > UINT64_MAX - length) return NULL;
+    return gmem_ptr_untracked(address, length);
 }
 
 /* Caller holds the object lock. */
@@ -752,7 +759,7 @@ static asagiri_result asagiri_shader_translate(uint32_t code_offset, int tr_stag
         return ASAGIRI_RESULT_OUT_OF_MEMORY;
     }
     const uint64_t code_address = ASAGIRI_SHADER_REGION_BASE + (uint64_t)code_offset;
-    gmem_read_code(code_address, code, ASAGIRI_SHADER_CODE_BYTES);
+    gmem_read_code_raw(code_address, code, ASAGIRI_SHADER_CODE_BYTES);
     memset(si, 0, sizeof *si);
     if (tr_stage == ST_CS) {
         for (uint32_t i = 0; i < ASAGIRI_COMPUTE_BLOCK_AXES; i++) si->cs_local[i] = compute_block[i];
@@ -1047,7 +1054,7 @@ int nvn_asagiri_start(void) {
         WARN("asagiri: start refused: shutdown has begun\n");
         return 1;
     }
-    if (g_asagiri_instance) return 1;
+    if (asagiri_instance_load()) return 1;
     if (!g_vk.dev || !g_vk.gfx) {
         WARN("asagiri: Vulkan device or graphics queue is missing, the renderer cannot start\n");
         return 0;
@@ -1077,23 +1084,25 @@ int nvn_asagiri_start(void) {
     asagiri* instance = NULL;
     const asagiri_result result = asagiri_create(&info, &instance);
     if (result != ASAGIRI_RESULT_OK) {
-        g_asagiri_active = 0;
+        asagiri_active_store(0);
         WARN("asagiri: asagiri_create failed (result %d), the legacy Vulkan path stays\n", (int)result);
         return 1;
     }
     if (!instance) {
-        g_asagiri_active = 0;
+        asagiri_active_store(0);
         WARN("asagiri: asagiri_create returned OK with a NULL instance, the legacy Vulkan path stays\n");
         return 1;
     }
     LOG("asagiri: instance created\n");
-    g_asagiri_active = 1;
-    g_asagiri_instance = instance;
+    /* Publish the instance before the active flag: a reader that sees active holds the instance. */
+    asagiri_instance_store(instance);
+    asagiri_active_store(1);
     return 1;
 }
 
 void nvn_asagiri_shutdown(void) {
     __atomic_store_n(&g_asagiri_shutting_down, 1, __ATOMIC_SEQ_CST);
+    asagiri_active_store(0);
     int wait = 0;
     while (__atomic_load_n(&g_asagiri_active_submissions, __ATOMIC_SEQ_CST) != 0 &&
            wait < NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT) {
@@ -1105,9 +1114,8 @@ void nvn_asagiri_shutdown(void) {
         WARN("asagiri: shutdown timed out with %d active submissions, instance leaked\n", active);
         return;
     }
-    asagiri* instance = g_asagiri_instance;
+    asagiri* instance = __atomic_exchange_n(&g_asagiri_instance, NULL, __ATOMIC_ACQ_REL);
     if (!instance) {
-        g_asagiri_active = 0;
         __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
         asagiri_shader_cache_clear();
         return;
@@ -1118,12 +1126,10 @@ void nvn_asagiri_shutdown(void) {
     else
         LOG("asagiri: instance destroyed\n");
     asagiri_shader_cache_clear();
-    g_asagiri_instance = NULL;
-    g_asagiri_active = 0;
     __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
 }
 
-int nvn_asagiri_active(void) { return g_asagiri_active; }
+int nvn_asagiri_active(void) { return asagiri_active_load(); }
 
 /* Fills the event of one NVN object kind. Returns 0 for an internal NVN kind. */
 static int asagiri_object_event_init(NvnObjKind nvn_kind, uint64_t address, uint32_t generation,
@@ -1140,10 +1146,16 @@ static int asagiri_object_event_init(NvnObjKind nvn_kind, uint64_t address, uint
     return 1;
 }
 
+static asagiri* asagiri_range_admit(void);
+static void asagiri_range_leave(void);
+
 void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation) {
     asagiri_object_event event;
-    if (!nvn_asagiri_active() || !asagiri_object_event_init(nvn_kind, address, generation, &event)) return;
-    const asagiri_result result = asagiri_object_changed(g_asagiri_instance, &event);
+    if (!asagiri_object_event_init(nvn_kind, address, generation, &event)) return;
+    asagiri* instance = asagiri_range_admit();
+    if (!instance) return;
+    const asagiri_result result = asagiri_object_changed(instance, &event);
+    asagiri_range_leave();
     if (result != ASAGIRI_RESULT_OK)
         WARN("asagiri: object_changed failed kind=%u address=%llx generation=%u (result %d)\n", (unsigned)nvn_kind,
              (unsigned long long)address, (unsigned)generation, (int)result);
@@ -1151,9 +1163,12 @@ void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t 
 
 void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation) {
     asagiri_object_event event;
-    if (!nvn_asagiri_active() || !asagiri_object_event_init(nvn_kind, address, generation, &event)) return;
+    if (!asagiri_object_event_init(nvn_kind, address, generation, &event)) return;
+    asagiri* instance = asagiri_range_admit();
+    if (!instance) return;
     if (nvn_kind == NVN_OBJ_PROGRAM) nvn_asagiri_shader_cache_remove(address);
-    const asagiri_result result = asagiri_object_removed(g_asagiri_instance, &event);
+    const asagiri_result result = asagiri_object_removed(instance, &event);
+    asagiri_range_leave();
     if (result != ASAGIRI_RESULT_OK)
         WARN("asagiri: object_removed failed kind=%u address=%llx generation=%u (result %d)\n", (unsigned)nvn_kind,
              (unsigned long long)address, (unsigned)generation, (int)result);
@@ -1164,7 +1179,8 @@ int nvn_asagiri_fallen_back(void) {
 }
 
 static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_frame_last) {
-    if (!g_asagiri_instance || !g_asagiri_active || nvn_asagiri_fallen_back()) return 0;
+    asagiri* instance = asagiri_instance_load();
+    if (!instance || !nvn_asagiri_active() || nvn_asagiri_fallen_back()) return 0;
     if (count == 0) return 0;
     if (!handles) {
         WARN("asagiri: submit frame refused: no handles\n");
@@ -1255,7 +1271,7 @@ static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_
     pm_lock(&g_asagiri_in_flight_lock);
     g_asagiri_current_submission = entry;
     pm_unlock(&g_asagiri_in_flight_lock);
-    const asagiri_result result = asagiri_submission_submit(g_asagiri_instance, &submission, &reason);
+    const asagiri_result result = asagiri_submission_submit(instance, &submission, &reason);
     pm_lock(&g_asagiri_in_flight_lock);
     g_asagiri_current_submission = NULL;
     pm_unlock(&g_asagiri_in_flight_lock);
@@ -1288,6 +1304,257 @@ int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_fra
     __atomic_sub_fetch(&g_asagiri_active_submissions, 1, __ATOMIC_SEQ_CST);
     return submitted;
 }
+
+/* The range helpers: Asagiri is told about guest CPU reads and writes of memory ranges. No caller may hold objs_lock,
+   vk_lock(), the alias lock or g_wchg_lock at these calls, so the CPU variants collect the aliases first. */
+#define ASAGIRI_ALIAS_STACK_MAX 16u /* GPU alias spans held on the stack before a heap list */
+
+typedef struct {
+    uint64_t gva, length;
+} AsagiriAliasSpan;
+
+typedef struct {
+    AsagiriAliasSpan stack[ASAGIRI_ALIAS_STACK_MAX];
+    AsagiriAliasSpan* spans;
+    size_t count;
+    size_t capacity;
+    int failed;
+} AsagiriAliasCollector;
+
+/* The gmmu_aliases callback: runs under the alias lock and only appends to the list. */
+static void asagiri_alias_collect(void* ctx, uint64_t gva, uint64_t n) {
+    AsagiriAliasCollector* collector = ctx;
+    if (!collector || collector->failed || !n) return;
+    if (collector->count == collector->capacity) {
+        if (collector->capacity > SIZE_MAX / 2u / sizeof *collector->spans) {
+            collector->failed = 1;
+            return;
+        }
+        const size_t capacity = collector->capacity * 2u;
+        AsagiriAliasSpan* grown;
+        if (collector->spans == collector->stack) {
+            grown = malloc(capacity * sizeof *grown);
+            if (grown) memcpy(grown, collector->stack, collector->count * sizeof *grown);
+        } else {
+            grown = realloc(collector->spans, capacity * sizeof *grown);
+        }
+        if (!grown) {
+            collector->failed = 1;
+            return;
+        }
+        collector->spans = grown;
+        collector->capacity = capacity;
+    }
+    collector->spans[collector->count].gva = gva;
+    collector->spans[collector->count].length = n;
+    collector->count++;
+}
+
+#define ASAGIRI_DEFERRED_MAX 32u
+typedef enum {
+    ASAGIRI_DEFERRED_READ = 0,
+    ASAGIRI_DEFERRED_WRITE = 1,
+    ASAGIRI_DEFERRED_READ_ALL = 2,
+    ASAGIRI_DEFERRED_WRITE_ALL = 3
+} AsagiriDeferredKind;
+typedef struct {
+    uint64_t gva;
+    uint64_t len;
+    AsagiriDeferredKind kind;
+} AsagiriDeferredCall;
+typedef struct {
+    AsagiriDeferredCall calls[ASAGIRI_DEFERRED_MAX];
+    uint32_t count;
+    int read_all;  /* an overflowed read call collapsed to the all-range report */
+    int write_all; /* an overflowed write call collapsed to the all-range report */
+} AsagiriDeferredQueue;
+static _Thread_local AsagiriDeferredQueue t_asagiri_deferred;
+
+/* Takes a range admission on the shutdown gate: NULL when the bridge is inactive, fallen back or shutting down. */
+static asagiri* asagiri_range_admit(void) {
+    if (!nvn_asagiri_active() || nvn_asagiri_fallen_back()) return NULL;
+    if (__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST)) return NULL;
+    __atomic_add_fetch(&g_asagiri_active_submissions, 1, __ATOMIC_SEQ_CST);
+    /* The second load closes the race with shutdown's store: seq_cst orders the flag and the counter. */
+    if (__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST) || nvn_asagiri_fallen_back()) {
+        __atomic_sub_fetch(&g_asagiri_active_submissions, 1, __ATOMIC_SEQ_CST);
+        return NULL;
+    }
+    asagiri* instance = asagiri_instance_load();
+    if (!instance || !nvn_asagiri_active()) {
+        __atomic_sub_fetch(&g_asagiri_active_submissions, 1, __ATOMIC_SEQ_CST);
+        return NULL;
+    }
+    return instance;
+}
+
+static void asagiri_range_leave(void) {
+    __atomic_sub_fetch(&g_asagiri_active_submissions, 1, __ATOMIC_SEQ_CST);
+}
+
+/* Sends one range to Asagiri on an admitted instance. A refusal logs once for UNSUPPORTED and warns for every
+   other error result; neither latches the fallback. */
+static void asagiri_range_send_admitted(asagiri* instance, uint64_t address, uint64_t length, int is_write) {
+    const asagiri_range range = {.size = (uint32_t)sizeof range,
+                                 .version = ASAGIRI_INTERFACE_VERSION,
+                                 .address = address,
+                                 .length = length};
+    const asagiri_result result =
+        is_write ? asagiri_range_need_write(instance, &range) : asagiri_range_need_read(instance, &range);
+    if (result == ASAGIRI_RESULT_OK) return;
+    if (result == ASAGIRI_RESULT_UNSUPPORTED) {
+        if (is_write)
+            LOG_LIMIT(1, "asagiri: range_need_write is unsupported, the legacy path stays\n");
+        else
+            LOG_LIMIT(1, "asagiri: range_need_read is unsupported, the legacy path stays\n");
+        return;
+    }
+    WARN("asagiri: range_need_%s failed address=%llx length=%llx (result %d)\n", is_write ? "write" : "read",
+         (unsigned long long)address, (unsigned long long)length, (int)result);
+}
+
+static void asagiri_range_send(uint64_t address, uint64_t length, int is_write) {
+    asagiri* instance = asagiri_range_admit();
+    if (!instance) return;
+    asagiri_range_send_admitted(instance, address, length, is_write);
+    asagiri_range_leave();
+}
+
+void nvn_asagiri_range_need_read(uint64_t address, uint64_t length) {
+    if (!address || !length) return;
+    asagiri_range_send(address, length, 0);
+}
+
+void nvn_asagiri_range_need_write(uint64_t address, uint64_t length) {
+    if (!address || !length) return;
+    asagiri_range_send(address, length, 1);
+}
+
+void nvn_asagiri_range_need_read_all(void) {
+    asagiri_range_send(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH, 0);
+}
+
+void nvn_asagiri_range_need_write_all(void) {
+    asagiri_range_send(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH, 1);
+}
+
+static void asagiri_range_send_cpu(uint64_t cpu_address, uint64_t length, int is_write) {
+    if (!cpu_address || !length) return;
+    asagiri* instance = asagiri_range_admit();
+    if (!instance) return;
+    AsagiriAliasCollector collector = {0};
+    collector.spans = collector.stack;
+    collector.capacity = ASAGIRI_ALIAS_STACK_MAX;
+    gmmu_aliases(cpu_address, length, asagiri_alias_collect, &collector);
+    if (collector.failed) {
+        WARN("asagiri: out of memory to collect the GPU aliases of cpu=%llx length=%llx\n",
+             (unsigned long long)cpu_address, (unsigned long long)length);
+    } else {
+        for (size_t i = 0; i < collector.count; i++) {
+            if (!collector.spans[i].gva || !collector.spans[i].length) continue;
+            asagiri_range_send_admitted(instance, collector.spans[i].gva, collector.spans[i].length, is_write);
+        }
+    }
+    if (collector.spans != collector.stack) free(collector.spans);
+    asagiri_range_leave();
+}
+
+void nvn_asagiri_range_need_read_cpu(uint64_t cpu_address, uint64_t length) {
+    asagiri_range_send_cpu(cpu_address, length, 0);
+}
+
+void nvn_asagiri_range_need_write_cpu(uint64_t cpu_address, uint64_t length) {
+    asagiri_range_send_cpu(cpu_address, length, 1);
+}
+
+static int asagiri_range_defer_open(void) {
+    return nvn_asagiri_active() && !nvn_asagiri_fallen_back() &&
+           !__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST);
+}
+
+static void asagiri_range_defer_enqueue(AsagiriDeferredKind kind, uint64_t gva, uint64_t len) {
+    if (!asagiri_range_defer_open()) return;
+    if (t_asagiri_deferred.count < ASAGIRI_DEFERRED_MAX) {
+        AsagiriDeferredCall* call = &t_asagiri_deferred.calls[t_asagiri_deferred.count++];
+        call->kind = kind;
+        call->gva = gva;
+        call->len = len;
+        return;
+    }
+    if (kind == ASAGIRI_DEFERRED_READ || kind == ASAGIRI_DEFERRED_READ_ALL)
+        t_asagiri_deferred.read_all = 1;
+    else
+        t_asagiri_deferred.write_all = 1;
+}
+
+static void asagiri_range_defer_cpu(uint64_t cpu_address, uint64_t length, int is_write) {
+    if (!cpu_address || !length || !asagiri_range_defer_open()) return;
+    AsagiriAliasCollector collector = {0};
+    collector.spans = collector.stack;
+    collector.capacity = ASAGIRI_ALIAS_STACK_MAX;
+    gmmu_aliases(cpu_address, length, asagiri_alias_collect, &collector);
+    if (collector.failed) {
+        if (is_write)
+            t_asagiri_deferred.write_all = 1;
+        else
+            t_asagiri_deferred.read_all = 1;
+    } else {
+        for (size_t i = 0; i < collector.count; i++) {
+            if (!collector.spans[i].gva || !collector.spans[i].length) continue;
+            asagiri_range_defer_enqueue(is_write ? ASAGIRI_DEFERRED_WRITE : ASAGIRI_DEFERRED_READ,
+                                        collector.spans[i].gva, collector.spans[i].length);
+        }
+    }
+    if (collector.spans != collector.stack) free(collector.spans);
+}
+
+void nvn_asagiri_range_defer_read(uint64_t address, uint64_t length) {
+    if (!address || !length) return;
+    asagiri_range_defer_enqueue(ASAGIRI_DEFERRED_READ, address, length);
+}
+
+void nvn_asagiri_range_defer_write(uint64_t address, uint64_t length) {
+    if (!address || !length) return;
+    asagiri_range_defer_enqueue(ASAGIRI_DEFERRED_WRITE, address, length);
+}
+
+void nvn_asagiri_range_defer_read_cpu(uint64_t cpu_address, uint64_t length) {
+    asagiri_range_defer_cpu(cpu_address, length, 0);
+}
+
+void nvn_asagiri_range_defer_write_cpu(uint64_t cpu_address, uint64_t length) {
+    asagiri_range_defer_cpu(cpu_address, length, 1);
+}
+
+void nvn_asagiri_range_defer_read_all(void) {
+    asagiri_range_defer_enqueue(ASAGIRI_DEFERRED_READ_ALL, ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
+}
+
+void nvn_asagiri_range_defer_write_all(void) {
+    asagiri_range_defer_enqueue(ASAGIRI_DEFERRED_WRITE_ALL, ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
+}
+
+void nvn_asagiri_range_flush_deferred(void) {
+    const AsagiriDeferredQueue pending = t_asagiri_deferred;
+    t_asagiri_deferred = (AsagiriDeferredQueue){0};
+    if (!pending.count && !pending.read_all && !pending.write_all) return;
+    if (!nvn_asagiri_active() || nvn_asagiri_fallen_back() ||
+        __atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST))
+        return;
+    for (uint32_t i = 0; i < pending.count; i++) {
+        const AsagiriDeferredCall* call = &pending.calls[i];
+        if (call->kind == ASAGIRI_DEFERRED_READ)
+            asagiri_range_send(call->gva, call->len, 0);
+        else if (call->kind == ASAGIRI_DEFERRED_WRITE)
+            asagiri_range_send(call->gva, call->len, 1);
+        else if (call->kind == ASAGIRI_DEFERRED_READ_ALL)
+            asagiri_range_send(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH, 0);
+        else
+            asagiri_range_send(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH, 1);
+    }
+    if (pending.read_all) asagiri_range_send(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH, 0);
+    if (pending.write_all) asagiri_range_send(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH, 1);
+}
 #else
 int nvn_asagiri_start(void) { return 1; }
 void nvn_asagiri_shutdown(void) {}
@@ -1300,6 +1567,43 @@ int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_fra
 }
 int nvn_asagiri_fallen_back(void) { return 0; }
 void nvn_asagiri_shader_cache_remove(uint64_t program_address) { (void)program_address; }
+void nvn_asagiri_range_need_read(uint64_t address, uint64_t length) {
+    (void)address;
+    (void)length;
+}
+void nvn_asagiri_range_need_write(uint64_t address, uint64_t length) {
+    (void)address;
+    (void)length;
+}
+void nvn_asagiri_range_need_read_cpu(uint64_t cpu_address, uint64_t length) {
+    (void)cpu_address;
+    (void)length;
+}
+void nvn_asagiri_range_need_write_cpu(uint64_t cpu_address, uint64_t length) {
+    (void)cpu_address;
+    (void)length;
+}
+void nvn_asagiri_range_need_read_all(void) {}
+void nvn_asagiri_range_need_write_all(void) {}
+void nvn_asagiri_range_defer_read(uint64_t address, uint64_t length) {
+    (void)address;
+    (void)length;
+}
+void nvn_asagiri_range_defer_write(uint64_t address, uint64_t length) {
+    (void)address;
+    (void)length;
+}
+void nvn_asagiri_range_defer_read_cpu(uint64_t cpu_address, uint64_t length) {
+    (void)cpu_address;
+    (void)length;
+}
+void nvn_asagiri_range_defer_write_cpu(uint64_t cpu_address, uint64_t length) {
+    (void)cpu_address;
+    (void)length;
+}
+void nvn_asagiri_range_defer_read_all(void) {}
+void nvn_asagiri_range_defer_write_all(void) {}
+void nvn_asagiri_range_flush_deferred(void) {}
 void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation) {
     (void)nvn_kind;
     (void)address;
