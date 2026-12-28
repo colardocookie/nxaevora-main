@@ -59,6 +59,7 @@
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/landing.h"
 #include "nx/gpu/vk/readwatch.h"
+#include "nx/gpu/nvn/nvn_params.h"
 #include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/nvn/diag/nvn_trace.h"
 #include "nx/gpu/renderer.h"
@@ -987,6 +988,9 @@ int snx_main(int argc, char** argv) {
             LOG("perf-probes: on, a perf-p29 line with the hash callers, the replay's draws, the releases by kind and "
                 "the page index's lookups, a perf-mem line, a perf-waits line and a perf-vklock line\n");
         }
+        int fence_bad;
+        g_perf_overlap = nvn_perf_overlap_parse(getenv("SNX_ARCEUS_PERF_OVERLAP"), &fence_bad);
+        if (fence_bad) WARN("SNX_ARCEUS_PERF_OVERLAP expects 0 or 1, keeping off\n");
         int ftz_unfused_bad;
         g_perf_ftz_unfused_fma =
             vk_ftz_unfused_fma_parse(apple_perf_env("SNX_ARCEUS_PERF_FTZ_UNFUSED_FMA", "1"), &ftz_unfused_bad);

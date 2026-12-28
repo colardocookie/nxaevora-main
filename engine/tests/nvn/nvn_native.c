@@ -266,9 +266,30 @@ static void replay(const NvnOpList* list, u32 used, u32 fallback) {
     assert(env.read_register(env.ctx, NVN_RASTER_METHOD_DISCARD) == 0);
 }
 
+static void present_wait(void) {
+    const u64 addr = 0x900;
+    g_perf_overlap = 1;
+    assert(invoke("nvnSyncInitialize", addr, 0, 0, 0, 0));
+    SyncRec* s = known_record(addr, NVN_OBJ_SYNC);
+    const u32 now = syncpt_read(0);
+    s->state = NVN_SYNC_FENCED;
+    s->value = now + 1;
+    s->serial = 7;
+    nvn_overlap_sync_set(&overlap_table, addr, 7, 1, now);
+    assert(invoke("nvnSyncWait", addr, 0, 0, 0, 0) == NVN_SYNC_WAIT_SIGNALED);
+    g_perf_overlap = 0;
+    assert(invoke("nvnSyncWait", addr, 0, 0, 0, 0) == NVN_SYNC_WAIT_TIMEOUT);
+    g_perf_overlap = 1;
+    nvn_native_overlap_reset();
+    assert(invoke("nvnSyncWait", addr, 0, 0, 0, 0) == NVN_SYNC_WAIT_TIMEOUT);
+    invoke("nvnSyncFinalize", addr, 0, 0, 0, 0);
+    g_perf_overlap = 0;
+}
+
 int main(void) {
     g_mem = guest;
     g_as_size = 1ull << 32;
+    present_wait();
     builders();
     resources();
     assert(invoke("nvnCommandBufferInitialize", CB, 0, 0, 0, 0));

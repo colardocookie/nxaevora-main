@@ -131,6 +131,19 @@ PMutex* nvn_asagiri_objs_lock(void) { return &objs_lock; }
    are atomic because missing_handler and the recorder run without it. */
 static uint32_t frame_acquires, frame_submitted_lists, frame_skipped_lists, frame_unmet_event_waits;
 static uint32_t frames_in_flight; /* frame jobs that a post made and frame_finish has not ended */
+
+/* A fence serial only shortens a CPU wait. Queue ordering and image ownership stay unchanged. */
+int g_perf_overlap;
+static NvnOverlapTable overlap_table; /* under objs_lock */
+static uint32_t overlap_presents, overlap_waits, overlap_early, overlap_in_flight;
+
+void nvn_native_overlap_reset(void) {
+    if (!g_perf_overlap) return;
+    objs_lock_take();
+    memset(&overlap_table, 0, sizeof overlap_table);
+    overlap_presents = overlap_waits = overlap_early = overlap_in_flight = 0;
+    pm_unlock(&objs_lock);
+}
 static uint32_t missing_calls, dropped_ops;
 
 typedef struct {
@@ -736,6 +749,7 @@ static void h_queue_initialize(CPU* c, u64 entry) {
     uint32_t channel_id = 0;
     GpuChannel* channel = NULL;
     if (old) { /* initialized again without Finalize */
+        if (g_perf_overlap) nvn_overlap_queue_drop(&overlap_table, queue_addr);
         queue_drop_frame_syncs(queue_addr, &old->pending);
         pm_lock(&lists_lock);
         nvn_frame_release(&old->pending, &lists);
@@ -7317,6 +7331,7 @@ static void h_sync_initialize(CPU* c, u64 entry) {
     s->syncpoint = 0;
     s->value = 0;
     s->serial = 0;
+    if (g_perf_overlap) nvn_overlap_sync_drop(&overlap_table, addr);
     c->x[0] = 1;
     pm_unlock(&objs_lock);
     if (created) nvn_asagiri_object_changed(NVN_OBJ_SYNC, addr, generation);
@@ -7327,6 +7342,7 @@ static void h_sync_finalize(CPU* c, u64 entry) {
     uint32_t generation = 0;
     objs_lock_take();
     const int removed = rec_remove(addr, NVN_OBJ_SYNC, NULL, &generation);
+    if (g_perf_overlap) nvn_overlap_sync_drop(&overlap_table, addr);
     pm_unlock(&objs_lock);
     if (removed) nvn_asagiri_object_removed(NVN_OBJ_SYNC, addr, generation);
 }
@@ -7478,10 +7494,17 @@ static void h_sync_wait(CPU* c, u64 entry) {
     NvnSyncWaitResult result = NVN_SYNC_WAIT_FAILED;
     int waited = 0;
     for (;;) {
-        const int reached = sync->state == NVN_SYNC_FENCED ? syncpoint_reached(sync->syncpoint, sync->value) : 0;
+        uint32_t want = sync->value;
+        const int early = g_perf_overlap && sync->state == NVN_SYNC_FENCED &&
+                          nvn_overlap_sync_get(&overlap_table, sync_addr, sync->serial, &want);
+        const int reached = sync->state == NVN_SYNC_FENCED ? syncpoint_reached(sync->syncpoint, want) : 0;
         const NvnSyncAction action = nvn_sync_wait_action(sync->state, reached);
         if (action == NVN_SYNC_ACTION_SIGNALED) {
             result = waited ? NVN_SYNC_WAIT_SATISFIED : NVN_SYNC_WAIT_SIGNALED;
+            if (early && g_perf_times) {
+                overlap_waits++;
+                if (!syncpoint_reached(sync->syncpoint, sync->value)) overlap_early++;
+            }
             break;
         }
         if (action == NVN_SYNC_ACTION_REFUSE) {
@@ -7502,7 +7525,7 @@ static void h_sync_wait(CPU* c, u64 entry) {
             handler_wait_end(wait_start);
             if (g_settings.nvn_measure) objs_holder_set();
         } else {
-            const uint32_t id = sync->syncpoint, value = sync->value;
+            const uint32_t id = sync->syncpoint, value = want;
             pm_unlock(&objs_lock);
             syncpt_wait(id, value, left);
             /* End the wait first: objs_lock_take counts a blocked take as lock time. */
@@ -7702,8 +7725,8 @@ static void frame_end(const FrameJob* job) {
         perf_sub_frame_end(&g_perf, plat_ns());
     }
     /* Flushes and the first present still queue their increment behind the job's reports. */
-    if (!(job->kind == NVN_FRAME_PRESENT && (g_perf_pipe_overlap & 1) && g_renderer->stream_incr_overlap &&
-          g_renderer->stream_incr_overlap(job->channel->id))) {
+    if (g_perf_overlap || job->kind != NVN_FRAME_PRESENT || !(g_perf_pipe_overlap & 1) ||
+        !g_renderer->stream_incr_overlap || !g_renderer->stream_incr_overlap(job->channel->id)) {
         gpu_stream_incr(job->channel->id);
         if (g_renderer->stream_end) g_renderer->stream_end();
     }
@@ -7753,8 +7776,18 @@ static void frame_finish(FrameJob* job) {
         pm_unlock(&lists_lock);
     }
     frames_in_flight--;
+    uint32_t waits = 0, early = 0, peak = 0;
+    const int line = g_perf_overlap && g_perf_times && job->kind == NVN_FRAME_PRESENT && ++overlap_presents == 600;
+    if (line) {
+        waits = overlap_waits;
+        early = overlap_early;
+        peak = overlap_in_flight;
+        overlap_presents = overlap_waits = overlap_early = 0;
+        overlap_in_flight = frames_in_flight;
+    }
     pc_broadcast(&frame_done_cv); /* the image and the syncs are up to date */
     pm_unlock(&objs_lock);
+    if (line) LOG("perf-overlap: 600 presents, waits=%u early=%u max in flight=%u\n", waits, early, peak);
 }
 static int g_perf_ops; /* SNX_ARCEUS_PERF_OPS=1: frame_line logs the replayed counts by op code */
 
@@ -8061,6 +8094,12 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
     const uint32_t value = syncpt_promise(q->channel_id, 1);
     q->last_posted = value;
     q->has_posted = 1;
+    uint32_t early = 0; /* only a present's fence gets one: a flush or a finish is waited for whole */
+    int has_early = 0;
+    if (g_perf_overlap && target->kind == NVN_FRAME_PRESENT) {
+        NvnPresentValues* presents = nvn_overlap_queue(&overlap_table, queue_addr, 1);
+        has_early = presents ? nvn_present_values_post(presents, value, &early) : 0;
+    }
     for (uint32_t i = 0; i < job->frame.token_count; i++) {
         const NvnFrameToken* token = &job->frame.tokens[i];
         NvnObj* so = nvn_objtab_valid(&objs, token->sync, token->generation)
@@ -8071,8 +8110,10 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
         sync->syncpoint = q->channel_id;
         sync->value = value;
         sync->state = NVN_SYNC_FENCED;
+        if (g_perf_overlap) nvn_overlap_sync_set(&overlap_table, token->sync, sync->serial, has_early, early);
     }
     frames_in_flight++;
+    if (g_perf_overlap && frames_in_flight > overlap_in_flight) overlap_in_flight = frames_in_flight;
     pc_broadcast(&frame_done_cv); /* a PENDING waiter now has a fence to wait on */
     return job;
 }
@@ -8284,6 +8325,12 @@ static void queue_fence_sync(CPU* c, u64 entry) {
         sync->serial = fence_serial_next(sync); /* a newer fence replaces a token that another frame still holds */
         sync->syncpoint = q->channel_id;
         sync->value = nvn_sync_fence_value(q->has_posted, q->last_posted, syncpt_read(q->channel_id));
+        if (g_perf_overlap) {
+            uint32_t early = 0;
+            const NvnPresentValues* presents = nvn_overlap_queue(&overlap_table, c->x[0], 0);
+            const int has = presents && nvn_present_values_early(presents, sync->value, &early);
+            nvn_overlap_sync_set(&overlap_table, c->x[1], sync->serial, has, early);
+        }
         sync->state = NVN_SYNC_FENCED;
         pc_broadcast(&frame_done_cv); /* a PENDING waiter of an older token now sees the fence */
     }
@@ -8365,6 +8412,11 @@ static void h_queue_finish(CPU* c, u64 entry) {
 }
 /* QueueFinalize would destroy the queue and its channel; the host keeps the record to the process end. */
 static void h_queue_finalize(CPU* c, u64 entry) {
+    if (g_perf_overlap) {
+        objs_lock_take();
+        nvn_overlap_queue_drop(&overlap_table, c->x[0]);
+        pm_unlock(&objs_lock);
+    }
     (void)entry;
     LOG_LIMIT(QUEUE_LOG_LIMIT, "nvn-native: nvnQueueFinalize queue=%llx is not supported, the record stays\n",
               (unsigned long long)c->x[0]);

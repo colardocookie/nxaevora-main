@@ -45,7 +45,7 @@ typedef unsigned u32;
 typedef struct { u32 id; } Channel;
 typedef struct { Channel *channel; int kind; } FrameJob;
 enum { NVN_FRAME_FLUSH, NVN_FRAME_PRESENT };
-static int g_perf_pipe_overlap, g_perf_times, warnings, calls, handled, steps;
+static int g_perf_overlap, g_perf_pipe_overlap, g_perf_times, warnings, calls, handled, steps;
 static const char *env_value;
 #define WARN(...) (++warnings)
 #define getenv(key) (assert(!strcmp(key, "SNX_ARCEUS_PIPE_OVERLAP")), env_value)
@@ -122,14 +122,15 @@ int main(void) {
         assert(vk_pipe_overlap_slice_now(mode, 1, 800, 100));
     }
     Channel ch = {7};
-    for (int i = 0; i < 64; i++) {
+    for (int i = 0; i < 128; i++) {
+        g_perf_overlap = !!(i & 64);
         FrameJob job = {&ch, i & 1 ? NVN_FRAME_PRESENT : NVN_FRAME_FLUSH};
         g_perf_pipe_overlap = !!(i & 2) | ((i >> 3) & 6);
         renderer.stream_incr_overlap = i & 4 ? overlap : NULL;
         handled = !!(i & 8);
         steps = calls = 0;
         frame_end(&job);
-        assert(steps == 5 && calls == ((i & 7) == 7));
+        assert(steps == 5 && calls == (!g_perf_overlap && (i & 7) == 7));
     }
 }
 '''

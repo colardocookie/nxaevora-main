@@ -11,6 +11,8 @@
 /* nvn_legacy=0: the host answers the NVN functions that the game resolves, and the game's NVN library does not run
    (nvn-design.md). Init runs once the game's symbols and dispatch table are loaded, before nvn_trace_init and
    before any guest thread starts. */
+extern int g_perf_overlap;
+void nvn_native_overlap_reset(void);
 void nvn_native_init(void);
 /* at a clean exit: the functions that the game called and the host does not have */
 void nvn_native_report(void);
