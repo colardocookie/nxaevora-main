@@ -83,6 +83,18 @@ static void vkr_before_write(u64 gva, u64 size, int overwrite) {
     vk_compute_before_write(gva, size);
     vk_rt_before_write(gva, size);
     vk_unlock();
+    const int asagiri_locked = vk_lock_depth() > 0;
+    if (!size) {
+        if (asagiri_locked) nvn_asagiri_range_defer_read_all();
+        else nvn_asagiri_range_need_read_all();
+        return;
+    }
+    if (!overwrite) {
+        if (asagiri_locked) nvn_asagiri_range_defer_read(gva, size);
+        else nvn_asagiri_range_need_read(gva, size);
+    }
+    if (asagiri_locked) nvn_asagiri_range_defer_write(gva, size);
+    else nvn_asagiri_range_need_write(gva, size);
 }
 /* All mapped results share the page index. Only images with holes need the range walk on a miss. */
 static int vkr_mem_pending(u64 gva, u64 size) {
@@ -100,6 +112,36 @@ static void vkr_gfx_mem_need(u64 gva, u64 size) {
 /* the GPU range a mapping change is changing, from its begin to its end (size 0 for a change of guest memory) */
 static u64 g_mapping_gva, g_mapping_size;
 static void vkr_mapping_begin(const GpuMapChange* ch) {
+    const int asagiri_locked = vk_lock_depth() > 0;
+    if (ch->full) {
+        if (ch->ncpu > 0 && ch->cpu) {
+            for (int i = 0; i < ch->ncpu; i++) {
+                if (asagiri_locked) {
+                    nvn_asagiri_range_defer_read_cpu(ch->cpu[i].addr, ch->cpu[i].size);
+                    nvn_asagiri_range_defer_write_cpu(ch->cpu[i].addr, ch->cpu[i].size);
+                } else {
+                    nvn_asagiri_range_need_read_cpu(ch->cpu[i].addr, ch->cpu[i].size);
+                    nvn_asagiri_range_need_write_cpu(ch->cpu[i].addr, ch->cpu[i].size);
+                }
+            }
+        } else if (ch->ncpu == 0) {
+            if (asagiri_locked) {
+                nvn_asagiri_range_defer_read_all();
+                nvn_asagiri_range_defer_write_all();
+            } else {
+                nvn_asagiri_range_need_read_all();
+                nvn_asagiri_range_need_write_all();
+            }
+        }
+    } else if (ch->size > 0) {
+        if (asagiri_locked) {
+            nvn_asagiri_range_defer_read(ch->gva, ch->size);
+            nvn_asagiri_range_defer_write(ch->gva, ch->size);
+        } else {
+            nvn_asagiri_range_need_read(ch->gva, ch->size);
+            nvn_asagiri_range_need_write(ch->gva, ch->size);
+        }
+    }
     vk_lock();
     const u64 t0 = g_perf_times ? plat_ns() : 0;
     const u64 landed0 = g_perf_times ? vk_buf_held_landed() : 0;
@@ -1232,11 +1274,17 @@ static void vkr_replay_lock(int hold) {
 static void vkr_replay_yield(void) {
     if (vk_lock_depth() == 1 && vk_lock_waiters()) vk_lock_handoff();
 }
+static void vkr_shutdown(void) {
+    nvn_asagiri_shutdown();
+    vk_lock();
+    vk_depth_blit_free();
+    vk_unlock();
+}
 
 const Renderer vk_renderer = {
     .name = "Vulkan",
     .start = vkr_start,
-    .shutdown = nvn_asagiri_shutdown,
+    .shutdown = vkr_shutdown,
     .mem_may_have_changed = vkr_mem_may_have_changed,
     .stream_run = vk_ww_stream,
     .replay_lock = vkr_replay_lock,

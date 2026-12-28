@@ -278,6 +278,8 @@ void gmem_write_raw(u64 gva, const void* src, u64 size);
 int gmem_write_raw_if_changed(u64 gva, const void* src, u64 size, int* changed);
 /* a shader program: up to size bytes, stopping at the first page with no guest memory behind it, zeros after */
 void gmem_read_code(u64 gva, void* dst, u64 size);
+/* the same code read without the gmem_need hook: for Asagiri's shader translation during a submission */
+void gmem_read_code_raw(u64 gva, void* dst, u64 size);
 /* the host address of [gva, gva + size) when it is contiguous in guest memory, after landing pending results over
    it; NULL otherwise */
 u8* gmem_ptr(u64 gva, u64 size);

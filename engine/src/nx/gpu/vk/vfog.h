@@ -24,7 +24,7 @@ extern const u64 vfog_shaft_spv_size;
 extern const u32 vfog_shaft_apply_spv[];
 extern const u64 vfog_shaft_apply_spv_size;
 
-/* 1 when the setting runs the pass this frame and no make step failed for the run. */
+/* The first draw latches the setting until present or reset. A make failure always returns 0. */
 int vk_vfog_on(void);
 /* One draw of the frame, at its setup and before its textures are resolved. It captures the lit draw's inputs and
    records the apply on the first later pass with the same colour target 0 and depth. fs0 is the draw's first fragment

@@ -176,7 +176,7 @@ static uint64_t mock_shader_code_gva;
 static u64 mock_shader_code_size;
 static int mock_shader_code_calls;
 
-void gmem_read_code(u64 gva, void* dst, u64 size) {
+void gmem_read_code_raw(u64 gva, void* dst, u64 size) {
     mock_shader_code_gva = gva;
     mock_shader_code_size = size;
     mock_shader_code_calls++;
@@ -276,6 +276,40 @@ VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence f
     (void)count;
     (void)fence;
     return VK_SUCCESS;
+}
+
+/* ------------------------------------------------------------ Range and alias mocks */
+static u8 mock_gmem_ptr_buffer[0x3000];
+
+u8* gmem_ptr_untracked(u64 gva, u64 size) {
+    if (gva >= 0x100000ull && gva - 0x100000ull < 0x2000ull && size <= 0x2000ull - (gva - 0x100000ull))
+        return mock_gmem_ptr_buffer + (gva - 0x100000ull);
+    if (gva >= 0x104000ull && gva - 0x104000ull < 0x1000ull && size <= 0x1000ull - (gva - 0x104000ull))
+        return mock_gmem_ptr_buffer + 0x2000ull + (gva - 0x104000ull);
+    return NULL;
+}
+
+void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
+    (void)cpu;
+    (void)size;
+    (void)fn;
+    (void)ctx;
+}
+
+static int mock_range_read_calls, mock_range_write_calls;
+
+asagiri_result asagiri_range_need_read(asagiri* instance, const asagiri_range* range) {
+    (void)instance;
+    (void)range;
+    mock_range_read_calls++;
+    return ASAGIRI_RESULT_OK;
+}
+
+asagiri_result asagiri_range_need_write(asagiri* instance, const asagiri_range* range) {
+    (void)instance;
+    (void)range;
+    mock_range_write_calls++;
+    return ASAGIRI_RESULT_OK;
 }
 
 /* ------------------------------------------------------------ object_find test helpers */
@@ -1444,6 +1478,49 @@ static void test_object_event_program_cache(void) {
     reset_object_events();
 }
 
+/* ------------------------------------------------------------ shader cache miss during submission */
+static uint64_t mock_submit_shader_address, mock_submit_shader_generation;
+static int mock_submit_shader_ok;
+
+static void submit_shader_miss_hook(void) {
+    asagiri_shader out;
+    memset(&out, 0, sizeof out);
+    const asagiri_result got = mock_info.callbacks.shader_get(
+        NULL, mock_submit_shader_address, mock_submit_shader_generation, NVN_PROGRAM_STAGE_VERTEX, &out);
+    mock_submit_shader_ok = got == ASAGIRI_RESULT_OK;
+    if (mock_submit_shader_ok) {
+        CHECK(out.size == (uint32_t)sizeof out);
+        CHECK(out.spirv_words != NULL);
+    }
+}
+
+static void test_shader_miss_during_submission(void) {
+    reset_objtab();
+    reset_shader_mock();
+    ProgramRec program;
+    memset(&program, 0, sizeof program);
+    program.stage_mask = 1u << NVN_PROGRAM_STAGE_VERTEX;
+    program.stage[NVN_PROGRAM_STAGE_VERTEX].code_offset = 0x4400u;
+    const uint64_t address = 0x16400u;
+    const uint64_t generation = put_record(address, NVN_OBJ_PROGRAM, &program, sizeof program);
+    mock_shader_translate_words = 4u;
+    mock_range_read_calls = 0;
+    mock_range_write_calls = 0;
+    mock_submit_shader_address = address;
+    mock_submit_shader_generation = generation;
+    mock_submit_shader_ok = 0;
+    const int raw_before = mock_shader_code_calls;
+    const uint64_t token = start_submission(submit_shader_miss_hook);
+    CHECK(mock_submit_shader_ok);
+    CHECK(mock_shader_code_calls == raw_before + 1);
+    CHECK(mock_shader_code_gva == 0x400000000ull + 0x4400u);
+    CHECK(mock_shader_code_size == 0x20000u);
+    CHECK(mock_range_read_calls == 0 && mock_range_write_calls == 0);
+    end_submission(token);
+    nvn_asagiri_shader_cache_remove(address);
+    reset_objtab();
+}
+
 int main(void) {
     test_object_events_inactive();
     start_asagiri();
@@ -1459,6 +1536,7 @@ int main(void) {
     test_shader_get_refusals();
     test_shader_get_layout();
     test_shader_get_stage_mapping();
+    test_shader_miss_during_submission();
     test_object_events_active();
     test_object_event_errors();
     test_object_event_program_cache();
