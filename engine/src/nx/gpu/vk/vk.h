@@ -837,6 +837,12 @@ static inline float vk_gmem_f32(u64 gva) {
 }
 
 /* texture.c */
+extern u64 g_vk_stage_tex_gen;
+static inline void vk_stage_tex_bump(void) {
+    if (g_perf_stage_memo >= 3) g_vk_stage_tex_gen++;
+}
+int vk_buf_frame_safe(u64 gva, u64 len, VkBuffer buf, u64 off);
+u64 vk_buf_retire_gen(void);
 extern u64 g_vk_stage_memo_gen;
 static inline void vk_stage_memo_bump(void) {
     if (g_perf_stage_memo) g_vk_stage_memo_gen++;
@@ -886,6 +892,7 @@ int vk_buf_get_window(u64 gva, u64 len, VkBuffer* buf, u64* off);
    range) its entry. For a caller with several ranges to look up, so their misses overlap */
 void vk_buf_prefetch(u64 gva, u64 len, int step);
 u32 vk_buf_map_gen(void);
+int vk_ww_active(void);
 int vk_ww_current(void); /* tracking is active and has no unconsumed writes */
 void vk_buf_mapping_changed(void); /* the GPU mappings or the guest memory under them changed: translations go */
 int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off); /* no delayed content checks */

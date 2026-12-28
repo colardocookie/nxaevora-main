@@ -338,6 +338,12 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     add_test(NAME vulkan_headless_atlas COMMAND snx-test-vulkan -H --vk_validation=1)
     set_tests_properties(vulkan_headless_atlas PROPERTIES TIMEOUT 60 ENVIRONMENT "SNX_TEST_ATLAS_ONLY=1;SNX_NO_WW=1"
         FAIL_REGULAR_EXPRESSION "failed: VK_ERROR")
+    foreach(mode 0 3)
+        add_test(NAME vulkan_stage_slices_${mode} COMMAND snx-test-vulkan -H --vk_validation=1)
+        set_tests_properties(vulkan_stage_slices_${mode} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "SNX_TEST_XS1_POSE=1;SNX_TEST_STAGE_SLICES=1;SNX_ARCEUS_XFB_STORE=1;SNX_ARCEUS_PERF_XS_BATCH=1;SNX_ARCEUS_PERF_STAGE_MEMO=${mode}"
+            FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    endforeach()
     add_test(NAME vulkan_capture_batch COMMAND snx-test-vulkan -H --vk_validation=1)
     set_tests_properties(vulkan_capture_batch PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
         ENVIRONMENT "SNX_TEST_XS1_POSE=1;SNX_ARCEUS_XFB_STORE=0;SNX_ARCEUS_PERF_CAPTURE_BATCH=1;SNX_ARCEUS_XFB_HOLD=0"

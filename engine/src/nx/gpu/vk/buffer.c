@@ -3355,6 +3355,7 @@ int vk_written_since(const u8* host, u64 len, u32 since) {
     return 0;
 }
 u32 vk_ww_now(void) { return g_wclock; }
+int vk_ww_active(void) { return g_ww > 0; }
 /* A reported write can be waiting for vk_written_since to advance the clock. */
 int vk_ww_current(void) {
     return g_ww > 0 && g_wclock != UINT32_MAX && !__atomic_load_n(&g_wscan_failed, __ATOMIC_ACQUIRE) &&
@@ -4079,10 +4080,15 @@ static void own_pagehash_free(Vb* e) {
     e->page_hash = NULL;
     e->page_hash_n = e->page_hash_gen = 0;
 }
+/* An arena slot can be recycled after its submit. Never carry a descriptor
+   across submissions once its private backing may have been retired. */
+static u64 g_buf_retire_gen;
+u64 vk_buf_retire_gen(void) { return g_buf_retire_gen; }
 static void drop_own(u32 i) {
     Vb* e = &g_vb[i];
     if (e->page_hash) own_pagehash_free(e);
     e->shash_ok = 0;
+    if (e->own && g_perf_stage_memo >= 3) g_buf_retire_gen++;
     if (e->own && g_perf_times) {
         u32* u = own_uses(i);
         vk_perf_own_drop(u ? *u : 0);
@@ -5090,6 +5096,15 @@ void vk_buf_prefetch(u64 gva, u64 len, int step) {
         g_perf.prefetch_miss++;
     }
 }
+int vk_buf_frame_safe(u64 gva, u64 len, VkBuffer buf, u64 off) {
+    const u32 i = buf_index(gva, len);
+    if (!i) return 0;
+    const Vb* e = &g_vb[i];
+    return e->buf == buf && e->off == off &&
+           (e->own || (e->stage_map_gen == g_vb_map_gen &&
+                       vk_staged_frame_can_reuse(g_perf_cpu_fast, 0, e->owned_stage, g_ww, e->stage_frame, vk_frame_id())));
+}
+
 /* Constant buffers cannot accept the delayed checks used for stable vertex data: a changed word affects this draw. */
 int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off) {
     return buf_get(gva, len, buf, off, 1, vk_stage_align());

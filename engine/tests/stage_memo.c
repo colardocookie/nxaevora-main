@@ -7,11 +7,11 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d failed: %s\n", __LINE__, #x); exit(1); } } while (0)
 
 static void modes(void) {
-    const char* values[] = {NULL, "", "0", "1", "2", "3", "01", "-1", "1 ", " 1", "on"};
+    const char* values[] = {NULL, "", "0", "1", "2", "3", "4", "03", "01", "-1", "1 ", " 1", "on"};
     for (unsigned i = 0; i < sizeof values / sizeof *values; i++) {
         int bad = -1;
         int on = vk_stage_memo_parse(values[i], &bad);
-        CHECK(on == (i == 3 ? 1 : i == 4 ? 2 : 0) && bad == (i > 4));
+        CHECK(on == (i == 3 ? 1 : i == 4 ? 2 : i == 5 ? 3 : 0) && bad == (i > 5));
         CHECK(vk_stage_memo_eligible(on, 0, 0, 0, 0, 0, 0, 0, 0, 0) == !!on);
     }
     for (unsigned i = 0; i < 512; i++)
@@ -109,7 +109,8 @@ static void keys(void) {
 }
 
 static void outputs(void) {
-    VkStageMemo m[5] = {0};
+    static VkStageMemo table[5][VK_STAGE_MEMO_SLOTS];
+    VkStageMemo* m = table[0];
     VkStageMemoKey k = {0};
     const uint32_t dyn[4] = {4, 8, 12, 16};
     for (int i = 0; i < 5; i++) {
@@ -126,11 +127,47 @@ static void outputs(void) {
     }
     vk_stage_memo_store(m, &k, &k.clock, 0, 0, 1, 0, 0, 0, 0, 0, dyn, 5);
     CHECK(!m->valid);
-    vk_stage_memo_invalidate_all(m);
+    for (int i = 0; i < 5; i++)
+        for (int j = 0; j < VK_STAGE_MEMO_SLOTS; j++) table[i][j].valid = 1;
+    vk_stage_memo_invalidate_all(table);
+    for (int i = 0; i < 5; i++)
+        for (int j = 0; j < VK_STAGE_MEMO_SLOTS; j++) CHECK(!table[i][j].valid);
     for (int i = 0; i < 5; i++) CHECK(!vk_stage_memo_hit(&m[i], &k));
 }
 
+static void multi(void) {
+    VkStageMemoKey k = {.shader_ptr = 1};
+    CHECK(vk_stage_memo_slot(&k) == 0);
+    k.multi = 1;
+    unsigned slot = vk_stage_memo_slot(&k);
+    k.shader_ptr++;
+    CHECK(slot != vk_stage_memo_slot(&k));
+    VkStageMemo m = {.valid = 1, .disjoint = 1};
+    k.gain_enabled = 1;
+    m.key = k;
+    k.clock.submit++;
+    CHECK(!vk_stage_memo_hit(&m, &k));
+    m.frame_safe = 1;
+    k.clock.release_head++;
+    CHECK(vk_stage_memo_hit(&m, &k));
+    m.disjoint = 0;
+    CHECK(!vk_stage_memo_hit(&m, &k));
+    m.disjoint = 1;
+    k.clock.pending_gain_gen++;
+    CHECK(!vk_stage_memo_hit(&m, &k));
+    k.clock.pending_gain_gen--;
+    k.clock.frame_id++;
+    CHECK(!vk_stage_memo_hit(&m, &k));
+    k.clock.frame_id--;
+    k.clock.retire++;
+    CHECK(!vk_stage_memo_hit(&m, &k));
+    k.clock.retire--;
+    k.frame_values[4]++;
+    CHECK(!vk_stage_memo_hit(&m, &k));
+}
+
 int main(void) {
+    multi();
     modes();
     keys();
     outputs();

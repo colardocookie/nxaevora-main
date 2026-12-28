@@ -148,6 +148,15 @@ static u32 surf_layer_count(const Surf* s) {
     return s->group ? s->layers : VK_REMAINING_ARRAY_LAYERS;
 }
 
+static void stage_layout_change(const Surf* s, VkImageLayout layout) {
+    if (!s->is_rt || (layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+                      layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+                      layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL &&
+                      layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                      layout != VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT))
+        vk_stage_tex_bump();
+}
+
 void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineStageFlags2 stage,
                  VkAccessFlags2 access) {
     if (s->pending_clear) {
@@ -213,6 +222,7 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
            extends that visibility to it */
         if (stage & ~s->stage) {
             vk_stage_memo_bump();
+            stage_layout_change(s, layout);
             perf_pass_why(PE_IMAGE);
             vk_render_end();
             vk_barrier_layers(cb, s->img, vk_aspect(&s->f), s->base_layer, surf_layer_count(s),
@@ -225,6 +235,7 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
     }
     perf_pass_why(PE_IMAGE);
     vk_stage_memo_bump();
+    stage_layout_change(s, layout);
     vk_render_end(); /* no barriers on images inside a rendering pass */
     vk_barrier_layers(cb, s->img, vk_aspect(&s->f), s->base_layer, surf_layer_count(s),
                       s->stage ? s->stage : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, s->access, s->layout, stage, access,
@@ -289,6 +300,7 @@ static Surf* surf_create(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 b
     s->bh = bh;
     s->pitch = pitch;
     s->is_rt = is_rt;
+    if (is_rt) vk_stage_tex_bump();
     if (is_rt) g_rt_made++;
     if (is_rt) s->layer_size = bl ? bl_size(w * f.bpp, h, bh) : (u64)pitch * h;
     s->layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -450,6 +462,7 @@ static Surf* group_make(Surf* const* members, u32 n) {
     g->pitch = a->pitch;
     g->layer_size = a->layer_size;
     g->is_rt = 1;
+    vk_stage_tex_bump();
     g->layers = n;
     g->levels = 1;
     g->type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
@@ -1542,6 +1555,7 @@ void vk_rt_drawn(Surf* s) {
     }
     s->drawn_at = g_vk_present;
     if (s->in_drawn) return;
+    vk_stage_tex_bump();
     if (g_ndrawn == g_capdrawn) {
         int cap = g_capdrawn ? g_capdrawn * 2 : 64;
         Surf** n = realloc(g_drawn, (size_t)cap * sizeof *n);
@@ -1596,6 +1610,7 @@ u64 vk_rt_drawn_adds(void) { return g_drawn_pages.adds; }
 /* A surface's image and views go when the frame being recorded is done (descriptors in it may name them). Returns
    the device bytes that go now: a member's image goes with its group, and only the last member frees it */
 static u64 surf_free(Surf* s) {
+    vk_stage_tex_bump();
     vk_stage_memo_bump();
     if (s == g_vk_watch) vk_temporal_watch(s, VK_WATCH_FREED);
     g_vk_surf_epoch++;
@@ -2178,6 +2193,7 @@ fallback:
 
 /* a save state's load: every texture and render target goes, as guest memory under them is the state's now */
 void vk_surf_forget_all(void) {
+    vk_stage_tex_bump();
     vk_stage_memo_bump();
     u32 k;
     for (k = 0; k < SURFH; k++)

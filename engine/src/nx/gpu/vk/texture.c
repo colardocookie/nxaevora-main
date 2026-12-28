@@ -375,6 +375,7 @@ static int tex_upload_(Surf* t);
 /* a texture's upload as a profiler zone (SNX_TRACY builds) */
 static int tex_upload(Surf* t) {
     vk_stage_memo_bump();
+    vk_stage_tex_bump();
     SNX_ZONE_V(z, "texture upload", t->size);
     int r = tex_upload_(t);
     SNX_ZONE_END(z);

@@ -46,7 +46,7 @@ int gmem_read(u64 gva, void* dst, u64 size) {
 int g_own_any;
 /* perf_times.h's switches, which texture.c's pass-end sites read (SNX_ARCEUS_PERF_TIMES): off */
 int g_perf_stage_memo;
-u64 g_vk_stage_memo_gen;
+u64 g_vk_stage_memo_gen, g_vk_stage_tex_gen;
 int g_perf_times, g_perf_pass_why;
 void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
     (void)buf, (void)at;

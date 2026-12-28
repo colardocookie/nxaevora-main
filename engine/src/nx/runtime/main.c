@@ -29,6 +29,7 @@
 #include "nx/gpu/vk/blit_async.h"
 #include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/vk/slice_begin.h"
+#include "nx/gpu/vk/tex_memo_fast.h"
 #include "nx/gpu/vk/buf_fast.h"
 #include "nx/gpu/vk/stage_memo.h"
 #include "nx/gpu/vk/capture_batch.h"
@@ -990,9 +991,12 @@ int snx_main(int argc, char** argv) {
             LOG("perf-probes: on, a perf-p29 line with the hash callers, the replay's draws, the releases by kind and "
                 "the page index's lookups, a perf-mem line, a perf-waits line and a perf-vklock line\n");
         }
+        int tex_memo_bad;
+        g_perf_tex_memo_fast = vk_tex_memo_fast_parse(getenv("SNX_ARCEUS_PERF_TEX_MEMO_FAST"), &tex_memo_bad);
+        if (tex_memo_bad) WARN("SNX_ARCEUS_PERF_TEX_MEMO_FAST expects 0 or 1, keeping off\n");
         int memo_bad;
         g_perf_stage_memo = vk_stage_memo_parse(getenv("SNX_ARCEUS_PERF_STAGE_MEMO"), &memo_bad);
-        if (memo_bad) WARN("SNX_ARCEUS_PERF_STAGE_MEMO expects 0, 1 or 2, keeping off\n");
+        if (memo_bad) WARN("SNX_ARCEUS_PERF_STAGE_MEMO expects 0 through 3, keeping off\n");
         int batch_bad;
         g_perf_capture_batch = vk_xfb_batch_parse(getenv("SNX_ARCEUS_PERF_CAPTURE_BATCH"), &batch_bad);
         if (batch_bad) WARN("SNX_ARCEUS_PERF_CAPTURE_BATCH expects 0, 1 or 2, keeping off\n");

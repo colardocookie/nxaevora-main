@@ -76,6 +76,8 @@ static int create(const VkBufferCreateInfo* info, VkBuffer* buf, VmaAllocation* 
 #define vk_defer_bytes(n) (bytes += (n))
 #define vk_buf_writable_abort() ((void)0)
 #define vk_buf_mapping_changed() ((void)0)
+static int g_perf_stage_memo;
+static u64 g_buf_retire_gen;
 #define vb_free(i) (g_vb[i].len = 0)
 #define own_uses(i) NULL
 #define vk_perf_own_drop(n) ((void)(n))

@@ -110,7 +110,7 @@ void vk_surf_add(Surf* s) { (void)s; }
 int g_own_any;
 /* perf_times.h's switches, which texture.c's pass-end sites read (SNX_ARCEUS_PERF_TIMES): off */
 int g_perf_stage_memo;
-u64 g_vk_stage_memo_gen;
+u64 g_vk_stage_memo_gen, g_vk_stage_tex_gen;
 int g_perf_times, g_perf_pass_why;
 u8* gmem_host(u64 gva, u64 size) { return (void)gva, (void)size, NULL; }
 u8* gmem_ptr(u64 gva, u64 size) { return (void)gva, (void)size, NULL; }

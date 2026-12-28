@@ -39,6 +39,7 @@
 
 int g_perf_async_pipelines;
 #include "nx/gpu/vk/xfb_order.h"
+#include "nx/gpu/vk/tex_memo_fast.h"
 #include "nx/gpu/vk/buf_fast.h"
 #include "nx/gpu/vk/stage_memo.h"
 #include "nx/gpu/vk/capture_batch.h"
@@ -1487,6 +1488,8 @@ struct TexMemo {
     const GpuChannel* ch;
     u64 tic_base, tsc_base, gw, adds, gain_gen;
     u32 handle, surf_epoch, ww_epoch;
+    u32 wseen, map_gen;
+    const u8 *tic_host, *tsc_host;
     u32 tic[8], tsc[8];
     Surf* t;
     u8 disjoint;
@@ -1507,8 +1510,32 @@ static int tex_pending_valid(const TexMemo* m) {
                ? m->gain_gen == __atomic_load_n(&g_pend_any.gain_gen, __ATOMIC_RELAXED)
                : m->adds == __atomic_load_n(&g_pend_any.adds, __ATOMIC_RELAXED);
 }
-#define TEX_MEMO 1024
-static TexMemo g_tex_memo[TEX_MEMO];
+int g_perf_tex_memo_fast;
+static TexMemo g_tex_memo[2048][2];
+static u8 g_tex_victim[2048];
+
+static TexMemo* tex_memo_find(const GpuChannel* ch, u32 handle) {
+    const unsigned set = vk_tex_memo_index(handle, g_perf_tex_memo_fast);
+    TexMemo* ways = g_tex_memo[set];
+    if (!g_perf_tex_memo_fast) return ways;
+    return &ways[vk_tex_memo_way(ways[0].ch == ch && ways[0].handle == handle,
+                                ways[1].ch == ch && ways[1].handle == handle, &g_tex_victim[set])];
+}
+
+static int tex_headers_valid(TexMemo* m, u64 tic, u64 tsc) {
+    if (!g_perf_tex_memo_fast) return m->ww_epoch == vk_ww_epoch() && !g_gfx_img_any;
+    if (m->map_gen != vk_buf_map_gen()) return 0;
+    if (g_gfx_img_any && (vk_gfx_image_pending(tic, 32) || vk_gfx_image_pending(tsc, 32) ||
+                          (m->t && vk_gfx_image_pending(m->t->gva, m->t->size)))) return 0;
+    const u32 epoch = vk_ww_epoch();
+    if (m->ww_epoch != epoch) {
+        if (!vk_tex_memo_headers_clean(m->map_gen, vk_buf_map_gen(), vk_ww_active(), m->tic_host, m->tsc_host,
+                                       m->wseen, vk_written_since)) return 0;
+        m->ww_epoch = epoch;
+        m->wseen = vk_ww_now();
+    }
+    return 1;
+}
 static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
     u32* r = ch->r3d;
     if (r[0x48D]) {
@@ -1518,7 +1545,6 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
     }
     u64 tic_base = ((u64)r[0x55D] << 32) | r[0x55E], tsc_base = ((u64)r[0x557] << 32) | r[0x558];
     u64 tic_at = tic_base + (handle & 0xFFFFF) * 32ull, tsc_at = tsc_base + ((handle >> 20) & 0xFFF) * 32ull;
-    TexMemo* m = &g_tex_memo[(handle * 0x9E3779B1u) >> 22];
     u64 gw = gpu_mem_generation();
     x->handle = handle;
     x->have = 1;
@@ -1542,8 +1568,9 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
                   handle, r[0x55F], r[0x559]);
         return;
     }
+    TexMemo* m = tex_memo_find(ch, handle);
     if (m->t && m->ch == ch && m->handle == handle && m->tic_base == tic_base && m->tsc_base == tsc_base &&
-        m->surf_epoch == g_vk_surf_epoch && m->ww_epoch == vk_ww_epoch() && !g_gfx_img_any &&
+        m->surf_epoch == g_vk_surf_epoch && tex_headers_valid(m, tic_at, tsc_at) &&
         tex_pending_valid(m) &&
         (m->gw == gw || (!gpu_mem_dirty_since(m->gw, tic_at, 32) && !gpu_mem_dirty_since(m->gw, tsc_at, 32)))) {
         m->gw = gw;
@@ -1571,6 +1598,8 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
         }
     }
     if (g_perf_draw) g_perf.tex_miss++;
+    const u32 ws = g_perf_tex_memo_fast ? vk_ww_now() : 0;
+    const u32 map = g_perf_tex_memo_fast ? vk_buf_map_gen() : 0;
     vk_gmem_words(tic_at, x->tic, 8);
     vk_gmem_words(tsc_at, x->tsc, 8);
     x->t = vk_tex_from_tic(x->tic);
@@ -1591,6 +1620,12 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
         m->adds = __atomic_load_n(&g_pend_any.adds, __ATOMIC_RELAXED);
         m->surf_epoch = g_vk_surf_epoch;
         m->ww_epoch = vk_ww_epoch();
+        if (g_perf_tex_memo_fast) {
+            m->map_gen = map;
+            m->wseen = ws;
+            m->tic_host = gmem_host(tic_at, 32);
+            m->tsc_host = gmem_host(tsc_at, 32);
+        }
         vk_pend_copy_header(g_perf_pend_gain, m->tic, x->tic);
         vk_pend_copy_header(g_perf_pend_gain, m->tsc, x->tsc);
         m->t = x->t;
@@ -1923,37 +1958,61 @@ VkSampler vk_tex_bind_sampler(const u32* tsc, const u32* tic, const ShTex* st, i
     return vk_sampler(tc, raise, num != 0);
 }
 
+typedef struct CbCache {
+    u64 a, gw, frame, cs_adds, frame_id, age, retire;
+    u32 map_gen;
+    int frame_safe;
+    VkBufPending gfx;
+    u32 sz, epoch;
+    VkBuffer buf;
+    u64 off;
+} CbCache;
+
+static int cb_current(const CbCache* slot, u64 a, u32 sz, int multi) {
+    return a && slot->a == a && slot->epoch == g_vk_epoch && slot->sz >= sz &&
+           (!multi || (slot->map_gen == vk_buf_map_gen() && slot->retire == vk_buf_retire_gen())) &&
+           (slot->frame == vk_submit_number() || (multi && slot->frame_safe && slot->frame_id == vk_frame_id()));
+}
+
 /* a constant buffer's bytes for this draw, reused while the guest can't have changed them */
-static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
-    static struct {
-        u64 a, gw, frame, cs_adds;
-        VkBufPending gfx;
-        u32 sz, epoch;
-        VkBuffer buf;
-        u64 off;
-    } c[5][18];
+static int cb_get_ex(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf, u64* off, int* safe) {
+    static CbCache c[5][18][4];
+    static u64 age;
     u64 a = ch->cbind[stage][i];
+    const int multi = g_perf_stage_memo >= 3;
+    if (safe) *safe = 0;
+    if (multi && a) vk_release_need(a, sz);
+    CbCache* slot = &c[stage][i][0];
+    for (int way = 0; multi && way < 4; way++) {
+        CbCache* x = &c[stage][i][way];
+        if (x->a == a) {
+            slot = x;
+            break;
+        }
+        if (x->age < slot->age) slot = x;
+    }
+    if (multi) slot->age = ++age;
     int pending;
     /* checked as it is cached, with no compute or graphics result added since: none can cover it, and only a write of
        its memory leaves the copy stale. The pending checks were the most of cb_get's time in one game */
-    if (a && c[stage][i].a == a && c[stage][i].epoch == g_vk_epoch && c[stage][i].frame == vk_submit_number() &&
-        c[stage][i].sz >= sz && c[stage][i].cs_adds == vk_compute_adds() && vk_buf_pending_valid(&c[stage][i].gfx) &&
-        !gpu_mem_dirty_since(c[stage][i].gw, a, sz)) {
-        *buf = c[stage][i].buf;
-        *off = c[stage][i].off;
+    if (cb_current(slot, a, sz, multi) && slot->cs_adds == vk_compute_adds() && vk_buf_pending_valid(&slot->gfx) &&
+        !gpu_mem_dirty_since(slot->gw, a, sz)) {
+        if (safe) *safe = slot->frame_safe;
+        *buf = slot->buf;
+        *off = slot->off;
         return 1;
     }
     /* Pending compute results there land first. A pending graphics result is newer than the guest memory the checks
        below see: the buffer then comes from vk_buf_get_strict, which reads it on the GPU, and isn't cached */
     if (g_cs_any && a) vk_compute_mem_need(a, sz);
     pending = (g_gfx_any || g_gfx_held_any) && a && vk_buf_pending(a, sz);
-    if (!pending && a && c[stage][i].a == a && c[stage][i].epoch == g_vk_epoch &&
-        c[stage][i].frame == vk_submit_number() && c[stage][i].sz >= sz &&
-        !gpu_mem_dirty_since(c[stage][i].gw, a, sz)) {
+    if (!pending && cb_current(slot, a, sz, multi) &&
+        !gpu_mem_dirty_since(slot->gw, a, sz)) {
         /* A shorter request has not checked the tail of the cached binding. */
-        if ((g_perf_pend_gain & 1) && c[stage][i].sz == sz) vk_buf_pending_stamp(&c[stage][i].gfx, a, sz);
-        *buf = c[stage][i].buf;
-        *off = c[stage][i].off;
+        if ((g_perf_pend_gain & 1) && slot->sz == sz) vk_buf_pending_stamp(&slot->gfx, a, sz);
+        if (safe) *safe = slot->frame_safe;
+        *buf = slot->buf;
+        *off = slot->off;
         return 1;
     }
     perf_bind(PBK_CONST, 0);
@@ -1961,19 +2020,30 @@ static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf,
     perf_bind(PBK_OTHER, 0);
     if (!got) return 0;
     if (pending) {
-        c[stage][i].a = 0;
+        slot->a = 0;
         return 1;
     }
-    c[stage][i].a = a;
-    c[stage][i].cs_adds = vk_compute_adds();
-    vk_buf_pending_stamp(&c[stage][i].gfx, a, sz);
-    c[stage][i].gw = gpu_mem_generation();
-    c[stage][i].frame = vk_submit_number();
-    c[stage][i].sz = sz;
-    c[stage][i].epoch = g_vk_epoch;
-    c[stage][i].buf = *buf;
-    c[stage][i].off = *off;
+    if (multi) {
+        slot->frame_safe = a && vk_buf_frame_safe(a, sz, *buf, *off);
+        slot->frame_id = vk_frame_id();
+        slot->map_gen = vk_buf_map_gen();
+        slot->retire = vk_buf_retire_gen();
+        if (safe) *safe = slot->frame_safe;
+    }
+    slot->a = a;
+    slot->cs_adds = vk_compute_adds();
+    vk_buf_pending_stamp(&slot->gfx, a, sz);
+    slot->gw = gpu_mem_generation();
+    slot->frame = vk_submit_number();
+    slot->sz = sz;
+    slot->epoch = g_vk_epoch;
+    slot->buf = *buf;
+    slot->off = *off;
     return 1;
+}
+
+static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
+    return cb_get_ex(ch, stage, i, sz, buf, off, NULL);
 }
 
 /* the bytes of constant buffer i that stage s reads, as its descriptor binds them */
@@ -2000,16 +2070,29 @@ static void cb_prefetch(const GpuChannel* ch, int stage, const VkSh* s, int step
    the render scale, scale[1].x the terrain shine, .y the sky ambient, .z the contact shadows and .w the contact
    shadows debug view at 16), the 0,0,0,1 of attributes without data at 32 (float) and 48 (integer), and the zeros of
    an empty binding at 64 */
+static void stage_frame_values(u32 values[5]) {
+    float f[] = {g_vk_scale, vk_bls_terrain_shine(), vk_bls_sky_ambient(), vk_bls_contact_shadows(),
+                 vk_bls_contact_view() ? 1.0f : 0.0f};
+    memcpy(values, f, sizeof f);
+}
+
 static int frame_consts(VkBuffer* buf, u64* off) {
     static u64 frame = ~0ull, o;
     static VkBuffer b;
-    if (frame != vk_submit_number()) {
+    static u32 cached[5];
+    u32 values[5];
+    if (g_perf_stage_memo >= 3) stage_frame_values(values);
+    if (frame != vk_submit_number() || (g_perf_stage_memo >= 3 && memcmp(cached, values, sizeof cached))) {
         u8* p = vk_stage(80, vk_stage_align(), &b, &o);
         if (!p) return 0;
         float rs[4] = {1 / g_vk_scale, 1 / g_vk_scale, g_vk_scale, 0}, fa[4] = {0, 0, 0, 1};
         u32 ia[4] = {0, 0, 0, 1};
         float bls[4] = {vk_bls_terrain_shine(), vk_bls_sky_ambient(), vk_bls_contact_shadows(),
                         vk_bls_contact_view() ? 1.0f : 0.0f}; /* x the terrain shine (unit B), y the sky ambient (unit C), z the contact shadows (unit E), w 1 for the Contact shadows debug view */
+        if (g_perf_stage_memo >= 3) {
+            memcpy(cached, values, sizeof cached);
+            memcpy(bls, values + 1, sizeof bls);
+        }
         memcpy(p, rs, 16);
         memcpy(p + 16, bls, 16);
         memcpy(p + 32, fa, 16);
@@ -2552,10 +2635,15 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
 static int g_pg_draw;
 int g_perf_stage_memo;
 u64 g_vk_stage_memo_gen;
-static VkStageMemo g_stage_memo[5];
+u64 g_vk_stage_tex_gen;
+static VkStageMemo g_stage_memo[5][VK_STAGE_MEMO_SLOTS];
+static u64 stage_surface_gen(void) {
+    return g_perf_stage_memo >= 3 ? g_vk_stage_tex_gen : g_vk_stage_memo_gen;
+}
 static u64 g_stage_memo_hits, g_stage_memo_misses;
 
 void vk_stage_memo_reset(void) {
+    vk_stage_tex_bump();
     vk_stage_memo_bump();
     vk_stage_memo_invalidate_all(g_stage_memo);
 }
@@ -2571,6 +2659,8 @@ void vk_stage_memo_line(u32 presents) {
 static VkStageMemoClock stage_clock(void) {
     const int gain = g_perf_stage_memo >= 2 && (g_perf_pend_gain & 1);
     return (VkStageMemoClock){.map_gen = vk_buf_map_gen(),
+                              .frame_id = g_perf_stage_memo >= 3 ? (u32)vk_frame_id() : 0,
+                              .retire = g_perf_stage_memo >= 3 ? vk_buf_retire_gen() : 0,
                               .gfx_gain_gen = gain ? vk_buf_gain_gen() : 0,
                               .pending_gain_gen = gain ? __atomic_load_n(&g_pend_any.gain_gen, __ATOMIC_RELAXED) : 0,
                               .release_head = vk_release_head(),
@@ -2592,7 +2682,8 @@ static VkStageMemoKey stage_key(GpuChannel* ch, int stage, VkSh* s, Surf** rt, S
     VkStageMemoKey k = {.clock = stage_clock(),
                         .shader_ptr = (uintptr_t)s,
                         .channel = (uintptr_t)ch,
-                        .surf_gen = g_vk_stage_memo_gen,
+                        .surf_gen = stage_surface_gen(),
+                        .multi = g_perf_stage_memo >= 3,
                         .tic_base = ((u64)r[0x55D] << 32) | r[0x55E],
                         .tsc_base = ((u64)r[0x557] << 32) | r[0x558],
                         .tic_limit = r[0x55F],
@@ -2604,6 +2695,7 @@ static VkStageMemoKey stage_key(GpuChannel* ch, int stage, VkSh* s, Surf** rt, S
                         .zt_ptr = (uintptr_t)zt,
                         .zt_writes_mask = (!!r[0x4BA]) | (stencil << 1),
                         .nrt = n < 8 ? n : 8};
+    if (k.multi && stage == ST_FS) stage_frame_values(k.frame_values);
     memcpy(&k.shift_bits, &g_scene_shift, 4);
     k.aniso = g_vk_anisotropy;
     for (u32 j = 0; rt && j < k.nrt; j++) k.rt_ptrs[j] = (uintptr_t)rt[j];
@@ -2617,6 +2709,27 @@ static VkStageMemoKey stage_key(GpuChannel* ch, int stage, VkSh* s, Surf** rt, S
         k.cbind_size[i] = ch->cbind_size[stage][i];
     }
     return k;
+}
+
+/* Recheck every byte range that contributed to the descriptor, including
+   the handle bank even when it is not an explicit shader uniform. */
+static int stage_clean(const GpuChannel* ch, int stage, const VkSh* s, const VkStageMemo* m) {
+    const VkStageMemoKey* k = &m->key;
+    if (m->tex_overflow) return 0;
+    for (u32 mask = vk_stage_static_mask(k); mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
+        u32 size = cb_range(ch, stage, s, i);
+        if (k->tex_cb_mask & (1u << i)) {
+            u32 bank = k->cbind_size[i] ? k->cbind_size[i] : 65536;
+            if (bank > size) size = bank;
+        }
+        if (gpu_mem_dirty_since(k->clock.gw, k->cbind[i], size)) return 0;
+    }
+    for (unsigned i = 0; i < m->ntex_tracked; i++)
+        if (gpu_mem_dirty_since(k->clock.gw, m->tex_tic[i], 32) ||
+            gpu_mem_dirty_since(k->clock.gw, m->tex_tsc[i], 32) ||
+            gpu_mem_dirty_since(k->clock.gw, m->tex_gva[i], m->tex_size[i])) return 0;
+    return 1;
 }
 
 static int stage_disjoint(const GpuChannel* ch, int stage, const VkSh* s, const VkStageMemoKey* k) {
@@ -2651,8 +2764,9 @@ static int stage_live_offsets(const GpuChannel* ch, int stage, const VkSh* s, co
         if ((uintptr_t)b != m->dyn_buf[di] || base != m->dyn_base[di] || sz != m->dyn_range[di]) return 0;
     }
     VkStageMemoClock after = stage_clock();
-    return m->valid && !vk_release_writing() && g_vk_stage_memo_gen == m->key.surf_gen &&
-           vk_stage_memo_stable_mode(&m->key.clock, &after, m->key.gain_enabled && m->disjoint);
+    return m->valid && !vk_release_writing() && stage_surface_gen() == m->key.surf_gen &&
+           vk_stage_memo_stable_mode(&m->key.clock, &after, m->key.gain_enabled && m->disjoint,
+                                     m->frame_safe, m->key.multi);
 }
 
 /* scaled: a bit for each texture slot bound to a scaled render target; aspect: the same for the slots at the
@@ -2672,14 +2786,25 @@ static VkDescriptorSet stage_set(GpuChannel* ch, int stage, VkSh* s, Surf** rt, 
         !(stage == ST_FS && (s->si.cbuf_mask & 8) &&
           (temporal_readers_program(base_fs) == 2 || (vk_vfog_on() && vfog_lit_program(base_fs))))) {
         key = stage_key(ch, stage, s, rt, zt, n);
-        /* Earlier fragment resolution has no disjoint proof. Require raw adds even in gain mode. */
+        VkStageMemo* slot = &g_stage_memo[stage][vk_stage_memo_slot(&key)];
         if (!res || !s->si.ntex || (resolved && vk_stage_memo_stable(resolved, &key.clock)))
-            m = &g_stage_memo[stage];
+            m = slot;
+        else if (resolved && key.multi && key.gain_enabled && slot->disjoint &&
+                 vk_stage_memo_stable_mode(resolved, &key.clock, 1, 0, 1) && vk_stage_memo_hit(slot, &key))
+            m = slot;
     }
     if (m) {
         nd = vk_dyn_ubo_count_stage(g_perf_dyn_ubo, shader_vk_set(stage), g_perf_own_arena);
         u32 live_dyn[VK_DYN_UBO_MAX_PER_STAGE] = {0};
-        if (vk_stage_memo_hit(m, &key) && !vk_release_writing() &&
+        int hit = vk_stage_memo_hit(m, &key);
+        if (!hit && key.multi && m->valid && key.clock.gw != m->key.clock.gw) {
+            const u64 now = key.clock.gw;
+            key.clock.gw = m->key.clock.gw;
+            hit = vk_stage_memo_hit(m, &key) && stage_clean(ch, stage, s, m);
+            key.clock.gw = now;
+            if (hit) m->key.clock.gw = now;
+        }
+        if (hit && !vk_release_writing() &&
             (!key.dyn_cb_mask || stage_live_offsets(ch, stage, s, m, live_dyn))) {
             vk_stage_memo_restore(m, zt_ro, scaled, aspect, key.dyn_cb_mask ? NULL : dyn_offs, nd);
             if (key.dyn_cb_mask && dyn_offs) memcpy(dyn_offs, live_dyn, nd * sizeof *dyn_offs);
@@ -2689,6 +2814,9 @@ static VkDescriptorSet stage_set(GpuChannel* ch, int stage, VkSh* s, Surf** rt, 
             return (VkDescriptorSet)(uintptr_t)m->set_handle;
         }
         m->valid = 0;
+        m->frame_safe = key.multi;
+        m->ntex_tracked = 0;
+        m->tex_overflow = s->si.ntex > VK_STAGE_MEMO_TEXTURES;
         m->disjoint = key.gain_enabled && stage_disjoint(ch, stage, s, &key);
         m->key = key; /* stage_set_ fills the invalid entry before publication */
         was_ro = zt_ro && *zt_ro;
@@ -2698,7 +2826,7 @@ static VkDescriptorSet stage_set(GpuChannel* ch, int stage, VkSh* s, Surf** rt, 
                                     dyn_offs, m ? &unsafe : NULL, m);
     if (m) {
         VkStageMemoClock after = stage_clock();
-        vk_stage_memo_store(m, &key, &after, vk_release_writing(), g_vk_stage_memo_gen, (uintptr_t)set, unsafe,
+        vk_stage_memo_store(m, &key, &after, vk_release_writing(), stage_surface_gen(), (uintptr_t)set, unsafe,
                             zt_ro && *zt_ro && !was_ro, fb ? *fb : 0, scaled ? *scaled : 0, aspect ? *aspect : 0,
                             dyn_offs, nd);
     }
@@ -2738,7 +2866,9 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
         u32 sz = cb_range(ch, stage, s, i);
         VkBuffer b;
         u64 o;
-        if (!cb_get(ch, stage, i, sz, &b, &o)) return VK_NULL_HANDLE;
+        int safe;
+        if (!cb_get_ex(ch, stage, i, sz, &b, &o, &safe)) return VK_NULL_HANDLE;
+        if (memo && !safe && (vk_stage_static_mask(&memo->key) & (1u << i))) memo->frame_safe = 0;
         /* the scene camera's block with this frame's jitter, when temporal anti-aliasing is on */
         if (i == 4 && vk_temporal_enabled())
             vk_temporal_camera_block(ch->cbind[stage][i], ch->cbind_size[stage][i], sz, &b, &o);
@@ -2841,6 +2971,17 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
                write its first pixels. rt_crop marks its copies as render targets too. */
             *unsafe = !t || (st->flags & 1) || vk_stage_memo_unsafe(t->is_rt, t->guest_copy, t->w, t->h, t->sw, t->sh) ||
                       vk_rt_drawn_in(t->gva, t->gva + t->size, NULL, 0);
+            if (!*unsafe && memo->key.multi && !memo->tex_overflow) {
+                if (memo->ntex_tracked == VK_STAGE_MEMO_TEXTURES || t->size > UINT32_MAX)
+                    memo->tex_overflow = 1;
+                else {
+                    unsigned j = memo->ntex_tracked++;
+                    memo->tex_tic[j] = memo->key.tic_base + (handle & 0xfffff) * 32ull;
+                    memo->tex_tsc[j] = memo->key.tsc_base + (handle >> 20) * 32ull;
+                    memo->tex_gva[j] = t->gva;
+                    memo->tex_size[j] = (u32)t->size;
+                }
+            }
             if (!*unsafe && memo->disjoint && !stage_texture_disjoint(&memo->key, handle, t)) memo->disjoint = 0;
             for (u32 j = 0; !*unsafe && j <= n; j++) {
                 Surf* a = j == n ? zt : rt ? rt[j] : NULL;

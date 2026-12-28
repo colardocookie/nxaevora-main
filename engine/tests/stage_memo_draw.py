@@ -59,7 +59,13 @@ static int g_gfx_img_any, g_vk_watch, g_perf_dyn_ubo, g_perf_own_arena;
 static u64 g_vk_dset_reused, gw;
 static int temporal, pending, change, builds;
 #define vk_stage_memo_bump() (++g_vk_stage_memo_gen)
-#define vk_submit_number() 1
+static u64 submit = 1, frame = 1, cpu_dirty = UINT64_MAX;
+#define vk_submit_number() submit
+#define vk_frame_id() frame
+#define vk_buf_retire_gen() 0
+#define vk_stage_tex_bump() (++g_vk_stage_tex_gen)
+#define stage_frame_values(bits) ((void)0)
+#define gpu_mem_dirty_since(g,a,n) (cpu_dirty - (a) < (n))
 #define gpu_mem_generation() gw
 #define vk_compute_adds() 2
 static u64 adds, gfx_gain, blocked = UINT64_MAX, gfx_blocked = UINT64_MAX;
@@ -141,7 +147,7 @@ static void bypass(int* flag) {
     int before = builds;
     draw();
     draw();
-    assert(builds == before + 2 && !g_stage_memo[0].valid);
+    assert(builds == before + 2 && !g_stage_memo[0][0].valid);
     *flag = 0;
 }
 int main(void) {
@@ -173,7 +179,7 @@ int main(void) {
     b.size = 2;
     vk_stage_memo_reset();
     draw();
-    assert(!g_stage_memo[0].valid);
+    assert(!g_stage_memo[0][0].valid);
     b.size = 1;
     bypass(&g_pg_draw);
     bypass(&g_vk_watch);
@@ -184,11 +190,11 @@ int main(void) {
     VkStageMemoClock resolved = stage_clock();
     lit = 1;
     stage_set(&ch, 4, &sh, rt, NULL, 1, NULL, NULL, NULL, NULL, &res, NULL, NULL, 0, offsets, &resolved);
-    assert(!g_stage_memo[4].valid);
+    assert(!g_stage_memo[4][0].valid);
     lit = 0;
     head++;
     stage_set(&ch, 4, &sh, rt, NULL, 1, NULL, NULL, NULL, NULL, &res, NULL, NULL, 0, offsets, &resolved);
-    assert(!g_stage_memo[4].valid);
+    assert(!g_stage_memo[4][0].valid);
     g_perf_stage_memo = 2;
     g_perf_dyn_ubo = 3;
     g_perf_own_arena = 1;
@@ -260,7 +266,40 @@ int main(void) {
     resolved = stage_clock();
     adds++;
     stage_set(&ch, 4, &sh, rt, NULL, 1, NULL, NULL, NULL, NULL, &res, NULL, NULL, 0, offsets, &resolved);
-    assert(!g_stage_memo[4].valid);
+    assert(!g_stage_memo[4][0].valid);
+    g_perf_stage_memo = 3;
+    vk_stage_memo_reset();
+    set = draw();
+    vk_stage_memo_bump(); /* a pass boundary */
+    submit++; head++; gw++;
+    assert(draw() == set);
+    u64 old = ch.cbind[0][3];
+    ch.cbind[0][3] += 4096;
+    assert(draw() != set);
+    ch.cbind[0][3] = old;
+    assert(draw() == set);
+    for (unsigned j = 0; j < 4; j++) {
+        cpu_dirty = ranges[j];
+        gw++;
+        int next = draw();
+        assert(next != set);
+        set = next;
+    }
+    cpu_dirty = UINT64_MAX;
+    vk_stage_tex_bump();
+    assert(draw() != set);
+    set = draw();
+    frame++;
+    assert(draw() != set);
+    set = draw();
+    VkStageMemoKey key = stage_key(&ch, 0, &sh, rt, NULL, 1);
+    g_stage_memo[0][vk_stage_memo_slot(&key)].tex_overflow = 1;
+    gw++;
+    assert(draw() != set);
+    pending = 1;
+    set = draw();
+    assert(draw() != set);
+    pending = 0;
     vk_stage_memo_line(600);
     assert(!g_stage_memo_hits && !g_stage_memo_misses);
     return 0;
