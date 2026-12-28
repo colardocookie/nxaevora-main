@@ -9,6 +9,7 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| fix-325-bind-helper | The main Vulkan draw and all three `SNX_BLS_DIFF` paths share one pipeline bind helper. It invalidates cached vertex bindings so the next draw restores dynamic strides after a pipeline change. |
 | perf-times-tail-test | The `perf_times` test wakes a pending tail after it observes writer completion. This keeps the count check valid even when the writer finishes before the waker runs. |
 | scaled-depth-stencil-blit | With `SNX_ARCEUS_PERF_BLIT2D_COPY=2`, Vulkan devices without native depth blits scale packed depth and stencil together on the GPU. Both aspects use the same nearest texel. Buffer barriers cover only the scratch bytes used for stencil. Memory blits can stay asynchronous when overlapping targets have no pending writeback. |
 | fix-270-bls-shadow-scale | The [second Better Lighting System pass](../dev/engine/better-lighting.md) uses guest dimensions for scaled cascade shadow maps. This keeps the 16-tap filter width consistent at higher render resolutions. Unscaled maps keep their original dimensions. |
