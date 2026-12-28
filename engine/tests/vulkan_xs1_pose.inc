@@ -2,6 +2,7 @@
    Copyright 2026 the NXAevora contributors */
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/capture_batch.h"
+#include "nx/gpu/vk/stage_memo.h"
 #include "nx/gpu/vk/xs_batch.h"
 enum { POSE_SIDE = 16, POSE_RGBA = POSE_SIDE * POSE_SIDE * 4 };
 
@@ -46,6 +47,8 @@ static int check_xs1_pose(void) {
                          invalidate_mov(3, 0x3f800000), 0xe30000000007000full};
     const float viewport[] = {8, 8, 0.5f, 8, 8, 0.5f};
     int bad;
+    g_perf_stage_memo = vk_stage_memo_parse(getenv("SNX_ARCEUS_PERF_STAGE_MEMO"), &bad);
+    CHECK(!bad);
     g_perf_capture_batch = vk_xfb_batch_parse(getenv("SNX_ARCEUS_PERF_CAPTURE_BATCH"), &bad);
     const int native = g_perf_capture_batch && !g_xfb_store;
     if (native ? !g_vk.has_xfb : !g_vk.feat.vertexPipelineStoresAndAtomics) return 77;

@@ -864,6 +864,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
             if (g_perf_barrier_coalesce) barrier_line();
             if (g_perf_times) vk_depth_fb_line(PRESENT_REPORT_FRAMES);
             if (g_perf_times && g_perf_defer_clear) vk_defer_clear_line(PRESENT_REPORT_FRAMES);
+            if (g_perf_stage_memo) vk_stage_memo_line(PRESENT_REPORT_FRAMES);
             if (g_perf_capture_batch) vk_xfb_batch_line();
             vk_release_mask_line(PRESENT_REPORT_FRAMES);
             vk_xfb_store_line(); /* XS-1, with the stores on */
@@ -1204,6 +1205,7 @@ static void vkr_reset(void) {
     vk_barrier_mark_dirty();
     vk_render_end();
     vk_render_forget_state();
+    if (g_perf_stage_memo) vk_stage_memo_reset();
     if (g_perf_capture_batch) vk_xfb_reset();
     vk_zt_forget();
     vk_surf_forget_all();

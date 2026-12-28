@@ -29,6 +29,7 @@
 #include "nx/gpu/vk/blit_async.h"
 #include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/vk/slice_begin.h"
+#include "nx/gpu/vk/stage_memo.h"
 #include "nx/gpu/vk/capture_batch.h"
 #include "nx/gpu/vk/xs_batch.h"
 #include "nx/gpu/vk/atlas_fresh.h"
@@ -988,6 +989,9 @@ int snx_main(int argc, char** argv) {
             LOG("perf-probes: on, a perf-p29 line with the hash callers, the replay's draws, the releases by kind and "
                 "the page index's lookups, a perf-mem line, a perf-waits line and a perf-vklock line\n");
         }
+        int memo_bad;
+        g_perf_stage_memo = vk_stage_memo_parse(getenv("SNX_ARCEUS_PERF_STAGE_MEMO"), &memo_bad);
+        if (memo_bad) WARN("SNX_ARCEUS_PERF_STAGE_MEMO expects 0, 1 or 2, keeping off\n");
         int batch_bad;
         g_perf_capture_batch = vk_xfb_batch_parse(getenv("SNX_ARCEUS_PERF_CAPTURE_BATCH"), &batch_bad);
         if (batch_bad) WARN("SNX_ARCEUS_PERF_CAPTURE_BATCH expects 0, 1 or 2, keeping off\n");

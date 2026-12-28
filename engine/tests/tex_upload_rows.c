@@ -45,6 +45,8 @@ int gmem_read(u64 gva, void* dst, u64 size) {
 /* nothing is GPU-owned here: vk_guest_read reads guest memory as gmem_read does, into staging */
 int g_own_any;
 /* perf_times.h's switches, which texture.c's pass-end sites read (SNX_ARCEUS_PERF_TIMES): off */
+int g_perf_stage_memo;
+u64 g_vk_stage_memo_gen;
 int g_perf_times, g_perf_pass_why;
 void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
     (void)buf, (void)at;
@@ -390,7 +392,11 @@ static void upload_and_check(Surf* t, u64 limit, u32 bands) {
     copy_bpp = t->f.bpp;
     copy_bw = t->f.bw;
     copy_bh = t->f.bh;
+    g_perf_stage_memo = 1;
+    const u64 gen = g_vk_stage_memo_gen;
     CHECK(tex_upload(t));
+    CHECK(g_vk_stage_memo_gen > gen);
+    g_perf_stage_memo = 0;
     guest_end = GVA + GUEST;
     u32 d3 = t->type == VK_IMAGE_VIEW_TYPE_3D ? t->depth3d : 1;
     u64 at = 0;

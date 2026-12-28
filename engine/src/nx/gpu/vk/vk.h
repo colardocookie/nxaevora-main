@@ -836,6 +836,12 @@ static inline float vk_gmem_f32(u64 gva) {
 }
 
 /* texture.c */
+extern u64 g_vk_stage_memo_gen;
+static inline void vk_stage_memo_bump(void) {
+    if (g_perf_stage_memo) g_vk_stage_memo_gen++;
+}
+void vk_stage_memo_reset(void);
+void vk_stage_memo_line(u32 presents);
 void vk_xfb_drop(u32 id);
 void vk_xfb_reset(void);
 void vk_xfb_batch_line(void);
@@ -977,6 +983,8 @@ void vk_defer_clear_flush(void);
 void vk_render_flush_subrect(VkCommandBuffer cb, Surf* s, u8 kind, VkClearValue value, VkRect2D rect);
 void vk_release_mask_line(u32 frames);
 void vk_release_submit(void); /* the GPFIFO submission ended or waits: a release gated on the recording submits */
+u64 vk_release_head(void);
+int vk_release_writing(void);
 void vk_release_unhold_submitted(u64 submitted); /* let GPU-gated releases up to submitted drain asynchronously */
 void vk_release_need(u64 gva, u64 len);
 void vk_release_before_write(u64 gva, u64 len);

@@ -39,6 +39,7 @@
 
 int g_perf_async_pipelines;
 #include "nx/gpu/vk/xfb_order.h"
+#include "nx/gpu/vk/stage_memo.h"
 #include "nx/gpu/vk/capture_batch.h"
 #include "nx/gpu/vk/xs_batch.h"
 
@@ -205,6 +206,7 @@ void vk_render_end(void) {
     if (!g_rp.open) return;
     const u64 t0 = g_perf_times ? plat_ns() : 0;
     g_rp.open = 0;
+    vk_stage_memo_bump();
     if (g_perf_capture_batch) vk_xfb_batch_reset(&g_xfb.batch);
     VkCommandBuffer cb = vk_cmd();
     vk_query_pass_end(cb); /* a query begun in the pass ends in it */
@@ -2544,20 +2546,165 @@ static VkDescriptorSet desc_set_cached(VkDescriptorSetLayout layout, DescWrites*
 }
 static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
-                                  DrawImages* images, u64 base_fs, u32* dyn_offs);
+                                  DrawImages* images, u64 base_fs, u32* dyn_offs, int* unsafe, VkStageMemo* memo);
+
+static int g_pg_draw;
+int g_perf_stage_memo;
+u64 g_vk_stage_memo_gen;
+static VkStageMemo g_stage_memo[5];
+static u64 g_stage_memo_hits, g_stage_memo_misses;
+
+void vk_stage_memo_reset(void) {
+    vk_stage_memo_bump();
+    vk_stage_memo_invalidate_all(g_stage_memo);
+}
+
+void vk_stage_memo_line(u32 presents) {
+    u64 total = g_stage_memo_hits + g_stage_memo_misses;
+    LOG("perf-stage-memo: hits=%.1f/frame misses=%.1f/frame hit_rate=%.1f%%\n",
+        (double)g_stage_memo_hits / presents, (double)g_stage_memo_misses / presents,
+        total ? 100.0 * g_stage_memo_hits / total : 0.0);
+    g_stage_memo_hits = g_stage_memo_misses = 0;
+}
+
+static VkStageMemoClock stage_clock(void) {
+    const int gain = g_perf_stage_memo >= 2 && (g_perf_pend_gain & 1);
+    return (VkStageMemoClock){.map_gen = vk_buf_map_gen(),
+                              .gfx_gain_gen = gain ? vk_buf_gain_gen() : 0,
+                              .pending_gain_gen = gain ? __atomic_load_n(&g_pend_any.gain_gen, __ATOMIC_RELAXED) : 0,
+                              .release_head = vk_release_head(),
+                              .submit = vk_submit_number(),
+                              .gw = gpu_mem_generation(),
+                              .cs_adds = vk_compute_adds(),
+                              .gfx_adds = vk_buf_adds(),
+                              .pending_adds = __atomic_load_n(&g_pend_any.adds, __ATOMIC_RELAXED),
+                              .epoch = __atomic_load_n(&g_vk_epoch, __ATOMIC_RELAXED),
+                              .ww_epoch = vk_ww_epoch(),
+                              .surf_epoch = g_vk_surf_epoch,
+                              .present = g_vk_present};
+}
+
+static VkStageMemoKey stage_key(GpuChannel* ch, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n) {
+    const u32* r = ch->r3d;
+    u32 tcb = r[0x982] & 31;
+    const int stencil = draw_stencil_writes(r, zt);
+    VkStageMemoKey k = {.clock = stage_clock(),
+                        .shader_ptr = (uintptr_t)s,
+                        .channel = (uintptr_t)ch,
+                        .surf_gen = g_vk_stage_memo_gen,
+                        .tic_base = ((u64)r[0x55D] << 32) | r[0x55E],
+                        .tsc_base = ((u64)r[0x557] << 32) | r[0x558],
+                        .tic_limit = r[0x55F],
+                        .tsc_limit = r[0x559],
+                        .linked_tsc = r[0x48D],
+                        .tcb = r[0x982],
+                        .cbuf_mask = s->si.cbuf_mask & 0x3ffffu,
+                        .tex_cb_mask = s->si.ntex && tcb < 18 ? 1u << tcb : 0,
+                        .zt_ptr = (uintptr_t)zt,
+                        .zt_writes_mask = (!!r[0x4BA]) | (stencil << 1),
+                        .nrt = n < 8 ? n : 8};
+    memcpy(&k.shift_bits, &g_scene_shift, 4);
+    k.aniso = g_vk_anisotropy;
+    for (u32 j = 0; rt && j < k.nrt; j++) k.rt_ptrs[j] = (uintptr_t)rt[j];
+    if (g_perf_stage_memo >= 2) {
+        k.dyn_cb_mask = k.cbuf_mask & vk_dyn_ubo_mask_stage(g_perf_dyn_ubo, shader_vk_set(stage), g_perf_own_arena);
+        k.gain_enabled = g_perf_pend_gain & 1;
+    }
+    for (u32 mask = vk_stage_static_mask(&k); mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
+        k.cbind[i] = ch->cbind[stage][i];
+        k.cbind_size[i] = ch->cbind_size[stage][i];
+    }
+    return k;
+}
+
+static int stage_disjoint(const GpuChannel* ch, int stage, const VkSh* s, const VkStageMemoKey* k) {
+    for (u32 mask = vk_stage_static_mask(k); mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
+        u32 sz = cb_range(ch, stage, s, i);
+        if (k->tex_cb_mask & (1u << i)) {
+            u32 size = k->cbind_size[i] ? k->cbind_size[i] : 65536;
+            if (size > sz) sz = size;
+        }
+        if (pend_hit(&g_pend_any, k->cbind[i], sz) || vk_buf_pending(k->cbind[i], sz)) return 0;
+    }
+    return 1;
+}
+
+static int stage_texture_disjoint(const VkStageMemoKey* k, u32 handle, const Surf* t) {
+    return !pend_hit(&g_pend_any, k->tic_base + (handle & 0xfffff) * 32ull, 32) &&
+           !pend_hit(&g_pend_any, k->tsc_base + (handle >> 20) * 32ull, 32) &&
+           !pend_hit(&g_pend_any, t->gva, t->size);
+}
+
+/* Only the low offset is dynamic. The buffer, upper offset and range belong to the cached descriptor. */
+static int stage_live_offsets(const GpuChannel* ch, int stage, const VkSh* s, const VkStageMemo* m, u32* live) {
+    for (u32 mask = m->key.dyn_cb_mask; mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
+        int di = vk_dyn_ubo_index_stage(g_perf_dyn_ubo, shader_vk_set(stage), g_perf_own_arena, i);
+        VkBuffer b;
+        u64 off, base;
+        u32 sz = cb_range(ch, stage, s, i);
+        if (di < 0 || !cb_get(ch, stage, i, sz, &b, &off)) return 0;
+        vk_dyn_ubo_split_offset(off, &base, &live[di]);
+        if ((uintptr_t)b != m->dyn_buf[di] || base != m->dyn_base[di] || sz != m->dyn_range[di]) return 0;
+    }
+    VkStageMemoClock after = stage_clock();
+    return m->valid && !vk_release_writing() && g_vk_stage_memo_gen == m->key.surf_gen &&
+           vk_stage_memo_stable_mode(&m->key.clock, &after, m->key.gain_enabled && m->disjoint);
+}
+
 /* scaled: a bit for each texture slot bound to a scaled render target; aspect: the same for the slots at the
    target's aspect ratio (scaled_coords in spirv_translate.c) */
 static VkDescriptorSet stage_set(GpuChannel* ch, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro, u32* fb,
                                  u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
-                                 DrawImages* images, u64 base_fs, u32* dyn_offs) {
+                                 DrawImages* images, u64 base_fs, u32* dyn_offs, const VkStageMemoClock* resolved) {
     SNX_ZONE(z, "stage set");
-    VkDescriptorSet set =
-        stage_set_(ch, stage, s, rt, zt, n, zt_ro, fb, scaled, aspect, res, draw, images, base_fs, dyn_offs);
+    VkStageMemo* m = NULL;
+    VkStageMemoKey key;
+    int unsafe = 0, was_ro = 0;
+    u32 nd = 0;
+    if (g_perf_stage_memo && (stage || !draw->xs_mask) && !g_gfx_img_any && n <= 8 &&
+        vk_stage_memo_eligible(g_perf_stage_memo, s->indexed, s->si.ngbuf, s->si.nimg, vk_temporal_enabled(),
+                               0, g_pg_draw, g_spatial.larger || g_spatial.scene || g_vk_watch,
+                               stage == ST_FS && vk_bls_lit_program(s), vk_release_writing()) &&
+        !(stage == ST_FS && (s->si.cbuf_mask & 8) &&
+          (temporal_readers_program(base_fs) == 2 || (vk_vfog_on() && vfog_lit_program(base_fs))))) {
+        key = stage_key(ch, stage, s, rt, zt, n);
+        /* Earlier fragment resolution has no disjoint proof. Require raw adds even in gain mode. */
+        if (!res || !s->si.ntex || (resolved && vk_stage_memo_stable(resolved, &key.clock)))
+            m = &g_stage_memo[stage];
+    }
+    if (m) {
+        nd = vk_dyn_ubo_count_stage(g_perf_dyn_ubo, shader_vk_set(stage), g_perf_own_arena);
+        u32 live_dyn[VK_DYN_UBO_MAX_PER_STAGE] = {0};
+        if (vk_stage_memo_hit(m, &key) && !vk_release_writing() &&
+            (!key.dyn_cb_mask || stage_live_offsets(ch, stage, s, m, live_dyn))) {
+            vk_stage_memo_restore(m, zt_ro, scaled, aspect, key.dyn_cb_mask ? NULL : dyn_offs, nd);
+            if (key.dyn_cb_mask && dyn_offs) memcpy(dyn_offs, live_dyn, nd * sizeof *dyn_offs);
+            g_vk_dset_reused++;
+            g_stage_memo_hits++;
+            SNX_ZONE_END(z);
+            return (VkDescriptorSet)(uintptr_t)m->set_handle;
+        }
+        m->valid = 0;
+        m->disjoint = key.gain_enabled && stage_disjoint(ch, stage, s, &key);
+        m->key = key; /* stage_set_ fills the invalid entry before publication */
+        was_ro = zt_ro && *zt_ro;
+        g_stage_memo_misses++;
+    }
+    VkDescriptorSet set = stage_set_(ch, stage, s, rt, zt, n, zt_ro, fb, scaled, aspect, res, draw, images, base_fs,
+                                    dyn_offs, m ? &unsafe : NULL, m);
+    if (m) {
+        VkStageMemoClock after = stage_clock();
+        vk_stage_memo_store(m, &key, &after, vk_release_writing(), g_vk_stage_memo_gen, (uintptr_t)set, unsafe,
+                            zt_ro && *zt_ro && !was_ro, fb ? *fb : 0, scaled ? *scaled : 0, aspect ? *aspect : 0,
+                            dyn_offs, nd);
+    }
     SNX_ZONE_END(z);
     return set;
 }
 /* SNX_ARCEUS_PASS_GUEST: the fragment set being written is a reduced pass's, and the textures it read as copies */
-static int g_pg_draw;
 static u32 g_pg_textures;
 /* what a reduced pass samples in place of t, a scaled color target or a crop of one in its format: that region of the
    target at guest size (vk_rt_guest). Anything else, or a copy that can't be made (counted), stays t */
@@ -2578,7 +2725,7 @@ static Surf* pass_guest_source(Surf* t) {
 }
 static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
-                                  DrawImages* images, u64 base_fs, u32* dyn_offs) {
+                                  DrawImages* images, u64 base_fs, u32* dyn_offs, int* unsafe, VkStageMemo* memo) {
     u32* r = ch->r3d;
     const int set_index = shader_vk_set(stage);
     VkDescriptorSetLayout layout = g_vk_dslayout[s->indexed][set_index];
@@ -2600,6 +2747,14 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
         /* the lit draw's fog bank with its alpha removed, so that the pass rebuilds the game fog itself */
         if (stage == 4 && i == 3 && vk_vfog_on() && vfog_lit_program(base_fs))
             vfog_bank_mute_block(ch->cbind[stage][i], ch->cbind_size[stage][i], sz, &b, &o);
+        if (memo && (memo->key.dyn_cb_mask & (1u << i))) {
+            int di = vk_dyn_ubo_index_stage(g_perf_dyn_ubo, set_index, g_perf_own_arena, i);
+            if (di < 0) return VK_NULL_HANDLE;
+            u32 low;
+            vk_dyn_ubo_split_offset(o, &memo->dyn_base[di], &low);
+            memo->dyn_buf[di] = (uintptr_t)b;
+            memo->dyn_range[di] = sz;
+        }
         dw_cbuf(&d, set, set_index, (u32)i, b, o, sz, dyn_offs);
     }
     for (int i = 0; i < s->si.ngbuf && i < 16; i++) {
@@ -2630,8 +2785,12 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
                   draw->map_off[stage ? 1 : 0], draw->map_size[stage ? 1 : 0]);
     VkBuffer cb;
     u64 co;
-    if (stage == 4 && frame_consts(&cb, &co))
-        dw_buffer(&d, set, SNX_VKB_RS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cb, co, 32);
+    if (stage == 4) {
+        if (frame_consts(&cb, &co))
+            dw_buffer(&d, set, SNX_VKB_RS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cb, co, 32);
+        else if (unsafe)
+            *unsafe = 1;
+    }
     u32 tcb = r[0x982];
     /* Ryujinx (TextureBindingsManager): a fragment texture takes the target's scale only at its aspect ratio */
     const Surf* target = any_target(rt, n, zt);
@@ -2639,6 +2798,7 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
     int table_first[SH_INDEXED_TABLES] = {0}, table_count = 0;
     for (int i = 0; i < nt; i++) {
         ShTex* st = &s->si.tex[i];
+        if (unsafe && (st->bindless || (st->flags & SNX_TEX_INDEXED))) *unsafe = 1;
         if (st->flags & SNX_TEX_INDEXED) {
             int table = 0;
             while (table < table_count && !shader_same_indexed_table(st, &s->si.tex[table_first[table]])) table++;
@@ -2675,6 +2835,18 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
         Surf* t = x->t;
         if (st->flags & 2) return VK_NULL_HANDLE;
         if (st->flags & 1) t = vk_tex_from_tic_raw(x->tic);
+        if (unsafe && !*unsafe) {
+            /* A plain texture can also take pixels from a target (tex_take_drawn), including the draw about to
+               write its first pixels. rt_crop marks its copies as render targets too. */
+            *unsafe = !t || (st->flags & 1) || vk_stage_memo_unsafe(t->is_rt, t->guest_copy, t->w, t->h, t->sw, t->sh) ||
+                      vk_rt_drawn_in(t->gva, t->gva + t->size, NULL, 0);
+            if (!*unsafe && memo->disjoint && !stage_texture_disjoint(&memo->key, handle, t)) memo->disjoint = 0;
+            for (u32 j = 0; !*unsafe && j <= n; j++) {
+                Surf* a = j == n ? zt : rt ? rt[j] : NULL;
+                if (a && (a->gva >= t->gva ? a->gva - t->gva < t->size : t->gva - a->gva < a->size))
+                    *unsafe = 1;
+            }
+        }
         /* a raw load's header without 4-byte texels, or no header at all, reads zeros through the null view, as a
            missing texture does: the draw still runs (it was dropped, from one game's movie and gameplay passes) */
         if ((st->flags & 1) && !t)
@@ -2750,6 +2922,7 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
                 }
             }
         }
+        if (unsafe && !view) *unsafe = 1;
         const Surf* sampled = view ? t : NULL; /* the texture whose own view is bound, for the sampler */
         if (scaled && sampled && (sampled->sw != sampled->w || sampled->sh != sampled->h))
             *scaled |= 1ull << i;
@@ -4370,7 +4543,13 @@ retry:
     g_spatial.keyed = 0;
     PERF_SUB(PDS_NONE);
     PERF_DRAW_BEGIN(PD_FRAG);
+    VkStageMemoClock resolved;
+    const VkStageMemoClock* fs_clock = NULL;
     if (sh.fs0) {
+        if (g_perf_stage_memo && sh.fs0->si.ntex && !vk_release_writing()) {
+            resolved = stage_clock();
+            fs_clock = &resolved;
+        }
         fs_key(ch, sh.fs0, fres, last->si.out_mask, sh.rt_int, sh.rt_sint, &fk);
         if (dual_src) {
             fk.dual_src = 1;
@@ -4720,7 +4899,7 @@ retry:
     u32 all_dyn[2 * VK_DYN_UBO_MAX_PER_STAGE] = {0};
     u32 b_dyn[3][VK_DYN_UBO_MAX_PER_STAGE] = {0};
     VkDescriptorSet vset =
-        stage_set(ch, 0, vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, NULL, &storage, &images, 0, all_dyn);
+        stage_set(ch, 0, vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, NULL, &storage, &images, 0, all_dyn, NULL);
     /* SNX_ARCEUS_PASS_GUEST: a reduced pass reads the scaled color targets it samples through guest-size copies */
     if (fs && g_pass_guest && pass_guest_on(g_vk_scale) > 0) {
         u32 tw[8] = {0}, th[8] = {0};
@@ -4733,7 +4912,7 @@ retry:
     PERF_SUB(PDS_BUFS_SETFS);
     VkDescriptorSet fset =
         fs ? stage_set(ch, 4, fs, rt, zt, n, &zt_ro, &fb, &scaled, &aspect, fres, &storage, &images,
-                       sh.fs0 ? sh.fs0->hash : 0, all_dyn + nd_vs)
+                       sh.fs0 ? sh.fs0->hash : 0, all_dyn + nd_vs, fs_clock)
            : VK_NULL_HANDLE;
     if (g_pg_draw && g_pg_textures) pass_guest_served(fs->hash, g_pg_textures);
     g_pg_draw = 0;
@@ -4751,7 +4930,7 @@ retry:
             break;
         }
         bset[b] = stage_set(ch, b + 1, between[b], rt, zt, n, &zt_ro, NULL, NULL, NULL, NULL, &storage, NULL,
-                            0, b_dyn[b]);
+                            0, b_dyn[b], NULL);
         if (!bset[b]) bset_ok = 0;
     }
     g_scene_shift = 0.0f; /* the draw's textures are bound */

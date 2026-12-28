@@ -179,7 +179,10 @@ static unsigned hook_calls, written_calls, last_payload_hooks;
 void gmem_before_write(u64 address, u64 size) {
     assert(lock_depth && vk_result_landing());
     if (g_rperforming) assert(__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE));
-    if (g_rperforming && g_rtail == g_rhead) last_payload_hooks++;
+    if (g_rperforming && g_rtail == g_rhead) {
+        assert(vk_release_writing());
+        last_payload_hooks++;
+    }
     hook_calls++;
     vk_release_need(address, size); /* the real memory layer reenters here */
 }
@@ -999,11 +1002,14 @@ int main(int argc, char** argv) {
     vk_release_incr(3);
     next_compute = 0; /* older compute work has landed through another read */
     u8 value = 11;
+    const u64 before_write = vk_release_head();
     vk_release_write(0x10000, &value, 1);
+    assert(vk_release_head() == before_write + 1 && !vk_release_writing());
     assert(g_rpages.mode_set && g_rpages.bitmap == g_perf_pend_bitmap);
     assert(g_rq[1].cgate == 9 && vk_release_value(3) == 1);
     landing_probe = 1;
     vk_release_need(0x20000, 1); /* another GVA names the same backing */
+    assert(vk_release_head() == before_write + 1 && !vk_release_writing());
     assert(last_payload_hooks == 1 && !g_rperforming);
     assert(landing_calls == 1 && completed[3] == 1 && memory[4096] == 11);
     assert(events_signaled == 1 && !events_due); /* the increment's events, at the outermost unlock */

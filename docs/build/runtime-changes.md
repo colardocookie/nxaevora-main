@@ -9,6 +9,7 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| stage-memo | SNX_ARCEUS_PERF_STAGE_MEMO=1 reuses unchanged Vulkan graphics descriptor sets within a submission. Mode 2 also refreshes dynamic uniform offsets and checks disjoint pending ranges. Disabled by default. |
 | capture-batch | SNX_ARCEUS_PERF_CAPTURE_BATCH=1 or 2 keeps disjoint native transform feedback draws in one Vulkan pass. Resumes, overlapping outputs and counter reuse are ordered. Both modes default off and leave vertex shader stores under XS_BATCH control. |
 | fix-312-dual-src-blend | Vulkan fragment shaders send the second blend source to location 0, index 1. Shader and pipeline keys distinguish this from a second render target. Unsupported blends use primary source factors. Tests check SPIR-V outputs, device limits and cache keys. |
 | fix-313-xfb-async | Vulkan capture draws wait for their graphics pipeline under both async settings. The recorder skips transform feedback around dropped draws and ends only a capture it started. Tests cover pending and failed binds, recovery and cached pipelines. |

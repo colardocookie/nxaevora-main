@@ -212,6 +212,7 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
            the last write visible didn't name (a copy after a blit read it): a barrier from the earlier readers
            extends that visibility to it */
         if (stage & ~s->stage) {
+            vk_stage_memo_bump();
             perf_pass_why(PE_IMAGE);
             vk_render_end();
             vk_barrier_layers(cb, s->img, vk_aspect(&s->f), s->base_layer, surf_layer_count(s),
@@ -223,6 +224,7 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
         return;
     }
     perf_pass_why(PE_IMAGE);
+    vk_stage_memo_bump();
     vk_render_end(); /* no barriers on images inside a rendering pass */
     vk_barrier_layers(cb, s->img, vk_aspect(&s->f), s->base_layer, surf_layer_count(s),
                       s->stage ? s->stage : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, s->access, s->layout, stage, access,
@@ -1594,6 +1596,7 @@ u64 vk_rt_drawn_adds(void) { return g_drawn_pages.adds; }
 /* A surface's image and views go when the frame being recorded is done (descriptors in it may name them). Returns
    the device bytes that go now: a member's image goes with its group, and only the last member frees it */
 static u64 surf_free(Surf* s) {
+    vk_stage_memo_bump();
     if (s == g_vk_watch) vk_temporal_watch(s, VK_WATCH_FREED);
     g_vk_surf_epoch++;
     if (s->lru) {
@@ -2175,6 +2178,7 @@ fallback:
 
 /* a save state's load: every texture and render target goes, as guest memory under them is the state's now */
 void vk_surf_forget_all(void) {
+    vk_stage_memo_bump();
     u32 k;
     for (k = 0; k < SURFH; k++)
         while (g_surfh[k]) surf_evict(g_surfh[k]);
