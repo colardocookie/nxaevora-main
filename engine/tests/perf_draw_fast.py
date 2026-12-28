@@ -55,6 +55,16 @@ static int g_ww = 1, g_wscan_failed, g_wchg_n, g_wres_n, pending, cs_pending;
 static int lookups, incomplete, probes, reads, writes, dirty, missing;
 static Surf color, depth;
 static u8 data[32];
+enum { VK_BUF_FAST_TOP_MEMO = 2 };
+typedef struct { u64 adds; } VkBufPending;
+static int g_perf_buf_fast, writing, rel_hit, drains;
+static u64 head;
+static u64 vk_release_head(void) { return head; }
+static int vk_release_writing(void) { return writing; }
+static int vk_release_pages_hit(u64 a, u64 n) { return rel_hit; }
+static void vk_release_need(u64 a, u64 n) { ++drains; }
+static int vk_buf_pending_valid(VkBufPending* p) { return p->adds == adds; }
+static void vk_buf_pending_stamp(VkBufPending* p, u64 a, u64 n) { p->adds = adds; }
 static u32 vk_buf_map_gen(void) { return map_gen; }
 static u64 gpu_mem_generation(void) { return gen; }
 static int read_targets(GpuChannel* ch, Surf** rt, Surf** zt, u32* n) {
@@ -270,6 +280,31 @@ static void indices(void) {
     assert(draw_last_vertex(&ch, 0, 2, 3, 0) == 4);
     ch.inline_indices[0] = 12; assert(draw_last_vertex(&ch, 3, 0, 1, 3) == 15);
 #undef RECHECK
+    g_perf_buf_fast = 2;
+    memset(g_top_memo, 0, sizeof g_top_memo);
+    memset(&ch, 0, sizeof ch);
+    ch.r3d[0x5F3] = 4096;
+    ch.r3d[0x5F5] = 4127;
+    missing = pending = cs_pending = dirty = g_wscan_failed = g_wchg_n = g_wres_n = 0;
+    g_ww = 1;
+    data[0] = 4; data[1] = 7;
+    assert(TOP() == 7);
+    int calls = reads;
+    epoch++; head++;
+    assert(TOP() == 7 && calls == reads);
+    head++; rel_hit = 1;
+    assert(TOP() == 7 && reads == ++calls);
+    rel_hit = 0; writing = 1;
+    assert(TOP() == 7 && reads == ++calls);
+    writing = 0; map_gen++; data[1] = 12;
+    assert(TOP() == 12 && reads == ++calls);
+    data[1] = 9; gen++;
+    assert(TOP() == 9 && reads == ++calls);
+    data[1] = 8; g_wclock++;
+    assert(TOP() == 8 && reads == ++calls);
+    pending = 1; adds++;
+    assert(TOP() == ~0ull);
+    pending = g_perf_buf_fast = 0;
 #undef TOP
 }
 int main(int argc, char** argv) {

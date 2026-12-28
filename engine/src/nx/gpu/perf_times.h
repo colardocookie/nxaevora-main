@@ -881,6 +881,8 @@ extern int g_perf_compute_submit;
    the newest pending result sharing a byte with its range when it covers it, 2 a vertex stream with pending results
    on its pages is looked up at its exact length, 3 a read skips the reuse barrier when no writable result was handed
    out since the last one in its submission, 4 (the default) a writable composition skips gfx_overlay (PERF-21) */
+extern int g_perf_tex_memo_fast;
+extern int g_perf_buf_fast;
 extern int g_perf_inplace;
 /* SNX_ARCEUS_PERF_QUERY, on by default: a samples-passed report neither ends the pass nor copies the counts, which
    the submission it waits for copies at its end (PERF-19, vk/query.c vk_query_room). =0 turns it off */

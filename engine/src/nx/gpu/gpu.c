@@ -1382,6 +1382,7 @@ void gpu_channel_close(u32 channel) {
     pm_unlock(&g_qlk);
     dma_snap_reset(channel);
     if (ch) {
+        if (ch->xfb_started && g_renderer && g_renderer->xfb_drop) g_renderer->xfb_drop(channel);
         if (ch->render_pred) g_renderer->render_predicate_drop(ch->render_pred);
         free(ch->inline_indices);
         free(ch->i2m.inner_buffer);

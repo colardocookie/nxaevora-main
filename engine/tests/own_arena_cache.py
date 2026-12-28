@@ -76,6 +76,8 @@ static int create(const VkBufferCreateInfo* info, VkBuffer* buf, VmaAllocation* 
 #define vk_defer_bytes(n) (bytes += (n))
 #define vk_buf_writable_abort() ((void)0)
 #define vk_buf_mapping_changed() ((void)0)
+static int g_perf_stage_memo;
+static u64 g_buf_retire_gen;
 #define vb_free(i) (g_vb[i].len = 0)
 #define own_uses(i) NULL
 #define vk_perf_own_drop(n) ((void)(n))
@@ -199,7 +201,8 @@ parts = [
     between(text, "static struct {\n    VkBuffer buf;\n    VmaAllocation mem;\n    OwnArena*", "} g_own_arena;"),
     function(text, "static int own_mapped("),
     function(text, "static void arena_collect("), function(text, "static int arena_take("),
-    function(text, "void vk_buf_arena_destroy("), function(text, "static void drop_own("),
+    function(text, "void vk_buf_arena_destroy("), function(text, "static void own_pagehash_free("),
+    function(text, "static void drop_own("),
     between(text, "#define PATCH_RUNS", "} Patch;"),
     function(text, "static int patch_apply(Vb* e, Patch* pt0) {"),
     function(text, "static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged, int no_pass_split) {"),

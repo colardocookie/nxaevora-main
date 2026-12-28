@@ -53,7 +53,7 @@ code += r"""
 static int mute(void) {
     int stage = 4, i = 3;
 """
-code += section(render, "        if (stage == 4 && i == 3 && vk_vfog_on()", "        dw_cbuf(")
+code += section(render, "        if (stage == 4 && i == 3 && vk_vfog_on()", "        if (memo && (memo->key.dyn_cb_mask")
 code += "    return 0;\n}\n"
 # Stop at the entry to the enabled pass. Keep the off path's real frame-state cleanup.
 code += "static int enabled;\nstatic void before(void) {\n    enabled = 0;\n"
