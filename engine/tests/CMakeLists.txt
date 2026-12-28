@@ -2201,6 +2201,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME plat_cpus COMMAND snx-test-plat-cpus)
 endif()
 
+add_executable(snx-test-win-topo win_topo.c)
+snx_test_target(snx-test-win-topo 11)
+add_test(NAME win_topo COMMAND snx-test-win-topo)
+
 # the process's memory as common.c reads it, which memory_fit takes (process_memory.c)
 add_executable(snx-test-process-memory process_memory.c)
 snx_test_target(snx-test-process-memory 11)

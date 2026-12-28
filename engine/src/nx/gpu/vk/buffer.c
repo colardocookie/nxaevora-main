@@ -2970,13 +2970,14 @@ static u32 g_wleaf_max[AS_MAX >> WW_LEAF_SHIFT];
    leaves, so the textures and buffers checked in one epoch share a few scans: one game made 5,600 of them a frame.
    g_wleaf_seen holds the epoch + 1 whose scans of the leaf its table has taken in (checks only, under vk_lock) */
 static u32 g_wleaf_seen[AS_MAX >> WW_LEAF_SHIFT];
-static u32 g_ww_epoch; /* atomic */
+SNX_CACHELINE_ALIGN static u32 g_ww_epoch; /* atomic */
+SNX_CACHELINE_ALIGN static u32 g_ww_used_from; /* atomic: oldest write-watch epoch still in use */
 /* A job on the GPU thread checks against the newest epoch when it started (vk_ww_stream), not one a later submission
    starts while it runs: what the CPU wrote for that submission is the later job's to see. That leaves the scanner
    thread (ww_scanner) the time until the job starts to scan what it will check */
 static _Thread_local u32 t_ww_stream;
 static _Thread_local int t_ww_streaming;
-static u32 g_wclock = 1;
+SNX_CACHELINE_ALIGN static u32 g_wclock = 1;
 static int g_ww = -1; /* -1 not tried yet, 0 not available, 1 on */
 static void ww_mark(u8* p, u64 n) {
     u64 o = (u64)(p - g_mem);
@@ -3064,17 +3065,17 @@ static u32 g_wleaf_used[AS_MAX >> WW_LEAF_SHIFT]; /* atomic: only a hint for the
 static u8 g_wleaf_busy[AS_MAX >> WW_LEAF_SHIFT];  /* atomic: 1 while a scan has claimed the leaf */
 static u32 g_ww_used[WW_USED_EPOCHS];             /* the last epochs + 1 checks needed leaves in, under vk_lock */
 static u32 g_ww_used_i;
-static u32 g_ww_used_from; /* atomic: the oldest of them */
 /* a scan's written pages before they go to g_wres: the scanner's, and the checks' (under vk_lock) */
 typedef struct {
     WwRange r[WW_RES_N];
     int n;
 } WwStage;
-static WwStage g_wstage_scanner, g_wstage_check;
+SNX_CACHELINE_ALIGN static WwStage g_wstage_scanner;
+SNX_CACHELINE_ALIGN static WwStage g_wstage_check;
 static _Thread_local WwStage* t_wstage; /* the running scan's, for ww_note */
 static WwRange g_wres[WW_RES_N]; /* what scans found written, for the next check to mark */
-static int g_wres_n;             /* atomic: read without the lock to skip it */
-static PMutex g_wres_lk = PMUTEX_INIT; /* after a leaf's claim */
+SNX_CACHELINE_ALIGN static int g_wres_n;             /* atomic: read without the lock to skip it */
+SNX_CACHELINE_ALIGN static PMutex g_wres_lk = PMUTEX_INIT; /* after a leaf's claim */
 static int g_wscan_failed; /* atomic */
 static int g_wscan_on;     /* atomic: the scanner runs */
 static PMutex g_wscan_wlk = PMUTEX_INIT;
@@ -3226,6 +3227,7 @@ static int ww_wanted(u64 l, u32 seen, u32 from) {
 /* Scans the leaves the checks of the last epochs needed each time an epoch starts, up through memory, and starts over
    for a newer epoch. A check that comes before the scanner got to its leaf scans it itself */
 static void ww_scanner(void* arg) {
+    plat_thread_role(PLAT_ROLE_WW_SCANNER);
     u32 last = 0;
     (void)arg;
     SNX_THREAD_NAME("Vulkan write scans");

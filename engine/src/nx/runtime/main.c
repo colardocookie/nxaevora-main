@@ -659,6 +659,7 @@ static void frontend_loop(void) {
     snx_tracy_shutdown();
     if (g_renderer && g_renderer->shutdown) g_renderer->shutdown();
     snx_progress_done(SNX_PROGRESS_STAGE_RUN);
+    plat_affinity_shutdown();
     plat_exit_now(SNX_EXIT_OK);
 }
 
@@ -1254,6 +1255,10 @@ int snx_main(int argc, char** argv) {
         SnxU64 available = 0, footprint = snx_footprint();
         mem_fit(snx_memory_available(&available) && footprint, available, footprint);
     }
+    int aff_bad;
+    int win_aff = win_affinity_parse(getenv("SNX_ARCEUS_WIN_AFFINITY"), &aff_bad);
+    if (aff_bad) WARN("SNX_ARCEUS_WIN_AFFINITY expects 0, 1 or 2, keeping off\n");
+    plat_affinity_init(win_aff);
     kernel_init();
     dispatch_init();
     if (g_arm_mod) arm_dispatch_init();
@@ -1311,5 +1316,6 @@ int snx_main(int argc, char** argv) {
     frontend_loop();
     status = SNX_EXIT_OK;
 done:
+    plat_affinity_shutdown();
     return status;
 }

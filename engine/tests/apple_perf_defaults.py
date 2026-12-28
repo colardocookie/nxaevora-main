@@ -13,8 +13,10 @@ start = main.index("static const char* apple_perf_env(")
 helper = main[start:main.index("\n}", start) + 2]
 settings = main[main.index("        int ftz_unfused_bad;"):main.index("        const char* draw_fast =")]
 settings += main[main.index("        int uma_own_bad;"):main.index("        const char* compute_submit =")]
+settings += main[main.index("    int aff_bad;"):main.index("    kernel_init();")]
 # (Apple default, highest valid mode). Non-Apple mode defaults are zero except for barriers.
 modes = {
+    "WIN_AFFINITY": (0, 2),
     "PERF_FTZ_UNFUSED_FMA": (1, 1),
     "ASYNC_PIPELINES": (1, 1),
     "PERF_TEX_BIND_FAST": (7, 7),
@@ -53,6 +55,7 @@ atlas = (src / "nx/gpu/vk/atlas_fresh.h").read_text()
 start = atlas.index("static inline int vk_atlas_fresh_parse(")
 atlas_parse = atlas[start:atlas.index("\n}", start) + 2]
 headers = """
+#include "nx/runtime/platform/win_topo.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include "nx/gpu/vk/ftz_probe_check.h"
@@ -86,6 +89,8 @@ headers = """
 #undef __APPLE__
 """ + atlas_parse + "\n"
 program = """
+static int g_perf_win_affinity = -1;
+static void plat_affinity_init(int mode) { g_perf_win_affinity = mode; }
 static int g_perf_write_subpage = -1;
 static void gpu_set_write_subpage(int mode) { g_perf_write_subpage = mode; }
 int main(void) {

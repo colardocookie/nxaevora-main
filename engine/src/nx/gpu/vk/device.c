@@ -27,10 +27,10 @@ VkShaderStageFlags g_vk_subgroup_stages;
 
 VkState g_vk;
 /* reentrant on the thread that holds it: landing compute results writes guest memory, which can come back here */
-static PMutex g_vklock;
+SNX_CACHELINE_ALIGN static PMutex g_vklock;
 static _Thread_local int t_vkdepth;
 static u32 g_vk_owner; /* the thread holding it (plat_tid), 0 when none: a trap's fault on it can't be answered */
-static u32 g_vk_waiters; /* threads in the contended path, before the blocking pm_lock */
+SNX_CACHELINE_ALIGN static u32 g_vk_waiters; /* threads in the contended path, before the blocking pm_lock */
 static u32 g_vk_takes;   /* contended takes of g_vklock: the handoff's clock */
 static PMutex g_vkhand;  /* the handoff's, for g_vk_takes and its condition */
 static PCond g_vkhand_c;
