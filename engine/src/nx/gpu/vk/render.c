@@ -39,6 +39,7 @@
 
 int g_perf_async_pipelines;
 #include "nx/gpu/vk/xfb_order.h"
+#include "nx/gpu/vk/capture_batch.h"
 #include "nx/gpu/vk/xs_batch.h"
 
 int g_perf_xs_batch;
@@ -161,6 +162,41 @@ static void perf_xfb(int cls, u64 size, u64 captured) {
     perf_copy_xfb(&g_perf_cp, cls, size, captured);
 }
 
+int g_perf_capture_batch;
+_Static_assert(GPU_CHANNELS * 4 <= VK_XFB_COUNTER_SLOTS, "one counter slot per possible pin");
+static struct {
+    VkBuffer buf;
+    VmaAllocation mem;
+    VkXfbBatch batch;
+    VkXfbCounterRing ring;
+    VkXfbChannel channel[GPU_CHANNELS]; /* renderer-only, outside the saved GpuChannel */
+    unsigned long long kept, ended, wraps, overlaps;
+} g_xfb;
+
+static void xfb_release(u32 id, u32 mask) {
+    VkXfbChannel* c = &g_xfb.channel[id];
+    for (unsigned i = 0; i < 4; i++)
+        if (mask >> i & 1) vk_xfb_ring_release_buf(&g_xfb.ring, &c->valid, c->slot, i);
+}
+
+void vk_xfb_drop(u32 id) {
+    if (!g_perf_capture_batch || id >= GPU_CHANNELS) return;
+    vk_lock();
+    xfb_release(id, 15);
+    vk_unlock();
+}
+
+void vk_xfb_reset(void) {
+    for (unsigned i = 0; i < GPU_CHANNELS; i++) xfb_release(i, 15);
+    vk_xfb_batch_reset(&g_xfb.batch); /* submitted writes still count toward the next wrap */
+}
+
+void vk_xfb_batch_line(void) {
+    LOG("perf-capture-batch: kept_open=%llu ended=%llu wraps=%llu overlaps=%llu\n",
+        g_xfb.kept, g_xfb.ended, g_xfb.wraps, g_xfb.overlaps);
+    g_xfb.kept = g_xfb.ended = g_xfb.wraps = g_xfb.overlaps = 0;
+}
+
 static void draw_pass_end(void);
 void vk_render_end(void) {
     draw_pass_end();
@@ -169,6 +205,7 @@ void vk_render_end(void) {
     if (!g_rp.open) return;
     const u64 t0 = g_perf_times ? plat_ns() : 0;
     g_rp.open = 0;
+    if (g_perf_capture_batch) vk_xfb_batch_reset(&g_xfb.batch);
     VkCommandBuffer cb = vk_cmd();
     vk_query_pass_end(cb); /* a query begun in the pass ends in it */
     rec_CmdEndRendering(cb);
@@ -507,14 +544,10 @@ static int render_begin_empty(void) {
 
 /* Transform feedback's byte counters, a word for each of the 4 buffers: where a capture's end left each buffer, which
    the next draw's capture resumes from (3D 0x1D1; made at the first capture) */
-static struct {
-    VkBuffer buf;
-    VmaAllocation mem;
-} g_xfb;
 static int xfb_counters(void) {
     if (g_xfb.buf) return 1;
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                              .size = 16,
+                              .size = g_perf_capture_batch ? VK_XFB_COUNTER_SLOTS * 16u : 16u,
                               .usage = VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT,
                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
@@ -4205,7 +4238,7 @@ static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u3
     int bset_ok, b;
     VkSh *vs, *tcs, *tes, *gs, *between[3];
     VkDescriptorSet bset[3];
-    if (!count || !instances) return;
+    if (!count || !instances || (g_perf_capture_batch && ch->id >= GPU_CHANNELS)) return;
     const u64 perf_submits = perf_sub ? vk_submit_number() : 0;
     PERF_SUB(PDS_HEAD_CHECK);
     vk_frame_check();
@@ -5012,14 +5045,38 @@ retry:
     /* a buffer that captured since its write pointer was loaded resumes from its counter, which the last capture's end
        wrote: the end is ordered before the begin outside a pass */
     u32 resume = xbound & ch->xfb_started & ~ch->xfb_reload;
-    if (resume) {
+    if (g_perf_capture_batch && xbound)
+        xfb_release(ch->id, xs_on ? xbound : xbound & ch->xfb_reload);
+    VkXfbChannel* xc = NULL;
+    VkXfbRange out[4];
+    u32 slot = 0;
+    int wrap = 0, overlap = 0;
+    if (g_perf_capture_batch && xbound && !xs_on) {
+        xc = &g_xfb.channel[ch->id];
+        resume &= xc->valid;
+        for (unsigned i = 0; i < 4; i++)
+            if (xbound >> i & 1) out[i] = (VkXfbRange){(u64)(uintptr_t)xbuf[i], xoff[i], xsize[i]};
+        overlap = g_rp.open && vk_xfb_batch_conflict(&g_xfb.batch, out, xbound);
+        /* Only finish pins a slot. A failed render_begin can leave a hole in the ring. */
+        slot = vk_xfb_draw_slot(&g_xfb.ring, xc, xbound, &wrap);
+        g_xfb.wraps += wrap;
+        g_xfb.overlaps += overlap;
+    }
+    if (resume || wrap || overlap) {
         perf_pass_why(PE_XFB);
         vk_render_end();
         VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                                .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
-                               .srcAccessMask = VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT,
-                               .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
-                               .dstAccessMask = VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT};
+                               .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT};
+        if (resume || wrap) {
+            mb.srcAccessMask = VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+            mb.dstAccessMask = VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT;
+            if (wrap) mb.dstAccessMask |= VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+        }
+        if (overlap) {
+            mb.srcAccessMask |= VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
+            mb.dstAccessMask |= VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
+        }
         VkDependencyInfo di = {
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
         rec_CmdPipelineBarrier2(vk_cmd(), &di);
@@ -5267,8 +5324,8 @@ retry:
         rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof pc, pc);
 
     vk_query_draw(cb, ch->id, r[0x574]); /* counted by the channel's samples-passed counter when it runs */
-    VkBuffer counters[4] = {g_xfb.buf, g_xfb.buf, g_xfb.buf, g_xfb.buf};
-    VkDeviceSize counter_offs[4] = {0, 4, 8, 12};
+    VkBuffer counters[4];
+    VkDeviceSize from_offs[4], end_offs[4];
     /* the buffers from 0 to the last one bound, as begin and end take the counters of: one between that isn't bound
        gets another's memory for 4 bytes, which nothing captures into (its layout has no words) */
     u32 xcount = xbound & 8 ? 4 : xbound & 4 ? 3 : xbound & 2 ? 2 : xbound & 1 ? 1 : 0;
@@ -5281,10 +5338,14 @@ retry:
                 xoff[i] = xoff[first];
                 xsize[i] = 4;
             }
-            from[i] = resume >> i & 1 ? g_xfb.buf : VK_NULL_HANDLE; /* none: from the bound offset */
+            const VkXfbCounter c = vk_xfb_counter(xc, xbound, resume, slot, i);
+            from[i] = c.read ? g_xfb.buf : VK_NULL_HANDLE;
+            from_offs[i] = c.from;
+            counters[i] = c.write ? g_xfb.buf : VK_NULL_HANDLE;
+            end_offs[i] = c.end;
         }
         rec_CmdBindTransformFeedbackBuffersEXT(cb, 0, xcount, xbuf, xoff, xsize);
-        rec_CmdBeginTransformFeedbackEXT(cb, 0, xcount, from, counter_offs);
+        rec_CmdBeginTransformFeedbackEXT(cb, 0, xcount, from, from_offs);
     }
     /* SNX_BLS_DIFF: a transform feedback capture would run twice: skip this draw */
     if (bls_diff && xcount) {
@@ -5361,19 +5422,26 @@ retry:
     PERF_DRAW_END();
     PERF_SUB(PDS_GAP_XEND);
     if (xcount) {
-        if (!xs_on) rec_CmdEndTransformFeedbackEXT(cb, 0, xcount, counters, counter_offs);
+        if (!xs_on) rec_CmdEndTransformFeedbackEXT(cb, 0, xcount, counters, end_offs);
+        if (xc) vk_xfb_batch_finish(&g_xfb.batch, &g_xfb.ring, xc, out, xbound, slot);
         /* kept for the stores too (XS-B2): a later draw that resumes from these buffers' counters falls back */
         ch->xfb_started = (u8)((ch->xfb_started | xbound) & 15);
         ch->xfb_reload = (u8)(ch->xfb_reload & ~xbound);
         /* Vertex stores have no feedback counters. Buffer readers and overlapping writes end
            the pass at their barriers. The temporal copy needs to run outside the pass here. */
         const int temporal_skin_copy = (xbound & 1) && vk_temporal_objects();
-        if (!vk_xs_batch_keep_open(g_perf_xs_batch, xs_on, temporal_skin_copy)) {
+        const int keep_open = xs_on ? vk_xs_batch_keep_open(g_perf_xs_batch, xs_on, temporal_skin_copy)
+                                    : vk_xfb_batch_can_keep_open(g_perf_capture_batch, temporal_skin_copy, 0);
+        if (!keep_open) {
             perf_pass_why(PE_XFB);
             vk_render_end();
         }
         if (temporal_skin_copy)
             vk_temporal_skin_keep(cb, xaddress0, (u32)xsize[0], xbuf[0], xoff[0]);
+        if (xc) {
+            if (g_rp.open) g_xfb.kept++;
+            else g_xfb.ended++;
+        }
     }
     PERF_SUB(PDS_GAP_OBJECT);
     /* Read-only, with SNX_ARCEUS_SCENE_SCALE in use: the used fraction and the viewport of a G-buffer draw */

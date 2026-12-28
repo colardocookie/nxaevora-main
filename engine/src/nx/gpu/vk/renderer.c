@@ -864,6 +864,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
             if (g_perf_barrier_coalesce) barrier_line();
             if (g_perf_times) vk_depth_fb_line(PRESENT_REPORT_FRAMES);
             if (g_perf_times && g_perf_defer_clear) vk_defer_clear_line(PRESENT_REPORT_FRAMES);
+            if (g_perf_capture_batch) vk_xfb_batch_line();
             vk_release_mask_line(PRESENT_REPORT_FRAMES);
             vk_xfb_store_line(); /* XS-1, with the stores on */
             char cs_why[256];
@@ -1203,6 +1204,7 @@ static void vkr_reset(void) {
     vk_barrier_mark_dirty();
     vk_render_end();
     vk_render_forget_state();
+    if (g_perf_capture_batch) vk_xfb_reset();
     vk_zt_forget();
     vk_surf_forget_all();
     vk_buf_forget_all();
@@ -1253,6 +1255,7 @@ const Renderer vk_renderer = {
     .release_retire = vk_release_retire,
     .report_stall = vk_report_stall,
     .idle = vkr_idle,
+    .xfb_drop = vk_xfb_drop,
     .reset = vkr_reset,
     .flush_targets = vkr_flush_targets,
     .save_targets = vkr_save_targets,

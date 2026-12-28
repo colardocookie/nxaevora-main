@@ -836,6 +836,9 @@ static inline float vk_gmem_f32(u64 gva) {
 }
 
 /* texture.c */
+void vk_xfb_drop(u32 id);
+void vk_xfb_reset(void);
+void vk_xfb_batch_line(void);
 void vk_render_forget_state(void); /* the next draw sets all its state again (another pipeline or state was set) */
 Surf* vk_tex_from_tic(const u32* tic); /* tic: the header's words as host numbers */
 /* Writable resolution bypasses read-only render-target crop snapshots. */
