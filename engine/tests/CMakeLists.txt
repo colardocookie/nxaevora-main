@@ -1085,6 +1085,8 @@ if(NOT WIN32)
 endif()
 add_test(NAME bind_dedupe COMMAND snx-test-bind-dedupe)
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME perf_small COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/perf_small.py"
+             "${CMAKE_C_COMPILER}")
     add_test(NAME nvn_replay_fast COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/nvn_replay_fast.py"
              "${CMAKE_C_COMPILER}")
     add_test(NAME bind_dedupe_replay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/bind_dedupe_replay.py"

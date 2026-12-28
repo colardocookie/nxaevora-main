@@ -17,6 +17,7 @@ settings += main[main.index("        int uma_own_bad;"):main.index("        cons
 modes = {
     "PERF_OVERLAP": (0, 1),
     "PERF_REPLAY_FAST": (0, 7),
+    "PERF_SMALL": (0, 15),
     "PERF_FTZ_UNFUSED_FMA": (1, 1),
     "ASYNC_PIPELINES": (1, 1),
     "PERF_TEX_BIND_FAST": (7, 7),
@@ -57,6 +58,7 @@ atlas_parse = atlas[start:atlas.index("\n}", start) + 2]
 headers = """
 #include "nx/gpu/nvn/nvn_params.h"
 #include "nx/gpu/nvn/nvn_replay_fast.h"
+#include "nx/gpu/vk/perf_small.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include "nx/gpu/vk/ftz_probe_check.h"
@@ -95,6 +97,7 @@ static void gpu_set_write_subpage(int mode) { g_perf_write_subpage = mode; }
 int main(void) {
     int g_perf_overlap;
     int g_perf_replay_fast, g_macro_instances;
+    int g_perf_small, g_perf_times = 0;
     int g_perf_ftz_unfused_fma, g_perf_async_pipelines, g_perf_tex_bind_fast, g_perf_bind_dedupe;
     int g_perf_rec_sync, g_perf_own_publish_batch, g_perf_stage_hash_skip;
     int g_perf_xs_batch;

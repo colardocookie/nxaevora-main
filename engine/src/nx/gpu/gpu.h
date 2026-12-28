@@ -345,6 +345,9 @@ void gpu_mem_written(u64 gva, u64 size);
 extern u32 g_perf_const_fast; /* bitmask 0..5: bit 0 no-change elision, bit 2 plural tex runs */
 /* the same stamp (PSK_GPU) and effect as gpu_mem_written, naming the writer */
 void gpu_mem_written_by(u64 gva, u64 size, GpuWriter who);
+void gpu_mem_notice_begin(void);
+void gpu_mem_written_many(const u64* gva, const u64* size, u32 n);
+void gpu_mem_notice_end(void);
 extern int (*gpu_lock_mine)(void); /* the renderer's: whether this thread holds its lock (PERF-34's probe) */
 void gpu_mem_written_shader(u64 gva, u64 size); /* a shader's result landing in guest memory */
 /* guest CPU bytes [cpu, cpu + size) written by an engine that doesn't go through the GPU's address space (VIC's

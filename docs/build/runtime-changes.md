@@ -9,6 +9,7 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| win-cpu-small | Optional SNX_ARCEUS_PERF_SMALL (default 0) limits redundant release wakes (1), skips clearing overwritten result bytes (2), batches release write notices outside detailed timing and order diagnostics (4), and indexes solitary held captures by address (8). |
 | win-cpu-replay | `SNX_ARCEUS_PERF_REPLAY_FAST` defaults to 0. Combine 1 for frame-local list lookup and redundant method filtering, 2 for Vulkan lock spans and 4 for merging repeated macro instances. `SNX_ARCEUS_PERF_MACRO_INSTANCES_CHECK=1` runs all instances and reports state differences. |
 | win-cpu-overlap | Opt in with `SNX_ARCEUS_PERF_OVERLAP=1` to let native NVN CPU waits on present fences settle at the same queue’s previous present. This can expose unfinished work to the guest. Other fences and window acquisition still wait in full. The default is 0. |
 | fix-312-dual-src-blend | Vulkan fragment shaders send the second blend source to location 0, index 1. Shader and pipeline keys distinguish this from a second render target. Unsupported blends use primary source factors. Tests check SPIR-V outputs, device limits and cache keys. |

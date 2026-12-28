@@ -317,7 +317,14 @@ static void expect(int ok, const char* what) {
 }
 #define FAST 500000000ull /* a wait an event ends, well short of the 1 and 2 s timeouts */
 
-int main(void) {
+static void* notice_reader(void* ctx) {
+    const u64 prior = *(const u64*)ctx;
+    for (int i = 0; i < 10000; ++i)
+        if (!gpu_mem_dirty_since(prior, 0xa010, 4)) return ctx;
+    return NULL;
+}
+
+int main(int argc, char** argv) {
     struct timespec ms20 = {0, 20000000};
     /* Exercise the native draw loop against its shadow/register predictor before starting the GPU thread. */
     static GpuChannel draw, other;
@@ -325,12 +332,28 @@ int main(void) {
     const int draw_macro = mme_native_find(0x0D61FC9FAAC9FCADull);
     draw.r3d[0xd1b] = ~0u;
     for (g_macro_instances = 2; g_macro_instances; g_macro_instances--) {
-        expect(draw_macro >= 0 && mme_native_run(draw_macro, &draw, NULL, args, 5), "draw draw_macro");
+        expect(draw_macro >= 0 && mme_native_run(draw_macro, &draw, NULL, args, 5), "draw macro");
         expect(maxwell3d_plain_same(&draw, 0x60) && !maxwell3d_plain_same(&other, 0x60), "deferred channel");
         r3d_pending_flush();
     }
     expect(g_mi.n[MI_CHECKED] == 1 && !g_mi.n[MI_REGS] && !g_mi.n[MI_SHADOW] && !g_mi.n[MI_STATE], "instance prediction");
     expect(g_mi.n[MI_DONE] == 1 && g_mi.n[MI_SKIPPED] == 6, "batched instances");
+    const u64 ranges[] = {0x3010, 0x5010}, sizes[] = {4, 4};
+    const u64 prior = gpu_mem_generation();
+    gpu_mem_notice_begin();
+    expect(gpu_mem_dirty_since(prior, 0x7000, 4), "open notice is conservative");
+    pthread_t reader;
+    u64 notice_gen = prior;
+    const int started = !pthread_create(&reader, NULL, notice_reader, &notice_gen);
+    expect(started, "start dirty reader");
+    gpu_mem_written_many(ranges, sizes, 2);
+    gpu_mem_notice_end();
+    void* stale = NULL;
+    if (started) expect(!pthread_join(reader, &stale) && !stale, "no clean window around notice publication");
+    expect(gpu_mem_generation() == prior + 1 && gpu_mem_dirty_since(prior, 0xa010, 4) &&
+           gpu_mem_dirty_since(prior, 0xb010, 4) && !gpu_mem_dirty_since(prior, 0x7000, 4), "one aliased notice");
+    /* The queue cases below intentionally race a guest semaphore read with cpu_store. */
+    if (argc == 2 && !strcmp(argv[1], "--notice")) return failures != 0;
     gpu_init();
 
     /* T12: with only a held graphics result pending, gmem_need and gmem_read ask the renderer to land it */

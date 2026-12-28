@@ -7,6 +7,7 @@
 #include <pthread/qos.h>
 #endif
 #include "nx/gpu/maxwell/macro_instances.h"
+#include "nx/gpu/vk/perf_small.h"
 #include "nx/runtime/main.h"
 #include "nx/runtime/arceus_clock.h"
 #include "common/cpu/recompiler/llvm/gdb_jit.h"
@@ -998,6 +999,9 @@ int snx_main(int argc, char** argv) {
         if (replay_bad) WARN("SNX_ARCEUS_PERF_REPLAY_FAST expects 0 through 7, keeping off\n");
         const char* mi_check = getenv("SNX_ARCEUS_PERF_MACRO_INSTANCES_CHECK");
         g_macro_instances = mi_check && !strcmp(mi_check, "1") ? 2 : !!(g_perf_replay_fast & NVN_REPLAY_FAST_MACRO_INST);
+        int small_bad;
+        g_perf_small = vk_perf_small_mode(vk_perf_small_parse(getenv("SNX_ARCEUS_PERF_SMALL"), &small_bad), g_perf_times);
+        if (small_bad) WARN("SNX_ARCEUS_PERF_SMALL expects 0 through 15, keeping off\n");
         int ftz_unfused_bad;
         g_perf_ftz_unfused_fma =
             vk_ftz_unfused_fma_parse(apple_perf_env("SNX_ARCEUS_PERF_FTZ_UNFUSED_FMA", "1"), &ftz_unfused_bad);

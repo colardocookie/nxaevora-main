@@ -48,6 +48,7 @@ static int g_perf_src_fast;
 #include "nx/gpu/vk/copyable_fast.h"
 int g_perf_copyable_fast;
 #define copyable_seed(o, gw, wseen, epoch) ((void)(epoch), (void)(o), (void)(gw), (void)(wseen))
+#include "nx/gpu/vk/perf_small.h"
 static uint32_t g_perf_hold_walk;
 static int g_perf_out_pool;
 static OutPool g_out_pool;
@@ -74,6 +75,7 @@ static u32 vk_mem_flags(VmaAllocation mem) { (void)mem; return 0; }
 #define LOG(...) do { if (0) printf(__VA_ARGS__); } while (0)
 typedef int RangePages;
 typedef struct GfxOut {
+    int exact_solo;
     u32 pool_cap;
     u64 addr, size, off, frame, frame_id, seq, write_rev;
     VkBuffer buf;
@@ -85,6 +87,7 @@ typedef struct GfxOut {
     int in_out, held;
     struct GfxOut *next, *hprev, *rewrite_next, **rewrite_link;
 } GfxOut;
+static GfxOut* g_held_exact[2048];
 typedef struct { GfxOut* o; u8 need; } HeldPick;
 typedef struct { HeldPick* v; u32 n, cap, direct; u64 mark; u8 closure; HeldPick local[VK_HOLD_WALK_INLINE_CAP]; } HeldSet;
 typedef struct {
@@ -625,6 +628,20 @@ static GfxOut* held_result(u64 addr, u64 size, VkBuffer buf, u64 frame_id, u64 s
 }
 static void test_src_fast_held(void) {
     VkBuffer b;
+    reset(0);
+    g_perf_small = PSM_HELD_EXACT;
+    GfxOut* solo = held_result(0x10000, 256, 5, 9, 1);
+    solo->exact_solo = 1;
+    g_held_exact[held_exact_slot(solo->addr)] = solo;
+    u64 off;
+    g_submit += 100;
+    solo->off = 1;
+    assert(gfx_gpu_src(0x10000, 256, &b, &off, 0, 16, PB_INPUT) == 2);
+    solo->off = 16;
+    assert(gfx_gpu_src(0x10000, 256, &b, &off, 0, 16, PB_INPUT) == 1);
+    assert(b == 5 && off == 16 && g_log[0] == 'B');
+    g_held_exact[held_exact_slot(solo->addr)] = NULL;
+    g_perf_small = 0;
     reset(1);
     g_perf_src_fast = 1;
     result(0x10200, 0x100, 5)->seq = 1; /* page neighbour only */
