@@ -16,7 +16,7 @@ settings = main[main.index("        int ftz_unfused_bad;"):main.index("        c
 settings += main[main.index("        int uma_own_bad;"):main.index("        const char* compute_submit =")]
 # (Apple default, highest valid mode). These settings also use the Apple value on other platforms.
 shared = {
-    "PERF_BLIT_ASYNC", "PERF_OWN_PUBLISH_BATCH", "PERF_GUEST_READ_GPU", "PERF_RELEASE_MASK",
+    "PERF_OWN_PUBLISH_BATCH", "PERF_GUEST_READ_GPU", "PERF_RELEASE_MASK",
     "PERF_COPYABLE_FAST", "PERF_PEND_BITMAP", "PERF_ALIAS_SKIP", "PERF_WRITE_SUBPAGE",
     "PERF_STAGE_HASH_SKIP", "PERF_TEX_BIND_FAST", "PERF_BIND_DEDUPE",
 }

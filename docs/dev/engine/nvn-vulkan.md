@@ -354,7 +354,7 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 
 | Switch | Default | What it changes |
 | --- | --- | --- |
-| `SNX_ARCEUS_PERF_BLIT_ASYNC` | 1 | Allow eligible blits to defer readback when host page traps are unavailable. Flush older render targets through all mappings of each destination range first. |
+| `SNX_ARCEUS_PERF_BLIT_ASYNC` | 1 on Apple, 0 elsewhere | Allow eligible blits to defer readback when host page traps are unavailable. Flush older render targets through all mappings of each destination range first. |
 | `SNX_ARCEUS_PERF_OWN_PUBLISH_BATCH` | 1 | Batch publication of mapped ranges into one landing when host page traps are unavailable. |
 | `SNX_ARCEUS_PERF_GUEST_READ_GPU` | 3 | Use pending GPU results for copies (1) and hashes (2). DMA and synchronous blits retire pending destination writes before staging a separate result. |
 | `SNX_ARCEUS_PERF_RELEASE_MASK` | 1 | Narrow release queries to pending writes on matching pages. |

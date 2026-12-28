@@ -1063,7 +1063,7 @@ int snx_main(int argc, char** argv) {
         g_perf_submit_ns = vk_submit_us_parse(apple_perf_env("SNX_ARCEUS_PERF_SUBMIT_US", "6000"), &submit_us_bad);
         if (submit_us_bad) WARN("SNX_ARCEUS_PERF_SUBMIT_US expects 0 or 100 through 100000, keeping 1000 us\n");
         int blit_bad;
-        g_perf_blit_async = vk_blit_async_parse(default_perf_env("SNX_ARCEUS_PERF_BLIT_ASYNC", "1"), &blit_bad);
+        g_perf_blit_async = vk_blit_async_parse(apple_perf_env("SNX_ARCEUS_PERF_BLIT_ASYNC", "1"), &blit_bad);
         if (blit_bad) WARN("SNX_ARCEUS_PERF_BLIT_ASYNC expects 0 or 1, keeping off\n");
         int guest_read_bad;
         g_perf_guest_read_gpu =
