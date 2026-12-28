@@ -304,6 +304,12 @@ Limits:
 - A frame with more than 131,072 events is `incomplete` and stays out of the averages.
 - The analysis runs on the thread that draws, so the frame after a recorded one can be late (`analyze_us`).
 
+### Scaled depth and stencil blits
+
+In `vk_depth_blit_draw`, buffer barriers order the stencil dispatch and copy over the scratch range
+from byte zero through the last padded row. `vk_surf_use` handles the image transitions separately.
+The `vulkan_depth_blit` test reuses scratch for two blits, a transfer and a block-linear move in one command buffer.
+
 ### Coverage, diagnostics and tests
 
 `tools/nvn_coverage.py` writes `docs/records/graphics/nvn-coverage.md`. It reads the `nvn:` and `nvn-used:` lines of a trace log, or the `sdk` module name table and `nvn-calls.md`, and the `native_procs` table. `--check` writes nothing and exits 1 when the file would change.
@@ -360,7 +366,7 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 | `SNX_ARCEUS_PERF_STORAGE` | 1 | The release queue walks translate the range they look for once. The only level is 1. |
 | `SNX_ARCEUS_PERF_INPLACE` | 4 | Reads bind pending results in place (1), a vertex stream is looked up at its exact length (2), a read skips the reuse barrier (3), and a writable composition skips `gfx_overlay` (4). Each level adds to those below, and the levels are 1 to 4. |
 | `SNX_ARCEUS_XFB_HOLD` | 1 | A transform feedback result that provably fills its whole range stays in its Vulkan buffer on the GPU when its frame ends, instead of being copied to guest memory then. It stays until a newer result replaces it, its frame is recycled and lands it, or an access needs its bytes, as [Held transform feedback results](#held-transform-feedback-results) describes. Its limit is that a direct read of a held range by the guest CPU, with no access that the renderer sees first, can get old bytes. Its counts are in the `perf-xfb-hold:` line, which [Counters of held results](#counters-of-held-results) describes. Set `SNX_ARCEUS_XFB_HOLD=0` to turn it off. |
-| `SNX_ARCEUS_PERF_DRAW_FAST` | 7 | Add 1 to skip repeated draw commands, 2 to reuse render targets and 4 to reuse the highest index. Set 0 to disable all three. |
+| `SNX_ARCEUS_PERF_DRAW_FAST` | 7 | Add 1 to skip repeated draw commands, 2 to reuse render targets and 4 to reuse the highest index. A pipeline change, including one in `SNX_BLS_DIFF`, forces the next vertex buffer bind to restore dynamic strides. Set 0 to disable all three. |
 | `SNX_ARCEUS_PERF_OWN_DEFER` | 3 | Add 1 to avoid small copies inside a pass and 2 to keep small ranges in staging longer. Set 0 for the original policy. |
 | `SNX_ARCEUS_PERF_SRC_FAST` | 1 | Stop after a byte range check rules out every pending graphics result. Set 0 to continue the search. |
 | `SNX_ARCEUS_PERF_BARRIER_COALESCE` | 7 | Add 1 to combine repeated full barriers, 2 to skip texture data cache barriers and 4 to skip idle waits. Use 0 to keep all three. |
@@ -372,6 +378,9 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 | `SNX_ARCEUS_PERF_OUT_POOL` | 1 | Reuse allocations for graphics results up to 64 KiB. Set 0 to disable. |
 | `SNX_ARCEUS_PERF_NVN_UNREF` | 1 | Release command lists before locking the object table at frame completion. Set 0 to disable. |
 | `SNX_ARCEUS_PERF_HOLD_WALK` | 7 | Add 1 for inline storage, 2 to skip disjoint lists and 4 to share page translations. Set 0 to disable. |
+| `SNX_ARCEUS_PERF_SUBMIT_US` | 1000 (Apple: 6000) | Vulkan submission interval in microseconds, from 100 to 100000. An unset switch uses 1000 on Windows and Linux, and 6000 on Apple. An explicit 0 selects 1000 on every platform. |
+| `SNX_ARCEUS_PIPE_OVERLAP` | 0 (Apple: 6) | Pipeline overlap controls. Add 1 to signal the present syncpoint directly after the GPU result publish, wait and land when the release queue is empty and idle. Add 2 to supersede overwritten reports when no later live payload or syncpoint increment follows. Add 4 for bounded mid-pass slice deferral. An unset switch uses 0 on Windows and Linux, and 6 (bits 1 and 2) on Apple. An explicit 0 disables all bits on every platform. |
+| `SNX_ARCEUS_PERF_SLICE_BEGIN` | 0 | Recording-start slice timing. Set 1 to enable the slice timer from the start of recording. The default is 0 on all platforms. |
 
 The draw filter compares push constants, vertex buffer bindings and the index buffer within one command
 buffer. Ending a pass invalidates push constants because compute work can overwrite them. A draw can reuse

@@ -13,6 +13,8 @@ This document describes stage 1 of the pass. Stage 1 captures the game's fog, re
 
 The settings are in the section Visuals of `engine/src/nx/runtime/settings.txt`.
 
+The first draw reads `volumetric_fog` for the frame. Target selection, muting the game's fog in fragment bank 3 and applying the volume all use that value. A change during the frame takes effect on the next frame. A renderer reset also clears the saved value.
+
 | Setting | Values | Default | Effect |
 | --- | --- | --- | --- |
 | `volumetric_fog` | `0` Off, `1` On | `0` (Off) | Off captures nothing and runs no pass. On replaces the game's fog on the lit draws with the fog volume. |
@@ -81,7 +83,6 @@ The shaders and the GPU passes have no host test. The check of stages 1 and 2 in
 
 - The capture takes the first lit draw of each frame. Two area states that use two different lit programs can alternate, so the captured constants can change from frame to frame. The probe line of the capture shows such a change.
 - The game's point lights, which are the lamps, are not captured, so they add no light to the fog. Stage 2 does not capture them either.
-- The settings of the pass are read more than once for one draw. A change of a setting in the middle of a frame can skip the apply for that frame. This is a known optional item of the code review of the branch.
 - Forward-drawn transparent objects, the water and the effects draw after the lit draw, so they keep the game's fog.
 - The ambient occlusion fade reads the game's bank 3 from the channel, and it does not read the host copy that holds the muted alpha. The AO fade therefore follows the game's fog factor, not the new fog. The AO fade is described in [the fog fade](ambient-occlusion.md#the-fog-fade). Whether this is the wanted result, and whether it shows in a run, is not checked.
 - The fog uses bank 4 element 19 as its reference point, as the game does. It is not proven that this point is the camera position. The same open point holds for the AO pass.

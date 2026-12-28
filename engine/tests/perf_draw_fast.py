@@ -32,7 +32,16 @@ typedef uint64_t u64;
 typedef int32_t i32;
 typedef int64_t i64;
 typedef u64 VkDeviceSize, VkBuffer, VkPipeline, VkPipelineLayout, VkDescriptorSet;
-typedef unsigned VkIndexType;
+typedef unsigned VkIndexType, VkCommandBuffer;
+enum { VK_PIPELINE_BIND_POINT_GRAPHICS = 0 };
+static VkCommandBuffer cb = 1;
+static VkPipeline bound;
+static int binds;
+static void rec_CmdBindPipeline(VkCommandBuffer cmd, int point, VkPipeline pipeline) {
+    assert(cmd == cb && point == VK_PIPELINE_BIND_POINT_GRAPHICS);
+    bound = pipeline;
+    ++binds;
+}
 typedef struct { float x; } VkViewport;
 typedef struct { int x; } VkRect2D;
 typedef struct { u32 width, height; } VkExtent2D;
@@ -88,7 +97,6 @@ static int vbs, pcs, ibs;
 #define rec_CmdBindVertexBuffers2(...) (++vbs)
 #define rec_CmdPushConstants(...) (++pcs)
 #define rec_CmdBindIndexBuffer(...) (++ibs)
-#define rec_CmdBindPipeline(...) ((void)0)
 static VkPipeline pipe;
 static VkPipeline bls_game_pipe, bls_second;
 static struct { int has_dynamic_stride; } g_vk;
@@ -103,49 +111,38 @@ static void record(int fresh) {
     const struct Plan* pl = &plan;
     if (fresh) memset(&g_dyn, 0, sizeof g_dyn);
 """
-body += section("    if (fresh || g_dyn.pipe != pipe) {", "    if (g_vk.has_feedback_dynamic)")
+body += section("    if (fresh || g_dyn.pipe != pipe)", "    if (g_vk.has_feedback_dynamic)")
 body += section("    if (k->nbind) {\n        const VkDeviceSize* stride", "    const int dyn_fast =")
 body += section("    if (!(g_perf_draw_fast & 1) || draw_push", "    vk_query_draw(")
 body += section("        if (!(g_perf_draw_fast & 1) || draw_indices", "        /* quads made")
-diff_a = section('        if (g_dyn.pipe != bls_game_pipe) {',
-                 '        record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex, base_instance,')
-diff_b = section('            if (g_dyn.pipe != pipe) {', '            record_draw_call(')
-diff_c = section('            if (g_dyn.pipe != bls_second) {', '            record_draw_call(')
-cases = r"""
+cases = "}\n"
+for name, pipeline in [("game", "bls_game_pipe"), ("fallback", "pipe"), ("second_draw", "bls_second")]:
+    site = section(f"if (g_dyn.pipe != {pipeline})", "record_draw_call(")
+    cases += f"static void bls_{name}(void) {{\n    {site}}}\n"
+cases += r"""
+static void bls_bind(void (*site)(void), VkPipeline* target) {
+    bls_game_pipe = bls_second = 0;
+    pipe = 1;
+    record(1);
+    assert(g_dyn.vb_valid && g_dyn.pipe == 1);
+    *target = 2;
+    binds = vbs = 0;
+    site();
+    assert(binds == 1 && bound == 2 && g_dyn.pipe == 2 && !g_dyn.vb_valid);
+    pipe = 2;
+    record(0);
+    assert(vbs == 1 && g_dyn.vb_valid);
+    site();
+    assert(binds == 1 && g_dyn.vb_valid);
 }
-""" + "static void bls_site_a(void) {\n" + diff_a + "}\nstatic void bls_site_b(void) {\n" + diff_b + \
-    "}\nstatic void bls_site_c(void) {\n" + diff_c + "}\n" + r"""static void bls_diff_binds(void) {
+static void bls_diff_binds(void) {
     if (!(g_perf_draw_fast & 1)) return;
     key.nbind = 33;
     g_vk.has_dynamic_stride = 1;
     pc[11] = 0.0f;
-    vbs = pcs = ibs = 0;
-    pipe = 1;
-    record(1);
-    assert(vbs == 1 && g_dyn.vb_valid && g_dyn.pipe == 1);
-    bls_game_pipe = 2;
-    bls_site_a();
-    assert(g_dyn.pipe == 2);
-    pipe = 2;
-    record(0);
-    assert(vbs == 2);
-    pipe = 1;
-    record(1);
-    assert(vbs == 3 && g_dyn.vb_valid && g_dyn.pipe == 1);
-    pipe = 2;
-    bls_site_b();
-    assert(g_dyn.pipe == 2);
-    record(0);
-    assert(vbs == 4);
-    pipe = 1;
-    record(1);
-    assert(vbs == 5 && g_dyn.vb_valid && g_dyn.pipe == 1);
-    bls_second = 2;
-    bls_site_c();
-    assert(g_dyn.pipe == 2);
-    pipe = 2;
-    record(0);
-    assert(vbs == 6);
+    bls_bind(bls_game, &bls_game_pipe);
+    bls_bind(bls_fallback, &pipe);
+    bls_bind(bls_second_draw, &bls_second);
     vbs = pcs = ibs = 0;
 }
 static void commands(void) {
@@ -179,10 +176,13 @@ static void commands(void) {
         g_vk.has_dynamic_stride = 1;
         pipe = 1;
         record(1);
-        assert(vbs == 9);
+        assert(vbs == 9 && g_dyn.vb_valid && bound == 1);
+        binds = 0;
         pipe = 2;
         record(0); /* a new pipeline binds the same vertex buffers again */
-        assert(vbs == 10);
+        assert(vbs == 10 && binds == 1 && bound == 2 && g_dyn.pipe == 2);
+        record(0);
+        assert(vbs == 10 && binds == 1);
     }
     vbs = pcs = ibs = 0;
 }
