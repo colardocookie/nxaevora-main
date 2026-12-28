@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/nvn/nvn_asagiri.h"
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/perf_times.h"
@@ -3035,6 +3036,7 @@ void vk_mem_changed(u64 cpu, u64 len) {
         if (e > r->e) r->e = e;
     }
     pm_unlock(&g_wchg_lock);
+    nvn_asagiri_range_need_write_cpu(cpu, len);
 }
 static void ww_take_changed(void) {
     if (!__atomic_load_n(&g_wchg_n, __ATOMIC_ACQUIRE)) return;

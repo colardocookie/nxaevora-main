@@ -30,6 +30,7 @@
 #include "common/utilities/common.h"
 #include "common/utilities/endian.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/nvn/nvn_asagiri.h"
 #include "nx/gpu/nvn/diag/nvn_measure.h"
 #include "nx/gpu/nvn/diag/nvn_trace.h"
 #include "nx/memory/own.h"
@@ -111,7 +112,16 @@ void gmem_read_raw(u64 gva, void* dst, u64 size) { copy_runs(gva, (u8*)dst, NULL
 void gmem_write_raw(u64 gva, const void* src, u64 size) { copy_runs(gva, NULL, (const u8*)src, size); }
 /* whether anything the renderer holds may cover [gva, gva + size): one lookup where each hook below makes its own */
 static int mem_pending(u64 gva, u64 size) { return !g_renderer->mem_pending || g_renderer->mem_pending(gva, size); }
-void gmem_need(u64 gva, u64 size) {
+static void gmem_asagiri_read(u64 gva, u64 size) {
+    if (!size || !nvn_asagiri_active()) return;
+    if (gpu_lock_mine && gpu_lock_mine()) {
+        LOG_LIMIT(1, "asagiri: range read is deferred under vk_lock\n");
+        nvn_asagiri_range_defer_read(gva, size);
+        return;
+    }
+    nvn_asagiri_range_need_read(gva, size);
+}
+static void gmem_need_legacy(u64 gva, u64 size) {
     if ((__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_held_any ||
          g_gfx_img_any) &&
         !mem_pending(gva, size))
@@ -123,6 +133,10 @@ void gmem_need(u64 gva, u64 size) {
     if (__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) && g_renderer->release_need)
         g_renderer->release_need(gva, size);
 }
+void gmem_need(u64 gva, u64 size) {
+    gmem_asagiri_read(gva, size);
+    gmem_need_legacy(gva, size);
+}
 /* the renderer's hook (vkr_before_write) makes a release queued over the bytes happen first, with everything else
    pending there: dma.c and the inline-to-memory path call it directly */
 void gmem_before_write(u64 gva, u64 size) {
@@ -130,6 +144,7 @@ void gmem_before_write(u64 gva, u64 size) {
     if (size && g_gpu_before_write) g_gpu_before_write(gva, size, 0);
 }
 int gmem_read(u64 gva, void* dst, u64 size) {
+    gmem_asagiri_read(gva, size);
     if ((__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_held_any ||
          g_gfx_img_any) &&
         !mem_pending(gva, size))
@@ -146,7 +161,7 @@ int gmem_read(u64 gva, void* dst, u64 size) {
         gmem_read_raw(gva, dst, size);
         return 0;
     }
-    gmem_need(gva, size);
+    gmem_need_legacy(gva, size);
     return copy_runs(gva, (u8*)dst, NULL, size) ? 0 : -1;
 }
 /* Resolve pending writes and acquire owned pages before comparing any bytes. The caller stamps changes. */
@@ -198,7 +213,7 @@ void gmem_w32(u64 gva, u32 v) {
 }
 /* Hardware fetches a program only up to its end, and TotK has compute programs ending next to an uncommitted page:
    the read stops at the first page that has no GPU mapping or no guest memory behind it */
-void gmem_read_code(u64 gva, void* dst, u64 size) {
+static u64 gmem_code_span(u64 gva, u64 size) {
     MemBlock b;
     int have = 0;
     u64 done = 0;
@@ -216,6 +231,15 @@ void gmem_read_code(u64 gva, void* dst, u64 size) {
             break;
         done += n < size - done ? n : size - done;
     }
+    return done;
+}
+void gmem_read_code_raw(u64 gva, void* dst, u64 size) {
+    const u64 done = gmem_code_span(gva, size);
+    if (done) gmem_read_raw(gva, dst, done);
+    memset((u8*)dst + done, 0, (size_t)(size - done));
+}
+void gmem_read_code(u64 gva, void* dst, u64 size) {
+    const u64 done = gmem_code_span(gva, size);
     if (done) {
         gmem_need(gva, done);
         gmem_read_raw(gva, dst, done);

@@ -53,6 +53,10 @@ static void buffer_index_release(void* ctx);
 static NvnObjTab objs = {
     .hooks = {.ctx = &buffer_index_map, .forget = buffer_index_forget, .release = buffer_index_release}};
 SNX_CACHELINE_ALIGN static PMutex objs_lock = PMUTEX_INIT;
+/* Lock order: virtual_map_lock -> objs_lock. virtual_map_lock keeps a virtual pool's page table alive while
+   apply_virtual_range releases objs_lock around GPU map and unmap calls. */
+static PMutex virtual_map_lock = PMUTEX_INIT;
+static PMutex dispatch_scratch_lock = PMUTEX_INIT;
 /* Bumps the object table epoch after an in-place write of data that the buffer resolve cache reads. */
 static void objs_epoch_bump(void) {
     __atomic_fetch_add(&objs.epoch, 1u, __ATOMIC_RELAXED);
@@ -789,12 +793,10 @@ uint64_t nvn_native_queue_device(uint64_t queue) {
    range are never freed: QueueFinalize has no handler. Returns 0 after a log line. */
 static int queue_pool_create(uint64_t size, uint64_t* storage, uint64_t* gpu) {
     const uint64_t bytes = (size + NVN_POOL_PAGE_SIZE - 1u) & ~(uint64_t)(NVN_POOL_PAGE_SIZE - 1u);
-    objs_lock_take();
     const uint64_t cpu = kmem_alloc(bytes, MS_STATIC, PERM_RW);
     const uint64_t address = nvn_gpu_va_alloc(bytes, NVN_POOL_PAGE_SIZE);
     const int ok = cpu && address && nvn_gpu_map_range(address, cpu, bytes);
     if (!ok && address) nvn_gpu_va_free(address, bytes);
-    pm_unlock(&objs_lock);
     if (!ok) {
         LOG_LIMIT(QUEUE_LOG_LIMIT, "nvn-native: queue pool of %llu bytes cannot be allocated and mapped\n",
                   (unsigned long long)bytes);
@@ -905,10 +907,12 @@ static void pool_unmap_ranges(const MemoryPoolRec* p) {
     nvn_gpu_unmap_range(p->gpu_address, p->storage, p->size);
     nvn_gpu_unmap_range(p->block_linear_address, p->storage, p->size);
 }
-/* Files the record of a pool that Initialize made. Takes objs_lock exclusive, for the object table. A replaced live
-   pool record gives up its GPU mappings, page table and GPU address after the unlock. 1 on success; 0 when the buffer
-   index cannot take the pool, after it removes the object record again. */
+/* Files the record of a pool that Initialize made. Takes virtual_map_lock then objs_lock exclusive, for the object
+   table. A replaced live pool record gives up its GPU mappings, page table and GPU address after the objs_lock
+   unlock, still under virtual_map_lock. 1 on success; 0 when the buffer index cannot take the pool, after it removes
+   the object record again. */
 static int pool_record_put(u64 pool, const MemoryPoolRec* rec) {
+    pm_lock(&virtual_map_lock);
     objs_lock_take();
     MemoryPoolRec replaced = {0};
     int has_replaced = 0;
@@ -936,6 +940,7 @@ static int pool_record_put(u64 pool, const MemoryPoolRec* rec) {
         pool_unmap_ranges(&replaced);
         nvn_gpu_va_free(replaced.gpu_address, memory_pool_va_size(replaced.flags, replaced.size));
     }
+    pm_unlock(&virtual_map_lock);
     nvn_asagiri_object_changed(NVN_OBJ_MEMORY_POOL, pool, generation);
     if (removed) nvn_asagiri_object_removed(NVN_OBJ_MEMORY_POOL, pool, generation);
     return ok;
@@ -1021,10 +1026,12 @@ static void h_memory_pool_initialize(CPU* c, u64 entry) {
 static void h_memory_pool_finalize(CPU* c, u64 entry) {
     (void)entry;
     const u64 pool = c->x[0];
+    pm_lock(&virtual_map_lock);
     objs_lock_take();
     const NvnObj* o = nvn_objtab_find(&objs, pool);
     if (!o || o->kind != NVN_OBJ_MEMORY_POOL) {
         pm_unlock(&objs_lock);
+        pm_unlock(&virtual_map_lock);
         return;
     }
     /* The copy takes the page table: nvn_objtab_remove frees only the record data. */
@@ -1034,6 +1041,7 @@ static void h_memory_pool_finalize(CPU* c, u64 entry) {
     pm_unlock(&objs_lock);
     pool_unmap_ranges(&p);
     nvn_gpu_va_free(p.gpu_address, memory_pool_va_size(p.flags, p.size));
+    pm_unlock(&virtual_map_lock);
     if (removed) nvn_asagiri_object_removed(NVN_OBJ_MEMORY_POOL, pool, generation);
 }
 #define MEMORY_POOL_GETTER(name, expression)                                                   \
@@ -1070,33 +1078,55 @@ static void h_memory_pool_get_size(CPU* c, u64 entry) {
    names no physical pool. The handler owns the page table that finalize clears. */
 #define POOL_MAP_VIRTUAL_LOG_LIMIT 32u /* log lines for the faults of nvnMemoryPoolMapVirtual */
 
-/* Caller holds objs_lock. Applies one checked request to the page table and the GPU page table. */
-static int apply_virtual_range(MemoryPoolRec* pool, const NvnMapVirtualRange* range) {
+/* Caller holds virtual_map_lock and objs_lock. Applies one checked request to the page table and the GPU page table,
+   releasing objs_lock around each GPU map or unmap and checking the pool generation again on relock. If the pool was
+   replaced or finalized, it unmaps any newly mapped page after the unlock and returns 0. */
+static int apply_virtual_range(MemoryPoolRec* pool, u64 pool_addr, uint32_t generation,
+                               const NvnMapVirtualRange* range) {
     static const char* const name = "nvnMemoryPoolMapVirtual";
     for (uint32_t i = 0; i < range->pages; i++) {
         const uint64_t offset = (uint64_t)i * NVN_POOL_VIRTUAL_PAGE_SIZE;
         const uint64_t gva = range->virtual_base + offset;
-        uint64_t* slot = &pool->page_cpu[(gva - pool->gpu_address) / NVN_POOL_VIRTUAL_PAGE_SIZE];
-        if (*slot) {
-            nvn_gpu_unmap_range(gva, *slot, NVN_POOL_VIRTUAL_PAGE_SIZE);
-            *slot = 0;
+        const size_t slot_index = (size_t)((gva - pool->gpu_address) / NVN_POOL_VIRTUAL_PAGE_SIZE);
+        const uint64_t old_cpu = pool->page_cpu[slot_index];
+        if (old_cpu) {
+            pool->page_cpu[slot_index] = 0;
+            pm_unlock(&objs_lock);
+            nvn_gpu_unmap_range(gva, old_cpu, NVN_POOL_VIRTUAL_PAGE_SIZE);
+            pm_lock(&objs_lock);
+            const NvnObj* o = nvn_objtab_find(&objs, pool_addr);
+            if (!o || o->kind != NVN_OBJ_MEMORY_POOL || !o->data || o->generation != generation) return 0;
+            pool = o->data;
         }
         if (range->physical_base) {
             const uint64_t cpu = range->physical_base + offset;
-            if (!nvn_gpu_map_range(gva, cpu, NVN_POOL_VIRTUAL_PAGE_SIZE)) {
+            pm_unlock(&objs_lock);
+            const int mapped = nvn_gpu_map_range(gva, cpu, NVN_POOL_VIRTUAL_PAGE_SIZE);
+            if (!mapped) {
+                pm_lock(&objs_lock);
                 LOG_LIMIT(POOL_MAP_VIRTUAL_LOG_LIMIT, "nvn-native: %s gva=%llx cpu=%llx cannot be mapped\n",
                           name, (unsigned long long)gva, (unsigned long long)cpu);
                 return 0;
             }
-            *slot = cpu;
+            pm_lock(&objs_lock);
+            const NvnObj* o = nvn_objtab_find(&objs, pool_addr);
+            if (!o || o->kind != NVN_OBJ_MEMORY_POOL || !o->data || o->generation != generation) {
+                pm_unlock(&objs_lock);
+                nvn_gpu_unmap_range(gva, cpu, NVN_POOL_VIRTUAL_PAGE_SIZE);
+                pm_lock(&objs_lock);
+                return 0;
+            }
+            pool = o->data;
+            pool->page_cpu[slot_index] = cpu;
         }
     }
     return 1;
 }
 
-/* Caller holds objs_lock and confirmed that requests[0, batch) is readable. Checks the whole batch before it changes a
-   page, so a bad request leaves the batch unapplied; batches before it stay. */
-static int map_virtual_batch(MemoryPoolRec* pool, u64 pool_addr, u64 requests, u32 batch, u32 first_index) {
+/* Caller holds virtual_map_lock and objs_lock and confirmed that requests[0, batch) is readable. Checks the whole
+   batch before it changes a page, so a bad request leaves the batch unapplied; batches before it stay. */
+static int map_virtual_batch(MemoryPoolRec* pool, u64 pool_addr, uint32_t generation, u64 requests, u32 batch,
+                             u32 first_index) {
     static const char* const name = "nvnMemoryPoolMapVirtual";
     NvnMapVirtualRange ranges[NVN_POOL_MAP_VIRTUAL_BATCH];
     for (u32 i = 0; i < batch; i++) {
@@ -1136,23 +1166,26 @@ static int map_virtual_batch(MemoryPoolRec* pool, u64 pool_addr, u64 requests, u
         ranges[i].physical_base = physical->storage + ranges[i].physical_offset;
     }
     for (u32 i = 0; i < batch; i++)
-        if (ranges[i].pages && !apply_virtual_range(pool, &ranges[i])) return 0;
+        if (ranges[i].pages && !apply_virtual_range(pool, pool_addr, generation, &ranges[i])) return 0;
     return 1;
 }
 
 static void h_memory_pool_map_virtual(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnMemoryPoolMapVirtual";
+    pm_lock(&virtual_map_lock);
     objs_lock_take();
-    NvnObj* o = nvn_objtab_find(&objs, c->x[0]);
+    const u64 pool_addr = c->x[0];
+    NvnObj* o = nvn_objtab_find(&objs, pool_addr);
     MemoryPoolRec* pool = o && o->kind == NVN_OBJ_MEMORY_POOL ? o->data : NULL;
+    const uint32_t generation = pool ? o->generation : 0u;
     const u32 count = (u32)c->x[1];
     const u64 requests = c->x[2];
     int ok = 1;
     /* A count of 0 gives true for a virtual pool, as the library's loop does. A normal pool returns false. */
     if (!pool || !(pool->flags & NVN_POOL_VIRTUAL)) {
         LOG_LIMIT(POOL_MAP_VIRTUAL_LOG_LIMIT, "nvn-native: %s pool=%llx is not a virtual pool\n",
-                  name, (unsigned long long)c->x[0]);
+                  name, (unsigned long long)pool_addr);
         ok = 0;
     }
     for (u32 done = 0; ok && done < count;) {
@@ -1161,15 +1194,16 @@ static void h_memory_pool_map_virtual(CPU* c, u64 entry) {
         if (!native_guest_readable(at, (u64)batch * NVN_POOL_MAP_VIRTUAL_REQUEST_BYTES)) {
             LOG_LIMIT(POOL_MAP_VIRTUAL_LOG_LIMIT,
                       "nvn-native: %s pool=%llx requests=%llx count=%u are unreadable\n",
-                      name, (unsigned long long)c->x[0], (unsigned long long)at, batch);
+                      name, (unsigned long long)pool_addr, (unsigned long long)at, batch);
             ok = 0;
             break;
         }
-        ok = map_virtual_batch(pool, c->x[0], at, batch, done);
+        ok = map_virtual_batch(pool, pool_addr, generation, at, batch, done);
         done += batch;
     }
     c->x[0] = (u64)ok;
     pm_unlock(&objs_lock);
+    pm_unlock(&virtual_map_lock);
 }
 
 /* The event builder (pool, offset). A builder that the game never gave to SetDefaults starts zero, as calloc gives. */
@@ -1323,11 +1357,6 @@ static void h_event_signal(CPU* c, u64 entry) {
 static void host_cache_range_noop(const char* name) {
     LOG_LIMIT(1, "nvn-native: %s is a no-op (the renderer reads the same host memory)\n", name);
 }
-static void h_buffer_invalidate_mapped_range(CPU* c, u64 entry) {
-    (void)c;
-    (void)entry;
-    host_cache_range_noop("nvnBufferInvalidateMappedRange");
-}
 /* Caller holds objs_lock. A mapped flush moves no bytes, but cached images can still contain old data.
    Snapshot the CPU address here and publish to its GPU aliases after releasing the lock. */
 static u64 mapped_flush_address(u64 handle, u64 offset, u64 size) {
@@ -1338,16 +1367,43 @@ static u64 mapped_flush_address(u64 handle, u64 offset, u64 size) {
 }
 static void h_memory_pool_flush_mapped_range(CPU* c, u64 entry) {
     (void)entry;
-    const u64 size = c->x[2];
+    const u64 handle = c->x[0], offset = c->x[1], size = c->x[2];
+    u64 cpu = 0, gpu_addr = 0, bl_addr = 0;
     objs_lock_take();
-    const u64 cpu = mapped_flush_address(c->x[0], c->x[1], size);
+    const MemoryPoolRec* pool = known_record(handle, NVN_OBJ_MEMORY_POOL);
+    if (pool && size && nvn_pool_range_fits(pool->size, offset, size)) {
+        const u64 base = nvn_memory_pool_map(pool->flags, pool->storage);
+        if (base) cpu = base + offset;
+        if (pool->gpu_address && offset <= UINT64_MAX - pool->gpu_address)
+            gpu_addr = pool->gpu_address + offset;
+        if (pool->block_linear_address && offset <= UINT64_MAX - pool->block_linear_address)
+            bl_addr = pool->block_linear_address + offset;
+    }
     pm_unlock(&objs_lock);
     if (cpu) gpu_mem_written_cpu(cpu, size);
+    if (gpu_addr) nvn_asagiri_range_need_write(gpu_addr, size);
+    if (bl_addr) nvn_asagiri_range_need_write(bl_addr, size);
 }
 static void h_memory_pool_invalidate_mapped_range(CPU* c, u64 entry) {
-    (void)c;
     (void)entry;
-    host_cache_range_noop("nvnMemoryPoolInvalidateMappedRange");
+    if (!nvn_asagiri_active()) {
+        host_cache_range_noop("nvnMemoryPoolInvalidateMappedRange");
+        return;
+    }
+    const u64 handle = c->x[0], offset = c->x[1], size = c->x[2];
+    if (!size) return;
+    u64 gpu_addr = 0, bl_addr = 0;
+    objs_lock_take();
+    const MemoryPoolRec* pool = known_record(handle, NVN_OBJ_MEMORY_POOL);
+    if (pool && nvn_pool_range_fits(pool->size, offset, size)) {
+        if (pool->gpu_address && offset <= UINT64_MAX - pool->gpu_address)
+            gpu_addr = pool->gpu_address + offset;
+        if (pool->block_linear_address && offset <= UINT64_MAX - pool->block_linear_address)
+            bl_addr = pool->block_linear_address + offset;
+    }
+    pm_unlock(&objs_lock);
+    if (gpu_addr) nvn_asagiri_range_need_read(gpu_addr, size);
+    if (bl_addr) nvn_asagiri_range_need_read(bl_addr, size);
 }
 
 /* Caller holds objs_lock. Stores the pool record with its memory pool generation and gives it a fresh native epoch.
@@ -1586,17 +1642,50 @@ static void h_buffer_finalize(CPU* c, u64 entry) {
     }
     pm_unlock(&objs_lock);
 }
+static void h_buffer_invalidate_mapped_range(CPU* c, u64 entry) {
+    (void)entry;
+    if (!nvn_asagiri_active()) {
+        host_cache_range_noop("nvnBufferInvalidateMappedRange");
+        return;
+    }
+    const u64 offset = c->x[1], size = c->x[2];
+    if (!size) return;
+    u64 gpu_addr = 0, bl_addr = 0;
+    objs_lock_take();
+    const BufferRec* b = NULL;
+    const MemoryPoolRec* pool = buffer_pool(c->x[0], "BufferInvalidateMappedRange", &b);
+    if (pool && nvn_pool_range_fits(b->size, offset, size)) {
+        const u64 pool_offset = b->offset + offset;
+        if (pool->gpu_address && pool_offset <= UINT64_MAX - pool->gpu_address)
+            gpu_addr = pool->gpu_address + pool_offset;
+        if (pool->block_linear_address && pool_offset <= UINT64_MAX - pool->block_linear_address)
+            bl_addr = pool->block_linear_address + pool_offset;
+    }
+    pm_unlock(&objs_lock);
+    if (gpu_addr) nvn_asagiri_range_need_read(gpu_addr, size);
+    if (bl_addr) nvn_asagiri_range_need_read(bl_addr, size);
+}
 static void h_buffer_flush_mapped_range(CPU* c, u64 entry) {
     (void)entry;
     const u64 offset = c->x[1], size = c->x[2];
     if (!size) return;
+    u64 cpu = 0, gpu_addr = 0, bl_addr = 0;
     objs_lock_take();
     const BufferRec* b = NULL;
-    u64 cpu = 0;
-    if (buffer_pool(c->x[0], "BufferFlushMappedRange", &b) && nvn_pool_range_fits(b->size, offset, size))
-        cpu = mapped_flush_address(b->pool, b->offset + offset, size);
+    const MemoryPoolRec* pool = buffer_pool(c->x[0], "BufferFlushMappedRange", &b);
+    if (pool && nvn_pool_range_fits(b->size, offset, size)) {
+        const u64 pool_offset = b->offset + offset;
+        const u64 base = nvn_memory_pool_map(pool->flags, pool->storage);
+        if (base) cpu = base + pool_offset;
+        if (pool->gpu_address && pool_offset <= UINT64_MAX - pool->gpu_address)
+            gpu_addr = pool->gpu_address + pool_offset;
+        if (pool->block_linear_address && pool_offset <= UINT64_MAX - pool->block_linear_address)
+            bl_addr = pool->block_linear_address + pool_offset;
+    }
     pm_unlock(&objs_lock);
     if (cpu) gpu_mem_written_cpu(cpu, size);
+    if (gpu_addr) nvn_asagiri_range_need_write(gpu_addr, size);
+    if (bl_addr) nvn_asagiri_range_need_write(bl_addr, size);
 }
 static void h_buffer_map(CPU* c, u64 entry) {
     (void)entry;
@@ -6417,9 +6506,10 @@ static int replay_host_draw(void* ctx, const NvnOpDraw* op) {
 static uint64_t dispatch_scratch_gpu;
 static uint8_t dispatch_scratch_ready, dispatch_scratch_failed;
 
-/* Allocates the arena at the first dispatch. It takes objs_lock for the shared state of the arena. */
+/* Allocates the arena at the first dispatch. It takes dispatch_scratch_lock for the shared state of the arena, not
+   objs_lock: the GPU map calls Asagiri range hooks. */
 static int dispatch_scratch_get(uint64_t* gpu) {
-    objs_lock_take();
+    pm_lock(&dispatch_scratch_lock);
     if (!dispatch_scratch_ready && !dispatch_scratch_failed) {
         uint64_t cpu = kmem_alloc(NVN_DISPATCH_SCRATCH_BYTES, MS_STATIC, PERM_RW);
         uint64_t address = nvn_gpu_va_alloc(NVN_DISPATCH_SCRATCH_BYTES, NVN_POOL_PAGE_SIZE);
@@ -6436,7 +6526,7 @@ static int dispatch_scratch_get(uint64_t* gpu) {
     }
     if (gpu) *gpu = dispatch_scratch_gpu;
     int ready = dispatch_scratch_ready;
-    pm_unlock(&objs_lock);
+    pm_unlock(&dispatch_scratch_lock);
     return ready;
 }
 

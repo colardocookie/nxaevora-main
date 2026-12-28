@@ -10,6 +10,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/nvn/nvn_asagiri.h"
 #include "nx/gpu/vk/perf_shaders_4k.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pipe_parts.h"
@@ -79,6 +80,7 @@ static void vk_let_go(void) {
     __atomic_store_n(&g_vk_owner, 0, __ATOMIC_RELAXED);
     pm_unlock(&g_vklock);
     vk_release_events();
+    nvn_asagiri_range_flush_deferred();
 }
 void vk_unlock(void) {
     if (!--t_vkdepth) vk_let_go();

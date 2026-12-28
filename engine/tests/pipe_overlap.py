@@ -30,6 +30,10 @@ writes = "\n".join([function("vk/renderer.c", "static void vkr_before_write("),
                     function("gpu.c", "int gmem_write_raw_if_changed("),
                     function("gpu.c", "int gmem_write_by("),
                     function("gpu.c", "int gmem_write(")])
+reads = "\n".join([function("gpu.c", "static void gmem_asagiri_read("),
+                   function("gpu.c", "static void gmem_need_legacy("),
+                   function("gpu.c", "void gmem_need("),
+                   function("gpu.c", "int gmem_read(")])
 code = r'''
 #include <assert.h>
 #include <string.h>
@@ -70,14 +74,58 @@ static int overlap(u32 id) {
     if (handled) steps += 2;
     return handled;
 }
-static struct { int (*stream_incr_overlap)(u32); void (*stream_end)(void); void (*stream_run)(int); }
-    renderer = {overlap, end, run}, *g_renderer = &renderer;
 typedef uint64_t u64;
 typedef uint8_t u8;
 static int g_perf_probes, needs, overwrites;
 static void (*g_gpu_before_write)(u64, u64, int);
-#define vk_lock() ((void)0)
-#define vk_unlock() ((void)0)
+static int g_cs_any, g_gfx_any, g_gfx_held_any, g_gfx_img_any, g_gpu_releases;
+static int mock_mem_pending_result = 1, mock_release_read_result;
+static int mock_cs_need_calls, mock_gfx_need_calls, mock_release_need_calls, mock_release_read_calls;
+static int mem_pending(u64 gva, u64 size) {
+    (void)gva;
+    (void)size;
+    return mock_mem_pending_result;
+}
+static void mock_cs_mem_need(u64 gva, u64 size) {
+    (void)gva;
+    (void)size;
+    mock_cs_need_calls++;
+}
+static void mock_gfx_mem_need(u64 gva, u64 size) {
+    (void)gva;
+    (void)size;
+    mock_gfx_need_calls++;
+}
+static void mock_release_need(u64 gva, u64 size) {
+    (void)gva;
+    (void)size;
+    mock_release_need_calls++;
+}
+static int mock_release_read(u64 gva, void* dst, u64 size) {
+    (void)gva;
+    if (dst && size) memset(dst, 0, (size_t)size);
+    mock_release_read_calls++;
+    return mock_release_read_result;
+}
+static void gmem_read_raw(u64 gva, void* dst, u64 size) {
+    (void)gva;
+    if (dst && size) memset(dst, 0, (size_t)size);
+}
+static int vk_depth;
+static void nvn_asagiri_range_flush_deferred(void);
+static int vk_lock_depth(void) { return vk_depth; }
+static void mock_vk_lock(void) { vk_depth++; }
+static void mock_vk_unlock(void) {
+    assert(vk_depth > 0);
+    if (!--vk_depth) nvn_asagiri_range_flush_deferred();
+}
+#define vk_lock() mock_vk_lock()
+#define vk_unlock() mock_vk_unlock()
+static struct { int (*stream_incr_overlap)(u32); void (*stream_end)(void); void (*stream_run)(int);
+                int (*mem_pending)(u64, u64); void (*cs_mem_need)(u64, u64); void (*gfx_mem_need)(u64, u64);
+                void (*release_need)(u64, u64); int (*release_read)(u64, void*, u64); }
+    renderer = {overlap, end, run, NULL, mock_cs_mem_need, mock_gfx_mem_need, mock_release_need, mock_release_read},
+    *g_renderer = &renderer;
 #define before_write_note(...) ((void)0)
 #define vk_release_before_write(a,n) (assert((a) == 8 && (n) == 4), overwrites++)
 #define vk_release_need(a,n) (assert((a) == 8 && (n) == 4), needs++)
@@ -90,7 +138,60 @@ static void (*g_gpu_before_write)(u64, u64, int);
 #define copy_runs_checked(a,d,s,n,c) ((s) != NULL)
 typedef enum { GPU_WRITER_OTHER } GpuWriter;
 #define gpu_mem_written_by(a,n,who) assert((who) == GPU_WRITER_OTHER)
-''' + writes + frame + r'''
+enum { ASAGIRI_READ = 1, ASAGIRI_WRITE, ASAGIRI_READ_ALL, ASAGIRI_WRITE_ALL };
+typedef struct { int kind; u64 addr; u64 len; } AsagiriEvent;
+enum { ASAGIRI_EVENT_MAX = 64 };
+static AsagiriEvent asagiri_events[ASAGIRI_EVENT_MAX];
+static int asagiri_count;
+static AsagiriEvent deferred_events[ASAGIRI_EVENT_MAX];
+static int deferred_count;
+static void asagiri_reset(void) {
+    memset(asagiri_events, 0, sizeof asagiri_events);
+    memset(deferred_events, 0, sizeof deferred_events);
+    asagiri_count = 0;
+    deferred_count = 0;
+}
+static void asagiri_record(int kind, u64 addr, u64 len) {
+    assert(asagiri_count < ASAGIRI_EVENT_MAX);
+    asagiri_events[asagiri_count++] = (AsagiriEvent){kind, addr, len};
+}
+static void defer_record(int kind, u64 addr, u64 len) {
+    assert(deferred_count < ASAGIRI_EVENT_MAX);
+    deferred_events[deferred_count++] = (AsagiriEvent){kind, addr, len};
+}
+static void nvn_asagiri_range_need_read(u64 addr, u64 len) {
+    asagiri_record(ASAGIRI_READ, addr, len);
+}
+static void nvn_asagiri_range_need_write(u64 addr, u64 len) {
+    asagiri_record(ASAGIRI_WRITE, addr, len);
+}
+static void nvn_asagiri_range_need_read_all(void) {
+    asagiri_record(ASAGIRI_READ_ALL, 0, 0);
+}
+static void nvn_asagiri_range_defer_read(u64 addr, u64 len) {
+    defer_record(ASAGIRI_READ, addr, len);
+}
+static void nvn_asagiri_range_defer_write(u64 addr, u64 len) {
+    defer_record(ASAGIRI_WRITE, addr, len);
+}
+static void nvn_asagiri_range_defer_read_all(void) {
+    defer_record(ASAGIRI_READ_ALL, 0, 0);
+}
+static void nvn_asagiri_range_defer_write_all(void) {
+    defer_record(ASAGIRI_WRITE_ALL, 0, 0);
+}
+static void nvn_asagiri_range_flush_deferred(void) {
+    for (int i = 0; i < deferred_count; i++)
+        asagiri_record(deferred_events[i].kind, deferred_events[i].addr, deferred_events[i].len);
+    deferred_count = 0;
+}
+static int mock_asagiri_active = 1;
+static int nvn_asagiri_active(void) { return mock_asagiri_active; }
+static int mock_gpu_lock_mine_value;
+static int mock_gpu_lock_mine(void) { return mock_gpu_lock_mine_value; }
+static int (*gpu_lock_mine)(void) = mock_gpu_lock_mine;
+#define LOG_LIMIT(n, ...) ((void)0)
+''' + writes + "\n" + reads + frame + r'''
 int main(void) {
     const char *inputs[] = {NULL, "0", "1", "2", "3", "4", "5", "6", "7", "", "01", "10", " 1", "1 ", "-1", "8"};
     for (unsigned i = 0; i < sizeof inputs / sizeof *inputs; i++) {
@@ -108,11 +209,19 @@ int main(void) {
         g_perf_pipe_overlap = mode;
         g_gpu_before_write = vkr_before_write;
         needs = overwrites = 0;
+        asagiri_reset();
         gmem_before_write(8, 4); /* span can have holes */
         assert(needs == 1 && !overwrites);
+        assert(asagiri_count == 2);
+        assert(asagiri_events[0].kind == ASAGIRI_READ && asagiri_events[0].addr == 8 && asagiri_events[0].len == 4);
+        assert(asagiri_events[1].kind == ASAGIRI_WRITE && asagiri_events[1].addr == 8 && asagiri_events[1].len == 4);
         assert(!gmem_write(8, &mode, 4));
+        assert(asagiri_count == 3);
+        assert(asagiri_events[2].kind == ASAGIRI_WRITE && asagiri_events[2].addr == 8 && asagiri_events[2].len == 4);
         assert(!gmem_write_raw_if_changed(8, &mode, 4, NULL));
         assert(overwrites == (mode & 2) && needs + overwrites == 3);
+        assert(asagiri_count == 4);
+        assert(asagiri_events[3].kind == ASAGIRI_WRITE && asagiri_events[3].addr == 8 && asagiri_events[3].len == 4);
         assert(vk_pipe_overlap_can_fire(mode, 1, 0, 8, 0, 1, 1) == (mode & 1));
         assert(vk_pipe_overlap_supersede(mode) == !!(mode & 2));
         assert(!vk_pipe_overlap_slice_now(mode, 0, 99, 100));
@@ -120,6 +229,86 @@ int main(void) {
         assert(vk_pipe_overlap_slice_now(mode, 1, 100, 100) == !(mode & 4));
         assert(vk_pipe_overlap_slice_now(mode, 1, 799, 100) == !(mode & 4));
         assert(vk_pipe_overlap_slice_now(mode, 1, 800, 100));
+    }
+    for (int overwrite = 0; overwrite <= 1; overwrite++) {
+        needs = overwrites = 0;
+        asagiri_reset();
+        vkr_before_write(8, 0, overwrite);
+        assert(!needs && !overwrites);
+        assert(asagiri_count == 1 && asagiri_events[0].kind == ASAGIRI_READ_ALL);
+    }
+    /* vkr_before_write at depth 0 sends at once; depth >= 1 defers until the outermost vk_unlock. */
+    g_perf_pipe_overlap = 0;
+    for (int overwrite = 0; overwrite <= 1; overwrite++) {
+        for (int locked = 0; locked <= 1; locked++) {
+            vk_depth = 0;
+            asagiri_reset();
+            needs = overwrites = 0;
+            if (locked) mock_vk_lock();
+            vkr_before_write(8, 4, overwrite);
+            const int expected = overwrite ? 1 : 2;
+            if (!locked) {
+                assert(asagiri_count == expected && deferred_count == 0);
+                if (!overwrite) assert(asagiri_events[0].kind == ASAGIRI_READ);
+                assert(asagiri_events[expected - 1].kind == ASAGIRI_WRITE);
+            } else {
+                assert(asagiri_count == 0 && deferred_count == expected);
+                assert(vk_lock_depth() == 1);
+                mock_vk_unlock();
+                assert(vk_lock_depth() == 0 && deferred_count == 0 && asagiri_count == expected);
+                if (!overwrite) assert(asagiri_events[0].kind == ASAGIRI_READ);
+                assert(asagiri_events[expected - 1].kind == ASAGIRI_WRITE);
+            }
+        }
+    }
+    /* Depth 2 defers too; only the outermost unlock flushes, in order. */
+    vk_depth = 0;
+    asagiri_reset();
+    mock_vk_lock();
+    mock_vk_lock();
+    vkr_before_write(8, 4, 0);
+    vkr_before_write(8, 0, 1);
+    assert(asagiri_count == 0 && deferred_count == 3);
+    mock_vk_unlock();
+    assert(vk_lock_depth() == 1 && asagiri_count == 0 && deferred_count == 3);
+    mock_vk_unlock();
+    assert(vk_lock_depth() == 0 && deferred_count == 0 && asagiri_count == 3);
+    assert(asagiri_events[0].kind == ASAGIRI_READ && asagiri_events[0].addr == 8 && asagiri_events[0].len == 4);
+    assert(asagiri_events[1].kind == ASAGIRI_WRITE && asagiri_events[1].addr == 8 && asagiri_events[1].len == 4);
+    assert(asagiri_events[2].kind == ASAGIRI_READ_ALL);
+    /* gmem_read: all three early returns and the fall-through emit one read report or one defer. */
+    for (int path = 0; path < 4; path++) {
+        for (int locked = 0; locked <= 1; locked++) {
+            asagiri_reset();
+            g_cs_any = g_gfx_any = g_gfx_held_any = g_gfx_img_any = g_gpu_releases = 0;
+            mock_mem_pending_result = 1;
+            mock_release_read_result = 0;
+            mock_cs_need_calls = mock_gfx_need_calls = mock_release_need_calls = mock_release_read_calls = 0;
+            mock_gpu_lock_mine_value = locked;
+            mock_asagiri_active = 1;
+            if (path == 0) {
+                g_cs_any = 1;
+                mock_mem_pending_result = 0;
+            } else if (path == 1) {
+                g_gpu_releases = 1;
+                mock_release_read_result = 1;
+            } else if (path == 2) {
+                g_gpu_releases = 1;
+                mock_release_read_result = -1;
+            }
+            u8 dst[4];
+            (void)gmem_read(8, dst, 4);
+            if (!locked) {
+                assert(asagiri_count == 1 && deferred_count == 0);
+                assert(asagiri_events[0].kind == ASAGIRI_READ && asagiri_events[0].addr == 8 &&
+                       asagiri_events[0].len == 4);
+            } else {
+                assert(asagiri_count == 0 && deferred_count == 1);
+                assert(deferred_events[0].kind == ASAGIRI_READ && deferred_events[0].addr == 8 &&
+                       deferred_events[0].len == 4);
+            }
+            if (path == 1 || path == 2) assert(mock_release_read_calls == 1);
+        }
     }
     Channel ch = {7};
     for (int i = 0; i < 64; i++) {
@@ -133,6 +322,395 @@ int main(void) {
     }
 }
 '''
+fix2_funcs = "\n".join([function("nvn/nvn_native.c", "static int queue_pool_create(uint64_t size, uint64_t* storage, uint64_t* gpu) {"),
+                        function("nvn/nvn_native.c", "static uint64_t memory_pool_va_size("),
+                        function("nvn/nvn_native.c", "static void pool_unmap_ranges("),
+                        function("nvn/nvn_native.c", "static int pool_record_put("),
+                        function("nvn/nvn_native.c", "static void h_memory_pool_finalize("),
+                        function("nvn/nvn_native.c", "static int apply_virtual_range("),
+                        function("nvn/nvn_native.c", "static int map_virtual_batch("),
+                        function("nvn/nvn_native.c", "static void h_memory_pool_map_virtual("),
+                        function("nvn/nvn_native.c", "static int dispatch_scratch_get(")])
+fix2_code = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef uint8_t u8;
+static int failures;
+#define CHECK(cond) do { if (!(cond)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
+#define LOG_LIMIT(n, ...) ((void)(n))
+#define QUEUE_LOG_LIMIT 1u
+#define REPLAY_LOG_LIMIT 1u
+#define POOL_MAP_VIRTUAL_LOG_LIMIT 32u
+#define BUFFER_INDEX_LOG_LIMIT 8u
+#define NVN_POOL_PAGE_SIZE 0x1000u
+#define NVN_POOL_VIRTUAL 1u
+#define NVN_POOL_VIRTUAL_PAGE_SIZE 0x10000u
+#define NVN_DISPATCH_SCRATCH_BYTES NVN_POOL_PAGE_SIZE
+#define NVN_POOL_MAP_VIRTUAL_BATCH 4u
+#define NVN_POOL_MAP_VIRTUAL_REQUEST_BYTES 0x28u
+#define MS_STATIC 0
+#define PERM_RW 3
+typedef struct PMutex { const char* name; } PMutex;
+static PMutex objs_lock = {"objs"}, virtual_map_lock = {"virtual_map"}, dispatch_scratch_lock = {"dispatch"};
+static int virtual_depth, objs_depth, dispatch_depth;
+enum { LOCK_VIRTUAL = 1, LOCK_OBJS = 2, LOCK_DISPATCH = 3 };
+static int lock_events[64], lock_event_count;
+static void lock_event(int code) {
+    assert(lock_event_count < (int)(sizeof lock_events / sizeof *lock_events));
+    lock_events[lock_event_count++] = code;
+}
+static void pm_lock(PMutex* m) {
+    if (m == &virtual_map_lock) { virtual_depth++; lock_event(LOCK_VIRTUAL); }
+    else if (m == &objs_lock) { objs_depth++; lock_event(LOCK_OBJS); }
+    else if (m == &dispatch_scratch_lock) { dispatch_depth++; lock_event(LOCK_DISPATCH); }
+    else assert(0);
+}
+static void pm_unlock(PMutex* m) {
+    if (m == &virtual_map_lock) { assert(virtual_depth > 0); virtual_depth--; }
+    else if (m == &objs_lock) { assert(objs_depth > 0); objs_depth--; }
+    else if (m == &dispatch_scratch_lock) { assert(dispatch_depth > 0); dispatch_depth--; }
+    else assert(0);
+}
+static void objs_lock_take(void) { pm_lock(&objs_lock); }
+typedef enum { NVN_OBJ_NONE = 0, NVN_OBJ_MEMORY_POOL = 1 } NvnObjKind;
+typedef struct {
+    uint64_t device, storage, size, gpu_address, block_linear_address;
+    uint32_t flags, page_count;
+    uint64_t* page_cpu;
+} MemoryPoolRec;
+typedef struct { uint32_t kind, generation; void* data; } NvnObj;
+typedef struct NvnObjTab { int dummy; } NvnObjTab;
+static NvnObjTab objs;
+typedef struct { int used; uint64_t addr; NvnObj obj; } TestObjNode;
+static TestObjNode test_nodes[8];
+static NvnObj* test_node_obj(uint64_t addr) {
+    for (int i = 0; i < 8; i++)
+        if (test_nodes[i].used && test_nodes[i].addr == addr) return &test_nodes[i].obj;
+    return NULL;
+}
+static NvnObj* nvn_objtab_find(NvnObjTab* tab, uint64_t addr) { (void)tab; return test_node_obj(addr); }
+static NvnObj* nvn_objtab_put(NvnObjTab* tab, uint64_t addr, NvnObjKind kind, size_t size) {
+    (void)tab;
+    TestObjNode* node = NULL;
+    for (int i = 0; i < 8; i++)
+        if (test_nodes[i].used && test_nodes[i].addr == addr) node = &test_nodes[i];
+    if (!node) {
+        for (int i = 0; i < 8; i++)
+            if (!test_nodes[i].used) { node = &test_nodes[i]; break; }
+        if (!node) return NULL;
+        memset(node, 0, sizeof *node);
+        node->used = 1;
+        node->addr = addr;
+        node->obj.generation = 0;
+    } else {
+        free(node->obj.data);
+        node->obj.data = NULL;
+    }
+    node->obj.kind = (uint32_t)kind;
+    node->obj.generation++;
+    node->obj.data = calloc(1, size);
+    return &node->obj;
+}
+static int nvn_objtab_remove(NvnObjTab* tab, uint64_t addr) {
+    (void)tab;
+    for (int i = 0; i < 8; i++) {
+        if (test_nodes[i].used && test_nodes[i].addr == addr) {
+            free(test_nodes[i].obj.data);
+            memset(&test_nodes[i], 0, sizeof test_nodes[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+static const MemoryPoolRec* known_record(uint64_t addr, NvnObjKind kind) {
+    NvnObj* o = test_node_obj(addr);
+    return o && o->kind == (uint32_t)kind ? o->data : NULL;
+}
+static int nvn_pool_range_fits(uint64_t size, uint64_t offset, uint64_t length) {
+    return offset <= size && length <= size - offset;
+}
+typedef struct {
+    uint64_t physical_pool, physical_offset, virtual_offset, size;
+    uint32_t flags;
+} NvnMapVirtualRequest;
+typedef struct {
+    uint64_t virtual_base, physical_base, physical_pool, physical_offset, size;
+    uint32_t pages;
+} NvnMapVirtualRange;
+enum { NVN_MAP_VIRTUAL_OK = 0, NVN_MAP_VIRTUAL_SKIP = 1 };
+typedef int NvnMapVirtualResult;
+static uint8_t test_request_mem[0x100];
+static uint64_t gr64(uint64_t at) {
+    uint64_t v = 0;
+    assert(at + 8u <= sizeof test_request_mem);
+    memcpy(&v, test_request_mem + at, sizeof v);
+    return v;
+}
+static uint32_t gr32(uint64_t at) {
+    uint32_t v = 0;
+    assert(at + 4u <= sizeof test_request_mem);
+    memcpy(&v, test_request_mem + at, sizeof v);
+    return v;
+}
+static u32 nvn_pool_map_virtual_batch(u32 count, u32 done) { return done < count ? 1u : 0u; }
+static int native_guest_readable(u64 addr, u64 size) { (void)addr; (void)size; return 1; }
+static NvnMapVirtualResult nvn_memory_pool_map_virtual_range(const NvnMapVirtualRequest* request, u64 pool_gpu,
+                                                             u64 pool_size, NvnMapVirtualRange* out) {
+    (void)pool_size;
+    memset(out, 0, sizeof *out);
+    if (!request || !request->physical_pool) {
+        out->virtual_base = pool_gpu + (request ? request->virtual_offset : 0);
+        out->size = request ? request->size : 0;
+        out->pages = (uint32_t)(out->size / NVN_POOL_VIRTUAL_PAGE_SIZE);
+        return NVN_MAP_VIRTUAL_OK;
+    }
+    out->physical_pool = request->physical_pool;
+    out->physical_offset = request->physical_offset;
+    out->virtual_base = pool_gpu + request->virtual_offset;
+    out->size = request->size;
+    out->pages = (uint32_t)(request->size / NVN_POOL_VIRTUAL_PAGE_SIZE);
+    return NVN_MAP_VIRTUAL_OK;
+}
+/* ------------------------------------------------------------ GPU, object and Asagiri mocks */
+typedef struct NvnBufferIndexMap { int dummy; } NvnBufferIndexMap;
+static NvnBufferIndexMap buffer_index_map;
+static int nvn_buffer_index_pool_set(NvnBufferIndexMap* map, u64 pool, u32 generation, u64 gpu, u64 size) {
+    (void)map; (void)pool; (void)generation; (void)gpu; (void)size;
+    return 1;
+}
+static void objs_epoch_bump(void) {}
+static void fatal(const char* fmt, ...) { (void)fmt; abort(); }
+static int object_changed_calls, object_removed_calls;
+static u32 last_object_generation;
+static void nvn_asagiri_object_changed(NvnObjKind kind, u64 address, u32 generation) {
+    (void)kind; (void)address;
+    object_changed_calls++;
+    last_object_generation = generation;
+}
+static void nvn_asagiri_object_removed(NvnObjKind kind, u64 address, u32 generation) {
+    (void)kind; (void)address;
+    object_removed_calls++;
+    last_object_generation = generation;
+}
+static uint64_t dispatch_scratch_gpu;
+static uint8_t dispatch_scratch_ready, dispatch_scratch_failed;
+static u64 kmem_alloc_result, va_alloc_result;
+static int gpu_map_result, gpu_map_calls, gpu_unmap_calls, gpu_va_free_calls;
+static u64 last_map_gva, last_map_cpu, last_unmap_gva, last_unmap_cpu, last_va_freed;
+static void (*gpu_map_hook)(void);
+static void (*gpu_unmap_hook)(void);
+static int expect_virtual_lock;
+static u64 kmem_alloc(u64 size, int state, int perm) {
+    (void)size; (void)state; (void)perm;
+    return kmem_alloc_result;
+}
+static u64 nvn_gpu_va_alloc(u64 size, u64 page) {
+    (void)size; (void)page;
+    return va_alloc_result;
+}
+static void nvn_gpu_va_free(u64 address, u64 size) {
+    (void)size;
+    gpu_va_free_calls++;
+    last_va_freed = address;
+}
+static int nvn_gpu_map_range(u64 gva, u64 cpu, u64 size) {
+    (void)size;
+    CHECK(objs_depth == 0);
+    if (expect_virtual_lock) CHECK(virtual_depth == 1);
+    gpu_map_calls++;
+    last_map_gva = gva;
+    last_map_cpu = cpu;
+    if (gpu_map_hook) gpu_map_hook();
+    return gpu_map_result;
+}
+static void nvn_gpu_unmap_range(u64 gva, u64 cpu, u64 size) {
+    (void)size;
+    CHECK(objs_depth == 0);
+    if (expect_virtual_lock) CHECK(virtual_depth == 1);
+    gpu_unmap_calls++;
+    last_unmap_gva = gva;
+    last_unmap_cpu = cpu;
+    if (gpu_unmap_hook) gpu_unmap_hook();
+}
+static void test_reset(void) {
+    for (int i = 0; i < 8; i++) {
+        if (!test_nodes[i].used) continue;
+        if (test_nodes[i].obj.kind == (uint32_t)NVN_OBJ_MEMORY_POOL && test_nodes[i].obj.data) {
+            MemoryPoolRec* rec = test_nodes[i].obj.data;
+            if (rec->page_cpu) free(rec->page_cpu);
+        }
+        free(test_nodes[i].obj.data);
+    }
+    memset(test_nodes, 0, sizeof test_nodes);
+    virtual_depth = objs_depth = dispatch_depth = 0;
+    lock_event_count = 0;
+    gpu_map_calls = gpu_unmap_calls = gpu_va_free_calls = 0;
+    gpu_map_hook = gpu_unmap_hook = NULL;
+    gpu_map_result = 1;
+    expect_virtual_lock = 0;
+    kmem_alloc_result = 0x100000;
+    va_alloc_result = 0x200000;
+    dispatch_scratch_gpu = 0;
+    dispatch_scratch_ready = dispatch_scratch_failed = 0;
+    object_changed_calls = object_removed_calls = 0;
+    last_object_generation = 0;
+    memset(test_request_mem, 0, sizeof test_request_mem);
+}
+static MemoryPoolRec* add_pool(uint64_t addr, uint32_t flags, uint64_t gpu_address, uint64_t size, uint32_t pages) {
+    NvnObj* o = nvn_objtab_put(&objs, addr, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec));
+    assert(o && o->data);
+    MemoryPoolRec* rec = o->data;
+    rec->flags = flags;
+    rec->gpu_address = gpu_address;
+    rec->size = size;
+    if (flags & NVN_POOL_VIRTUAL) {
+        rec->page_count = pages;
+        rec->page_cpu = calloc(pages ? pages : 1u, sizeof *rec->page_cpu);
+        assert(rec->page_cpu != NULL);
+    }
+    return rec;
+}
+static void set_virtual_request(uint64_t physical_pool, uint64_t physical_offset, uint64_t virtual_offset,
+                                uint64_t size) {
+    memset(test_request_mem, 0, sizeof test_request_mem);
+    memcpy(test_request_mem + 0, &physical_pool, 8);
+    memcpy(test_request_mem + 8, &physical_offset, 8);
+    memcpy(test_request_mem + 16, &virtual_offset, 8);
+    memcpy(test_request_mem + 24, &size, 8);
+}
+static uint64_t replace_generation_addr;
+static void replace_pool_hook(void) {
+    NvnObj* o = test_node_obj(replace_generation_addr);
+    if (!o) return;
+    MemoryPoolRec* old = o->data;
+    uint64_t* old_pages = old ? old->page_cpu : NULL;
+    NvnObj* fresh = nvn_objtab_put(&objs, replace_generation_addr, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec));
+    if (fresh && fresh->data) {
+        MemoryPoolRec* rec = fresh->data;
+        rec->flags = NVN_POOL_VIRTUAL;
+        rec->gpu_address = 0x7150000;
+        rec->size = 0x10000;
+        rec->page_count = 1;
+        rec->page_cpu = calloc(1, sizeof *rec->page_cpu);
+        assert(rec->page_cpu != NULL);
+    }
+    free(old_pages);
+}
+typedef struct { u64 x[5]; } CPU;
+/* ------------------------------------------------------------ Fix 2 lock tests */
+static void test_queue_pool_and_dispatch_arena(void) {
+    test_reset();
+    u64 storage = 0, gpu = 0;
+    kmem_alloc_result = 0x100000;
+    va_alloc_result = 0x200000;
+    CHECK(queue_pool_create(0x100, &storage, &gpu) == 1);
+    CHECK(storage == 0x100000 && gpu == 0x200000);
+    CHECK(gpu_map_calls == 1 && last_map_gva == 0x200000 && last_map_cpu == 0x100000);
+    CHECK(lock_event_count == 0 && objs_depth == 0 && virtual_depth == 0);
+    test_reset();
+    kmem_alloc_result = 0x300000;
+    va_alloc_result = 0x400000;
+    u64 arena = 0;
+    CHECK(dispatch_scratch_get(&arena) == 1);
+    CHECK(arena == 0x400000 && gpu_map_calls == 1);
+    CHECK(lock_event_count >= 1 && lock_events[0] == LOCK_DISPATCH);
+    for (int i = 0; i < lock_event_count; i++) CHECK(lock_events[i] != LOCK_OBJS);
+    CHECK(dispatch_depth == 0 && objs_depth == 0 && virtual_depth == 0);
+}
+static void test_virtual_map_lock_order(void) {
+    test_reset();
+    MemoryPoolRec* physical = add_pool(0x500, 0, 0x000000, 0x10000, 0);
+    physical->storage = 0x800000;
+    MemoryPoolRec* virtual_pool = add_pool(0x400, NVN_POOL_VIRTUAL, 0x7000000, 0x10000, 1);
+    set_virtual_request(0x500, 0, 0, 0x10000);
+    expect_virtual_lock = 1;
+    CPU c = {.x = {0x400, 1, 0}};
+    h_memory_pool_map_virtual(&c, 0);
+    CHECK(c.x[0] == 1);
+    CHECK(virtual_pool->page_cpu[0] == 0x800000);
+    CHECK(gpu_map_calls == 1 && last_map_gva == 0x7000000 && last_map_cpu == 0x800000);
+    CHECK(lock_event_count >= 2 && lock_events[0] == LOCK_VIRTUAL && lock_events[1] == LOCK_OBJS);
+    CHECK(virtual_depth == 0 && objs_depth == 0);
+}
+static void test_virtual_map_generation_recheck(void) {
+    test_reset();
+    MemoryPoolRec* physical = add_pool(0x501, 0, 0x000000, 0x10000, 0);
+    physical->storage = 0x810000;
+    add_pool(0x401, NVN_POOL_VIRTUAL, 0x7100000, 0x10000, 1);
+    const uint32_t old_generation = test_node_obj(0x401)->generation;
+    replace_generation_addr = 0x401;
+    gpu_map_hook = replace_pool_hook;
+    set_virtual_request(0x501, 0, 0, 0x10000);
+    expect_virtual_lock = 1;
+    CPU c = {.x = {0x401, 1, 0}};
+    h_memory_pool_map_virtual(&c, 0);
+    CHECK(c.x[0] == 0);
+    CHECK(gpu_map_calls == 1 && gpu_unmap_calls == 1);
+    CHECK(last_map_gva == 0x7100000 && last_unmap_gva == 0x7100000 && last_unmap_cpu == 0x810000);
+    NvnObj* after = test_node_obj(0x401);
+    CHECK(after != NULL && after->generation == old_generation + 1);
+    CHECK(after && ((const MemoryPoolRec*)after->data)->page_cpu[0] == 0);
+    CHECK(virtual_depth == 0 && objs_depth == 0);
+}
+static void test_virtual_finalize_exclusion(void) {
+    test_reset();
+    MemoryPoolRec* virtual_pool = add_pool(0x402, NVN_POOL_VIRTUAL, 0x7200000, 0x10000, 1);
+    virtual_pool->page_cpu[0] = 0x910000;
+    expect_virtual_lock = 1;
+    CPU c = {.x = {0x402, 0, 0}};
+    h_memory_pool_finalize(&c, 0);
+    CHECK(gpu_unmap_calls == 1 && last_unmap_gva == 0x7200000 && last_unmap_cpu == 0x910000);
+    CHECK(test_node_obj(0x402) == NULL);
+    CHECK(object_removed_calls == 1);
+    CHECK(lock_event_count >= 2 && lock_events[0] == LOCK_VIRTUAL && lock_events[1] == LOCK_OBJS);
+    CHECK(virtual_depth == 0 && objs_depth == 0);
+}
+static void test_pool_replacement_exclusion(void) {
+    test_reset();
+    MemoryPoolRec* virtual_pool = add_pool(0x403, NVN_POOL_VIRTUAL, 0x7300000, 0x10000, 1);
+    virtual_pool->page_cpu[0] = 0x920000;
+    const uint32_t old_generation = test_node_obj(0x403)->generation;
+    MemoryPoolRec replacement;
+    memset(&replacement, 0, sizeof replacement);
+    replacement.gpu_address = 0x7400000;
+    replacement.block_linear_address = 0x7401000;
+    replacement.storage = 0x930000;
+    replacement.size = 0x1000;
+    expect_virtual_lock = 1;
+    CHECK(pool_record_put(0x403, &replacement) == 1);
+    CHECK(gpu_unmap_calls == 1 && last_unmap_gva == 0x7300000 && last_unmap_cpu == 0x920000);
+    CHECK(gpu_va_free_calls == 1 && last_va_freed == 0x7300000);
+    NvnObj* after = test_node_obj(0x403);
+    CHECK(after != NULL && after->generation == old_generation + 1);
+    CHECK(after && ((const MemoryPoolRec*)after->data)->gpu_address == 0x7400000);
+    CHECK(object_changed_calls == 1 && last_object_generation == (after ? after->generation : 0));
+    CHECK(lock_event_count >= 2 && lock_events[0] == LOCK_VIRTUAL && lock_events[1] == LOCK_OBJS);
+    CHECK(virtual_depth == 0 && objs_depth == 0);
+}
+int main(void) {
+    test_queue_pool_and_dispatch_arena();
+    test_virtual_map_lock_order();
+    test_virtual_map_generation_recheck();
+    test_virtual_finalize_exclusion();
+    test_pool_replacement_exclusion();
+    test_reset();
+    if (failures) {
+        printf("%d failures\n", failures);
+        return 1;
+    }
+    printf("fix2 locks: ok\n");
+    return 0;
+}
+'''
+fix2_mocks, fix2_tests = fix2_code.split("/* ------------------------------------------------------------ Fix 2 lock tests */")
+fix2_program = (fix2_mocks + "\n/* ------------------------------------------------------------ Fix 2 lock tests */\n" +
+                fix2_funcs + fix2_tests)
+
 with tempfile.TemporaryDirectory() as temp:
     source = Path(temp) / "overlap.c"
     source.write_text(code)
@@ -141,4 +719,9 @@ with tempfile.TemporaryDirectory() as temp:
         subprocess.run((sys.argv[1:] or ["cc"]) + [f"-DTEST_APPLE={apple}", "-I", str(src),
                                                    str(source), "-o", str(exe)], check=True)
         subprocess.run([exe], check=True)
+    source2 = Path(temp) / "fix2.c"
+    source2.write_text(fix2_program)
+    exe2 = source2.with_suffix(".exe")
+    subprocess.run((sys.argv[1:] or ["cc"]) + [str(source2), "-o", str(exe2)], check=True)
+    subprocess.run([exe2], check=True)
 print("pipe_overlap PASS")
