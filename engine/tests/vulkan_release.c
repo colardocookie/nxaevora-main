@@ -299,22 +299,28 @@ u64 vk_compute_put_aside(void) {
 int vk_buf_pending_any(void) { return pending; }
 int vk_buf_pending_landing(void) { return pending; }
 /* another storage result pending over the range read (vk_release_read waits for it instead) */
+static int raw_reads, inject_write, pending_checks;
 int vk_compute_pending(u64 a, u64 n) {
     (void)a;
     (void)n;
-    return other_pending;
+    pending_checks++;
+    return other_pending == 1;
 }
 int vk_buf_pending(u64 a, u64 n) {
     (void)a;
     (void)n;
-    return 0;
+    return other_pending == 2;
 }
 int vk_gfx_image_pending(u64 a, u64 n) {
     (void)a;
     (void)n;
-    return 0;
+    if (inject_write) __atomic_store_n(&g_rperforming, 1, __ATOMIC_RELEASE);
+    return other_pending == 3;
 }
-void gmem_read_raw(u64 address, void* data, u64 size) { memcpy(data, memory + gmmu_translate(address), size); }
+void gmem_read_raw(u64 address, void* data, u64 size) {
+    raw_reads++;
+    memcpy(data, memory + gmmu_translate(address), size);
+}
 int vk_buf_pending_unsubmitted(void) { return unsubmitted; }
 /* a submit: what was recorded becomes the last submission */
 void vk_submit(u64 a, u64 b, u64 c) {
@@ -1065,6 +1071,18 @@ int main(int argc, char** argv) {
     mapping = 4096; /* 0x10000 and 0x20000 name the same page */
     pending = 1;
     u64 waited = waited_graphics;
+    assert(vk_report_word(0x10040, &word) && !word);
+    int reads = raw_reads;
+    for (other_pending = 1; other_pending <= 3; other_pending++) assert(!vk_report_word(0x10040, &word));
+    other_pending = 0;
+    assert(!vk_report_read(UINT64_MAX - 2, &word, 4) && !vk_report_read(0x10040, &word, 0));
+    inject_write = 1;
+    assert(!vk_report_word(0x10040, &word) && vk_release_writing());
+    inject_write = 0;
+    int checks = pending_checks;
+    assert(!vk_report_word(0x10040, &word) && checks == pending_checks && reads == raw_reads);
+    __atomic_store_n(&g_rperforming, 0, __ATOMIC_RELEASE);
+    u64 report_head = vk_release_head();
     value = 21;
     vk_release_write(0x10040, &value, 1);
     value = 23;
@@ -1076,6 +1094,9 @@ int main(int argc, char** argv) {
     assert(vk_release_read(0x10040, got, 3) == 1 && got[0] == 25 && got[1] == 23 && got[2] == 9);
     assert(waited_graphics == waited && memory[4096 + 0x40] == 0 && g_rhead == g_rtail + 3 &&
            g_vk_release_forwards == 1);
+    assert(vk_release_head() == report_head + 3);
+    assert(vk_report_word(0x10040, &word) && (word & 0xffffffu) == 0x091719);
+    assert(!vk_report_word(0x20040, &word));
     assert(vk_release_read(0x20040, got, 1) == -1);
     other_pending = 1;
     assert(vk_release_read(0x10040, got, 1) == -1 && vk_release_read(0x10060, got, 1) == 0);

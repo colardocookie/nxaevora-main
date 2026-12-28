@@ -93,6 +93,9 @@ typedef struct Renderer {
        count not known yet, another pending result there, the same memory through another GPU address), and the caller
        waits for it (release_need). dst gets guest bytes, as from gmem_read */
     int (*release_read)(u64 a, void* dst, u64 n);
+    int (*report_word)(u64 a, u32* w);             /* stream's 32-bit word at a without waiting; 1 with *w set */
+    int (*report_read)(u64 a, void* dst, u32 len); /* stream's bytes [a, a + len) without waiting; 1 with dst set */
+    u64 (*report_gen)(void);                       /* monotonic generation invalidating CcSpan across results/maps/releases */
     u32 (*release_value)(u32 id); /* completed and queued increments, read consistently */
     /* the render enable (3D 0x556 IF_EQUAL when equal is set, else IF_NOT_EQUAL) compares the count at a with the one
        at a + 16, one side a samples-passed count not known yet, the other zero: NVN's occlusion test. -1 when that

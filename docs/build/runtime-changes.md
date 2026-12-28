@@ -9,6 +9,7 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| capture-counts | SNX_ARCEUS_PERF_CAPTURE_COUNTS defaults to 0. Mode 1 skips a single-word capture count release when the stream already holds the count. Mode 2 also reuses up to 16 bytes within one capture while mappings and pending results are unchanged. |
 | ww-scan | SNX_ARCEUS_PERF_WW_FAST defaults to 0. Bit 2 (4) widens Windows write-watch scans and history to 64 leaves and epochs. Bit 3 (8) scans up to 16 more wanted leaves without waiting. Values 0 through 15 reserve bits 0 and 1 for sub-leaf checks and baseline advancement. |
 | fix-312-dual-src-blend | Vulkan fragment shaders send the second blend source to location 0, index 1. Shader and pipeline keys distinguish this from a second render target. Unsupported blends use primary source factors. Tests check SPIR-V outputs, device limits and cache keys. |
 | fix-313-xfb-async | Vulkan capture draws wait for their graphics pipeline under both async settings. The recorder skips transform feedback around dropped draws and ends only a capture it started. Tests cover pending and failed binds, recovery and cached pipelines. |

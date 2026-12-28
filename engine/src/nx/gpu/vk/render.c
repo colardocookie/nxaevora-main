@@ -2017,6 +2017,8 @@ static GfxImageOut* g_img_out;
 static size_t g_img_count, g_img_cap;
 static _Thread_local int g_img_landing;
 _Atomic int g_gfx_img_any;
+static u64 g_img_adds;
+u64 vk_gfx_image_adds(void) { return __atomic_load_n(&g_img_adds, __ATOMIC_RELAXED); }
 static PendPages g_img_pages = {.also = &g_pend_any};
 static u32 g_img_unmapped;
 
@@ -2070,6 +2072,8 @@ static void image_record(Surf* surf, u8* original, u32 size) {
     if (npages < max_pages) g_img_unmapped++;
     g_img_out[g_img_count++] = (GfxImageOut){.surf = surf, .original = original, .size = size, .pages = pages,
                                              .npages = npages, .unmapped = npages < max_pages};
+    /* Partly unmapped images need not have a pending-page entry. */
+    __atomic_fetch_add(&g_img_adds, 1, __ATOMIC_RELAXED);
     g_gfx_img_any = 1;
 }
 static int image_overlaps(const GfxImageOut* out, u64 gva, u64 size) {

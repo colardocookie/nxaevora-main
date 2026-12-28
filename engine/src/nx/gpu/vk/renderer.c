@@ -39,6 +39,7 @@
 #include "nx/gpu/nvn/diag/nvn_measure.h"
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
+#include "nx/gpu/maxwell/capture_counts.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/vk/xfb_order.h"
@@ -133,7 +134,14 @@ static void vkr_mapping_begin(const GpuMapChange* ch) {
 }
 /* the pages changed count what is pending at the guest pages they show now. A change of guest memory (full) leaves
    the GMMU as it was: pending pages are compared by address, and freed memory is landed first */
+static u64 g_mapping_changes;
+static u64 vkr_report_gen(void) {
+    return __atomic_load_n(&g_pend_any.adds, __ATOMIC_RELAXED) + vk_gfx_image_adds() +
+           __atomic_load_n(&g_mapping_changes, __ATOMIC_RELAXED) + vk_release_head();
+}
+
 static void vkr_mapping_end(void) {
+    __atomic_fetch_add(&g_mapping_changes, 1, __ATOMIC_RELAXED);
     vk_buf_mapping_changed();
     pend_remap(g_mapping_gva, g_mapping_size);
     g_mapping_size = 0;
@@ -865,6 +873,11 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
             if (g_perf_times) vk_depth_fb_line(PRESENT_REPORT_FRAMES);
             if (g_perf_times && g_perf_defer_clear) vk_defer_clear_line(PRESENT_REPORT_FRAMES);
             vk_release_mask_line(PRESENT_REPORT_FRAMES);
+            if (g_perf_times && g_gpu_capture_counts) {
+                char cc[256];
+                cc_line(&g_capture_counts, PRESENT_REPORT_FRAMES, cc, sizeof cc);
+                LOG("%s\n", cc);
+            }
             vk_xfb_store_line(); /* XS-1, with the stores on */
             char cs_why[256];
             u64 cs_skipped = vk_cs_skipped(cs_why, sizeof cs_why);
@@ -1200,6 +1213,7 @@ static int vkr_load_targets(struct StateIo* io) {
 }
 static void vkr_reset(void) {
     vk_lock();
+    __atomic_fetch_add(&g_mapping_changes, 1, __ATOMIC_RELAXED);
     vk_barrier_mark_dirty();
     vk_render_end();
     vk_render_forget_state();
@@ -1247,6 +1261,9 @@ const Renderer vk_renderer = {
     .release_write = vk_release_write,
     .release_need = vk_release_need,
     .release_read = vk_release_read,
+    .report_word = vk_report_word,
+    .report_read = vk_report_read,
+    .report_gen = vkr_report_gen,
     .release_value = vk_release_value,
     .render_predicate = vk_render_predicate,
     .render_predicate_drop = vk_render_predicate_drop,

@@ -218,7 +218,11 @@ static void release_through(u64 gate, u64 cgate) {
         if (r.gva && !r.superseded) rix_track(&r, g_rtail, -1);
         g_rtail++;
         if (r.pred > 0) vk_query_pred_drop((u32)r.pred - 1); /* the draws recorded with it may still hold it */
-        if (r.gva && !r.superseded) pend_add(&g_rpages, r.gva, r.len, -1);
+        if (r.gva && !r.superseded) {
+            /* Publish the in-flight write before dropping its pending-page entry. */
+            __atomic_store_n(&g_rperforming, g_rperforming + 1, __ATOMIC_RELEASE);
+            pend_add(&g_rpages, r.gva, r.len, -1);
+        }
         if (!r.gva) {
             /* release_value sees the transfer from queued to completed atomically. */
             const u64 p0 = r0 ? plat_ns() : 0;
@@ -227,7 +231,6 @@ static void release_through(u64 gate, u64 cgate) {
             if (r.id < SYNC_N) g_rincr[r.id]--;
             if (g_perf_times) perf_tail_performed(&g_perf, g_rtail - 1, plat_ns());
         }
-        if (r.gva && !r.superseded) g_rperforming++;
         if (g_rtail == g_rhead && !g_rperforming) __atomic_store_n(&g_gpu_releases, 0, __ATOMIC_RELEASE);
         pm_unlock(&g_rlock);
         if (r.superseded) continue;
@@ -236,7 +239,7 @@ static void release_through(u64 gate, u64 cgate) {
             /* Write hooks can reenter. Keep readers taking vk_lock until the stamp is visible. */
             perform(&r);
             pm_lock(&g_rlock);
-            g_rperforming--;
+            __atomic_store_n(&g_rperforming, g_rperforming - 1, __ATOMIC_RELEASE);
             if (g_rtail == g_rhead && !g_rperforming) __atomic_store_n(&g_gpu_releases, 0, __ATOMIC_RELEASE);
             pm_unlock(&g_rlock);
         }
@@ -359,7 +362,7 @@ static void release(Release* r) {
         perf_tail_queued(&g_perf, g_rhead, r->gate, submitted, done, plat_ns());
     }
     g_rq[g_rhead % RQ_N] = *r;
-    g_rhead++;
+    __atomic_store_n(&g_rhead, g_rhead + 1, __ATOMIC_RELEASE);
     if (r->gva) pend_add(&g_rpages, r->gva, r->len, 1);
     if (!r->gva && r->id < SYNC_N) g_rincr[r->id]++;
     __atomic_store_n(&g_gpu_releases, 1, __ATOMIC_RELEASE);
@@ -774,6 +777,34 @@ int vk_release_read(u64 gva, void* dst, u64 len) {
     vk_unlock();
     return r;
 }
+u64 vk_release_head(void) { return __atomic_load_n(&g_rhead, __ATOMIC_ACQUIRE); }
+int vk_release_writing(void) { return __atomic_load_n(&g_rperforming, __ATOMIC_ACQUIRE) != 0; }
+
+/* Non-blocking stream view of [gva, gva + len): queued releases overlaid on guest RAM,
+   or guest RAM directly when no release is in flight or queued and no GPU result is pending. */
+int vk_report_read(u64 gva, void* dst, u32 len) {
+    if (!len || gva + len < gva) return 0;
+    vk_lock(); /* nested in vk_release_read, so nothing is queued or landed between the checks */
+    if (vk_release_writing()) {
+        vk_unlock();
+        return 0;
+    }
+    int r = vk_release_read(gva, dst, len);
+    if (!r) {
+        r = vk_compute_pending(gva, len) || vk_buf_pending(gva, len) || vk_gfx_image_pending(gva, len) ? -1 : 1;
+        if (vk_release_writing()) r = -1;
+        if (r > 0) gmem_read_raw(gva, dst, len);
+    }
+    vk_unlock();
+    return r > 0;
+}
+int vk_report_word(u64 gva, u32* w) {
+    u8 b[4] = {0};
+    if (!vk_report_read(gva, b, 4)) return 0;
+    *w = snx_ld_le32(b);
+    return 1;
+}
+
 void vk_release_need(u64 gva, u64 len) {
     if (len && __atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE)) release_match(gva, len, 0, 0);
 }

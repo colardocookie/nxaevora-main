@@ -55,6 +55,7 @@
 #include "nx/gpu/vk/rec_sync.h"
 #include "nx/gpu/vk/own_publish_batch.h"
 #include "nx/gpu/vk/stage_hash_skip.h"
+#include "nx/gpu/maxwell/capture_counts.h"
 #include "nx/gpu/vk/ww_fast.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
@@ -1014,6 +1015,9 @@ int snx_main(int argc, char** argv) {
         g_perf_stage_hash_skip =
             vk_stage_hash_skip_parse(apple_perf_env("SNX_ARCEUS_PERF_STAGE_HASH_SKIP", "1"), &hash_skip_bad);
         if (hash_skip_bad) WARN("SNX_ARCEUS_PERF_STAGE_HASH_SKIP expects 0 or 1, keeping off\n");
+        int cc_bad;
+        g_gpu_capture_counts = cc_mode_parse(getenv("SNX_ARCEUS_PERF_CAPTURE_COUNTS"), &cc_bad);
+        if (cc_bad) WARN("SNX_ARCEUS_PERF_CAPTURE_COUNTS expects 0, 1 or 2, keeping off\n");
         int ww_fast_bad;
         g_perf_ww_fast = vk_ww_fast_parse(getenv("SNX_ARCEUS_PERF_WW_FAST"), &ww_fast_bad);
         if (ww_fast_bad) WARN("SNX_ARCEUS_PERF_WW_FAST expects 0 through 15, keeping off\n");

@@ -413,6 +413,7 @@ extern int g_perf_cpu_fast; /* bit 0 reuses staged bytes, bit 1 skips clean dyna
 extern u32 g_perf_hold_walk; /* bitmask 0..7: inline HeldSet, disjoint side skip, shared rmap/held-only walk */
 extern int g_perf_pend_gain; /* bit 0 checks newly pending pages, bit 1 copies texture headers by word */
 extern int g_perf_draw_fast;
+extern int g_gpu_capture_counts;
 extern int g_perf_own_defer;
 extern int g_perf_write_subpage;
 void gpu_set_write_subpage(int mode);

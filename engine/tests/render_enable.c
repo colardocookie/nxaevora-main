@@ -144,6 +144,57 @@ static void report(u64 addr, u32 sel) {
     maxwell3d_method(&ch, 0x6C1, (u32)addr, 0);
     maxwell3d_method(&ch, 0x6C3, 2u | sel << 23, 1);
 }
+static int reads, unread;
+static u64 generation;
+static u64 gen(void) { return generation; }
+static int read_report(u64 a, void* dst, u32 n) {
+    reads++;
+    return !unread && !gmem_read(a, dst, n);
+}
+static int read_word(u64 a, u32* w) {
+    u8 b[4];
+    if (!read_report(a, b, 4)) return 0;
+    *w = snx_ld_le32(b);
+    return 1;
+}
+static void capture_reports(void) {
+    static const Renderer reports = {.report_word = read_word, .report_read = read_report, .report_gen = gen};
+    g_renderer = &reports;
+    const u64 a = VA + 512;
+    const u32 count = 26, short_count = count | (1u << 5); /* short_query at bit 28 */
+    for (int i = 0; i < 4; i++) gmem_w32(a + 4 * i, 1000);
+    before_writes = 0;
+    report(a, short_count);
+    assert(before_writes == 1 && !reads);
+    g_gpu_capture_counts = 1;
+    report(a, short_count);
+    report(a + 4, short_count);
+    assert(before_writes == 1 && reads == 2);
+    g_gpu_capture_counts = 2;
+    for (int i = 0; i < 4; i++) report(a + 4 * i, short_count);
+    assert(before_writes == 1 && reads == 3);
+    generation++;
+    report(a, short_count);
+    assert(reads == 4 && before_writes == 1);
+    maxwell3d_method(&ch, 0x1D1, 0, 1);
+    unread = 1;
+    report(a, short_count);
+    unread = 0;
+    assert(reads == 5 && before_writes == 2);
+    generation++;
+    snx_st_le32(vram + 512, 7);
+    report(a, short_count);
+    assert(reads == 6 && before_writes == 3 && gmem_r32(a) == 1000);
+    generation++; /* the changed count was queued, so a new read would now find 1000 */
+    report(a, count); /* long report includes a timestamp */
+    report(a, 0x15 | (1u << 5)); /* unrelated short count */
+    report(a, 1u << 5); /* payload */
+    assert(reads == 6 && before_writes == 6);
+    g_renderer = &counting;
+    report(a, short_count); /* no report callbacks */
+    assert(before_writes == 7);
+    g_gpu_capture_counts = 0;
+}
 static void release(u64 addr, u32 seq) {
     maxwell3d_method(&ch, 0x6C0, (u32)(addr >> 32), 0);
     maxwell3d_method(&ch, 0x6C1, (u32)addr, 0);
@@ -252,6 +303,7 @@ static void target_groups(void) {
 }
 
 int main(void) {
+    capture_reports();
     dynamic_groups();
     target_groups();
     check_constants();
