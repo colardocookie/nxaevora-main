@@ -7,6 +7,7 @@
    resumes in the middle of a method batch, of a job's entries, and of a macro; and a wait nothing ends times out. A
    new channel's render enable override starts at USE_RENDER_ENABLE, as Eden's does.
    Each mark is a ClearBuffers value the stand-in renderer records; the platform's locks are pthreads */
+#include "nx/gpu/maxwell/macro_instances.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/maxwell/engines_int.h"
 #include "nx/gpu/nvn/diag/nvn_measure.h"
@@ -318,6 +319,18 @@ static void expect(int ok, const char* what) {
 
 int main(void) {
     struct timespec ms20 = {0, 20000000};
+    /* Exercise the native draw loop against its shadow/register predictor before starting the GPU thread. */
+    static GpuChannel draw, other;
+    const u32 args[] = {0, 3, 8, 0, 0};
+    const int draw_macro = mme_native_find(0x0D61FC9FAAC9FCADull);
+    draw.r3d[0xd1b] = ~0u;
+    for (g_macro_instances = 2; g_macro_instances; g_macro_instances--) {
+        expect(draw_macro >= 0 && mme_native_run(draw_macro, &draw, NULL, args, 5), "draw draw_macro");
+        expect(maxwell3d_plain_same(&draw, 0x60) && !maxwell3d_plain_same(&other, 0x60), "deferred channel");
+        r3d_pending_flush();
+    }
+    expect(g_mi.n[MI_CHECKED] == 1 && !g_mi.n[MI_REGS] && !g_mi.n[MI_SHADOW] && !g_mi.n[MI_STATE], "instance prediction");
+    expect(g_mi.n[MI_DONE] == 1 && g_mi.n[MI_SKIPPED] == 6, "batched instances");
     gpu_init();
 
     /* T12: with only a held graphics result pending, gmem_need and gmem_read ask the renderer to land it */

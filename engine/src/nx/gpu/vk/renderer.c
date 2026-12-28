@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "nx/gpu/maxwell/macro_instances.h"
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
 #include "nx/gpu/gpu.h"
@@ -862,6 +863,11 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
         vk_mem_trim(0, 0);
         if (g_vk_present % PRESENT_REPORT_FRAMES == 0) {
             if (g_perf_barrier_coalesce) barrier_line();
+            if (g_macro_instances && (g_perf_times || g_macro_instances == 2)) {
+                char line[512];
+                mi_line(&g_mi, PRESENT_REPORT_FRAMES, line, sizeof line);
+                LOG("%s\n", line);
+            }
             if (g_perf_times) vk_depth_fb_line(PRESENT_REPORT_FRAMES);
             if (g_perf_times && g_perf_defer_clear) vk_defer_clear_line(PRESENT_REPORT_FRAMES);
             vk_release_mask_line(PRESENT_REPORT_FRAMES);
@@ -1219,12 +1225,22 @@ static void vkr_reset(void) {
     g_vk.shader_generation++; /* the shaders found at guest addresses: the code there is the state's */
     vk_unlock();
 }
+static void vkr_replay_lock(int hold) {
+    if (hold) vk_lock();
+    else vk_unlock();
+}
+static void vkr_replay_yield(void) {
+    if (vk_lock_depth() == 1 && vk_lock_waiters()) vk_lock_handoff();
+}
+
 const Renderer vk_renderer = {
     .name = "Vulkan",
     .start = vkr_start,
     .shutdown = nvn_asagiri_shutdown,
     .mem_may_have_changed = vkr_mem_may_have_changed,
     .stream_run = vk_ww_stream,
+    .replay_lock = vkr_replay_lock,
+    .replay_yield = vkr_replay_yield,
     .clear = vkr_clear,
     .draw_texture = vkr_draw_texture,
     .draw = vkr_draw,

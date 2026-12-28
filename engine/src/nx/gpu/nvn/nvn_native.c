@@ -4,6 +4,8 @@
    nvnDeviceGetProcAddress. Each resolved address gets a host handler in its dispatch slot. A function without a
    handler stops the game unless nvn_native_missing=0. The hook order and the trace are in nvn-design.md, 2-3 and
    2-6. */
+#include "nx/gpu/nvn/nvn_replay_fast.h"
+#include "nx/gpu/maxwell/maxwell_3d_regs.h"
 #include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_build.h"
@@ -5798,10 +5800,34 @@ static void h_command_buffer_bind_images(CPU* c, u64 entry) {
 /* The device word at +0x1A00 is 1, set at device init. nvnCommandBufferInitialize copies it to cb+0x70 bit 4, and
    no writer clears it. So every texture bind sends the descriptor flag word. */
 #define NVN_TEXTURE_DESCRIPTOR_FLAG 1
+int g_perf_replay_fast;
+static void replay_vk_enter(NvnNativeReplayHost* host) {
+    if ((g_perf_replay_fast & NVN_REPLAY_FAST_VKLOCK_SPAN) && !host->vk_held && g_renderer && g_renderer->replay_lock) {
+        g_renderer->replay_lock(1);
+        host->vk_held = 1;
+    }
+}
+static void replay_vk_leave(NvnNativeReplayHost* host) {
+    if (host && host->vk_held) {
+        host->vk_held = 0;
+        g_renderer->replay_lock(0);
+    }
+}
+
+static inline void maxwell3d_method_fast(GpuChannel* ch, u32 m, u32 v, int last) {
+    m &= 0xfff;
+    if ((g_perf_replay_fast & NVN_REPLAY_FAST_LIST_REDUND) && m != MAXWELL3D_TRANSFORM_FEEDBACK_ENABLED &&
+        m < MAXWELL3D_SHADOW_FIRST && !ch->cb_n && ch->r3d[m] == v && maxwell3d_plain_same(ch, m)) return;
+    maxwell3d_method(ch, m, v, last);
+}
+
 static void replay_host_method(void* ctx, uint32_t m, uint32_t v) {
-    maxwell3d_method(((NvnNativeReplayHost*)ctx)->channel, m, v, REPLAY_METHOD_LAST);
+    replay_vk_enter(ctx);
+    maxwell3d_method_fast(((NvnNativeReplayHost*)ctx)->channel, m, v, REPLAY_METHOD_LAST);
 }
 static void replay_host_channel_method(void* ctx, uint32_t sub, uint32_t m, uint32_t v) {
+    if (sub || m < PULLER_NON_PULLER_METHODS) replay_vk_leave(ctx);
+    else replay_vk_enter(ctx);
     gpu_channel_method(((NvnNativeReplayHost*)ctx)->channel, sub, m, v, REPLAY_METHOD_LAST);
 }
 static uint32_t replay_host_read_register(void* ctx, uint32_t m) {
@@ -5809,10 +5835,19 @@ static uint32_t replay_host_read_register(void* ctx, uint32_t m) {
     return m < GPU_ENGINE_METHODS ? ch->r3d[m] : 0;
 }
 static const NvnOpList* replay_host_find_list(void* ctx, uint64_t handle) {
-    (void)ctx;
+    NvnNativeReplayHost* host = ctx;
+    const int cache = g_perf_replay_fast & NVN_REPLAY_FAST_LIST_REDUND;
+    const unsigned slot = nvn_list_slot(handle);
+    if (cache && host->list_cache[slot].handle == handle && host->list_cache[slot].list)
+        return host->list_cache[slot].list;
+    replay_vk_leave(host);
     pm_lock(&lists_lock);
     const NvnOpList* list = nvn_list_find(&lists, handle);
     pm_unlock(&lists_lock);
+    if (cache && list) {
+        host->list_cache[slot].handle = handle;
+        host->list_cache[slot].list = list;
+    }
     return list;
 }
 /* The replay thread owns the bind table; no lock is needed. A bind is state of the command buffer in the game, so the
@@ -5984,6 +6019,7 @@ static int replay_host_bind_buffer(void* ctx, const NvnOpBindBuffer* op) {
 /* Native side consumers of the bind ops: the record is checked for liveness, the raw op carries the bind values. */
 static int replay_host_bind_texture_native(void* ctx, const NvnOpBindTexture* op, const NvnNativeBindTexture* native) {
     NvnNativeReplayHost* host = ctx;
+    replay_vk_leave(host);
     objs_lock_take_shared();
     const int ok = op && native && native_bind_texture_valid(native);
     pm_unlock_shared(&objs_lock);
@@ -5998,6 +6034,7 @@ static int replay_host_bind_texture_native(void* ctx, const NvnOpBindTexture* op
 }
 static int replay_host_bind_buffer_native(void* ctx, const NvnOpBindBuffer* op, const NvnNativeBindBuffer* native) {
     NvnNativeReplayHost* host = ctx;
+    replay_vk_leave(host);
     objs_lock_take_shared();
     const int ok = op && native && native_bind_buffer_valid(native);
     pm_unlock_shared(&objs_lock);
@@ -6061,10 +6098,11 @@ static void replay_stream_method(GpuChannel* ch, uint32_t subchannel, uint32_t m
     if (subchannel || method < PULLER_NON_PULLER_METHODS)
         gpu_channel_method(ch, subchannel, method, value, last);
     else
-        maxwell3d_method(ch, method, value, last);
+        maxwell3d_method_fast(ch, method, value, last);
 }
 /* Sends the builder words of one bind group. A damaged stream is a refusal, and the words sent before it stay. */
 static int replay_bind_words(NvnNativeReplayHost* host, const uint32_t* words, uint32_t count) {
+    replay_vk_enter(host);
     NvnWordStream stream = {0};
     for (uint32_t i = 0; i < count; i++) {
         uint32_t method, value;
@@ -6072,6 +6110,7 @@ static int replay_bind_words(NvnNativeReplayHost* host, const uint32_t* words, u
         int result = nvn_word_stream_next(&stream, words[i], &method, &value, &last);
         if (result < 0) return 0;
         if (result == 1) {
+            if (stream.subchannel || method < PULLER_NON_PULLER_METHODS) replay_vk_leave(host);
             replay_stream_method(host->channel, stream.subchannel, method, value, last);
             host->bind_methods++;
         }
@@ -6086,6 +6125,7 @@ static uint64_t g_replay_draws;
 static NvnWordSink g_replay_sink;
 static void replay_sink_method(void* ctx, uint32_t subchannel, uint32_t method, uint32_t value, int last) {
     NvnNativeReplayHost* host = ctx;
+    if (subchannel || method < PULLER_NON_PULLER_METHODS) replay_vk_leave(host);
     replay_stream_method(host->channel, subchannel, method, value, last);
     host->bind_methods++;
 }
@@ -6357,7 +6397,7 @@ static void replay_bind_send_all(NvnNativeReplayHost* host) {
     replay_bind_send_textures(host);
 }
 /* The replay thread writes these without a lock. The first draw and the first dispatch of the run get one log line. */
-static int replay_host_draw_sent(void* ctx, const NvnOpDraw* op) {
+static int replay_draw_body(void* ctx, const NvnOpDraw* op) {
     NvnNativeReplayHost* host = ctx;
     if (op->kind >= (uint32_t)NVN_DRAW_KIND_COUNT) return 0;
     /* SNX_ARCEUS_PERF_REPLAY=2: the words go to the engine as they are built, but not a timed draw's (PERF-29 times
@@ -6403,6 +6443,13 @@ static int replay_host_draw_sent(void* ctx, const NvnOpDraw* op) {
     }
     return 1;
 }
+static int replay_host_draw_sent(void* ctx, const NvnOpDraw* op) {
+    NvnNativeReplayHost* host = ctx;
+    replay_vk_enter(host);
+    int result = replay_draw_body(ctx, op);
+    if (host->vk_held && g_renderer->replay_yield) g_renderer->replay_yield();
+    return result;
+}
 /* SNX_ARCEUS_PERF_PROBES (PERF-29): every draw counted, one in PERF_REPLAY_SAMPLE timed whole and by its sends */
 static int replay_host_draw(void* ctx, const NvnOpDraw* op) {
     if (!g_perf_probes) return replay_host_draw_sent(ctx, op);
@@ -6432,7 +6479,8 @@ static uint64_t dispatch_scratch_gpu;
 static uint8_t dispatch_scratch_ready, dispatch_scratch_failed;
 
 /* Allocates the arena at the first dispatch. It takes objs_lock for the shared state of the arena. */
-static int dispatch_scratch_get(uint64_t* gpu) {
+static int dispatch_scratch_get(NvnNativeReplayHost* host, uint64_t* gpu) {
+    replay_vk_leave(host);
     objs_lock_take();
     if (!dispatch_scratch_ready && !dispatch_scratch_failed) {
         uint64_t cpu = kmem_alloc(NVN_DISPATCH_SCRATCH_BYTES, MS_STATIC, PERM_RW);
@@ -6520,7 +6568,7 @@ static int replay_host_dispatch(void* ctx, const NvnOpDispatch* op) {
         return 1;
     }
     uint64_t scratch_gpu = 0;
-    if (!dispatch_scratch_get(&scratch_gpu)) {
+    if (!dispatch_scratch_get(host, &scratch_gpu)) {
         replay_dispatch_refuse(host, "arena", 0);
         return 1;
     }
@@ -6677,10 +6725,11 @@ static int replay_host_bind_vertex_stream(void* ctx, const NvnOpBindVertexStream
     return 1;
 }
 static int replay_host_descriptor_pool(void* ctx, NvnOpCode op, const NvnOpPool* pool, uint64_t* gpu_base, uint32_t* count) {
-    (void)ctx;
+    NvnNativeReplayHost* host = ctx;
     if (!pool || !gpu_base || !count) return 0;
     const NvnObjKind kind = op == NVN_OP_SET_TEXTURE_POOL ? NVN_OBJ_TEXTURE_POOL : NVN_OBJ_SAMPLER_POOL;
     int ok = 0;
+    replay_vk_leave(host);
     objs_lock_take_shared();
     const int native_ok = !g_nvn_asagiri_native || (op != NVN_OP_SET_TEXTURE_POOL && op != NVN_OP_SET_SAMPLER_POOL) ||
                           native_descriptor_pool_valid(pool, kind);
@@ -6736,11 +6785,12 @@ static void replay_host_rt_fault(void* ctx, const char* what, uint64_t value) {
 }
 /* The textures are copied under the lock, so that the words are made without it.
    0 when a color or the depth texture is gone. depth is filled when op->depth.texture is not 0. */
-static int replay_host_targets(const NvnOpRenderTargets* op, NvnTexture textures[NVN_RENDER_TARGETS_MAX],
+static int replay_host_targets(NvnNativeReplayHost* host, const NvnOpRenderTargets* op, NvnTexture textures[NVN_RENDER_TARGETS_MAX],
                                NvnRtColor color[NVN_RENDER_TARGETS_MAX], NvnTexture* depth_texture,
                                NvnRtColor* depth) {
     int ok = 1;
     *depth = (NvnRtColor){0};
+    replay_vk_leave(host);
     objs_lock_take();
     for (uint32_t i = 0; ok && i < op->count; i++) {
         const NvnOpTarget* target = &op->color[i];
@@ -6785,7 +6835,7 @@ static int replay_host_render_targets(void* ctx, const NvnOpRenderTargets* op) {
         replay_host_rt_fault(ctx, "clip limit unknown", 0);
         return 0;
     }
-    if (!replay_host_targets(op, textures, color, &depth_texture, &depth)) {
+    if (!replay_host_targets(host, op, textures, color, &depth_texture, &depth)) {
         replay_host_rt_fault(ctx, "texture gone", op->count);
         return 0;
     }
@@ -6834,6 +6884,7 @@ static u64 replay_event_word(u64 event, uint32_t generation, const char* operati
 /* SignalEvent: the host writes the CPU word. The location only names a stage in the library; the replay is serial. */
 static int replay_host_signal_event(NvnNativeReplayHost* host, const NvnOpSignalEvent* op) {
     (void)host;
+    replay_vk_leave(host);
     objs_lock_take();
     const u64 word = replay_event_word(op->event, op->generation, "nvnCommandBufferSignalEvent");
     if (word) {
@@ -6847,6 +6898,7 @@ static int replay_host_signal_event(NvnNativeReplayHost* host, const NvnOpSignal
 
 static int replay_host_wait_event(NvnNativeReplayHost* host, const NvnOpWaitEvent* op) {
     (void)host;
+    replay_vk_leave(host);
     objs_lock_take();
     const u64 word = replay_event_word(op->event, op->generation, "nvnCommandBufferWaitEvent");
     if (word) {
@@ -6907,6 +6959,7 @@ static int replay_host_clear_texture(NvnNativeReplayHost* host, const NvnOpClear
     }
     NvnTexture texture = {0};
     int found = 0;
+    replay_vk_leave(host);
     objs_lock_take();
     const TextureRec* t = op->target.texture &&
                           nvn_objtab_valid(&objs, op->target.texture, op->target.generation)
@@ -6937,6 +6990,7 @@ static int replay_host_clear_texture(NvnNativeReplayHost* host, const NvnOpClear
 static int replay_host_copy_texture(NvnNativeReplayHost* host, const NvnOpCopyTexture* op) {
     NvnTexture src = {0}, dst = {0};
     int found = 0;
+    replay_vk_leave(host);
     objs_lock_take();
     const TextureRec* s = op->src.texture &&
                           nvn_objtab_valid(&objs, op->src.texture, op->src.generation)
@@ -6973,6 +7027,7 @@ static int replay_host_copy_texture(NvnNativeReplayHost* host, const NvnOpCopyTe
 static int replay_host_copy_buffer_texture(NvnNativeReplayHost* host, const NvnOpCopyBufferTexture* op) {
     NvnTexture texture = {0};
     int found = 0;
+    replay_vk_leave(host);
     objs_lock_take();
     const TextureRec* t = op->target.texture &&
                           nvn_objtab_valid(&objs, op->target.texture, op->target.generation)
@@ -7029,6 +7084,7 @@ static int replay_host_copy_buffer_texture(NvnNativeReplayHost* host, const NvnO
 static int replay_host_downsample(NvnNativeReplayHost* host, const NvnOpDownsample* op) {
     NvnTexture src = {0}, dst = {0};
     int found = 0;
+    replay_vk_leave(host);
     objs_lock_take();
     const TextureRec* s = op->src.texture &&
                           nvn_objtab_valid(&objs, op->src.texture, op->src.generation)
@@ -7140,6 +7196,7 @@ static void replay_host_fault(void* ctx, const char* what, uint64_t value) {
     LOG_LIMIT(REPLAY_LOG_LIMIT, "nvn-native: replay fault: %s (%llx)\n", what, (unsigned long long)value);
 }
 void nvn_native_replay_env(NvnNativeReplayHost* host, int window_origin_flip, NvnReplayEnv* env) {
+    if (g_perf_replay_fast & NVN_REPLAY_FAST_LIST_REDUND) memset(host->list_cache, 0, sizeof host->list_cache);
     *env = (NvnReplayEnv){.ctx = host, .method = replay_host_method, .read_register = replay_host_read_register,
                           .find_list = replay_host_find_list, .descriptor_pool = replay_host_descriptor_pool,
                           .bind_texture = replay_host_bind_texture,
@@ -7644,7 +7701,9 @@ static int frame_set_target(const FrameJob* job, const FrameParts* parts) {
     NvnNativeReplayHost host = {job->channel, NVN_REPLAY_CLIP_LIMIT};
     NvnReplayEnv env;
     nvn_native_replay_env(&host, job->window_origin_flip, &env);
-    return env.render_targets(env.ctx, &op);
+    int result = env.render_targets(env.ctx, &op);
+    replay_vk_leave(&host);
+    return result;
 }
 #define NVN_BLEND_TARGETS_LINE_PRESENTS 600u
 /* SNX_ARCEUS_NVN_BLEND_TARGETS: the frame job's blend binds by target, and one line every 600 presents with the
@@ -7677,9 +7736,7 @@ static void frame_replay_lists(const FrameJob* job, NvnReplayStats* stats, uint6
         host.dispatch_refusals = 0;
     } else {
         for (uint32_t i = 0; i < job->frame.handle_count; i++) {
-            pm_lock(&lists_lock);
-            const NvnOpList* list = nvn_list_find(&lists, job->frame.handles[i]);
-            pm_unlock(&lists_lock);
+            const NvnOpList* list = replay_host_find_list(&host, job->frame.handles[i]);
             if (!list) {
                 stats->faults++;
                 LOG_LIMIT(FRAME_LOG_LIMIT, "nvn-native: frame handle=%llx is not a live list\n",
@@ -7689,6 +7746,7 @@ static void frame_replay_lists(const FrameJob* job, NvnReplayStats* stats, uint6
             nvn_replay_list(&env, list, stats);
         }
     }
+    replay_vk_leave(&host);
     if (g_nvn_blend_targets) blend_targets_line(job, &host.blend);
     if (dispatches) *dispatches = host.dispatches;
     if (dispatch_refusals) *dispatch_refusals = host.dispatch_refusals;
@@ -7714,6 +7772,7 @@ int nvn_native_selftest_replay(GpuChannel* ch, uint64_t handle, int window_origi
         return -1;
     }
     nvn_replay_list(&env, list, stats);
+    replay_vk_leave(host);
     free(host);
     return 0;
 }

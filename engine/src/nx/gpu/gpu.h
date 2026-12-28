@@ -306,6 +306,7 @@ void gpu_stream_incr(u32 id);
 void gpu_release_write(u64 gva, const void* data, u32 len);
 
 /* the engines' methods (engines.c, compute.c, fermi2d.c, dma.c): m is the method, last marks a batch's last word */
+int maxwell3d_plain_same(const GpuChannel* ch, u32 m);
 void maxwell3d_method(GpuChannel* ch, u32 m, u32 v, int last);
 void compute_method(GpuChannel* ch, u32 m, u32 v, int last);
 void kepler_i2m_method(GpuChannel* ch, u32 m, u32 v);
