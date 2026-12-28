@@ -556,7 +556,10 @@ void main() {
     float recv = fma(sqrt(max(1.0 / (NdotL * NdotL + b1f(BLS_RECV_ROUGH)) - 1.0, 0.0)) *
                      b3f(BLS_RECV_SLOPE), inv_w, cascade.z * inv_w);
     recv = max(recv, 0.0);
-    vec2 cascade_size = vec2(textureSize(u_cascade, 0).xy);
+    // Slot 3's TXQ returns guest dimensions, rounded as in scaled_coords, for both tap paths.
+    precise vec2 cascade_size = vec2(textureSize(u_cascade, 0).xy);
+    if ((pc.texel.x & (1u << 3u)) != 0u)
+        cascade_size = floor(cascade_size * render_scale.scale[0].x + 0.5);
     float tap_lit = 0.0;
     const vec2 tap_scale =
         ((BLS_FAST_FLAGS & 1u) != 0u) ? (vec2(b3f(BLS_CASCADE_TAP_SCALE)) / cascade_size) : vec2(0.0);
