@@ -1410,7 +1410,9 @@ void nvn_asagiri_range_need_read(uint64_t address, uint64_t length) {
         if (!run) {
             LOG_LIMIT(1, "asagiri: range_need_read skipped unmapped address=%llx length=%llx\n",
                       (unsigned long long)(address + offset), (unsigned long long)(length - offset));
-            offset += GMMU_PAGE_SIZE;
+            const uint64_t skip = GMMU_PAGE_SIZE - ((address + offset) & GMMU_PAGE_MASK);
+            const uint64_t remaining = length - offset;
+            offset += skip < remaining ? skip : remaining;
             continue;
         }
         asagiri_range_send_admitted(instance, address + offset, run, 0);

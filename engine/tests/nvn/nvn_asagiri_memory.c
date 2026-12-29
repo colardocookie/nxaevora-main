@@ -405,6 +405,27 @@ static void test_range_read_multi_run(void) {
     CHECK(mock_gmmu_run_calls == 2);
     CHECK(mock_read_calls == 0 && mock_write_calls == 0 && mock_event_count == 0);
     CHECK(mock_log_calls == 0);
+
+    /* An unaligned start inside the hole page: the skip advances 0x800 bytes to the next page boundary
+       0x102000, so the mapped page after the hole is sent with the remaining 0x800 bytes. The log site
+       already fired above. */
+    reset_counts();
+    mock_gmmu_mode = 2;
+    nvn_asagiri_range_need_read(0x101800ull, 0x1000ull);
+    CHECK(mock_gmmu_run_calls == 2);
+    CHECK(mock_read_calls == 1 && mock_write_calls == 0);
+    check_range(&mock_read_ranges[0], 0x102000ull, 0x800ull);
+    CHECK(mock_event_count == 1 && mock_log_calls == 0);
+
+    /* An unaligned hole skip capped by the remaining length: the skip advances 0x100 bytes to 0x102000 and
+       the mapped run to the end of the range is 0x100 bytes. */
+    reset_counts();
+    mock_gmmu_mode = 2;
+    nvn_asagiri_range_need_read(0x101f00ull, 0x200ull);
+    CHECK(mock_gmmu_run_calls == 2);
+    CHECK(mock_read_calls == 1 && mock_write_calls == 0);
+    check_range(&mock_read_ranges[0], 0x102000ull, 0x100ull);
+    CHECK(mock_event_count == 1 && mock_log_calls == 0);
 }
 
 static void test_cpu_alias_forward(void) {
