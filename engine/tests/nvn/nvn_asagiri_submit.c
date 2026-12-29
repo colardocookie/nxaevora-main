@@ -71,16 +71,25 @@ asagiri_result asagiri_create(const asagiri_create_info* info, asagiri** out_ins
     return ASAGIRI_RESULT_OK;
 }
 
+static asagiri* mock_destroyed_instance;
+static int mock_range_read_calls_at_destroy;
+static int mock_range_read_calls;
+
 asagiri_result asagiri_destroy(asagiri* instance) {
-    (void)instance;
+    mock_destroyed_instance = instance;
+    mock_range_read_calls_at_destroy = mock_range_read_calls;
     mock_destroy_calls++;
     return ASAGIRI_RESULT_OK;
 }
+
+static int mock_vk_rec_sync_calls;
+static int mock_rec_sync_at_submit;
 
 asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submission* submission,
                                          const char** out_reason) {
     mock_submit_calls++;
     mock_submitted_instance = instance;
+    mock_rec_sync_at_submit = mock_vk_rec_sync_calls;
     CHECK(mock_lists_lock_depth == 0);
     if (submission) {
         mock_submission = *submission;
@@ -187,23 +196,33 @@ static void mock_vkDestroyFence(VkDevice device, VkFence fence, const VkAllocati
 PFN_vkCreateFence vkCreateFence = mock_vkCreateFence;
 PFN_vkDestroyFence vkDestroyFence = mock_vkDestroyFence;
 
-static int mock_vk_lock_calls, mock_vk_unlock_calls, mock_vk_rec_queue_calls, mock_vk_lock_depth;
-static VkQueue mock_rec_queue_arg;
+static int mock_vk_lock_calls, mock_vk_unlock_calls;
+static int mock_vk_queue_lock_calls, mock_vk_queue_unlock_calls, mock_vk_queue_lock_depth;
+static int mock_submit_queue_lock_depth;
 
 void vk_lock(void) {
     mock_vk_lock_calls++;
-    mock_vk_lock_depth++;
 }
 
 void vk_unlock(void) {
     mock_vk_unlock_calls++;
-    mock_vk_lock_depth--;
 }
 
-void vk_rec_queue(VkQueue q) {
-    mock_vk_rec_queue_calls++;
-    mock_rec_queue_arg = q;
-    CHECK(mock_vk_lock_depth > 0);
+void vk_queue_lock(void) {
+    mock_vk_queue_lock_calls++;
+    mock_vk_queue_lock_depth++;
+}
+
+void vk_queue_unlock(void) {
+    mock_vk_queue_unlock_calls++;
+    mock_vk_queue_lock_depth--;
+}
+
+void vk_rec_sync(void) { mock_vk_rec_sync_calls++; }
+
+u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
+    if (cpu) *cpu = gva;
+    return max;
 }
 
 static int mock_queue_submit_calls;
@@ -219,8 +238,8 @@ static VkResult mock_vkQueueSubmit2(VkQueue queue, uint32_t submit_count, const 
     mock_submit_submit_count = submit_count;
     mock_submit_cb_count = 0;
     mock_submit_fence = fence;
-    CHECK(mock_vk_lock_depth > 0);
-    CHECK(mock_vk_rec_queue_calls > 0);
+    mock_submit_queue_lock_depth = mock_vk_queue_lock_depth;
+    CHECK(mock_vk_queue_lock_depth > 0);
     if (submits && submit_count > 0) {
         const VkSubmitInfo2* s = &submits[0];
         mock_submit_cb_count = s->commandBufferInfoCount;
@@ -256,10 +275,17 @@ void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void
     (void)ctx;
 }
 
+static asagiri_result mock_range_read_result = ASAGIRI_RESULT_OK;
+static asagiri_range mock_range_read_last;
+static asagiri* mock_range_read_instance;
+static int mock_range_read_fallen_back;
+
 asagiri_result asagiri_range_need_read(asagiri* instance, const asagiri_range* range) {
-    (void)instance;
-    (void)range;
-    return ASAGIRI_RESULT_OK;
+    mock_range_read_calls++;
+    mock_range_read_instance = instance;
+    if (range) mock_range_read_last = *range;
+    mock_range_read_fallen_back = __atomic_load_n(&g_asagiri_fallen_back, __ATOMIC_ACQUIRE);
+    return mock_range_read_result;
 }
 
 asagiri_result asagiri_range_need_write(asagiri* instance, const asagiri_range* range) {
@@ -328,10 +354,9 @@ VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence f
         .commandBufferInfoCount = n,
         .pCommandBufferInfos = n ? cb_infos : NULL,
     };
-    vk_lock();
-    vk_rec_queue(g_vk.gfx);
+    vk_queue_lock();
     const VkResult r = vkQueueSubmit2(g_vk.gfx, 1u, &si, fence);
-    vk_unlock();
+    vk_queue_unlock();
     return r;
 }
 
@@ -381,8 +406,12 @@ static void test_submit_ok(void) {
     mock_lists_lock_depth = 0;
     mock_submit_result = ASAGIRI_RESULT_OK;
     mock_created_fence = (VkFence)(uintptr_t)0x1111;
+    mock_vk_rec_sync_calls = 0;
+    mock_rec_sync_at_submit = 0;
     const int log_before = mock_log_calls;
     CHECK(nvn_asagiri_submit_frame(handles, 2, 1) == 1);
+    CHECK(mock_vk_rec_sync_calls == 1);
+    CHECK(mock_rec_sync_at_submit == 1);
     CHECK(mock_find_calls == 2);
     CHECK(mock_serialize_calls == 2);
     CHECK(mock_lists_lock_depth == 0);
@@ -414,16 +443,17 @@ static void test_submit_ok(void) {
     const uint64_t token = mock_submission.sync_token;
 
     const asagiri_vulkan_handle cbs[2] = {0xa1, 0xa2};
-    mock_vk_lock_calls = mock_vk_unlock_calls = mock_vk_rec_queue_calls = 0;
-    mock_vk_lock_depth = 0;
+    mock_vk_lock_calls = mock_vk_unlock_calls = 0;
+    mock_vk_queue_lock_calls = mock_vk_queue_unlock_calls = 0;
+    mock_vk_queue_lock_depth = 0;
     mock_queue_submit_calls = 0;
     mock_queue_submit_result = VK_SUCCESS;
     mock_info.callbacks.command_buffers_ready(NULL, token, cbs, 2);
-    CHECK(mock_vk_lock_calls == 1);
-    CHECK(mock_vk_unlock_calls == 1);
-    CHECK(mock_vk_lock_depth == 0);
-    CHECK(mock_vk_rec_queue_calls == 1);
-    CHECK(mock_rec_queue_arg == g_vk.gfx);
+    CHECK(mock_vk_lock_calls == 0 && mock_vk_unlock_calls == 0);
+    CHECK(mock_vk_queue_lock_calls == 1);
+    CHECK(mock_vk_queue_unlock_calls == 1);
+    CHECK(mock_vk_queue_lock_depth == 0);
+    CHECK(mock_submit_queue_lock_depth == 1);
     CHECK(mock_queue_submit_calls == 1);
     CHECK(mock_submit_queue == g_vk.gfx);
     CHECK(mock_submit_submit_count == 1);
@@ -443,13 +473,17 @@ static void test_submit_readback_fence_ownership(void) {
     CHECK(mock_info.callbacks.submit_readback != NULL);
     if (!mock_info.callbacks.submit_readback) return;
     mock_fence_create_calls = mock_fence_destroy_calls = 0;
-    mock_vk_lock_calls = mock_vk_unlock_calls = mock_vk_rec_queue_calls = 0;
-    mock_vk_lock_depth = 0;
+    mock_vk_lock_calls = mock_vk_unlock_calls = 0;
+    mock_vk_queue_lock_calls = mock_vk_queue_unlock_calls = 0;
+    mock_vk_queue_lock_depth = 0;
     mock_queue_submit_calls = 0;
     mock_queue_submit_result = VK_SUCCESS;
     const asagiri_vulkan_handle command_buffer = (asagiri_vulkan_handle)(uintptr_t)0x5151;
     const asagiri_vulkan_handle fence = (asagiri_vulkan_handle)(uintptr_t)0x6161;
     CHECK(mock_info.callbacks.submit_readback(NULL, command_buffer, fence) == ASAGIRI_RESULT_OK);
+    CHECK(mock_vk_lock_calls == 0 && mock_vk_unlock_calls == 0);
+    CHECK(mock_vk_queue_lock_calls == 1 && mock_vk_queue_unlock_calls == 1);
+    CHECK(mock_vk_queue_lock_depth == 0 && mock_submit_queue_lock_depth == 1);
     CHECK(mock_queue_submit_calls == 1);
     CHECK(mock_submit_fence == (VkFence)(uintptr_t)fence);
     CHECK(mock_submit_cb_count == 1u);
@@ -466,7 +500,14 @@ static void test_unsupported_and_fallback(void) {
     mock_last_warn[0] = '\0';
     mock_created_fence = (VkFence)(uintptr_t)0x2222;
     mock_submit_result = ASAGIRI_RESULT_UNSUPPORTED;
+    mock_range_read_calls = 0;
+    mock_range_read_fallen_back = -1;
     CHECK(nvn_asagiri_submit_frame(handles, 1, 1) == 0);
+    CHECK(mock_range_read_calls == 1);
+    CHECK(mock_range_read_instance == mock_created);
+    CHECK(mock_range_read_last.address == ASAGIRI_RANGE_ALL_ADDRESS);
+    CHECK(mock_range_read_last.length == ASAGIRI_RANGE_ALL_LENGTH);
+    CHECK(mock_range_read_fallen_back == 0);
     CHECK(mock_fence_create_calls == 1);
     CHECK(mock_submit_calls == 1);
     CHECK(mock_fence_destroy_calls == 1);
@@ -485,6 +526,7 @@ static void test_unsupported_and_fallback(void) {
     CHECK(mock_serialize_calls == serialize_before);
     CHECK(mock_fence_create_calls == fence_before);
     CHECK(mock_submit_calls == submit_before);
+    CHECK(mock_range_read_calls == 1);
 }
 
 static void test_budget_exhausted_and_fallback(void) {
@@ -497,8 +539,15 @@ static void test_budget_exhausted_and_fallback(void) {
     mock_last_warn[0] = '\0';
     mock_created_fence = (VkFence)(uintptr_t)0x3333;
     mock_serialize_budget_exhausted = 1;
+    mock_range_read_calls = 0;
+    mock_range_read_fallen_back = -1;
     CHECK(nvn_asagiri_submit_frame(handles, 1, 1) == 0);
     mock_serialize_budget_exhausted = 0;
+    CHECK(mock_range_read_calls == 1);
+    CHECK(mock_range_read_instance == mock_created);
+    CHECK(mock_range_read_last.address == ASAGIRI_RANGE_ALL_ADDRESS);
+    CHECK(mock_range_read_last.length == ASAGIRI_RANGE_ALL_LENGTH);
+    CHECK(mock_range_read_fallen_back == 0);
     CHECK(mock_find_calls == 1);
     CHECK(mock_serialize_calls == 1);
     CHECK(mock_fence_create_calls == 1);
@@ -530,6 +579,43 @@ static void test_shutdown_timeout_leaks(void) {
     __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
 }
 
+static void test_shutdown_drain(void) {
+    __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+    mock_range_read_result = ASAGIRI_RESULT_OK;
+    mock_range_read_calls = 0;
+    mock_range_read_calls_at_destroy = 0;
+    mock_range_read_fallen_back = -1;
+    mock_warn_calls = 0;
+    const int destroy_before = mock_destroy_calls;
+    nvn_asagiri_shutdown();
+    CHECK(mock_destroy_calls == destroy_before + 1);
+    CHECK(mock_range_read_calls == 1);
+    CHECK(mock_range_read_calls_at_destroy == 1);
+    CHECK(mock_range_read_instance == mock_created);
+    CHECK(mock_destroyed_instance == mock_created);
+    CHECK(mock_range_read_last.address == ASAGIRI_RANGE_ALL_ADDRESS);
+    CHECK(mock_range_read_last.length == ASAGIRI_RANGE_ALL_LENGTH);
+    CHECK(mock_range_read_fallen_back == 0);
+    CHECK(mock_warn_calls == 0);
+    CHECK(g_asagiri_instance == NULL);
+
+    start_asagiri();
+    mock_range_read_result = ASAGIRI_RESULT_UNSUPPORTED;
+    mock_range_read_calls = 0;
+    mock_range_read_calls_at_destroy = 0;
+    mock_warn_calls = 0;
+    mock_last_warn[0] = '\0';
+    const int destroy_before_fail = mock_destroy_calls;
+    nvn_asagiri_shutdown();
+    CHECK(mock_destroy_calls == destroy_before_fail + 1);
+    CHECK(mock_range_read_calls == 1);
+    CHECK(mock_range_read_calls_at_destroy == 1);
+    CHECK(mock_warn_calls == 1);
+    CHECK(strstr(mock_last_warn, "pending write drain failed") != NULL);
+    mock_range_read_result = ASAGIRI_RESULT_OK;
+    CHECK(nvn_asagiri_active() == 0);
+}
+
 int main(void) {
     set_vulkan_handles();
     test_inactive();
@@ -539,6 +625,7 @@ int main(void) {
     test_unsupported_and_fallback();
     test_budget_exhausted_and_fallback();
     test_shutdown_timeout_leaks();
+    test_shutdown_drain();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

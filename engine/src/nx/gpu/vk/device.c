@@ -29,6 +29,9 @@ VkShaderStageFlags g_vk_subgroup_stages;
 VkState g_vk;
 /* reentrant on the thread that holds it: landing compute results writes guest memory, which can come back here */
 SNX_CACHELINE_ALIGN static PMutex g_vklock;
+/* leaf lock: serializes only the queue calls on g_vk.gfx, under vk_lock where both are taken (vk_lock ->
+   g_vk_queue_lock); no other lock is taken and nothing is waited for while it is held */
+SNX_CACHELINE_ALIGN static PMutex g_vk_queue_lock;
 static _Thread_local int t_vkdepth;
 static u32 g_vk_owner; /* the thread holding it (plat_tid), 0 when none: a trap's fault on it can't be answered */
 SNX_CACHELINE_ALIGN static u32 g_vk_waiters; /* threads in the contended path, before the blocking pm_lock */
@@ -75,12 +78,14 @@ void vk_lock_handoff(void) {
     pm_unlock(&g_vkhand);
     vk_lock();
 }
+void vk_queue_lock(void) { pm_lock(&g_vk_queue_lock); }
+void vk_queue_unlock(void) { pm_unlock(&g_vk_queue_lock); }
 /* lets go of this thread's last hold, then signals the event slots its releases under it reached */
 static void vk_let_go(void) {
+    nvn_asagiri_range_flush_deferred();
     __atomic_store_n(&g_vk_owner, 0, __ATOMIC_RELAXED);
     pm_unlock(&g_vklock);
     vk_release_events();
-    nvn_asagiri_range_flush_deferred();
 }
 void vk_unlock(void) {
     if (!--t_vkdepth) vk_let_go();
@@ -1036,6 +1041,7 @@ int vk_init(void) {
         WARN("SNX_ARCEUS_PERF_SHADERS_4K expects 0 through 15, using 0\n");
     gpu_lock_mine = vk_lock_mine;
     pm_init(&g_vklock);
+    pm_init(&g_vk_queue_lock);
     pm_init(&g_vkhand);
     pc_init(&g_vkhand_c);
     if (g_opt_headless) {

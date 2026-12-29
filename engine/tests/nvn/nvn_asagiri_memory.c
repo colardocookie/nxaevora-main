@@ -89,6 +89,27 @@ static const MockMap mock_maps[] = {
     {0x100000ull, 0x2000ull, 0x0ull},
     {0x104000ull, 0x1000ull, 0x4000ull},
 };
+
+/* Guest runs for nvn_asagiri_range_need_read: 0 whole range, 1 split at 0x101000, 2 hole page at 0x101000,
+   3 always zero. */
+static int mock_gmmu_mode;
+static int mock_gmmu_run_calls;
+u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
+    mock_gmmu_run_calls++;
+    if (cpu) *cpu = gva;
+    if (mock_gmmu_mode == 1) {
+        const u64 run = gva < 0x101000ull ? 0x101000ull - gva : 0x1000ull;
+        return max < run ? max : run;
+    }
+    if (mock_gmmu_mode == 2) {
+        if (gva >= 0x101000ull && gva < 0x102000ull) return 0;
+        const u64 run = gva < 0x101000ull ? 0x101000ull - gva : 0x1000ull;
+        return max < run ? max : run;
+    }
+    if (mock_gmmu_mode == 3) return 0;
+    return max;
+}
+
 static u8 mock_host_memory[MOCK_HOST_BYTES];
 static int mock_gmem_ptr_calls;
 static uint64_t mock_gmem_ptr_address, mock_gmem_ptr_length;
@@ -214,6 +235,8 @@ static void reset_counts(void) {
     mock_read_result = ASAGIRI_RESULT_OK;
     mock_write_result = ASAGIRI_RESULT_OK;
     mock_log_calls = 0;
+    mock_gmmu_mode = 0;
+    mock_gmmu_run_calls = 0;
     memset(mock_events, 0, sizeof mock_events);
     mock_event_count = 0;
     mock_range_hook = NULL;
@@ -353,6 +376,58 @@ static void test_range_forward(void) {
     check_range(&mock_write_ranges[0], ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
 }
 
+static void test_range_read_multi_run(void) {
+    /* A range split by gmmu_run into two contiguous runs sends one read call per run with exact boundaries. */
+    reset_counts();
+    mock_gmmu_mode = 1;
+    nvn_asagiri_range_need_read(0x100000ull, 0x2000ull);
+    CHECK(mock_gmmu_run_calls == 2);
+    CHECK(mock_read_calls == 2 && mock_write_calls == 0);
+    check_range(&mock_read_ranges[0], 0x100000ull, 0x1000ull);
+    check_range(&mock_read_ranges[1], 0x101000ull, 0x1000ull);
+
+    /* A hole is skipped one GMMU page at a time: mapped runs before and after it are sent, and the skip
+       logs one line. */
+    reset_counts();
+    mock_gmmu_mode = 2;
+    nvn_asagiri_range_need_read(0x100000ull, 0x3000ull);
+    CHECK(mock_gmmu_run_calls == 3);
+    CHECK(mock_read_calls == 2 && mock_write_calls == 0);
+    check_range(&mock_read_ranges[0], 0x100000ull, 0x1000ull);
+    check_range(&mock_read_ranges[1], 0x102000ull, 0x1000ull);
+    CHECK(mock_event_count == 2 && mock_log_calls == 1);
+
+    /* A range with no mapped page sends nothing and ends after skipping each page; the one-shot log site
+       already fired in the hole case above. */
+    reset_counts();
+    mock_gmmu_mode = 3;
+    nvn_asagiri_range_need_read(0x100000ull, 0x2000ull);
+    CHECK(mock_gmmu_run_calls == 2);
+    CHECK(mock_read_calls == 0 && mock_write_calls == 0 && mock_event_count == 0);
+    CHECK(mock_log_calls == 0);
+
+    /* An unaligned start inside the hole page: the skip advances 0x800 bytes to the next page boundary
+       0x102000, so the mapped page after the hole is sent with the remaining 0x800 bytes. The log site
+       already fired above. */
+    reset_counts();
+    mock_gmmu_mode = 2;
+    nvn_asagiri_range_need_read(0x101800ull, 0x1000ull);
+    CHECK(mock_gmmu_run_calls == 2);
+    CHECK(mock_read_calls == 1 && mock_write_calls == 0);
+    check_range(&mock_read_ranges[0], 0x102000ull, 0x800ull);
+    CHECK(mock_event_count == 1 && mock_log_calls == 0);
+
+    /* An unaligned hole skip capped by the remaining length: the skip advances 0x100 bytes to 0x102000 and
+       the mapped run to the end of the range is 0x100 bytes. */
+    reset_counts();
+    mock_gmmu_mode = 2;
+    nvn_asagiri_range_need_read(0x101f00ull, 0x200ull);
+    CHECK(mock_gmmu_run_calls == 2);
+    CHECK(mock_read_calls == 1 && mock_write_calls == 0);
+    check_range(&mock_read_ranges[0], 0x102000ull, 0x100ull);
+    CHECK(mock_event_count == 1 && mock_log_calls == 0);
+}
+
 static void test_cpu_alias_forward(void) {
     static const MockAlias read_pairs[] = {{0x500000ull, 0x1000ull}, {0x600000ull, 0x200ull}};
     reset_counts();
@@ -399,6 +474,21 @@ static void test_cpu_alias_forward(void) {
 
 static void test_fallback_and_shutdown_guards(void) {
     reset_counts();
+    mock_gmmu_mode = 3;
+    __atomic_store_n(&g_asagiri_active, 0, __ATOMIC_RELEASE);
+    nvn_asagiri_range_need_read(0x1000u, 0x100u);
+    nvn_asagiri_range_need_write(0x1000u, 0x100u);
+    nvn_asagiri_range_need_read_cpu(0x1000u, 0x100u);
+    nvn_asagiri_range_need_write_cpu(0x1000u, 0x100u);
+    nvn_asagiri_range_need_read_all();
+    nvn_asagiri_range_need_write_all();
+    CHECK(mock_gmmu_run_calls == 0);
+    CHECK(mock_read_calls == 0 && mock_write_calls == 0 && mock_alias_calls == 0);
+    CHECK(mock_log_calls == 0);
+    __atomic_store_n(&g_asagiri_active, 1, __ATOMIC_RELEASE);
+
+    reset_counts();
+    mock_gmmu_mode = 3;
     __atomic_store_n(&g_asagiri_fallen_back, 1, __ATOMIC_RELEASE);
     nvn_asagiri_range_need_read(0x1000u, 0x100u);
     nvn_asagiri_range_need_write(0x1000u, 0x100u);
@@ -406,12 +496,14 @@ static void test_fallback_and_shutdown_guards(void) {
     nvn_asagiri_range_need_write_cpu(0x1000u, 0x100u);
     nvn_asagiri_range_need_read_all();
     nvn_asagiri_range_need_write_all();
+    CHECK(mock_gmmu_run_calls == 0);
     CHECK(mock_read_calls == 0 && mock_write_calls == 0 && mock_alias_calls == 0);
     CHECK(mock_log_calls == 0);
     CHECK(nvn_asagiri_fallen_back() == 1);
     __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
 
     reset_counts();
+    mock_gmmu_mode = 3;
     __atomic_store_n(&g_asagiri_shutting_down, 1, __ATOMIC_SEQ_CST);
     nvn_asagiri_range_need_read(0x1000u, 0x100u);
     nvn_asagiri_range_need_write(0x1000u, 0x100u);
@@ -419,6 +511,7 @@ static void test_fallback_and_shutdown_guards(void) {
     nvn_asagiri_range_need_write_cpu(0x1000u, 0x100u);
     nvn_asagiri_range_need_read_all();
     nvn_asagiri_range_need_write_all();
+    CHECK(mock_gmmu_run_calls == 0);
     CHECK(mock_read_calls == 0 && mock_write_calls == 0 && mock_alias_calls == 0);
     CHECK(__atomic_load_n(&g_asagiri_active_submissions, __ATOMIC_SEQ_CST) == 0);
     CHECK(mock_log_calls == 0);
@@ -522,23 +615,16 @@ static void test_object_event_gate(void) {
 static void test_deferred_order(void) {
     reset_counts();
     reset_deferred_state();
-    nvn_asagiri_range_defer_read(0x1000ull, 0x10ull);
     nvn_asagiri_range_defer_write(0x2000ull, 0x20ull);
-    nvn_asagiri_range_defer_read(0x3000ull, 0x30ull);
-    nvn_asagiri_range_defer_read_all();
     nvn_asagiri_range_defer_write_all();
     CHECK(mock_read_calls == 0 && mock_write_calls == 0 && mock_event_count == 0);
     nvn_asagiri_range_flush_deferred();
-    CHECK(mock_read_calls == 3 && mock_write_calls == 2);
-    CHECK(mock_event_count == 5);
-    CHECK(mock_events[0].is_write == 0 && mock_events[0].address == 0x1000ull && mock_events[0].length == 0x10ull);
-    CHECK(mock_events[1].is_write == 1 && mock_events[1].address == 0x2000ull && mock_events[1].length == 0x20ull);
-    CHECK(mock_events[2].is_write == 0 && mock_events[2].address == 0x3000ull && mock_events[2].length == 0x30ull);
-    CHECK(mock_events[3].is_write == 0 && mock_events[3].address == ASAGIRI_RANGE_ALL_ADDRESS &&
-          mock_events[3].length == ASAGIRI_RANGE_ALL_LENGTH);
-    CHECK(mock_events[4].is_write == 1 && mock_events[4].address == ASAGIRI_RANGE_ALL_ADDRESS &&
-          mock_events[4].length == ASAGIRI_RANGE_ALL_LENGTH);
-    CHECK(t_asagiri_deferred.count == 0 && !t_asagiri_deferred.read_all && !t_asagiri_deferred.write_all);
+    CHECK(mock_read_calls == 0 && mock_write_calls == 2);
+    CHECK(mock_event_count == 2);
+    CHECK(mock_events[0].is_write == 1 && mock_events[0].address == 0x2000ull && mock_events[0].length == 0x20ull);
+    CHECK(mock_events[1].is_write == 1 && mock_events[1].address == ASAGIRI_RANGE_ALL_ADDRESS &&
+          mock_events[1].length == ASAGIRI_RANGE_ALL_LENGTH);
+    CHECK(t_asagiri_deferred.count == 0 && !t_asagiri_deferred.write_all);
     reset_counts();
     nvn_asagiri_range_flush_deferred();
     CHECK(mock_read_calls == 0 && mock_write_calls == 0 && mock_event_count == 0);
@@ -548,23 +634,19 @@ static void test_deferred_overflow(void) {
     reset_counts();
     reset_deferred_state();
     for (uint32_t i = 0; i < ASAGIRI_DEFERRED_MAX; i++)
-        nvn_asagiri_range_defer_read(0x1000ull + (uint64_t)i * 0x10ull, 0x10ull);
-    nvn_asagiri_range_defer_read(0x9000ull, 0x10ull);
-    nvn_asagiri_range_defer_write(0xA000ull, 0x20ull);
+        nvn_asagiri_range_defer_write(0x1000ull + (uint64_t)i * 0x10ull, 0x10ull);
+    nvn_asagiri_range_defer_write(0x9000ull, 0x10ull);
     CHECK(t_asagiri_deferred.count == ASAGIRI_DEFERRED_MAX);
-    CHECK(t_asagiri_deferred.read_all == 1 && t_asagiri_deferred.write_all == 1);
+    CHECK(t_asagiri_deferred.write_all == 1);
     CHECK(mock_read_calls == 0 && mock_write_calls == 0);
     nvn_asagiri_range_flush_deferred();
-    CHECK(mock_read_calls == (int)ASAGIRI_DEFERRED_MAX + 1 && mock_write_calls == 1);
-    CHECK(mock_event_count == (int)ASAGIRI_DEFERRED_MAX + 2);
-    CHECK(mock_events[0].is_write == 0 && mock_events[0].address == 0x1000ull);
+    CHECK(mock_read_calls == 0 && mock_write_calls == (int)ASAGIRI_DEFERRED_MAX + 1);
+    CHECK(mock_event_count == (int)ASAGIRI_DEFERRED_MAX + 1);
+    CHECK(mock_events[0].is_write == 1 && mock_events[0].address == 0x1000ull);
     CHECK(mock_events[ASAGIRI_DEFERRED_MAX - 1].address == 0x1000ull + (ASAGIRI_DEFERRED_MAX - 1) * 0x10ull);
-    CHECK(mock_events[ASAGIRI_DEFERRED_MAX].is_write == 0 &&
+    CHECK(mock_events[ASAGIRI_DEFERRED_MAX].is_write == 1 &&
           mock_events[ASAGIRI_DEFERRED_MAX].address == ASAGIRI_RANGE_ALL_ADDRESS &&
           mock_events[ASAGIRI_DEFERRED_MAX].length == ASAGIRI_RANGE_ALL_LENGTH);
-    CHECK(mock_events[ASAGIRI_DEFERRED_MAX + 1].is_write == 1 &&
-          mock_events[ASAGIRI_DEFERRED_MAX + 1].address == ASAGIRI_RANGE_ALL_ADDRESS &&
-          mock_events[ASAGIRI_DEFERRED_MAX + 1].length == ASAGIRI_RANGE_ALL_LENGTH);
 }
 
 static int mock_reentrant_seen;
@@ -573,26 +655,26 @@ static void reentrant_range_hook(int is_write, uint64_t address, uint64_t length
     (void)length;
     if (address == 0x4000ull && !mock_reentrant_seen) {
         mock_reentrant_seen = 1;
-        nvn_asagiri_range_defer_read(0x5000ull, 0x40ull);
+        nvn_asagiri_range_defer_write(0x5000ull, 0x40ull);
     }
 }
 
 static void test_deferred_reentrant_flush(void) {
     reset_counts();
     reset_deferred_state();
-    nvn_asagiri_range_defer_read(0x4000ull, 0x20ull);
+    nvn_asagiri_range_defer_write(0x4000ull, 0x20ull);
     mock_reentrant_seen = 0;
     mock_range_hook = reentrant_range_hook;
     nvn_asagiri_range_flush_deferred();
     CHECK(mock_reentrant_seen == 1);
-    CHECK(mock_read_calls == 1 && mock_event_count == 1);
+    CHECK(mock_write_calls == 1 && mock_event_count == 1);
     CHECK(mock_events[0].address == 0x4000ull && mock_events[0].length == 0x20ull);
     CHECK(t_asagiri_deferred.count == 1 && t_asagiri_deferred.calls[0].gva == 0x5000ull &&
           t_asagiri_deferred.calls[0].len == 0x40ull);
     mock_range_hook = NULL;
     reset_counts();
     nvn_asagiri_range_flush_deferred();
-    CHECK(mock_read_calls == 1 && mock_event_count == 1);
+    CHECK(mock_write_calls == 1 && mock_event_count == 1);
     CHECK(mock_events[0].address == 0x5000ull && mock_events[0].length == 0x40ull);
     CHECK(t_asagiri_deferred.count == 0);
 }
@@ -600,13 +682,13 @@ static void test_deferred_reentrant_flush(void) {
 static void test_deferred_flush_skips(void) {
     reset_counts();
     reset_deferred_state();
-    nvn_asagiri_range_defer_read(0x1000ull, 0x10ull);
+    nvn_asagiri_range_defer_write(0x1000ull, 0x10ull);
     __atomic_store_n(&g_asagiri_active, 0, __ATOMIC_RELEASE);
     nvn_asagiri_range_flush_deferred();
-    CHECK(mock_read_calls == 0 && mock_event_count == 0 && t_asagiri_deferred.count == 0);
+    CHECK(mock_write_calls == 0 && mock_event_count == 0 && t_asagiri_deferred.count == 0);
     __atomic_store_n(&g_asagiri_active, 1, __ATOMIC_RELEASE);
     nvn_asagiri_range_flush_deferred();
-    CHECK(mock_read_calls == 0);
+    CHECK(mock_write_calls == 0);
 
     reset_counts();
     reset_deferred_state();
@@ -618,16 +700,16 @@ static void test_deferred_flush_skips(void) {
 
     reset_counts();
     reset_deferred_state();
-    nvn_asagiri_range_defer_read(0x3000ull, 0x30ull);
+    nvn_asagiri_range_defer_write(0x3000ull, 0x30ull);
     __atomic_store_n(&g_asagiri_fallen_back, 1, __ATOMIC_RELEASE);
     nvn_asagiri_range_flush_deferred();
-    CHECK(mock_read_calls == 0 && mock_event_count == 0 && t_asagiri_deferred.count == 0);
+    CHECK(mock_write_calls == 0 && mock_event_count == 0 && t_asagiri_deferred.count == 0);
     __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
 
     reset_counts();
     reset_deferred_state();
     __atomic_store_n(&g_asagiri_active, 0, __ATOMIC_RELEASE);
-    nvn_asagiri_range_defer_read(0x4000ull, 0x40ull);
+    nvn_asagiri_range_defer_write(0x4000ull, 0x40ull);
     CHECK(t_asagiri_deferred.count == 0);
     __atomic_store_n(&g_asagiri_active, 1, __ATOMIC_RELEASE);
     reset_counts();
@@ -659,6 +741,7 @@ int main(void) {
     start_asagiri();
     test_memory_find();
     test_range_forward();
+    test_range_read_multi_run();
     test_cpu_alias_forward();
     test_fallback_and_shutdown_guards();
     test_unsupported_and_errors();

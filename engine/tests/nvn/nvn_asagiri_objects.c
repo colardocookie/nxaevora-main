@@ -293,6 +293,13 @@ void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemory
 /* ------------------------------------------------------------ Range and alias mocks */
 static u8 mock_gmem_ptr_buffer[0x3000];
 
+void vk_rec_sync(void) {}
+
+u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
+    if (cpu) *cpu = gva;
+    return max;
+}
+
 u8* gmem_ptr_untracked(u64 gva, u64 size) {
     if (gva >= 0x100000ull && gva - 0x100000ull < 0x2000ull && size <= 0x2000ull - (gva - 0x100000ull))
         return mock_gmem_ptr_buffer + (gva - 0x100000ull);

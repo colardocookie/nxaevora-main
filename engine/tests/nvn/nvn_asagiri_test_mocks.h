@@ -166,11 +166,19 @@ VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence f
 }
 
 /* ------------------------------------------------------------ Range and alias mocks
-   Tests that supply their own mocks for these four symbols define SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM
+   Tests that supply their own mocks for these symbols define SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM
    before this header. */
+static int mock_vk_rec_sync_calls;
+void vk_rec_sync(void) { mock_vk_rec_sync_calls++; }
+
 #ifndef SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM
 /* The two mapped ranges of the memory tests: [0x100000, 0x102000) and [0x104000, 0x105000). */
 static u8 mock_gmem_ptr_buffer[0x3000];
+
+u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
+    if (cpu) *cpu = gva;
+    return max;
+}
 
 u8* gmem_ptr_untracked(u64 gva, u64 size) {
     if (gva >= 0x100000ull && gva - 0x100000ull < 0x2000ull && size <= 0x2000ull - (gva - 0x100000ull))

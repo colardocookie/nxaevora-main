@@ -46,16 +46,13 @@ void nvn_asagiri_range_need_write_cpu(uint64_t cpu_address, uint64_t length);
 /* Reports the all-range sentinel (0, UINT64_MAX) to Asagiri: read flushes all GPU writes, write clears all ranges. */
 void nvn_asagiri_range_need_read_all(void);
 void nvn_asagiri_range_need_write_all(void);
-/* Defers range reports made while vk_lock() is held on this thread until the outermost vk_unlock() flushes them.
-   Zero address or length is ignored. The fixed-capacity thread-local queue allocates no heap; overflow collapses to
-   the all-range report for that direction. */
-void nvn_asagiri_range_defer_read(uint64_t address, uint64_t length);
+/* Defers range write reports made while vk_lock() is held on this thread until the outermost vk_unlock() flushes
+   them. Zero address or length is ignored. The fixed-capacity thread-local queue allocates no heap; overflow
+   collapses to the all-range write report. */
 void nvn_asagiri_range_defer_write(uint64_t address, uint64_t length);
-void nvn_asagiri_range_defer_read_cpu(uint64_t cpu_address, uint64_t length);
 void nvn_asagiri_range_defer_write_cpu(uint64_t cpu_address, uint64_t length);
-void nvn_asagiri_range_defer_read_all(void);
 void nvn_asagiri_range_defer_write_all(void);
-/* Sends this thread's deferred ranges in order after clearing the queue; skips inactive, fallen-back and
+/* Sends this thread's deferred write ranges in order after clearing the queue; skips inactive, fallen-back and
    shutting-down states. */
 void nvn_asagiri_range_flush_deferred(void);
 

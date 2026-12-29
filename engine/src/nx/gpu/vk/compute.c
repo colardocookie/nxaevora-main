@@ -325,7 +325,10 @@ static void cs_submit(void) {
                         .pSignalSemaphoreInfos = &sig};
     vk_rec_queue(g_vk.compute); /* after the graphics submissions before it, when the queue is theirs too */
     vk_wait_foreground();
+    const int shared_queue = g_vk.compute == g_vk.gfx;
+    if (shared_queue) vk_queue_lock();
     VkResult r = vkQueueSubmit2(g_vk.compute, 1, &si, VK_NULL_HANDLE);
+    if (shared_queue) vk_queue_unlock();
     if (r == VK_ERROR_DEVICE_LOST) fatal("vulkan: the GPU device was lost (driver reset or crash)");
     g_recording = 0;
     g_inflight = 1;
