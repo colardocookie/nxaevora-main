@@ -9,6 +9,8 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| capture-counts | SNX_ARCEUS_PERF_CAPTURE_COUNTS defaults to 0. Mode 1 skips a single-word capture count release when the stream already holds the count. Mode 2 also reuses up to 16 bytes within one capture while mappings and pending results are unchanged. |
+| ww-scan | SNX_ARCEUS_PERF_WW_FAST defaults to 0. Bit 2 (4) widens Windows write-watch scans and history to 64 leaves and epochs. Bit 3 (8) scans up to 16 more wanted leaves without waiting. Values 0 through 15 reserve bits 0 and 1 for sub-leaf checks and baseline advancement. |
 | asagiri-reuse | Asagiri validates side records when command lists are published, reuses serialization buffers and completed fences, and stores object descriptors together per submission. Fragment shaders request the resolution scale buffer only when they declare it. |
 | asagiri-bindings | Asagiri uses ordinary uniform buffers for constants. Descriptor lookups copy records under a shared lock and allocate after unlocking. A hash table indexes translated shaders. Submissions of up to 16 command buffers use stack storage. |
 | asagiri-lifetime | Shutdown waits for object notifications and submissions. Removed shaders stay alive until earlier submissions finish. The bridge reports replacements and finalization and checks the memory pool generation before resolving an event. |

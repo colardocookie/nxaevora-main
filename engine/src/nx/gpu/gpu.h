@@ -421,6 +421,7 @@ extern int g_perf_pend_gain; /* bit 0 checks newly pending pages, bit 1 copies t
 extern int g_perf_stage_memo;
 extern int g_perf_capture_batch;
 extern int g_perf_draw_fast;
+extern int g_gpu_capture_counts;
 extern int g_perf_own_defer;
 extern int g_perf_write_subpage;
 void gpu_set_write_subpage(int mode);

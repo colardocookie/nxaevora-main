@@ -17,6 +17,8 @@ settings += main[main.index("        int uma_own_bad;"):main.index("        cons
 settings += main[main.index("    int aff_bad;"):main.index("    kernel_init();")]
 # (Apple default, highest valid mode). Non-Apple mode defaults are zero except for barriers.
 modes = {
+    "PERF_CAPTURE_COUNTS": (0, 2),
+    "PERF_WW_FAST": (0, 15),
     "WIN_AFFINITY": (0, 2),
     "PERF_OVERLAP": (0, 1),
     "PERF_REPLAY_FAST": (0, 7),
@@ -78,6 +80,8 @@ headers = """
 #include "nx/gpu/vk/tex_memo_fast.h"
 #include "nx/gpu/vk/buf_fast.h"
 #include "nx/gpu/vk/stage_hash_skip.h"
+#include "nx/gpu/maxwell/capture_counts.h"
+#include "nx/gpu/vk/ww_fast.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/vk/rt_sample_hash.h"
@@ -114,6 +118,8 @@ int main(void) {
     int g_perf_tex_memo_fast, g_perf_stage_memo;
     int g_perf_buf_fast;
     int g_perf_rec_sync, g_perf_own_publish_batch, g_perf_stage_hash_skip;
+    int g_gpu_capture_counts;
+    int g_perf_ww_fast;
     int g_perf_xs_batch;
     int g_perf_atlas_fresh;
     int g_perf_pipe_overlap, g_perf_rt_sample_hash;
@@ -129,6 +135,8 @@ int main(void) {
 # Keep each output paired with its setting instead of maintaining parallel positional lists.
 for key in modes:
     field = "g_" + key.lower() if key.startswith("PERF_") else "g_perf_" + key.lower()
+    if key == "PERF_CAPTURE_COUNTS":
+        field = "g_gpu_capture_counts"
     program += f'    printf("%d ", {field});\n'
 program += """
     printf("%llu %u %d", (unsigned long long)g_perf_submit_ns, g_vk_frames, g_vk_recycle_prewait);

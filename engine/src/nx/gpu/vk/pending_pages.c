@@ -226,8 +226,9 @@ static int each_run(u64 gva, u64 size, int (*fn)(void* t, u64 first, u64 last, i
    then no result of any kind added (tex_resolve and stage_set in render.c keep what they read while it is) */
 static void count_add(PendPages* t, int delta) {
     if (delta <= 0) return;
-    t->adds++;
-    if (t->also) t->also->adds++;
+    /* vk_lock serializes writers. Report span checks sample adds without that lock. */
+    __atomic_store_n(&t->adds, t->adds + 1, __ATOMIC_RELAXED);
+    if (t->also) __atomic_store_n(&t->also->adds, t->also->adds + 1, __ATOMIC_RELAXED);
 }
 void pend_add(PendPages* t, u64 gva, u64 size, int delta) {
     count_add(t, delta);
