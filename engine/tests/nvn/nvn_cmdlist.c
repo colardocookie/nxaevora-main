@@ -1215,6 +1215,23 @@ static void test_asagiri_serialize_side_blocks(void) {
     at2 += sizeof h + h.bytes;
     CHECK(at2 == out.used);
 
+    CHECK(root.side_state == NVN_SIDE_UNCHECKED);
+    const NvnOpList* published = nvn_list_find(&s, target_handle);
+    CHECK(published && published->side_state == NVN_SIDE_VALID);
+    for (int i = 0; i < 2; i++) {
+        memset(&stats, 0, sizeof stats);
+        CHECK(nvn_asagiri_serialize_list(&out, published, published->side, &ser));
+        CHECK(!stats.malformed_sides && ser_entry(&out, 0).native_bytes == sizeof native_target_tex);
+    }
+    CHECK(nvn_asagiri_serialize_list(&out, published, root.side, &ser));
+    CHECK(stats.malformed_sides == 1 && ser_entry(&out, 0).native_bytes == 0);
+    const uint64_t bad_handle = nvn_list_publish(&s, &root);
+    const NvnOpList* bad = nvn_list_find(&s, bad_handle);
+    CHECK(bad && bad->side_state == NVN_SIDE_INVALID);
+    memset(&stats, 0, sizeof stats);
+    CHECK(nvn_asagiri_serialize_list(&out, bad, bad->side, &ser));
+    CHECK(stats.malformed_sides == 1 && ser_entry(&out, 0).native_bytes == 0);
+
     /* A CALL with a payload size other than NvnOpCall is skipped and reported, with no read past it. */
     NvnOpList short_root = {0};
     CHECK(nvn_oplist_append(&short_root, NVN_OP_CALL, NULL, 0));

@@ -11,17 +11,25 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { TEST_FREED_MAX = 512, TEST_FIND_MAX = 16 };
+enum { TEST_FREED_MAX = 512, TEST_FIND_MAX = 48 };
 static void* test_freed[TEST_FREED_MAX];
 static int test_freed_count;
 
 static int shared_depth, shared_calls, exclusive_calls, allocations_under_lock, fail_slots;
+static int mock_inflight_lock_depth, retire_on_growth, heap_calls;
+static void retire_submission(void);
 static void* test_malloc(size_t size) {
-    if (shared_depth) allocations_under_lock++;
+    heap_calls++;
+    if (shared_depth || mock_inflight_lock_depth) allocations_under_lock++;
+    if (retire_on_growth) {
+        retire_on_growth = 0;
+        retire_submission();
+    }
     return malloc(size);
 }
 static void* test_calloc(size_t count, size_t size) {
-    if (shared_depth) allocations_under_lock++;
+    heap_calls++;
+    if (shared_depth || mock_inflight_lock_depth) allocations_under_lock++;
     if (fail_slots && count == (size_t)fail_slots) return NULL;
     return calloc(count, size);
 }
@@ -134,7 +142,7 @@ static void reset_object_events(void) {
 static NvnObjTab g_objtab;
 static PMutex g_objs_lock = PMUTEX_INIT;
 static PMutex mock_lists_lock = PMUTEX_INIT;
-static int mock_objs_lock_depth, mock_lists_lock_depth, mock_inflight_lock_depth;
+static int mock_objs_lock_depth, mock_lists_lock_depth;
 
 NvnObjTab* nvn_asagiri_objtab(void) { return &g_objtab; }
 PMutex* nvn_asagiri_objs_lock(void) { return &g_objs_lock; }
@@ -143,6 +151,10 @@ void pm_lock(PMutex* m) {
     if (m == &g_objs_lock) mock_objs_lock_depth++, exclusive_calls++;
     else if (m == &mock_lists_lock) mock_lists_lock_depth++;
     else if (m == &g_asagiri_in_flight_lock) mock_inflight_lock_depth++;
+}
+
+static void retire_submission(void) {
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
 }
 
 static int retire_on_unlock;
@@ -191,7 +203,7 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
     (void)ser;
     if (!out || mock_serialize_calls >= 32) return 0;
     mock_serialize_calls++;
-    out->data = malloc(8);
+    if (!out->data) out->data = malloc(8);
     if (!out->data) return 0;
     memset(out->data, 0x5a, 8);
     out->used = 8;
@@ -238,7 +250,7 @@ static ShaderInfo mock_shader_translate_in;
 static ShaderInfo mock_shader_translate_out;
 static uint32_t* mock_shader_translate_last_spv;
 static size_t mock_shader_translate_words;
-static int mock_shader_translate_mode; /* 0 ok, 1 NULL, 2 unsupported with words */
+static int mock_shader_translate_mode; /* 0 ok, 1 NULL, 2 unsupported, 3 resolution scale binding */
 
 u32* vk_translate_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, size_t* words, VkCbReader read,
                         VkCbReads* reads) {
@@ -257,6 +269,11 @@ u32* vk_translate_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si
     if (!spv) return NULL;
     for (size_t i = 0; i < n; i++)
         spv[i] = 0x20000000u + (u32)mock_shader_translate_calls * 0x100u + (u32)i;
+    if (mock_shader_translate_mode == 3) {
+        const u32 module[] = {0x07230203u, 0x10000u, 0, 2, 0, (4u << 16) | 71u, 1, 33, SNX_VKB_RS};
+        CHECK(n == sizeof module / sizeof *module);
+        memcpy(spv, module, sizeof module);
+    }
     *words = n;
     if (mock_shader_translate_mode == 2) {
         si->unsupported = 1;
@@ -308,6 +325,7 @@ static void mock_vkDestroyFence(VkDevice device, VkFence fence, const VkAllocati
 }
 
 PFN_vkCreateFence vkCreateFence = mock_vkCreateFence;
+#include "nvn_asagiri_fence_mocks.h"
 PFN_vkDestroyFence vkDestroyFence = mock_vkDestroyFence;
 
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
@@ -324,11 +342,14 @@ static bool hook_results[TEST_FIND_MAX];
 static int hook_log_before[TEST_FIND_MAX], hook_log_after[TEST_FIND_MAX];
 static int hook_count;
 
+static int find_allocations[TEST_FIND_MAX];
 static void hook_find_batch(void) {
     for (int i = 0; i < hook_count; i++) {
         hook_before[i] = hook_descs[i];
         hook_log_before[i] = mock_log_calls;
+        const int before = heap_calls;
         hook_results[i] = mock_info.callbacks.object_find(NULL, hook_addrs[i], hook_gens[i], &hook_descs[i]);
+        find_allocations[i] = heap_calls - before;
         hook_log_after[i] = mock_log_calls;
         CHECK(mock_objs_lock_depth == 0);
         CHECK(mock_inflight_lock_depth == 0);
@@ -952,6 +973,9 @@ static void test_event(void) {
     retire_on_unlock = 1;
     find_batch(addrs, gens, 1);
     CHECK(!retire_on_unlock && !hook_results[0] && !g_asagiri_in_flight);
+    retire_on_growth = 1;
+    find_batch(addrs, gens, 1);
+    CHECK(!retire_on_growth && !hook_results[0] && !g_asagiri_in_flight);
     CHECK(hook_log_after[0] > hook_log_before[0]);
 }
 
@@ -1019,23 +1043,35 @@ static void test_storage(void) {
 
     AsagiriInFlight* entry = g_asagiri_in_flight;
     CHECK(entry != NULL);
-    AsagiriObjectBlock* blocks[3] = {NULL, NULL, NULL};
-    int block_count = 0;
-    if (entry) {
-        for (AsagiriObjectBlock* block = entry->objects; block; block = block->next) {
-            if (block_count < 3) blocks[block_count] = block;
-            block_count++;
-        }
+    AsagiriArenaChunk* chunk = entry->arena;
+    CHECK(chunk && !chunk->next);
+    CHECK(find_allocations[0] == 1 && !find_allocations[1] && !find_allocations[2]);
+    for (int i = 0; i < 3; i++) {
+        const uintptr_t offset = (uintptr_t)hook_descs[i].data - (uintptr_t)chunk->data;
+        CHECK(!(offset & 7u) && offset <= chunk->used - hook_descs[i].data_size);
     }
-    CHECK(block_count == 3);
-    const void* data_ptrs[3] = {hook_descs[0].data, hook_descs[1].data, hook_descs[2].data};
+    const asagiri_texture_desc expected = *(const asagiri_texture_desc*)hook_descs[0].data;
     freed_reset();
     end_submission(token);
-    for (int i = 0; i < 3; i++) {
-        CHECK(blocks[i] != NULL);
-        CHECK(was_freed(blocks[i]));
-        CHECK(was_freed(data_ptrs[i]));
+    CHECK(was_freed(chunk));
+
+    uint64_t addresses[TEST_FIND_MAX], generations[TEST_FIND_MAX];
+    for (int i = 0; i < TEST_FIND_MAX; i++) {
+        addresses[i] = addrs[0];
+        generations[i] = tex_gen;
     }
+    const uint64_t many = find_batch(addresses, generations, TEST_FIND_MAX);
+    AsagiriArenaChunk* head = g_asagiri_in_flight->arena;
+    AsagiriArenaChunk* first = head->next;
+    CHECK(first && !first->next && !allocations_under_lock);
+    for (int i = 0; i < TEST_FIND_MAX; i++) {
+        check_found(i);
+        CHECK(find_allocations[i] == (i == 0 || i == 34));
+        CHECK(!memcmp(hook_descs[i].data, &expected, sizeof expected));
+    }
+    freed_reset();
+    end_submission(many);
+    CHECK(was_freed(first) && was_freed(head));
 
     const int log_before = mock_log_calls;
     asagiri_object_desc desc;
@@ -1302,7 +1338,8 @@ static void test_shader_get_stage_mapping(void) {
     reset_shader_mock();
     ProgramRec fragment;
     memset(&fragment, 0, sizeof fragment);
-    fragment.stage_mask = 1u << NVN_PROGRAM_STAGE_FRAGMENT;
+    fragment.stage_mask = (1u << NVN_PROGRAM_STAGE_FRAGMENT) | (1u << NVN_PROGRAM_STAGE_VERTEX);
+    fragment.stage[NVN_PROGRAM_STAGE_VERTEX].code_offset = 0x9800u;
     fragment.stage[NVN_PROGRAM_STAGE_FRAGMENT].code_offset = 0x9900u;
     const uint64_t fragment_gen = put_record(0x16200, NVN_OBJ_PROGRAM, &fragment, sizeof fragment);
     mock_shader_translate_words = 3u;
@@ -1315,12 +1352,22 @@ static void test_shader_get_stage_mapping(void) {
     CHECK(mock_shader_translate_in.tex_int_mask == 0u);
     CHECK(mock_shader_translate_in.rt_int_mask == 0u);
     CHECK(mock_shader_code_gva == 0x400000000ull + 0x9900u);
+    CHECK(fs.binding_layout_size == 32u && test_rd32(fs.binding_layout, 16) == 0);
+    nvn_asagiri_shader_cache_remove(0x16200);
+
+    mock_shader_translate_mode = 3;
+    mock_shader_translate_words = 9;
+    asagiri_shader vs = {0};
+    CHECK(mock_info.callbacks.shader_get(NULL, 0x16200, fragment_gen, NVN_PROGRAM_STAGE_VERTEX, &vs) ==
+          ASAGIRI_RESULT_OK);
+    CHECK(vs.binding_layout_size == 32u && test_rd32(vs.binding_layout, 16) == 0);
+    CHECK(mock_info.callbacks.shader_get(NULL, 0x16200, fragment_gen, NVN_PROGRAM_STAGE_FRAGMENT, &fs) ==
+          ASAGIRI_RESULT_OK);
     CHECK(fs.binding_layout_size == 64u);
     CHECK(test_rd32(fs.binding_layout, 8) == NVN_PROGRAM_STAGE_FRAGMENT);
     CHECK(test_rd32(fs.binding_layout, 12) == 1u);
     CHECK(test_rd32(fs.binding_layout, 16) == 1u);
     CHECK(test_rd32(fs.binding_layout, 20) == 32u);
-    /* The single entry is the RS binding added for every fragment shader. */
     const uint8_t* rs_entry = (const uint8_t*)fs.binding_layout + 32u;
     CHECK(test_rd32(rs_entry, 0) == SNX_VKB_RS);
     CHECK(test_rd32(rs_entry, 4) == (uint32_t)VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);

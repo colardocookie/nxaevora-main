@@ -148,6 +148,7 @@ static void mock_vkDestroyFence(VkDevice device, VkFence fence, const VkAllocati
 }
 
 PFN_vkCreateFence vkCreateFence = mock_vkCreateFence;
+#include "nvn_asagiri_fence_mocks.h"
 PFN_vkDestroyFence vkDestroyFence = mock_vkDestroyFence;
 
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {

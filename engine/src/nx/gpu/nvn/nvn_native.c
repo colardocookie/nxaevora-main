@@ -422,9 +422,6 @@ static void h_queue_builder_get_queue_memory_size(CPU* c, u64 entry) {
     pm_unlock(&objs_lock);
 }
 #define QUEUE_LOG_LIMIT 32u /* log lines for faults of the game in the queue functions */
-/* The shader pools lie in one 4 GiB window of the GPU address space, so the library subtraction of low32(P) is the
-   identity and the entry word is the delta d. */
-#define NVN_SHADER_REGION_BASE 0x400000000ull
 
 /* The library builders of QueueInitialize. The host replaces QueueInitialize, so it runs the builders on a host
    arena and keeps the words for the first frame job. The addresses are the sdk addresses of this game version. */

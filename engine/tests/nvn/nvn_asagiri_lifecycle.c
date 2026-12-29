@@ -131,8 +131,7 @@ static void test_create_and_shutdown(void) {
     mock_event_hook = NULL;
 
     AsagiriInFlight* pending = calloc(1, sizeof *pending);
-    pending->objects = calloc(1, sizeof *pending->objects);
-    pending->objects->data = malloc(8);
+    pending->arena = asagiri_arena_chunk_new(8);
     pending->fence = (VkFence)(uintptr_t)1;
     asagiri_in_flight_add(pending);
     g_asagiri_current_submission = pending;

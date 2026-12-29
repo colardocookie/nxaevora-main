@@ -8,6 +8,10 @@
 #include "nx/gpu/nvn/nvn_blend_slots.h"
 #include "nx/gpu/nvn/nvn_replay.h"
 
+/* The shader pools lie in one 4 GiB window of the GPU address space, so the library subtraction of low32(P) is the
+   identity and the entry word is the delta d. */
+#define NVN_SHADER_REGION_BASE 0x400000000ull
+
 /* nvn_legacy=0: the host answers the NVN functions that the game resolves, and the game's NVN library does not run
    (nvn-design.md). Init runs once the game's symbols and dispatch table are loaded, before nvn_trace_init and
    before any guest thread starts. */
