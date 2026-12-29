@@ -51,6 +51,7 @@ int nvn_oplist_side_append(NvnOpList* list, NvnOpCode code, uint32_t op_ordinal,
                            uint32_t block_bytes) {
     if (!list || !g_nvn_asagiri_native || !nvn_opcode_has_native_side(code)) return 0;
     if (op_ordinal >= list->ops) return 0;
+    list->side_state = NVN_SIDE_UNCHECKED;
     return nvn_side_append_valid(&list->side, op_ordinal, block, block_bytes);
 }
 
@@ -288,8 +289,7 @@ int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, u
             while (have_side && side_ordinal < src_k)
                 have_side = nvn_side_next(src_side, &side_pos, &side_ordinal, &side_block, &side_bytes);
             if (have_side && side_ordinal == src_k) {
-                if (nvn_opcode_has_native_side((NvnOpCode)header.code))
-                    (void)nvn_side_append_valid(&dst->side, base + src_k, side_block, side_bytes);
+                (void)nvn_oplist_side_append(dst, (NvnOpCode)header.code, base + src_k, side_block, side_bytes);
                 have_side = nvn_side_next(src_side, &side_pos, &side_ordinal, &side_block, &side_bytes);
             }
         }
@@ -332,7 +332,8 @@ static void asagiri_report(const NvnAsagiriSerializer* ser, const char* what, ui
 static int asagiri_list_at(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                            const NvnAsagiriSerializer* ser, uint32_t depth, uint32_t* ops_left) {
     const NvnNativeSide* valid_side = side;
-    if (valid_side && !nvn_side_valid(valid_side)) {
+    const NvnSideState state = side == list->side ? list->side_state : NVN_SIDE_UNCHECKED;
+    if (valid_side && (state == NVN_SIDE_INVALID || (state == NVN_SIDE_UNCHECKED && !nvn_side_valid(side)))) {
         if (ser->stats) ser->stats->malformed_sides++;
         asagiri_report(ser, "side malformed", valid_side->bytes);
         valid_side = NULL;
@@ -446,6 +447,7 @@ uint64_t nvn_list_publish(NvnListStore* s, NvnOpList* list) {
     slot->generation = s->next_generation;
     slot->refs = 1;
     slot->list = *list;
+    slot->list.side_state = !list->side || nvn_side_valid(list->side) ? NVN_SIDE_VALID : NVN_SIDE_INVALID;
     *list = (NvnOpList){0};
     return make_handle(index, slot->generation);
 }

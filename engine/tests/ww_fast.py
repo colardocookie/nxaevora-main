@@ -65,17 +65,18 @@ static int plat_ww_scan(u8* base, u64 len, void (*note)(u8*, u64)) {
 
 tests = r"""
 static void parse(void) {
-    const char* bad_values[] = {"-1", "4", "01", "1 ", " 2", "3x"};
+    const char* bad_values[] = {"-1", "16", "01", "1 ", " 2", "3x"};
     int bad;
-    for (int i = 0; i <= 3; ++i) {
-        char v[] = {'0' + i, 0};
+    for (int i = 0; i <= 15; ++i) {
+        char v[3];
+        snprintf(v, sizeof v, "%d", i);
         assert(vk_ww_fast_parse(v, &bad) == i && !bad);
     }
     assert(!vk_ww_fast_parse(NULL, &bad) && !bad);
     assert(!vk_ww_fast_parse("", &bad) && !bad);
     for (size_t i = 0; i < sizeof bad_values / sizeof *bad_values; ++i)
         assert(!vk_ww_fast_parse(bad_values[i], &bad) && bad);
-    assert(VK_WW_FAST_SUBLEAF == 1 && VK_WW_FAST_ADVANCE == 2 && VK_WW_FAST_MASK == 3);
+    assert(VK_WW_FAST_SUBLEAF == 1 && VK_WW_FAST_ADVANCE == 2 && VK_WW_FAST_MASK == 15);
 }
 
 static u32 reference[AS_SIZE >> 12];
@@ -96,7 +97,7 @@ static void query(u32 a, u32 end, u32 since) {
     for (u32 i = a >> 12; i <= (end - 1) >> 12; ++i)
         dirty |= reference[i] > since;
     assert(page_written(a >> 12, since) == (reference[a >> 12] > since));
-    for (int mode = 0; mode <= 3; ++mode) {
+    for (int mode = 0; mode <= 15; ++mode) {
         g_perf_ww_fast = mode;
         assert(vk_written_since(g_mem + a, end - a, since) == dirty);
     }
@@ -201,5 +202,5 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run((args or ["cc"]) + ["-std=gnu11", "-pthread", "-I", str(src), str(source), "-o", str(exe)],
                    check=True)
     subprocess.run([exe], check=True)
-    for mode in range(4):
+    for mode in range(16):
         subprocess.run([exe, str(mode)], check=True)

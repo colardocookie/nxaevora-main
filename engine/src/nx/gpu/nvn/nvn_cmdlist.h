@@ -452,6 +452,8 @@ typedef struct {
     uint32_t bytes;
 } NvnOpHeader;
 _Static_assert(sizeof(NvnOpHeader) == 8u, "the op header is 8 bytes");
+typedef enum { NVN_SIDE_UNCHECKED, NVN_SIDE_VALID, NVN_SIDE_INVALID } NvnSideState;
+
 typedef struct {
     uint8_t* data;
     size_t used, cap;
@@ -461,6 +463,7 @@ typedef struct {
     uint32_t* marks;
     uint32_t nmarks, marks_cap;
     int marks_lost;
+    uint8_t side_state; /* validation is final once the list is published */
     NvnNativeSide* side; /* native side records by raw-op ordinal; NULL when off or empty */
 } NvnOpList;
 /* the marks are taken, set once at start before any list is recorded (main.c), and read by the submit's scan */

@@ -49,6 +49,14 @@ code += "\nstatic void image_flush_at(size_t i) { assert(depth && g_img_landing)
 code += function(render, "void vk_gfx_image_mem_need(")
 code += function(render, "int vk_gfx_image_pending(")
 code += function(renderer, "static int vkr_mem_pending(")
+# Report spans also cover unmapped images and must expire on remap and restore.
+for name in ("vkr_mapping_end", "vkr_reset"):
+    assert "__atomic_fetch_add(&g_mapping_changes" in function(renderer, "static void " + name + "(")
+release = (vk / "release.c").read_text()
+assert release.index("__atomic_store_n(&g_rperforming, g_rperforming + 1") < release.index(
+    "pend_add(&g_rpages, r.gva, r.len, -1)")
+code += "static u64 g_mapping_changes, head; static u64 vk_release_head(void) { return head; }\n"
+code += function(renderer, "static u64 vkr_report_gen(")
 code += r'''
 int main(int argc, char** argv) {
     (void)argv;
@@ -93,6 +101,13 @@ int main(int argc, char** argv) {
     vk_lock();
     image_record(&hole, NULL, 32);
     image_record(&missing, NULL, 4);
+    assert(vk_gfx_image_adds() == 4);
+    u64 gen = vkr_report_gen();
+    assert(gen == g_pend_any.adds + 4);
+    head++;
+    assert(vkr_report_gen() == gen + 1);
+    g_mapping_changes++;
+    assert(vkr_report_gen() == gen + 2);
     assert(g_img_unmapped == 2 && g_img_pages.total == 1);
     vk_unlock();
     assert(vkr_mem_pending(0xb000, 1) && !vkr_mem_pending(0xb010, 1));

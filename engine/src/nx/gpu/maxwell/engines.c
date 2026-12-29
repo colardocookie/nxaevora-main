@@ -10,6 +10,7 @@
    semaphores and counters shared with the compute engine (Eden's ProcessQueryGet), macro calls, barriers. What a
    draw or clear does with the state is maxwell3d.c's and the renderer's. Register names are maxwell_3d_regs.h's:
    method indices (byte offset / 4) */
+#include "nx/gpu/maxwell/capture_counts.h"
 #include "nx/gpu/maxwell/macro_instances.h"
 #include "nx/gpu/maxwell/engines_int.h"
 #include "nx/gpu/maxwell/maxwell_3d_regs.h"
@@ -138,6 +139,23 @@ static void counter_reset(GpuChannel* ch, u32 v) {
     if (v == CLEAR_REPORT_ZPASS_PIXEL_COUNT && g_renderer->samples_reset) g_renderer->samples_reset(ch);
     if (!mask) LOG_LIMIT(8, "gpu: counter reset %x\n", v);
 }
+int g_gpu_capture_counts;
+CaptureCounts g_capture_counts;
+static CcSpan g_capture_span;
+
+static int capture_word(u64 a, u32* w) {
+    if (!a || !g_renderer->report_word) return 0;
+    if (g_gpu_capture_counts != 2 || !g_renderer->report_read || !g_renderer->report_gen)
+        return g_renderer->report_word(a, w);
+    int reused = 0;
+    return cc_span_take(&g_capture_span, a, g_renderer->report_gen(), g_renderer->report_read, w, &reused);
+}
+static int capture_count_held(u64 a, u32 v) {
+    u32 w = 0;
+    const int read = capture_word(a, &w);
+    return cc_step(&g_capture_counts, a, read, w, v);
+}
+
 /* made-up counts: three vertices a draw for vertices generated, this many for the others */
 #define MADEUP_VERTICES_PER_DRAW 3u
 #define MADEUP_COUNT 1000u
@@ -161,6 +179,10 @@ static void counter_report(GpuChannel* ch, u64 a, u32 sel, u32 payload, int one)
         v = (g_draws - ch->counter_base[sel]) * per_draw;
     else
         v = sel == REPORT_VERTICES_GENERATED ? g_draws * MADEUP_VERTICES_PER_DRAW : MADEUP_COUNT;
+    if (g_gpu_capture_counts && sel == REPORT_STREAMING_BYTE_COUNT && one && capture_count_held(a, (u32)v)) {
+        madeup_set(a, 1);
+        return;
+    }
     report_write(a, v, one);
     madeup_set(a, 1);
 }
@@ -572,6 +594,7 @@ int maxwell3d_plain_same(const GpuChannel* ch, u32 m) {
 void maxwell3d_method(GpuChannel* ch, u32 m, u32 v, int last) {
     u32* r = ch->r3d;
     m &= 0xFFF; /* the 3D engine's 0x1000 methods (GpuChannel.r3d) */
+    if (m == MAXWELL3D_TRANSFORM_FEEDBACK_ENABLED && g_gpu_capture_counts == 2) g_capture_span.hi = 0;
     if (m >= MAXWELL3D_MACRO_REGISTERS_START || (g_m3d_group[m] & G_ACTS) || ch->cb_n) {
         method_acts(ch, m, v, last);
         return;

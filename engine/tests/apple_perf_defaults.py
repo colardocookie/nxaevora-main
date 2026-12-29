@@ -23,6 +23,8 @@ shared = {
     "PERF_STAGE_HASH_SKIP", "PERF_TEX_BIND_FAST", "PERF_BIND_DEDUPE",
 }
 modes = {
+    "PERF_CAPTURE_COUNTS": (0, 2),
+    "PERF_WW_FAST": (0, 15),
     "WIN_AFFINITY": (0, 2),
     "PERF_OVERLAP": (0, 1),
     "PERF_REPLAY_FAST": (0, 7),
@@ -51,7 +53,6 @@ modes = {
     "PERF_BLIT2D_COPY": (2, 2),
     "PERF_RELEASE_MASK": (1, 1),
     "PERF_WRITE_SUBPAGE": (2, 2),
-    "PERF_WW_FAST": (0, 3),
     "PERF_SLICE_BEGIN": (0, 1),
     "PERF_SAMPLE_PEEK": (1, 1),
     "PERF_ALIAS_SKIP": (1, 1),
@@ -85,13 +86,14 @@ headers = """
 #include "nx/gpu/vk/tex_memo_fast.h"
 #include "nx/gpu/vk/buf_fast.h"
 #include "nx/gpu/vk/stage_hash_skip.h"
+#include "nx/gpu/maxwell/capture_counts.h"
+#include "nx/gpu/vk/ww_fast.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/vk/rt_sample_hash.h"
 #include "nx/gpu/vk/copyable_fast.h"
 #include "nx/gpu/maxwell/alias_skip.h"
 #include "nx/gpu/vk/slice_begin.h"
-#include "nx/gpu/vk/ww_fast.h"
 #include "nx/gpu/vk/sample_peek.h"
 #include "nx/gpu/vk/pend_bitmap.h"
 #include "nx/gpu/vk/defer_clear.h"
@@ -122,12 +124,14 @@ int main(void) {
     int g_perf_tex_memo_fast, g_perf_stage_memo;
     int g_perf_buf_fast;
     int g_perf_rec_sync, g_perf_own_publish_batch, g_perf_stage_hash_skip;
+    int g_gpu_capture_counts;
+    int g_perf_ww_fast;
     int g_perf_xs_batch;
     int g_perf_atlas_fresh;
     int g_perf_pipe_overlap, g_perf_rt_sample_hash;
     int g_perf_blit_async, g_perf_guest_read_gpu, g_perf_uma_own;
     int g_perf_blit2d_copy, g_perf_release_mask;
-    int g_perf_ww_fast, g_perf_slice_begin, g_perf_sample_peek, g_perf_alias_skip, g_perf_pend_bitmap;
+    int g_perf_slice_begin, g_perf_sample_peek, g_perf_alias_skip, g_perf_pend_bitmap;
     int g_perf_copyable_fast, g_perf_barrier_coalesce, g_perf_defer_clear, g_perf_depth_feedback, g_perf_present_fast;
     uint32_t g_vk_frames;
     int g_vk_recycle_prewait;
@@ -137,6 +141,8 @@ int main(void) {
 # Keep each output paired with its setting instead of maintaining parallel positional lists.
 for key in modes:
     field = "g_" + key.lower() if key.startswith("PERF_") else "g_perf_" + key.lower()
+    if key == "PERF_CAPTURE_COUNTS":
+        field = "g_gpu_capture_counts"
     program += f'    printf("%d ", {field});\n'
 program += """
     printf("%llu %u %d", (unsigned long long)g_perf_submit_ns, g_vk_frames, g_vk_recycle_prewait);

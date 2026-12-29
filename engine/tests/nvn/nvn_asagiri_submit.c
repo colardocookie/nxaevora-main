@@ -30,9 +30,19 @@ void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemory
 #define NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT 1
 #define NVN_ASAGIRI_SHUTDOWN_WAIT_MS 0
 #define NVN_ASAGIRI_SHUTDOWN_WAIT_NS 0
+#define ASAGIRI_SUBMIT_TEST
+#include "nvn_asagiri_test_mocks.h"
+static unsigned mock_allocations, fail_allocation;
+static void* count_calloc(size_t n, size_t size) {
+    mock_allocations++;
+    if (mock_allocations == fail_allocation) return NULL;
+    return calloc(n, size);
+}
+#define calloc count_calloc
 #include "nx/gpu/nvn/nvn_asagiri.c"
+#undef calloc
 
-enum { MOCK_MAX_LISTS = 8, MOCK_MAX_CBS = 8, MOCK_SERIALIZED_BASE_BYTES = 24 };
+enum { MOCK_MAX_LISTS = 8, MOCK_MAX_CBS = 32, MOCK_SERIALIZED_BASE_BYTES = 24 };
 
 static int failures;
 #define CHECK(cond)                                                                                                    \
@@ -96,10 +106,16 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
         uint32_t n = submission->command_list_count < MOCK_MAX_LISTS ? submission->command_list_count : MOCK_MAX_LISTS;
         for (uint32_t i = 0; i < n; i++) mock_submission_lists[i] = submission->command_lists[i];
     }
+    if (mock_submit_result == ASAGIRI_RESULT_UNSUPPORTED) {
+        const asagiri_vulkan_handle cb = 123;
+        mock_info.callbacks.command_buffers_ready(NULL, submission->sync_token, &cb, 1);
+    }
     if (mock_submit_result == ASAGIRI_RESULT_UNSUPPORTED && out_reason) *out_reason = "unsupported op";
     return mock_submit_result;
 }
 
+void pm_lock_shared(PMutex* m) { (void)m; }
+void pm_unlock_shared(PMutex* m) { (void)m; }
 void pm_lock(PMutex* m) {
     if (m == &mock_lists_lock) mock_lists_lock_depth++;
 }
@@ -128,11 +144,11 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
     if (!out || mock_serialize_calls >= MOCK_MAX_LISTS) return 0;
     const int idx = mock_serialize_calls++;
     const size_t bytes = (size_t)MOCK_SERIALIZED_BASE_BYTES + (size_t)idx;
-    out->data = malloc(bytes);
+    if (out->cap < bytes) out->data = realloc(out->data, bytes);
     if (!out->data) return 0;
     memset(out->data, 0x5a, bytes);
     out->used = bytes;
-    out->cap = bytes;
+    if (out->cap < bytes) out->cap = bytes;
     out->ops = 1;
     mock_expected_data[idx] = out->data;
     mock_expected_used[idx] = bytes;
@@ -194,6 +210,7 @@ static void mock_vkDestroyFence(VkDevice device, VkFence fence, const VkAllocati
 }
 
 PFN_vkCreateFence vkCreateFence = mock_vkCreateFence;
+#include "nvn_asagiri_fence_mocks.h"
 PFN_vkDestroyFence vkDestroyFence = mock_vkDestroyFence;
 
 static int mock_vk_lock_calls, mock_vk_unlock_calls;
@@ -294,26 +311,6 @@ asagiri_result asagiri_range_need_write(asagiri* instance, const asagiri_range* 
     return ASAGIRI_RESULT_OK;
 }
 
-static NvnObjTab mock_objtab;
-static PMutex mock_objs_lock = PMUTEX_INIT;
-int g_perf_dyn_ubo;
-int g_perf_own_arena;
-
-NvnObjTab* nvn_asagiri_objtab(void) { return &mock_objtab; }
-PMutex* nvn_asagiri_objs_lock(void) { return &mock_objs_lock; }
-
-asagiri_result asagiri_object_changed(asagiri* instance, const asagiri_object_event* object) {
-    (void)instance;
-    (void)object;
-    return ASAGIRI_RESULT_OK;
-}
-
-asagiri_result asagiri_object_removed(asagiri* instance, const asagiri_object_event* object) {
-    (void)instance;
-    (void)object;
-    return ASAGIRI_RESULT_OK;
-}
-
 int nvn_pool_range_fits(u64 pool_size, u64 offset, u64 size) {
     return offset <= pool_size && size <= pool_size - offset;
 }
@@ -321,23 +318,6 @@ int nvn_pool_range_fits(u64 pool_size, u64 offset, u64 size) {
 u64 nvn_memory_pool_map(u32 flags, u64 cpu_va) {
     (void)flags;
     return cpu_va;
-}
-
-int shader_vk_set(int stage) {
-    (void)stage;
-    return 0;
-}
-
-u32* vk_translate_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, size_t* words, VkCbReader read,
-                        VkCbReads* reads) {
-    (void)code;
-    (void)max_bytes;
-    (void)stage;
-    (void)read;
-    (void)reads;
-    memset(si, 0, sizeof *si);
-    *words = 0;
-    return NULL;
 }
 
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
@@ -438,7 +418,7 @@ static void test_submit_ok(void) {
         CHECK(mock_submission_lists[i].data == mock_expected_data[i]);
         CHECK(mock_submission_lists[i].length == mock_expected_used[i]);
     }
-    CHECK(mock_buffer_free_calls == 2);
+    CHECK(mock_buffer_free_calls == 0);
     CHECK(mock_log_calls == log_before);
     const uint64_t token = mock_submission.sync_token;
 
@@ -447,7 +427,6 @@ static void test_submit_ok(void) {
     mock_vk_queue_lock_calls = mock_vk_queue_unlock_calls = 0;
     mock_vk_queue_lock_depth = 0;
     mock_queue_submit_calls = 0;
-    mock_queue_submit_result = VK_SUCCESS;
     mock_info.callbacks.command_buffers_ready(NULL, token, cbs, 2);
     CHECK(mock_vk_lock_calls == 0 && mock_vk_unlock_calls == 0);
     CHECK(mock_vk_queue_lock_calls == 1);
@@ -463,10 +442,56 @@ static void test_submit_ok(void) {
     CHECK(mock_submit_fence == mock_created_fence);
     CHECK(mock_fatal_calls == 0);
 
+    const uint32_t counts[] = {1, 16, 17, 32};
+    asagiri_vulkan_handle batch[MOCK_MAX_CBS];
+    for (unsigned i = 0; i < MOCK_MAX_CBS; i++) batch[i] = 0x100 + i;
+    for (unsigned i = 0; i < sizeof counts / sizeof *counts; i++) {
+        mock_allocations = 0;
+        mock_info.callbacks.command_buffers_ready(NULL, token, batch, counts[i]);
+        CHECK(mock_allocations == (counts[i] > 16));
+        CHECK(mock_submit_cb_count == counts[i] && mock_submit_fence == mock_created_fence);
+        for (unsigned j = 0; j < counts[i]; j++)
+            CHECK(mock_submit_cbs[j] == (VkCommandBuffer)(uintptr_t)batch[j]);
+    }
+
     mock_info.callbacks.submission_done(NULL, token);
-    CHECK(mock_fence_destroy_calls == 1);
-    CHECK(mock_destroyed_fence == mock_created_fence);
-    CHECK(g_asagiri_in_flight == NULL);
+    CHECK(!mock_fence_destroy_calls && !mock_fences_reset && g_asagiri_fence_pool_count == 1);
+    CHECK(g_asagiri_scratch.cap == 2 && g_asagiri_in_flight == NULL);
+    void* data = g_asagiri_scratch.buffers[0].data;
+    mock_serialize_calls = 0;
+    CHECK(nvn_asagiri_submit_frame(handles, 2, 1));
+    CHECK(mock_fence_create_calls == 1 && mock_fences_reset == 1);
+    CHECK(g_asagiri_scratch.buffers[0].data == data);
+    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
+    nvn_asagiri_shutdown();
+    CHECK(mock_fence_destroy_calls == 1 && mock_destroyed_fence == mock_created_fence);
+    CHECK(!g_asagiri_scratch.buffers && !g_asagiri_scratch.cmd_lists && !g_asagiri_fence_pool_count);
+    CHECK(mock_buffer_free_calls == 2);
+}
+
+static void test_scratch_limits(void) {
+    AsagiriSubmitScratch first, other;
+    CHECK(asagiri_scratch_take(1, &first));
+    first.buffers[0].data = malloc(8);
+    first.buffers[0].cap = 8;
+    void* data = first.buffers[0].data;
+    asagiri_scratch_put(&first);
+
+    /* Fail the second allocation during growth. The old buffer must still be usable. */
+    fail_allocation = mock_allocations + 2;
+    CHECK(!asagiri_scratch_take(2, &first));
+    fail_allocation = 0;
+    CHECK(asagiri_scratch_take(2, &first));
+    CHECK(first.buffers[0].data == data && !first.buffers[1].data);
+    CHECK(asagiri_scratch_take(1, &other));
+    CHECK(first.buffers != other.buffers);
+    first.buffers[0].cap = ASAGIRI_SCRATCH_BUFFER_KEEP_MAX + 1;
+    asagiri_scratch_put(&first);
+    asagiri_scratch_put(&other);
+    CHECK(g_asagiri_scratch.cap == 2 && !g_asagiri_scratch.buffers[0].data);
+    CHECK(asagiri_scratch_take(ASAGIRI_SCRATCH_SLOTS_KEEP_MAX + 1, &first));
+    asagiri_scratch_put(&first);
+    CHECK(!g_asagiri_scratch.cap);
 }
 
 static void test_submit_readback_fence_ownership(void) {
@@ -512,7 +537,7 @@ static void test_unsupported_and_fallback(void) {
     CHECK(mock_submit_calls == 1);
     CHECK(mock_fence_destroy_calls == 1);
     CHECK(mock_destroyed_fence == mock_created_fence);
-    CHECK(mock_buffer_free_calls == 1);
+    CHECK(!mock_buffer_free_calls && !g_asagiri_fence_pool_count && mock_fences_waited == 1);
     CHECK(mock_warn_calls == 1);
     CHECK(strstr(mock_last_warn, "unsupported op") != NULL);
     CHECK(nvn_asagiri_fallen_back() == 1);
@@ -551,19 +576,23 @@ static void test_budget_exhausted_and_fallback(void) {
     CHECK(mock_find_calls == 1);
     CHECK(mock_serialize_calls == 1);
     CHECK(mock_fence_create_calls == 1);
-    CHECK(mock_fence_destroy_calls == 1);
-    CHECK(mock_destroyed_fence == mock_created_fence);
-    CHECK(mock_submit_calls == 0);
-    CHECK(mock_buffer_free_calls == 1);
+    CHECK(!mock_fence_destroy_calls && g_asagiri_fence_pool_count == 1);
+    CHECK(!mock_submit_calls && !mock_buffer_free_calls);
     CHECK(mock_warn_calls == 1);
     CHECK(strstr(mock_last_warn, "op budget exhausted") != NULL);
     CHECK(nvn_asagiri_fallen_back() == 1);
+    __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+    mock_reset_result = VK_ERROR_DEVICE_LOST;
+    CHECK(!nvn_asagiri_submit_frame(handles, 1, 1));
+    CHECK(!g_asagiri_fence_pool_count && mock_fence_destroy_calls == 1);
+    CHECK(mock_destroyed_fence == mock_created_fence && !mock_submit_calls);
+    mock_reset_result = VK_SUCCESS;
     CHECK(g_asagiri_in_flight == NULL);
-    CHECK(g_asagiri_active_submissions == 0);
+    CHECK(g_asagiri_active_calls == 0);
 }
 
 static void test_shutdown_timeout_leaks(void) {
-    __atomic_store_n(&g_asagiri_active_submissions, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_asagiri_active_calls, 1, __ATOMIC_SEQ_CST);
     const int destroy_before = mock_destroy_calls;
     mock_warn_calls = 0;
     mock_last_warn[0] = '\0';
@@ -575,7 +604,7 @@ static void test_shutdown_timeout_leaks(void) {
     CHECK(g_asagiri_shutting_down == 1);
     CHECK(mock_warn_calls == 1);
     CHECK(strstr(mock_last_warn, "instance leaked") != NULL);
-    __atomic_store_n(&g_asagiri_active_submissions, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_asagiri_active_calls, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
 }
 
@@ -621,6 +650,8 @@ int main(void) {
     test_inactive();
     start_asagiri();
     test_submit_ok();
+    test_scratch_limits();
+    start_asagiri();
     test_submit_readback_fence_ownership();
     test_unsupported_and_fallback();
     test_budget_exhausted_and_fallback();

@@ -441,9 +441,6 @@ static void h_queue_builder_get_queue_memory_size(CPU* c, u64 entry) {
     pm_unlock(&objs_lock);
 }
 #define QUEUE_LOG_LIMIT 32u /* log lines for faults of the game in the queue functions */
-/* The shader pools lie in one 4 GiB window of the GPU address space, so the library subtraction of low32(P) is the
-   identity and the entry word is the delta d. */
-#define NVN_SHADER_REGION_BASE 0x400000000ull
 
 /* The library builders of QueueInitialize. The host replaces QueueInitialize, so it runs the builders on a host
    arena and keeps the words for the first frame job. The addresses are the sdk addresses of this game version. */
@@ -933,6 +930,8 @@ static int pool_record_put(u64 pool, const MemoryPoolRec* rec) {
     MemoryPoolRec replaced = {0};
     int has_replaced = 0;
     const NvnObj* old = nvn_objtab_find(&objs, pool);
+    const NvnObjKind old_kind = old ? (NvnObjKind)old->kind : NVN_OBJ_NONE;
+    const uint32_t old_gen = old ? old->generation : 0;
     if (old && old->kind == (uint32_t)NVN_OBJ_MEMORY_POOL && old->data) {
         replaced = *(const MemoryPoolRec*)old->data;
         has_replaced = replaced.gpu_address != 0;
@@ -957,6 +956,7 @@ static int pool_record_put(u64 pool, const MemoryPoolRec* rec) {
         nvn_gpu_va_free(replaced.gpu_address, memory_pool_va_size(replaced.flags, replaced.size));
     }
     pm_unlock(&virtual_map_lock);
+    if (old_kind != NVN_OBJ_NONE) nvn_asagiri_object_removed(old_kind, pool, old_gen);
     nvn_asagiri_object_changed(NVN_OBJ_MEMORY_POOL, pool, generation);
     if (removed) nvn_asagiri_object_removed(NVN_OBJ_MEMORY_POOL, pool, generation);
     return ok;
@@ -1060,35 +1060,39 @@ static void h_memory_pool_finalize(CPU* c, u64 entry) {
     pm_unlock(&virtual_map_lock);
     if (removed) nvn_asagiri_object_removed(NVN_OBJ_MEMORY_POOL, pool, generation);
 }
-#define MEMORY_POOL_GETTER(name, expression)                                                   \
-    static void h_memory_pool_##name(CPU* c, u64 entry) {                                      \
-        (void)entry;                                                                           \
-        const u64 addr = c->x[0];                                                              \
-        int created = 0;                                                                       \
-        objs_lock_take();                                                                      \
-        NvnObj* o = rec_obj(addr, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec), &created, NULL, NULL);       \
-        const MemoryPoolRec* p = o->data;                                                      \
-        const uint32_t generation = o->generation;                                             \
-        c->x[0] = (expression);                                                                \
-        pm_unlock(&objs_lock);                                                                 \
-        if (created) nvn_asagiri_object_changed(NVN_OBJ_MEMORY_POOL, addr, generation);        \
+/* Record the identity before rec_obj can replace a different kind at the same guest address. */
+typedef struct {
+    NvnObjKind kind;
+    uint32_t generation;
+} ReplacedObject;
+
+static NvnObj* rec_replacing(u64 addr, NvnObjKind kind, size_t size, int* created, ReplacedObject* old) {
+    return rec_obj(addr, kind, size, created, &old->kind, &old->generation);
+}
+
+static void notify_replaced(u64 addr, ReplacedObject old) {
+    if (old.kind != NVN_OBJ_NONE) nvn_asagiri_object_removed(old.kind, addr, old.generation);
+}
+
+#define MEMORY_POOL_GETTER(name, expression)                                                        \
+    static void h_memory_pool_##name(CPU* c, u64 entry) {                                           \
+        (void)entry;                                                                                \
+        const u64 addr = c->x[0];                                                                   \
+        int created = 0;                                                                            \
+        ReplacedObject old = {0};                                                                   \
+        objs_lock_take();                                                                           \
+        NvnObj* o = rec_replacing(addr, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec), &created, &old); \
+        const MemoryPoolRec* p = o->data;                                                           \
+        const uint32_t generation = o->generation;                                                  \
+        c->x[0] = (expression);                                                                     \
+        pm_unlock(&objs_lock);                                                                      \
+        notify_replaced(addr, old);                                                                 \
+        if (created) nvn_asagiri_object_changed(NVN_OBJ_MEMORY_POOL, addr, generation);             \
     }
 MEMORY_POOL_GETTER(map, nvn_memory_pool_map(p->flags, p->storage))
 MEMORY_POOL_GETTER(get_flags, nvn_memory_pool_flags(p->flags))
 MEMORY_POOL_GETTER(get_buffer_address, p->gpu_address)
-
-static void h_memory_pool_get_size(CPU* c, u64 entry) {
-    (void)entry;
-    const u64 addr = c->x[0];
-    int created = 0;
-    objs_lock_take();
-    NvnObj* o = rec_obj(addr, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec), &created, NULL, NULL);
-    const MemoryPoolRec* p = o->data;
-    const uint32_t generation = o->generation;
-    c->x[0] = p->size;
-    pm_unlock(&objs_lock);
-    if (created) nvn_asagiri_object_changed(NVN_OBJ_MEMORY_POOL, addr, generation);
-}
+MEMORY_POOL_GETTER(get_size, p->size)
 
 /* U3: nvnMemoryPoolMapVirtual. A virtual pool maps 64 KiB pages of a physical pool, or unmaps them when the request
    names no physical pool. The handler owns the page table that finalize clears. */
@@ -1293,7 +1297,7 @@ static u64 event_value_address(const EventRec* e, const char* operation, u64 eve
 static void h_event_initialize(CPU* c, u64 entry) {
     (void)entry;
     const u64 event_addr = c->x[0], builder_addr = c->x[1];
-    int created = 0;
+    ReplacedObject old = {0};
     uint32_t generation = 0;
     objs_lock_take();
     const EventBuilderRec* b = known_record(builder_addr, NVN_OBJ_EVENT_BUILDER);
@@ -1302,13 +1306,17 @@ static void h_event_initialize(CPU* c, u64 entry) {
                   (unsigned long long)event_addr, (unsigned long long)builder_addr);
         c->x[0] = 0;
     } else {
-        NvnObj* o = rec_obj(event_addr, NVN_OBJ_EVENT, sizeof(EventRec), &created, NULL, NULL);
-        *(EventRec*)o->data = (EventRec){b->pool, b->offset};
-        if (created) generation = o->generation;
+        const NvnObj* pool = nvn_objtab_find(&objs, b->pool);
+        const uint32_t pool_gen = pool && pool->kind == NVN_OBJ_MEMORY_POOL && pool->data ? pool->generation : 0;
+        const EventRec event = {b->pool, b->offset, pool_gen};
+        NvnObj* o = rec_replacing(event_addr, NVN_OBJ_EVENT, sizeof event, NULL, &old);
+        *(EventRec*)o->data = event;
+        generation = o->generation;
         c->x[0] = 1;
     }
     pm_unlock(&objs_lock);
-    if (created) nvn_asagiri_object_changed(NVN_OBJ_EVENT, event_addr, generation);
+    notify_replaced(event_addr, old);
+    if (c->x[0]) nvn_asagiri_object_changed(NVN_OBJ_EVENT, event_addr, generation);
 }
 static void h_event_finalize(CPU* c, u64 entry) {
     (void)entry;
@@ -1422,12 +1430,14 @@ static void h_memory_pool_invalidate_mapped_range(CPU* c, u64 entry) {
     if (bl_addr) nvn_asagiri_range_need_read(bl_addr, size);
 }
 
-/* Caller holds objs_lock. Stores the pool record with its memory pool generation and gives it a fresh native epoch.
-   Stores 1 in *out_created and the new generation when put made the record. */
-static void descriptor_pool_initialize(CPU* c, NvnObjKind kind, int* out_created, uint32_t* out_generation) {
-    NvnObj* o = rec_obj(c->x[0], kind, sizeof(DescriptorPoolRec), out_created, NULL, NULL);
+/* Store the memory pool generation and give the descriptor pool a fresh native epoch. */
+static void descriptor_pool_initialize(CPU* c, NvnObjKind kind) {
+    const u64 addr = c->x[0];
+    ReplacedObject old = {0};
+    objs_lock_take();
+    NvnObj* o = rec_replacing(addr, kind, sizeof(DescriptorPoolRec), NULL, &old);
     DescriptorPoolRec* p = o->data;
-    if (out_created && out_generation && *out_created) *out_generation = o->generation;
+    const uint32_t generation = o->generation;
     const NvnObj* memory = nvn_objtab_find(&objs, c->x[1]);
     const uint32_t memory_generation =
         memory && memory->kind == (uint32_t)NVN_OBJ_MEMORY_POOL && memory->data ? memory->generation : 0;
@@ -1437,48 +1447,52 @@ static void descriptor_pool_initialize(CPU* c, NvnObjKind kind, int* out_created
         LOG("nvn-native: texture pool initialize pool=%llx\n", (unsigned long long)c->x[0]);
         nvn_texture_index_pool_remove(&texture_index_map, c->x[0]);
     }
+    c->x[0] = 1;
+    pm_unlock(&objs_lock);
+    notify_replaced(addr, old);
+    nvn_asagiri_object_changed(kind, addr, generation);
 }
-/* Caller holds objs_lock. Marks the native epoch finalized and keeps the record for legacy replay. */
-static void descriptor_pool_finalize(CPU* c, NvnObjKind kind) {
-    const int finalized = nvn_objtab_native_finalize(&objs, c->x[0], kind);
-    if (kind != NVN_OBJ_TEXTURE_POOL) return;
-    if (!finalized) {
-        LOG("nvn-native: texture pool finalize refused pool=%llx: unknown, wrong kind or already finalized\n",
-            (unsigned long long)c->x[0]);
-        return;
+
+/* Keep the record for legacy replay but report the end of its native lifetime only once. */
+static void descriptor_finalize(u64 addr, NvnObjKind kind) {
+    objs_lock_take();
+    const NvnObj* o = nvn_objtab_find(&objs, addr);
+    const uint32_t generation = o && o->kind == (uint32_t)kind ? o->generation : 0;
+    const int finalized = nvn_objtab_native_finalize(&objs, addr, kind);
+    if (kind == NVN_OBJ_TEXTURE_POOL) {
+        if (finalized) {
+            LOG("nvn-native: texture pool finalize pool=%llx\n", (unsigned long long)addr);
+            nvn_texture_index_pool_remove(&texture_index_map, addr);
+        } else {
+            LOG("nvn-native: texture pool finalize refused pool=%llx: unknown, wrong kind or already finalized\n",
+                (unsigned long long)addr);
+        }
     }
-    LOG("nvn-native: texture pool finalize pool=%llx\n", (unsigned long long)c->x[0]);
-    nvn_texture_index_pool_remove(&texture_index_map, c->x[0]);
+    pm_unlock(&objs_lock);
+    if (finalized) nvn_asagiri_object_removed(kind, addr, generation);
 }
-#define DESCRIPTOR_POOL_HANDLERS(name, kind)                                                     \
-    static void h_##name##_pool_initialize(CPU* c, u64 entry) {                                  \
-        (void)entry;                                                                             \
-        const u64 addr = c->x[0];                                                                \
-        int created = 0;                                                                         \
-        uint32_t generation = 0;                                                                 \
-        objs_lock_take();                                                                        \
-        descriptor_pool_initialize(c, kind, &created, &generation);                              \
-        c->x[0] = 1;                                                                             \
-        pm_unlock(&objs_lock);                                                                   \
-        if (created) nvn_asagiri_object_changed(kind, addr, generation);                          \
-    }                                                                                            \
-    static void h_##name##_pool_finalize(CPU* c, u64 entry) {                                    \
-        (void)entry;                                                                             \
-        objs_lock_take();                                                                        \
-        descriptor_pool_finalize(c, kind);                                                       \
-        pm_unlock(&objs_lock);                                                                   \
-    }                                                                                            \
-    static void h_##name##_pool_get_size(CPU* c, u64 entry) {                                    \
-        (void)entry;                                                                             \
-        const u64 addr = c->x[0];                                                                \
-        int created = 0;                                                                         \
-        objs_lock_take();                                                                        \
-        NvnObj* o = rec_obj(addr, kind, sizeof(DescriptorPoolRec), &created, NULL, NULL);                     \
-        const DescriptorPoolRec* p = o->data;                                                    \
-        const uint32_t generation = o->generation;                                               \
-        c->x[0] = p->count;                                                                      \
-        pm_unlock(&objs_lock);                                                                   \
-        if (created) nvn_asagiri_object_changed(kind, addr, generation);                          \
+#define DESCRIPTOR_POOL_HANDLERS(name, kind)                                                        \
+    static void h_##name##_pool_initialize(CPU* c, u64 entry) {                                     \
+        (void)entry;                                                                                \
+        descriptor_pool_initialize(c, kind);                                                        \
+    }                                                                                               \
+    static void h_##name##_pool_finalize(CPU* c, u64 entry) {                                       \
+        (void)entry;                                                                                \
+        descriptor_finalize(c->x[0], kind);                                                         \
+    }                                                                                               \
+    static void h_##name##_pool_get_size(CPU* c, u64 entry) {                                       \
+        (void)entry;                                                                                \
+        const u64 addr = c->x[0];                                                                   \
+        int created = 0;                                                                            \
+        ReplacedObject old = {0};                                                                   \
+        objs_lock_take();                                                                           \
+        NvnObj* o = rec_replacing(addr, kind, sizeof(DescriptorPoolRec), &created, &old);           \
+        const DescriptorPoolRec* p = o->data;                                                       \
+        const uint32_t generation = o->generation;                                                  \
+        c->x[0] = p->count;                                                                         \
+        pm_unlock(&objs_lock);                                                                      \
+        notify_replaced(addr, old);                                                                 \
+        if (created) nvn_asagiri_object_changed(kind, addr, generation);                            \
     }
 DESCRIPTOR_POOL_HANDLERS(texture, NVN_OBJ_TEXTURE_POOL)
 DESCRIPTOR_POOL_HANDLERS(sampler, NVN_OBJ_SAMPLER_POOL)
@@ -2367,7 +2381,6 @@ static void h_program_initialize(CPU* c, u64 entry) {
         c->x[0] = 0;
         pm_unlock(&objs_lock);
         if (replaced_kind != NVN_OBJ_NONE) nvn_asagiri_object_removed(replaced_kind, addr, replaced_generation);
-        if (created) nvn_asagiri_object_changed(NVN_OBJ_PROGRAM, addr, generation);
         if (removed) nvn_asagiri_object_removed(NVN_OBJ_PROGRAM, addr, generation);
         return;
     }
@@ -2377,7 +2390,7 @@ static void h_program_initialize(CPU* c, u64 entry) {
     c->x[0] = 1;
     pm_unlock(&objs_lock);
     if (replaced_kind != NVN_OBJ_NONE) nvn_asagiri_object_removed(replaced_kind, addr, replaced_generation);
-    if (created) nvn_asagiri_object_changed(NVN_OBJ_PROGRAM, addr, generation);
+    nvn_asagiri_object_changed(NVN_OBJ_PROGRAM, addr, generation);
 }
 
 /* Counters of nvnProgramSetShadersExt, guarded by objs_lock. Only the refusal lines use PROGRAM_LOG_LIMIT. */
@@ -2432,6 +2445,7 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
         pm_unlock(&objs_lock);
         return;
     }
+    const uint32_t generation = nvn_objtab_find(&objs, addr)->generation;
     ProgramRec next = *r;
     next.stage_mask = 0;
     memset(next.stage, 0, sizeof next.stage);
@@ -2593,6 +2607,7 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
     if (program_sets_total % PROGRAM_SUMMARY_INTERVAL == 0) log_program_set_summary();
     if (ok) nvn_asagiri_shader_cache_remove(addr);
     pm_unlock(&objs_lock);
+    if (ok) nvn_asagiri_object_changed(NVN_OBJ_PROGRAM, addr, generation);
     if (ok) program_prepare_compute(&next);
 }
 static void h_program_set_shaders_ext(CPU* c, u64 entry) {
@@ -3144,7 +3159,8 @@ static void h_texture_initialize(CPU* c, u64 entry) {
     NvnTextureBuilder b = *texture_builder(c->x[1]);
     const u64 addr = c->x[0];
     int created = 0;
-    NvnObj* o = rec_obj(addr, NVN_OBJ_TEXTURE, sizeof(TextureRec), &created, NULL, NULL);
+    ReplacedObject old = {0};
+    NvnObj* o = rec_replacing(addr, NVN_OBJ_TEXTURE, sizeof(TextureRec), &created, &old);
     TextureRec* t = o->data;
     const uint32_t generation = o->generation;
     memset(t, 0, sizeof *t);
@@ -3156,17 +3172,16 @@ static void h_texture_initialize(CPU* c, u64 entry) {
         removed = nvn_objtab_remove(&objs, addr); /* later calls must not find a half-made texture */
     c->x[0] = ok;
     pm_unlock(&objs_lock);
-    if (created) nvn_asagiri_object_changed(NVN_OBJ_TEXTURE, addr, generation);
-    if (removed) nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, addr, generation);
+    notify_replaced(addr, old);
+    if (ok) nvn_asagiri_object_changed(NVN_OBJ_TEXTURE, addr, generation);
+    else if (removed && !created) nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, addr, generation);
 }
 
 /* The library's function is one `ret`: the object stays readable, so the host keeps its record (U1 decision 2). The
    native epoch is finalized, so a later bind does not use a stale texture record. */
 static void h_texture_finalize(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    nvn_objtab_native_finalize(&objs, c->x[0], NVN_OBJ_TEXTURE);
-    pm_unlock(&objs_lock);
+    descriptor_finalize(c->x[0], NVN_OBJ_TEXTURE);
 }
 static void h_texture_flush_texels(CPU* c, u64 entry) {
     (void)entry;
@@ -7489,8 +7504,8 @@ static void h_sync_initialize(CPU* c, u64 entry) {
     (void)entry;
     objs_lock_take();
     const u64 addr = c->x[0];
-    int created = 0;
-    NvnObj* o = rec_obj(addr, NVN_OBJ_SYNC, sizeof(SyncRec), &created, NULL, NULL);
+    ReplacedObject old = {0};
+    NvnObj* o = rec_replacing(addr, NVN_OBJ_SYNC, sizeof(SyncRec), NULL, &old);
     SyncRec* s = o->data;
     const uint32_t generation = o->generation;
     s->device = c->x[1];
@@ -7501,7 +7516,8 @@ static void h_sync_initialize(CPU* c, u64 entry) {
     if (g_perf_overlap) nvn_overlap_sync_drop(&overlap_table, addr);
     c->x[0] = 1;
     pm_unlock(&objs_lock);
-    if (created) nvn_asagiri_object_changed(NVN_OBJ_SYNC, addr, generation);
+    notify_replaced(addr, old);
+    nvn_asagiri_object_changed(NVN_OBJ_SYNC, addr, generation);
 }
 static void h_sync_finalize(CPU* c, u64 entry) {
     (void)entry;

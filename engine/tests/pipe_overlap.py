@@ -719,7 +719,8 @@ fix2_program = (fix2_mocks + "\n/* ---------------------------------------------
                 fix2_funcs + fix2_tests)
 
 # E3b: the real leaf-lock sites extracted from the production files and run against counter mocks.
-cmd_submit = function("vk/cmd.c", "VkResult vk_submit_external_cbs(")
+# Include the stack limit immediately preceding vk_submit_external_cbs.
+cmd_submit = function("vk/cmd.c", "#define VK_EXT_CB_STACK_MAX ")
 e3b_cmd = r'''
 #include <assert.h>
 #include <stdint.h>
