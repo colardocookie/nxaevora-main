@@ -214,6 +214,45 @@ VkResult vkQueueSubmit2(VkQueue queue, uint32_t submit_count, const VkSubmitInfo
     return mock_queue_submit_result;
 }
 
+/* ------------------------------------------------------------ Range and alias mocks */
+void gmem_read_code_raw(u64 gva, void* dst, u64 size) {
+    (void)gva;
+    if (dst && size) memset(dst, 0, (size_t)size);
+}
+
+static u8 mock_gmem_ptr_buffer[0x3000];
+
+u8* gmem_ptr_untracked(u64 gva, u64 size) {
+    if (gva >= 0x100000ull && gva - 0x100000ull < 0x2000ull && size <= 0x2000ull - (gva - 0x100000ull))
+        return mock_gmem_ptr_buffer + (gva - 0x100000ull);
+    if (gva >= 0x104000ull && gva - 0x104000ull < 0x1000ull && size <= 0x1000ull - (gva - 0x104000ull))
+        return mock_gmem_ptr_buffer + 0x2000ull + (gva - 0x104000ull);
+    return NULL;
+}
+
+void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
+    (void)cpu;
+    (void)size;
+    (void)fn;
+    (void)ctx;
+}
+
+static int mock_range_read_calls, mock_range_write_calls;
+
+asagiri_result asagiri_range_need_read(asagiri* instance, const asagiri_range* range) {
+    (void)instance;
+    (void)range;
+    mock_range_read_calls++;
+    return ASAGIRI_RESULT_OK;
+}
+
+asagiri_result asagiri_range_need_write(asagiri* instance, const asagiri_range* range) {
+    (void)instance;
+    (void)range;
+    mock_range_write_calls++;
+    return ASAGIRI_RESULT_OK;
+}
+
 /* ------------------------------------------------------------ tests */
 static void set_vulkan_handles(void) {
     memset(&g_vk, 0, sizeof g_vk);
@@ -377,7 +416,8 @@ static void test_shutdown_timeout_leaks(void) {
     nvn_asagiri_shutdown();
     CHECK(mock_destroy_calls == destroy_before);
     CHECK(g_asagiri_instance != NULL);
-    CHECK(nvn_asagiri_active() == 1);
+    CHECK(nvn_asagiri_active() == 0);
+    CHECK(__atomic_load_n(&g_asagiri_active, __ATOMIC_ACQUIRE) == 0);
     CHECK(g_asagiri_shutting_down == 1);
     CHECK(mock_warn_calls == 1);
     CHECK(strstr(mock_last_warn, "instance leaked") != NULL);

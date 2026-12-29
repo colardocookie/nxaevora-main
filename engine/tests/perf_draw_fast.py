@@ -32,7 +32,16 @@ typedef uint64_t u64;
 typedef int32_t i32;
 typedef int64_t i64;
 typedef u64 VkDeviceSize, VkBuffer, VkPipeline, VkPipelineLayout, VkDescriptorSet;
-typedef unsigned VkIndexType;
+typedef unsigned VkIndexType, VkCommandBuffer;
+enum { VK_PIPELINE_BIND_POINT_GRAPHICS = 0 };
+static VkCommandBuffer cb = 1;
+static VkPipeline bound;
+static int binds;
+static void rec_CmdBindPipeline(VkCommandBuffer cmd, int point, VkPipeline pipeline) {
+    assert(cmd == cb && point == VK_PIPELINE_BIND_POINT_GRAPHICS);
+    bound = pipeline;
+    ++binds;
+}
 typedef struct { float x; } VkViewport;
 typedef struct { int x; } VkRect2D;
 typedef struct { u32 width, height; } VkExtent2D;
@@ -46,6 +55,16 @@ static int g_ww = 1, g_wscan_failed, g_wchg_n, g_wres_n, pending, cs_pending;
 static int lookups, incomplete, probes, reads, writes, dirty, missing;
 static Surf color, depth;
 static u8 data[32];
+enum { VK_BUF_FAST_TOP_MEMO = 2 };
+typedef struct { u64 adds; } VkBufPending;
+static int g_perf_buf_fast, writing, rel_hit, drains;
+static u64 head;
+static u64 vk_release_head(void) { return head; }
+static int vk_release_writing(void) { return writing; }
+static int vk_release_pages_hit(u64 a, u64 n) { return rel_hit; }
+static void vk_release_need(u64 a, u64 n) { ++drains; }
+static int vk_buf_pending_valid(VkBufPending* p) { return p->adds == adds; }
+static void vk_buf_pending_stamp(VkBufPending* p, u64 a, u64 n) { p->adds = adds; }
 static u32 vk_buf_map_gen(void) { return map_gen; }
 static u64 gpu_mem_generation(void) { return gen; }
 static int read_targets(GpuChannel* ch, Surf** rt, Surf** zt, u32* n) {
@@ -88,7 +107,6 @@ static int vbs, pcs, ibs;
 #define rec_CmdBindVertexBuffers2(...) (++vbs)
 #define rec_CmdPushConstants(...) (++pcs)
 #define rec_CmdBindIndexBuffer(...) (++ibs)
-#define rec_CmdBindPipeline(...) ((void)0)
 static VkPipeline pipe;
 static VkPipeline bls_game_pipe, bls_second;
 static struct { int has_dynamic_stride; } g_vk;
@@ -103,49 +121,38 @@ static void record(int fresh) {
     const struct Plan* pl = &plan;
     if (fresh) memset(&g_dyn, 0, sizeof g_dyn);
 """
-body += section("    if (fresh || g_dyn.pipe != pipe) {", "    if (g_vk.has_feedback_dynamic)")
+body += section("    if (fresh || g_dyn.pipe != pipe)", "    if (g_vk.has_feedback_dynamic)")
 body += section("    if (k->nbind) {\n        const VkDeviceSize* stride", "    const int dyn_fast =")
 body += section("    if (!(g_perf_draw_fast & 1) || draw_push", "    vk_query_draw(")
 body += section("        if (!(g_perf_draw_fast & 1) || draw_indices", "        /* quads made")
-diff_a = section('        if (g_dyn.pipe != bls_game_pipe) {',
-                 '        record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex, base_instance,')
-diff_b = section('            if (g_dyn.pipe != pipe) {', '            record_draw_call(')
-diff_c = section('            if (g_dyn.pipe != bls_second) {', '            record_draw_call(')
-cases = r"""
+cases = "}\n"
+for name, pipeline in [("game", "bls_game_pipe"), ("fallback", "pipe"), ("second_draw", "bls_second")]:
+    site = section(f"if (g_dyn.pipe != {pipeline})", "record_draw_call(")
+    cases += f"static void bls_{name}(void) {{\n    {site}}}\n"
+cases += r"""
+static void bls_bind(void (*site)(void), VkPipeline* target) {
+    bls_game_pipe = bls_second = 0;
+    pipe = 1;
+    record(1);
+    assert(g_dyn.vb_valid && g_dyn.pipe == 1);
+    *target = 2;
+    binds = vbs = 0;
+    site();
+    assert(binds == 1 && bound == 2 && g_dyn.pipe == 2 && !g_dyn.vb_valid);
+    pipe = 2;
+    record(0);
+    assert(vbs == 1 && g_dyn.vb_valid);
+    site();
+    assert(binds == 1 && g_dyn.vb_valid);
 }
-""" + "static void bls_site_a(void) {\n" + diff_a + "}\nstatic void bls_site_b(void) {\n" + diff_b + \
-    "}\nstatic void bls_site_c(void) {\n" + diff_c + "}\n" + r"""static void bls_diff_binds(void) {
+static void bls_diff_binds(void) {
     if (!(g_perf_draw_fast & 1)) return;
     key.nbind = 33;
     g_vk.has_dynamic_stride = 1;
     pc[11] = 0.0f;
-    vbs = pcs = ibs = 0;
-    pipe = 1;
-    record(1);
-    assert(vbs == 1 && g_dyn.vb_valid && g_dyn.pipe == 1);
-    bls_game_pipe = 2;
-    bls_site_a();
-    assert(g_dyn.pipe == 2);
-    pipe = 2;
-    record(0);
-    assert(vbs == 2);
-    pipe = 1;
-    record(1);
-    assert(vbs == 3 && g_dyn.vb_valid && g_dyn.pipe == 1);
-    pipe = 2;
-    bls_site_b();
-    assert(g_dyn.pipe == 2);
-    record(0);
-    assert(vbs == 4);
-    pipe = 1;
-    record(1);
-    assert(vbs == 5 && g_dyn.vb_valid && g_dyn.pipe == 1);
-    bls_second = 2;
-    bls_site_c();
-    assert(g_dyn.pipe == 2);
-    pipe = 2;
-    record(0);
-    assert(vbs == 6);
+    bls_bind(bls_game, &bls_game_pipe);
+    bls_bind(bls_fallback, &pipe);
+    bls_bind(bls_second_draw, &bls_second);
     vbs = pcs = ibs = 0;
 }
 static void commands(void) {
@@ -179,10 +186,13 @@ static void commands(void) {
         g_vk.has_dynamic_stride = 1;
         pipe = 1;
         record(1);
-        assert(vbs == 9);
+        assert(vbs == 9 && g_dyn.vb_valid && bound == 1);
+        binds = 0;
         pipe = 2;
         record(0); /* a new pipeline binds the same vertex buffers again */
-        assert(vbs == 10);
+        assert(vbs == 10 && binds == 1 && bound == 2 && g_dyn.pipe == 2);
+        record(0);
+        assert(vbs == 10 && binds == 1);
     }
     vbs = pcs = ibs = 0;
 }
@@ -270,6 +280,31 @@ static void indices(void) {
     assert(draw_last_vertex(&ch, 0, 2, 3, 0) == 4);
     ch.inline_indices[0] = 12; assert(draw_last_vertex(&ch, 3, 0, 1, 3) == 15);
 #undef RECHECK
+    g_perf_buf_fast = 2;
+    memset(g_top_memo, 0, sizeof g_top_memo);
+    memset(&ch, 0, sizeof ch);
+    ch.r3d[0x5F3] = 4096;
+    ch.r3d[0x5F5] = 4127;
+    missing = pending = cs_pending = dirty = g_wscan_failed = g_wchg_n = g_wres_n = 0;
+    g_ww = 1;
+    data[0] = 4; data[1] = 7;
+    assert(TOP() == 7);
+    int calls = reads;
+    epoch++; head++;
+    assert(TOP() == 7 && calls == reads);
+    head++; rel_hit = 1;
+    assert(TOP() == 7 && reads == ++calls);
+    rel_hit = 0; writing = 1;
+    assert(TOP() == 7 && reads == ++calls);
+    writing = 0; map_gen++; data[1] = 12;
+    assert(TOP() == 12 && reads == ++calls);
+    data[1] = 9; gen++;
+    assert(TOP() == 9 && reads == ++calls);
+    data[1] = 8; g_wclock++;
+    assert(TOP() == 8 && reads == ++calls);
+    pending = 1; adds++;
+    assert(TOP() == ~0ull);
+    pending = g_perf_buf_fast = 0;
 #undef TOP
 }
 int main(int argc, char** argv) {

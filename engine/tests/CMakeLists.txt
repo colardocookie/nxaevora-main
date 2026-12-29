@@ -934,6 +934,17 @@ if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
     target_link_libraries(snx-test-nvn-asagiri-objects PRIVATE snx_nx_flags)
 endif()
 
+# The Asagiri memory range forwarding (gpu/nvn/nvn_asagiri.c) with mocks for the Asagiri and engine calls, always built
+add_executable(snx-test-nvn-asagiri-memory nvn/nvn_asagiri_memory.c)
+snx_test_target(snx-test-nvn-asagiri-memory 11)
+add_test(NAME nvn_asagiri_memory COMMAND snx-test-nvn-asagiri-memory)
+if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
+    target_compile_definitions(snx-test-nvn-asagiri-memory PRIVATE SNX_HAVE_ASAGIRI=1)
+    target_include_directories(snx-test-nvn-asagiri-memory PRIVATE
+        "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
+    target_link_libraries(snx-test-nvn-asagiri-memory PRIVATE snx_nx_flags)
+endif()
+
 add_executable(snx-test-nvn-frame nvn/nvn_frame.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_frame.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmdlist.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_side.c")
 snx_test_target(snx-test-nvn-frame 11)
 add_test(NAME nvn_frame COMMAND snx-test-nvn-frame)
@@ -1085,6 +1096,10 @@ if(NOT WIN32)
 endif()
 add_test(NAME bind_dedupe COMMAND snx-test-bind-dedupe)
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME perf_small COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/perf_small.py"
+             "${CMAKE_C_COMPILER}")
+    add_test(NAME nvn_replay_fast COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/nvn_replay_fast.py"
+             "${CMAKE_C_COMPILER}")
     add_test(NAME bind_dedupe_replay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/bind_dedupe_replay.py"
              "${CMAKE_C_COMPILER}")
 endif()
@@ -1122,7 +1137,13 @@ add_test(NAME sample_peek COMMAND snx-test-sample-peek)
 add_executable(snx-test-barrier-coalesce barrier_coalesce.c)
 snx_test_target(snx-test-barrier-coalesce 11)
 add_test(NAME barrier_coalesce COMMAND snx-test-barrier-coalesce)
-foreach(t dyn_ubo own_arena xs_batch submit_us slice_begin)
+if(TARGET snx_xxhash)
+    add_executable(snx-test-buf-fast buf_fast.c)
+    snx_test_target(snx-test-buf-fast 11)
+    target_link_libraries(snx-test-buf-fast PRIVATE snx_xxhash)
+    add_test(NAME buf_fast COMMAND snx-test-buf-fast)
+endif()
+foreach(t dyn_ubo own_arena xs_batch capture_batch stage_memo tex_memo_fast submit_us slice_begin)
     string(REPLACE "_" "-" suffix "${t}")
     add_executable(snx-test-${suffix} ${t}.c)
     snx_test_target(snx-test-${suffix} 11)
@@ -1131,7 +1152,7 @@ endforeach()
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME perf_draw_fast COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/perf_draw_fast.py"
              "${CMAKE_C_COMPILER}")
-    foreach(t ww_fast perf_slice_begin perf_frames barrier_record compute_submit dyn_ubo_bind own_arena_cache defer_clear copyable_cache image_pages rt_sample_hash rt_blit_src async_pipeline_lookup dual_src_key pipe_overlap apple_perf_defaults)
+    foreach(t ww_fast capture_batch_draw stage_memo_draw bls_shadow_scale perf_slice_begin perf_frames vfog_setting barrier_record compute_submit dyn_ubo_bind own_arena_cache defer_clear copyable_cache image_pages rt_sample_hash rt_blit_src async_pipeline_lookup dual_src_key pipe_overlap apple_perf_defaults)
         add_test(NAME ${t} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/${t}.py"
                  "${CMAKE_C_COMPILER}")
     endforeach()
@@ -2123,6 +2144,7 @@ if(UNIX)
         "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/engines.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/maxwell3d.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c"
         "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/mme.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/mme_hle.c"
         "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/dma.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_asagiri.c"
         support/dma_ref.c own_stub.c)
     snx_test_target(snx-test-gpu-park 23)
     target_link_libraries(snx-test-gpu-park PRIVATE scarletnx-common) # gpu.c says why a thread did not start
@@ -2200,6 +2222,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(snx-test-plat-cpus PRIVATE SDL3::SDL3 scarletnx-common)
     add_test(NAME plat_cpus COMMAND snx-test-plat-cpus)
 endif()
+
+add_executable(snx-test-win-topo win_topo.c)
+snx_test_target(snx-test-win-topo 11)
+add_test(NAME win_topo COMMAND snx-test-win-topo)
 
 # the process's memory as common.c reads it, which memory_fit takes (process_memory.c)
 add_executable(snx-test-process-memory process_memory.c)

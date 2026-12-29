@@ -139,10 +139,14 @@ static void core_release_nl(KThread* t) {
 /* after t took a core: its host thread moves to the core's share of the host CPUs, if it was on another one. Fewer
    host CPUs than cores leave nothing to share out */
 static void core_pin(KThread* t) {
-    int k = t->on_core, n = __builtin_popcountll(g_hle.svcmem.core_mask), cpus[256], m = 0, len = 0;
-    char list[256] = "";
+    int k = t->on_core;
     if (k == t->pinned) return;
     t->pinned = k;
+#ifdef _WIN32
+    if (k >= 0 && k < 3) plat_thread_role((PlatThreadRole)(PLAT_ROLE_GUEST_0 + k));
+#else
+    int n = __builtin_popcountll(g_hle.svcmem.core_mask), cpus[256], m = 0, len = 0;
+    char list[256] = "";
     if (g_hle.thread.host_ncpu < n || !((g_hle.svcmem.core_mask >> k) & 1)) return;
     for (int i = __builtin_popcountll(g_hle.svcmem.core_mask & ((1ull << k) - 1)); i < g_hle.thread.host_ncpu; i += n)
         cpus[m++] = g_hle.thread.host_cpu[i];
@@ -151,6 +155,7 @@ static void core_pin(KThread* t) {
     for (int i = 0; i < m && len < (int)sizeof list - 8; i++)
         len += snprintf(list + len, sizeof list - len, " %d", cpus[i]);
     LOG("kernel: core %d runs on host CPUs%s\n", k, list);
+#endif
 }
 void core_enter(KThread* t) {
     if (!t) return;

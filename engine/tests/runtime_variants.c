@@ -13,6 +13,7 @@
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
+#include "nx/runtime/platform/win_topo.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +25,10 @@
 #define JIT_PC  0x2800
 #define OUT     0x3000
 #define OUT_SIZE 0x800
+
+#ifdef _WIN32
+void plat_thread_role(PlatThreadRole role) { (void)role; }
+#endif
 
 static int failures;
 #define CHECK(x)                                                                                                       \
@@ -92,7 +97,7 @@ static int jit_can_code(u64 pc) {
 
 SnxJitService* snx_jit_service_new(const SnxJitConfig* config, char* error, size_t error_size) {
     static int sentinel;
-    (void)config;
+    CHECK(config->worker_start != NULL);
     if (error && error_size) error[0] = 0;
     g_jit_started = 1;
     return (SnxJitService*)(void*)&sentinel;

@@ -71,7 +71,8 @@ static int blit(const GpuBlit* b) {
             off += n ? n : vk_own_publish_gap(at, dspan - off);
         }
         vk_rt_before_write(b->dst.addr, dspan);
-        if (vk_rt_pages_hit(b->dst.addr, dspan) || (g_gfx_img_any && vk_gfx_image_pending(b->dst.addr, dspan)))
+        if (vk_rt_writeback_pages_hit(b->dst.addr, dspan) ||
+            (g_gfx_img_any && vk_gfx_image_pending(b->dst.addr, dspan)))
             async_want = 0;
     }
     /* Reserve capacity before preparing writable outputs. A flush can replace this buffer. */
