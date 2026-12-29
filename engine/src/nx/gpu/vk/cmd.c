@@ -624,19 +624,21 @@ void vk_submit_for_readback(void) {
         __atomic_store_n(&g_perf_submit_why, SW_OTHER, __ATOMIC_RELAXED); /* no submission: no site left over */
     vk_rec_sync(); /* the immediate copy must follow the recorder's queue calls */
 }
+#define VK_EXT_CB_STACK_MAX 16u
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
     if (!cbs || count == 0) {
         WARN("vulkan: external submit without command buffers\n");
         return VK_ERROR_UNKNOWN;
     }
-    VkCommandBufferSubmitInfo* infos = calloc(count, sizeof *infos);
+    VkCommandBufferSubmitInfo stack_infos[VK_EXT_CB_STACK_MAX];
+    VkCommandBufferSubmitInfo* infos = count <= VK_EXT_CB_STACK_MAX ? stack_infos : calloc(count, sizeof *infos);
     if (!infos) {
         WARN("vulkan: out of memory for %u external command buffers\n", count);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     for (u32 i = 0; i < count; i++) {
-        infos[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-        infos[i].commandBuffer = cbs[i];
+        infos[i] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                                               .commandBuffer = cbs[i]};
     }
     const VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
                               .commandBufferInfoCount = count,
@@ -644,7 +646,7 @@ VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence f
     vk_queue_lock();
     const VkResult result = vkQueueSubmit2(g_vk.gfx, 1, &si, fence);
     vk_queue_unlock();
-    free(infos);
+    if (infos != stack_infos) free(infos);
     return result;
 }
 void vk_submit_after(VkSemaphore sem, u64 wait, u64 signal) {
