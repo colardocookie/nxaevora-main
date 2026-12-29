@@ -42,7 +42,10 @@ static int g_perf_ww_fast, g_perf_probes;
 #define pc_wait(cv, lk, t) pthread_cond_wait(cv, lk)
 #define pc_signal pthread_cond_signal
 #define LOG(...) ((void)0)
+#define SNX_CACHELINE_ALIGN _Alignas(64)
 #define SNX_THREAD_NAME(...) ((void)0)
+#define plat_thread_role(role) ((void)0)
+#define nvn_asagiri_range_need_write_cpu(cpu, len) ((void)0)
 #define perf_wait_note(...) ((void)0)
 #define perf_who_set(...) ((void)0)
 #define plat_ns() 0
