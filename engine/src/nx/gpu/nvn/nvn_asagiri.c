@@ -1048,6 +1048,65 @@ static void asagiri_cb_command_buffers_ready(void* user_data, uint64_t sync_toke
     if (result != VK_SUCCESS) fatal("vulkan: Asagiri's command buffer submission failed (result %d)", (int)result);
 }
 
+static asagiri_result asagiri_cb_submit_readback(void* user_data, asagiri_vulkan_handle command_buffer,
+                                                 asagiri_vulkan_handle fence) {
+    (void)user_data;
+    if (command_buffer == 0 || fence == 0) {
+        WARN("asagiri: submit_readback refused: command buffer or fence is 0\n");
+        return ASAGIRI_RESULT_INVALID_ARGUMENT;
+    }
+    if (!g_vk.dev || !g_vk.gfx) {
+        WARN("asagiri: submit_readback refused: Vulkan device or graphics queue is missing\n");
+        return ASAGIRI_RESULT_UNSUPPORTED;
+    }
+    const VkCommandBuffer cbs[1] = {(VkCommandBuffer)(uintptr_t)command_buffer};
+    const VkResult result = vk_submit_external_cbs(cbs, 1u, (VkFence)(uintptr_t)fence);
+    if (result == VK_SUCCESS) return ASAGIRI_RESULT_OK;
+    if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        WARN("asagiri: submit_readback failed: out of memory (result %d)\n", (int)result);
+        return ASAGIRI_RESULT_OUT_OF_MEMORY;
+    }
+    if (result == VK_ERROR_DEVICE_LOST) fatal("vulkan: the GPU device was lost (driver reset or crash)");
+    WARN("asagiri: submit_readback failed (result %d)\n", (int)result);
+    return ASAGIRI_RESULT_UNSUPPORTED;
+}
+
+/* The Asagiri interface v3 range_gpu_written callback is void: this stub only logs. */
+static void asagiri_cb_range_gpu_written(void* user_data, uint64_t address, uint64_t length) {
+    (void)user_data;
+    (void)address;
+    (void)length;
+    LOG("asagiri: range_gpu_written not yet implemented\n");
+}
+
+/* Chooses a host memory type in preference order: cached, coherent, any visible. Returns 0 when none is visible. */
+static int asagiri_select_host_memory(const VkPhysicalDeviceMemoryProperties* mp, uint32_t* out_index,
+                                      uint32_t* out_coherent) {
+    if (!mp || !out_index || !out_coherent) return 0;
+    enum { HOST_RANK_VISIBLE = 1, HOST_RANK_COHERENT = 2, HOST_RANK_CACHED = 3 };
+    const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    const VkMemoryPropertyFlags coherent = visible | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkMemoryPropertyFlags cached = visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    int selected = -1;
+    int selected_rank = 0;
+    for (uint32_t t = 0; t < mp->memoryTypeCount; t++) {
+        const VkMemoryPropertyFlags flags = mp->memoryTypes[t].propertyFlags;
+        if ((flags & visible) == 0) continue;
+        int rank = HOST_RANK_VISIBLE;
+        if ((flags & coherent) == coherent) rank = HOST_RANK_COHERENT;
+        if ((flags & cached) == cached) rank = HOST_RANK_CACHED;
+        if (rank > selected_rank) {
+            selected = (int)t;
+            selected_rank = rank;
+        }
+    }
+    if (selected < 0) return 0;
+    const VkMemoryPropertyFlags flags = mp->memoryTypes[selected].propertyFlags;
+    *out_index = (uint32_t)selected;
+    *out_coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0 ? 1u : 0u;
+    return 1;
+}
+
 int nvn_asagiri_start(void) {
     if (!g_nvn_asagiri_native) return 1;
     if (__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST)) {
@@ -1059,12 +1118,23 @@ int nvn_asagiri_start(void) {
         WARN("asagiri: Vulkan device or graphics queue is missing, the renderer cannot start\n");
         return 0;
     }
+    const VkPhysicalDeviceMemoryProperties* memory_properties = NULL;
+    vmaGetMemoryProperties(g_vk.vma, &memory_properties);
+    uint32_t host_memory_type_index = 0u;
+    uint32_t host_memory_coherent = 0u;
+    if (!memory_properties ||
+        !asagiri_select_host_memory(memory_properties, &host_memory_type_index, &host_memory_coherent)) {
+        WARN("asagiri: no HOST_VISIBLE Vulkan memory type, the legacy Vulkan path stays\n");
+        return 1;
+    }
     const asagiri_create_info info = {
         .size = sizeof(asagiri_create_info),
         .version = ASAGIRI_INTERFACE_VERSION,
         .device = (asagiri_vulkan_handle)(uintptr_t)g_vk.dev,
         .queue = (asagiri_vulkan_handle)(uintptr_t)g_vk.gfx,
         .queue_family_index = g_vk.gfx_family,
+        .host_memory_type_index = host_memory_type_index,
+        .host_memory_coherent = host_memory_coherent,
         .settings = {.size = sizeof(asagiri_settings), .version = ASAGIRI_INTERFACE_VERSION, .flags = 0},
         .callbacks =
             {
@@ -1078,6 +1148,8 @@ int nvn_asagiri_start(void) {
                 .effect_point = asagiri_cb_effect_point,
                 .log = asagiri_cb_log,
                 .command_buffers_ready = asagiri_cb_command_buffers_ready,
+                .submit_readback = asagiri_cb_submit_readback,
+                .range_gpu_written = asagiri_cb_range_gpu_written,
             },
         .user_data = NULL,
     };

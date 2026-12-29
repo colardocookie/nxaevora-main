@@ -10,6 +10,21 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "nx/gpu/vk/vk.h"
+
+static VkPhysicalDeviceMemoryProperties mock_memory_properties;
+static int mock_memory_properties_calls;
+
+void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemoryProperties** out_properties) {
+    (void)allocator;
+    mock_memory_properties_calls++;
+    if (!out_properties) return;
+    memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
+    mock_memory_properties.memoryTypeCount = 1u;
+    mock_memory_properties.memoryTypes[0].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    *out_properties = &mock_memory_properties;
+}
 
 /* Shorter shutdown wait bound so the timeout test does not sleep. */
 #define NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT 1
@@ -279,11 +294,17 @@ static void start_asagiri(void) {
     mock_created = NULL;
     mock_destroyed = NULL;
     memset(&mock_info, 0, sizeof mock_info);
+    mock_memory_properties_calls = 0;
     CHECK(nvn_asagiri_start() == 1);
     CHECK(mock_create_calls == 1);
     CHECK(nvn_asagiri_active() == 1);
+    CHECK(mock_memory_properties_calls == 1);
+    CHECK(mock_info.host_memory_type_index == 0u);
+    CHECK(mock_info.host_memory_coherent == 1u);
     CHECK(mock_info.callbacks.command_buffers_ready != NULL);
     CHECK(mock_info.callbacks.submission_done != NULL);
+    CHECK(mock_info.callbacks.submit_readback != NULL);
+    CHECK(mock_info.callbacks.range_gpu_written != NULL);
 }
 
 static void test_submit_ok(void) {
@@ -350,6 +371,24 @@ static void test_submit_ok(void) {
     CHECK(mock_fence_destroy_calls == 1);
     CHECK(mock_destroyed_fence == mock_created_fence);
     CHECK(g_asagiri_in_flight == NULL);
+}
+
+static void test_submit_readback_fence_ownership(void) {
+    CHECK(mock_info.callbacks.submit_readback != NULL);
+    if (!mock_info.callbacks.submit_readback) return;
+    mock_fence_create_calls = mock_fence_destroy_calls = 0;
+    mock_vk_lock_calls = mock_vk_unlock_calls = mock_vk_rec_queue_calls = 0;
+    mock_vk_lock_depth = 0;
+    mock_queue_submit_calls = 0;
+    mock_queue_submit_result = VK_SUCCESS;
+    const asagiri_vulkan_handle command_buffer = (asagiri_vulkan_handle)(uintptr_t)0x5151;
+    const asagiri_vulkan_handle fence = (asagiri_vulkan_handle)(uintptr_t)0x6161;
+    CHECK(mock_info.callbacks.submit_readback(NULL, command_buffer, fence) == ASAGIRI_RESULT_OK);
+    CHECK(mock_queue_submit_calls == 1);
+    CHECK(mock_submit_fence == (VkFence)(uintptr_t)fence);
+    CHECK(mock_submit_cb_count == 1u);
+    CHECK(mock_submit_cbs[0] == (VkCommandBuffer)(uintptr_t)command_buffer);
+    CHECK(mock_fence_destroy_calls == 0);
 }
 
 static void test_unsupported_and_fallback(void) {
@@ -430,6 +469,7 @@ int main(void) {
     test_inactive();
     start_asagiri();
     test_submit_ok();
+    test_submit_readback_fence_ownership();
     test_unsupported_and_fallback();
     test_budget_exhausted_and_fallback();
     test_shutdown_timeout_leaks();
