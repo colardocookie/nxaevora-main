@@ -17,9 +17,16 @@
 #define NVN_ASAGIRI_SHUTDOWN_WAIT_NS 0
 #define ASAGIRI_SUBMIT_TEST
 #include "nvn_asagiri_test_mocks.h"
+static unsigned mock_allocations;
+static void* count_calloc(size_t n, size_t size) {
+    mock_allocations++;
+    return calloc(n, size);
+}
+#define calloc count_calloc
 #include "nx/gpu/nvn/nvn_asagiri.c"
+#undef calloc
 
-enum { MOCK_MAX_LISTS = 8, MOCK_MAX_CBS = 8, MOCK_SERIALIZED_BASE_BYTES = 24 };
+enum { MOCK_MAX_LISTS = 8, MOCK_MAX_CBS = 32, MOCK_SERIALIZED_BASE_BYTES = 24 };
 
 static int failures;
 #define CHECK(cond)                                                                                                    \
@@ -79,6 +86,8 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
     return mock_submit_result;
 }
 
+void pm_lock_shared(PMutex* m) { (void)m; }
+void pm_unlock_shared(PMutex* m) { (void)m; }
 void pm_lock(PMutex* m) {
     if (m == &mock_lists_lock) mock_lists_lock_depth++;
 }
@@ -271,6 +280,18 @@ static void test_submit_ok(void) {
     CHECK(mock_submit_cbs[1] == (VkCommandBuffer)(uintptr_t)cbs[1]);
     CHECK(mock_submit_fence == mock_created_fence);
     CHECK(mock_fatal_calls == 0);
+
+    const uint32_t counts[] = {1, 16, 17, 32};
+    asagiri_vulkan_handle batch[MOCK_MAX_CBS];
+    for (unsigned i = 0; i < MOCK_MAX_CBS; i++) batch[i] = 0x100 + i;
+    for (unsigned i = 0; i < sizeof counts / sizeof *counts; i++) {
+        mock_allocations = 0;
+        mock_info.callbacks.command_buffers_ready(NULL, token, batch, counts[i]);
+        CHECK(mock_allocations == (counts[i] > 16));
+        CHECK(mock_submit_cb_count == counts[i] && mock_submit_fence == mock_created_fence);
+        for (unsigned j = 0; j < counts[i]; j++)
+            CHECK(mock_submit_cbs[j] == (VkCommandBuffer)(uintptr_t)batch[j]);
+    }
 
     mock_info.callbacks.submission_done(NULL, token);
     CHECK(mock_fence_destroy_calls == 1);

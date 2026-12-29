@@ -9,6 +9,7 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| asagiri-bindings | Asagiri uses ordinary uniform buffers for constants. Descriptor lookups copy records under a shared lock and allocate after unlocking. A hash table indexes translated shaders. Submissions of up to 16 command buffers use stack storage. |
 | asagiri-lifetime | Shutdown waits for object notifications and submissions. Removed shaders stay alive until earlier submissions finish. The bridge reports replacements and finalization and checks the memory pool generation before resolving an event. |
 | fix-312-dual-src-blend | Vulkan fragment shaders send the second blend source to location 0, index 1. Shader and pipeline keys distinguish this from a second render target. Unsupported blends use primary source factors. Tests check SPIR-V outputs, device limits and cache keys. |
 | fix-313-xfb-async | Vulkan capture draws wait for their graphics pipeline under both async settings. The recorder skips transform feedback around dropped draws and ends only a capture it started. Tests cover pending and failed binds, recovery and cached pipelines. |

@@ -38,6 +38,8 @@ PMutex* nvn_asagiri_objs_lock(void) { return &g_objs_lock; }
 
 #ifndef ASAGIRI_SUBMIT_TEST
 static PMutex mock_lists_lock = PMUTEX_INIT;
+void pm_lock_shared(PMutex* m) { (void)m; }
+void pm_unlock_shared(PMutex* m) { (void)m; }
 void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }
 

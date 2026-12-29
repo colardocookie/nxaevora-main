@@ -15,10 +15,24 @@ enum { TEST_FREED_MAX = 512, TEST_FIND_MAX = 16 };
 static void* test_freed[TEST_FREED_MAX];
 static int test_freed_count;
 
+static int shared_depth, shared_calls, exclusive_calls, allocations_under_lock, fail_slots;
+static void* test_malloc(size_t size) {
+    if (shared_depth) allocations_under_lock++;
+    return malloc(size);
+}
+static void* test_calloc(size_t count, size_t size) {
+    if (shared_depth) allocations_under_lock++;
+    if (fail_slots && count == (size_t)fail_slots) return NULL;
+    return calloc(count, size);
+}
+#define malloc test_malloc
+#define calloc test_calloc
 static void test_free(void* p);
 #define free test_free
 #include "nx/gpu/nvn/nvn_asagiri.c"
 #undef free
+#undef malloc
+#undef calloc
 
 static void test_free(void* p) {
     if (p && test_freed_count < TEST_FREED_MAX) test_freed[test_freed_count++] = p;
@@ -79,6 +93,16 @@ static asagiri_result mock_changed_result = ASAGIRI_RESULT_OK, mock_removed_resu
 static asagiri* mock_event_instance;
 static int mock_changed_calls, mock_removed_calls;
 static asagiri_object_event mock_changed_event, mock_removed_event;
+static size_t asagiri_shader_cache_count(void) { return g_asagiri_shader_tab.count; }
+
+static int asagiri_shader_cache_has_address(uint64_t address) {
+    for (size_t i = 0; i < g_asagiri_shader_tab.cap; i++) {
+        const AsagiriShaderEntry* entry = g_asagiri_shader_tab.slots[i].entry;
+        if (entry && entry->program_address == address) return 1;
+    }
+    return 0;
+}
+
 static int mock_removed_shader_cache_has_address;
 
 asagiri_result asagiri_object_changed(asagiri* instance, const asagiri_object_event* object) {
@@ -92,11 +116,7 @@ asagiri_result asagiri_object_removed(asagiri* instance, const asagiri_object_ev
     mock_removed_calls++;
     mock_event_instance = instance;
     if (object) mock_removed_event = *object;
-    mock_removed_shader_cache_has_address = 0;
-    if (object) {
-        for (const AsagiriShaderEntry* entry = g_asagiri_shaders; entry; entry = entry->next)
-            if (entry->program_address == object->address) mock_removed_shader_cache_has_address = 1;
-    }
+    mock_removed_shader_cache_has_address = object && asagiri_shader_cache_has_address(object->address);
     return mock_removed_result;
 }
 
@@ -120,20 +140,34 @@ NvnObjTab* nvn_asagiri_objtab(void) { return &g_objtab; }
 PMutex* nvn_asagiri_objs_lock(void) { return &g_objs_lock; }
 
 void pm_lock(PMutex* m) {
-    if (m == &g_objs_lock) mock_objs_lock_depth++;
+    if (m == &g_objs_lock) mock_objs_lock_depth++, exclusive_calls++;
     else if (m == &mock_lists_lock) mock_lists_lock_depth++;
     else if (m == &g_asagiri_in_flight_lock) mock_inflight_lock_depth++;
 }
 
 static int retire_on_unlock;
+
+void pm_lock_shared(PMutex* m) {
+    CHECK(m == &g_objs_lock && !mock_inflight_lock_depth);
+    shared_calls++;
+    shared_depth++;
+    mock_objs_lock_depth++;
+}
+
+void pm_unlock_shared(PMutex* m) {
+    CHECK(m == &g_objs_lock && shared_depth == 1);
+    shared_depth--;
+    mock_objs_lock_depth--;
+    if (retire_on_unlock) {
+        retire_on_unlock = 0;
+        asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    }
+}
+
 void pm_unlock(PMutex* m) {
     if (m == &g_objs_lock) mock_objs_lock_depth--;
     else if (m == &mock_lists_lock) mock_lists_lock_depth--;
     else if (m == &g_asagiri_in_flight_lock) mock_inflight_lock_depth--;
-    if (m == &g_objs_lock && retire_on_unlock) {
-        retire_on_unlock = 0;
-        asagiri_cb_submission_done(NULL, mock_submission.sync_token);
-    }
     CHECK(mock_objs_lock_depth >= 0 && mock_lists_lock_depth >= 0 && mock_inflight_lock_depth >= 0);
 }
 
@@ -860,7 +894,9 @@ static void test_event(void) {
 
     const uint64_t addrs[3] = {0x12200, 0x12300, 0x12400};
     const uint64_t gens[3] = {event_gen, event_nocpu_gen, event_bad_gen};
+    const int before = shared_calls;
     const uint64_t token = find_batch(addrs, gens, 3);
+    CHECK(shared_calls == before + 3);
     for (int i = 0; i < 3; i++) {
         check_found(i);
         CHECK(hook_descs[i].kind == ASAGIRI_OBJECT_EVENT);
@@ -1090,7 +1126,7 @@ static void test_shader_get_refusals(void) {
     CHECK(mock_shader_translate_calls == 2);
     CHECK(mock_shader_translate_last_spv != NULL);
     CHECK(was_freed(mock_shader_translate_last_spv));
-    CHECK(g_asagiri_shaders == NULL);
+    CHECK(asagiri_shader_cache_count() == 0);
 }
 
 /* ------------------------------------------------------------ shader_get layout and cache */
@@ -1293,6 +1329,66 @@ static void test_shader_get_stage_mapping(void) {
     nvn_asagiri_shader_cache_remove(0x16200);
 }
 
+static void test_shader_table(void) {
+    reset_objtab();
+    reset_shader_mock();
+    asagiri_shader_cache_clear();
+    ProgramRec program = {.stage_mask = 1u << NVN_PROGRAM_STAGE_VERTEX};
+    program.stage[NVN_PROGRAM_STAGE_VERTEX].code_offset = 0xAA00u;
+    const uint64_t base = 0x20000;
+    uint64_t gen[179];
+    asagiri_shader out;
+    g_perf_dyn_ubo = 3;
+    g_perf_own_arena = 1;
+    mock_shader_translate_out.cbuf_mask = 1u | (1u << 5) | (1u << 6);
+    const int before = shared_calls;
+    for (unsigned i = 0; i < 179; i++) {
+        gen[i] = put_record(base + i, NVN_OBJ_PROGRAM, &program, sizeof program);
+        if (i == 44) {
+            fail_slots = 128;
+            CHECK(asagiri_cb_shader_get(NULL, base + i, gen[i], NVN_PROGRAM_STAGE_VERTEX, &out) ==
+                  ASAGIRI_RESULT_OUT_OF_MEMORY);
+            CHECK(asagiri_shader_cache_count() == 44 && g_asagiri_shader_tab.cap == 64);
+            fail_slots = 0;
+        }
+        CHECK(asagiri_cb_shader_get(NULL, base + i, gen[i], NVN_PROGRAM_STAGE_VERTEX, &out) == ASAGIRI_RESULT_OK);
+        CHECK(asagiri_shader_cache_count() == i + 1);
+        if (i == 0) {
+            CHECK(g_asagiri_shader_tab.cap == 64);
+            const asagiri_binding_layout* layout = out.binding_layout;
+            const asagiri_binding_entry* cb = (const asagiri_binding_entry*)(layout + 1);
+            CHECK(layout->entry_count >= 3);
+            CHECK(cb[0].source_bank == 0 && cb[1].source_bank == 5 && cb[2].source_bank == 6);
+            for (unsigned j = 0; j < 3; j++) CHECK(cb[j].descriptor_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        }
+        if (i == 100) {
+            nvn_asagiri_shader_cache_remove(base);
+            CHECK(g_asagiri_shader_tab.tombstones == 1);
+            CHECK(asagiri_cb_shader_get(NULL, base, gen[0], NVN_PROGRAM_STAGE_VERTEX, &out) == ASAGIRI_RESULT_OK);
+            CHECK(!g_asagiri_shader_tab.tombstones);
+        }
+    }
+    CHECK(shared_calls > before && !exclusive_calls && !allocations_under_lock && !shared_depth);
+    CHECK(g_asagiri_shader_tab.cap == 256);
+    for (unsigned i = 0; i < 90; i++) nvn_asagiri_shader_cache_remove(base + i);
+    CHECK(g_asagiri_shader_tab.tombstones == 90 && asagiri_shader_cache_count() == 89);
+    for (unsigned i = 0; i < 179; i++)
+        CHECK(!!asagiri_shader_cache_find_locked(base + i, gen[i], NVN_PROGRAM_STAGE_VERTEX) == (i >= 90));
+    CHECK(!asagiri_shader_cache_find_locked(base + 100, gen[100] + 1, NVN_PROGRAM_STAGE_VERTEX));
+    CHECK(!asagiri_shader_cache_find_locked(base + 100, gen[100], NVN_PROGRAM_STAGE_FRAGMENT));
+    for (unsigned i = 0; i < 90; i++)
+        CHECK(asagiri_cb_shader_get(NULL, base + i, gen[i], NVN_PROGRAM_STAGE_VERTEX, &out) == ASAGIRI_RESULT_OK);
+    CHECK(g_asagiri_shader_tab.cap == 256 && !g_asagiri_shader_tab.tombstones);
+    CHECK(asagiri_shader_cache_count() == 179 && !allocations_under_lock);
+    const int translated = mock_shader_translate_calls;
+    CHECK(asagiri_cb_shader_get(NULL, base, gen[0], NVN_PROGRAM_STAGE_VERTEX, &out) == ASAGIRI_RESULT_OK);
+    CHECK(mock_shader_translate_calls == translated);
+    freed_reset();
+    asagiri_shader_cache_clear();
+    CHECK(!g_asagiri_shader_tab.slots && !asagiri_shader_cache_count());
+    g_perf_dyn_ubo = g_perf_own_arena = 0;
+}
+
 /* ------------------------------------------------------------ shader cache lifetime at shutdown */
 static void test_shader_shutdown_frees_cache(void) {
     reset_objtab();
@@ -1312,7 +1408,7 @@ static void test_shader_shutdown_frees_cache(void) {
     freed_reset();
     nvn_asagiri_shutdown();
     CHECK(nvn_asagiri_active() == 0);
-    CHECK(g_asagiri_shaders == NULL);
+    CHECK(asagiri_shader_cache_count() == 0);
     CHECK(was_freed(words));
     CHECK(was_freed(layout));
 }
@@ -1445,7 +1541,7 @@ static void test_object_event_program_cache(void) {
           ASAGIRI_RESULT_OK);
     const void* words = out.spirv_words;
     const void* layout = out.binding_layout;
-    CHECK(g_asagiri_shaders != NULL);
+    CHECK(asagiri_shader_cache_has_address(address));
     freed_reset();
     reset_object_events();
     nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, address, (uint32_t)generation);
@@ -1460,7 +1556,7 @@ static void test_object_event_program_cache(void) {
     CHECK(mock_removed_shader_cache_has_address == 1);
     CHECK(was_freed(words));
     CHECK(was_freed(layout));
-    CHECK(g_asagiri_shaders == NULL);
+    CHECK(asagiri_shader_cache_count() == 0);
 
     const uint64_t first = start_submission(NULL);
     CHECK(mock_info.callbacks.shader_get(NULL, address, generation, NVN_PROGRAM_STAGE_VERTEX, &out) ==
@@ -1469,7 +1565,7 @@ static void test_object_event_program_cache(void) {
     layout = out.binding_layout;
     freed_reset();
     nvn_asagiri_object_removed(NVN_OBJ_PROGRAM, address, (uint32_t)generation);
-    CHECK(!g_asagiri_shaders && g_asagiri_retired_shaders);
+    CHECK(!asagiri_shader_cache_has_address(address) && g_asagiri_retired_shaders);
     CHECK(!was_freed(words) && !was_freed(layout));
     const uint64_t second = start_submission(NULL);
     mock_info.callbacks.submission_done(NULL, first);
@@ -1507,6 +1603,7 @@ int main(void) {
     test_shader_get_refusals();
     test_shader_get_layout();
     test_shader_get_stage_mapping();
+    test_shader_table();
     test_object_events_active();
     test_object_event_errors();
     test_object_event_program_cache();
