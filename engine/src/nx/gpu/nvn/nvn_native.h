@@ -78,7 +78,7 @@ typedef struct {
     uint32_t memory_pool_generation;
 } DescriptorPoolRec;
 /* An event holds the pool and the offset that its builder had at EventInitialize. Its value word lives in the pool. */
-typedef struct { uint64_t pool, offset; } EventRec;
+typedef struct { uint64_t pool, offset; uint32_t pool_generation; } EventRec;
 
 /* The bind state of one buffer slot. bound follows the library: a size 0 uniform or vertex bind is stored but not active.
    plural is 1 when the bind came from a plural function and keeps the library's packet form at the draw. */

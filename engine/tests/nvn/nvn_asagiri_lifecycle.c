@@ -36,11 +36,19 @@ asagiri_result asagiri_create(const asagiri_create_info* info, asagiri** out_ins
 }
 
 asagiri_result asagiri_destroy(asagiri* instance) {
+    CHECK(!nvn_asagiri_active());
     mock_destroy_calls++;
     mock_destroyed = instance;
     return ASAGIRI_RESULT_OK;
 }
 
+asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submission* submission,
+                                          const char** reason) {
+    (void)instance, (void)submission, (void)reason;
+    return ASAGIRI_RESULT_UNSUPPORTED;
+}
+
+#define NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT 1
 #include "nvn_asagiri_test_mocks.h"
 
 #include "nx/gpu/nvn/nvn_asagiri.c"
@@ -59,6 +67,14 @@ static void test_native_off(void) {
     CHECK(nvn_asagiri_start() == 1);
     CHECK(mock_create_calls == 0);
     CHECK(nvn_asagiri_active() == 0);
+}
+
+static int event_calls;
+static void shutdown_during_event(void) {
+    event_calls++;
+    CHECK(g_asagiri_active_calls == 1);
+    nvn_asagiri_shutdown();
+    CHECK(!mock_destroy_calls && g_asagiri_shutting_down);
 }
 
 static void test_create_and_shutdown(void) {
@@ -102,10 +118,31 @@ static void test_create_and_shutdown(void) {
     mock_info.callbacks.log(NULL, ASAGIRI_LOG_WARNING, "warning");
     mock_info.callbacks.log(NULL, ASAGIRI_LOG_ERROR, NULL);
     CHECK(mock_log_calls == log_before + 3);
-    mock_info.callbacks.command_buffers_ready(NULL, 1u, NULL, 0u);
+    /* Simulate shutdown racing each callback. The timeout keeps admission closed. */
+    mock_event_hook = shutdown_during_event;
+    nvn_asagiri_object_changed(NVN_OBJ_TEXTURE, 1, 1);
+    CHECK(event_calls == 1 && !g_asagiri_active_calls);
+    nvn_asagiri_object_changed(NVN_OBJ_TEXTURE, 1, 1);
+    nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, 1, 1);
+    CHECK(event_calls == 1);
+    __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
+    nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, 1, 1);
+    CHECK(event_calls == 2 && !g_asagiri_active_calls);
+    mock_event_hook = NULL;
+
+    AsagiriInFlight* pending = calloc(1, sizeof *pending);
+    pending->objects = calloc(1, sizeof *pending->objects);
+    pending->objects->data = malloc(8);
+    pending->fence = (VkFence)(uintptr_t)1;
+    asagiri_in_flight_add(pending);
+    g_asagiri_current_submission = pending;
+    asagiri_shaders_retire(calloc(1, sizeof(AsagiriShaderEntry)));
+    CHECK(g_asagiri_retired_shaders);
     nvn_asagiri_shutdown();
     CHECK(mock_destroy_calls == 1);
     CHECK(mock_destroyed == mock_created);
+    CHECK(mock_fences_destroyed == 1 && !g_asagiri_current_submission);
+    CHECK(!g_asagiri_in_flight && !g_asagiri_retired_shaders);
     CHECK(nvn_asagiri_active() == 0);
     nvn_asagiri_shutdown();
     CHECK(mock_destroy_calls == 1);

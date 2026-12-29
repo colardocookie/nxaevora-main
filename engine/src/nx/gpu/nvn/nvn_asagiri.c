@@ -197,15 +197,17 @@ static asagiri* g_asagiri_instance;
 static int g_asagiri_active;
 static int g_asagiri_fallen_back; /* atomic: 1 after an unsupported submission or serialization failure */
 static int g_asagiri_shutting_down; /* atomic: 1 from shutdown until the instance is destroyed */
-static int g_asagiri_active_submissions; /* atomic: submissions between admission and return */
+static int g_asagiri_active_calls; /* atomic: calls between admission and return */
 static AsagiriInFlight* g_asagiri_in_flight;
 static AsagiriInFlight* g_asagiri_current_submission; /* the submission that runs submission_submit on this thread */
 static PMutex g_asagiri_in_flight_lock = PMUTEX_INIT;
-static uint64_t g_asagiri_sync_token, g_asagiri_frame_number; /* GPU thread only */
+static uint64_t g_asagiri_sync_token; /* in-flight lock */
+static uint64_t g_asagiri_frame_number; /* GPU thread only */
 
 /* The shader cache: SPIR-V words and binding layout per (program, generation, stage), valid until removal. */
 typedef struct AsagiriShaderEntry {
     struct AsagiriShaderEntry* next;
+    uint64_t retire_after_token;
     uint64_t program_address;
     uint64_t generation;
     uint32_t stage;
@@ -216,6 +218,7 @@ typedef struct AsagiriShaderEntry {
 } AsagiriShaderEntry;
 
 static AsagiriShaderEntry* g_asagiri_shaders;
+static AsagiriShaderEntry* g_asagiri_retired_shaders; /* in-flight lock */
 static PMutex g_asagiri_shader_lock = PMUTEX_INIT;
 
 /* Gives an active submission a short time to finish. */
@@ -229,18 +232,26 @@ static void asagiri_shutdown_wait_step(void) {
 #endif
 }
 
-static void asagiri_in_flight_add(AsagiriInFlight* entry) {
+static uint64_t asagiri_in_flight_add(AsagiriInFlight* entry) {
     pm_lock(&g_asagiri_in_flight_lock);
+    const uint64_t token = ++g_asagiri_sync_token;
+    entry->sync_token = token;
     entry->next = g_asagiri_in_flight;
     g_asagiri_in_flight = entry;
     pm_unlock(&g_asagiri_in_flight_lock);
+    return token;
 }
 
 /* Caller holds g_asagiri_in_flight_lock. */
-static VkFence asagiri_in_flight_fence(uint64_t sync_token) {
-    for (const AsagiriInFlight* entry = g_asagiri_in_flight; entry; entry = entry->next)
-        if (entry->sync_token == sync_token) return entry->fence;
-    return VK_NULL_HANDLE;
+static AsagiriInFlight* asagiri_in_flight_find_locked(uint64_t token) {
+    for (AsagiriInFlight* e = g_asagiri_in_flight; e; e = e->next)
+        if (e->sync_token == token) return e;
+    return NULL;
+}
+
+static VkFence asagiri_in_flight_fence(uint64_t token) {
+    AsagiriInFlight* e = asagiri_in_flight_find_locked(token);
+    return e ? e->fence : VK_NULL_HANDLE;
 }
 
 /* Caller holds g_asagiri_in_flight_lock. Removes the entry and frees it, returning its fence. */
@@ -250,6 +261,7 @@ static VkFence asagiri_in_flight_take(uint64_t sync_token) {
         AsagiriInFlight* entry = *link;
         if (entry->sync_token == sync_token) {
             *link = entry->next;
+            if (g_asagiri_current_submission == entry) g_asagiri_current_submission = NULL;
             const VkFence fence = entry->fence;
             asagiri_object_blocks_free(entry->objects);
             free(entry);
@@ -377,6 +389,7 @@ static const char* asagiri_copy_event(const NvnObjTab* objs, const EventRec* eve
     const MemoryPoolRec* pool =
         pool_obj && pool_obj->kind == (uint32_t)NVN_OBJ_MEMORY_POOL ? pool_obj->data : NULL;
     if (!pool || !nvn_pool_range_fits(pool->size, event->offset, sizeof(uint32_t))) return NULL;
+    if (event->pool_generation && pool_obj->generation != event->pool_generation) return NULL;
     if (pool->gpu_address && event->offset <= UINT64_MAX - pool->gpu_address)
         out->gpu_address = pool->gpu_address + event->offset;
     const uint64_t cpu_base = nvn_memory_pool_map(pool->flags, pool->storage);
@@ -469,6 +482,7 @@ static bool asagiri_cb_object_find(void* user_data, uint64_t address, uint64_t g
     }
     pm_lock(&g_asagiri_in_flight_lock);
     AsagiriInFlight* submission = g_asagiri_current_submission;
+    const uint64_t submission_token = submission ? submission->sync_token : 0;
     pm_unlock(&g_asagiri_in_flight_lock);
     if (!submission) {
         WARN("asagiri: object_find refused object=%llx: no active submission\n", (unsigned long long)address);
@@ -519,14 +533,21 @@ static bool asagiri_cb_object_find(void* user_data, uint64_t address, uint64_t g
         return false;
     }
     pm_lock(&g_asagiri_in_flight_lock);
+    if (asagiri_in_flight_find_locked(submission_token) != submission) {
+        pm_unlock(&g_asagiri_in_flight_lock);
+        free(block->data);
+        free(block);
+        WARN("asagiri: submission retired during object_find\n");
+        return false;
+    }
     block->next = submission->objects;
     submission->objects = block;
-    pm_unlock(&g_asagiri_in_flight_lock);
     out_desc->size = (uint32_t)sizeof *out_desc;
     out_desc->version = ASAGIRI_INTERFACE_VERSION;
     out_desc->kind = kind;
     out_desc->data = block->data;
     out_desc->data_size = payload_size;
+    pm_unlock(&g_asagiri_in_flight_lock);
     return true;
 }
 
@@ -812,20 +833,69 @@ static void asagiri_shader_entry_free(AsagiriShaderEntry* entry) {
     free(entry);
 }
 
-/* Drops the cached SPIR-V and binding layout of every stage of one removed program. */
+static void asagiri_shaders_free(AsagiriShaderEntry* list) {
+    while (list) {
+        AsagiriShaderEntry* next = list->next;
+        asagiri_shader_entry_free(list);
+        list = next;
+    }
+}
+
+/* Entries are no longer discoverable. Only submissions already on the list can hold their pointers.
+   The newest token is at the head because insertion assigns it under the same lock. */
+static void asagiri_shaders_retire(AsagiriShaderEntry* removed) {
+    if (!removed) return;
+    pm_lock(&g_asagiri_in_flight_lock);
+    if (g_asagiri_in_flight) {
+        while (removed) {
+            AsagiriShaderEntry* entry = removed;
+            removed = entry->next;
+            entry->retire_after_token = g_asagiri_in_flight->sync_token;
+            entry->next = g_asagiri_retired_shaders;
+            g_asagiri_retired_shaders = entry;
+        }
+    }
+    pm_unlock(&g_asagiri_in_flight_lock);
+    asagiri_shaders_free(removed);
+}
+
+/* Completions may arrive out of order. Newer submissions need not delay retirement. */
+static AsagiriShaderEntry* asagiri_retired_shaders_take_ready_locked(void) {
+    if (!g_asagiri_retired_shaders) return NULL;
+    uint64_t oldest = UINT64_MAX;
+    for (const AsagiriInFlight* e = g_asagiri_in_flight; e; e = e->next)
+        if (e->sync_token < oldest) oldest = e->sync_token;
+    AsagiriShaderEntry* ready = NULL;
+    AsagiriShaderEntry** link = &g_asagiri_retired_shaders;
+    while (*link) {
+        AsagiriShaderEntry* e = *link;
+        if (!g_asagiri_in_flight || e->retire_after_token < oldest) {
+            *link = e->next;
+            e->next = ready;
+            ready = e;
+        } else {
+            link = &e->next;
+        }
+    }
+    return ready;
+}
+
 void nvn_asagiri_shader_cache_remove(uint64_t program_address) {
+    AsagiriShaderEntry* removed = NULL;
     pm_lock(&g_asagiri_shader_lock);
     AsagiriShaderEntry** link = &g_asagiri_shaders;
     while (*link) {
         AsagiriShaderEntry* entry = *link;
         if (entry->program_address == program_address) {
             *link = entry->next;
-            asagiri_shader_entry_free(entry);
+            entry->next = removed;
+            removed = entry;
         } else {
             link = &entry->next;
         }
     }
     pm_unlock(&g_asagiri_shader_lock);
+    asagiri_shaders_retire(removed);
 }
 
 static void asagiri_shader_cache_clear(void) {
@@ -833,11 +903,7 @@ static void asagiri_shader_cache_clear(void) {
     AsagiriShaderEntry* entry = g_asagiri_shaders;
     g_asagiri_shaders = NULL;
     pm_unlock(&g_asagiri_shader_lock);
-    while (entry) {
-        AsagiriShaderEntry* next = entry->next;
-        asagiri_shader_entry_free(entry);
-        entry = next;
-    }
+    asagiri_shaders_free(entry);
 }
 
 static int asagiri_stage_translate(uint32_t stage) {
@@ -985,7 +1051,9 @@ static void asagiri_cb_submission_done(void* user_data, uint64_t sync_token) {
     (void)user_data;
     pm_lock(&g_asagiri_in_flight_lock);
     const VkFence fence = asagiri_in_flight_take(sync_token);
+    AsagiriShaderEntry* ready = asagiri_retired_shaders_take_ready_locked();
     pm_unlock(&g_asagiri_in_flight_lock);
+    asagiri_shaders_free(ready);
     if (fence == VK_NULL_HANDLE) {
         WARN("asagiri: submission_done for unknown sync token %llu\n", (unsigned long long)sync_token);
         return;
@@ -1077,53 +1145,77 @@ int nvn_asagiri_start(void) {
     asagiri* instance = NULL;
     const asagiri_result result = asagiri_create(&info, &instance);
     if (result != ASAGIRI_RESULT_OK) {
-        g_asagiri_active = 0;
+        __atomic_store_n(&g_asagiri_active, 0, __ATOMIC_RELEASE);
         WARN("asagiri: asagiri_create failed (result %d), the legacy Vulkan path stays\n", (int)result);
         return 1;
     }
     if (!instance) {
-        g_asagiri_active = 0;
+        __atomic_store_n(&g_asagiri_active, 0, __ATOMIC_RELEASE);
         WARN("asagiri: asagiri_create returned OK with a NULL instance, the legacy Vulkan path stays\n");
         return 1;
     }
     LOG("asagiri: instance created\n");
-    g_asagiri_active = 1;
     g_asagiri_instance = instance;
+    __atomic_store_n(&g_asagiri_active, 1, __ATOMIC_RELEASE);
     return 1;
 }
 
 void nvn_asagiri_shutdown(void) {
     __atomic_store_n(&g_asagiri_shutting_down, 1, __ATOMIC_SEQ_CST);
     int wait = 0;
-    while (__atomic_load_n(&g_asagiri_active_submissions, __ATOMIC_SEQ_CST) != 0 &&
+    while (__atomic_load_n(&g_asagiri_active_calls, __ATOMIC_SEQ_CST) != 0 &&
            wait < NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT) {
         asagiri_shutdown_wait_step();
         wait++;
     }
-    const int active = __atomic_load_n(&g_asagiri_active_submissions, __ATOMIC_SEQ_CST);
+    const int active = __atomic_load_n(&g_asagiri_active_calls, __ATOMIC_SEQ_CST);
     if (active != 0) {
-        WARN("asagiri: shutdown timed out with %d active submissions, instance leaked\n", active);
+        WARN("asagiri: shutdown timed out with %d active calls, instance leaked\n", active);
         return;
     }
-    asagiri* instance = g_asagiri_instance;
-    if (!instance) {
-        g_asagiri_active = 0;
-        __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
-        asagiri_shader_cache_clear();
-        return;
+    __atomic_store_n(&g_asagiri_active, 0, __ATOMIC_RELEASE);
+    if (g_asagiri_instance) {
+        const asagiri_result result = asagiri_destroy(g_asagiri_instance);
+        if (result != ASAGIRI_RESULT_OK)
+            WARN("asagiri: asagiri_destroy failed (result %d)\n", (int)result);
+        else
+            LOG("asagiri: instance destroyed\n");
     }
-    const asagiri_result result = asagiri_destroy(instance);
-    if (result != ASAGIRI_RESULT_OK)
-        WARN("asagiri: asagiri_destroy failed (result %d)\n", (int)result);
-    else
-        LOG("asagiri: instance destroyed\n");
+    /* Destroy has joined the renderer. Release any submissions it did not complete. */
+    pm_lock(&g_asagiri_in_flight_lock);
+    g_asagiri_current_submission = NULL;
+    AsagiriInFlight* leftover = g_asagiri_in_flight;
+    g_asagiri_in_flight = NULL;
+    AsagiriShaderEntry* retired = g_asagiri_retired_shaders;
+    g_asagiri_retired_shaders = NULL;
+    pm_unlock(&g_asagiri_in_flight_lock);
+    while (leftover) {
+        AsagiriInFlight* next = leftover->next;
+        if (leftover->fence && g_vk.dev) vkDestroyFence(g_vk.dev, leftover->fence, NULL);
+        asagiri_object_blocks_free(leftover->objects);
+        free(leftover);
+        leftover = next;
+    }
+    asagiri_shaders_free(retired);
     asagiri_shader_cache_clear();
     g_asagiri_instance = NULL;
-    g_asagiri_active = 0;
     __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
 }
 
-int nvn_asagiri_active(void) { return g_asagiri_active; }
+int nvn_asagiri_active(void) { return __atomic_load_n(&g_asagiri_active, __ATOMIC_ACQUIRE); }
+
+static void asagiri_call_leave(void) {
+    __atomic_sub_fetch(&g_asagiri_active_calls, 1, __ATOMIC_SEQ_CST);
+}
+
+static int asagiri_call_enter(void) {
+    if (__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST)) return 0;
+    __atomic_add_fetch(&g_asagiri_active_calls, 1, __ATOMIC_SEQ_CST);
+    /* Shutdown can close admission between the first load and the increment. */
+    if (!__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST)) return 1;
+    asagiri_call_leave();
+    return 0;
+}
 
 /* Fills the event of one NVN object kind. Returns 0 for an internal NVN kind. */
 static int asagiri_object_event_init(NvnObjKind nvn_kind, uint64_t address, uint32_t generation,
@@ -1142,21 +1234,29 @@ static int asagiri_object_event_init(NvnObjKind nvn_kind, uint64_t address, uint
 
 void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation) {
     asagiri_object_event event;
-    if (!nvn_asagiri_active() || !asagiri_object_event_init(nvn_kind, address, generation, &event)) return;
-    const asagiri_result result = asagiri_object_changed(g_asagiri_instance, &event);
-    if (result != ASAGIRI_RESULT_OK)
-        WARN("asagiri: object_changed failed kind=%u address=%llx generation=%u (result %d)\n", (unsigned)nvn_kind,
-             (unsigned long long)address, (unsigned)generation, (int)result);
+    if (!asagiri_object_event_init(nvn_kind, address, generation, &event)) return;
+    if (!asagiri_call_enter()) return;
+    if (nvn_asagiri_active() && g_asagiri_instance) {
+        const asagiri_result result = asagiri_object_changed(g_asagiri_instance, &event);
+        if (result != ASAGIRI_RESULT_OK)
+            WARN("asagiri: object_changed failed kind=%u address=%llx generation=%u (result %d)\n", (unsigned)nvn_kind,
+                 (unsigned long long)address, (unsigned)generation, (int)result);
+    }
+    asagiri_call_leave();
 }
 
 void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation) {
     asagiri_object_event event;
-    if (!nvn_asagiri_active() || !asagiri_object_event_init(nvn_kind, address, generation, &event)) return;
-    if (nvn_kind == NVN_OBJ_PROGRAM) nvn_asagiri_shader_cache_remove(address);
-    const asagiri_result result = asagiri_object_removed(g_asagiri_instance, &event);
-    if (result != ASAGIRI_RESULT_OK)
-        WARN("asagiri: object_removed failed kind=%u address=%llx generation=%u (result %d)\n", (unsigned)nvn_kind,
-             (unsigned long long)address, (unsigned)generation, (int)result);
+    if (!asagiri_object_event_init(nvn_kind, address, generation, &event)) return;
+    if (!asagiri_call_enter()) return;
+    if (nvn_asagiri_active() && g_asagiri_instance) {
+        const asagiri_result result = asagiri_object_removed(g_asagiri_instance, &event);
+        if (result != ASAGIRI_RESULT_OK)
+            WARN("asagiri: object_removed failed kind=%u address=%llx generation=%u (result %d)\n", (unsigned)nvn_kind,
+                 (unsigned long long)address, (unsigned)generation, (int)result);
+        if (nvn_kind == NVN_OBJ_PROGRAM) nvn_asagiri_shader_cache_remove(address);
+    }
+    asagiri_call_leave();
 }
 
 int nvn_asagiri_fallen_back(void) {
@@ -1164,7 +1264,7 @@ int nvn_asagiri_fallen_back(void) {
 }
 
 static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_frame_last) {
-    if (!g_asagiri_instance || !g_asagiri_active || nvn_asagiri_fallen_back()) return 0;
+    if (!nvn_asagiri_active() || !g_asagiri_instance || nvn_asagiri_fallen_back()) return 0;
     if (count == 0) return 0;
     if (!handles) {
         WARN("asagiri: submit frame refused: no handles\n");
@@ -1230,11 +1330,9 @@ static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_
         cmd_lists[i].data = buffers[i].data;
         cmd_lists[i].length = buffers[i].used;
     }
-    const uint64_t sync_token = ++g_asagiri_sync_token;
     const uint64_t frame_number = ++g_asagiri_frame_number;
-    entry->sync_token = sync_token;
     entry->fence = fence;
-    asagiri_in_flight_add(entry);
+    const uint64_t sync_token = asagiri_in_flight_add(entry);
     const asagiri_submission submission = {
         .size = sizeof(asagiri_submission),
         .version = ASAGIRI_INTERFACE_VERSION,
@@ -1271,21 +1369,17 @@ static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_
     }
     pm_lock(&g_asagiri_in_flight_lock);
     const VkFence failed_fence = asagiri_in_flight_take(sync_token);
+    AsagiriShaderEntry* ready = asagiri_retired_shaders_take_ready_locked();
     pm_unlock(&g_asagiri_in_flight_lock);
+    asagiri_shaders_free(ready);
     if (failed_fence != VK_NULL_HANDLE) vkDestroyFence(g_vk.dev, failed_fence, NULL);
     return 0;
 }
 
 int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_frame_last) {
-    if (__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST)) return 0;
-    __atomic_add_fetch(&g_asagiri_active_submissions, 1, __ATOMIC_SEQ_CST);
-    /* The second load closes the race with shutdown's store: seq_cst orders the flag and the counter. */
-    if (__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST)) {
-        __atomic_sub_fetch(&g_asagiri_active_submissions, 1, __ATOMIC_SEQ_CST);
-        return 0;
-    }
+    if (!asagiri_call_enter()) return 0;
     const int submitted = asagiri_submit_frame(handles, count, is_frame_last);
-    __atomic_sub_fetch(&g_asagiri_active_submissions, 1, __ATOMIC_SEQ_CST);
+    asagiri_call_leave();
     return submitted;
 }
 #else

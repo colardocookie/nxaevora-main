@@ -125,10 +125,15 @@ void pm_lock(PMutex* m) {
     else if (m == &g_asagiri_in_flight_lock) mock_inflight_lock_depth++;
 }
 
+static int retire_on_unlock;
 void pm_unlock(PMutex* m) {
     if (m == &g_objs_lock) mock_objs_lock_depth--;
     else if (m == &mock_lists_lock) mock_lists_lock_depth--;
     else if (m == &g_asagiri_in_flight_lock) mock_inflight_lock_depth--;
+    if (m == &g_objs_lock && retire_on_unlock) {
+        retire_on_unlock = 0;
+        asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    }
     CHECK(mock_objs_lock_depth >= 0 && mock_lists_lock_depth >= 0 && mock_inflight_lock_depth >= 0);
 }
 
@@ -846,7 +851,7 @@ static void test_event(void) {
     const uint64_t no_cpu_gen = put_record(0x12100, NVN_OBJ_MEMORY_POOL, &no_cpu, sizeof no_cpu);
     (void)no_cpu_gen;
 
-    EventRec event = {.pool = 0x12000u, .offset = 0x80u};
+    EventRec event = {.pool = 0x12000u, .offset = 0x80u, .pool_generation = (uint32_t)mem_gen};
     const uint64_t event_gen = put_record(0x12200, NVN_OBJ_EVENT, &event, sizeof event);
     EventRec event_nocpu = {.pool = 0x12100u, .offset = 0x40u};
     const uint64_t event_nocpu_gen = put_record(0x12300, NVN_OBJ_EVENT, &event_nocpu, sizeof event_nocpu);
@@ -901,6 +906,17 @@ static void test_event(void) {
     CHECK(bad->cpu_address == 0u);
     CHECK(memcmp(bad, &exp, sizeof exp) == 0);
     end_submission(token);
+    CHECK(put_record(0x12000, NVN_OBJ_MEMORY_POOL, &memory, sizeof memory) != mem_gen);
+    const uint64_t next = find_batch(addrs, gens, 1);
+    check_found(0);
+    out = hook_descs[0].data;
+    CHECK(!out->gpu_address && !out->cpu_address);
+    end_submission(next);
+
+    retire_on_unlock = 1;
+    find_batch(addrs, gens, 1);
+    CHECK(!retire_on_unlock && !hook_results[0] && !g_asagiri_in_flight);
+    CHECK(hook_log_after[0] > hook_log_before[0]);
 }
 
 /* ------------------------------------------------------------ sync descriptor */
@@ -1166,7 +1182,7 @@ static void test_shader_get_layout(void) {
         {3u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, 0u, 3u, 0x1234u, 0u, 0u},
         {18u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, 1u, 0u, 0x110u, 1u, 0u},
         {19u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, 1u, 5u, 0x40u, 0u, 1u},
-        {34u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, 2u, 2u, 0x30u, 7u, 0x301012u},
+        {34u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, 2u, 2u, 0x30u, 7u, 0x310012u},
         {98u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, 3u, 4u, 0x22u, 0u, 0x14u},
         {108u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, 4u, 0u, 0u, 0u, 0u},
         {110u, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1u, 3u, 0u, 0x33u, 0u, 0x21u},
@@ -1408,6 +1424,11 @@ static void test_object_event_errors(void) {
     reset_object_events();
 }
 
+static void retire_during_failed_submit(void) {
+    nvn_asagiri_shader_cache_remove(0x17200u);
+    CHECK(g_asagiri_retired_shaders);
+}
+
 static void test_object_event_program_cache(void) {
     reset_objtab();
     reset_shader_mock();
@@ -1436,10 +1457,37 @@ static void test_object_event_program_cache(void) {
     CHECK(mock_removed_event.kind == ASAGIRI_OBJECT_PROGRAM);
     CHECK(mock_removed_event.address == address);
     CHECK(mock_removed_event.generation == generation);
-    CHECK(mock_removed_shader_cache_has_address == 0);
+    CHECK(mock_removed_shader_cache_has_address == 1);
     CHECK(was_freed(words));
     CHECK(was_freed(layout));
     CHECK(g_asagiri_shaders == NULL);
+
+    const uint64_t first = start_submission(NULL);
+    CHECK(mock_info.callbacks.shader_get(NULL, address, generation, NVN_PROGRAM_STAGE_VERTEX, &out) ==
+          ASAGIRI_RESULT_OK);
+    words = out.spirv_words;
+    layout = out.binding_layout;
+    freed_reset();
+    nvn_asagiri_object_removed(NVN_OBJ_PROGRAM, address, (uint32_t)generation);
+    CHECK(!g_asagiri_shaders && g_asagiri_retired_shaders);
+    CHECK(!was_freed(words) && !was_freed(layout));
+    const uint64_t second = start_submission(NULL);
+    mock_info.callbacks.submission_done(NULL, first);
+    CHECK(was_freed(words) && was_freed(layout) && !g_asagiri_retired_shaders);
+    CHECK(g_asagiri_in_flight && g_asagiri_in_flight->sync_token == second);
+    end_submission(second);
+
+    CHECK(mock_info.callbacks.shader_get(NULL, address, generation, NVN_PROGRAM_STAGE_VERTEX, &out) ==
+          ASAGIRI_RESULT_OK);
+    freed_reset();
+    mock_submit_result = ASAGIRI_RESULT_OUT_OF_MEMORY;
+    mock_submit_hook = retire_during_failed_submit;
+    const uint64_t handle = 0x1000;
+    CHECK(!nvn_asagiri_submit_frame(&handle, 1, 1));
+    mock_submit_hook = NULL;
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    CHECK(!g_asagiri_in_flight && !g_asagiri_retired_shaders);
+    CHECK(was_freed(out.spirv_words) && was_freed(out.binding_layout));
     reset_objtab();
     reset_object_events();
 }
