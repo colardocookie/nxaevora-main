@@ -90,7 +90,7 @@ static const MockMap mock_maps[] = {
     {0x104000ull, 0x1000ull, 0x4000ull},
 };
 
-/* Guest runs for nvn_asagiri_range_need_read: 0 whole range, 1 split at 0x101000, 2 zero at and after 0x101000,
+/* Guest runs for nvn_asagiri_range_need_read: 0 whole range, 1 split at 0x101000, 2 hole page at 0x101000,
    3 always zero. */
 static int mock_gmmu_mode;
 static int mock_gmmu_run_calls;
@@ -102,8 +102,8 @@ u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
         return max < run ? max : run;
     }
     if (mock_gmmu_mode == 2) {
-        if (gva >= 0x101000ull) return 0;
-        const u64 run = 0x101000ull - gva;
+        if (gva >= 0x101000ull && gva < 0x102000ull) return 0;
+        const u64 run = gva < 0x101000ull ? 0x101000ull - gva : 0x1000ull;
         return max < run ? max : run;
     }
     if (mock_gmmu_mode == 3) return 0;
@@ -386,22 +386,25 @@ static void test_range_read_multi_run(void) {
     check_range(&mock_read_ranges[0], 0x100000ull, 0x1000ull);
     check_range(&mock_read_ranges[1], 0x101000ull, 0x1000ull);
 
-    /* A zero run for the remainder sends nothing for the remainder and logs one line. */
+    /* A hole is skipped one GMMU page at a time: mapped runs before and after it are sent, and the skip
+       logs one line. */
     reset_counts();
     mock_gmmu_mode = 2;
-    nvn_asagiri_range_need_read(0x100000ull, 0x2000ull);
-    CHECK(mock_gmmu_run_calls == 2);
-    CHECK(mock_read_calls == 1 && mock_write_calls == 0);
+    nvn_asagiri_range_need_read(0x100000ull, 0x3000ull);
+    CHECK(mock_gmmu_run_calls == 3);
+    CHECK(mock_read_calls == 2 && mock_write_calls == 0);
     check_range(&mock_read_ranges[0], 0x100000ull, 0x1000ull);
-    CHECK(mock_event_count == 1 && mock_log_calls == 1);
+    check_range(&mock_read_ranges[1], 0x102000ull, 0x1000ull);
+    CHECK(mock_event_count == 2 && mock_log_calls == 1);
 
-    /* A zero run at once sends nothing and logs one line. */
+    /* A range with no mapped page sends nothing and ends after skipping each page; the one-shot log site
+       already fired in the hole case above. */
     reset_counts();
     mock_gmmu_mode = 3;
-    nvn_asagiri_range_need_read(0x100000ull, 0x1000ull);
-    CHECK(mock_gmmu_run_calls == 1);
+    nvn_asagiri_range_need_read(0x100000ull, 0x2000ull);
+    CHECK(mock_gmmu_run_calls == 2);
     CHECK(mock_read_calls == 0 && mock_write_calls == 0 && mock_event_count == 0);
-    CHECK(mock_log_calls == 1);
+    CHECK(mock_log_calls == 0);
 }
 
 static void test_cpu_alias_forward(void) {

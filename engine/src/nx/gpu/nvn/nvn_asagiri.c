@@ -1408,10 +1408,10 @@ void nvn_asagiri_range_need_read(uint64_t address, uint64_t length) {
         uint64_t cpu = 0;
         const uint64_t run = gmmu_run(address + offset, length - offset, &cpu);
         if (!run) {
-            WARN("asagiri: range_need_read stopped at unmapped address=%llx length=%llx\n",
-                 (unsigned long long)(address + offset), (unsigned long long)(length - offset));
-            asagiri_range_leave();
-            return;
+            LOG_LIMIT(1, "asagiri: range_need_read skipped unmapped address=%llx length=%llx\n",
+                      (unsigned long long)(address + offset), (unsigned long long)(length - offset));
+            offset += GMMU_PAGE_SIZE;
+            continue;
         }
         asagiri_range_send_admitted(instance, address + offset, run, 0);
         offset += run;

@@ -1164,6 +1164,109 @@ int main(void) {
 }
 '''
 
+cs_submit = function("vk/compute.c", "static void cs_submit(void)")
+e3b_cs_submit = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t VkResult;
+typedef int VkQueue;
+typedef void* VkDevice;
+typedef void* VkCommandBuffer;
+typedef void* VkSemaphore;
+typedef void* VkFence;
+typedef void* VmaAllocator;
+typedef void* VmaAllocation;
+typedef struct { int sType; VkCommandBuffer commandBuffer; } VkCommandBufferSubmitInfo;
+typedef struct { int sType; VkSemaphore semaphore; u64 value; int stageMask; } VkSemaphoreSubmitInfo;
+typedef struct {
+    int sType;
+    u32 commandBufferInfoCount;
+    const VkCommandBufferSubmitInfo* pCommandBufferInfos;
+    u32 signalSemaphoreInfoCount;
+    const VkSemaphoreSubmitInfo* pSignalSemaphoreInfos;
+} VkSubmitInfo2;
+typedef struct { int sType; VkSemaphore semaphore; u64 value; } VkSemaphoreSignalInfo;
+typedef struct { VkDevice dev; VkQueue gfx; VkQueue compute; VmaAllocator vma; } VkState;
+static VkState g_vk;
+#define VK_SUCCESS 0
+#define VK_ERROR_DEVICE_LOST (-2)
+#define VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO 1
+#define VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO 2
+#define VK_STRUCTURE_TYPE_SUBMIT_INFO_2 3
+#define VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO 4
+#define VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT 5
+#define VK_NULL_HANDLE ((void*)0)
+#define VK_WHOLE_SIZE (~0ull)
+#define VK_OK(call) ((call) >= 0)
+static int g_recording, g_inflight;
+static VkCommandBuffer g_ccb;
+static VkSemaphore g_vk_csem;
+static u64 g_cval;
+static VmaAllocation g_ar_mem;
+static int queue_lock_depth, queue_lock_calls, queue_unlock_calls;
+static int rec_queue_calls, rec_queue_depth, wait_calls, wait_depth;
+static int submit_calls, submit_depth;
+static void vk_queue_lock(void) { queue_lock_calls++; queue_lock_depth++; }
+static void vk_queue_unlock(void) { queue_unlock_calls++; assert(queue_lock_depth > 0); queue_lock_depth--; }
+static void vmaFlushAllocation(VmaAllocator vma, VmaAllocation mem, u64 offset, u64 size) {
+    (void)vma; (void)mem; (void)offset; (void)size;
+}
+static VkResult vkEndCommandBuffer(VkCommandBuffer cb) { (void)cb; return VK_SUCCESS; }
+static void vk_rec_queue(VkQueue q) { (void)q; rec_queue_calls++; rec_queue_depth = queue_lock_depth; }
+static void vk_wait_foreground(void) { wait_calls++; wait_depth = queue_lock_depth; }
+static VkResult vkQueueSubmit2(VkQueue q, u32 n, const VkSubmitInfo2* si, VkFence fence) {
+    (void)fence;
+    assert(q == g_vk.compute && n == 1 && si && si->commandBufferInfoCount == 1 &&
+           si->signalSemaphoreInfoCount == 1);
+    submit_calls++;
+    submit_depth = queue_lock_depth;
+    return VK_SUCCESS;
+}
+static VkResult vkSignalSemaphore(VkDevice dev, const VkSemaphoreSignalInfo* info) {
+    (void)dev; (void)info;
+    return VK_SUCCESS;
+}
+static void fatal(const char* fmt, ...) { (void)fmt; abort(); }
+''' + cs_submit + r'''
+int main(void) {
+    g_vk.dev = (VkDevice)(uintptr_t)0x1;
+    g_vk.vma = (VmaAllocator)(uintptr_t)0x2;
+    g_ccb = (VkCommandBuffer)(uintptr_t)0x10;
+    g_vk_csem = (VkSemaphore)(uintptr_t)0x20;
+    g_ar_mem = (VmaAllocation)(uintptr_t)0x30;
+
+    g_vk.gfx = (VkQueue)7;
+    g_vk.compute = (VkQueue)7;
+    g_recording = 1;
+    g_inflight = 0;
+    rec_queue_depth = wait_depth = submit_depth = -1;
+    cs_submit();
+    assert(g_recording == 0 && g_inflight == 1);
+    assert(rec_queue_calls == 1 && rec_queue_depth == 0);
+    assert(wait_calls == 1 && wait_depth == 0);
+    assert(submit_calls == 1 && submit_depth == 1);
+    assert(queue_lock_calls == 1 && queue_unlock_calls == 1 && queue_lock_depth == 0);
+
+    g_vk.gfx = (VkQueue)7;
+    g_vk.compute = (VkQueue)8;
+    g_recording = 1;
+    g_inflight = 0;
+    rec_queue_calls = wait_calls = submit_calls = 0;
+    rec_queue_depth = wait_depth = submit_depth = -1;
+    queue_lock_calls = queue_unlock_calls = 0;
+    cs_submit();
+    assert(g_recording == 0 && g_inflight == 1);
+    assert(rec_queue_calls == 1 && rec_queue_depth == 0);
+    assert(wait_calls == 1 && wait_depth == 0);
+    assert(submit_calls == 1 && submit_depth == 0);
+    assert(queue_lock_calls == 0 && queue_unlock_calls == 0 && queue_lock_depth == 0);
+    return 0;
+}
+'''
+
 e3b_programs = {
     "e3b_cmd": e3b_cmd,
     "e3b_let_go": e3b_let_go,
@@ -1171,6 +1274,7 @@ e3b_programs = {
     "e3b_present_run": e3b_present_run,
     "e3b_own_land": e3b_own_land,
     "e3b_pieces_bind": e3b_pieces_bind,
+    "e3b_cs_submit": e3b_cs_submit,
 }
 
 with tempfile.TemporaryDirectory() as temp:
