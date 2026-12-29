@@ -9,6 +9,8 @@
 #include "nx/gpu/nvn/nvn_asagiri.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/shader/shader.h"
+#include "nx/hle/services/nvdrv.h"
+#include "nx/runtime/platform/log.h"
 #include <asagiri/asagiri.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,6 +92,15 @@ void gmem_read_code_raw(u64 gva, void* dst, u64 size) {
     if (dst && size) memset(dst, 0, (size_t)size);
 }
 
+int nvn_pool_range_fits(u64 pool_size, u64 offset, u64 size) {
+    return offset <= pool_size && size <= pool_size - offset;
+}
+
+u64 nvn_memory_pool_map(u32 flags, u64 cpu_va) {
+    (void)flags;
+    return cpu_va;
+}
+
 int shader_vk_set(int stage) {
     switch (stage) {
     case ST_TCS: return 2;
@@ -155,11 +166,19 @@ VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence f
 }
 
 /* ------------------------------------------------------------ Range and alias mocks
-   Tests that supply their own mocks for these four symbols define SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM
+   Tests that supply their own mocks for these symbols define SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM
    before this header. */
+static int mock_vk_rec_sync_calls;
+void vk_rec_sync(void) { mock_vk_rec_sync_calls++; }
+
 #ifndef SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM
 /* The two mapped ranges of the memory tests: [0x100000, 0x102000) and [0x104000, 0x105000). */
 static u8 mock_gmem_ptr_buffer[0x3000];
+
+u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
+    if (cpu) *cpu = gva;
+    return max;
+}
 
 u8* gmem_ptr_untracked(u64 gva, u64 size) {
     if (gva >= 0x100000ull && gva - 0x100000ull < 0x2000ull && size <= 0x2000ull - (gva - 0x100000ull))

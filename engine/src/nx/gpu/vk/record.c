@@ -274,7 +274,9 @@ static void submit_run(const void* p) {
                         .pSignalSemaphoreInfos = x->s};
     vk_wait_foreground();
     const u64 q0 = g_perf_probes ? plat_ns() : 0;
+    vk_queue_lock();
     VkResult r = vkQueueSubmit2(g_vk.gfx, 1, &si, VK_NULL_HANDLE);
+    vk_queue_unlock();
     if (q0) perf_wait_note(PW_SUBMIT, NULL, plat_ns() - q0);
     if (g_perf_times) { /* the graphics timeline's value */
         const u64 now = plat_ns();
@@ -374,7 +376,9 @@ static VkResult present_run(const Present* x) {
                            .pImageIndices = &x->idx};
     SNX_ZONE(z_queue_present, "vkQueuePresentKHR");
     if (g_vk_wsi_lock) pm_lock(&g_wsi_mutex);
+    vk_queue_lock();
     VkResult r = vkQueuePresentKHR(g_vk.gfx, &pi);
+    vk_queue_unlock();
     if (g_vk_wsi_lock) pm_unlock(&g_wsi_mutex);
     return r;
 }

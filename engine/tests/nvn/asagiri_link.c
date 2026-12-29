@@ -17,10 +17,14 @@ static int failures;
     } while (0)
 
 int main(void) {
-    CHECK(ASAGIRI_INTERFACE_VERSION == 2u);
+    CHECK(ASAGIRI_INTERFACE_VERSION == 3u);
     CHECK(asagiri_destroy(NULL) == ASAGIRI_RESULT_INVALID_ARGUMENT);
     CHECK(sizeof(asagiri_settings) > 0u);
     CHECK(sizeof(asagiri_callbacks) > 0u);
+    CHECK(sizeof(((const asagiri_create_info*)0)->host_memory_type_index) > 0u);
+    CHECK(sizeof(((const asagiri_create_info*)0)->host_memory_coherent) > 0u);
+    CHECK(sizeof(((const asagiri_callbacks*)0)->submit_readback) > 0u);
+    CHECK(sizeof(((const asagiri_callbacks*)0)->range_gpu_written) > 0u);
     if (failures) {
         printf("%d failures\n", failures);
         return 1;
