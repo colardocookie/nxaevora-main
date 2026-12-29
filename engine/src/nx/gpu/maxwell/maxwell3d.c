@@ -104,6 +104,31 @@ static uint8_t xfb_writer_src(GpuWriter who) {
         default: return XFB_ORDER_SRC_OTHER;
     }
 }
+static void stamp_range(u64 gva, u64 size, Stamp s) {
+    stamp_gpu(gva, size, &s);
+    if (g_perf_alias_skip && gpu_alias_skip_range_ok(gva, size)) {
+        gmmu_other_aliases(gva, size, stamp_alias, &s);
+        if (wcheck_on()) guest_runs(gva, size, stamp_wcpu_only, &s);
+    } else {
+        guest_runs(gva, size, stamp_run, &s);
+    }
+}
+
+/* Readers must assume dirty between the first raw payload copy and the combined generation store. */
+static u32 g_wpending;
+void gpu_mem_notice_begin(void) {
+    __atomic_add_fetch(&g_wpending, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+void gpu_mem_written_many(const u64* gva, const u64* size, u32 n) {
+    pm_lock(&g_wlk);
+    Stamp s = {g_wgen + 1, PSK_GPU};
+    for (u32 i = 0; i < n; ++i) stamp_range(gva[i], size[i], s);
+    __atomic_store_n(&g_wgen, s.gen, __ATOMIC_RELEASE);
+    pm_unlock(&g_wlk);
+}
+void gpu_mem_notice_end(void) { __atomic_sub_fetch(&g_wpending, 1, __ATOMIC_RELEASE); }
+
 static void mem_written(u64 gva, u64 size, int kind, GpuWriter who) {
     if (!size) return;
     /* a dispatch's ranges are recorded at the dispatch itself: this stamp must not record them twice */
@@ -112,13 +137,7 @@ static void mem_written(u64 gva, u64 size, int kind, GpuWriter who) {
         xfb_order_write(gva, size, xfb_writer_src(who));
     pm_lock(&g_wlk);
     Stamp s = {g_wgen + 1, kind};
-    stamp_gpu(gva, size, &s);
-    if (g_perf_alias_skip && gpu_alias_skip_range_ok(gva, size)) {
-        gmmu_other_aliases(gva, size, stamp_alias, &s);
-        if (wcheck_on()) guest_runs(gva, size, stamp_wcpu_only, &s);
-    } else {
-        guest_runs(gva, size, stamp_run, &s);
-    }
+    stamp_range(gva, size, s);
     if (kind != PSK_LANDED) __atomic_store_n(&g_wgen, s.gen, __ATOMIC_RELEASE);
     pm_unlock(&g_wlk);
 }
@@ -179,6 +198,7 @@ static int dirty_run(u64 cpu, u64 n, void* ctx) {
 int gpu_mem_dirty_since(u64 since, u64 a, u64 sz) {
     DirtyAsk q;
     if (g_perf_probes && gpu_lock_mine && !gpu_lock_mine()) perf_stamp_read(&g_perf_handoff, 0); /* PERF-34 */
+    if (sz && __atomic_load_n(&g_wpending, __ATOMIC_ACQUIRE)) return 1;
     if (!sz || since >= __atomic_load_n(&g_wgen, __ATOMIC_ACQUIRE)) return 0;
     if (write_pages_since(&g_wgpu, since, a, sz)) return 1;
     if (!wcheck_on()) return 0;

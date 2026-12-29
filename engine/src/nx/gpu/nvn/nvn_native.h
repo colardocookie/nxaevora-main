@@ -11,6 +11,9 @@
 /* nvn_legacy=0: the host answers the NVN functions that the game resolves, and the game's NVN library does not run
    (nvn-design.md). Init runs once the game's symbols and dispatch table are loaded, before nvn_trace_init and
    before any guest thread starts. */
+extern int g_perf_replay_fast;
+extern int g_perf_overlap;
+void nvn_native_overlap_reset(void);
 void nvn_native_init(void);
 /* at a clean exit: the functions that the game called and the host does not have */
 void nvn_native_report(void);
@@ -147,6 +150,12 @@ typedef struct {
     uint8_t region_base_sent;
     /* The bind methods sent at the draws of the frame job, and the binds that a builder refused. */
     uint32_t bind_methods, bind_refusals;
+    /* Only valid during this frame job, which owns the transitive list references. */
+    struct {
+        uint64_t handle;
+        const NvnOpList* list;
+    } list_cache[64];
+    int vk_held;
 } NvnNativeReplayHost;
 /* Fills env for the replay of host lists. The callbacks read the records of the host under its lock and write
    methods on host->channel. window_origin_flip is 1 when the device window origin mode is 1. */

@@ -33,6 +33,7 @@ typedef int VkBuffer, VkImageView, VkSampler;
 static int copies;
 static void* counted(void* d, const void* s, size_t n) { copies++; return memcpy(d, s, n); }
 #define memcpy counted
+#include "nx/gpu/vk/tex_memo_fast.h"
 #include "nx/gpu/vk/pend_gain.h"
 #undef memcpy
 typedef struct { u64 adds, gain_gen, page; } Pages;
@@ -57,12 +58,30 @@ static struct { int tex_hit, tex_miss; } g_perf;
 #define vk_rt_note_read(t) rt_reads++
 #define vk_tex_recheck(t) (t)
 #define vk_tex_from_tic(t) (&tex)
-#define vk_ww_epoch() 1
+static u32 ww_epoch = 1, map_gen = 1;
+static u64 image, frame = 1, retire;
+static int g_perf_stage_memo, is_safe, writes, ww_checks;
+static const u8 headers[32];
+#define vk_ww_epoch() ww_epoch
+#define vk_ww_now() 7
+#define vk_ww_active() 1
+#define vk_buf_map_gen() map_gen
+#define vk_buf_retire_gen() retire
+#define vk_frame_id() frame
+#define vk_buf_frame_safe(...) is_safe
+#define vk_release_need(...) ((void)0)
+#define vk_gfx_image_pending(a,n) (image - (a) < (n))
+#define gmem_host(a,n) headers
+static int vk_written_since(const u8* p, u64 n, u32 ws) {
+    assert(p == headers && n == 32 && ws == 7);
+    ww_checks++;
+    return writes;
+}
 #define gpu_mem_generation() 1
 #define gpu_mem_dirty_since(...) dirty
 #define vk_submit_number() submit
 #define vk_compute_adds() compute
-#define vk_compute_mem_need(...) ((void)0)
+#define vk_compute_mem_need(...) (g_vk_epoch++)
 #define vk_buf_pending(a,n) (queries++, overlap)
 #define perf_bind(...) ((void)0)
 #define vk_buf_copy(a,n,b,o) 0
@@ -77,6 +96,7 @@ host += section(header, "typedef struct {\n    u64 adds, gain_gen;", "int vk_buf
 host += section(render, "typedef struct TexMemo TexMemo;", "/* The frame pass census")
 host += section(render, "struct TexMemo {", "static void tex_resolve(")
 host += section(render, "static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {", "/* The surface of the first fragment")
+host += section(render, "typedef struct CbCache {", "static int cb_get(")
 host += section(render, "static int cb_get(", "\n}\n") + "\n}\n"
 
 cases = r"""
@@ -146,6 +166,57 @@ static void constant(int mode, Pages* table, int shared) {
     table->adds++;
     assert(cb_get(&ch, 0, 0, 8192, &buf, &off) && queries == before + (mode & 1 ? 1 : 2));
 }
+static void fast(void) {
+    g_perf_tex_memo_fast = 1;
+    g_perf_stage_memo = 3;
+    g_gfx_img_any = 1;
+    g_pend_any.page = 0;
+    dirty = overlap = 0;
+    image = 0xf0000;
+    tex.is_rt = 1;
+    memset(g_tex_memo, 0, sizeof g_tex_memo);
+    TexRes x = {0};
+    reads = 0;
+    tex_resolve(&ch, 0, &x);
+    ww_epoch++;
+    tex_resolve(&ch, 0, &x);
+    assert(reads == 2 && ww_checks == 2);
+    map_gen++; ww_epoch++;
+    tex_resolve(&ch, 0, &x);
+    assert(reads == 4 && ww_checks == 2);
+    image = tex.gva;
+    tex_resolve(&ch, 0, &x);
+    assert(reads == 6);
+    image = 0x10000;
+    tex_resolve(&ch, 0, &x);
+    assert(reads == 8);
+    image = 0;
+    writes = 1; ww_epoch++;
+    tex_resolve(&ch, 0, &x);
+    assert(reads == 10);
+    TexMemo empty = {.map_gen = map_gen, .ww_epoch = ww_epoch};
+    assert(tex_headers_valid(&empty, 0x10000, 0x20000));
+    VkBuffer b;
+    u64 off;
+    is_safe = 1;
+    g_vk_epoch++;
+    int before = fetches;
+    for (unsigned i = 0; i < 8; i++) {
+        ch.cbind[0][0] = 0x80000 + (i % 4) * 4096;
+        assert(cb_get(&ch, 0, 0, 128, &b, &off) && off == ch.cbind[0][0]);
+        submit++;
+    }
+    assert(fetches == before + 4);
+    retire++;
+    assert(cb_get(&ch, 0, 0, 128, &b, &off) && fetches == before + 5);
+    frame++; submit++; is_safe = 0;
+    assert(cb_get(&ch, 0, 0, 128, &b, &off) && fetches == before + 6);
+    submit++;
+    assert(cb_get(&ch, 0, 0, 128, &b, &off) && fetches == before + 7);
+    g_cs_any = 1;
+    compute++;
+    assert(cb_get(&ch, 0, 0, 128, &b, &off) && fetches == before + 8);
+}
 int main(void) {
     assert(vk_pend_gain_parse(NULL) == 3 && vk_pend_gain_parse("0") == 0);
     assert(!vk_pend_gain_parse("") && !vk_pend_gain_parse("4") && !vk_pend_gain_parse("03"));
@@ -171,6 +242,7 @@ int main(void) {
             constant(mode, &g_held_pages, shared);
         }
     }
+    fast();
     return 0;
 }
 """
