@@ -241,6 +241,8 @@ extern VkState g_vk;
 int gpu_on_gpu_thread(void); /* gpu/gpu.h's, which the perf notes ask */
 void vk_lock(void);
 void vk_unlock(void);
+void vk_queue_lock(void);
+void vk_queue_unlock(void);
 int vk_ok_(VkResult r, const char* what, const char* file, int line);
 #define VK_OK(call) vk_ok_((call), #call, __FILE__, __LINE__)
 void vk_wait_foreground(void);

@@ -141,6 +141,8 @@ static void* rec_push(void (*fn)(const void*), u64 size) {
     return packet;
 }
 static void publish(void) { assert(!held); }
+static void vk_queue_lock(void) {}
+static void vk_queue_unlock(void) {}
 static VkResult vk_rec_present_result(void);
 '''
 

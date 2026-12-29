@@ -134,8 +134,6 @@ static struct { int (*stream_incr_overlap)(u32); void (*stream_end)(void); void 
 #define vk_gfx_image_land() ((void)0)
 #define vk_compute_before_write(...) ((void)0)
 #define vk_rt_before_write(...) ((void)0)
-#define copy_runs(a,d,s,n) ((s) != NULL)
-#define copy_runs_checked(a,d,s,n,c) ((s) != NULL)
 typedef enum { GPU_WRITER_OTHER } GpuWriter;
 #define gpu_mem_written_by(a,n,who) assert((who) == GPU_WRITER_OTHER)
 enum { ASAGIRI_READ = 1, ASAGIRI_WRITE, ASAGIRI_READ_ALL, ASAGIRI_WRITE_ALL };
@@ -168,14 +166,8 @@ static void nvn_asagiri_range_need_write(u64 addr, u64 len) {
 static void nvn_asagiri_range_need_read_all(void) {
     asagiri_record(ASAGIRI_READ_ALL, 0, 0);
 }
-static void nvn_asagiri_range_defer_read(u64 addr, u64 len) {
-    defer_record(ASAGIRI_READ, addr, len);
-}
 static void nvn_asagiri_range_defer_write(u64 addr, u64 len) {
     defer_record(ASAGIRI_WRITE, addr, len);
-}
-static void nvn_asagiri_range_defer_read_all(void) {
-    defer_record(ASAGIRI_READ_ALL, 0, 0);
 }
 static void nvn_asagiri_range_defer_write_all(void) {
     defer_record(ASAGIRI_WRITE_ALL, 0, 0);
@@ -185,6 +177,16 @@ static void nvn_asagiri_range_flush_deferred(void) {
         asagiri_record(deferred_events[i].kind, deferred_events[i].addr, deferred_events[i].len);
     deferred_count = 0;
 }
+static int mock_copy_runs_calls, mock_copy_before_asagiri;
+static int mock_copy_runs(u64 gva, u8* dst, const u8* src, u64 size) {
+    (void)gva;
+    mock_copy_runs_calls++;
+    if (dst && !src && asagiri_count == 0) mock_copy_before_asagiri++;
+    if (dst && size) memset(dst, 0, (size_t)size);
+    return src != NULL;
+}
+#define copy_runs(a, d, s, n) mock_copy_runs((a), (d), (s), (n))
+#define copy_runs_checked(a, d, s, n, c) ((void)(c), mock_copy_runs((a), (d), (s), (n)))
 static int mock_asagiri_active = 1;
 static int nvn_asagiri_active(void) { return mock_asagiri_active; }
 static int mock_gpu_lock_mine_value;
@@ -237,7 +239,8 @@ int main(void) {
         assert(!needs && !overwrites);
         assert(asagiri_count == 1 && asagiri_events[0].kind == ASAGIRI_READ_ALL);
     }
-    /* vkr_before_write at depth 0 sends at once; depth >= 1 defers until the outermost vk_unlock. */
+    /* vkr_before_write at depth 0 sends at once; at depth >= 1 reads are synchronous and writes defer until the
+       outermost vk_unlock. */
     g_perf_pipe_overlap = 0;
     for (int overwrite = 0; overwrite <= 1; overwrite++) {
         for (int locked = 0; locked <= 1; locked++) {
@@ -252,7 +255,10 @@ int main(void) {
                 if (!overwrite) assert(asagiri_events[0].kind == ASAGIRI_READ);
                 assert(asagiri_events[expected - 1].kind == ASAGIRI_WRITE);
             } else {
-                assert(asagiri_count == 0 && deferred_count == expected);
+                const int reads = overwrite ? 0 : 1;
+                assert(asagiri_count == reads && deferred_count == 1);
+                if (!overwrite) assert(asagiri_events[0].kind == ASAGIRI_READ);
+                assert(deferred_events[0].kind == ASAGIRI_WRITE);
                 assert(vk_lock_depth() == 1);
                 mock_vk_unlock();
                 assert(vk_lock_depth() == 0 && deferred_count == 0 && asagiri_count == expected);
@@ -261,25 +267,27 @@ int main(void) {
             }
         }
     }
-    /* Depth 2 defers too; only the outermost unlock flushes, in order. */
+    /* Depth 2: reads are synchronous; only the outermost unlock flushes the deferred write. */
     vk_depth = 0;
     asagiri_reset();
     mock_vk_lock();
     mock_vk_lock();
     vkr_before_write(8, 4, 0);
     vkr_before_write(8, 0, 1);
-    assert(asagiri_count == 0 && deferred_count == 3);
+    assert(asagiri_count == 2 && deferred_count == 1);
     mock_vk_unlock();
-    assert(vk_lock_depth() == 1 && asagiri_count == 0 && deferred_count == 3);
+    assert(vk_lock_depth() == 1 && asagiri_count == 2 && deferred_count == 1);
     mock_vk_unlock();
     assert(vk_lock_depth() == 0 && deferred_count == 0 && asagiri_count == 3);
     assert(asagiri_events[0].kind == ASAGIRI_READ && asagiri_events[0].addr == 8 && asagiri_events[0].len == 4);
-    assert(asagiri_events[1].kind == ASAGIRI_WRITE && asagiri_events[1].addr == 8 && asagiri_events[1].len == 4);
-    assert(asagiri_events[2].kind == ASAGIRI_READ_ALL);
-    /* gmem_read: all three early returns and the fall-through emit one read report or one defer. */
+    assert(asagiri_events[1].kind == ASAGIRI_READ_ALL);
+    assert(asagiri_events[2].kind == ASAGIRI_WRITE && asagiri_events[2].addr == 8 && asagiri_events[2].len == 4);
+    /* gmem_read: all three early returns and the fall-through emit one read report, before copy_runs, also when
+       the caller holds vk_lock. */
     for (int path = 0; path < 4; path++) {
         for (int locked = 0; locked <= 1; locked++) {
             asagiri_reset();
+            mock_copy_runs_calls = mock_copy_before_asagiri = 0;
             g_cs_any = g_gfx_any = g_gfx_held_any = g_gfx_img_any = g_gpu_releases = 0;
             mock_mem_pending_result = 1;
             mock_release_read_result = 0;
@@ -298,15 +306,13 @@ int main(void) {
             }
             u8 dst[4];
             (void)gmem_read(8, dst, 4);
-            if (!locked) {
-                assert(asagiri_count == 1 && deferred_count == 0);
-                assert(asagiri_events[0].kind == ASAGIRI_READ && asagiri_events[0].addr == 8 &&
-                       asagiri_events[0].len == 4);
-            } else {
-                assert(asagiri_count == 0 && deferred_count == 1);
-                assert(deferred_events[0].kind == ASAGIRI_READ && deferred_events[0].addr == 8 &&
-                       deferred_events[0].len == 4);
-            }
+            if (path == 0 || path == 3)
+                assert(mock_copy_runs_calls == 1 && mock_copy_before_asagiri == 0);
+            else
+                assert(mock_copy_runs_calls == 0 && mock_copy_before_asagiri == 0);
+            assert(asagiri_count == 1 && deferred_count == 0);
+            assert(asagiri_events[0].kind == ASAGIRI_READ && asagiri_events[0].addr == 8 &&
+                   asagiri_events[0].len == 4);
             if (path == 1 || path == 2) assert(mock_release_read_calls == 1);
         }
     }
@@ -712,6 +718,461 @@ fix2_mocks, fix2_tests = fix2_code.split("/* -----------------------------------
 fix2_program = (fix2_mocks + "\n/* ------------------------------------------------------------ Fix 2 lock tests */\n" +
                 fix2_funcs + fix2_tests)
 
+# E3b: the real leaf-lock sites extracted from the production files and run against counter mocks.
+cmd_submit = function("vk/cmd.c", "VkResult vk_submit_external_cbs(")
+e3b_cmd = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t VkResult;
+typedef int VkQueue;
+typedef void* VkCommandBuffer;
+typedef void* VkFence;
+#define VK_SUCCESS 0
+#define VK_ERROR_UNKNOWN (-1)
+#define VK_ERROR_OUT_OF_HOST_MEMORY (-2)
+#define VK_STRUCTURE_TYPE_SUBMIT_INFO_2 1
+#define VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO 2
+#define WARN(...) ((void)0)
+typedef struct { int sType; VkCommandBuffer commandBuffer; } VkCommandBufferSubmitInfo;
+typedef struct { int sType; u32 commandBufferInfoCount; const VkCommandBufferSubmitInfo* pCommandBufferInfos; } VkSubmitInfo2;
+typedef struct { VkQueue gfx; } VkState;
+static VkState g_vk;
+static int queue_lock_depth, queue_lock_calls, queue_unlock_calls;
+static int vk_lock_calls, vk_rec_queue_calls, submit_calls, submit_depth;
+static void vk_queue_lock(void) { queue_lock_calls++; queue_lock_depth++; }
+static void vk_queue_unlock(void) { queue_unlock_calls++; assert(queue_lock_depth > 0); queue_lock_depth--; }
+static void vk_lock(void) { vk_lock_calls++; }
+static void vk_unlock(void) { (void)0; }
+static void vk_rec_queue(VkQueue q) { (void)q; vk_rec_queue_calls++; }
+static VkResult vkQueueSubmit2(VkQueue q, u32 n, const VkSubmitInfo2* si, VkFence fence) {
+    (void)si; (void)fence;
+    assert(q == g_vk.gfx && n == 1);
+    submit_calls++;
+    submit_depth = queue_lock_depth;
+    return VK_SUCCESS;
+}
+''' + cmd_submit + r'''
+int main(void) {
+    VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x10;
+    g_vk.gfx = (VkQueue)7;
+    VkResult r = vk_submit_external_cbs(&cb, 1u, (VkFence)(uintptr_t)0x20);
+    assert(r == VK_SUCCESS);
+    assert(submit_calls == 1 && submit_depth == 1);
+    assert(queue_lock_calls == 1 && queue_unlock_calls == 1 && queue_lock_depth == 0);
+    assert(vk_lock_calls == 0 && vk_rec_queue_calls == 0);
+    return 0;
+}
+'''
+
+let_go = function("vk/device.c", "static void vk_let_go(void)")
+e3b_let_go = r'''
+#include <assert.h>
+#include <stdint.h>
+typedef uint32_t u32;
+#define __ATOMIC_RELAXED 0
+#define __atomic_store_n(ptr, val, order) (*(ptr) = (val))
+typedef struct { int dummy; } PMutex;
+static PMutex g_vklock;
+static u32 g_vk_owner;
+static int seq_n, flush_step, unlock_step, events_step;
+static void pm_unlock(PMutex* m) { assert(m == &g_vklock); unlock_step = ++seq_n; }
+static void vk_release_events(void) { events_step = ++seq_n; }
+static void nvn_asagiri_range_flush_deferred(void) { flush_step = ++seq_n; }
+''' + let_go + r'''
+int main(void) {
+    vk_let_go();
+    assert(flush_step != 0 && unlock_step != 0 && flush_step < unlock_step);
+    assert(events_step > unlock_step);
+    assert(g_vk_owner == 0);
+    return 0;
+}
+'''
+
+submit_run = function("vk/record.c", "static void submit_run(const void* p)")
+e3b_submit_run = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t VkResult;
+typedef int VkQueue;
+typedef void* VkCommandBuffer;
+typedef void* VkFence;
+typedef void* VkSemaphore;
+typedef void* VkDevice;
+typedef struct { void* semaphore; u64 value; } VkSemaphoreSubmitInfo;
+typedef struct { int sType; VkCommandBuffer commandBuffer; } VkCommandBufferSubmitInfo;
+typedef struct {
+    int sType;
+    u32 waitSemaphoreInfoCount;
+    const VkSemaphoreSubmitInfo* pWaitSemaphoreInfos;
+    u32 commandBufferInfoCount;
+    const VkCommandBufferSubmitInfo* pCommandBufferInfos;
+    u32 signalSemaphoreInfoCount;
+    const VkSemaphoreSubmitInfo* pSignalSemaphoreInfos;
+} VkSubmitInfo2;
+typedef struct { int sType; VkSemaphore semaphore; u64 value; } VkSemaphoreSignalInfo;
+typedef struct { VkDevice dev; VkQueue gfx; } VkState;
+static VkState g_vk;
+typedef struct {
+    VkCommandBuffer cb;
+    VkSemaphoreSubmitInfo w[2], s[2];
+    u32 nw, ns;
+    VkSemaphore timeline;
+    u64 value;
+} Submit;
+#define VK_SUCCESS 0
+#define VK_ERROR_DEVICE_LOST (-2)
+#define VK_STRUCTURE_TYPE_SUBMIT_INFO_2 1
+#define VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO 2
+#define VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO 3
+#define VK_NULL_HANDLE ((void*)0)
+#define VK_OK(call) ((call) >= 0)
+#define PW_ENDCB 1
+#define PW_SUBMIT 2
+#define perf_wait_note(a, b, c) ((void)0)
+#define perf_tail_handed(a, b, c) ((void)0)
+#define perf_sub_handed(a, b, c) ((void)0)
+static int g_perf_probes, g_perf_times, g_perf;
+static int queue_lock_depth, queue_lock_calls, queue_unlock_calls, submit_calls, submit_depth;
+static int vk_rec_mark_failed_calls;
+static void vk_queue_lock(void) { queue_lock_calls++; queue_lock_depth++; }
+static void vk_queue_unlock(void) { queue_unlock_calls++; assert(queue_lock_depth > 0); queue_lock_depth--; }
+static int vk_rec_unknown(void) { return 0; }
+static void vk_rec_mark_failed(void) { vk_rec_mark_failed_calls++; }
+static VkResult vkEndCommandBuffer(VkCommandBuffer cb) { (void)cb; return VK_SUCCESS; }
+static u64 plat_ns(void) { return 0; }
+static void vk_wait_foreground(void) {}
+static VkResult vkQueueSubmit2(VkQueue q, u32 n, const VkSubmitInfo2* si, VkFence fence) {
+    (void)si; (void)fence;
+    assert(q == g_vk.gfx && n == 1);
+    submit_calls++;
+    submit_depth = queue_lock_depth;
+    return VK_SUCCESS;
+}
+static VkResult vkSignalSemaphore(VkDevice d, const VkSemaphoreSignalInfo* info) {
+    (void)d; (void)info;
+    return VK_SUCCESS;
+}
+static void fatal(const char* fmt, ...) { (void)fmt; abort(); }
+''' + submit_run + r'''
+int main(void) {
+    Submit x = {0};
+    x.cb = (VkCommandBuffer)(uintptr_t)0x10;
+    g_vk.gfx = (VkQueue)7;
+    submit_run(&x);
+    assert(submit_calls == 1 && submit_depth == 1);
+    assert(queue_lock_calls == 1 && queue_unlock_calls == 1 && queue_lock_depth == 0);
+    assert(vk_rec_mark_failed_calls == 0);
+    return 0;
+}
+'''
+
+present_run = function("vk/record.c", "static VkResult present_run(const Present* x)")
+e3b_present_run = r'''
+#include <assert.h>
+#include <stdint.h>
+typedef uint32_t u32;
+typedef int32_t VkResult;
+typedef int VkQueue;
+typedef void* VkSemaphore;
+typedef void* VkSwapchainKHR;
+typedef struct {
+    int sType;
+    u32 waitSemaphoreCount;
+    const void* pWaitSemaphores;
+    u32 swapchainCount;
+    const void* pSwapchains;
+    const void* pImageIndices;
+} VkPresentInfoKHR;
+typedef struct { VkSwapchainKHR sc; VkSemaphore wait; u32 idx; } Present;
+typedef struct { int dummy; } PMutex;
+static PMutex g_wsi_mutex;
+static int g_vk_wsi_lock, wsi_lock_depth;
+static int queue_lock_depth, queue_lock_calls, queue_unlock_calls;
+static int present_calls, present_depth, present_wsi_depth;
+typedef struct { VkQueue gfx; } VkState;
+static VkState g_vk;
+#define VK_SUCCESS 0
+#define VK_STRUCTURE_TYPE_PRESENT_INFO_KHR 1
+#define SNX_ZONE(a, b) ((void)0)
+static void pm_lock(PMutex* m) { assert(m == &g_wsi_mutex); wsi_lock_depth++; }
+static void pm_unlock(PMutex* m) { assert(m == &g_wsi_mutex && wsi_lock_depth > 0); wsi_lock_depth--; }
+static void vk_queue_lock(void) { queue_lock_calls++; queue_lock_depth++; }
+static void vk_queue_unlock(void) { queue_unlock_calls++; assert(queue_lock_depth > 0); queue_lock_depth--; }
+static VkResult vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR* info) {
+    (void)info;
+    assert(q == g_vk.gfx);
+    present_calls++;
+    present_depth = queue_lock_depth;
+    present_wsi_depth = wsi_lock_depth;
+    return VK_SUCCESS;
+}
+''' + present_run + r'''
+int main(void) {
+    Present x = {0};
+    g_vk.gfx = (VkQueue)7;
+    VkResult r = present_run(&x);
+    assert(r == VK_SUCCESS && present_calls == 1 && present_depth == 1);
+    assert(queue_lock_calls == 1 && queue_unlock_calls == 1 && queue_lock_depth == 0);
+    queue_lock_calls = queue_unlock_calls = present_calls = 0;
+    g_vk_wsi_lock = 1;
+    r = present_run(&x);
+    assert(r == VK_SUCCESS && present_calls == 1 && present_depth == 1);
+    assert(present_wsi_depth == 1 && wsi_lock_depth == 0);
+    assert(queue_lock_calls == 1 && queue_unlock_calls == 1 && queue_lock_depth == 0);
+    return 0;
+}
+'''
+
+own_land = function("vk/owned.c", "static void own_land(")
+e3b_own_land = r'''
+#include <assert.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef uint8_t u8;
+typedef int32_t VkResult;
+typedef void* VkDevice;
+typedef void* VkQueue;
+typedef void* VkCommandBuffer;
+typedef void* VkFence;
+typedef void* VkBuffer;
+typedef void* VkCommandPool;
+typedef void* VmaAllocation;
+typedef void* VmaAllocator;
+typedef struct { u64 src, dst, size; } VkBufferCopy;
+typedef struct { int sType; u32 flags; } VkCommandBufferBeginInfo;
+typedef struct { int sType; VkCommandBuffer commandBuffer; } VkCommandBufferSubmitInfo;
+typedef struct { int sType; u32 commandBufferInfoCount; const VkCommandBufferSubmitInfo* pCommandBufferInfos; } VkSubmitInfo2;
+typedef struct { VkBuffer buf; } VkOwnRes;
+typedef struct { u64 addr, size, res_off; const void* res; } OwnRange;
+typedef struct { const VkOwnRes* res; u64 src, at, size; u8* dst; } Piece;
+typedef struct { VkDevice dev; VkQueue gfx; VmaAllocator vma; u64 alloc_cap; } VkState;
+static VkState g_vk;
+typedef struct {
+    VkCommandPool pool;
+    VkCommandBuffer cb;
+    VkFence fence;
+    VkBuffer back;
+    VmaAllocation mem;
+    u8* ptr;
+    u64 cap;
+} Owned;
+static Owned g_owned;
+#define VK_SUCCESS 0
+#define VK_TRUE 1
+#define VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO 1
+#define VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO 2
+#define VK_STRUCTURE_TYPE_SUBMIT_INFO_2 3
+#define VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT 1u
+#define SW_READBACK 0
+#define VK_OK(call) ((call) >= 0)
+#define SNX_ZONE_V(a, b, n) ((void)0)
+static int lock_depth, lock_calls, unlock_calls;
+static int queue_lock_depth, queue_lock_calls, queue_unlock_calls;
+static int submit_calls, submit_depth, submit_lock_depth;
+static void vk_lock(void) { lock_calls++; lock_depth++; }
+static void vk_unlock(void) { unlock_calls++; assert(lock_depth > 0); lock_depth--; }
+static void vk_queue_lock(void) { queue_lock_calls++; queue_lock_depth++; }
+static void vk_queue_unlock(void) { queue_unlock_calls++; assert(queue_lock_depth > 0); queue_lock_depth--; }
+static void cpu_read_note(u64 addr, u64 size) { (void)addr; (void)size; }
+static void perf_submit_why(int why) { (void)why; }
+static void vk_submit_for_readback(void) {}
+static void land_prepare(u64 size) { (void)size; }
+static void land_barrier(VkCommandBuffer cb, int before) { (void)cb; (void)before; }
+static VkResult vkResetCommandPool(VkDevice d, VkCommandPool p, u32 flags) {
+    (void)d; (void)p; (void)flags;
+    return VK_SUCCESS;
+}
+static VkResult vkBeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo* bi) {
+    (void)cb; (void)bi;
+    return VK_SUCCESS;
+}
+static void fatal(const char* fmt, ...) { (void)fmt; abort(); }
+static void vkCmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u32 count, const VkBufferCopy* copies) {
+    (void)cb; (void)src; (void)dst; (void)count; (void)copies;
+}
+static VkResult vkEndCommandBuffer(VkCommandBuffer cb) { (void)cb; return VK_SUCCESS; }
+static VkResult vkResetFences(VkDevice d, u32 count, const VkFence* fences) {
+    (void)d; (void)count; (void)fences;
+    return VK_SUCCESS;
+}
+static VkResult vkQueueSubmit2(VkQueue q, u32 n, const VkSubmitInfo2* si, VkFence fence) {
+    (void)si; (void)fence;
+    assert(q == g_vk.gfx && n == 1);
+    submit_calls++;
+    submit_depth = queue_lock_depth;
+    submit_lock_depth = lock_depth;
+    return VK_SUCCESS;
+}
+static void gpu_wait_note(const char* why, int a) { (void)why; (void)a; }
+static VkResult vkWaitForFences(VkDevice d, u32 count, const VkFence* fences, u32 wait, u64 timeout) {
+    (void)d; (void)count; (void)fences; (void)wait; (void)timeout;
+    return VK_SUCCESS;
+}
+static VkResult vmaInvalidateAllocation(VmaAllocator a, VmaAllocation m, u64 off, u64 size) {
+    (void)a; (void)m; (void)off; (void)size;
+    return VK_SUCCESS;
+}
+''' + own_land + r'''
+int main(void) {
+    VkOwnRes res = {0};
+    res.buf = (VkBuffer)(uintptr_t)0x55;
+    u8 dst_buffer[0x20];
+    u8 host_buffer[0x20];
+    memset(dst_buffer, 0, sizeof dst_buffer);
+    memset(host_buffer, 0, sizeof host_buffer);
+    u8* dst[1] = {dst_buffer};
+    OwnRange r[1];
+    r[0].addr = 0x1000;
+    r[0].size = 0x10;
+    r[0].res_off = 0;
+    r[0].res = &res;
+    g_vk.dev = (VkDevice)(uintptr_t)0x1;
+    g_vk.gfx = (VkQueue)7;
+    g_vk.vma = (VmaAllocator)(uintptr_t)0x2;
+    g_vk.alloc_cap = 0x1000;
+    g_owned.pool = (VkCommandPool)(uintptr_t)0x3;
+    g_owned.cb = (VkCommandBuffer)(uintptr_t)0x4;
+    g_owned.fence = (VkFence)(uintptr_t)0x5;
+    g_owned.back = (VkBuffer)(uintptr_t)0x6;
+    g_owned.mem = (VmaAllocation)(uintptr_t)0x7;
+    g_owned.cap = 0x400;
+    g_owned.ptr = host_buffer;
+    own_land(r, dst, 1u);
+    assert(submit_calls == 1 && submit_depth == 1 && submit_lock_depth == 1);
+    assert(queue_lock_calls == 1 && queue_unlock_calls == 1 && queue_lock_depth == 0);
+    assert(lock_calls == 1 && unlock_calls == 1 && lock_depth == 0);
+    return 0;
+}
+'''
+
+pieces_bind = function("vk/memory.c", "static int pieces_bind(")
+e3b_pieces_bind = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t VkResult;
+typedef int VkQueue;
+typedef void* VkDevice;
+typedef void* VkImage;
+typedef void* VkFence;
+typedef void* VmaAllocator;
+typedef void* VmaAllocation;
+typedef struct { u64 size, alignment; u32 memoryTypeBits; } VkMemoryRequirements;
+typedef struct { void* deviceMemory; u64 offset; } VmaAllocationInfo;
+typedef struct { u32 flags, preferredFlags; } VmaAllocationCreateInfo;
+typedef struct { u64 resourceOffset, size; void* memory; u64 memoryOffset; } VkSparseMemoryBind;
+typedef struct { VkImage image; u32 bindCount; const VkSparseMemoryBind* pBinds; } VkSparseImageOpaqueMemoryBindInfo;
+typedef struct {
+    int sType;
+    u32 imageOpaqueBindCount;
+    const VkSparseImageOpaqueMemoryBindInfo* pImageOpaqueBinds;
+} VkBindSparseInfo;
+typedef struct { int sType; } VkFenceCreateInfo;
+typedef struct { VkDevice dev; VkQueue gfx; VmaAllocator vma; u64 alloc_cap; } VkState;
+static VkState g_vk;
+typedef struct { VkImage img; u32 n; VmaAllocation pages[]; } Pieces;
+#define VK_SUCCESS 0
+#define VK_ERROR_OUT_OF_HOST_MEMORY (-2)
+#define VK_STRUCTURE_TYPE_BIND_SPARSE_INFO 1
+#define VK_STRUCTURE_TYPE_FENCE_CREATE_INFO 2
+#define VK_TRUE 1
+#define VK_OK(call) ((call) >= 0)
+#define VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT 1u
+#define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT 1u
+static int queue_lock_depth, queue_lock_calls, queue_unlock_calls;
+static int bind_calls, bind_depth, wait_calls, wait_depth;
+static int destroy_fence_calls, alloc_calls;
+static VkResult bind_result, wait_result;
+static void vk_queue_lock(void) { queue_lock_calls++; queue_lock_depth++; }
+static void vk_queue_unlock(void) { queue_unlock_calls++; assert(queue_lock_depth > 0); queue_lock_depth--; }
+static void vk_mem_track(VmaAllocation a) { (void)a; }
+static VkResult vmaAllocateMemory(VmaAllocator vma, const VkMemoryRequirements* req,
+                                  const VmaAllocationCreateInfo* aci, VmaAllocation* out, VmaAllocationInfo* info) {
+    (void)vma; (void)req; (void)aci;
+    alloc_calls++;
+    *out = (VmaAllocation)(uintptr_t)alloc_calls;
+    info->deviceMemory = (void*)(uintptr_t)0x100;
+    info->offset = 0;
+    return VK_SUCCESS;
+}
+static VkResult vkCreateFence(VkDevice dev, const VkFenceCreateInfo* info, void* alloc, VkFence* out) {
+    (void)dev; (void)info; (void)alloc;
+    *out = (VkFence)(uintptr_t)0x20;
+    return VK_SUCCESS;
+}
+static void vkDestroyFence(VkDevice dev, VkFence fence, void* alloc) {
+    (void)dev; (void)fence; (void)alloc;
+    destroy_fence_calls++;
+}
+static VkResult vkQueueBindSparse(VkQueue q, u32 n, const VkBindSparseInfo* bi, VkFence fence) {
+    assert(q == g_vk.gfx && n == 1 && bi && bi->imageOpaqueBindCount == 1 && fence);
+    bind_calls++;
+    bind_depth = queue_lock_depth;
+    return bind_result;
+}
+static VkResult vkWaitForFences(VkDevice dev, u32 n, const VkFence* fence, u32 wait, u64 timeout) {
+    (void)dev; (void)fence; (void)timeout;
+    assert(n == 1 && wait == VK_TRUE);
+    wait_calls++;
+    wait_depth = queue_lock_depth;
+    return wait_result;
+}
+''' + pieces_bind + r'''
+int main(void) {
+    g_vk.dev = (VkDevice)(uintptr_t)0x1;
+    g_vk.gfx = (VkQueue)7;
+    g_vk.vma = (VmaAllocator)(uintptr_t)0x2;
+    g_vk.alloc_cap = 0x1000;
+    VkMemoryRequirements req = {.size = 0x1800, .alignment = 0x100, .memoryTypeBits = 1};
+    Pieces* p = calloc(1, sizeof *p + 2 * sizeof p->pages[0]);
+    assert(p != NULL);
+    VkResult res = VK_SUCCESS;
+    assert(pieces_bind((VkImage)(uintptr_t)0x10, &req, p, &res) == 1);
+    assert(p->n == 2 && alloc_calls == 2);
+    assert(bind_calls == 1 && bind_depth == 1);
+    assert(wait_calls == 1 && wait_depth == 0);
+    assert(queue_lock_calls == 1 && queue_unlock_calls == 1 && queue_lock_depth == 0);
+    assert(destroy_fence_calls == 1);
+    free(p);
+
+    bind_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    bind_calls = wait_calls = destroy_fence_calls = 0;
+    bind_depth = wait_depth = -1;
+    queue_lock_calls = queue_unlock_calls = 0;
+    p = calloc(1, sizeof *p + 2 * sizeof p->pages[0]);
+    assert(p != NULL);
+    assert(pieces_bind((VkImage)(uintptr_t)0x10, &req, p, &res) == 0);
+    assert(bind_calls == 1 && bind_depth == 1 && wait_calls == 0);
+    assert(queue_lock_calls == 1 && queue_unlock_calls == 1 && queue_lock_depth == 0);
+    assert(destroy_fence_calls == 1);
+    free(p);
+    return 0;
+}
+'''
+
+e3b_programs = {
+    "e3b_cmd": e3b_cmd,
+    "e3b_let_go": e3b_let_go,
+    "e3b_submit_run": e3b_submit_run,
+    "e3b_present_run": e3b_present_run,
+    "e3b_own_land": e3b_own_land,
+    "e3b_pieces_bind": e3b_pieces_bind,
+}
+
 with tempfile.TemporaryDirectory() as temp:
     source = Path(temp) / "overlap.c"
     source.write_text(code)
@@ -725,4 +1186,10 @@ with tempfile.TemporaryDirectory() as temp:
     exe2 = source2.with_suffix(".exe")
     subprocess.run((sys.argv[1:] or ["cc"]) + [str(source2), "-o", str(exe2)], check=True)
     subprocess.run([exe2], check=True)
+    for name, program in e3b_programs.items():
+        source3 = Path(temp) / f"{name}.c"
+        source3.write_text(program)
+        exe3 = source3.with_suffix(".exe")
+        subprocess.run((sys.argv[1:] or ["cc"]) + [str(source3), "-o", str(exe3)], check=True)
+        subprocess.run([exe3], check=True)
 print("pipe_overlap PASS")

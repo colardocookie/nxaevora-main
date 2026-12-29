@@ -31,6 +31,9 @@ void vk_unlock(void) {
     assert(t_vkdepth > 0);
     if (!--t_vkdepth) pm_unlock(&g_vklock);
 }
+static PMutex g_vk_queue_lock = PMUTEX_INIT;
+void vk_queue_lock(void) { pm_lock(&g_vk_queue_lock); }
+void vk_queue_unlock(void) { pm_unlock(&g_vk_queue_lock); }
 void pc_init(PCond* c) { pthread_cond_init(&c->c, NULL); }
 void pc_signal(PCond* c) { pthread_cond_signal(&c->c); }
 void pc_broadcast(PCond* c) { pthread_cond_broadcast(&c->c); }
