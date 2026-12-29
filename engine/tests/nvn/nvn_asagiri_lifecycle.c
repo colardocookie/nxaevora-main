@@ -48,7 +48,51 @@ asagiri_result asagiri_destroy(asagiri* instance) {
     return ASAGIRI_RESULT_OK;
 }
 
+asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submission* submission,
+                                         const char** out_reason) {
+    (void)instance;
+    (void)submission;
+    (void)out_reason;
+    return ASAGIRI_RESULT_OK;
+}
+
+/* The shared header defines a fixed VK_SUCCESS submit mock. Rename it so this test can drive the result. */
+#define vk_submit_external_cbs asagiri_lifecycle_unused_submit
 #include "nvn_asagiri_test_mocks.h"
+#undef vk_submit_external_cbs
+
+static VkPhysicalDeviceMemoryProperties mock_memory_properties;
+static int mock_memory_properties_calls;
+
+void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemoryProperties** out_properties) {
+    (void)allocator;
+    mock_memory_properties_calls++;
+    if (out_properties) *out_properties = &mock_memory_properties;
+}
+
+static VkResult mock_submit_result;
+static int mock_submit_calls;
+static uint32_t mock_submit_count;
+static VkCommandBuffer mock_submit_cb;
+static VkFence mock_submit_fence;
+
+VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence);
+VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
+    mock_submit_calls++;
+    mock_submit_count = count;
+    mock_submit_cb = (cbs && count) ? cbs[0] : VK_NULL_HANDLE;
+    mock_submit_fence = fence;
+    return mock_submit_result;
+}
+
+static int mock_fence_destroy_calls;
+
+static void lifecycle_vk_destroy_fence(VkDevice device, VkFence fence, const VkAllocationCallbacks* alloc) {
+    (void)device;
+    (void)fence;
+    (void)alloc;
+    mock_fence_destroy_calls++;
+}
 
 static void test_note_atomic_store(const void* ptr);
 #define __atomic_store_n(ptr, val, order) \
@@ -83,11 +127,29 @@ static void lifecycle_gate_hook(void) {
     if (__atomic_load_n(&g_asagiri_active_submissions, __ATOMIC_SEQ_CST) != 1) lifecycle_gate_bad = 1;
 }
 
+static void set_host_memory_default(void) {
+    memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
+    mock_memory_properties.memoryTypeCount = 1u;
+    mock_memory_properties.memoryTypes[0].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+}
+
 static void set_vulkan_handles(void) {
     memset(&g_vk, 0, sizeof g_vk);
     memset(&g_vk.dev, 0x5a, sizeof g_vk.dev);
     memset(&g_vk.gfx, 0x5a, sizeof g_vk.gfx);
     g_vk.gfx_family = 7u;
+    set_host_memory_default();
+}
+
+static void setup_start_mocks(void) {
+    g_nvn_asagiri_native = 1;
+    mock_create_calls = 0;
+    mock_destroy_calls = 0;
+    mock_create_result = ASAGIRI_RESULT_OK;
+    mock_created = NULL;
+    mock_destroyed = NULL;
+    memset(&mock_info, 0, sizeof mock_info);
 }
 
 static void test_native_off(void) {
@@ -121,6 +183,9 @@ static void test_create_and_shutdown(void) {
     CHECK(mock_info.device == (asagiri_vulkan_handle)(uintptr_t)g_vk.dev);
     CHECK(mock_info.queue == (asagiri_vulkan_handle)(uintptr_t)g_vk.gfx);
     CHECK(mock_info.queue_family_index == (uint32_t)g_vk.gfx_family);
+    CHECK(mock_info.host_memory_type_index == 0u);
+    CHECK(mock_info.host_memory_coherent == 1u);
+    CHECK(mock_memory_properties_calls >= 1);
     CHECK(mock_info.settings.size == sizeof(asagiri_settings));
     CHECK(mock_info.settings.version == ASAGIRI_INTERFACE_VERSION);
     CHECK(mock_info.settings.flags == 0u);
@@ -134,6 +199,8 @@ static void test_create_and_shutdown(void) {
     CHECK(mock_info.callbacks.effect_point != NULL);
     CHECK(mock_info.callbacks.log != NULL);
     CHECK(mock_info.callbacks.command_buffers_ready != NULL);
+    CHECK(mock_info.callbacks.submit_readback != NULL);
+    CHECK(mock_info.callbacks.range_gpu_written != NULL);
     CHECK(mock_info.user_data == NULL);
     CHECK(mock_info.callbacks.memory_find(NULL, 0x1000u, 0x10u) == NULL);
     CHECK(!mock_info.callbacks.object_find(NULL, 0x1000u, 1u, NULL));
@@ -146,7 +213,15 @@ static void test_create_and_shutdown(void) {
     mock_info.callbacks.log(NULL, ASAGIRI_LOG_WARNING, "warning");
     mock_info.callbacks.log(NULL, ASAGIRI_LOG_ERROR, NULL);
     CHECK(mock_log_calls == log_before + 3);
-    mock_info.callbacks.command_buffers_ready(NULL, 1u, NULL, 0u);
+    AsagiriInFlight* in_flight = calloc(1, sizeof *in_flight);
+    CHECK(in_flight != NULL);
+    if (in_flight) {
+        in_flight->sync_token = 1u;
+        in_flight->fence = (VkFence)(uintptr_t)0x9999;
+        asagiri_in_flight_add(in_flight);
+        mock_info.callbacks.command_buffers_ready(NULL, 1u, NULL, 0u);
+        mock_info.callbacks.submission_done(NULL, 1u);
+    }
     mock_destroy_saw_active_closed = mock_destroy_saw_instance_null = 0;
     mock_destroy_hook = check_destroy_state;
     nvn_asagiri_shutdown();
@@ -197,6 +272,135 @@ static void test_object_event_gate(void) {
     CHECK(nvn_asagiri_active() == 0);
 }
 
+static void test_host_memory_selection(void) {
+    setup_start_mocks();
+    memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
+    mock_memory_properties.memoryTypeCount = 4u;
+    mock_memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    mock_memory_properties.memoryTypes[1].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    mock_memory_properties.memoryTypes[2].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    mock_memory_properties.memoryTypes[3].propertyFlags =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_create_calls == 1);
+    CHECK(mock_info.host_memory_type_index == 2u);
+    CHECK(mock_info.host_memory_coherent == 0u);
+    CHECK(nvn_asagiri_active() == 1);
+    nvn_asagiri_shutdown();
+    CHECK(nvn_asagiri_active() == 0);
+
+    setup_start_mocks();
+    memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
+    mock_memory_properties.memoryTypeCount = 3u;
+    mock_memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    mock_memory_properties.memoryTypes[1].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    mock_memory_properties.memoryTypes[2].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_create_calls == 1);
+    CHECK(mock_info.host_memory_type_index == 1u);
+    CHECK(mock_info.host_memory_coherent == 1u);
+    nvn_asagiri_shutdown();
+
+    setup_start_mocks();
+    memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
+    mock_memory_properties.memoryTypeCount = 2u;
+    mock_memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    mock_memory_properties.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_create_calls == 1);
+    CHECK(mock_info.host_memory_type_index == 1u);
+    CHECK(mock_info.host_memory_coherent == 0u);
+    nvn_asagiri_shutdown();
+
+    setup_start_mocks();
+    memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
+    mock_memory_properties.memoryTypeCount = 1u;
+    mock_memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const int log_before = mock_log_calls;
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_create_calls == 0);
+    CHECK(nvn_asagiri_active() == 0);
+    CHECK(mock_log_calls > log_before);
+    set_host_memory_default();
+}
+
+static void test_submit_readback(void) {
+    set_host_memory_default();
+    setup_start_mocks();
+    vkDestroyFence = lifecycle_vk_destroy_fence;
+    mock_fence_destroy_calls = 0;
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_info.callbacks.submit_readback != NULL);
+    asagiri_submit_readback_fn cb = mock_info.callbacks.submit_readback;
+    if (!cb) {
+        nvn_asagiri_shutdown();
+        return;
+    }
+    const asagiri_vulkan_handle cb_handle = (asagiri_vulkan_handle)(uintptr_t)0x7777;
+    const asagiri_vulkan_handle fence_handle = (asagiri_vulkan_handle)(uintptr_t)0x8888;
+
+    mock_submit_calls = 0;
+    CHECK(cb(NULL, 0u, fence_handle) == ASAGIRI_RESULT_INVALID_ARGUMENT);
+    CHECK(cb(NULL, cb_handle, 0u) == ASAGIRI_RESULT_INVALID_ARGUMENT);
+    CHECK(mock_submit_calls == 0);
+
+    const VkDevice saved_dev = g_vk.dev;
+    const VkQueue saved_gfx = g_vk.gfx;
+    g_vk.dev = VK_NULL_HANDLE;
+    CHECK(cb(NULL, cb_handle, fence_handle) == ASAGIRI_RESULT_UNSUPPORTED);
+    g_vk.dev = saved_dev;
+    g_vk.gfx = VK_NULL_HANDLE;
+    CHECK(cb(NULL, cb_handle, fence_handle) == ASAGIRI_RESULT_UNSUPPORTED);
+    g_vk.gfx = saved_gfx;
+
+    mock_submit_result = VK_SUCCESS;
+    mock_submit_count = 0u;
+    mock_submit_cb = VK_NULL_HANDLE;
+    mock_submit_fence = VK_NULL_HANDLE;
+    CHECK(cb(NULL, cb_handle, fence_handle) == ASAGIRI_RESULT_OK);
+    CHECK(mock_submit_calls == 1);
+    CHECK(mock_submit_count == 1u);
+    CHECK(mock_submit_cb == (VkCommandBuffer)(uintptr_t)cb_handle);
+    CHECK(mock_submit_fence == (VkFence)(uintptr_t)fence_handle);
+    CHECK(mock_fence_destroy_calls == 0);
+
+    mock_submit_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    CHECK(cb(NULL, cb_handle, fence_handle) == ASAGIRI_RESULT_OUT_OF_MEMORY);
+    mock_submit_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    CHECK(cb(NULL, cb_handle, fence_handle) == ASAGIRI_RESULT_OUT_OF_MEMORY);
+    mock_submit_result = VK_ERROR_UNKNOWN;
+    CHECK(cb(NULL, cb_handle, fence_handle) == ASAGIRI_RESULT_UNSUPPORTED);
+    CHECK(mock_fence_destroy_calls == 0);
+    mock_submit_result = VK_SUCCESS;
+    nvn_asagiri_shutdown();
+}
+
+static void test_range_gpu_written(void) {
+    set_host_memory_default();
+    setup_start_mocks();
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_info.callbacks.range_gpu_written != NULL);
+    asagiri_range_gpu_written_fn cb = mock_info.callbacks.range_gpu_written;
+    if (!cb) {
+        nvn_asagiri_shutdown();
+        return;
+    }
+    const int log_before = mock_log_calls;
+    cb(NULL, 0x1000u, 0x100u);
+    CHECK(mock_log_calls == log_before + 1);
+    cb(NULL, 0u, 0x100u);
+    CHECK(mock_log_calls == log_before + 2);
+    cb(NULL, 0x1000u, 0u);
+    CHECK(mock_log_calls == log_before + 3);
+    cb(NULL, 0u, 0u);
+    CHECK(mock_log_calls == log_before + 4);
+    nvn_asagiri_shutdown();
+}
+
 static void test_shutdown_timeout(void) {
     g_nvn_asagiri_native = 1;
     mock_create_calls = 0;
@@ -229,6 +433,9 @@ int main(void) {
     test_create_and_shutdown();
     test_create_failure();
     test_object_event_gate();
+    test_host_memory_selection();
+    test_submit_readback();
+    test_range_gpu_written();
     test_shutdown_timeout();
     if (failures) {
         printf("%d failures\n", failures);

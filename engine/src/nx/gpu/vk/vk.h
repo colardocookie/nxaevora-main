@@ -145,6 +145,10 @@ int vk_trylock(void); /* vk_lock unless another thread holds it: 1 when taken */
 u32 vk_lock_owner(void); /* the thread (plat_tid) holding vk_lock, 0 when none */
 int vk_lock_waiters(void); /* threads inside vk_lock's contended path now */
 void vk_lock_handoff(void); /* give vk_lock to a waiter, then take it again (depth 1 only) */
+/* Leaf lock around the queue calls on g_vk.gfx only, under vk_lock where both are held (vk_lock -> g_vk_queue_lock).
+   Take no other lock and wait for nothing while it is held. */
+void vk_queue_lock(void);
+void vk_queue_unlock(void);
 
 /* memory.c. vk_mem_init once the device exists, before the allocator (VMA's blocks are kept within the cap):
    sparse_queue is whether the graphics queue's family can bind sparse memory */
@@ -195,8 +199,9 @@ u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem);
    Either semaphore may be VK_NULL_HANDLE */
 void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore signal);
 void vk_submit_for_readback(void);
-/* Submits count command buffers to the graphics queue with fence, under vk_lock and ordered after the recorder. Any
-   thread. Returns vkQueueSubmit2's result. */
+/* Submits count command buffers to the graphics queue with fence, under only g_vk_queue_lock: the caller runs
+   vk_rec_sync() before submitting so the submit is ordered after the recorder. Any thread. Returns vkQueueSubmit2's
+   result. */
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence);
 /* the next submission waits for a timeline semaphore of someone else's (FFmpeg's picture's) at one value and signals
    it at another: whichever submit comes next takes them, so commands recorded from now on never run before the wait */
