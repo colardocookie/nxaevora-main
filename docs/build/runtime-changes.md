@@ -9,6 +9,9 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| win-cpu-small | Optional SNX_ARCEUS_PERF_SMALL (default 0) limits redundant release wakes (1), skips clearing overwritten result bytes (2), batches release write notices outside detailed timing and order diagnostics (4), and indexes solitary held captures by address (8). |
+| win-cpu-replay | `SNX_ARCEUS_PERF_REPLAY_FAST` defaults to 0. Combine 1 for frame-local list lookup and redundant method filtering, 2 for Vulkan lock spans and 4 for merging repeated macro instances. `SNX_ARCEUS_PERF_MACRO_INSTANCES_CHECK=1` runs all instances and reports state differences. |
+| win-cpu-overlap | Opt in with `SNX_ARCEUS_PERF_OVERLAP=1` to let native NVN CPU waits on present fences settle at the same queue’s previous present. This can expose unfinished work to the guest. Other fences and window acquisition still wait in full. The default is 0. |
 | buf-fast | SNX_ARCEUS_PERF_BUF_FAST defaults to 0. Combine 1 for a single lookup of exact vertex streams, 2 for range-checked index and release reuse, and 4 to rehash only dirty pages of unchanged private buffers with write tracking. |
 | stage-memo | SNX_ARCEUS_PERF_STAGE_MEMO=1 reuses unchanged Vulkan graphics descriptor sets within a submission. Mode 2 also refreshes dynamic uniform offsets and checks disjoint pending ranges. Mode 3 keeps 16 sets per stage and allows frame-safe bindings across submissions. SNX_ARCEUS_PERF_TEX_MEMO_FAST=1 enables two-way texture lookup and rechecks watched headers across epochs. Both switches default to 0. |
 | capture-batch | SNX_ARCEUS_PERF_CAPTURE_BATCH=1 or 2 keeps disjoint native transform feedback draws in one Vulkan pass. Resumes, overlapping outputs and counter reuse are ordered. Both modes default off and leave vertex shader stores under XS_BATCH control. |

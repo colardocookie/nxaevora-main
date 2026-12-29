@@ -15,6 +15,7 @@
    could make the stream wait (0x6C3) or rewrite the macros (0x45-0x48) in the middle of the macro.
    Eden's names are given where its table has the hash. Its implementations call its rasterizer directly; these send
    methods, so the 3D engine (maxwell3d_method) does what it does for the interpreted macro */
+#include "nx/gpu/maxwell/macro_instances.h"
 #include "nx/gpu/maxwell/engines_int.h"
 
 static u32 arg(const u32* p, u32 np, u32 i) { return i < np ? p[i] : 0; }
@@ -23,12 +24,23 @@ static u32 arg(const u32* p, u32 np, u32 i) { return i < np ? p[i] : 0; }
    on, BEGIN's instance bits (26-27) say "next instance" (1) */
 static void draw_instances(GpuChannel* ch, MmeRec* rec, u32 begin, u32 count_method, u32 count, u32 n) {
     u32 i;
+    const int mi = rec || n < 3 ? 0 : g_macro_instances; /* SPEC MI: not while mme_verify records the turns */
+    if (mi) g_mi.n[MI_DRAWS]++;
     for (i = 0; i < n; i++) {
+        if (i == 2 && mi == 1) { /* the third turn on, at once when the held draw allows it, else as today */
+            if (r3d_instances_more(ch, n - 2)) {
+                g_mi.n[MI_DONE]++, g_mi.n[MI_SKIPPED] += n - 2;
+                return;
+            }
+            g_mi.n[MI_REFUSED]++;
+        }
+        if (i == 2 && mi == 2) r3d_mi_check_begin(ch);
         mme_out(ch, rec, 0x586, begin);
         mme_out(ch, rec, count_method, count);
         mme_out(ch, rec, 0x585, 0);
         begin = (begin & ~(3u << 26)) | (1u << 26);
     }
+    if (mi == 2) r3d_mi_check_end(ch, n - 2);
 }
 
 /* Indexed instanced draw (Eden: HLE_DrawIndexedIndirect, false; one game's busiest macro). Parameters: topology, index

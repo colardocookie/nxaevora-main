@@ -6,6 +6,8 @@
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #endif
+#include "nx/gpu/maxwell/macro_instances.h"
+#include "nx/gpu/vk/perf_small.h"
 #include "nx/runtime/main.h"
 #include "nx/runtime/arceus_clock.h"
 #include "common/cpu/recompiler/llvm/gdb_jit.h"
@@ -63,6 +65,8 @@
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/landing.h"
 #include "nx/gpu/vk/readwatch.h"
+#include "nx/gpu/nvn/nvn_replay_fast.h"
+#include "nx/gpu/nvn/nvn_params.h"
 #include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/nvn/diag/nvn_trace.h"
 #include "nx/gpu/renderer.h"
@@ -991,6 +995,17 @@ int snx_main(int argc, char** argv) {
             LOG("perf-probes: on, a perf-p29 line with the hash callers, the replay's draws, the releases by kind and "
                 "the page index's lookups, a perf-mem line, a perf-waits line and a perf-vklock line\n");
         }
+        int fence_bad;
+        g_perf_overlap = nvn_perf_overlap_parse(getenv("SNX_ARCEUS_PERF_OVERLAP"), &fence_bad);
+        if (fence_bad) WARN("SNX_ARCEUS_PERF_OVERLAP expects 0 or 1, keeping off\n");
+        int replay_bad;
+        g_perf_replay_fast = nvn_replay_fast_parse(getenv("SNX_ARCEUS_PERF_REPLAY_FAST"), &replay_bad);
+        if (replay_bad) WARN("SNX_ARCEUS_PERF_REPLAY_FAST expects 0 through 7, keeping off\n");
+        const char* mi_check = getenv("SNX_ARCEUS_PERF_MACRO_INSTANCES_CHECK");
+        g_macro_instances = mi_check && !strcmp(mi_check, "1") ? 2 : !!(g_perf_replay_fast & NVN_REPLAY_FAST_MACRO_INST);
+        int small_bad;
+        g_perf_small = vk_perf_small_mode(vk_perf_small_parse(getenv("SNX_ARCEUS_PERF_SMALL"), &small_bad), g_perf_times);
+        if (small_bad) WARN("SNX_ARCEUS_PERF_SMALL expects 0 through 15, keeping off\n");
         int tex_memo_bad;
         g_perf_tex_memo_fast = vk_tex_memo_fast_parse(getenv("SNX_ARCEUS_PERF_TEX_MEMO_FAST"), &tex_memo_bad);
         if (tex_memo_bad) WARN("SNX_ARCEUS_PERF_TEX_MEMO_FAST expects 0 or 1, keeping off\n");

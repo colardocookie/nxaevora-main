@@ -40,6 +40,8 @@ typedef struct Renderer {
        before the submissions and wait ends so far (mem_may_have_changed), and from before those its own waits end,
        but not those a later submission makes meanwhile */
     void (*stream_run)(int on);
+    void (*replay_lock)(int hold); /* GPU thread only, outside object and list locks */
+    void (*replay_yield)(void);
     /* the 3D engine (maxwell3d.c) */
     void (*clear)(GpuChannel* ch, u32 v);
     void (*draw)(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex, u32 base_instance,

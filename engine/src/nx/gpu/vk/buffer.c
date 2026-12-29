@@ -6,6 +6,7 @@
    change replaces, so nothing waits for the GPU. A big range's own buffer instead takes the pages written since it
    last matched memory, copied on the GPU in order with the draws (patch_own). Big ranges that have been stable for
    long are checked less often. */
+#include "nx/gpu/vk/perf_small.h"
 #include <stdlib.h>
 #include <string.h>
 #include "nx/gpu/gpu.h"
@@ -296,6 +297,7 @@ typedef struct GfxOut {
     u32 map_gen, copyable_present, copyable_epoch, copyable_wseen;
     u64 copyable_gw;
     u8 dup_pages, copyable_valid;
+    u8 exact_solo; /* no other held result shares any of these physical pages */
     u32 wseen; /* the write tracking clock before org was read (vk_ww_now): copyable_span skips comparing pages since */
     /* SNX_ARCEUS_PERF_COMPARE=2 (PERF-28 3): a composed result's places in the walk's index (walk_add), its order
        among the results and the stamp of the last landing that found it there */
@@ -455,6 +457,11 @@ static GfxOut* gfx_out_new(u32 npages, u32 len) {
         o = out_pool_alloc(&g_out_pool, (size_t)need, sizeof *o, &cap);
         if (!o) return NULL;
         o->pool_cap = cap;
+    } else if (g_perf_small & PSM_NOZERO) {
+        /* Both callers fill pages, vmap and the original bytes, as on a pool hit. */
+        o = malloc((size_t)need);
+        if (!o) return NULL;
+        memset(o, 0, sizeof *o);
     } else {
         o = calloc(1, (size_t)need);
         if (!o) return NULL;
@@ -822,9 +829,14 @@ static void held_walk_lost(void) {
     LOG_LIMIT(1, "xfb-hold: no memory for the held page index, held lookups walk g_held from now on\n");
 }
 /* o under page in the held index, one entry more in its own chain: 0 without memory */
+static GfxOut* g_held_exact[2048];
 static int held_ref(GfxOut* o, u64 page) {
     WalkRef *r = walk_node(), **b = held_bucket(page);
     if (!r) return 0;
+    if (g_perf_small & PSM_HELD_EXACT) {
+        for (WalkRef* prev = *b; prev; prev = prev->next)
+            if (prev->page == page) prev->o->exact_solo = o->exact_solo = 0;
+    }
     r->o = o, r->page = page, r->next = *b, r->pprev = b, r->own = o->hrefs;
     if (*b) (*b)->pprev = &r->next;
     *b = r;
@@ -834,6 +846,10 @@ static int held_ref(GfxOut* o, u64 page) {
 /* at the commit of a held result, when its pages are final (sorted, unmapped ones last): into the held index */
 static void held_index_add(GfxOut* o) {
     if (g_held_walk_lost) return;
+    if (g_perf_small & PSM_HELD_EXACT) {
+        o->exact_solo = o->npages && o->pages[o->npages - 1] != ~0ull;
+        g_held_exact[held_exact_slot(o->addr)] = o;
+    }
     u32 i = 0;
     for (; i < o->npages && o->pages[i] != ~0ull; i++)
         if ((!i || o->pages[i] != o->pages[i - 1]) && !held_ref(o, o->pages[i])) {
@@ -842,7 +858,13 @@ static void held_index_add(GfxOut* o) {
         }
     if (i < o->npages && !held_ref(o, ~0ull)) held_walk_lost();
 }
-static void held_index_remove(GfxOut* o) { walk_unref(o, &o->hrefs); }
+static void held_index_remove(GfxOut* o) {
+    if (g_perf_small & PSM_HELD_EXACT) {
+        GfxOut** slot = &g_held_exact[held_exact_slot(o->addr)];
+        if (*slot == o) *slot = NULL;
+    }
+    walk_unref(o, &o->hrefs);
+}
 /* e has landed: a later composed result o read e's result where they share guest memory, not the bytes org holds
    there, so the bytes e changed become o's original bytes. Then o lands only what its own draw changed, and doesn't
    take e's landing for a guest write and drop its own writes over it (vk_write_changed). Either GPU range may map
@@ -2734,6 +2756,22 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
     u64 local[16], *rmap = NULL;
     if ((!g_gfx_any && !g_held_count) || g_out_landing || !gva || !len) return 0;
     if (g_cs_any) vk_compute_mem_need(gva, len);
+    /* The GMMU cannot change under a held result. Only bypass candidate discovery, and only when
+       no ordinary result or unmapped held page could hide a newer write. */
+    if ((g_perf_small & PSM_HELD_EXACT) && !g_gfx_any && g_held_count && !held_has_unmapped()) {
+        GfxOut* h = g_held_exact[held_exact_slot(gva)];
+        if (h && h->addr == gva && h->size == len && h->exact_solo && !out_passed_over(h)) {
+            const int ok = out_still_copyable(h, gva, len, &rmap, local);
+            if (rmap && rmap != local) free(rmap);
+            if (ok) {
+                match = h;
+                count = 1;
+                before = h->frame_id != vk_frame_id();
+                goto reuse;
+            }
+            rmap = NULL;
+        }
+    }
     const int out_hit = pend_hit(&g_out_pages, gva, len);
     const int held_hit = pend_hit(&g_held_pages, gva, len);
     if (!out_hit && !held_hit) return 0;
@@ -2891,6 +2929,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
         held_set_free(&hs);
         src_walked(&walk_t0, walked);
     }
+reuse:
     if (!count) return 0;
     if (before) vk_frame_hold(vk_frame_id() - 1);
     if (count == 1 && gva >= match->addr && gva + len <= match->addr + match->size &&
@@ -5180,6 +5219,7 @@ void vk_buf_frame(void) {
 
 /* a save state's load: every buffer kept of guest memory goes, and their host addresses with it */
 void vk_buf_forget_all(void) {
+    if (g_perf_small & PSM_HELD_EXACT) memset(g_held_exact, 0, sizeof g_held_exact);
     vk_buf_writable_abort();
     u32 i;
     for (i = 0; i < g_nvb; i++)

@@ -201,6 +201,16 @@ void gpu_mem_written(u64 address, u64 size) {
     if (g_rperforming) assert(__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE));
     written_calls++;
 }
+int g_xfb_order_on;
+static unsigned batches, batched, open_batch;
+void gpu_mem_notice_begin(void) { assert(!open_batch); open_batch = 1; }
+void gpu_mem_written_many(const u64* addresses, const u64* sizes, u32 n) {
+    assert(open_batch && g_rperforming && g_gpu_releases);
+    batches++;
+    batched += n;
+    for (u32 i = 0; i < n; i++) gpu_mem_written(addresses[i], sizes[i]);
+}
+void gpu_mem_notice_end(void) { assert(open_batch); open_batch = 0; }
 void gpu_mem_written_by(u64 address, u64 size, GpuWriter who) {
     (void)who;
     gpu_mem_written(address, size);
@@ -1199,6 +1209,29 @@ int main(int argc, char** argv) {
     check_release_mask();
     check_release_cache();
     assert(!g_ractive_payloads);
+    g_perf_small = PSM_NOTICE | PSM_WAKE;
+    for (int i = 0; i < 3; i++) {
+        const u32 value = 37;
+        g_perf_times = i;
+        vk_release_write(0x10100, &value, 4);
+        vk_release_write(0x10104, &value, 4);
+        vk_release_drain();
+        assert(!open_batch && !g_rperforming && !g_gpu_releases);
+        assert(batches == (i ? 2 : 1) && batched == 2 * batches);
+    }
+    /* A full but already unheld queue has had its wake, even if the oldest gate leaves a suffix. */
+    pending = unsubmitted = 1;
+    vk_release_incr(7);
+    vk_submit(0, 0, 0);
+    for (unsigned i = 1; i < RQ_N; i++) vk_release_incr(7);
+    vk_release_submit();
+    wakes = broadcasts;
+    assert(g_rheld == g_rhead && g_rhead - g_rtail == RQ_N);
+    vk_release_incr(7);
+    assert(g_rtail < g_rheld && broadcasts == wakes);
+    vk_release_drain();
+    pending = unsubmitted = 0;
+    g_perf_times = g_perf_small = 0;
     check_unhold_submitted();
     g_perf_release_mask = 1;
     check_unhold_submitted(); /* exercise real full-queue slot reuse with the index live */
