@@ -195,9 +195,12 @@ static void own_land(const OwnRange* r, u8* const* dst, u32 n) {
         VkCommandBufferSubmitInfo ci = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
         VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
                             .commandBufferInfoCount = 1, .pCommandBufferInfos = &ci};
-        if (!VK_OK(vkEndCommandBuffer(cb)) || !VK_OK(vkResetFences(g_vk.dev, 1, &g_owned.fence)) ||
-            !VK_OK(vkQueueSubmit2(g_vk.gfx, 1, &si, g_owned.fence)))
+        if (!VK_OK(vkEndCommandBuffer(cb)) || !VK_OK(vkResetFences(g_vk.dev, 1, &g_owned.fence)))
             fatal("vulkan: could not submit ownership readback");
+        vk_queue_lock();
+        const int submitted = VK_OK(vkQueueSubmit2(g_vk.gfx, 1, &si, g_owned.fence));
+        vk_queue_unlock();
+        if (!submitted) fatal("vulkan: could not submit ownership readback");
         gpu_wait_note("GPU-owned memory readback", 0);
         int ok = VK_OK(vkWaitForFences(g_vk.dev, 1, &g_owned.fence, VK_TRUE, UINT64_MAX));
         gpu_wait_note(NULL, 0);

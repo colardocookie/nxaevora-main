@@ -135,7 +135,11 @@ int vk_ftz_native(void) {
     VkCommandBufferSubmitInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi};
     /* at the renderer's start, before any other submission: nothing else uses the compute queue yet */
-    if (!VK_OK(vkQueueSubmit2(g_vk.compute, 1, &si, fence))) goto out;
+    const int shared_queue = g_vk.compute == g_vk.gfx;
+    if (shared_queue) vk_queue_lock();
+    const VkResult submit_result = vkQueueSubmit2(g_vk.compute, 1, &si, fence);
+    if (shared_queue) vk_queue_unlock();
+    if (!VK_OK(submit_result)) goto out;
     submitted = 1;
     done = VK_OK(vkWaitForFences(g_vk.dev, 1, &fence, VK_TRUE, 5000000000ull));
     if (!done || !VK_OK(vmaInvalidateAllocation(g_vk.vma, memory, 0, VK_WHOLE_SIZE))) goto out;

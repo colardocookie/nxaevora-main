@@ -643,10 +643,9 @@ VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence f
     const VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
                               .commandBufferInfoCount = count,
                               .pCommandBufferInfos = infos};
-    vk_lock();
-    vk_rec_queue(g_vk.gfx);
+    vk_queue_lock();
     const VkResult result = vkQueueSubmit2(g_vk.gfx, 1, &si, fence);
-    vk_unlock();
+    vk_queue_unlock();
     if (infos != stack_infos) free(infos);
     return result;
 }

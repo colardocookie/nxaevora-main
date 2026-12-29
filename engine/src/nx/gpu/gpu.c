@@ -114,11 +114,6 @@ void gmem_write_raw(u64 gva, const void* src, u64 size) { copy_runs(gva, NULL, (
 static int mem_pending(u64 gva, u64 size) { return !g_renderer->mem_pending || g_renderer->mem_pending(gva, size); }
 static void gmem_asagiri_read(u64 gva, u64 size) {
     if (!size || !nvn_asagiri_active()) return;
-    if (gpu_lock_mine && gpu_lock_mine()) {
-        LOG_LIMIT(1, "asagiri: range read is deferred under vk_lock\n");
-        nvn_asagiri_range_defer_read(gva, size);
-        return;
-    }
     nvn_asagiri_range_need_read(gva, size);
 }
 static void gmem_need_legacy(u64 gva, u64 size) {
