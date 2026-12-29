@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
-/* Shared infrastructure mocks for the Asagiri host tests that include nvn_asagiri.c directly. Include this header
-   before #include "nx/gpu/nvn/nvn_asagiri.c". Each test defines its own asagiri_create/asagiri_destroy/
-   asagiri_submission_submit mocks above this include. Each test executable gets its own copy of the static state. */
+/* Shared infrastructure mocks for the Asagiri host tests that include nvn_asagiri.c directly.
+   The submission test provides its own list, logging and Vulkan mocks. */
 #ifndef SNX_NVN_ASAGIRI_TEST_MOCKS_H
 #define SNX_NVN_ASAGIRI_TEST_MOCKS_H
 
@@ -16,6 +15,8 @@
 #include <string.h>
 
 /* ------------------------------------------------------------ Asagiri event mocks (called from nvn_asagiri.c) */
+/* The memory tests use the original name for the shared shutdown counter. */
+#define g_asagiri_active_submissions g_asagiri_active_calls
 static int mock_object_changed_calls, mock_object_removed_calls;
 static void (*mock_object_event_hook)(void);
 
@@ -38,11 +39,14 @@ asagiri_result asagiri_object_removed(asagiri* instance, const asagiri_object_ev
 /* ------------------------------------------------------------ Object table mocks */
 static NvnObjTab g_objtab;
 static PMutex g_objs_lock = PMUTEX_INIT;
-static PMutex mock_lists_lock = PMUTEX_INIT;
 
 NvnObjTab* nvn_asagiri_objtab(void) { return &g_objtab; }
 PMutex* nvn_asagiri_objs_lock(void) { return &g_objs_lock; }
 
+#ifndef ASAGIRI_SUBMIT_TEST
+static PMutex mock_lists_lock = PMUTEX_INIT;
+void pm_lock_shared(PMutex* m) { (void)m; }
+void pm_unlock_shared(PMutex* m) { (void)m; }
 void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }
 
@@ -83,10 +87,12 @@ void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
 /* ------------------------------------------------------------ Global state */
 VkState g_vk;
 int g_nvn_asagiri_native;
+#endif
 int g_perf_dyn_ubo;
 int g_perf_own_arena;
 
 /* ------------------------------------------------------------ Memory and shader mocks */
+#ifndef ASAGIRI_SUBMIT_TEST
 void gmem_read_code_raw(u64 gva, void* dst, u64 size) {
     (void)gva;
     if (dst && size) memset(dst, 0, (size_t)size);
@@ -100,6 +106,7 @@ u64 nvn_memory_pool_map(u32 flags, u64 cpu_va) {
     (void)flags;
     return cpu_va;
 }
+#endif
 
 int shader_vk_set(int stage) {
     switch (stage) {
@@ -125,6 +132,7 @@ u32* vk_translate_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si
 
 /* vk_dyn_ubo_index_stage is a static inline in dyn_ubo.h (via vk.h); no mock needed. */
 
+#ifndef ASAGIRI_SUBMIT_TEST
 /* ------------------------------------------------------------ Logging */
 static int mock_log_calls;
 
@@ -149,13 +157,16 @@ static VkResult mock_vkCreateFence(VkDevice device, const VkFenceCreateInfo* inf
     return VK_SUCCESS;
 }
 
+static int mock_fences_destroyed;
 static void mock_vkDestroyFence(VkDevice device, VkFence fence, const VkAllocationCallbacks* alloc) {
     (void)device;
     (void)fence;
+    mock_fences_destroyed++;
     (void)alloc;
 }
 
 PFN_vkCreateFence vkCreateFence = mock_vkCreateFence;
+#include "nvn_asagiri_fence_mocks.h"
 PFN_vkDestroyFence vkDestroyFence = mock_vkDestroyFence;
 
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
@@ -212,4 +223,5 @@ asagiri_result asagiri_range_need_write(asagiri* instance, const asagiri_range* 
 }
 #endif /* SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM */
 
+#endif
 #endif /* SNX_NVN_ASAGIRI_TEST_MOCKS_H */

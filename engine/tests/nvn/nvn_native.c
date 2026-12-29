@@ -60,6 +60,25 @@ static void* index_calloc(size_t count, size_t size) {
 #include "nx/gpu/nvn/nvn_resolve.c"
 #undef calloc
 
+#include "nx/gpu/nvn/nvn_asagiri.h"
+
+enum { WATCH = 0x900, BUILDER = 0xa00, DEVICE = 0xb00 };
+static struct {
+    NvnObjKind kind;
+    u32 generation;
+    int removed;
+} events[4];
+static unsigned event_count;
+static void note_event(NvnObjKind kind, u64 addr, u32 generation, int removed) {
+    if (addr != WATCH) return;
+    assert(event_count < 4 && generation);
+    events[event_count].kind = kind;
+    events[event_count].generation = generation;
+    events[event_count++].removed = removed;
+}
+
+#define nvn_asagiri_object_changed(k, a, g) note_event(k, a, g, 0)
+#define nvn_asagiri_object_removed(k, a, g) note_event(k, a, g, 1)
 /* Redirect the fixed high address of the format table pointer into the small guest fixture. */
 #define gr64 guest_read64
 #define mem_query query_guest
@@ -74,6 +93,8 @@ static void* index_calloc(size_t count, size_t size) {
 #undef maxwell3d_method
 #undef mem_query
 #undef gr64
+#undef nvn_asagiri_object_changed
+#undef nvn_asagiri_object_removed
 
 static NvnNativeReplayHost host;
 
@@ -266,6 +287,58 @@ static void replay(const NvnOpList* list, u32 used, u32 fallback) {
     assert(env.read_register(env.ctx, NVN_RASTER_METHOD_DISCARD) == 0);
 }
 
+static void lifecycle(void) {
+    rec_get(DEVICE, NVN_OBJ_DEVICE, sizeof(DeviceRec));
+    EventBuilderRec* event = rec_get(BUILDER, NVN_OBJ_EVENT_BUILDER, sizeof *event);
+    event->pool = MEMORY;
+    const struct {
+        const char* init;
+        const char* finalize;
+        NvnObjKind kind;
+        u64 arg;
+    } cases[] = {
+        {"nvnSyncInitialize", NULL, NVN_OBJ_SYNC, DEVICE},
+        {"nvnEventInitialize", NULL, NVN_OBJ_EVENT, BUILDER},
+        {"nvnProgramInitialize", NULL, NVN_OBJ_PROGRAM, DEVICE},
+        {"nvnTexturePoolInitialize", "nvnTexturePoolFinalize", NVN_OBJ_TEXTURE_POOL, MEMORY},
+        {"nvnSamplerPoolInitialize", "nvnSamplerPoolFinalize", NVN_OBJ_SAMPLER_POOL, MEMORY},
+        {"nvnTextureInitialize", "nvnTextureFinalize", NVN_OBJ_TEXTURE, BUILDER},
+    };
+    u32 previous = 0;
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+        const NvnObjKind kind = cases[i].kind;
+        if (kind == NVN_OBJ_TEXTURE) {
+            NvnTextureBuilder* b = texture_builder(BUILDER);
+            nvn_texture_builder_defaults(b);
+            b->pool = MEMORY;
+            b->format = 0x25;
+            b->width = b->height = b->depth = 1;
+        }
+        event_count = 0;
+        for (int j = 0; j < 2; j++) assert(invoke(cases[i].init, WATCH, cases[i].arg, 0, 1, 0));
+        assert(event_count == (i ? 3u : 2u));
+        if (i) assert(events[0].removed && events[0].kind == cases[i - 1].kind && events[0].generation == previous);
+        previous = nvn_objtab_find(&objs, WATCH)->generation;
+        for (unsigned j = !!i; j < event_count; j++)
+            assert(!events[j].removed && events[j].kind == kind && events[j].generation == previous);
+        event_count = 0;
+        if (kind == NVN_OBJ_EVENT) {
+            const EventRec* e = known_record(WATCH, kind);
+            assert(e->pool_generation == nvn_objtab_find(&objs, MEMORY)->generation);
+        }
+        if (kind == NVN_OBJ_PROGRAM) {
+            assert(invoke("nvnProgramSetShaders", WATCH, 0, 0, 0, 0));
+            assert(invoke("nvnProgramSetShadersExt", WATCH, 0, 0, 0, 0));
+            assert(event_count == 2 && !events[0].removed && !events[1].removed);
+            assert(events[0].generation == previous && events[1].generation == previous);
+        }
+        if (cases[i].finalize) {
+            for (int j = 0; j < 2; j++) invoke(cases[i].finalize, WATCH, 0, 0, 0, 0);
+            assert(event_count == 1 && events[0].removed && events[0].kind == kind && events[0].generation == previous);
+        }
+    }
+}
+
 static void present_wait(void) {
     const u64 addr = 0x900;
     g_perf_overlap = 1;
@@ -292,6 +365,7 @@ int main(void) {
     present_wait();
     builders();
     resources();
+    lifecycle();
     assert(invoke("nvnCommandBufferInitialize", CB, 0, 0, 0, 0));
     CommandBufferRec* cb = known_record(CB, NVN_OBJ_COMMAND_BUFFER);
     empty_list(cb);
