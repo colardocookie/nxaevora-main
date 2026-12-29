@@ -6,6 +6,8 @@
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #endif
+#include "nx/gpu/maxwell/macro_instances.h"
+#include "nx/gpu/vk/perf_small.h"
 #include "nx/runtime/main.h"
 #include "nx/runtime/arceus_clock.h"
 #include "common/cpu/recompiler/llvm/gdb_jit.h"
@@ -29,6 +31,10 @@
 #include "nx/gpu/vk/blit_async.h"
 #include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/vk/slice_begin.h"
+#include "nx/gpu/vk/tex_memo_fast.h"
+#include "nx/gpu/vk/buf_fast.h"
+#include "nx/gpu/vk/stage_memo.h"
+#include "nx/gpu/vk/capture_batch.h"
 #include "nx/gpu/vk/xs_batch.h"
 #include "nx/gpu/vk/atlas_fresh.h"
 #include "nx/gpu/vk/submit_us.h"
@@ -59,6 +65,8 @@
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/landing.h"
 #include "nx/gpu/vk/readwatch.h"
+#include "nx/gpu/nvn/nvn_replay_fast.h"
+#include "nx/gpu/nvn/nvn_params.h"
 #include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/nvn/diag/nvn_trace.h"
 #include "nx/gpu/renderer.h"
@@ -659,6 +667,7 @@ static void frontend_loop(void) {
     snx_tracy_shutdown();
     if (g_renderer && g_renderer->shutdown) g_renderer->shutdown();
     snx_progress_done(SNX_PROGRESS_STAGE_RUN);
+    plat_affinity_shutdown();
     plat_exit_now(SNX_EXIT_OK);
 }
 
@@ -987,6 +996,26 @@ int snx_main(int argc, char** argv) {
             LOG("perf-probes: on, a perf-p29 line with the hash callers, the replay's draws, the releases by kind and "
                 "the page index's lookups, a perf-mem line, a perf-waits line and a perf-vklock line\n");
         }
+        int fence_bad;
+        g_perf_overlap = nvn_perf_overlap_parse(getenv("SNX_ARCEUS_PERF_OVERLAP"), &fence_bad);
+        if (fence_bad) WARN("SNX_ARCEUS_PERF_OVERLAP expects 0 or 1, keeping off\n");
+        int replay_bad;
+        g_perf_replay_fast = nvn_replay_fast_parse(getenv("SNX_ARCEUS_PERF_REPLAY_FAST"), &replay_bad);
+        if (replay_bad) WARN("SNX_ARCEUS_PERF_REPLAY_FAST expects 0 through 7, keeping off\n");
+        const char* mi_check = getenv("SNX_ARCEUS_PERF_MACRO_INSTANCES_CHECK");
+        g_macro_instances = mi_check && !strcmp(mi_check, "1") ? 2 : !!(g_perf_replay_fast & NVN_REPLAY_FAST_MACRO_INST);
+        int small_bad;
+        g_perf_small = vk_perf_small_mode(vk_perf_small_parse(getenv("SNX_ARCEUS_PERF_SMALL"), &small_bad), g_perf_times);
+        if (small_bad) WARN("SNX_ARCEUS_PERF_SMALL expects 0 through 15, keeping off\n");
+        int tex_memo_bad;
+        g_perf_tex_memo_fast = vk_tex_memo_fast_parse(getenv("SNX_ARCEUS_PERF_TEX_MEMO_FAST"), &tex_memo_bad);
+        if (tex_memo_bad) WARN("SNX_ARCEUS_PERF_TEX_MEMO_FAST expects 0 or 1, keeping off\n");
+        int memo_bad;
+        g_perf_stage_memo = vk_stage_memo_parse(getenv("SNX_ARCEUS_PERF_STAGE_MEMO"), &memo_bad);
+        if (memo_bad) WARN("SNX_ARCEUS_PERF_STAGE_MEMO expects 0 through 3, keeping off\n");
+        int batch_bad;
+        g_perf_capture_batch = vk_xfb_batch_parse(getenv("SNX_ARCEUS_PERF_CAPTURE_BATCH"), &batch_bad);
+        if (batch_bad) WARN("SNX_ARCEUS_PERF_CAPTURE_BATCH expects 0, 1 or 2, keeping off\n");
         int ftz_unfused_bad;
         g_perf_ftz_unfused_fma =
             vk_ftz_unfused_fma_parse(apple_perf_env("SNX_ARCEUS_PERF_FTZ_UNFUSED_FMA", "1"), &ftz_unfused_bad);
@@ -1013,6 +1042,9 @@ int snx_main(int argc, char** argv) {
         g_perf_stage_hash_skip =
             vk_stage_hash_skip_parse(apple_perf_env("SNX_ARCEUS_PERF_STAGE_HASH_SKIP", "1"), &hash_skip_bad);
         if (hash_skip_bad) WARN("SNX_ARCEUS_PERF_STAGE_HASH_SKIP expects 0 or 1, keeping off\n");
+        int buf_fast_bad;
+        g_perf_buf_fast = vk_buf_fast_parse(getenv("SNX_ARCEUS_PERF_BUF_FAST"), &buf_fast_bad);
+        if (buf_fast_bad) WARN("SNX_ARCEUS_PERF_BUF_FAST expects 0 through 7, keeping off\n");
         int defer_clear_bad;
         g_perf_defer_clear = vk_defer_clear_parse(apple_perf_env("SNX_ARCEUS_PERF_DEFER_CLEAR", "3"), &defer_clear_bad);
         if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1, 2 or 3, keeping off\n");
@@ -1254,6 +1286,10 @@ int snx_main(int argc, char** argv) {
         SnxU64 available = 0, footprint = snx_footprint();
         mem_fit(snx_memory_available(&available) && footprint, available, footprint);
     }
+    int aff_bad;
+    int win_aff = win_affinity_parse(getenv("SNX_ARCEUS_WIN_AFFINITY"), &aff_bad);
+    if (aff_bad) WARN("SNX_ARCEUS_WIN_AFFINITY expects 0, 1 or 2, keeping off\n");
+    plat_affinity_init(win_aff);
     kernel_init();
     dispatch_init();
     if (g_arm_mod) arm_dispatch_init();
@@ -1311,5 +1347,6 @@ int snx_main(int argc, char** argv) {
     frontend_loop();
     status = SNX_EXIT_OK;
 done:
+    plat_affinity_shutdown();
     return status;
 }

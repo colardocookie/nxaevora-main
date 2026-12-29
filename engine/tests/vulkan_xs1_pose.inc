@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/capture_batch.h"
+#include "nx/gpu/vk/tex_memo_fast.h"
+#include "nx/gpu/vk/buf_fast.h"
+#include "nx/gpu/vk/stage_memo.h"
 #include "nx/gpu/vk/xs_batch.h"
 enum { POSE_SIDE = 16, POSE_RGBA = POSE_SIDE * POSE_SIDE * 4 };
 
@@ -44,9 +48,19 @@ static int check_xs1_pose(void) {
     const u64 green[] = {invalidate_mov(0, 0), invalidate_mov(1, 0x3f800000), invalidate_mov(2, 0),
                          invalidate_mov(3, 0x3f800000), 0xe30000000007000full};
     const float viewport[] = {8, 8, 0.5f, 8, 8, 0.5f};
-    if (!g_vk.feat.vertexPipelineStoresAndAtomics) return 77;
+    int bad;
+    const int slices = getenv("SNX_TEST_STAGE_SLICES") != NULL;
+    g_perf_tex_memo_fast = vk_tex_memo_fast_parse(getenv("SNX_ARCEUS_PERF_TEX_MEMO_FAST"), &bad);
+    CHECK(!bad);
+    g_perf_buf_fast = vk_buf_fast_parse(getenv("SNX_ARCEUS_PERF_BUF_FAST"), &bad);
+    CHECK(!bad);
+    g_perf_stage_memo = vk_stage_memo_parse(getenv("SNX_ARCEUS_PERF_STAGE_MEMO"), &bad);
+    CHECK(!bad);
+    g_perf_capture_batch = vk_xfb_batch_parse(getenv("SNX_ARCEUS_PERF_CAPTURE_BATCH"), &bad);
+    const int native = g_perf_capture_batch && !g_xfb_store;
+    if (native ? !g_vk.has_xfb : !g_vk.feat.vertexPipelineStoresAndAtomics) return 77;
     GpuChannel* ch = calloc(1, sizeof *ch);
-    CHECK(ch && g_xfb_store == 1);
+    CHECK(!bad && ch && (native || g_xfb_store == 1));
     ch->id = 124;
     gmmu_map(base, HEAP_BASE + 0x760000, 0x10000);
     /* Match the producer's generic output even though rasterization is disabled. */
@@ -57,6 +71,10 @@ static int check_xs1_pose(void) {
     CHECK(mesh_program(base, producer, 5, 0));
     CHECK(mesh_program(base + 0x1000, consumer, 3, 0));
     CHECK(mesh_program(base + 0x2000, green, 5, 1));
+    if (slices) {
+        const u64 alternate[] = {green[1], green[0], green[2], green[3], green[4]};
+        CHECK(mesh_program(base + 0x9000, alternate, 5, 1));
+    }
     CHECK(!gmem_write(rest, bind_pose, sizeof bind_pose));
     CHECK(!gmem_write(weights, weight, sizeof weight));
     CHECK(!gmem_write(control, posed, sizeof posed));
@@ -97,8 +115,24 @@ static int check_xs1_pose(void) {
     g_xfb_hold = !hold || !strcmp(hold, "1");
     const u64 held = __atomic_load_n(&g_perf_xfb_hold.v[XH_HELD], __ATOMIC_RELAXED);
     u64 skipped = g_vk_skipped;
-    vk_render_draw(ch, 0, 0, 0, 4, 0, 0, 1);
-    CHECK(vk_render_is_open() == g_perf_xs_batch);
+    if (native) {
+        /* Disjoint captures, then overwrite the second and resume halfway through the pose. */
+        r[0xe2] += 256;
+        vk_render_draw(ch, 0, 0, 0, 4, 0, 0, 1);
+        CHECK(vk_render_is_open());
+        r[0xe2] -= 256;
+        for (int i = 0; i < 2; i++) {
+            ch->xfb_reload = 1;
+            ch->r3d_dirty = ~0u;
+            vk_render_draw(ch, 0, 0, 0, 2, 0, 0, 1);
+            CHECK(vk_render_is_open() && !ch->xfb_reload);
+        }
+        vk_render_draw(ch, 0, 0, 2, 2, 0, 0, 1);
+        CHECK(vk_render_is_open());
+    } else {
+        vk_render_draw(ch, 0, 0, 0, 4, 0, 0, 1);
+        CHECK(vk_render_is_open() == g_perf_xs_batch);
+    }
     printf("XS-1 producer: color targets %u, recorded %llu, skipped %llu\n", !targetless,
            (unsigned long long)(g_vk_drawn - drawn), (unsigned long long)(g_vk_skipped - skipped));
     CHECK(__atomic_load_n(&g_perf_xfb_hold.v[XH_HELD], __ATOMIC_RELAXED) == held + (u64)g_xfb_hold);
@@ -130,6 +164,21 @@ static int check_xs1_pose(void) {
                 (unsigned long long)(g_vk_finishes - producer_finishes));
     }
     vk_render_end();
+    if (slices) {
+        /* Alternate fragment programs and attachments across submissions.
+           The same triangles must still cover exactly the reference pixels. */
+        for (unsigned j = 0; j < 4; j++) {
+            unsigned i = j & 1;
+            vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
+            r[0x851] = i ? 0x9000 : 0x2000;
+            r[0x200] = (u32)(target[i] >> 32);
+            r[0x201] = (u32)target[i];
+            pose_stream(r, 0, control, sizeof posed, 12, 2);
+            ch->r3d_dirty = ~0u;
+            vk_render_draw(ch, 1, 4, 0, 6, 0, 0, 1);
+            vk_render_end();
+        }
+    }
     u64 draws = g_vk_drawn - drawn;
     VkBuffer buf;
     u8* pixels = vk_readback_buffer(2 * POSE_RGBA, &buf);
@@ -168,7 +217,7 @@ static int check_xs1_pose(void) {
     printf(
         "XS-1 pose: capture wrong %u/12 words, all zero %d; captured green %u wrong %u/256; control green %u wrong %u/256; image differences %u/256\n",
         bad_words, still_zero, covered[0], wrong[0], covered[1], wrong[1], different);
-    CHECK(draws == 3 && !bad_words && !wrong[0] && !wrong[1] && !different);
+    CHECK(draws == (native ? 6u : 3u) + (slices ? 4u : 0u) && !bad_words && !wrong[0] && !wrong[1] && !different);
 
     if (targetless) {
         /* The same empty pass cannot produce any capture without a bound buffer, or with a triangle-list tail. */

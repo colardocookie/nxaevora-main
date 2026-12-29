@@ -6,9 +6,11 @@
    change replaces, so nothing waits for the GPU. A big range's own buffer instead takes the pages written since it
    last matched memory, copied on the GPU in order with the draws (patch_own). Big ranges that have been stable for
    long are checked less often. */
+#include "nx/gpu/vk/perf_small.h"
 #include <stdlib.h>
 #include <string.h>
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/nvn/nvn_asagiri.h"
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/perf_times.h"
@@ -30,6 +32,7 @@
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/vk/uma_own.h"
+#include "nx/gpu/vk/buf_fast.h"
 #include "nx/gpu/vk/stage_hash_skip.h"
 #include "nx/gpu/maxwell/write_subpage.h"
 #include "nx/runtime/platform/tracy.h"
@@ -39,6 +42,7 @@ int g_perf_own_defer;
 int g_perf_src_fast;
 int g_perf_uma_own;
 int g_perf_stage_hash_skip;
+int g_perf_buf_fast;
 
 /* PERF-DRAW (issue #246): vk_buf_get_input's cache probe and its own miss, the GPU thread's */
 static int g_perf_input;
@@ -60,12 +64,16 @@ typedef struct {
     u64 stage_frame; /* the frame whose staging ring holds buf/off */
     u32 stage_map_gen; /* a remap can change the backing without a write to the new pages */
     u32 wseen; /* write-tracking clock when it last matched memory */
+    u64* page_hash;
+    u32 page_hash_n, page_hash_gen;
+    u64 rel_gain;
     u32 host_gen; /* g_vb_map_gen when host_cpu was found: 0 never */
     u8 own;         /* buf is this entry's own buffer */
     u8 owned_stage; /* includes GPU-owned bytes, valid only within the original submit */
     u8 sskip : 1;     /* SNX_ARCEUS_PERF_SAMPLE: the last full check took no sample, shash is older (never set at 0) */
     u8 patched : 1;   /* SNX_ARCEUS_PATCH_HASH: a patch copied bytes since the hash, so hash is older (never set unset) */
     u8 shash_ok : 1;  /* the sample still describes the bytes of this entry */
+    u8 rel_disjoint : 1;
     u8 churn; /* dynamic staging uploads since the last stable hash, capped at 18 */
     u64 host_cpu; /* the guest memory the range shows, ~0 for none (entry_host) */
     VkBuffer buf;
@@ -75,7 +83,7 @@ typedef struct {
                                next free one in own_next */
 } Vb;
 /* The flags and change counter fit after host_gen. */
-_Static_assert(sizeof(void*) != 8 || sizeof(Vb) == 168, "Vb's flags must fill the hole after host_gen");
+_Static_assert(sizeof(void*) != 8 || sizeof(Vb) == 192, "Vb's flags must fill the hole after host_gen");
 /* The cache of guest ranges as buffers: its entries in one array by index (0 is none), and an index of them by range,
    open addressed. Entries live twenty seconds after their last use, and draws make new ranges all the time (constant
    buffers streamed through a ring, vertices at new offsets): chained buckets of separately allocated entries grew
@@ -289,6 +297,7 @@ typedef struct GfxOut {
     u32 map_gen, copyable_present, copyable_epoch, copyable_wseen;
     u64 copyable_gw;
     u8 dup_pages, copyable_valid;
+    u8 exact_solo; /* no other held result shares any of these physical pages */
     u32 wseen; /* the write tracking clock before org was read (vk_ww_now): copyable_span skips comparing pages since */
     /* SNX_ARCEUS_PERF_COMPARE=2 (PERF-28 3): a composed result's places in the walk's index (walk_add), its order
        among the results and the stamp of the last landing that found it there */
@@ -448,6 +457,11 @@ static GfxOut* gfx_out_new(u32 npages, u32 len) {
         o = out_pool_alloc(&g_out_pool, (size_t)need, sizeof *o, &cap);
         if (!o) return NULL;
         o->pool_cap = cap;
+    } else if (g_perf_small & PSM_NOZERO) {
+        /* Both callers fill pages, vmap and the original bytes, as on a pool hit. */
+        o = malloc((size_t)need);
+        if (!o) return NULL;
+        memset(o, 0, sizeof *o);
     } else {
         o = calloc(1, (size_t)need);
         if (!o) return NULL;
@@ -815,9 +829,14 @@ static void held_walk_lost(void) {
     LOG_LIMIT(1, "xfb-hold: no memory for the held page index, held lookups walk g_held from now on\n");
 }
 /* o under page in the held index, one entry more in its own chain: 0 without memory */
+static GfxOut* g_held_exact[2048];
 static int held_ref(GfxOut* o, u64 page) {
     WalkRef *r = walk_node(), **b = held_bucket(page);
     if (!r) return 0;
+    if (g_perf_small & PSM_HELD_EXACT) {
+        for (WalkRef* prev = *b; prev; prev = prev->next)
+            if (prev->page == page) prev->o->exact_solo = o->exact_solo = 0;
+    }
     r->o = o, r->page = page, r->next = *b, r->pprev = b, r->own = o->hrefs;
     if (*b) (*b)->pprev = &r->next;
     *b = r;
@@ -827,6 +846,10 @@ static int held_ref(GfxOut* o, u64 page) {
 /* at the commit of a held result, when its pages are final (sorted, unmapped ones last): into the held index */
 static void held_index_add(GfxOut* o) {
     if (g_held_walk_lost) return;
+    if (g_perf_small & PSM_HELD_EXACT) {
+        o->exact_solo = o->npages && o->pages[o->npages - 1] != ~0ull;
+        g_held_exact[held_exact_slot(o->addr)] = o;
+    }
     u32 i = 0;
     for (; i < o->npages && o->pages[i] != ~0ull; i++)
         if ((!i || o->pages[i] != o->pages[i - 1]) && !held_ref(o, o->pages[i])) {
@@ -835,7 +858,13 @@ static void held_index_add(GfxOut* o) {
         }
     if (i < o->npages && !held_ref(o, ~0ull)) held_walk_lost();
 }
-static void held_index_remove(GfxOut* o) { walk_unref(o, &o->hrefs); }
+static void held_index_remove(GfxOut* o) {
+    if (g_perf_small & PSM_HELD_EXACT) {
+        GfxOut** slot = &g_held_exact[held_exact_slot(o->addr)];
+        if (*slot == o) *slot = NULL;
+    }
+    walk_unref(o, &o->hrefs);
+}
 /* e has landed: a later composed result o read e's result where they share guest memory, not the bytes org holds
    there, so the bytes e changed become o's original bytes. Then o lands only what its own draw changed, and doesn't
    take e's landing for a guest write and drop its own writes over it (vk_write_changed). Either GPU range may map
@@ -2727,6 +2756,22 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
     u64 local[16], *rmap = NULL;
     if ((!g_gfx_any && !g_held_count) || g_out_landing || !gva || !len) return 0;
     if (g_cs_any) vk_compute_mem_need(gva, len);
+    /* The GMMU cannot change under a held result. Only bypass candidate discovery, and only when
+       no ordinary result or unmapped held page could hide a newer write. */
+    if ((g_perf_small & PSM_HELD_EXACT) && !g_gfx_any && g_held_count && !held_has_unmapped()) {
+        GfxOut* h = g_held_exact[held_exact_slot(gva)];
+        if (h && h->addr == gva && h->size == len && h->exact_solo && !out_passed_over(h)) {
+            const int ok = out_still_copyable(h, gva, len, &rmap, local);
+            if (rmap && rmap != local) free(rmap);
+            if (ok) {
+                match = h;
+                count = 1;
+                before = h->frame_id != vk_frame_id();
+                goto reuse;
+            }
+            rmap = NULL;
+        }
+    }
     const int out_hit = pend_hit(&g_out_pages, gva, len);
     const int held_hit = pend_hit(&g_held_pages, gva, len);
     if (!out_hit && !held_hit) return 0;
@@ -2884,6 +2929,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
         held_set_free(&hs);
         src_walked(&walk_t0, walked);
     }
+reuse:
     if (!count) return 0;
     if (before) vk_frame_hold(vk_frame_id() - 1);
     if (count == 1 && gva >= match->addr && gva + len <= match->addr + match->size &&
@@ -2970,13 +3016,14 @@ static u32 g_wleaf_max[AS_MAX >> WW_LEAF_SHIFT];
    leaves, so the textures and buffers checked in one epoch share a few scans: one game made 5,600 of them a frame.
    g_wleaf_seen holds the epoch + 1 whose scans of the leaf its table has taken in (checks only, under vk_lock) */
 static u32 g_wleaf_seen[AS_MAX >> WW_LEAF_SHIFT];
-static u32 g_ww_epoch; /* atomic */
+SNX_CACHELINE_ALIGN static u32 g_ww_epoch; /* atomic */
+SNX_CACHELINE_ALIGN static u32 g_ww_used_from; /* atomic: oldest write-watch epoch still in use */
 /* A job on the GPU thread checks against the newest epoch when it started (vk_ww_stream), not one a later submission
    starts while it runs: what the CPU wrote for that submission is the later job's to see. That leaves the scanner
    thread (ww_scanner) the time until the job starts to scan what it will check */
 static _Thread_local u32 t_ww_stream;
 static _Thread_local int t_ww_streaming;
-static u32 g_wclock = 1;
+SNX_CACHELINE_ALIGN static u32 g_wclock = 1;
 static int g_ww = -1; /* -1 not tried yet, 0 not available, 1 on */
 static void ww_mark(u8* p, u64 n) {
     u64 o = (u64)(p - g_mem);
@@ -3034,6 +3081,7 @@ void vk_mem_changed(u64 cpu, u64 len) {
         if (e > r->e) r->e = e;
     }
     pm_unlock(&g_wchg_lock);
+    nvn_asagiri_range_need_write_cpu(cpu, len);
 }
 static void ww_take_changed(void) {
     if (!__atomic_load_n(&g_wchg_n, __ATOMIC_ACQUIRE)) return;
@@ -3064,17 +3112,17 @@ static u32 g_wleaf_used[AS_MAX >> WW_LEAF_SHIFT]; /* atomic: only a hint for the
 static u8 g_wleaf_busy[AS_MAX >> WW_LEAF_SHIFT];  /* atomic: 1 while a scan has claimed the leaf */
 static u32 g_ww_used[WW_USED_EPOCHS];             /* the last epochs + 1 checks needed leaves in, under vk_lock */
 static u32 g_ww_used_i;
-static u32 g_ww_used_from; /* atomic: the oldest of them */
 /* a scan's written pages before they go to g_wres: the scanner's, and the checks' (under vk_lock) */
 typedef struct {
     WwRange r[WW_RES_N];
     int n;
 } WwStage;
-static WwStage g_wstage_scanner, g_wstage_check;
+SNX_CACHELINE_ALIGN static WwStage g_wstage_scanner;
+SNX_CACHELINE_ALIGN static WwStage g_wstage_check;
 static _Thread_local WwStage* t_wstage; /* the running scan's, for ww_note */
 static WwRange g_wres[WW_RES_N]; /* what scans found written, for the next check to mark */
-static int g_wres_n;             /* atomic: read without the lock to skip it */
-static PMutex g_wres_lk = PMUTEX_INIT; /* after a leaf's claim */
+SNX_CACHELINE_ALIGN static int g_wres_n;             /* atomic: read without the lock to skip it */
+SNX_CACHELINE_ALIGN static PMutex g_wres_lk = PMUTEX_INIT; /* after a leaf's claim */
 static int g_wscan_failed; /* atomic */
 static int g_wscan_on;     /* atomic: the scanner runs */
 static PMutex g_wscan_wlk = PMUTEX_INIT;
@@ -3226,6 +3274,7 @@ static int ww_wanted(u64 l, u32 seen, u32 from) {
 /* Scans the leaves the checks of the last epochs needed each time an epoch starts, up through memory, and starts over
    for a newer epoch. A check that comes before the scanner got to its leaf scans it itself */
 static void ww_scanner(void* arg) {
+    plat_thread_role(PLAT_ROLE_WW_SCANNER);
     u32 last = 0;
     (void)arg;
     SNX_THREAD_NAME("Vulkan write scans");
@@ -3349,6 +3398,7 @@ int vk_written_since(const u8* host, u64 len, u32 since) {
     return 0;
 }
 u32 vk_ww_now(void) { return g_wclock; }
+int vk_ww_active(void) { return g_ww > 0; }
 /* A reported write can be waiting for vk_written_since to advance the clock. */
 int vk_ww_current(void) {
     return g_ww > 0 && g_wclock != UINT32_MAX && !__atomic_load_n(&g_wscan_failed, __ATOMIC_ACQUIRE) &&
@@ -4068,9 +4118,20 @@ void vk_buf_arena_destroy(void) {
     memset(&g_own_arena, 0, sizeof g_own_arena);
 }
 
+static void own_pagehash_free(Vb* e) {
+    free(e->page_hash);
+    e->page_hash = NULL;
+    e->page_hash_n = e->page_hash_gen = 0;
+}
+/* An arena slot can be recycled after its submit. Never carry a descriptor
+   across submissions once its private backing may have been retired. */
+static u64 g_buf_retire_gen;
+u64 vk_buf_retire_gen(void) { return g_buf_retire_gen; }
 static void drop_own(u32 i) {
     Vb* e = &g_vb[i];
+    if (e->page_hash) own_pagehash_free(e);
     e->shash_ok = 0;
+    if (e->own && g_perf_stage_memo >= 3) g_buf_retire_gen++;
     if (e->own && g_perf_times) {
         u32* u = own_uses(i);
         vk_perf_own_drop(u ? *u : 0);
@@ -4152,6 +4213,7 @@ static int patch_apply(Vb* e, Patch* pt0) {
     /* PATCH-HASH: the own buffer now holds bytes e->hash was not taken from. Bytes back as they were hashed would
        match it at the next full check, which instead takes the entry as changed */
     e->shash_ok = 0;
+    if (e->page_hash) own_pagehash_free(e);
     if (g_patch_hash) e->patched = 1;
     return 1;
 }
@@ -4280,6 +4342,8 @@ void vk_buf_mapping_changed(void) {
    pending results were checked already, and the bytes aren't read */
 static const u8* entry_host(Vb* e, u64 gva, u64 len) {
     if (e->host_gen != g_vb_map_gen) {
+        if (e->page_hash) own_pagehash_free(e);
+        e->rel_disjoint = 0;
         const u8* p = gmem_host(gva, len);
         e->host_cpu = p ? (u64)(p - g_mem) : ~0ull;
         e->host_gen = g_vb_map_gen;
@@ -4574,16 +4638,66 @@ static u64 written_pages_note(u64 gva, u64 len, u32 since) {
     }
     return bytes;
 }
-static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 align) {
+/* Seed from a snapshot matching the full hash. A second read of live guest memory
+   could otherwise cache newer bytes than the ones in the GPU buffer. */
+static void own_pagehash_seed(Vb* e, const u8* host) {
+    const u64 start = (u64)(host - g_mem);
+    const u32 n = vk_own_pagehash_count(start, e->len);
+    u8* bytes = malloc(e->len);
+    if (!bytes) return;
+    readwatch_gpu_bracket(e->start, e->len, 0);
+    memcpy(bytes, host, e->len);
+    readwatch_gpu_bracket(e->start, e->len, 1);
+    if (vk_hash(bytes, e->len) == e->hash && (e->page_hash = malloc(n * sizeof *e->page_hash))) {
+        for (u32 p = 0; p < n; p++) {
+            u64 off, len;
+            vk_own_pagehash_slice(start, e->len, p, &off, &len);
+            e->page_hash[p] = vk_hash(bytes + off, len);
+        }
+        e->page_hash_n = n;
+        e->page_hash_gen = g_vb_map_gen;
+    }
+    free(bytes);
+}
+
+/* vk_written_since already scanned the entire range. Only compare slices of pages it marked. */
+static int own_pagehash_same(Vb* e, const u8* host) {
+    const u64 start = (u64)(host - g_mem);
+    if (e->page_hash_gen != g_vb_map_gen || e->page_hash_n != vk_own_pagehash_count(start, e->len)) return 0;
+    for (u32 p = 0; p < e->page_hash_n; p++) {
+        if (!page_written((start >> 12) + p, e->wseen)) continue;
+        u64 off, len;
+        vk_own_pagehash_slice(start, e->len, p, &off, &len);
+        readwatch_gpu_bracket(e->start + off, len, 0);
+        const u64 h = vk_hash(host + off, len);
+        readwatch_gpu_bracket(e->start + off, len, 1);
+        if (h != e->page_hash[p]) return 0;
+    }
+    return 1;
+}
+
+static u32 buf_index(u64 gva, u64 len) {
+    return g_vbi && len && len <= UINT32_MAX ? g_vbi[vb_slot(gva, (u32)len)].idx : 0;
+}
+
+static int buf_get_slot(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 align, u32 i) {
     int pending;
-    u32 i = 0;
-    Vb* e = NULL;
+    Vb* e = i ? &g_vb[i] : NULL;
     u64 pre_written = 0, pre_patch = 0; /* PERF-23: the written check, and a patch that failed, before the slow path */
     int seen_w = 2, pre_ran = 0;        /* the written check's answer (2: not asked); bit 0 a patch tried, 1 asked */
     if (!len || len > 0xFFFFFFFFull) return 0; /* no buffer the GPU reads is 4 GB */
-    if (g_vbi) {
-        u32 sl = vb_slot(gva, (u32)len);
-        if ((i = g_vbi[sl].idx)) e = &g_vb[i];
+    if (g_perf_buf_fast) {
+        const int memo = (g_perf_buf_fast & VK_BUF_FAST_TOP_MEMO) && e;
+        if (!memo || !e->rel_disjoint || e->host_gen != g_vb_map_gen ||
+            e->rel_gain != vk_release_gain_gen() || vk_release_writing()) {
+            vk_release_need(gva, len);
+            if (memo) {
+                e = &g_vb[i];
+                entry_host(e, gva, len);
+                e->rel_gain = vk_release_gain_gen();
+                e->rel_disjoint = !vk_release_pages_hit(gva, len);
+            }
+        }
     }
     /* Pending results over the range, unless none was added since they were last checked for here (only the sweep in
        vk_buf_frame frees entries, and only this function adds them, so e stays good meanwhile) */
@@ -4632,6 +4746,17 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
             pre_ran |= 2;
         }
         seen_w = w;
+        if (w == 1 && host && e->page_hash &&
+            vk_own_pagehash_eligible(g_perf_buf_fast, e->own, e->patched, (u64)(host - g_mem), len, PATCH_MIN,
+                                     g_ww > 0) && !range_owned(gva, len)) {
+            const u32 now = vk_ww_now();
+            if (own_pagehash_same(e, host)) {
+                e->wseen = now;
+                w = 0;
+            } else {
+                own_pagehash_free(e);
+            }
+        }
         if (w == 1 && host && len >= PATCH_MIN) { /* the written pages, not the whole range again */
             u32 wnow = vk_ww_now();
             const u64 pt0 = g_perf_times ? plat_ns() : 0;
@@ -4784,6 +4909,12 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     const int patched = e->patched;
     if (patched) e->patched = 0;
     int changed = e->hash != h || patched, made = 0, own_before = e->own;
+    if ((g_perf_buf_fast & VK_BUF_FAST_OWN_PAGEHASH) && own_before && !changed) {
+        const u8* host = entry_host(e, gva, len);
+        if (host && !e->page_hash &&
+            vk_own_pagehash_eligible(g_perf_buf_fast, e->own, patched, (u64)(host - g_mem), len, PATCH_MIN, g_ww > 0))
+            own_pagehash_seed(e, host);
+    }
     if (!changed && e->stable < 100000)
         e->stable++;
     else if (changed) {
@@ -4894,24 +5025,45 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     return 1;
 }
 
+static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 align) {
+    return buf_get_slot(gva, len, buf, off, strict, align, buf_index(gva, len));
+}
+
 int vk_buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off) { return buf_get(gva, len, buf, off, 0, vk_stage_align()); }
 /* Vertex and index buffers bind at any offset that keeps their elements aligned, not only at the uniform and storage
    bindings' alignment: a draw reading an earlier draw's storage result at another offset reads its buffer in place
    instead of composing it over guest memory. In one game 216,000 vertex buffer bindings in 600 frames were composed
    that way, each a copy of its range into staging and a GPU copy of the result over it */
-int vk_buf_get_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
+static int buf_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off, u32 i) {
     const int probe = g_perf_draw != 0; /* PERF-DRAW: one test when the switch is off */
     if (probe) {
         g_perf_input = 1;
         g_perf_input_missed = 0;
     }
-    const int got = buf_get(gva, len, buf, off, 0, align);
+    const int got = buf_get_slot(gva, len, buf, off, 0, align, i);
     if (probe) {
         if (g_perf_input_missed) g_perf.input_miss++;
         else if (got) g_perf.input_hit++;
         g_perf_input = 0;
     }
     return got;
+}
+
+int vk_buf_get_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
+    return buf_input(gva, len, align, buf, off, buf_index(gva, len));
+}
+
+int vk_buf_get_input_exact(u64 gva, u64 len, u64 exact, u64 align, VkBuffer* buf, u64* off, int* used_exact) {
+    u32 i = buf_index(gva, len);
+    const Vb* e = i ? &g_vb[i] : NULL;
+    *used_exact = 0;
+    if (exact && (!e || !vk_buf_pending_valid(&e->gfx) || e->cs_adds != vk_compute_adds()) &&
+        vk_buf_pending_pages_hit(gva, len) && vk_buf_pending(gva, len)) {
+        *used_exact = 1;
+        if (len != exact) i = buf_index(gva, exact);
+    }
+    perf_bind(PBK_VERTEX, *used_exact && len != exact ? 0 : exact);
+    return buf_input(gva, *used_exact ? exact : len, align, buf, off, i);
 }
 
 /* Windows: guest ranges that storage buffers with no size of their own (a bare address in a program's constant buffer,
@@ -4987,6 +5139,15 @@ void vk_buf_prefetch(u64 gva, u64 len, int step) {
         g_perf.prefetch_miss++;
     }
 }
+int vk_buf_frame_safe(u64 gva, u64 len, VkBuffer buf, u64 off) {
+    const u32 i = buf_index(gva, len);
+    if (!i) return 0;
+    const Vb* e = &g_vb[i];
+    return e->buf == buf && e->off == off &&
+           (e->own || (e->stage_map_gen == g_vb_map_gen &&
+                       vk_staged_frame_can_reuse(g_perf_cpu_fast, 0, e->owned_stage, g_ww, e->stage_frame, vk_frame_id())));
+}
+
 /* Constant buffers cannot accept the delayed checks used for stable vertex data: a changed word affects this draw. */
 int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off) {
     return buf_get(gva, len, buf, off, 1, vk_stage_align());
@@ -5060,6 +5221,7 @@ void vk_buf_frame(void) {
 
 /* a save state's load: every buffer kept of guest memory goes, and their host addresses with it */
 void vk_buf_forget_all(void) {
+    if (g_perf_small & PSM_HELD_EXACT) memset(g_held_exact, 0, sizeof g_held_exact);
     vk_buf_writable_abort();
     u32 i;
     for (i = 0; i < g_nvb; i++)

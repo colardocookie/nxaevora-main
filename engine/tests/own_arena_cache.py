@@ -41,6 +41,9 @@ enum {
     VK_SHARING_MODE_EXCLUSIVE, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE
 };
 static struct { int vma; } g_vk;
+#include "nx/gpu/vk/perf_small.h"
+int g_perf_small;
+static void* g_held_exact[2048];
 static int g_perf_own_arena, g_perf_times, g_perf_probes, g_patch_hash, fail;
 static u32 g_vk_present = 2, g_nvb = 9;
 static u64 done, allocated, destroyed, deferred, g_copy_owned, tracked, bytes;
@@ -76,6 +79,8 @@ static int create(const VkBufferCreateInfo* info, VkBuffer* buf, VmaAllocation* 
 #define vk_defer_bytes(n) (bytes += (n))
 #define vk_buf_writable_abort() ((void)0)
 #define vk_buf_mapping_changed() ((void)0)
+static int g_perf_stage_memo;
+static u64 g_buf_retire_gen;
 #define vb_free(i) (g_vb[i].len = 0)
 #define own_uses(i) NULL
 #define vk_perf_own_drop(n) ((void)(n))
@@ -122,7 +127,10 @@ int main(void) {
     assert(make(6, 64)->mem == 5);
     done = 14;
     assert(make(7, 64)->off == 256 && allocated == 5);
+    g_perf_small = PSM_HELD_EXACT;
+    g_held_exact[3] = g_held_exact;
     vk_buf_forget_all();
+    assert(!g_held_exact[3]);
     assert(!g_own.n && deferred == 4 && !destroyed);
     assert(make(8, 65536)->buf == 3 && !g_vb[8].off && allocated == 5);
     vk_buf_forget_all();
@@ -199,7 +207,8 @@ parts = [
     between(text, "static struct {\n    VkBuffer buf;\n    VmaAllocation mem;\n    OwnArena*", "} g_own_arena;"),
     function(text, "static int own_mapped("),
     function(text, "static void arena_collect("), function(text, "static int arena_take("),
-    function(text, "void vk_buf_arena_destroy("), function(text, "static void drop_own("),
+    function(text, "void vk_buf_arena_destroy("), function(text, "static void own_pagehash_free("),
+    function(text, "static void drop_own("),
     between(text, "#define PATCH_RUNS", "} Patch;"),
     function(text, "static int patch_apply(Vb* e, Patch* pt0) {"),
     function(text, "static int make_own_(u32 i, VkBuffer sb, u64 so, const u8* staged, int no_pass_split) {"),

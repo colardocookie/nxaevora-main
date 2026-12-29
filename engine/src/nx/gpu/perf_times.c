@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/vk/perf_small.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+int g_perf_small;
 int g_perf_times;
 int g_xfb_hold;
 int g_xfb_land_times;

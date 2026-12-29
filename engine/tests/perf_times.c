@@ -274,8 +274,12 @@ static void* tail_writer(void* arg) {
 }
 static void* tail_waker(void* arg) {
     (void)arg;
-    for (uint64_t i = 1; !__atomic_load_n(&threaded_done, __ATOMIC_ACQUIRE); i++)
+    /* Wake once after observing completion, even if the writer ran entirely between two polls. */
+    for (uint64_t i = 1;; i++) {
+        const int done = __atomic_load_n(&threaded_done, __ATOMIC_ACQUIRE);
         perf_tail_woke(&threaded, 100 * i + 30);
+        if (done) break;
+    }
     return NULL;
 }
 static void test_tail_threads(void) {

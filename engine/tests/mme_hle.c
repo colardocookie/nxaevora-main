@@ -6,6 +6,12 @@
    registers. The implementations are called directly (the macros here hash to something else). Where an
    implementation leaves a call to the interpreter, it must say so before sending anything */
 #include "nx/gpu/maxwell/mme.c"
+#include "nx/gpu/maxwell/macro_instances.h"
+int g_macro_instances;
+MiCounts g_mi;
+int r3d_instances_more(GpuChannel* ch, u32 k) { (void)ch; (void)k; abort(); }
+void r3d_mi_check_begin(GpuChannel* ch) { (void)ch; abort(); }
+void r3d_mi_check_end(GpuChannel* ch, u32 k) { (void)ch; (void)k; abort(); }
 #include <stdarg.h>
 
 static unsigned checks;

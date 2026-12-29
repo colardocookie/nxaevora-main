@@ -75,6 +75,7 @@ static void put64(u8* p, u64 v) { snx_st_le64(p, v); }
 static int out(StateWriter* w, const void* p, size_t n);
 /* a worker: each queued chunk compressed into its own frame, with its own context */
 static void worker(void* arg) {
+    plat_thread_role(PLAT_ROLE_BG);
     StateWriter* w = (StateWriter*)arg;
     ZSTD_CCtx* z = ZSTD_createCCtx();
     if (z) {

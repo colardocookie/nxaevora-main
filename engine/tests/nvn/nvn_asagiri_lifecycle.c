@@ -9,6 +9,11 @@
 #include <asagiri/asagiri.h>
 #include <string.h>
 
+/* Shorter shutdown wait bound so the timeout test does not sleep. */
+#define NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT 1
+#define NVN_ASAGIRI_SHUTDOWN_WAIT_MS 0
+#define NVN_ASAGIRI_SHUTDOWN_WAIT_NS 0
+
 static int failures;
 #define CHECK(cond)                                                                                                    \
     do {                                                                                                               \
@@ -24,6 +29,7 @@ static asagiri_create_info mock_info;
 static asagiri* mock_created;
 static asagiri* mock_destroyed;
 static int mock_instance_marker;
+static void (*mock_destroy_hook)(asagiri* instance);
 
 asagiri_result asagiri_create(const asagiri_create_info* info, asagiri** out_instance) {
     mock_create_calls++;
@@ -39,6 +45,7 @@ asagiri_result asagiri_destroy(asagiri* instance) {
     CHECK(!nvn_asagiri_active());
     mock_destroy_calls++;
     mock_destroyed = instance;
+    if (mock_destroy_hook) mock_destroy_hook(instance);
     return ASAGIRI_RESULT_OK;
 }
 
@@ -51,7 +58,38 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
 #define NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT 1
 #include "nvn_asagiri_test_mocks.h"
 
+static void test_note_atomic_store(const void* ptr);
+#define __atomic_store_n(ptr, val, order) \
+    (test_note_atomic_store((const void*)(ptr)), __atomic_store_n((ptr), (val), (order)))
 #include "nx/gpu/nvn/nvn_asagiri.c"
+#undef __atomic_store_n
+
+static int mock_instance_store_calls, mock_active_store_calls, mock_instance_stores_before_active;
+static asagiri* mock_active_store_instance;
+
+static void test_note_atomic_store(const void* ptr) {
+    if (ptr == (const void*)&g_asagiri_instance) {
+        mock_instance_store_calls++;
+    } else if (ptr == (const void*)&g_asagiri_active) {
+        mock_active_store_calls++;
+        mock_instance_stores_before_active = mock_instance_store_calls;
+        mock_active_store_instance = __atomic_load_n(&g_asagiri_instance, __ATOMIC_ACQUIRE);
+    }
+}
+
+static int mock_destroy_saw_active_closed, mock_destroy_saw_instance_null;
+
+static void check_destroy_state(asagiri* instance) {
+    (void)instance;
+    mock_destroy_saw_active_closed = __atomic_load_n(&g_asagiri_active, __ATOMIC_ACQUIRE) == 0;
+    mock_destroy_saw_instance_null = __atomic_load_n(&g_asagiri_instance, __ATOMIC_ACQUIRE) == NULL;
+}
+
+static int lifecycle_gate_bad;
+
+static void lifecycle_gate_hook(void) {
+    if (__atomic_load_n(&g_asagiri_active_submissions, __ATOMIC_SEQ_CST) != 1) lifecycle_gate_bad = 1;
+}
 
 static void set_vulkan_handles(void) {
     memset(&g_vk, 0, sizeof g_vk);
@@ -85,9 +123,15 @@ static void test_create_and_shutdown(void) {
     mock_created = NULL;
     mock_destroyed = NULL;
     memset(&mock_info, 0, sizeof mock_info);
+    mock_instance_store_calls = mock_active_store_calls = mock_instance_stores_before_active = 0;
+    mock_active_store_instance = NULL;
     CHECK(nvn_asagiri_start() == 1);
     CHECK(mock_create_calls == 1);
     CHECK(nvn_asagiri_active() == 1);
+    CHECK(mock_instance_store_calls >= 1);
+    CHECK(mock_active_store_calls == 1);
+    CHECK(mock_instance_stores_before_active >= 1);
+    CHECK(mock_active_store_instance == mock_created);
     CHECK(mock_info.size == sizeof(asagiri_create_info));
     CHECK(mock_info.version == ASAGIRI_INTERFACE_VERSION);
     CHECK(mock_info.device == (asagiri_vulkan_handle)(uintptr_t)g_vk.dev);
@@ -118,17 +162,19 @@ static void test_create_and_shutdown(void) {
     mock_info.callbacks.log(NULL, ASAGIRI_LOG_WARNING, "warning");
     mock_info.callbacks.log(NULL, ASAGIRI_LOG_ERROR, NULL);
     CHECK(mock_log_calls == log_before + 3);
+    mock_info.callbacks.command_buffers_ready(NULL, 1u, NULL, 0u);
     /* Simulate shutdown racing each callback. The timeout keeps admission closed. */
-    mock_event_hook = shutdown_during_event;
+    mock_object_event_hook = shutdown_during_event;
     nvn_asagiri_object_changed(NVN_OBJ_TEXTURE, 1, 1);
     CHECK(event_calls == 1 && !g_asagiri_active_calls);
     nvn_asagiri_object_changed(NVN_OBJ_TEXTURE, 1, 1);
     nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, 1, 1);
     CHECK(event_calls == 1);
+    asagiri_active_store(1);
     __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
     nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, 1, 1);
     CHECK(event_calls == 2 && !g_asagiri_active_calls);
-    mock_event_hook = NULL;
+    mock_object_event_hook = NULL;
 
     AsagiriInFlight* pending = calloc(1, sizeof *pending);
     pending->arena = asagiri_arena_chunk_new(8);
@@ -137,12 +183,17 @@ static void test_create_and_shutdown(void) {
     g_asagiri_current_submission = pending;
     asagiri_shaders_retire(calloc(1, sizeof(AsagiriShaderEntry)));
     CHECK(g_asagiri_retired_shaders);
+    mock_destroy_saw_active_closed = mock_destroy_saw_instance_null = 0;
+    mock_destroy_hook = check_destroy_state;
     nvn_asagiri_shutdown();
     CHECK(mock_destroy_calls == 1);
     CHECK(mock_destroyed == mock_created);
     CHECK(mock_fences_destroyed == 1 && !g_asagiri_current_submission);
     CHECK(!g_asagiri_in_flight && !g_asagiri_retired_shaders);
+    CHECK(mock_destroy_saw_active_closed == 1);
+    CHECK(mock_destroy_saw_instance_null == 1);
     CHECK(nvn_asagiri_active() == 0);
+    mock_destroy_hook = NULL;
     nvn_asagiri_shutdown();
     CHECK(mock_destroy_calls == 1);
 }
@@ -159,11 +210,64 @@ static void test_create_failure(void) {
     CHECK(mock_destroy_calls == 0);
 }
 
+static void test_object_event_gate(void) {
+    g_nvn_asagiri_native = 1;
+    mock_create_calls = 0;
+    mock_destroy_calls = 0;
+    mock_create_result = ASAGIRI_RESULT_OK;
+    mock_created = NULL;
+    mock_destroyed = NULL;
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(nvn_asagiri_active() == 1);
+    mock_object_changed_calls = 0;
+    mock_object_removed_calls = 0;
+    lifecycle_gate_bad = 0;
+    mock_object_event_hook = lifecycle_gate_hook;
+    nvn_asagiri_object_changed(NVN_OBJ_TEXTURE, 0x1800u, 2u);
+    nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, 0x1800u, 2u);
+    CHECK(mock_object_changed_calls == 1 && mock_object_removed_calls == 1);
+    CHECK(lifecycle_gate_bad == 0);
+    CHECK(__atomic_load_n(&g_asagiri_active_submissions, __ATOMIC_SEQ_CST) == 0);
+    mock_object_event_hook = NULL;
+    mock_destroy_hook = NULL;
+    nvn_asagiri_shutdown();
+    CHECK(mock_destroy_calls == 1);
+    CHECK(nvn_asagiri_active() == 0);
+}
+
+static void test_shutdown_timeout(void) {
+    g_nvn_asagiri_native = 1;
+    mock_create_calls = 0;
+    mock_destroy_calls = 0;
+    mock_create_result = ASAGIRI_RESULT_OK;
+    mock_created = NULL;
+    mock_destroyed = NULL;
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(nvn_asagiri_active() == 1);
+    const int destroy_before = mock_destroy_calls;
+    const int log_before = mock_log_calls;
+    __atomic_store_n(&g_asagiri_active_submissions, 1, __ATOMIC_SEQ_CST);
+    nvn_asagiri_shutdown();
+    CHECK(mock_destroy_calls == destroy_before);
+    CHECK(nvn_asagiri_active() == 0);
+    CHECK(__atomic_load_n(&g_asagiri_active, __ATOMIC_ACQUIRE) == 0);
+    CHECK(__atomic_load_n(&g_asagiri_instance, __ATOMIC_ACQUIRE) == mock_created);
+    CHECK(__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST) == 1);
+    CHECK(mock_log_calls > log_before);
+    mock_object_changed_calls = 0;
+    mock_object_removed_calls = 0;
+    nvn_asagiri_object_changed(NVN_OBJ_TEXTURE, 0x1000u, 1u);
+    nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, 0x1000u, 1u);
+    CHECK(mock_object_changed_calls == 0 && mock_object_removed_calls == 0);
+}
+
 int main(void) {
     set_vulkan_handles();
     test_native_off();
     test_create_and_shutdown();
     test_create_failure();
+    test_object_event_gate();
+    test_shutdown_timeout();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

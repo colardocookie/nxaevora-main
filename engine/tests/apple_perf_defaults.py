@@ -11,10 +11,19 @@ src = Path(__file__).resolve().parents[1] / "src"
 main = (src / "nx/runtime/main.c").read_text()
 start = main.index("static const char* apple_perf_env(")
 helper = main[start:main.index("\n}", start) + 2]
-settings = main[main.index("        int ftz_unfused_bad;"):main.index("        const char* draw_fast =")]
+settings = main[main.index("        int fence_bad;"):main.index("        int batch_bad;")]
+settings += main[main.index("        int ftz_unfused_bad;"):main.index("        const char* draw_fast =")]
 settings += main[main.index("        int uma_own_bad;"):main.index("        const char* compute_submit =")]
+settings += main[main.index("    int aff_bad;"):main.index("    kernel_init();")]
 # (Apple default, highest valid mode). Non-Apple mode defaults are zero except for barriers.
 modes = {
+    "WIN_AFFINITY": (0, 2),
+    "PERF_OVERLAP": (0, 1),
+    "PERF_REPLAY_FAST": (0, 7),
+    "PERF_SMALL": (0, 15),
+    "PERF_TEX_MEMO_FAST": (0, 1),
+    "PERF_STAGE_MEMO": (0, 3),
+    "PERF_BUF_FAST": (0, 7),
     "PERF_FTZ_UNFUSED_FMA": (1, 1),
     "ASYNC_PIPELINES": (1, 1),
     "PERF_TEX_BIND_FAST": (7, 7),
@@ -53,6 +62,10 @@ atlas = (src / "nx/gpu/vk/atlas_fresh.h").read_text()
 start = atlas.index("static inline int vk_atlas_fresh_parse(")
 atlas_parse = atlas[start:atlas.index("\n}", start) + 2]
 headers = """
+#include "nx/runtime/platform/win_topo.h"
+#include "nx/gpu/nvn/nvn_params.h"
+#include "nx/gpu/nvn/nvn_replay_fast.h"
+#include "nx/gpu/vk/perf_small.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include "nx/gpu/vk/ftz_probe_check.h"
@@ -61,6 +74,9 @@ headers = """
 #include "nx/gpu/nvn/bind_dedupe.h"
 #include "nx/gpu/vk/rec_sync.h"
 #include "nx/gpu/vk/own_publish_batch.h"
+#include "nx/gpu/vk/stage_memo.h"
+#include "nx/gpu/vk/tex_memo_fast.h"
+#include "nx/gpu/vk/buf_fast.h"
 #include "nx/gpu/vk/stage_hash_skip.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/vk/pipe_overlap.h"
@@ -86,10 +102,17 @@ headers = """
 #undef __APPLE__
 """ + atlas_parse + "\n"
 program = """
+static int g_perf_win_affinity = -1;
+static void plat_affinity_init(int mode) { g_perf_win_affinity = mode; }
 static int g_perf_write_subpage = -1;
 static void gpu_set_write_subpage(int mode) { g_perf_write_subpage = mode; }
 int main(void) {
+    int g_perf_overlap;
+    int g_perf_replay_fast, g_macro_instances;
+    int g_perf_small, g_perf_times = 0;
     int g_perf_ftz_unfused_fma, g_perf_async_pipelines, g_perf_tex_bind_fast, g_perf_bind_dedupe;
+    int g_perf_tex_memo_fast, g_perf_stage_memo;
+    int g_perf_buf_fast;
     int g_perf_rec_sync, g_perf_own_publish_batch, g_perf_stage_hash_skip;
     int g_perf_xs_batch;
     int g_perf_atlas_fresh;

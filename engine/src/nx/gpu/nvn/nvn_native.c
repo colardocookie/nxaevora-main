@@ -4,6 +4,8 @@
    nvnDeviceGetProcAddress. Each resolved address gets a host handler in its dispatch slot. A function without a
    handler stops the game unless nvn_native_missing=0. The hook order and the trace are in nvn-design.md, 2-3 and
    2-6. */
+#include "nx/gpu/nvn/nvn_replay_fast.h"
+#include "nx/gpu/maxwell/maxwell_3d_regs.h"
 #include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_build.h"
@@ -52,7 +54,11 @@ static void buffer_index_forget(void* ctx, uint64_t addr, uint32_t kind, void* d
 static void buffer_index_release(void* ctx);
 static NvnObjTab objs = {
     .hooks = {.ctx = &buffer_index_map, .forget = buffer_index_forget, .release = buffer_index_release}};
-static PMutex objs_lock = PMUTEX_INIT;
+SNX_CACHELINE_ALIGN static PMutex objs_lock = PMUTEX_INIT;
+/* Lock order: virtual_map_lock -> objs_lock. virtual_map_lock keeps a virtual pool's page table alive while
+   apply_virtual_range releases objs_lock around GPU map and unmap calls. */
+static PMutex virtual_map_lock = PMUTEX_INIT;
+static PMutex dispatch_scratch_lock = PMUTEX_INIT;
 /* Bumps the object table epoch after an in-place write of data that the buffer resolve cache reads. */
 static void objs_epoch_bump(void) {
     __atomic_fetch_add(&objs.epoch, 1u, __ATOMIC_RELAXED);
@@ -120,7 +126,7 @@ static void objs_lock_take_shared(void) {
 /* The frame job tells the guest waits that it freed an image and updated the syncs. */
 static PCond frame_done_cv;
 static NvnListStore lists; /* the command lists of the game, guarded by lists_lock */
-static PMutex lists_lock = PMUTEX_INIT;
+SNX_CACHELINE_ALIGN static PMutex lists_lock = PMUTEX_INIT;
 /* The live list store and its lock, for the Asagiri submission path (gpu/nvn/nvn_asagiri.c). */
 NvnListStore* nvn_asagiri_lists_store(void) { return &lists; }
 PMutex* nvn_asagiri_lists_lock(void) { return &lists_lock; }
@@ -131,6 +137,19 @@ PMutex* nvn_asagiri_objs_lock(void) { return &objs_lock; }
    are atomic because missing_handler and the recorder run without it. */
 static uint32_t frame_acquires, frame_submitted_lists, frame_skipped_lists, frame_unmet_event_waits;
 static uint32_t frames_in_flight; /* frame jobs that a post made and frame_finish has not ended */
+
+/* A fence serial only shortens a CPU wait. Queue ordering and image ownership stay unchanged. */
+int g_perf_overlap;
+static NvnOverlapTable overlap_table; /* under objs_lock */
+static uint32_t overlap_presents, overlap_waits, overlap_early, overlap_in_flight;
+
+void nvn_native_overlap_reset(void) {
+    if (!g_perf_overlap) return;
+    objs_lock_take();
+    memset(&overlap_table, 0, sizeof overlap_table);
+    overlap_presents = overlap_waits = overlap_early = overlap_in_flight = 0;
+    pm_unlock(&objs_lock);
+}
 static uint32_t missing_calls, dropped_ops;
 
 typedef struct {
@@ -733,6 +752,7 @@ static void h_queue_initialize(CPU* c, u64 entry) {
     uint32_t channel_id = 0;
     GpuChannel* channel = NULL;
     if (old) { /* initialized again without Finalize */
+        if (g_perf_overlap) nvn_overlap_queue_drop(&overlap_table, queue_addr);
         queue_drop_frame_syncs(queue_addr, &old->pending);
         pm_lock(&lists_lock);
         nvn_frame_release(&old->pending, &lists);
@@ -786,12 +806,10 @@ uint64_t nvn_native_queue_device(uint64_t queue) {
    range are never freed: QueueFinalize has no handler. Returns 0 after a log line. */
 static int queue_pool_create(uint64_t size, uint64_t* storage, uint64_t* gpu) {
     const uint64_t bytes = (size + NVN_POOL_PAGE_SIZE - 1u) & ~(uint64_t)(NVN_POOL_PAGE_SIZE - 1u);
-    objs_lock_take();
     const uint64_t cpu = kmem_alloc(bytes, MS_STATIC, PERM_RW);
     const uint64_t address = nvn_gpu_va_alloc(bytes, NVN_POOL_PAGE_SIZE);
     const int ok = cpu && address && nvn_gpu_map_range(address, cpu, bytes);
     if (!ok && address) nvn_gpu_va_free(address, bytes);
-    pm_unlock(&objs_lock);
     if (!ok) {
         LOG_LIMIT(QUEUE_LOG_LIMIT, "nvn-native: queue pool of %llu bytes cannot be allocated and mapped\n",
                   (unsigned long long)bytes);
@@ -902,10 +920,12 @@ static void pool_unmap_ranges(const MemoryPoolRec* p) {
     nvn_gpu_unmap_range(p->gpu_address, p->storage, p->size);
     nvn_gpu_unmap_range(p->block_linear_address, p->storage, p->size);
 }
-/* Files the record of a pool that Initialize made. Takes objs_lock exclusive, for the object table. A replaced live
-   pool record gives up its GPU mappings, page table and GPU address after the unlock. 1 on success; 0 when the buffer
-   index cannot take the pool, after it removes the object record again. */
+/* Files the record of a pool that Initialize made. Takes virtual_map_lock then objs_lock exclusive, for the object
+   table. A replaced live pool record gives up its GPU mappings, page table and GPU address after the objs_lock
+   unlock, still under virtual_map_lock. 1 on success; 0 when the buffer index cannot take the pool, after it removes
+   the object record again. */
 static int pool_record_put(u64 pool, const MemoryPoolRec* rec) {
+    pm_lock(&virtual_map_lock);
     objs_lock_take();
     MemoryPoolRec replaced = {0};
     int has_replaced = 0;
@@ -935,6 +955,7 @@ static int pool_record_put(u64 pool, const MemoryPoolRec* rec) {
         pool_unmap_ranges(&replaced);
         nvn_gpu_va_free(replaced.gpu_address, memory_pool_va_size(replaced.flags, replaced.size));
     }
+    pm_unlock(&virtual_map_lock);
     if (old_kind != NVN_OBJ_NONE) nvn_asagiri_object_removed(old_kind, pool, old_gen);
     nvn_asagiri_object_changed(NVN_OBJ_MEMORY_POOL, pool, generation);
     if (removed) nvn_asagiri_object_removed(NVN_OBJ_MEMORY_POOL, pool, generation);
@@ -1021,10 +1042,12 @@ static void h_memory_pool_initialize(CPU* c, u64 entry) {
 static void h_memory_pool_finalize(CPU* c, u64 entry) {
     (void)entry;
     const u64 pool = c->x[0];
+    pm_lock(&virtual_map_lock);
     objs_lock_take();
     const NvnObj* o = nvn_objtab_find(&objs, pool);
     if (!o || o->kind != NVN_OBJ_MEMORY_POOL) {
         pm_unlock(&objs_lock);
+        pm_unlock(&virtual_map_lock);
         return;
     }
     /* The copy takes the page table: nvn_objtab_remove frees only the record data. */
@@ -1034,6 +1057,7 @@ static void h_memory_pool_finalize(CPU* c, u64 entry) {
     pm_unlock(&objs_lock);
     pool_unmap_ranges(&p);
     nvn_gpu_va_free(p.gpu_address, memory_pool_va_size(p.flags, p.size));
+    pm_unlock(&virtual_map_lock);
     if (removed) nvn_asagiri_object_removed(NVN_OBJ_MEMORY_POOL, pool, generation);
 }
 /* Record the identity before rec_obj can replace a different kind at the same guest address. */
@@ -1074,33 +1098,55 @@ MEMORY_POOL_GETTER(get_size, p->size)
    names no physical pool. The handler owns the page table that finalize clears. */
 #define POOL_MAP_VIRTUAL_LOG_LIMIT 32u /* log lines for the faults of nvnMemoryPoolMapVirtual */
 
-/* Caller holds objs_lock. Applies one checked request to the page table and the GPU page table. */
-static int apply_virtual_range(MemoryPoolRec* pool, const NvnMapVirtualRange* range) {
+/* Caller holds virtual_map_lock and objs_lock. Applies one checked request to the page table and the GPU page table,
+   releasing objs_lock around each GPU map or unmap and checking the pool generation again on relock. If the pool was
+   replaced or finalized, it unmaps any newly mapped page after the unlock and returns 0. */
+static int apply_virtual_range(MemoryPoolRec* pool, u64 pool_addr, uint32_t generation,
+                               const NvnMapVirtualRange* range) {
     static const char* const name = "nvnMemoryPoolMapVirtual";
     for (uint32_t i = 0; i < range->pages; i++) {
         const uint64_t offset = (uint64_t)i * NVN_POOL_VIRTUAL_PAGE_SIZE;
         const uint64_t gva = range->virtual_base + offset;
-        uint64_t* slot = &pool->page_cpu[(gva - pool->gpu_address) / NVN_POOL_VIRTUAL_PAGE_SIZE];
-        if (*slot) {
-            nvn_gpu_unmap_range(gva, *slot, NVN_POOL_VIRTUAL_PAGE_SIZE);
-            *slot = 0;
+        const size_t slot_index = (size_t)((gva - pool->gpu_address) / NVN_POOL_VIRTUAL_PAGE_SIZE);
+        const uint64_t old_cpu = pool->page_cpu[slot_index];
+        if (old_cpu) {
+            pool->page_cpu[slot_index] = 0;
+            pm_unlock(&objs_lock);
+            nvn_gpu_unmap_range(gva, old_cpu, NVN_POOL_VIRTUAL_PAGE_SIZE);
+            pm_lock(&objs_lock);
+            const NvnObj* o = nvn_objtab_find(&objs, pool_addr);
+            if (!o || o->kind != NVN_OBJ_MEMORY_POOL || !o->data || o->generation != generation) return 0;
+            pool = o->data;
         }
         if (range->physical_base) {
             const uint64_t cpu = range->physical_base + offset;
-            if (!nvn_gpu_map_range(gva, cpu, NVN_POOL_VIRTUAL_PAGE_SIZE)) {
+            pm_unlock(&objs_lock);
+            const int mapped = nvn_gpu_map_range(gva, cpu, NVN_POOL_VIRTUAL_PAGE_SIZE);
+            if (!mapped) {
+                pm_lock(&objs_lock);
                 LOG_LIMIT(POOL_MAP_VIRTUAL_LOG_LIMIT, "nvn-native: %s gva=%llx cpu=%llx cannot be mapped\n",
                           name, (unsigned long long)gva, (unsigned long long)cpu);
                 return 0;
             }
-            *slot = cpu;
+            pm_lock(&objs_lock);
+            const NvnObj* o = nvn_objtab_find(&objs, pool_addr);
+            if (!o || o->kind != NVN_OBJ_MEMORY_POOL || !o->data || o->generation != generation) {
+                pm_unlock(&objs_lock);
+                nvn_gpu_unmap_range(gva, cpu, NVN_POOL_VIRTUAL_PAGE_SIZE);
+                pm_lock(&objs_lock);
+                return 0;
+            }
+            pool = o->data;
+            pool->page_cpu[slot_index] = cpu;
         }
     }
     return 1;
 }
 
-/* Caller holds objs_lock and confirmed that requests[0, batch) is readable. Checks the whole batch before it changes a
-   page, so a bad request leaves the batch unapplied; batches before it stay. */
-static int map_virtual_batch(MemoryPoolRec* pool, u64 pool_addr, u64 requests, u32 batch, u32 first_index) {
+/* Caller holds virtual_map_lock and objs_lock and confirmed that requests[0, batch) is readable. Checks the whole
+   batch before it changes a page, so a bad request leaves the batch unapplied; batches before it stay. */
+static int map_virtual_batch(MemoryPoolRec* pool, u64 pool_addr, uint32_t generation, u64 requests, u32 batch,
+                             u32 first_index) {
     static const char* const name = "nvnMemoryPoolMapVirtual";
     NvnMapVirtualRange ranges[NVN_POOL_MAP_VIRTUAL_BATCH];
     for (u32 i = 0; i < batch; i++) {
@@ -1140,23 +1186,26 @@ static int map_virtual_batch(MemoryPoolRec* pool, u64 pool_addr, u64 requests, u
         ranges[i].physical_base = physical->storage + ranges[i].physical_offset;
     }
     for (u32 i = 0; i < batch; i++)
-        if (ranges[i].pages && !apply_virtual_range(pool, &ranges[i])) return 0;
+        if (ranges[i].pages && !apply_virtual_range(pool, pool_addr, generation, &ranges[i])) return 0;
     return 1;
 }
 
 static void h_memory_pool_map_virtual(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnMemoryPoolMapVirtual";
+    pm_lock(&virtual_map_lock);
     objs_lock_take();
-    NvnObj* o = nvn_objtab_find(&objs, c->x[0]);
+    const u64 pool_addr = c->x[0];
+    NvnObj* o = nvn_objtab_find(&objs, pool_addr);
     MemoryPoolRec* pool = o && o->kind == NVN_OBJ_MEMORY_POOL ? o->data : NULL;
+    const uint32_t generation = pool ? o->generation : 0u;
     const u32 count = (u32)c->x[1];
     const u64 requests = c->x[2];
     int ok = 1;
     /* A count of 0 gives true for a virtual pool, as the library's loop does. A normal pool returns false. */
     if (!pool || !(pool->flags & NVN_POOL_VIRTUAL)) {
         LOG_LIMIT(POOL_MAP_VIRTUAL_LOG_LIMIT, "nvn-native: %s pool=%llx is not a virtual pool\n",
-                  name, (unsigned long long)c->x[0]);
+                  name, (unsigned long long)pool_addr);
         ok = 0;
     }
     for (u32 done = 0; ok && done < count;) {
@@ -1165,15 +1214,16 @@ static void h_memory_pool_map_virtual(CPU* c, u64 entry) {
         if (!native_guest_readable(at, (u64)batch * NVN_POOL_MAP_VIRTUAL_REQUEST_BYTES)) {
             LOG_LIMIT(POOL_MAP_VIRTUAL_LOG_LIMIT,
                       "nvn-native: %s pool=%llx requests=%llx count=%u are unreadable\n",
-                      name, (unsigned long long)c->x[0], (unsigned long long)at, batch);
+                      name, (unsigned long long)pool_addr, (unsigned long long)at, batch);
             ok = 0;
             break;
         }
-        ok = map_virtual_batch(pool, c->x[0], at, batch, done);
+        ok = map_virtual_batch(pool, pool_addr, generation, at, batch, done);
         done += batch;
     }
     c->x[0] = (u64)ok;
     pm_unlock(&objs_lock);
+    pm_unlock(&virtual_map_lock);
 }
 
 /* The event builder (pool, offset). A builder that the game never gave to SetDefaults starts zero, as calloc gives. */
@@ -1331,11 +1381,6 @@ static void h_event_signal(CPU* c, u64 entry) {
 static void host_cache_range_noop(const char* name) {
     LOG_LIMIT(1, "nvn-native: %s is a no-op (the renderer reads the same host memory)\n", name);
 }
-static void h_buffer_invalidate_mapped_range(CPU* c, u64 entry) {
-    (void)c;
-    (void)entry;
-    host_cache_range_noop("nvnBufferInvalidateMappedRange");
-}
 /* Caller holds objs_lock. A mapped flush moves no bytes, but cached images can still contain old data.
    Snapshot the CPU address here and publish to its GPU aliases after releasing the lock. */
 static u64 mapped_flush_address(u64 handle, u64 offset, u64 size) {
@@ -1346,16 +1391,43 @@ static u64 mapped_flush_address(u64 handle, u64 offset, u64 size) {
 }
 static void h_memory_pool_flush_mapped_range(CPU* c, u64 entry) {
     (void)entry;
-    const u64 size = c->x[2];
+    const u64 handle = c->x[0], offset = c->x[1], size = c->x[2];
+    u64 cpu = 0, gpu_addr = 0, bl_addr = 0;
     objs_lock_take();
-    const u64 cpu = mapped_flush_address(c->x[0], c->x[1], size);
+    const MemoryPoolRec* pool = known_record(handle, NVN_OBJ_MEMORY_POOL);
+    if (pool && size && nvn_pool_range_fits(pool->size, offset, size)) {
+        const u64 base = nvn_memory_pool_map(pool->flags, pool->storage);
+        if (base) cpu = base + offset;
+        if (pool->gpu_address && offset <= UINT64_MAX - pool->gpu_address)
+            gpu_addr = pool->gpu_address + offset;
+        if (pool->block_linear_address && offset <= UINT64_MAX - pool->block_linear_address)
+            bl_addr = pool->block_linear_address + offset;
+    }
     pm_unlock(&objs_lock);
     if (cpu) gpu_mem_written_cpu(cpu, size);
+    if (gpu_addr) nvn_asagiri_range_need_write(gpu_addr, size);
+    if (bl_addr) nvn_asagiri_range_need_write(bl_addr, size);
 }
 static void h_memory_pool_invalidate_mapped_range(CPU* c, u64 entry) {
-    (void)c;
     (void)entry;
-    host_cache_range_noop("nvnMemoryPoolInvalidateMappedRange");
+    if (!nvn_asagiri_active()) {
+        host_cache_range_noop("nvnMemoryPoolInvalidateMappedRange");
+        return;
+    }
+    const u64 handle = c->x[0], offset = c->x[1], size = c->x[2];
+    if (!size) return;
+    u64 gpu_addr = 0, bl_addr = 0;
+    objs_lock_take();
+    const MemoryPoolRec* pool = known_record(handle, NVN_OBJ_MEMORY_POOL);
+    if (pool && nvn_pool_range_fits(pool->size, offset, size)) {
+        if (pool->gpu_address && offset <= UINT64_MAX - pool->gpu_address)
+            gpu_addr = pool->gpu_address + offset;
+        if (pool->block_linear_address && offset <= UINT64_MAX - pool->block_linear_address)
+            bl_addr = pool->block_linear_address + offset;
+    }
+    pm_unlock(&objs_lock);
+    if (gpu_addr) nvn_asagiri_range_need_read(gpu_addr, size);
+    if (bl_addr) nvn_asagiri_range_need_read(bl_addr, size);
 }
 
 /* Store the memory pool generation and give the descriptor pool a fresh native epoch. */
@@ -1600,17 +1672,50 @@ static void h_buffer_finalize(CPU* c, u64 entry) {
     }
     pm_unlock(&objs_lock);
 }
+static void h_buffer_invalidate_mapped_range(CPU* c, u64 entry) {
+    (void)entry;
+    if (!nvn_asagiri_active()) {
+        host_cache_range_noop("nvnBufferInvalidateMappedRange");
+        return;
+    }
+    const u64 offset = c->x[1], size = c->x[2];
+    if (!size) return;
+    u64 gpu_addr = 0, bl_addr = 0;
+    objs_lock_take();
+    const BufferRec* b = NULL;
+    const MemoryPoolRec* pool = buffer_pool(c->x[0], "BufferInvalidateMappedRange", &b);
+    if (pool && nvn_pool_range_fits(b->size, offset, size)) {
+        const u64 pool_offset = b->offset + offset;
+        if (pool->gpu_address && pool_offset <= UINT64_MAX - pool->gpu_address)
+            gpu_addr = pool->gpu_address + pool_offset;
+        if (pool->block_linear_address && pool_offset <= UINT64_MAX - pool->block_linear_address)
+            bl_addr = pool->block_linear_address + pool_offset;
+    }
+    pm_unlock(&objs_lock);
+    if (gpu_addr) nvn_asagiri_range_need_read(gpu_addr, size);
+    if (bl_addr) nvn_asagiri_range_need_read(bl_addr, size);
+}
 static void h_buffer_flush_mapped_range(CPU* c, u64 entry) {
     (void)entry;
     const u64 offset = c->x[1], size = c->x[2];
     if (!size) return;
+    u64 cpu = 0, gpu_addr = 0, bl_addr = 0;
     objs_lock_take();
     const BufferRec* b = NULL;
-    u64 cpu = 0;
-    if (buffer_pool(c->x[0], "BufferFlushMappedRange", &b) && nvn_pool_range_fits(b->size, offset, size))
-        cpu = mapped_flush_address(b->pool, b->offset + offset, size);
+    const MemoryPoolRec* pool = buffer_pool(c->x[0], "BufferFlushMappedRange", &b);
+    if (pool && nvn_pool_range_fits(b->size, offset, size)) {
+        const u64 pool_offset = b->offset + offset;
+        const u64 base = nvn_memory_pool_map(pool->flags, pool->storage);
+        if (base) cpu = base + pool_offset;
+        if (pool->gpu_address && pool_offset <= UINT64_MAX - pool->gpu_address)
+            gpu_addr = pool->gpu_address + pool_offset;
+        if (pool->block_linear_address && pool_offset <= UINT64_MAX - pool->block_linear_address)
+            bl_addr = pool->block_linear_address + pool_offset;
+    }
     pm_unlock(&objs_lock);
     if (cpu) gpu_mem_written_cpu(cpu, size);
+    if (gpu_addr) nvn_asagiri_range_need_write(gpu_addr, size);
+    if (bl_addr) nvn_asagiri_range_need_write(bl_addr, size);
 }
 static void h_buffer_map(CPU* c, u64 entry) {
     (void)entry;
@@ -5799,10 +5904,34 @@ static void h_command_buffer_bind_images(CPU* c, u64 entry) {
 /* The device word at +0x1A00 is 1, set at device init. nvnCommandBufferInitialize copies it to cb+0x70 bit 4, and
    no writer clears it. So every texture bind sends the descriptor flag word. */
 #define NVN_TEXTURE_DESCRIPTOR_FLAG 1
+int g_perf_replay_fast;
+static void replay_vk_enter(NvnNativeReplayHost* host) {
+    if ((g_perf_replay_fast & NVN_REPLAY_FAST_VKLOCK_SPAN) && !host->vk_held && g_renderer && g_renderer->replay_lock) {
+        g_renderer->replay_lock(1);
+        host->vk_held = 1;
+    }
+}
+static void replay_vk_leave(NvnNativeReplayHost* host) {
+    if (host && host->vk_held) {
+        host->vk_held = 0;
+        g_renderer->replay_lock(0);
+    }
+}
+
+static inline void maxwell3d_method_fast(GpuChannel* ch, u32 m, u32 v, int last) {
+    m &= 0xfff;
+    if ((g_perf_replay_fast & NVN_REPLAY_FAST_LIST_REDUND) && m != MAXWELL3D_TRANSFORM_FEEDBACK_ENABLED &&
+        m < MAXWELL3D_SHADOW_FIRST && !ch->cb_n && ch->r3d[m] == v && maxwell3d_plain_same(ch, m)) return;
+    maxwell3d_method(ch, m, v, last);
+}
+
 static void replay_host_method(void* ctx, uint32_t m, uint32_t v) {
-    maxwell3d_method(((NvnNativeReplayHost*)ctx)->channel, m, v, REPLAY_METHOD_LAST);
+    replay_vk_enter(ctx);
+    maxwell3d_method_fast(((NvnNativeReplayHost*)ctx)->channel, m, v, REPLAY_METHOD_LAST);
 }
 static void replay_host_channel_method(void* ctx, uint32_t sub, uint32_t m, uint32_t v) {
+    if (sub || m < PULLER_NON_PULLER_METHODS) replay_vk_leave(ctx);
+    else replay_vk_enter(ctx);
     gpu_channel_method(((NvnNativeReplayHost*)ctx)->channel, sub, m, v, REPLAY_METHOD_LAST);
 }
 static uint32_t replay_host_read_register(void* ctx, uint32_t m) {
@@ -5810,10 +5939,19 @@ static uint32_t replay_host_read_register(void* ctx, uint32_t m) {
     return m < GPU_ENGINE_METHODS ? ch->r3d[m] : 0;
 }
 static const NvnOpList* replay_host_find_list(void* ctx, uint64_t handle) {
-    (void)ctx;
+    NvnNativeReplayHost* host = ctx;
+    const int cache = g_perf_replay_fast & NVN_REPLAY_FAST_LIST_REDUND;
+    const unsigned slot = nvn_list_slot(handle);
+    if (cache && host->list_cache[slot].handle == handle && host->list_cache[slot].list)
+        return host->list_cache[slot].list;
+    replay_vk_leave(host);
     pm_lock(&lists_lock);
     const NvnOpList* list = nvn_list_find(&lists, handle);
     pm_unlock(&lists_lock);
+    if (cache && list) {
+        host->list_cache[slot].handle = handle;
+        host->list_cache[slot].list = list;
+    }
     return list;
 }
 /* The replay thread owns the bind table; no lock is needed. A bind is state of the command buffer in the game, so the
@@ -5985,6 +6123,7 @@ static int replay_host_bind_buffer(void* ctx, const NvnOpBindBuffer* op) {
 /* Native side consumers of the bind ops: the record is checked for liveness, the raw op carries the bind values. */
 static int replay_host_bind_texture_native(void* ctx, const NvnOpBindTexture* op, const NvnNativeBindTexture* native) {
     NvnNativeReplayHost* host = ctx;
+    replay_vk_leave(host);
     objs_lock_take_shared();
     const int ok = op && native && native_bind_texture_valid(native);
     pm_unlock_shared(&objs_lock);
@@ -5999,6 +6138,7 @@ static int replay_host_bind_texture_native(void* ctx, const NvnOpBindTexture* op
 }
 static int replay_host_bind_buffer_native(void* ctx, const NvnOpBindBuffer* op, const NvnNativeBindBuffer* native) {
     NvnNativeReplayHost* host = ctx;
+    replay_vk_leave(host);
     objs_lock_take_shared();
     const int ok = op && native && native_bind_buffer_valid(native);
     pm_unlock_shared(&objs_lock);
@@ -6062,10 +6202,11 @@ static void replay_stream_method(GpuChannel* ch, uint32_t subchannel, uint32_t m
     if (subchannel || method < PULLER_NON_PULLER_METHODS)
         gpu_channel_method(ch, subchannel, method, value, last);
     else
-        maxwell3d_method(ch, method, value, last);
+        maxwell3d_method_fast(ch, method, value, last);
 }
 /* Sends the builder words of one bind group. A damaged stream is a refusal, and the words sent before it stay. */
 static int replay_bind_words(NvnNativeReplayHost* host, const uint32_t* words, uint32_t count) {
+    replay_vk_enter(host);
     NvnWordStream stream = {0};
     for (uint32_t i = 0; i < count; i++) {
         uint32_t method, value;
@@ -6073,6 +6214,7 @@ static int replay_bind_words(NvnNativeReplayHost* host, const uint32_t* words, u
         int result = nvn_word_stream_next(&stream, words[i], &method, &value, &last);
         if (result < 0) return 0;
         if (result == 1) {
+            if (stream.subchannel || method < PULLER_NON_PULLER_METHODS) replay_vk_leave(host);
             replay_stream_method(host->channel, stream.subchannel, method, value, last);
             host->bind_methods++;
         }
@@ -6087,6 +6229,7 @@ static uint64_t g_replay_draws;
 static NvnWordSink g_replay_sink;
 static void replay_sink_method(void* ctx, uint32_t subchannel, uint32_t method, uint32_t value, int last) {
     NvnNativeReplayHost* host = ctx;
+    if (subchannel || method < PULLER_NON_PULLER_METHODS) replay_vk_leave(host);
     replay_stream_method(host->channel, subchannel, method, value, last);
     host->bind_methods++;
 }
@@ -6358,7 +6501,7 @@ static void replay_bind_send_all(NvnNativeReplayHost* host) {
     replay_bind_send_textures(host);
 }
 /* The replay thread writes these without a lock. The first draw and the first dispatch of the run get one log line. */
-static int replay_host_draw_sent(void* ctx, const NvnOpDraw* op) {
+static int replay_draw_body(void* ctx, const NvnOpDraw* op) {
     NvnNativeReplayHost* host = ctx;
     if (op->kind >= (uint32_t)NVN_DRAW_KIND_COUNT) return 0;
     /* SNX_ARCEUS_PERF_REPLAY=2: the words go to the engine as they are built, but not a timed draw's (PERF-29 times
@@ -6404,6 +6547,13 @@ static int replay_host_draw_sent(void* ctx, const NvnOpDraw* op) {
     }
     return 1;
 }
+static int replay_host_draw_sent(void* ctx, const NvnOpDraw* op) {
+    NvnNativeReplayHost* host = ctx;
+    replay_vk_enter(host);
+    int result = replay_draw_body(ctx, op);
+    if (host->vk_held && g_renderer->replay_yield) g_renderer->replay_yield();
+    return result;
+}
 /* SNX_ARCEUS_PERF_PROBES (PERF-29): every draw counted, one in PERF_REPLAY_SAMPLE timed whole and by its sends */
 static int replay_host_draw(void* ctx, const NvnOpDraw* op) {
     if (!g_perf_probes) return replay_host_draw_sent(ctx, op);
@@ -6432,9 +6582,10 @@ static int replay_host_draw(void* ctx, const NvnOpDraw* op) {
 static uint64_t dispatch_scratch_gpu;
 static uint8_t dispatch_scratch_ready, dispatch_scratch_failed;
 
-/* Allocates the arena at the first dispatch. It takes objs_lock for the shared state of the arena. */
+/* Allocates the arena at the first dispatch. It takes dispatch_scratch_lock for the shared state of the arena, not
+   objs_lock: the GPU map calls Asagiri range hooks. */
 static int dispatch_scratch_get(uint64_t* gpu) {
-    objs_lock_take();
+    pm_lock(&dispatch_scratch_lock);
     if (!dispatch_scratch_ready && !dispatch_scratch_failed) {
         uint64_t cpu = kmem_alloc(NVN_DISPATCH_SCRATCH_BYTES, MS_STATIC, PERM_RW);
         uint64_t address = nvn_gpu_va_alloc(NVN_DISPATCH_SCRATCH_BYTES, NVN_POOL_PAGE_SIZE);
@@ -6451,7 +6602,7 @@ static int dispatch_scratch_get(uint64_t* gpu) {
     }
     if (gpu) *gpu = dispatch_scratch_gpu;
     int ready = dispatch_scratch_ready;
-    pm_unlock(&objs_lock);
+    pm_unlock(&dispatch_scratch_lock);
     return ready;
 }
 
@@ -6521,6 +6672,7 @@ static int replay_host_dispatch(void* ctx, const NvnOpDispatch* op) {
         return 1;
     }
     uint64_t scratch_gpu = 0;
+    replay_vk_leave(host);
     if (!dispatch_scratch_get(&scratch_gpu)) {
         replay_dispatch_refuse(host, "arena", 0);
         return 1;
@@ -6678,10 +6830,11 @@ static int replay_host_bind_vertex_stream(void* ctx, const NvnOpBindVertexStream
     return 1;
 }
 static int replay_host_descriptor_pool(void* ctx, NvnOpCode op, const NvnOpPool* pool, uint64_t* gpu_base, uint32_t* count) {
-    (void)ctx;
+    NvnNativeReplayHost* host = ctx;
     if (!pool || !gpu_base || !count) return 0;
     const NvnObjKind kind = op == NVN_OP_SET_TEXTURE_POOL ? NVN_OBJ_TEXTURE_POOL : NVN_OBJ_SAMPLER_POOL;
     int ok = 0;
+    replay_vk_leave(host);
     objs_lock_take_shared();
     const int native_ok = !g_nvn_asagiri_native || (op != NVN_OP_SET_TEXTURE_POOL && op != NVN_OP_SET_SAMPLER_POOL) ||
                           native_descriptor_pool_valid(pool, kind);
@@ -6737,11 +6890,12 @@ static void replay_host_rt_fault(void* ctx, const char* what, uint64_t value) {
 }
 /* The textures are copied under the lock, so that the words are made without it.
    0 when a color or the depth texture is gone. depth is filled when op->depth.texture is not 0. */
-static int replay_host_targets(const NvnOpRenderTargets* op, NvnTexture textures[NVN_RENDER_TARGETS_MAX],
+static int replay_host_targets(NvnNativeReplayHost* host, const NvnOpRenderTargets* op, NvnTexture textures[NVN_RENDER_TARGETS_MAX],
                                NvnRtColor color[NVN_RENDER_TARGETS_MAX], NvnTexture* depth_texture,
                                NvnRtColor* depth) {
     int ok = 1;
     *depth = (NvnRtColor){0};
+    replay_vk_leave(host);
     objs_lock_take();
     for (uint32_t i = 0; ok && i < op->count; i++) {
         const NvnOpTarget* target = &op->color[i];
@@ -6786,7 +6940,7 @@ static int replay_host_render_targets(void* ctx, const NvnOpRenderTargets* op) {
         replay_host_rt_fault(ctx, "clip limit unknown", 0);
         return 0;
     }
-    if (!replay_host_targets(op, textures, color, &depth_texture, &depth)) {
+    if (!replay_host_targets(host, op, textures, color, &depth_texture, &depth)) {
         replay_host_rt_fault(ctx, "texture gone", op->count);
         return 0;
     }
@@ -6835,6 +6989,7 @@ static u64 replay_event_word(u64 event, uint32_t generation, const char* operati
 /* SignalEvent: the host writes the CPU word. The location only names a stage in the library; the replay is serial. */
 static int replay_host_signal_event(NvnNativeReplayHost* host, const NvnOpSignalEvent* op) {
     (void)host;
+    replay_vk_leave(host);
     objs_lock_take();
     const u64 word = replay_event_word(op->event, op->generation, "nvnCommandBufferSignalEvent");
     if (word) {
@@ -6848,6 +7003,7 @@ static int replay_host_signal_event(NvnNativeReplayHost* host, const NvnOpSignal
 
 static int replay_host_wait_event(NvnNativeReplayHost* host, const NvnOpWaitEvent* op) {
     (void)host;
+    replay_vk_leave(host);
     objs_lock_take();
     const u64 word = replay_event_word(op->event, op->generation, "nvnCommandBufferWaitEvent");
     if (word) {
@@ -6908,6 +7064,7 @@ static int replay_host_clear_texture(NvnNativeReplayHost* host, const NvnOpClear
     }
     NvnTexture texture = {0};
     int found = 0;
+    replay_vk_leave(host);
     objs_lock_take();
     const TextureRec* t = op->target.texture &&
                           nvn_objtab_valid(&objs, op->target.texture, op->target.generation)
@@ -6938,6 +7095,7 @@ static int replay_host_clear_texture(NvnNativeReplayHost* host, const NvnOpClear
 static int replay_host_copy_texture(NvnNativeReplayHost* host, const NvnOpCopyTexture* op) {
     NvnTexture src = {0}, dst = {0};
     int found = 0;
+    replay_vk_leave(host);
     objs_lock_take();
     const TextureRec* s = op->src.texture &&
                           nvn_objtab_valid(&objs, op->src.texture, op->src.generation)
@@ -6974,6 +7132,7 @@ static int replay_host_copy_texture(NvnNativeReplayHost* host, const NvnOpCopyTe
 static int replay_host_copy_buffer_texture(NvnNativeReplayHost* host, const NvnOpCopyBufferTexture* op) {
     NvnTexture texture = {0};
     int found = 0;
+    replay_vk_leave(host);
     objs_lock_take();
     const TextureRec* t = op->target.texture &&
                           nvn_objtab_valid(&objs, op->target.texture, op->target.generation)
@@ -7030,6 +7189,7 @@ static int replay_host_copy_buffer_texture(NvnNativeReplayHost* host, const NvnO
 static int replay_host_downsample(NvnNativeReplayHost* host, const NvnOpDownsample* op) {
     NvnTexture src = {0}, dst = {0};
     int found = 0;
+    replay_vk_leave(host);
     objs_lock_take();
     const TextureRec* s = op->src.texture &&
                           nvn_objtab_valid(&objs, op->src.texture, op->src.generation)
@@ -7141,6 +7301,7 @@ static void replay_host_fault(void* ctx, const char* what, uint64_t value) {
     LOG_LIMIT(REPLAY_LOG_LIMIT, "nvn-native: replay fault: %s (%llx)\n", what, (unsigned long long)value);
 }
 void nvn_native_replay_env(NvnNativeReplayHost* host, int window_origin_flip, NvnReplayEnv* env) {
+    if (g_perf_replay_fast & NVN_REPLAY_FAST_LIST_REDUND) memset(host->list_cache, 0, sizeof host->list_cache);
     *env = (NvnReplayEnv){.ctx = host, .method = replay_host_method, .read_register = replay_host_read_register,
                           .find_list = replay_host_find_list, .descriptor_pool = replay_host_descriptor_pool,
                           .bind_texture = replay_host_bind_texture,
@@ -7332,6 +7493,7 @@ static void h_sync_initialize(CPU* c, u64 entry) {
     s->syncpoint = 0;
     s->value = 0;
     s->serial = 0;
+    if (g_perf_overlap) nvn_overlap_sync_drop(&overlap_table, addr);
     c->x[0] = 1;
     pm_unlock(&objs_lock);
     notify_replaced(addr, old);
@@ -7343,6 +7505,7 @@ static void h_sync_finalize(CPU* c, u64 entry) {
     uint32_t generation = 0;
     objs_lock_take();
     const int removed = rec_remove(addr, NVN_OBJ_SYNC, NULL, &generation);
+    if (g_perf_overlap) nvn_overlap_sync_drop(&overlap_table, addr);
     pm_unlock(&objs_lock);
     if (removed) nvn_asagiri_object_removed(NVN_OBJ_SYNC, addr, generation);
 }
@@ -7494,10 +7657,17 @@ static void h_sync_wait(CPU* c, u64 entry) {
     NvnSyncWaitResult result = NVN_SYNC_WAIT_FAILED;
     int waited = 0;
     for (;;) {
-        const int reached = sync->state == NVN_SYNC_FENCED ? syncpoint_reached(sync->syncpoint, sync->value) : 0;
+        uint32_t want = sync->value;
+        const int early = g_perf_overlap && sync->state == NVN_SYNC_FENCED &&
+                          nvn_overlap_sync_get(&overlap_table, sync_addr, sync->serial, &want);
+        const int reached = sync->state == NVN_SYNC_FENCED ? syncpoint_reached(sync->syncpoint, want) : 0;
         const NvnSyncAction action = nvn_sync_wait_action(sync->state, reached);
         if (action == NVN_SYNC_ACTION_SIGNALED) {
             result = waited ? NVN_SYNC_WAIT_SATISFIED : NVN_SYNC_WAIT_SIGNALED;
+            if (early && g_perf_times) {
+                overlap_waits++;
+                if (!syncpoint_reached(sync->syncpoint, sync->value)) overlap_early++;
+            }
             break;
         }
         if (action == NVN_SYNC_ACTION_REFUSE) {
@@ -7518,7 +7688,7 @@ static void h_sync_wait(CPU* c, u64 entry) {
             handler_wait_end(wait_start);
             if (g_settings.nvn_measure) objs_holder_set();
         } else {
-            const uint32_t id = sync->syncpoint, value = sync->value;
+            const uint32_t id = sync->syncpoint, value = want;
             pm_unlock(&objs_lock);
             syncpt_wait(id, value, left);
             /* End the wait first: objs_lock_take counts a blocked take as lock time. */
@@ -7637,7 +7807,9 @@ static int frame_set_target(const FrameJob* job, const FrameParts* parts) {
     NvnNativeReplayHost host = {job->channel, NVN_REPLAY_CLIP_LIMIT};
     NvnReplayEnv env;
     nvn_native_replay_env(&host, job->window_origin_flip, &env);
-    return env.render_targets(env.ctx, &op);
+    int result = env.render_targets(env.ctx, &op);
+    replay_vk_leave(&host);
+    return result;
 }
 #define NVN_BLEND_TARGETS_LINE_PRESENTS 600u
 /* SNX_ARCEUS_NVN_BLEND_TARGETS: the frame job's blend binds by target, and one line every 600 presents with the
@@ -7670,9 +7842,7 @@ static void frame_replay_lists(const FrameJob* job, NvnReplayStats* stats, uint6
         host.dispatch_refusals = 0;
     } else {
         for (uint32_t i = 0; i < job->frame.handle_count; i++) {
-            pm_lock(&lists_lock);
-            const NvnOpList* list = nvn_list_find(&lists, job->frame.handles[i]);
-            pm_unlock(&lists_lock);
+            const NvnOpList* list = replay_host_find_list(&host, job->frame.handles[i]);
             if (!list) {
                 stats->faults++;
                 LOG_LIMIT(FRAME_LOG_LIMIT, "nvn-native: frame handle=%llx is not a live list\n",
@@ -7682,6 +7852,7 @@ static void frame_replay_lists(const FrameJob* job, NvnReplayStats* stats, uint6
             nvn_replay_list(&env, list, stats);
         }
     }
+    replay_vk_leave(&host);
     if (g_nvn_blend_targets) blend_targets_line(job, &host.blend);
     if (dispatches) *dispatches = host.dispatches;
     if (dispatch_refusals) *dispatch_refusals = host.dispatch_refusals;
@@ -7707,6 +7878,7 @@ int nvn_native_selftest_replay(GpuChannel* ch, uint64_t handle, int window_origi
         return -1;
     }
     nvn_replay_list(&env, list, stats);
+    replay_vk_leave(host);
     free(host);
     return 0;
 }
@@ -7718,8 +7890,8 @@ static void frame_end(const FrameJob* job) {
         perf_sub_frame_end(&g_perf, plat_ns());
     }
     /* Flushes and the first present still queue their increment behind the job's reports. */
-    if (!(job->kind == NVN_FRAME_PRESENT && (g_perf_pipe_overlap & 1) && g_renderer->stream_incr_overlap &&
-          g_renderer->stream_incr_overlap(job->channel->id))) {
+    if (g_perf_overlap || job->kind != NVN_FRAME_PRESENT || !(g_perf_pipe_overlap & 1) ||
+        !g_renderer->stream_incr_overlap || !g_renderer->stream_incr_overlap(job->channel->id)) {
         gpu_stream_incr(job->channel->id);
         if (g_renderer->stream_end) g_renderer->stream_end();
     }
@@ -7769,8 +7941,18 @@ static void frame_finish(FrameJob* job) {
         pm_unlock(&lists_lock);
     }
     frames_in_flight--;
+    uint32_t waits = 0, early = 0, peak = 0;
+    const int line = g_perf_overlap && g_perf_times && job->kind == NVN_FRAME_PRESENT && ++overlap_presents == 600;
+    if (line) {
+        waits = overlap_waits;
+        early = overlap_early;
+        peak = overlap_in_flight;
+        overlap_presents = overlap_waits = overlap_early = 0;
+        overlap_in_flight = frames_in_flight;
+    }
     pc_broadcast(&frame_done_cv); /* the image and the syncs are up to date */
     pm_unlock(&objs_lock);
+    if (line) LOG("perf-overlap: 600 presents, waits=%u early=%u max in flight=%u\n", waits, early, peak);
 }
 static int g_perf_ops; /* SNX_ARCEUS_PERF_OPS=1: frame_line logs the replayed counts by op code */
 
@@ -8077,6 +8259,12 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
     const uint32_t value = syncpt_promise(q->channel_id, 1);
     q->last_posted = value;
     q->has_posted = 1;
+    uint32_t early = 0; /* only a present's fence gets one: a flush or a finish is waited for whole */
+    int has_early = 0;
+    if (g_perf_overlap && target->kind == NVN_FRAME_PRESENT) {
+        NvnPresentValues* presents = nvn_overlap_queue(&overlap_table, queue_addr, 1);
+        has_early = presents ? nvn_present_values_post(presents, value, &early) : 0;
+    }
     for (uint32_t i = 0; i < job->frame.token_count; i++) {
         const NvnFrameToken* token = &job->frame.tokens[i];
         NvnObj* so = nvn_objtab_valid(&objs, token->sync, token->generation)
@@ -8087,8 +8275,10 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
         sync->syncpoint = q->channel_id;
         sync->value = value;
         sync->state = NVN_SYNC_FENCED;
+        if (g_perf_overlap) nvn_overlap_sync_set(&overlap_table, token->sync, sync->serial, has_early, early);
     }
     frames_in_flight++;
+    if (g_perf_overlap && frames_in_flight > overlap_in_flight) overlap_in_flight = frames_in_flight;
     pc_broadcast(&frame_done_cv); /* a PENDING waiter now has a fence to wait on */
     return job;
 }
@@ -8300,6 +8490,12 @@ static void queue_fence_sync(CPU* c, u64 entry) {
         sync->serial = fence_serial_next(sync); /* a newer fence replaces a token that another frame still holds */
         sync->syncpoint = q->channel_id;
         sync->value = nvn_sync_fence_value(q->has_posted, q->last_posted, syncpt_read(q->channel_id));
+        if (g_perf_overlap) {
+            uint32_t early = 0;
+            const NvnPresentValues* presents = nvn_overlap_queue(&overlap_table, c->x[0], 0);
+            const int has = presents && nvn_present_values_early(presents, sync->value, &early);
+            nvn_overlap_sync_set(&overlap_table, c->x[1], sync->serial, has, early);
+        }
         sync->state = NVN_SYNC_FENCED;
         pc_broadcast(&frame_done_cv); /* a PENDING waiter of an older token now sees the fence */
     }
@@ -8381,6 +8577,11 @@ static void h_queue_finish(CPU* c, u64 entry) {
 }
 /* QueueFinalize would destroy the queue and its channel; the host keeps the record to the process end. */
 static void h_queue_finalize(CPU* c, u64 entry) {
+    if (g_perf_overlap) {
+        objs_lock_take();
+        nvn_overlap_queue_drop(&overlap_table, c->x[0]);
+        pm_unlock(&objs_lock);
+    }
     (void)entry;
     LOG_LIMIT(QUEUE_LOG_LIMIT, "nvn-native: nvnQueueFinalize queue=%llx is not supported, the record stays\n",
               (unsigned long long)c->x[0]);

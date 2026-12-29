@@ -1217,6 +1217,7 @@ static size_t take(SnxJitService* s, SnxU64* pcs, SnxU64* taken, int* queue) {
 /* A compile thread: batch after batch until the service stops. A batch that leaves pcs queued wakes another thread
    for them */
 static void worker(SnxJitService* s) {
+    if (s->config.worker_start) s->config.worker_start();
 #ifdef __APPLE__
     (void)pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 #endif

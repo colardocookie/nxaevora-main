@@ -49,6 +49,7 @@ int g_perf_copyable_fast;
 static uint32_t g_vk_present;
 static uint32_t vk_buf_map_gen(void) { return 1; }
 static uint32_t vk_ww_epoch(void) { return 1; }
+#include "nx/gpu/vk/perf_small.h"
 static uint32_t g_perf_hold_walk;
 #include "nx/gpu/vk/landing.h"
 #include "nx/gpu/vk/readwatch.h"

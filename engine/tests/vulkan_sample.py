@@ -42,6 +42,7 @@ def between(text, first, last):
 
 
 HEAD = r'''
+#include "nx/gpu/vk/buf_fast.h"
 #include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/vk/uma_own.h"
 #include "nx/gpu/vk/stage_hash_skip.h"
@@ -54,6 +55,17 @@ int g_perf_stage_hash_skip;
 #include <stdlib.h>
 #include <string.h>
 typedef uint64_t u64;
+int g_perf_buf_fast, g_perf_draw, g_perf_bind;
+u64 g_perf_exact;
+static int g_perf_input, g_perf_input_missed, rel_hit, writing, drains, walks, slots;
+static u64 rel_gain;
+static int vk_release_pages_hit(u64 a, u64 n) { return rel_hit; }
+static u64 vk_release_gain_gen(void) { return rel_gain; }
+static int vk_release_writing(void) { return writing; }
+static void vk_release_need(u64 a, u64 n) { drains++; }
+static int vk_buf_pending(u64 a, u64 n) { walks++; return rel_hit; }
+
+PerfTimes g_perf;
 typedef uint32_t u32;
 typedef int32_t i32;
 typedef uint8_t u8;
@@ -96,7 +108,7 @@ static Vb g_vb[2];
 static struct { u32 idx; } g_vbi_one[1], *g_vbi = g_vbi_one;
 static u64 plat_ns(void) { return 0; }
 static int own_why(int why) { return why; }
-static u32 vb_slot(u64 gva, u32 len) { return (void)gva, (void)len, 0; }
+static u32 vb_slot(u64 gva, u32 len) { slots++; return (void)gva, (void)len, 0; }
 static u32 vb_new(u64 start, u32 len) {
     memset(&g_vb[1], 0, sizeof g_vb[1]);
     g_vb[1].start = start, g_vb[1].len = len;
@@ -126,7 +138,7 @@ static int gpu_mem_dirty_since(u64 gw, u64 a, u64 n) {
     return 0;
 }
 static u64 gpu_mem_generation(void) { return g_gpu_gen; }
-static const u8* entry_host(Vb* e, u64 gva, u64 len) { return (void)e, (void)len, no_host ? NULL : g_guest + (gva - GVA); }
+static const u8* entry_host(Vb* e, u64 gva, u64 len) { e->host_gen = g_vb_map_gen; return (void)len, no_host ? NULL : g_guest + (gva - GVA); }
 /* write tracking: a write the test made after since, or -1 once tracking is lost, as vk_written_since gives it */
 static int vk_written_since(const u8* host, u64 len, u32 since) {
     if (!g_ww) return -1;
@@ -219,7 +231,7 @@ static u64 vk_sample_hash(u64 gva, u64 len) {
     for (int k = 0; k < 62; k++) h = h * 31 + fnv(p + k * step, 32);
     return g_samples++, h;
 }
-static void drop_own(u32 i) { g_vb[i].own = 0, g_vb[i].buf = 0; }
+static void drop_own(u32 i) { own_pagehash_free(&g_vb[i]); g_vb[i].own = 0, g_vb[i].buf = 0; }
 /* the staged bytes become the entry's own buffer */
 static int make_own(u32 i, VkBuffer sb, u64 so, const u8* staged, int no_pass_split) {
     promotions++;
@@ -441,7 +453,46 @@ static void stage_hash_skip(void) {
     }
     g_perf_stage_hash_skip = 0;
 }
+static void fast_inputs(void) {
+    const u64 len = 16384;
+    reset(0, 1);
+    g_perf_buf_fast = 7;
+    settle(len, 9, 5);
+    Vb* e = &g_vb[1];
+    assert(e->own && e->page_hash && e->page_hash_n == 4);
+    unsigned hashes = g_hashes;
+    touch(4096, 1);
+    assert(draw(len, 1) == g_own && g_hashes == hashes + 1 && e->wseen == g_wclock);
+    VkBuffer b;
+    int used;
+    u64 off;
+    slots = drains = walks = 0;
+    shared_page = 1;
+    assert(vk_buf_get_input_exact(GVA, len, 4096, 4, &b, &off, &used));
+    assert(!used && !walks && slots == 1 && !drains);
+    writing = 1;
+    draw(len, 1);
+    assert(drains == 1);
+    writing = 0;
+    rel_gain++;
+    draw(len, 1);
+    assert(drains == 2);
+    g_vb_map_gen++;
+    touch(0, 1);
+    draw(len, 1);
+    assert(drains == 3 && e->page_hash_gen == g_vb_map_gen);
+    g_guest[8193] ^= 1;
+    touch(8193, 1);
+    assert(!memcmp(draw(len, 1), g_guest, len) && !e->page_hash && !e->own);
+    gfx_adds++;
+    rel_hit = 1;
+    g_vbi[0].idx = 0;
+    assert(vk_buf_get_input_exact(GVA, len, 4096, 4, &b, &off, &used));
+    assert(used && walks == 1 && e->len == 4096);
+    rel_hit = shared_page = g_perf_buf_fast = 0;
+}
 int main(void) {
+    fast_inputs();
     stage_hash_skip();
     sample_reuse();
     inpass_promotion();
@@ -614,9 +665,13 @@ def main():
     stamp = between(vk, "typedef struct {\n    u64 adds, gain_gen;", "} VkBufPending;")
     helpers = function(vk, "static inline int vk_buf_pending_valid(")
     helpers += function(vk, "static inline void vk_buf_pending_stamp(")
-    body = HEAD + stamp + vb + STUBS.replace("PENDING_HELPERS", helpers) + runs + patches
+    body = HEAD + stamp + vb + function(text, "static void own_pagehash_free(") + STUBS.replace("PENDING_HELPERS", helpers) + runs + patches
     body += function(text, "static int buf_get_owned(")
-    body += function(text, "static int buf_get(u64 gva, u64 len") + TESTS
+    for sig in ("static void own_pagehash_seed(", "static int own_pagehash_same(", "static u32 buf_index(",
+                "static int buf_get_slot(", "static int buf_get(u64 gva, u64 len", "static int buf_input(",
+                "int vk_buf_get_input_exact("):
+        body += function(text, sig)
+    body += TESTS
     with tempfile.TemporaryDirectory() as d:
         c = pathlib.Path(d) / "sample.c"
         c.write_text(body)
