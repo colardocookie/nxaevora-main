@@ -48,6 +48,14 @@ asagiri_result asagiri_destroy(asagiri* instance) {
     return ASAGIRI_RESULT_OK;
 }
 
+asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submission* submission,
+                                         const char** out_reason) {
+    (void)instance;
+    (void)submission;
+    (void)out_reason;
+    return ASAGIRI_RESULT_OK;
+}
+
 /* The shared header defines a fixed VK_SUCCESS submit mock. Rename it so this test can drive the result. */
 #define vk_submit_external_cbs asagiri_lifecycle_unused_submit
 #include "nvn_asagiri_test_mocks.h"
@@ -205,7 +213,15 @@ static void test_create_and_shutdown(void) {
     mock_info.callbacks.log(NULL, ASAGIRI_LOG_WARNING, "warning");
     mock_info.callbacks.log(NULL, ASAGIRI_LOG_ERROR, NULL);
     CHECK(mock_log_calls == log_before + 3);
-    mock_info.callbacks.command_buffers_ready(NULL, 1u, NULL, 0u);
+    AsagiriInFlight* in_flight = calloc(1, sizeof *in_flight);
+    CHECK(in_flight != NULL);
+    if (in_flight) {
+        in_flight->sync_token = 1u;
+        in_flight->fence = (VkFence)(uintptr_t)0x9999;
+        asagiri_in_flight_add(in_flight);
+        mock_info.callbacks.command_buffers_ready(NULL, 1u, NULL, 0u);
+        mock_info.callbacks.submission_done(NULL, 1u);
+    }
     mock_destroy_saw_active_closed = mock_destroy_saw_instance_null = 0;
     mock_destroy_hook = check_destroy_state;
     nvn_asagiri_shutdown();

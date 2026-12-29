@@ -9,6 +9,8 @@
 #include "nx/gpu/nvn/nvn_asagiri.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/shader/shader.h"
+#include "nx/hle/services/nvdrv.h"
+#include "nx/runtime/platform/log.h"
 #include <asagiri/asagiri.h>
 #include <stdlib.h>
 #include <string.h>
@@ -88,6 +90,15 @@ int g_perf_own_arena;
 void gmem_read_code_raw(u64 gva, void* dst, u64 size) {
     (void)gva;
     if (dst && size) memset(dst, 0, (size_t)size);
+}
+
+int nvn_pool_range_fits(u64 pool_size, u64 offset, u64 size) {
+    return offset <= pool_size && size <= pool_size - offset;
+}
+
+u64 nvn_memory_pool_map(u32 flags, u64 cpu_va) {
+    (void)flags;
+    return cpu_va;
 }
 
 int shader_vk_set(int stage) {
