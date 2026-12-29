@@ -270,6 +270,7 @@ static DebugStats unknown_machine(void) {
 }
 
 static void machine_thread(void* arg) {
+    plat_thread_role(PLAT_ROLE_BG);
     Nvml nvml = {0};
     uint8_t uuid[UUID_BYTES];
     int have_nvml, polled = 0;

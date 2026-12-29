@@ -43,23 +43,20 @@ static u8* g_ring;
 static int g_rec = -1; /* recording on the thread: 1, at once: 0, not decided yet: -1 */
 static VkCommandBuffer g_rec_cb;
 /* written by the producer: the end of what it has added, and the consumer: the end of what it has made */
-static u64 g_head;
-static char g_pad0[64];
-static u64 g_tail;
-static char g_pad1[64];
-static int g_sleep; /* the consumer waits on g_cv for more */
+SNX_CACHELINE_ALIGN static u64 g_head;
+SNX_CACHELINE_ALIGN static u64 g_tail;
+SNX_CACHELINE_ALIGN static int g_sleep; /* the consumer waits on g_cv for more */
 static PMutex g_m;
 static PCond g_cv;
 static PMutex g_sync_m;
 static PCond g_sync_cv;
-static u32 g_sync_waiters;
+SNX_CACHELINE_ALIGN static u32 g_sync_waiters;
 
 static void rec_thread(void* arg) {
+    plat_thread_role(PLAT_ROLE_RECORDER);
     u64 tail = 0;
     (void)arg;
     SNX_THREAD_NAME("Vulkan recorder");
-    (void)g_pad0;
-    (void)g_pad1;
     SNX_THREAD_NAME("vk record");
     if (g_settings.profiler) plat_prof_label_self("Vulkan recorder");
     for (;;) {

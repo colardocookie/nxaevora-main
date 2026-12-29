@@ -1002,6 +1002,7 @@ static void pipe_cs_job(CsPrepareJob* job, const CsPrepareWork* work) {
     if (g_perf_pipes) pipe_cs_job_log(work, ok, plat_ns());
 }
 static void pipe_worker(void* arg) {
+    plat_thread_role(PLAT_ROLE_BG);
 #ifdef __APPLE__
     /* One pool serves both background compilation and pipelines a draw is waiting for. */
     qos_class_t current = QOS_CLASS_UTILITY;
@@ -2267,6 +2268,7 @@ static void pf_load(void* arg) {
     __atomic_store_n(&g_pf.ship_ready, 1, __ATOMIC_RELEASE); /* the index and the view no longer change */
 }
 static void pf_load_thread(void* arg) {
+    plat_thread_role(PLAT_ROLE_BG);
     SNX_THREAD_NAME("pipeline load");
     pf_load(arg);
 }

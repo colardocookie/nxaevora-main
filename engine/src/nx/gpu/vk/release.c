@@ -15,6 +15,7 @@
    draws after it read the next frame's slots there, and vertices flew to other characters. So the stream holds its
    releases until it stops, at its end or at a wait (vk_release_submit), when the commands after them have read guest
    memory, and the ones no GPU work holds are performed then. */
+#include "nx/gpu/vk/perf_small.h"
 #include <stdlib.h>
 #include <string.h>
 #include "common/utilities/common.h"
@@ -28,6 +29,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/tracy.h" /* tests/vulkan_release.c stubs vk.h */
+#include "nx/gpu/vk/xfb_order.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/perf_sample.h"
 #include "nx/memory/own.h"
@@ -58,14 +60,15 @@ enum { PRED_NONE = -3, PRED_ZERO = -2, PRED_NONZERO = -1 };
 
 _Static_assert(RQ_N == REL_PM_RQ_N && RQ_N == REL_PM_SLOTS, "one release bucket per possible queue slot");
 static Release g_rq[RQ_N];
-static u64 g_rhead, g_rtail; /* releases queued, performed */
-static u64 g_rheld;          /* the first release the stream still holds: those from it on aren't performed yet */
+SNX_CACHELINE_ALIGN static u64 g_rhead; /* releases queued */
+SNX_CACHELINE_ALIGN static u64 g_rheld; /* first release still held by the stream */
 int g_perf_release_mask;
 static RelPageMask g_rpage_mask; /* under g_rlock */
-static u32 g_rperforming; /* dequeued payloads still writing guest memory, under g_rlock */
+SNX_CACHELINE_ALIGN static u64 g_rtail; /* releases performed */
+SNX_CACHELINE_ALIGN static u32 g_rperforming; /* dequeued payloads still writing guest memory, under g_rlock */
 static u32 g_ractive_payloads; /* excludes syncpoint increments, under g_rlock */
 static u32 g_rincr[SYNC_N];  /* increments queued per syncpoint */
-static PMutex g_rlock = PMUTEX_INIT;
+SNX_CACHELINE_ALIGN static PMutex g_rlock = PMUTEX_INIT;
 static PCond g_rcv;
 static int g_rthread;
 /* the guest pages queued payloads cover, so a read or write that meets none (almost all) skips the queue: added when a
@@ -155,6 +158,46 @@ static void write_timed(u64 gva, const void* src, u64 size) {
     perf_wait_note(PW_COPY, NULL, t2 - t1);
     perf_wait_note(PW_WRITTEN, NULL, t3 - t2);
 }
+/* One batch per outermost hold under vk_lock. Keep the first payload in g_rperforming through
+   publication so readers cannot observe an idle release queue while the stamps are missing. */
+#define NOTICE_N 4096u
+static u64 g_notice_gva[NOTICE_N], g_notice_size[NOTICE_N];
+static u32 g_notice_n, g_notice_depth;
+static int g_notice_open;
+static void write_deferred(u64 gva, const void* src, u64 size) {
+    if (!g_notice_open) {
+        gpu_mem_notice_begin();
+        g_notice_open = 1;
+        pm_lock(&g_rlock);
+        g_rperforming++;
+        pm_unlock(&g_rlock);
+    }
+    const u64 t0 = g_perf_probes ? plat_ns() : 0;
+    gmem_before_write(gva, size);
+    const u64 t1 = g_perf_probes ? plat_ns() : 0;
+    gmem_write_raw(gva, src, size);
+    if (g_perf_probes) {
+        const u64 t2 = plat_ns();
+        perf_wait_note(PW_HOOKS, NULL, t1 - t0);
+        perf_wait_note(PW_COPY, NULL, t2 - t1);
+    }
+    if (g_notice_n < NOTICE_N) {
+        g_notice_gva[g_notice_n] = gva;
+        g_notice_size[g_notice_n++] = size;
+    } else
+        gpu_mem_written_by(gva, size, GPU_WRITER_RELEASE);
+}
+static void notice_close(void) {
+    const u64 t0 = g_perf_probes ? plat_ns() : 0;
+    gpu_mem_written_many(g_notice_gva, g_notice_size, g_notice_n);
+    if (g_perf_probes) perf_wait_note(PW_WRITTEN, NULL, plat_ns() - t0);
+    g_notice_n = g_notice_open = 0;
+    gpu_mem_notice_end();
+    pm_lock(&g_rlock);
+    g_rperforming--;
+    if (g_rtail == g_rhead && !g_rperforming) __atomic_store_n(&g_gpu_releases, 0, __ATOMIC_RELEASE);
+    pm_unlock(&g_rlock);
+}
 static void perform(Release* r) {
     if (r->samples) { /* the count, as the report's structure size says: one word, or the value and the timestamp */
         const int timed = g_perf_probes;
@@ -169,7 +212,9 @@ static void perform(Release* r) {
     vk_result_begin();
     /* PERF-33: a release with gate 0 (nothing pending) was never registered, release() registers gated ones only */
     if (r->gva && r->gate && g_perf_probes) perf_sub_landed(&g_perf, r->gate, plat_ns());
-    if (r->gva && g_perf_probes)
+    if (r->gva && g_notice_depth)
+        write_deferred(r->gva, r->data, r->len);
+    else if (r->gva && g_perf_probes)
         write_timed(r->gva, r->data, r->len);
     else if (r->gva)
         gmem_write_by(r->gva, r->data, r->len, GPU_WRITER_RELEASE);
@@ -206,6 +251,10 @@ static void release_through(u64 gate, u64 cgate) {
     const u64 graphics = held ? plat_ns() : 0;
     vk_result_end();
     if (g_perf_probes) hold_phase(VKH_RELEASES);
+    /* Preserve per-write order diagnostics and detailed stamp accounting. */
+    const int batch = (g_perf_small & PSM_NOTICE) && g_perf_times <= 1 &&
+                      __atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) <= 0;
+    if (batch) g_notice_depth++;
     for (;;) {
         Release r;
         u64 r0 = held && g_perf_probes ? plat_ns() : 0, own = 0; /* PERF-29: a release's queue work and its own */
@@ -249,6 +298,7 @@ static void release_through(u64 gate, u64 cgate) {
                              r1 - r0 - (r.gva ? 0 : own));
         }
     }
+    if (batch && !--g_notice_depth && g_notice_open) notice_close();
     if (held) {
         const u64 end = plat_ns(), outputs = __atomic_load_n(&g_perf.wb_total, __ATOMIC_RELAXED) - outputs0;
         perf_caps_hold(&g_perf_caps, compute - held, graphics - compute, end - graphics);
@@ -261,8 +311,10 @@ static void release_through(u64 gate, u64 cgate) {
     vk_unlock();
     if (g_perf_times) perf_tail_freed(&g_perf, plat_ns());
 }
+u64 vk_release_gain_gen(void) { return __atomic_load_n(&g_rpages.gain_gen, __ATOMIC_ACQUIRE); }
 int vk_release_pages_hit(u64 gva, u64 len) { return len && pend_hit(&g_rpages, gva, len); } /* PERF-37 */
 static void release_thread(void* p) {
+    plat_thread_role(PLAT_ROLE_RELEASE);
     (void)p;
     SNX_THREAD_NAME("Vulkan release");
     t_release_thread = 1;
@@ -335,8 +387,8 @@ static void release(Release* r) {
     int full_unheld = 0;
     pm_lock(&g_rlock);
     if (g_rhead - g_rtail == RQ_N) { /* full: the oldest goes now, held or not */
+        full_unheld = !(g_perf_small & PSM_WAKE) || g_rheld != g_rhead;
         g_rheld = g_rhead;
-        full_unheld = 1;
         u64 oldest = g_rq[g_rtail % RQ_N].gate, coldest = g_rq[g_rtail % RQ_N].cgate;
         pm_unlock(&g_rlock);
         submit_through(oldest);
@@ -401,6 +453,10 @@ void vk_release_submit(void) {
     submit_through(gate);
     vk_unlock();
 }
+/* The stage cache checks for new enqueues and for payloads between dequeue and publication. */
+u64 vk_release_head(void) { return __atomic_load_n(&g_rhead, __ATOMIC_ACQUIRE); }
+int vk_release_writing(void) { return __atomic_load_n(&g_rperforming, __ATOMIC_ACQUIRE) != 0; }
+
 /* A graphics submit completed recording through submitted: let already-submitted
    GPU-gated releases drain on release_thread while keeping ungated ones held.
    Caller holds vk_lock and does not hold g_rlock. */
@@ -777,8 +833,6 @@ int vk_release_read(u64 gva, void* dst, u64 len) {
     vk_unlock();
     return r;
 }
-u64 vk_release_head(void) { return __atomic_load_n(&g_rhead, __ATOMIC_ACQUIRE); }
-int vk_release_writing(void) { return __atomic_load_n(&g_rperforming, __ATOMIC_ACQUIRE) != 0; }
 
 /* Non-blocking stream view of [gva, gva + len): queued releases overlaid on guest RAM,
    or guest RAM directly when no release is in flight or queued and no GPU result is pending. */

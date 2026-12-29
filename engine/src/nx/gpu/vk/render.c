@@ -39,6 +39,10 @@
 
 int g_perf_async_pipelines;
 #include "nx/gpu/vk/xfb_order.h"
+#include "nx/gpu/vk/tex_memo_fast.h"
+#include "nx/gpu/vk/buf_fast.h"
+#include "nx/gpu/vk/stage_memo.h"
+#include "nx/gpu/vk/capture_batch.h"
 #include "nx/gpu/vk/xs_batch.h"
 
 int g_perf_xs_batch;
@@ -161,6 +165,41 @@ static void perf_xfb(int cls, u64 size, u64 captured) {
     perf_copy_xfb(&g_perf_cp, cls, size, captured);
 }
 
+int g_perf_capture_batch;
+_Static_assert(GPU_CHANNELS * 4 <= VK_XFB_COUNTER_SLOTS, "one counter slot per possible pin");
+static struct {
+    VkBuffer buf;
+    VmaAllocation mem;
+    VkXfbBatch batch;
+    VkXfbCounterRing ring;
+    VkXfbChannel channel[GPU_CHANNELS]; /* renderer-only, outside the saved GpuChannel */
+    unsigned long long kept, ended, wraps, overlaps;
+} g_xfb;
+
+static void xfb_release(u32 id, u32 mask) {
+    VkXfbChannel* c = &g_xfb.channel[id];
+    for (unsigned i = 0; i < 4; i++)
+        if (mask >> i & 1) vk_xfb_ring_release_buf(&g_xfb.ring, &c->valid, c->slot, i);
+}
+
+void vk_xfb_drop(u32 id) {
+    if (!g_perf_capture_batch || id >= GPU_CHANNELS) return;
+    vk_lock();
+    xfb_release(id, 15);
+    vk_unlock();
+}
+
+void vk_xfb_reset(void) {
+    for (unsigned i = 0; i < GPU_CHANNELS; i++) xfb_release(i, 15);
+    vk_xfb_batch_reset(&g_xfb.batch); /* submitted writes still count toward the next wrap */
+}
+
+void vk_xfb_batch_line(void) {
+    LOG("perf-capture-batch: kept_open=%llu ended=%llu wraps=%llu overlaps=%llu\n",
+        g_xfb.kept, g_xfb.ended, g_xfb.wraps, g_xfb.overlaps);
+    g_xfb.kept = g_xfb.ended = g_xfb.wraps = g_xfb.overlaps = 0;
+}
+
 static void draw_pass_end(void);
 void vk_render_end(void) {
     draw_pass_end();
@@ -169,6 +208,8 @@ void vk_render_end(void) {
     if (!g_rp.open) return;
     const u64 t0 = g_perf_times ? plat_ns() : 0;
     g_rp.open = 0;
+    vk_stage_memo_bump();
+    if (g_perf_capture_batch) vk_xfb_batch_reset(&g_xfb.batch);
     VkCommandBuffer cb = vk_cmd();
     vk_query_pass_end(cb); /* a query begun in the pass ends in it */
     rec_CmdEndRendering(cb);
@@ -507,14 +548,10 @@ static int render_begin_empty(void) {
 
 /* Transform feedback's byte counters, a word for each of the 4 buffers: where a capture's end left each buffer, which
    the next draw's capture resumes from (3D 0x1D1; made at the first capture) */
-static struct {
-    VkBuffer buf;
-    VmaAllocation mem;
-} g_xfb;
 static int xfb_counters(void) {
     if (g_xfb.buf) return 1;
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                              .size = 16,
+                              .size = g_perf_capture_batch ? VK_XFB_COUNTER_SLOTS * 16u : 16u,
                               .usage = VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT,
                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
@@ -1451,6 +1488,8 @@ struct TexMemo {
     const GpuChannel* ch;
     u64 tic_base, tsc_base, gw, adds, gain_gen;
     u32 handle, surf_epoch, ww_epoch;
+    u32 wseen, map_gen;
+    const u8 *tic_host, *tsc_host;
     u32 tic[8], tsc[8];
     Surf* t;
     u8 disjoint;
@@ -1471,8 +1510,32 @@ static int tex_pending_valid(const TexMemo* m) {
                ? m->gain_gen == __atomic_load_n(&g_pend_any.gain_gen, __ATOMIC_RELAXED)
                : m->adds == __atomic_load_n(&g_pend_any.adds, __ATOMIC_RELAXED);
 }
-#define TEX_MEMO 1024
-static TexMemo g_tex_memo[TEX_MEMO];
+int g_perf_tex_memo_fast;
+static TexMemo g_tex_memo[2048][2];
+static u8 g_tex_victim[2048];
+
+static TexMemo* tex_memo_find(const GpuChannel* ch, u32 handle) {
+    const unsigned set = vk_tex_memo_index(handle, g_perf_tex_memo_fast);
+    TexMemo* ways = g_tex_memo[set];
+    if (!g_perf_tex_memo_fast) return ways;
+    return &ways[vk_tex_memo_way(ways[0].ch == ch && ways[0].handle == handle,
+                                ways[1].ch == ch && ways[1].handle == handle, &g_tex_victim[set])];
+}
+
+static int tex_headers_valid(TexMemo* m, u64 tic, u64 tsc) {
+    if (!g_perf_tex_memo_fast) return m->ww_epoch == vk_ww_epoch() && !g_gfx_img_any;
+    if (m->map_gen != vk_buf_map_gen()) return 0;
+    if (g_gfx_img_any && (vk_gfx_image_pending(tic, 32) || vk_gfx_image_pending(tsc, 32) ||
+                          (m->t && vk_gfx_image_pending(m->t->gva, m->t->size)))) return 0;
+    const u32 epoch = vk_ww_epoch();
+    if (m->ww_epoch != epoch) {
+        if (!vk_tex_memo_headers_clean(m->map_gen, vk_buf_map_gen(), vk_ww_active(), m->tic_host, m->tsc_host,
+                                       m->wseen, vk_written_since)) return 0;
+        m->ww_epoch = epoch;
+        m->wseen = vk_ww_now();
+    }
+    return 1;
+}
 static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
     u32* r = ch->r3d;
     if (r[0x48D]) {
@@ -1482,7 +1545,6 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
     }
     u64 tic_base = ((u64)r[0x55D] << 32) | r[0x55E], tsc_base = ((u64)r[0x557] << 32) | r[0x558];
     u64 tic_at = tic_base + (handle & 0xFFFFF) * 32ull, tsc_at = tsc_base + ((handle >> 20) & 0xFFF) * 32ull;
-    TexMemo* m = &g_tex_memo[(handle * 0x9E3779B1u) >> 22];
     u64 gw = gpu_mem_generation();
     x->handle = handle;
     x->have = 1;
@@ -1506,8 +1568,9 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
                   handle, r[0x55F], r[0x559]);
         return;
     }
+    TexMemo* m = tex_memo_find(ch, handle);
     if (m->t && m->ch == ch && m->handle == handle && m->tic_base == tic_base && m->tsc_base == tsc_base &&
-        m->surf_epoch == g_vk_surf_epoch && m->ww_epoch == vk_ww_epoch() && !g_gfx_img_any &&
+        m->surf_epoch == g_vk_surf_epoch && tex_headers_valid(m, tic_at, tsc_at) &&
         tex_pending_valid(m) &&
         (m->gw == gw || (!gpu_mem_dirty_since(m->gw, tic_at, 32) && !gpu_mem_dirty_since(m->gw, tsc_at, 32)))) {
         m->gw = gw;
@@ -1535,6 +1598,8 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
         }
     }
     if (g_perf_draw) g_perf.tex_miss++;
+    const u32 ws = g_perf_tex_memo_fast ? vk_ww_now() : 0;
+    const u32 map = g_perf_tex_memo_fast ? vk_buf_map_gen() : 0;
     vk_gmem_words(tic_at, x->tic, 8);
     vk_gmem_words(tsc_at, x->tsc, 8);
     x->t = vk_tex_from_tic(x->tic);
@@ -1555,6 +1620,12 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
         m->adds = __atomic_load_n(&g_pend_any.adds, __ATOMIC_RELAXED);
         m->surf_epoch = g_vk_surf_epoch;
         m->ww_epoch = vk_ww_epoch();
+        if (g_perf_tex_memo_fast) {
+            m->map_gen = map;
+            m->wseen = ws;
+            m->tic_host = gmem_host(tic_at, 32);
+            m->tsc_host = gmem_host(tsc_at, 32);
+        }
         vk_pend_copy_header(g_perf_pend_gain, m->tic, x->tic);
         vk_pend_copy_header(g_perf_pend_gain, m->tsc, x->tsc);
         m->t = x->t;
@@ -1887,37 +1958,61 @@ VkSampler vk_tex_bind_sampler(const u32* tsc, const u32* tic, const ShTex* st, i
     return vk_sampler(tc, raise, num != 0);
 }
 
+typedef struct CbCache {
+    u64 a, gw, frame, cs_adds, frame_id, age, retire;
+    u32 map_gen;
+    int frame_safe;
+    VkBufPending gfx;
+    u32 sz, epoch;
+    VkBuffer buf;
+    u64 off;
+} CbCache;
+
+static int cb_current(const CbCache* slot, u64 a, u32 sz, int multi) {
+    return a && slot->a == a && slot->epoch == g_vk_epoch && slot->sz >= sz &&
+           (!multi || (slot->map_gen == vk_buf_map_gen() && slot->retire == vk_buf_retire_gen())) &&
+           (slot->frame == vk_submit_number() || (multi && slot->frame_safe && slot->frame_id == vk_frame_id()));
+}
+
 /* a constant buffer's bytes for this draw, reused while the guest can't have changed them */
-static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
-    static struct {
-        u64 a, gw, frame, cs_adds;
-        VkBufPending gfx;
-        u32 sz, epoch;
-        VkBuffer buf;
-        u64 off;
-    } c[5][18];
+static int cb_get_ex(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf, u64* off, int* safe) {
+    static CbCache c[5][18][4];
+    static u64 age;
     u64 a = ch->cbind[stage][i];
+    const int multi = g_perf_stage_memo >= 3;
+    if (safe) *safe = 0;
+    if (multi && a) vk_release_need(a, sz);
+    CbCache* slot = &c[stage][i][0];
+    for (int way = 0; multi && way < 4; way++) {
+        CbCache* x = &c[stage][i][way];
+        if (x->a == a) {
+            slot = x;
+            break;
+        }
+        if (x->age < slot->age) slot = x;
+    }
+    if (multi) slot->age = ++age;
     int pending;
     /* checked as it is cached, with no compute or graphics result added since: none can cover it, and only a write of
        its memory leaves the copy stale. The pending checks were the most of cb_get's time in one game */
-    if (a && c[stage][i].a == a && c[stage][i].epoch == g_vk_epoch && c[stage][i].frame == vk_submit_number() &&
-        c[stage][i].sz >= sz && c[stage][i].cs_adds == vk_compute_adds() && vk_buf_pending_valid(&c[stage][i].gfx) &&
-        !gpu_mem_dirty_since(c[stage][i].gw, a, sz)) {
-        *buf = c[stage][i].buf;
-        *off = c[stage][i].off;
+    if (cb_current(slot, a, sz, multi) && slot->cs_adds == vk_compute_adds() && vk_buf_pending_valid(&slot->gfx) &&
+        !gpu_mem_dirty_since(slot->gw, a, sz)) {
+        if (safe) *safe = slot->frame_safe;
+        *buf = slot->buf;
+        *off = slot->off;
         return 1;
     }
     /* Pending compute results there land first. A pending graphics result is newer than the guest memory the checks
        below see: the buffer then comes from vk_buf_get_strict, which reads it on the GPU, and isn't cached */
     if (g_cs_any && a) vk_compute_mem_need(a, sz);
     pending = (g_gfx_any || g_gfx_held_any) && a && vk_buf_pending(a, sz);
-    if (!pending && a && c[stage][i].a == a && c[stage][i].epoch == g_vk_epoch &&
-        c[stage][i].frame == vk_submit_number() && c[stage][i].sz >= sz &&
-        !gpu_mem_dirty_since(c[stage][i].gw, a, sz)) {
+    if (!pending && cb_current(slot, a, sz, multi) &&
+        !gpu_mem_dirty_since(slot->gw, a, sz)) {
         /* A shorter request has not checked the tail of the cached binding. */
-        if ((g_perf_pend_gain & 1) && c[stage][i].sz == sz) vk_buf_pending_stamp(&c[stage][i].gfx, a, sz);
-        *buf = c[stage][i].buf;
-        *off = c[stage][i].off;
+        if ((g_perf_pend_gain & 1) && slot->sz == sz) vk_buf_pending_stamp(&slot->gfx, a, sz);
+        if (safe) *safe = slot->frame_safe;
+        *buf = slot->buf;
+        *off = slot->off;
         return 1;
     }
     perf_bind(PBK_CONST, 0);
@@ -1925,19 +2020,30 @@ static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf,
     perf_bind(PBK_OTHER, 0);
     if (!got) return 0;
     if (pending) {
-        c[stage][i].a = 0;
+        slot->a = 0;
         return 1;
     }
-    c[stage][i].a = a;
-    c[stage][i].cs_adds = vk_compute_adds();
-    vk_buf_pending_stamp(&c[stage][i].gfx, a, sz);
-    c[stage][i].gw = gpu_mem_generation();
-    c[stage][i].frame = vk_submit_number();
-    c[stage][i].sz = sz;
-    c[stage][i].epoch = g_vk_epoch;
-    c[stage][i].buf = *buf;
-    c[stage][i].off = *off;
+    if (multi) {
+        slot->frame_safe = a && vk_buf_frame_safe(a, sz, *buf, *off);
+        slot->frame_id = vk_frame_id();
+        slot->map_gen = vk_buf_map_gen();
+        slot->retire = vk_buf_retire_gen();
+        if (safe) *safe = slot->frame_safe;
+    }
+    slot->a = a;
+    slot->cs_adds = vk_compute_adds();
+    vk_buf_pending_stamp(&slot->gfx, a, sz);
+    slot->gw = gpu_mem_generation();
+    slot->frame = vk_submit_number();
+    slot->sz = sz;
+    slot->epoch = g_vk_epoch;
+    slot->buf = *buf;
+    slot->off = *off;
     return 1;
+}
+
+static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
+    return cb_get_ex(ch, stage, i, sz, buf, off, NULL);
 }
 
 /* the bytes of constant buffer i that stage s reads, as its descriptor binds them */
@@ -1964,16 +2070,29 @@ static void cb_prefetch(const GpuChannel* ch, int stage, const VkSh* s, int step
    the render scale, scale[1].x the terrain shine, .y the sky ambient, .z the contact shadows and .w the contact
    shadows debug view at 16), the 0,0,0,1 of attributes without data at 32 (float) and 48 (integer), and the zeros of
    an empty binding at 64 */
+static void stage_frame_values(u32 values[5]) {
+    float f[] = {g_vk_scale, vk_bls_terrain_shine(), vk_bls_sky_ambient(), vk_bls_contact_shadows(),
+                 vk_bls_contact_view() ? 1.0f : 0.0f};
+    memcpy(values, f, sizeof f);
+}
+
 static int frame_consts(VkBuffer* buf, u64* off) {
     static u64 frame = ~0ull, o;
     static VkBuffer b;
-    if (frame != vk_submit_number()) {
+    static u32 cached[5];
+    u32 values[5];
+    if (g_perf_stage_memo >= 3) stage_frame_values(values);
+    if (frame != vk_submit_number() || (g_perf_stage_memo >= 3 && memcmp(cached, values, sizeof cached))) {
         u8* p = vk_stage(80, vk_stage_align(), &b, &o);
         if (!p) return 0;
         float rs[4] = {1 / g_vk_scale, 1 / g_vk_scale, g_vk_scale, 0}, fa[4] = {0, 0, 0, 1};
         u32 ia[4] = {0, 0, 0, 1};
         float bls[4] = {vk_bls_terrain_shine(), vk_bls_sky_ambient(), vk_bls_contact_shadows(),
                         vk_bls_contact_view() ? 1.0f : 0.0f}; /* x the terrain shine (unit B), y the sky ambient (unit C), z the contact shadows (unit E), w 1 for the Contact shadows debug view */
+        if (g_perf_stage_memo >= 3) {
+            memcpy(cached, values, sizeof cached);
+            memcpy(bls, values + 1, sizeof bls);
+        }
         memcpy(p, rs, 16);
         memcpy(p + 16, bls, 16);
         memcpy(p + 32, fa, 16);
@@ -2515,20 +2634,210 @@ static VkDescriptorSet desc_set_cached(VkDescriptorSetLayout layout, DescWrites*
 }
 static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
-                                  DrawImages* images, u64 base_fs, u32* dyn_offs);
+                                  DrawImages* images, u64 base_fs, u32* dyn_offs, int* unsafe, VkStageMemo* memo);
+
+static int g_pg_draw;
+int g_perf_stage_memo;
+u64 g_vk_stage_memo_gen;
+u64 g_vk_stage_tex_gen;
+static VkStageMemo g_stage_memo[5][VK_STAGE_MEMO_SLOTS];
+static u64 stage_surface_gen(void) {
+    return g_perf_stage_memo >= 3 ? g_vk_stage_tex_gen : g_vk_stage_memo_gen;
+}
+static u64 g_stage_memo_hits, g_stage_memo_misses;
+
+void vk_stage_memo_reset(void) {
+    vk_stage_tex_bump();
+    vk_stage_memo_bump();
+    vk_stage_memo_invalidate_all(g_stage_memo);
+}
+
+void vk_stage_memo_line(u32 presents) {
+    u64 total = g_stage_memo_hits + g_stage_memo_misses;
+    LOG("perf-stage-memo: hits=%.1f/frame misses=%.1f/frame hit_rate=%.1f%%\n",
+        (double)g_stage_memo_hits / presents, (double)g_stage_memo_misses / presents,
+        total ? 100.0 * g_stage_memo_hits / total : 0.0);
+    g_stage_memo_hits = g_stage_memo_misses = 0;
+}
+
+static VkStageMemoClock stage_clock(void) {
+    const int gain = g_perf_stage_memo >= 2 && (g_perf_pend_gain & 1);
+    return (VkStageMemoClock){.map_gen = vk_buf_map_gen(),
+                              .frame_id = g_perf_stage_memo >= 3 ? (u32)vk_frame_id() : 0,
+                              .retire = g_perf_stage_memo >= 3 ? vk_buf_retire_gen() : 0,
+                              .gfx_gain_gen = gain ? vk_buf_gain_gen() : 0,
+                              .pending_gain_gen = gain ? __atomic_load_n(&g_pend_any.gain_gen, __ATOMIC_RELAXED) : 0,
+                              .release_head = vk_release_head(),
+                              .submit = vk_submit_number(),
+                              .gw = gpu_mem_generation(),
+                              .cs_adds = vk_compute_adds(),
+                              .gfx_adds = vk_buf_adds(),
+                              .pending_adds = __atomic_load_n(&g_pend_any.adds, __ATOMIC_RELAXED),
+                              .epoch = __atomic_load_n(&g_vk_epoch, __ATOMIC_RELAXED),
+                              .ww_epoch = vk_ww_epoch(),
+                              .surf_epoch = g_vk_surf_epoch,
+                              .present = g_vk_present};
+}
+
+static VkStageMemoKey stage_key(GpuChannel* ch, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n) {
+    const u32* r = ch->r3d;
+    u32 tcb = r[0x982] & 31;
+    const int stencil = draw_stencil_writes(r, zt);
+    VkStageMemoKey k = {.clock = stage_clock(),
+                        .shader_ptr = (uintptr_t)s,
+                        .channel = (uintptr_t)ch,
+                        .surf_gen = stage_surface_gen(),
+                        .multi = g_perf_stage_memo >= 3,
+                        .tic_base = ((u64)r[0x55D] << 32) | r[0x55E],
+                        .tsc_base = ((u64)r[0x557] << 32) | r[0x558],
+                        .tic_limit = r[0x55F],
+                        .tsc_limit = r[0x559],
+                        .linked_tsc = r[0x48D],
+                        .tcb = r[0x982],
+                        .cbuf_mask = s->si.cbuf_mask & 0x3ffffu,
+                        .tex_cb_mask = s->si.ntex && tcb < 18 ? 1u << tcb : 0,
+                        .zt_ptr = (uintptr_t)zt,
+                        .zt_writes_mask = (!!r[0x4BA]) | (stencil << 1),
+                        .nrt = n < 8 ? n : 8};
+    if (k.multi && stage == ST_FS) stage_frame_values(k.frame_values);
+    memcpy(&k.shift_bits, &g_scene_shift, 4);
+    k.aniso = g_vk_anisotropy;
+    for (u32 j = 0; rt && j < k.nrt; j++) k.rt_ptrs[j] = (uintptr_t)rt[j];
+    if (g_perf_stage_memo >= 2) {
+        k.dyn_cb_mask = k.cbuf_mask & vk_dyn_ubo_mask_stage(g_perf_dyn_ubo, shader_vk_set(stage), g_perf_own_arena);
+        k.gain_enabled = g_perf_pend_gain & 1;
+    }
+    for (u32 mask = vk_stage_static_mask(&k); mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
+        k.cbind[i] = ch->cbind[stage][i];
+        k.cbind_size[i] = ch->cbind_size[stage][i];
+    }
+    return k;
+}
+
+/* Recheck every byte range that contributed to the descriptor, including
+   the handle bank even when it is not an explicit shader uniform. */
+static int stage_clean(const GpuChannel* ch, int stage, const VkSh* s, const VkStageMemo* m) {
+    const VkStageMemoKey* k = &m->key;
+    if (m->tex_overflow) return 0;
+    for (u32 mask = vk_stage_static_mask(k); mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
+        u32 size = cb_range(ch, stage, s, i);
+        if (k->tex_cb_mask & (1u << i)) {
+            u32 bank = k->cbind_size[i] ? k->cbind_size[i] : 65536;
+            if (bank > size) size = bank;
+        }
+        if (gpu_mem_dirty_since(k->clock.gw, k->cbind[i], size)) return 0;
+    }
+    for (unsigned i = 0; i < m->ntex_tracked; i++)
+        if (gpu_mem_dirty_since(k->clock.gw, m->tex_tic[i], 32) ||
+            gpu_mem_dirty_since(k->clock.gw, m->tex_tsc[i], 32) ||
+            gpu_mem_dirty_since(k->clock.gw, m->tex_gva[i], m->tex_size[i])) return 0;
+    return 1;
+}
+
+static int stage_disjoint(const GpuChannel* ch, int stage, const VkSh* s, const VkStageMemoKey* k) {
+    for (u32 mask = vk_stage_static_mask(k); mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
+        u32 sz = cb_range(ch, stage, s, i);
+        if (k->tex_cb_mask & (1u << i)) {
+            u32 size = k->cbind_size[i] ? k->cbind_size[i] : 65536;
+            if (size > sz) sz = size;
+        }
+        if (pend_hit(&g_pend_any, k->cbind[i], sz) || vk_buf_pending(k->cbind[i], sz)) return 0;
+    }
+    return 1;
+}
+
+static int stage_texture_disjoint(const VkStageMemoKey* k, u32 handle, const Surf* t) {
+    return !pend_hit(&g_pend_any, k->tic_base + (handle & 0xfffff) * 32ull, 32) &&
+           !pend_hit(&g_pend_any, k->tsc_base + (handle >> 20) * 32ull, 32) &&
+           !pend_hit(&g_pend_any, t->gva, t->size);
+}
+
+/* Only the low offset is dynamic. The buffer, upper offset and range belong to the cached descriptor. */
+static int stage_live_offsets(const GpuChannel* ch, int stage, const VkSh* s, const VkStageMemo* m, u32* live) {
+    for (u32 mask = m->key.dyn_cb_mask; mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
+        int di = vk_dyn_ubo_index_stage(g_perf_dyn_ubo, shader_vk_set(stage), g_perf_own_arena, i);
+        VkBuffer b;
+        u64 off, base;
+        u32 sz = cb_range(ch, stage, s, i);
+        if (di < 0 || !cb_get(ch, stage, i, sz, &b, &off)) return 0;
+        vk_dyn_ubo_split_offset(off, &base, &live[di]);
+        if ((uintptr_t)b != m->dyn_buf[di] || base != m->dyn_base[di] || sz != m->dyn_range[di]) return 0;
+    }
+    VkStageMemoClock after = stage_clock();
+    return m->valid && !vk_release_writing() && stage_surface_gen() == m->key.surf_gen &&
+           vk_stage_memo_stable_mode(&m->key.clock, &after, m->key.gain_enabled && m->disjoint,
+                                     m->frame_safe, m->key.multi);
+}
+
 /* scaled: a bit for each texture slot bound to a scaled render target; aspect: the same for the slots at the
    target's aspect ratio (scaled_coords in spirv_translate.c) */
 static VkDescriptorSet stage_set(GpuChannel* ch, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro, u32* fb,
                                  u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
-                                 DrawImages* images, u64 base_fs, u32* dyn_offs) {
+                                 DrawImages* images, u64 base_fs, u32* dyn_offs, const VkStageMemoClock* resolved) {
     SNX_ZONE(z, "stage set");
-    VkDescriptorSet set =
-        stage_set_(ch, stage, s, rt, zt, n, zt_ro, fb, scaled, aspect, res, draw, images, base_fs, dyn_offs);
+    VkStageMemo* m = NULL;
+    VkStageMemoKey key;
+    int unsafe = 0, was_ro = 0;
+    u32 nd = 0;
+    if (g_perf_stage_memo && (stage || !draw->xs_mask) && !g_gfx_img_any && n <= 8 &&
+        vk_stage_memo_eligible(g_perf_stage_memo, s->indexed, s->si.ngbuf, s->si.nimg, vk_temporal_enabled(),
+                               0, g_pg_draw, g_spatial.larger || g_spatial.scene || g_vk_watch,
+                               stage == ST_FS && vk_bls_lit_program(s), vk_release_writing()) &&
+        !(stage == ST_FS && (s->si.cbuf_mask & 8) &&
+          (temporal_readers_program(base_fs) == 2 || (vk_vfog_on() && vfog_lit_program(base_fs))))) {
+        key = stage_key(ch, stage, s, rt, zt, n);
+        VkStageMemo* slot = &g_stage_memo[stage][vk_stage_memo_slot(&key)];
+        if (!res || !s->si.ntex || (resolved && vk_stage_memo_stable(resolved, &key.clock)))
+            m = slot;
+        else if (resolved && key.multi && key.gain_enabled && slot->disjoint &&
+                 vk_stage_memo_stable_mode(resolved, &key.clock, 1, 0, 1) && vk_stage_memo_hit(slot, &key))
+            m = slot;
+    }
+    if (m) {
+        nd = vk_dyn_ubo_count_stage(g_perf_dyn_ubo, shader_vk_set(stage), g_perf_own_arena);
+        u32 live_dyn[VK_DYN_UBO_MAX_PER_STAGE] = {0};
+        int hit = vk_stage_memo_hit(m, &key);
+        if (!hit && key.multi && m->valid && key.clock.gw != m->key.clock.gw) {
+            const u64 now = key.clock.gw;
+            key.clock.gw = m->key.clock.gw;
+            hit = vk_stage_memo_hit(m, &key) && stage_clean(ch, stage, s, m);
+            key.clock.gw = now;
+            if (hit) m->key.clock.gw = now;
+        }
+        if (hit && !vk_release_writing() &&
+            (!key.dyn_cb_mask || stage_live_offsets(ch, stage, s, m, live_dyn))) {
+            vk_stage_memo_restore(m, zt_ro, scaled, aspect, key.dyn_cb_mask ? NULL : dyn_offs, nd);
+            if (key.dyn_cb_mask && dyn_offs) memcpy(dyn_offs, live_dyn, nd * sizeof *dyn_offs);
+            g_vk_dset_reused++;
+            g_stage_memo_hits++;
+            SNX_ZONE_END(z);
+            return (VkDescriptorSet)(uintptr_t)m->set_handle;
+        }
+        m->valid = 0;
+        m->frame_safe = key.multi;
+        m->ntex_tracked = 0;
+        m->tex_overflow = s->si.ntex > VK_STAGE_MEMO_TEXTURES;
+        m->disjoint = key.gain_enabled && stage_disjoint(ch, stage, s, &key);
+        m->key = key; /* stage_set_ fills the invalid entry before publication */
+        was_ro = zt_ro && *zt_ro;
+        g_stage_memo_misses++;
+    }
+    VkDescriptorSet set = stage_set_(ch, stage, s, rt, zt, n, zt_ro, fb, scaled, aspect, res, draw, images, base_fs,
+                                    dyn_offs, m ? &unsafe : NULL, m);
+    if (m) {
+        VkStageMemoClock after = stage_clock();
+        vk_stage_memo_store(m, &key, &after, vk_release_writing(), stage_surface_gen(), (uintptr_t)set, unsafe,
+                            zt_ro && *zt_ro && !was_ro, fb ? *fb : 0, scaled ? *scaled : 0, aspect ? *aspect : 0,
+                            dyn_offs, nd);
+    }
     SNX_ZONE_END(z);
     return set;
 }
 /* SNX_ARCEUS_PASS_GUEST: the fragment set being written is a reduced pass's, and the textures it read as copies */
-static int g_pg_draw;
 static u32 g_pg_textures;
 /* what a reduced pass samples in place of t, a scaled color target or a crop of one in its format: that region of the
    target at guest size (vk_rt_guest). Anything else, or a copy that can't be made (counted), stays t */
@@ -2549,7 +2858,7 @@ static Surf* pass_guest_source(Surf* t) {
 }
 static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
-                                  DrawImages* images, u64 base_fs, u32* dyn_offs) {
+                                  DrawImages* images, u64 base_fs, u32* dyn_offs, int* unsafe, VkStageMemo* memo) {
     u32* r = ch->r3d;
     const int set_index = shader_vk_set(stage);
     VkDescriptorSetLayout layout = g_vk_dslayout[s->indexed][set_index];
@@ -2561,7 +2870,9 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
         u32 sz = cb_range(ch, stage, s, i);
         VkBuffer b;
         u64 o;
-        if (!cb_get(ch, stage, i, sz, &b, &o)) return VK_NULL_HANDLE;
+        int safe;
+        if (!cb_get_ex(ch, stage, i, sz, &b, &o, &safe)) return VK_NULL_HANDLE;
+        if (memo && !safe && (vk_stage_static_mask(&memo->key) & (1u << i))) memo->frame_safe = 0;
         /* the scene camera's block with this frame's jitter, when temporal anti-aliasing is on */
         if (i == 4 && vk_temporal_enabled())
             vk_temporal_camera_block(ch->cbind[stage][i], ch->cbind_size[stage][i], sz, &b, &o);
@@ -2571,6 +2882,14 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
         /* the lit draw's fog bank with its alpha removed, so that the pass rebuilds the game fog itself */
         if (stage == 4 && i == 3 && vk_vfog_on() && vfog_lit_program(base_fs))
             vfog_bank_mute_block(ch->cbind[stage][i], ch->cbind_size[stage][i], sz, &b, &o);
+        if (memo && (memo->key.dyn_cb_mask & (1u << i))) {
+            int di = vk_dyn_ubo_index_stage(g_perf_dyn_ubo, set_index, g_perf_own_arena, i);
+            if (di < 0) return VK_NULL_HANDLE;
+            u32 low;
+            vk_dyn_ubo_split_offset(o, &memo->dyn_base[di], &low);
+            memo->dyn_buf[di] = (uintptr_t)b;
+            memo->dyn_range[di] = sz;
+        }
         dw_cbuf(&d, set, set_index, (u32)i, b, o, sz, dyn_offs);
     }
     for (int i = 0; i < s->si.ngbuf && i < 16; i++) {
@@ -2601,8 +2920,12 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
                   draw->map_off[stage ? 1 : 0], draw->map_size[stage ? 1 : 0]);
     VkBuffer cb;
     u64 co;
-    if (stage == 4 && frame_consts(&cb, &co))
-        dw_buffer(&d, set, SNX_VKB_RS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cb, co, 32);
+    if (stage == 4) {
+        if (frame_consts(&cb, &co))
+            dw_buffer(&d, set, SNX_VKB_RS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cb, co, 32);
+        else if (unsafe)
+            *unsafe = 1;
+    }
     u32 tcb = r[0x982];
     /* Ryujinx (TextureBindingsManager): a fragment texture takes the target's scale only at its aspect ratio */
     const Surf* target = any_target(rt, n, zt);
@@ -2610,6 +2933,7 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
     int table_first[SH_INDEXED_TABLES] = {0}, table_count = 0;
     for (int i = 0; i < nt; i++) {
         ShTex* st = &s->si.tex[i];
+        if (unsafe && (st->bindless || (st->flags & SNX_TEX_INDEXED))) *unsafe = 1;
         if (st->flags & SNX_TEX_INDEXED) {
             int table = 0;
             while (table < table_count && !shader_same_indexed_table(st, &s->si.tex[table_first[table]])) table++;
@@ -2646,6 +2970,29 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
         Surf* t = x->t;
         if (st->flags & 2) return VK_NULL_HANDLE;
         if (st->flags & 1) t = vk_tex_from_tic_raw(x->tic);
+        if (unsafe && !*unsafe) {
+            /* A plain texture can also take pixels from a target (tex_take_drawn), including the draw about to
+               write its first pixels. rt_crop marks its copies as render targets too. */
+            *unsafe = !t || (st->flags & 1) || vk_stage_memo_unsafe(t->is_rt, t->guest_copy, t->w, t->h, t->sw, t->sh) ||
+                      vk_rt_drawn_in(t->gva, t->gva + t->size, NULL, 0);
+            if (!*unsafe && memo->key.multi && !memo->tex_overflow) {
+                if (memo->ntex_tracked == VK_STAGE_MEMO_TEXTURES || t->size > UINT32_MAX)
+                    memo->tex_overflow = 1;
+                else {
+                    unsigned j = memo->ntex_tracked++;
+                    memo->tex_tic[j] = memo->key.tic_base + (handle & 0xfffff) * 32ull;
+                    memo->tex_tsc[j] = memo->key.tsc_base + (handle >> 20) * 32ull;
+                    memo->tex_gva[j] = t->gva;
+                    memo->tex_size[j] = (u32)t->size;
+                }
+            }
+            if (!*unsafe && memo->disjoint && !stage_texture_disjoint(&memo->key, handle, t)) memo->disjoint = 0;
+            for (u32 j = 0; !*unsafe && j <= n; j++) {
+                Surf* a = j == n ? zt : rt ? rt[j] : NULL;
+                if (a && (a->gva >= t->gva ? a->gva - t->gva < t->size : t->gva - a->gva < a->size))
+                    *unsafe = 1;
+            }
+        }
         /* a raw load's header without 4-byte texels, or no header at all, reads zeros through the null view, as a
            missing texture does: the draw still runs (it was dropped, from one game's movie and gameplay passes) */
         if ((st->flags & 1) && !t)
@@ -2721,6 +3068,7 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
                 }
             }
         }
+        if (unsafe && !view) *unsafe = 1;
         const Surf* sampled = view ? t : NULL; /* the texture whose own view is bound, for the sampler */
         if (scaled && sampled && (sampled->sw != sampled->w || sampled->sh != sampled->h))
             *scaled |= 1ull << i;
@@ -2924,6 +3272,14 @@ u64 g_vk_drawn, g_vk_skipped;
 
 /* Compute work between rendering passes can replace graphics push constants. */
 static void draw_pass_end(void) { g_dyn.pc_valid = 0; }
+
+static void draw_bind_pipeline(VkCommandBuffer cb, VkPipeline pipe) {
+    g_dyn.pipe = pipe;
+    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    /* Binding a pipeline with static strides invalidates dynamic strides. Bind the vertex buffers again
+       (VUID-vkCmdDrawIndexed-pStrides-04913). */
+    g_dyn.vb_valid = 0;
+}
 
 static int draw_push(const float* pc) {
     if (g_dyn.pc_valid && !memcmp(g_dyn.pc, pc, sizeof g_dyn.pc)) return 0;
@@ -3600,6 +3956,9 @@ static struct {
     int ww_ok;
     u64 cs_adds;
     u64 gfx_adds;
+    VkBufPending gfx;
+    u64 rel_head;
+    const u8* host;
 } g_top_memo[4096];
 static u32 top_memo_slot(u64 a) { return (u32)((a * 0x9E3779B97F4A7C15ull) >> 52); }
 /* A draw's entry above and its indices' range in the buffer cache, fetched when the draw starts: each was a cache miss
@@ -3664,21 +4023,39 @@ static u64 draw_last_vertex(GpuChannel* ch, int indexed, u32 first, u32 count, u
         u32 ones = isz == 1 ? 0xFFu : isz == 2 ? 0xFFFFu : 0xFFFFFFFFu, ri = r[0x591] ? r[0x592] & ones : ones;
         u32 skip = r[0x591] ? ones : 0;
         typeof(g_top_memo[0])* entry = &g_top_memo[top_memo_slot(a)];
-        const int fast = g_perf_draw_fast & 4;
+        const int ranged = g_perf_buf_fast & VK_BUF_FAST_TOP_MEMO;
+        const int fast = ranged || (g_perf_draw_fast & 4);
         const u32 map_gen = fast ? vk_buf_map_gen() : 0;
         const int same = entry->a == a && entry->n == n && entry->isz == isz && entry->ri == ri && entry->skip == skip &&
                          (!fast || entry->map_gen == map_gen);
-        if (fast && same && entry->ww_ok && entry->ww_epoch == vk_ww_epoch() && entry->ws == vk_ww_now() &&
+        if (ranged && same && entry->ww_ok && entry->surf_epoch == g_vk_surf_epoch &&
+            entry->cs_adds == vk_compute_adds() && vk_buf_pending_valid(&entry->gfx)) {
+            const u64 head = vk_release_head(), gw = gpu_mem_generation();
+            const u32 epoch = vk_ww_epoch();
+            if (!vk_release_writing() && (entry->rel_head == head || !vk_release_pages_hit(a, n * isz)) &&
+                (entry->gw == gw || !gpu_mem_dirty_since(entry->gw, a, n * isz)) &&
+                ((entry->ww_epoch == epoch && entry->ws == vk_ww_now() && vk_ww_current()) ||
+                 (entry->host && vk_written_since(entry->host, n * isz, entry->ws) == 0))) {
+                entry->gw = gw;
+                entry->rel_head = head;
+                entry->ww_epoch = epoch;
+                entry->ws = vk_ww_now();
+                return last_with_base(entry->top, base_vertex);
+            }
+        }
+        if (!ranged && fast && same && entry->ww_ok && entry->ww_epoch == vk_ww_epoch() && entry->ws == vk_ww_now() &&
             entry->surf_epoch == g_vk_surf_epoch && entry->gw == gpu_mem_generation() &&
             entry->cs_adds == vk_compute_adds() && entry->gfx_adds == vk_buf_adds() && vk_ww_current())
             return last_with_base(entry->top, base_vertex);
         if (fast) entry->ww_ok = 0;
+        if (ranged) vk_release_need(a, n * isz);
         if (vk_buf_pending(a, n * isz)) {
             g_last_pending = 1;
             return ~0ull;
         }
         if (vk_compute_gpu_src(a, n * isz, &tb, &to)) return ~0ull;
         vk_compute_mem_need(a, n * isz);
+        const u64 rel_head = ranged ? vk_release_head() : 0;
         u32 ws = vk_ww_now();
         u32 epoch = fast ? vk_ww_epoch() : 0;
         u64 gw = gpu_mem_generation();
@@ -3733,6 +4110,11 @@ static u64 draw_last_vertex(GpuChannel* ch, int indexed, u32 first, u32 count, u
             entry->cs_adds = vk_compute_adds();
             entry->gfx_adds = vk_buf_adds();
             entry->ww_ok = ws && vk_written_since(p, 1, ws) == 0;
+            if (ranged) {
+                entry->host = p;
+                entry->rel_head = rel_head;
+                vk_buf_pending_stamp(&entry->gfx, a, n * isz);
+            }
         }
     }
     return last_with_base(top, base_vertex);
@@ -4209,7 +4591,7 @@ static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u3
     int bset_ok, b;
     VkSh *vs, *tcs, *tes, *gs, *between[3];
     VkDescriptorSet bset[3];
-    if (!count || !instances) return;
+    if (!count || !instances || (g_perf_capture_batch && ch->id >= GPU_CHANNELS)) return;
     const u64 perf_submits = perf_sub ? vk_submit_number() : 0;
     PERF_SUB(PDS_HEAD_CHECK);
     vk_frame_check();
@@ -4341,7 +4723,13 @@ retry:
     g_spatial.keyed = 0;
     PERF_SUB(PDS_NONE);
     PERF_DRAW_BEGIN(PD_FRAG);
+    VkStageMemoClock resolved;
+    const VkStageMemoClock* fs_clock = NULL;
     if (sh.fs0) {
+        if (g_perf_stage_memo && sh.fs0->si.ntex && !vk_release_writing()) {
+            resolved = stage_clock();
+            fs_clock = &resolved;
+        }
         fs_key(ch, sh.fs0, fres, last->si.out_mask, sh.rt_int, sh.rt_sint, &fk);
         if (dual_src) {
             fk.dual_src = 1;
@@ -4611,13 +4999,23 @@ retry:
         /* SNX_ARCEUS_PERF_INPLACE >= 2 (research 02:42): a stream with pending results on its pages is looked up at
            the bytes it reads, so one result covering them can be bound in place. The vertices read are the same */
         u64 qlen = vq[q].len;
-        if (vq[q].exact && g_perf_inplace >= 2 && vk_buf_pending(vq[q].gva, vq[q].len)) {
-            qlen = vq[q].exact;
-            if (g_perf_times) vk_perf_extra(PX_EXACT);
+        int got;
+        if ((g_perf_buf_fast & VK_BUF_FAST_EXACT_FUSED) && vq[q].exact && g_perf_inplace >= 2) {
+            int used_exact;
+            got = vk_buf_get_input_exact(vq[q].gva, qlen, vq[q].exact, 4, &vbuf[vq[q].b], &voff[vq[q].b], &used_exact);
+            if (used_exact) {
+                qlen = vq[q].exact;
+                if (g_perf_times) vk_perf_extra(PX_EXACT);
+            }
+        } else {
+            if (vq[q].exact && g_perf_inplace >= 2 && vk_buf_pending(vq[q].gva, vq[q].len)) {
+                qlen = vq[q].exact;
+                if (g_perf_times) vk_perf_extra(PX_EXACT);
+            }
+            perf_bind(PBK_VERTEX, qlen == vq[q].len ? vq[q].exact : 0);
+            /* vertex formats have components of up to 4 bytes, which each attribute's address must be a multiple of */
+            got = vk_buf_get_input(vq[q].gva, qlen, 4, &vbuf[vq[q].b], &voff[vq[q].b]);
         }
-        perf_bind(PBK_VERTEX, qlen == vq[q].len ? vq[q].exact : 0);
-        /* vertex formats have components of up to 4 bytes, which each attribute's address must be a multiple of */
-        const int got = vk_buf_get_input(vq[q].gva, qlen, 4, &vbuf[vq[q].b], &voff[vq[q].b]);
         perf_bind(PBK_OTHER, 0);
         if (!got) {
             g_vk_skipped++;
@@ -4691,7 +5089,7 @@ retry:
     u32 all_dyn[2 * VK_DYN_UBO_MAX_PER_STAGE] = {0};
     u32 b_dyn[3][VK_DYN_UBO_MAX_PER_STAGE] = {0};
     VkDescriptorSet vset =
-        stage_set(ch, 0, vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, NULL, &storage, &images, 0, all_dyn);
+        stage_set(ch, 0, vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, NULL, &storage, &images, 0, all_dyn, NULL);
     /* SNX_ARCEUS_PASS_GUEST: a reduced pass reads the scaled color targets it samples through guest-size copies */
     if (fs && g_pass_guest && pass_guest_on(g_vk_scale) > 0) {
         u32 tw[8] = {0}, th[8] = {0};
@@ -4704,7 +5102,7 @@ retry:
     PERF_SUB(PDS_BUFS_SETFS);
     VkDescriptorSet fset =
         fs ? stage_set(ch, 4, fs, rt, zt, n, &zt_ro, &fb, &scaled, &aspect, fres, &storage, &images,
-                       sh.fs0 ? sh.fs0->hash : 0, all_dyn + nd_vs)
+                       sh.fs0 ? sh.fs0->hash : 0, all_dyn + nd_vs, fs_clock)
            : VK_NULL_HANDLE;
     if (g_pg_draw && g_pg_textures) pass_guest_served(fs->hash, g_pg_textures);
     g_pg_draw = 0;
@@ -4722,7 +5120,7 @@ retry:
             break;
         }
         bset[b] = stage_set(ch, b + 1, between[b], rt, zt, n, &zt_ro, NULL, NULL, NULL, NULL, &storage, NULL,
-                            0, b_dyn[b]);
+                            0, b_dyn[b], NULL);
         if (!bset[b]) bset_ok = 0;
     }
     g_scene_shift = 0.0f; /* the draw's textures are bound */
@@ -5016,14 +5414,38 @@ retry:
     /* a buffer that captured since its write pointer was loaded resumes from its counter, which the last capture's end
        wrote: the end is ordered before the begin outside a pass */
     u32 resume = xbound & ch->xfb_started & ~ch->xfb_reload;
-    if (resume) {
+    if (g_perf_capture_batch && xbound)
+        xfb_release(ch->id, xs_on ? xbound : xbound & ch->xfb_reload);
+    VkXfbChannel* xc = NULL;
+    VkXfbRange out[4];
+    u32 slot = 0;
+    int wrap = 0, overlap = 0;
+    if (g_perf_capture_batch && xbound && !xs_on) {
+        xc = &g_xfb.channel[ch->id];
+        resume &= xc->valid;
+        for (unsigned i = 0; i < 4; i++)
+            if (xbound >> i & 1) out[i] = (VkXfbRange){(u64)(uintptr_t)xbuf[i], xoff[i], xsize[i]};
+        overlap = g_rp.open && vk_xfb_batch_conflict(&g_xfb.batch, out, xbound);
+        /* Only finish pins a slot. A failed render_begin can leave a hole in the ring. */
+        slot = vk_xfb_draw_slot(&g_xfb.ring, xc, xbound, &wrap);
+        g_xfb.wraps += wrap;
+        g_xfb.overlaps += overlap;
+    }
+    if (resume || wrap || overlap) {
         perf_pass_why(PE_XFB);
         vk_render_end();
         VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                                .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
-                               .srcAccessMask = VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT,
-                               .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
-                               .dstAccessMask = VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT};
+                               .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT};
+        if (resume || wrap) {
+            mb.srcAccessMask = VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+            mb.dstAccessMask = VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT;
+            if (wrap) mb.dstAccessMask |= VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+        }
+        if (overlap) {
+            mb.srcAccessMask |= VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
+            mb.dstAccessMask |= VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
+        }
         VkDependencyInfo di = {
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
         rec_CmdPipelineBarrier2(vk_cmd(), &di);
@@ -5043,13 +5465,7 @@ retry:
         memset(&g_dyn, 0, sizeof g_dyn);
         g_dyn.cb = vk_cb_begun();
     }
-    if (fresh || g_dyn.pipe != pipe) {
-        g_dyn.pipe = pipe;
-        rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-        /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
-           (VUID-vkCmdDrawIndexed-pStrides-04913). */
-        g_dyn.vb_valid = 0;
-    }
+    if (fresh || g_dyn.pipe != pipe) draw_bind_pipeline(cb, pipe);
     if (g_vk.has_feedback_dynamic) {
         VkImageAspectFlags aspects = vk_depth_fb_aspects(fb, zt && zt->f.stencil);
         DYN(fb, aspects, rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, aspects));
@@ -5271,8 +5687,8 @@ retry:
         rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof pc, pc);
 
     vk_query_draw(cb, ch->id, r[0x574]); /* counted by the channel's samples-passed counter when it runs */
-    VkBuffer counters[4] = {g_xfb.buf, g_xfb.buf, g_xfb.buf, g_xfb.buf};
-    VkDeviceSize counter_offs[4] = {0, 4, 8, 12};
+    VkBuffer counters[4];
+    VkDeviceSize from_offs[4], end_offs[4];
     /* the buffers from 0 to the last one bound, as begin and end take the counters of: one between that isn't bound
        gets another's memory for 4 bytes, which nothing captures into (its layout has no words) */
     u32 xcount = xbound & 8 ? 4 : xbound & 4 ? 3 : xbound & 2 ? 2 : xbound & 1 ? 1 : 0;
@@ -5285,10 +5701,14 @@ retry:
                 xoff[i] = xoff[first];
                 xsize[i] = 4;
             }
-            from[i] = resume >> i & 1 ? g_xfb.buf : VK_NULL_HANDLE; /* none: from the bound offset */
+            const VkXfbCounter c = vk_xfb_counter(xc, xbound, resume, slot, i);
+            from[i] = c.read ? g_xfb.buf : VK_NULL_HANDLE;
+            from_offs[i] = c.from;
+            counters[i] = c.write ? g_xfb.buf : VK_NULL_HANDLE;
+            end_offs[i] = c.end;
         }
         rec_CmdBindTransformFeedbackBuffersEXT(cb, 0, xcount, xbuf, xoff, xsize);
-        rec_CmdBeginTransformFeedbackEXT(cb, 0, xcount, from, counter_offs);
+        rec_CmdBeginTransformFeedbackEXT(cb, 0, xcount, from, from_offs);
     }
     /* SNX_BLS_DIFF: a transform feedback capture would run twice: skip this draw */
     if (bls_diff && xcount) {
@@ -5309,13 +5729,7 @@ retry:
         vk_bls_diff_record_draw(k->blend[0].en, img_diffuse, img_size, bls_bank3_ok, bls_bank3_word);
         const VkPipeline bls_second = bls_diff == BLS_DIFF_SELF ? bls_game_pipe : pipe;
         /* a. the game program: the host set's interface is the same, so only the pipeline changes */
-        if (g_dyn.pipe != bls_game_pipe) {
-            g_dyn.pipe = bls_game_pipe;
-            rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bls_game_pipe);
-            /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
-               (VUID-vkCmdDrawIndexed-pStrides-04913). */
-            g_dyn.vb_valid = 0;
-        }
+        if (g_dyn.pipe != bls_game_pipe) draw_bind_pipeline(cb, bls_game_pipe);
         record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex, base_instance,
                          quads_indexed, ch->render_pred);
         /* b. copy the game result, then begin again with the attachments loaded */
@@ -5328,25 +5742,13 @@ retry:
             /* the copy failed and the diagnostic is off: draw the substituted program once, as without it */
             bls_diff = 0;
             cb = vk_cmd();
-            if (g_dyn.pipe != pipe) {
-                g_dyn.pipe = pipe;
-                rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-                /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
-                   (VUID-vkCmdDrawIndexed-pStrides-04913). */
-                g_dyn.vb_valid = 0;
-            }
+            if (g_dyn.pipe != pipe) draw_bind_pipeline(cb, pipe);
             record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex,
                              base_instance, quads_indexed, ch->render_pred);
         } else {
             /* c. the host program */
             cb = vk_cmd();
-            if (g_dyn.pipe != bls_second) {
-                g_dyn.pipe = bls_second;
-                rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bls_second);
-                /* A pipeline without the stride dynamic state invalidates the stride when bound: bind the vertex buffers again
-                   (VUID-vkCmdDrawIndexed-pStrides-04913). */
-                g_dyn.vb_valid = 0;
-            }
+            if (g_dyn.pipe != bls_second) draw_bind_pipeline(cb, bls_second);
             record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex,
                              base_instance, quads_indexed, ch->render_pred);
             /* d. compare the copy and the host result, then begin again */
@@ -5365,19 +5767,26 @@ retry:
     PERF_DRAW_END();
     PERF_SUB(PDS_GAP_XEND);
     if (xcount) {
-        if (!xs_on) rec_CmdEndTransformFeedbackEXT(cb, 0, xcount, counters, counter_offs);
+        if (!xs_on) rec_CmdEndTransformFeedbackEXT(cb, 0, xcount, counters, end_offs);
+        if (xc) vk_xfb_batch_finish(&g_xfb.batch, &g_xfb.ring, xc, out, xbound, slot);
         /* kept for the stores too (XS-B2): a later draw that resumes from these buffers' counters falls back */
         ch->xfb_started = (u8)((ch->xfb_started | xbound) & 15);
         ch->xfb_reload = (u8)(ch->xfb_reload & ~xbound);
         /* Vertex stores have no feedback counters. Buffer readers and overlapping writes end
            the pass at their barriers. The temporal copy needs to run outside the pass here. */
         const int temporal_skin_copy = (xbound & 1) && vk_temporal_objects();
-        if (!vk_xs_batch_keep_open(g_perf_xs_batch, xs_on, temporal_skin_copy)) {
+        const int keep_open = xs_on ? vk_xs_batch_keep_open(g_perf_xs_batch, xs_on, temporal_skin_copy)
+                                    : vk_xfb_batch_can_keep_open(g_perf_capture_batch, temporal_skin_copy, 0);
+        if (!keep_open) {
             perf_pass_why(PE_XFB);
             vk_render_end();
         }
         if (temporal_skin_copy)
             vk_temporal_skin_keep(cb, xaddress0, (u32)xsize[0], xbuf[0], xoff[0]);
+        if (xc) {
+            if (g_rp.open) g_xfb.kept++;
+            else g_xfb.ended++;
+        }
     }
     PERF_SUB(PDS_GAP_OBJECT);
     /* Read-only, with SNX_ARCEUS_SCENE_SCALE in use: the used fraction and the viewport of a G-buffer draw */

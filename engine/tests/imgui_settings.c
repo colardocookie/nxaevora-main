@@ -39,6 +39,9 @@ void backend_padmap_request(int control, int bit) { (void)control, (void)bit; }
 
 /* debug_stats.c's runtime on the host: no thread starts, no line is logged, and one thread uses the lock */
 void logf_(int lvl, const char* fmt, ...) { (void)lvl, (void)fmt; }
+#ifdef _WIN32
+void plat_thread_role(PlatThreadRole role) { (void)role; }
+#endif
 int plat_thread(PThreadFn fn, void* arg, size_t stack) { return (void)fn, (void)arg, (void)stack, -1; }
 void plat_sleep_ns(i64 ns) { (void)ns; }
 void pm_lock(PMutex* m) { (void)m; }

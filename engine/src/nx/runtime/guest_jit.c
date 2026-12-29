@@ -174,6 +174,8 @@ static void jit_log(const SnxJitReport* r) {
              (unsigned long)r->instructions, (unsigned long)(r->bytes >> 10), r->seconds * 1000.0);
 }
 
+static void jit_worker_start(void) { plat_thread_role(PLAT_ROLE_BG); }
+
 void jit_init(void) {
     SnxJitConfig config;
     SnxJitStats stats;
@@ -218,6 +220,7 @@ void jit_init(void) {
     /* with nvn_trace, wrappers sit in dispatch slots, which only calls through the table see */
     config.hook_direct_calls = nvn_trace_active();
     config.direct_svc = 1; /* g_rtapi's svcs, as the AOT module calls them */
+    config.worker_start = jit_worker_start;
     config.threads = (unsigned)g_settings.jit_threads;
     config.report = jit_log;
     snprintf(g_jit_cache, sizeof(g_jit_cache), "%s%s.jitcache", g_cachedir, g_exename);

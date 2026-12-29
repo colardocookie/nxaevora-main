@@ -50,6 +50,7 @@
 typedef struct {
     VkInstance instance;
     VkDebugUtilsMessengerEXT debug;
+    int sync_validation_active;
     VkSurfaceKHR surface;
     VkPhysicalDevice phys;
     VkPhysicalDeviceProperties props;
@@ -616,7 +617,9 @@ int vk_gfx_image_in_flight(int unsubmitted);
 /* the submissions up to sub are done: the write-backs recorded in them land (cmd.c's landing, vk_lock) */
 void vk_gfx_image_frame_done(u64 sub);
 int vk_rt_pages_hit(u64 gva, u64 size); /* PERF-37: a render target pending over the range */
+int vk_rt_writeback_pages_hit(u64 gva, u64 size);
 /* PERF-37: a queued release, a graphics result, a compute result pending over the range's pages (vk_lock held) */
+u64 vk_release_gain_gen(void);
 int vk_release_pages_hit(u64 gva, u64 len);
 int vk_buf_pages_hit(u64 gva, u64 len);
 int vk_compute_pages_hit(u64 a, u64 n);
@@ -685,6 +688,8 @@ u64 vk_mem_trimmed(void); /* statistics: the bytes vk_mem_trim freed */
    forced trim makes room for later, and images as big fail at once for the rest of the present. bytes: the device
    memory it takes */
 int vk_cache_image_create(const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* mem, u64* bytes);
+void vk_depth_blit_free(void);
+int vk_depth_blit_draw(Surf* st, Surf* dt, VkRect2D src, VkRect2D dst, int full);
 int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
               double sdy);
 
@@ -836,6 +841,21 @@ static inline float vk_gmem_f32(u64 gva) {
 }
 
 /* texture.c */
+extern u64 g_vk_stage_tex_gen;
+static inline void vk_stage_tex_bump(void) {
+    if (g_perf_stage_memo >= 3) g_vk_stage_tex_gen++;
+}
+int vk_buf_frame_safe(u64 gva, u64 len, VkBuffer buf, u64 off);
+u64 vk_buf_retire_gen(void);
+extern u64 g_vk_stage_memo_gen;
+static inline void vk_stage_memo_bump(void) {
+    if (g_perf_stage_memo) g_vk_stage_memo_gen++;
+}
+void vk_stage_memo_reset(void);
+void vk_stage_memo_line(u32 presents);
+void vk_xfb_drop(u32 id);
+void vk_xfb_reset(void);
+void vk_xfb_batch_line(void);
 void vk_render_forget_state(void); /* the next draw sets all its state again (another pipeline or state was set) */
 Surf* vk_tex_from_tic(const u32* tic); /* tic: the header's words as host numbers */
 /* Writable resolution bypasses read-only render-target crop snapshots. */
@@ -867,6 +887,7 @@ void vk_tex_frame(void);    /* a frame was presented: evicts what wasn't used fo
 /* gpu/vk/buffer.c: guest memory [gva, gva + len) as a buffer the GPU reads, valid until the next submit */
 int vk_buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off);
 /* the same for a vertex or index buffer, whose offset needs only to be a multiple of align (a power of two) */
+int vk_buf_get_input_exact(u64 gva, u64 len, u64 exact, u64 align, VkBuffer* buf, u64* off, int* used_exact);
 int vk_buf_get_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off);
 /* the same inside a window shared with the ranges it overlaps (a storage buffer with no size of its own): *off is the
    range's offset in it, a multiple of minStorageBufferOffsetAlignment */
@@ -875,6 +896,7 @@ int vk_buf_get_window(u64 gva, u64 len, VkBuffer* buf, u64* off);
    range) its entry. For a caller with several ranges to look up, so their misses overlap */
 void vk_buf_prefetch(u64 gva, u64 len, int step);
 u32 vk_buf_map_gen(void);
+int vk_ww_active(void);
 int vk_ww_current(void); /* tracking is active and has no unconsumed writes */
 void vk_buf_mapping_changed(void); /* the GPU mappings or the guest memory under them changed: translations go */
 int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off); /* no delayed content checks */
@@ -974,6 +996,8 @@ void vk_defer_clear_flush(void);
 void vk_render_flush_subrect(VkCommandBuffer cb, Surf* s, u8 kind, VkClearValue value, VkRect2D rect);
 void vk_release_mask_line(u32 frames);
 void vk_release_submit(void); /* the GPFIFO submission ended or waits: a release gated on the recording submits */
+u64 vk_release_head(void);
+int vk_release_writing(void);
 void vk_release_unhold_submitted(u64 submitted); /* let GPU-gated releases up to submitted drain asynchronously */
 void vk_release_need(u64 gva, u64 len);
 void vk_release_before_write(u64 gva, u64 len);

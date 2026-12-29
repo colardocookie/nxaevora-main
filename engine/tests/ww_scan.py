@@ -41,6 +41,7 @@ static int g_perf_ww_fast, g_perf_probes;
 #define pc_signal pthread_cond_signal
 #define LOG(...) ((void)0)
 #define SNX_THREAD_NAME(...) ((void)0)
+#define SNX_CACHELINE_ALIGN _Alignas(64)
 #define perf_wait_note(...) ((void)0)
 #define perf_who_set(...) ((void)0)
 #define plat_ns() 0
@@ -60,6 +61,16 @@ static int plat_ww_scan(u8* base, u64 len, void (*note)(u8*, u64)) {
     }
     return fail ? -1 : 0;
 }
+void nvn_asagiri_range_need_write_cpu(uint64_t cpu_address, uint64_t length) {
+    (void)cpu_address;
+    (void)length;
+}
+void nvn_asagiri_range_need_read_cpu(uint64_t cpu_address, uint64_t length) {
+    (void)cpu_address;
+    (void)length;
+}
+#define PLAT_ROLE_WW_SCANNER 0
+static void plat_thread_role(int role) { (void)role; }
 """
 
 tests = r"""

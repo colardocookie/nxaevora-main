@@ -278,6 +278,8 @@ void gmem_write_raw(u64 gva, const void* src, u64 size);
 int gmem_write_raw_if_changed(u64 gva, const void* src, u64 size, int* changed);
 /* a shader program: up to size bytes, stopping at the first page with no guest memory behind it, zeros after */
 void gmem_read_code(u64 gva, void* dst, u64 size);
+/* the same code read without the gmem_need hook: for Asagiri's shader translation during a submission */
+void gmem_read_code_raw(u64 gva, void* dst, u64 size);
 /* the host address of [gva, gva + size) when it is contiguous in guest memory, after landing pending results over
    it; NULL otherwise */
 u8* gmem_ptr(u64 gva, u64 size);
@@ -306,6 +308,7 @@ void gpu_stream_incr(u32 id);
 void gpu_release_write(u64 gva, const void* data, u32 len);
 
 /* the engines' methods (engines.c, compute.c, fermi2d.c, dma.c): m is the method, last marks a batch's last word */
+int maxwell3d_plain_same(const GpuChannel* ch, u32 m);
 void maxwell3d_method(GpuChannel* ch, u32 m, u32 v, int last);
 void compute_method(GpuChannel* ch, u32 m, u32 v, int last);
 void kepler_i2m_method(GpuChannel* ch, u32 m, u32 v);
@@ -344,6 +347,9 @@ void gpu_mem_written(u64 gva, u64 size);
 extern u32 g_perf_const_fast; /* bitmask 0..5: bit 0 no-change elision, bit 2 plural tex runs */
 /* the same stamp (PSK_GPU) and effect as gpu_mem_written, naming the writer */
 void gpu_mem_written_by(u64 gva, u64 size, GpuWriter who);
+void gpu_mem_notice_begin(void);
+void gpu_mem_written_many(const u64* gva, const u64* size, u32 n);
+void gpu_mem_notice_end(void);
 extern int (*gpu_lock_mine)(void); /* the renderer's: whether this thread holds its lock (PERF-34's probe) */
 void gpu_mem_written_shader(u64 gva, u64 size); /* a shader's result landing in guest memory */
 /* guest CPU bytes [cpu, cpu + size) written by an engine that doesn't go through the GPU's address space (VIC's
@@ -412,6 +418,8 @@ extern int g_vk_sync_validation;
 extern int g_perf_cpu_fast; /* bit 0 reuses staged bytes, bit 1 skips clean dynamic state */
 extern u32 g_perf_hold_walk; /* bitmask 0..7: inline HeldSet, disjoint side skip, shared rmap/held-only walk */
 extern int g_perf_pend_gain; /* bit 0 checks newly pending pages, bit 1 copies texture headers by word */
+extern int g_perf_stage_memo;
+extern int g_perf_capture_batch;
 extern int g_perf_draw_fast;
 extern int g_gpu_capture_counts;
 extern int g_perf_own_defer;

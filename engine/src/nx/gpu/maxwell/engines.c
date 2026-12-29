@@ -11,6 +11,7 @@
    draw or clear does with the state is maxwell3d.c's and the renderer's. Register names are maxwell_3d_regs.h's:
    method indices (byte offset / 4) */
 #include "nx/gpu/maxwell/capture_counts.h"
+#include "nx/gpu/maxwell/macro_instances.h"
 #include "nx/gpu/maxwell/engines_int.h"
 #include "nx/gpu/maxwell/maxwell_3d_regs.h"
 
@@ -294,6 +295,51 @@ static void queue_draw(GpuChannel* ch, u32 kind, int indexed, u32 topology, u32 
     p->start = inst;
     p->n = 1;
 }
+/* REPLAY_FAST bit 2: whether the held draw is ch's, holds two instances or more and ends at
+   ch's instance count. Then a draw macro's next turn (BEGIN next instance, the count, END) writes what the turn before
+   wrote, shadow RAM or not, and only adds one instance (draw_begin, queue_draw's merge) */
+int g_macro_instances;
+MiCounts g_mi;
+static int mi_held(const GpuChannel* ch) {
+    const DeferredDraw* p = &g_engines.deferred;
+    return p->ch == ch && p->n >= 2 && p->start + p->n == ch->instance_count + 1 && !ch->inline_n && !ch->cb_n;
+}
+int r3d_instances_more(GpuChannel* ch, u32 k) {
+    if (!mi_held(ch)) return 0;
+    ch->instance_count += k;
+    g_engines.deferred.n += k;
+    return 1;
+}
+/* the check (_CHECK=1): the state before today's turns, and after them what k more at once would have left */
+static struct {
+    u32 r3d[GPU_ENGINE_METHODS], shadow[MAXWELL3D_NUM_REGS], dirty, instance_count;
+    DeferredDraw held;
+    int ok;
+} g_mi_snap;
+void r3d_mi_check_begin(GpuChannel* ch) {
+    g_mi_snap.ok = mi_held(ch);
+    if (!g_mi_snap.ok) return;
+    memcpy(g_mi_snap.r3d, ch->r3d, sizeof g_mi_snap.r3d);
+    memcpy(g_mi_snap.shadow, ch->r3d_shadow, sizeof g_mi_snap.shadow);
+    g_mi_snap.dirty = ch->r3d_dirty, g_mi_snap.instance_count = ch->instance_count, g_mi_snap.held = g_engines.deferred;
+}
+void r3d_mi_check_end(GpuChannel* ch, u32 k) {
+    if (!g_mi_snap.ok) {
+        g_mi.n[MI_REFUSED]++;
+        return;
+    }
+    g_mi.n[MI_CHECKED]++;
+    for (u32 i = 0; i < GPU_ENGINE_METHODS; i++) g_mi.n[MI_REGS] += ch->r3d[i] != g_mi_snap.r3d[i];
+    for (u32 i = 0; i < MAXWELL3D_NUM_REGS; i++) g_mi.n[MI_SHADOW] += ch->r3d_shadow[i] != g_mi_snap.shadow[i];
+    DeferredDraw want = g_mi_snap.held;
+    want.n += k;
+    const DeferredDraw* p = &g_engines.deferred;
+    g_mi.n[MI_STATE] += (ch->r3d_dirty != g_mi_snap.dirty) + (ch->instance_count != g_mi_snap.instance_count + k) +
+                        (p->ch != want.ch || p->kind != want.kind || p->indexed != want.indexed ||
+                         p->topology != want.topology || p->first != want.first || p->count != want.count ||
+                         p->base_vertex != want.base_vertex || p->base_instance != want.base_instance ||
+                         p->start != want.start || p->n != want.n);
+}
 /* Draw.begin (Eden's DrawManager::DrawBegin): the next instance (SUBSEQUENT, or the undefined 3), the first, or the
    same (UNCHANGED) */
 static void draw_begin(GpuChannel* ch, u32 v) {
@@ -540,6 +586,11 @@ __attribute__((noinline)) static void method_acts(GpuChannel* ch, u32 m, u32 v, 
 /* A 3D engine method (Eden's Maxwell3D::CallMethod). A plain register (most method words) is stored without the
    switch, and a value as it was needs no store and changes nothing a held draw or the renderer read. The rest goes
    out of line: with every call in this function, it saved and restored five registers or more for each method word */
+int maxwell3d_plain_same(const GpuChannel* ch, u32 m) {
+    return m < MAXWELL3D_SHADOW_FIRST && !(g_m3d_group[m] & G_ACTS) &&
+           (!g_engines.deferred.ch || g_engines.deferred.ch == ch);
+}
+
 void maxwell3d_method(GpuChannel* ch, u32 m, u32 v, int last) {
     u32* r = ch->r3d;
     m &= 0xFFF; /* the 3D engine's 0x1000 methods (GpuChannel.r3d) */

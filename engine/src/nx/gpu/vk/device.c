@@ -10,6 +10,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/nvn/nvn_asagiri.h"
 #include "nx/gpu/vk/perf_shaders_4k.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pipe_parts.h"
@@ -27,10 +28,10 @@ VkShaderStageFlags g_vk_subgroup_stages;
 
 VkState g_vk;
 /* reentrant on the thread that holds it: landing compute results writes guest memory, which can come back here */
-static PMutex g_vklock;
+SNX_CACHELINE_ALIGN static PMutex g_vklock;
 static _Thread_local int t_vkdepth;
 static u32 g_vk_owner; /* the thread holding it (plat_tid), 0 when none: a trap's fault on it can't be answered */
-static u32 g_vk_waiters; /* threads in the contended path, before the blocking pm_lock */
+SNX_CACHELINE_ALIGN static u32 g_vk_waiters; /* threads in the contended path, before the blocking pm_lock */
 static u32 g_vk_takes;   /* contended takes of g_vklock: the handoff's clock */
 static PMutex g_vkhand;  /* the handoff's, for g_vk_takes and its condition */
 static PCond g_vkhand_c;
@@ -79,6 +80,7 @@ static void vk_let_go(void) {
     __atomic_store_n(&g_vk_owner, 0, __ATOMIC_RELAXED);
     pm_unlock(&g_vklock);
     vk_release_events();
+    nvn_asagiri_range_flush_deferred();
 }
 void vk_unlock(void) {
     if (!--t_vkdepth) vk_let_go();
@@ -211,6 +213,8 @@ static int create_instance(void) {
     }
     g_vk.instance = made.instance;
     g_vk.debug = made.messenger;
+    g_vk.sync_validation_active = made.validation && made.synchronization && made.messenger_asked &&
+                                  made.messenger_result == VK_SUCCESS && made.messenger != VK_NULL_HANDLE;
     return 1;
 }
 

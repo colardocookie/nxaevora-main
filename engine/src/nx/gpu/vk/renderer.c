@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "nx/gpu/maxwell/macro_instances.h"
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
 #include "nx/gpu/gpu.h"
@@ -83,6 +84,18 @@ static void vkr_before_write(u64 gva, u64 size, int overwrite) {
     vk_compute_before_write(gva, size);
     vk_rt_before_write(gva, size);
     vk_unlock();
+    const int asagiri_locked = vk_lock_depth() > 0;
+    if (!size) {
+        if (asagiri_locked) nvn_asagiri_range_defer_read_all();
+        else nvn_asagiri_range_need_read_all();
+        return;
+    }
+    if (!overwrite) {
+        if (asagiri_locked) nvn_asagiri_range_defer_read(gva, size);
+        else nvn_asagiri_range_need_read(gva, size);
+    }
+    if (asagiri_locked) nvn_asagiri_range_defer_write(gva, size);
+    else nvn_asagiri_range_need_write(gva, size);
 }
 /* All mapped results share the page index. Only images with holes need the range walk on a miss. */
 static int vkr_mem_pending(u64 gva, u64 size) {
@@ -100,6 +113,36 @@ static void vkr_gfx_mem_need(u64 gva, u64 size) {
 /* the GPU range a mapping change is changing, from its begin to its end (size 0 for a change of guest memory) */
 static u64 g_mapping_gva, g_mapping_size;
 static void vkr_mapping_begin(const GpuMapChange* ch) {
+    const int asagiri_locked = vk_lock_depth() > 0;
+    if (ch->full) {
+        if (ch->ncpu > 0 && ch->cpu) {
+            for (int i = 0; i < ch->ncpu; i++) {
+                if (asagiri_locked) {
+                    nvn_asagiri_range_defer_read_cpu(ch->cpu[i].addr, ch->cpu[i].size);
+                    nvn_asagiri_range_defer_write_cpu(ch->cpu[i].addr, ch->cpu[i].size);
+                } else {
+                    nvn_asagiri_range_need_read_cpu(ch->cpu[i].addr, ch->cpu[i].size);
+                    nvn_asagiri_range_need_write_cpu(ch->cpu[i].addr, ch->cpu[i].size);
+                }
+            }
+        } else if (ch->ncpu == 0) {
+            if (asagiri_locked) {
+                nvn_asagiri_range_defer_read_all();
+                nvn_asagiri_range_defer_write_all();
+            } else {
+                nvn_asagiri_range_need_read_all();
+                nvn_asagiri_range_need_write_all();
+            }
+        }
+    } else if (ch->size > 0) {
+        if (asagiri_locked) {
+            nvn_asagiri_range_defer_read(ch->gva, ch->size);
+            nvn_asagiri_range_defer_write(ch->gva, ch->size);
+        } else {
+            nvn_asagiri_range_need_read(ch->gva, ch->size);
+            nvn_asagiri_range_need_write(ch->gva, ch->size);
+        }
+    }
     vk_lock();
     const u64 t0 = g_perf_times ? plat_ns() : 0;
     const u64 landed0 = g_perf_times ? vk_buf_held_landed() : 0;
@@ -870,8 +913,15 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
         vk_mem_trim(0, 0);
         if (g_vk_present % PRESENT_REPORT_FRAMES == 0) {
             if (g_perf_barrier_coalesce) barrier_line();
+            if (g_macro_instances && (g_perf_times || g_macro_instances == 2)) {
+                char line[512];
+                mi_line(&g_mi, PRESENT_REPORT_FRAMES, line, sizeof line);
+                LOG("%s\n", line);
+            }
             if (g_perf_times) vk_depth_fb_line(PRESENT_REPORT_FRAMES);
             if (g_perf_times && g_perf_defer_clear) vk_defer_clear_line(PRESENT_REPORT_FRAMES);
+            if (g_perf_stage_memo) vk_stage_memo_line(PRESENT_REPORT_FRAMES);
+            if (g_perf_capture_batch) vk_xfb_batch_line();
             vk_release_mask_line(PRESENT_REPORT_FRAMES);
             if (g_perf_times && g_gpu_capture_counts) {
                 char cc[256];
@@ -1217,6 +1267,8 @@ static void vkr_reset(void) {
     vk_barrier_mark_dirty();
     vk_render_end();
     vk_render_forget_state();
+    if (g_perf_stage_memo) vk_stage_memo_reset();
+    if (g_perf_capture_batch) vk_xfb_reset();
     vk_zt_forget();
     vk_surf_forget_all();
     vk_buf_forget_all();
@@ -1233,12 +1285,28 @@ static void vkr_reset(void) {
     g_vk.shader_generation++; /* the shaders found at guest addresses: the code there is the state's */
     vk_unlock();
 }
+static void vkr_replay_lock(int hold) {
+    if (hold) vk_lock();
+    else vk_unlock();
+}
+static void vkr_replay_yield(void) {
+    if (vk_lock_depth() == 1 && vk_lock_waiters()) vk_lock_handoff();
+}
+static void vkr_shutdown(void) {
+    nvn_asagiri_shutdown();
+    vk_lock();
+    vk_depth_blit_free();
+    vk_unlock();
+}
+
 const Renderer vk_renderer = {
     .name = "Vulkan",
     .start = vkr_start,
-    .shutdown = nvn_asagiri_shutdown,
+    .shutdown = vkr_shutdown,
     .mem_may_have_changed = vkr_mem_may_have_changed,
     .stream_run = vk_ww_stream,
+    .replay_lock = vkr_replay_lock,
+    .replay_yield = vkr_replay_yield,
     .clear = vkr_clear,
     .draw_texture = vkr_draw_texture,
     .draw = vkr_draw,
@@ -1270,6 +1338,7 @@ const Renderer vk_renderer = {
     .release_retire = vk_release_retire,
     .report_stall = vk_report_stall,
     .idle = vkr_idle,
+    .xfb_drop = vk_xfb_drop,
     .reset = vkr_reset,
     .flush_targets = vkr_flush_targets,
     .save_targets = vkr_save_targets,

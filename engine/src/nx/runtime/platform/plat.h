@@ -35,6 +35,24 @@ void pc_broadcast(PCond* c);
 /* m held. timeout_ns < 0 waits without limit. Returns 1 when the time ran out, 0 when woken (or spuriously) */
 int pc_wait(PCond* c, PMutex* m, i64 timeout_ns);
 
+#include "nx/runtime/platform/win_topo.h"
+#ifdef __cplusplus
+#define SNX_CACHELINE_ALIGN alignas(64)
+#else
+#define SNX_CACHELINE_ALIGN _Alignas(64)
+#endif
+
+#ifdef _WIN32
+void plat_affinity_init(int mode);
+void plat_affinity_shutdown(void);
+void plat_thread_role(PlatThreadRole role);
+#else
+/* Standalone host tests also build thread entry points without the platform library. */
+static inline void plat_affinity_init(int mode) { (void)mode; }
+static inline void plat_affinity_shutdown(void) {}
+static inline void plat_thread_role(PlatThreadRole role) { (void)role; }
+#endif
+
 /* ---- threads */
 typedef void (*PThreadFn)(void* arg);
 /* A detached thread running fn(arg) on a stack of that many bytes (0: the system's default). 0, or -1 when it

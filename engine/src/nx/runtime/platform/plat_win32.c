@@ -20,10 +20,11 @@
 #define GUARANTEE_MIN_THREAD ((size_t)256 << 10)
 
 /* ================================================================ timer resolution */
-/* The scheduler's default tick is 15.6 ms: asked once for 1 ms before the first timed wait (plat_sleep_ns's
+/* The scheduler's default tick is 15.6 ms: asked once for 1 ms at affinity setup or the first timed wait (plat_sleep_ns's
    high-resolution timer needs none). winmm is loaded here so the runtime doesn't link it */
 static int g_period_asked;
-static void timer_period_1ms(void) {
+static UINT(WINAPI *g_aff_timer_end)(UINT);
+static void timer_period_1ms(int affinity) {
     HMODULE winmm;
     if (__atomic_load_n(&g_period_asked, __ATOMIC_ACQUIRE) || __atomic_exchange_n(&g_period_asked, 1, __ATOMIC_ACQ_REL))
         return;
@@ -33,9 +34,133 @@ static void timer_period_1ms(void) {
         UINT(WINAPI * begin)(UINT);
         if (f) {
             memcpy(&begin, &f, sizeof begin);
-            begin(1);
+            if (!affinity) {
+                begin(1);
+            } else {
+                FARPROC end = GetProcAddress(winmm, "timeEndPeriod");
+                if (end && !begin(1)) memcpy(&g_aff_timer_end, &end, sizeof g_aff_timer_end);
+            }
         }
     }
+}
+
+/* ================================================================ topology and placement */
+static WinAffinityPlan g_win_plan;
+static int g_win_affinity_mode;
+
+typedef SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX WinRelation;
+
+/* Older SDKs name EfficiencyClass and the cache GroupCount bytes as reserved. The first
+   GROUP_AFFINITY stays at the same offset in both layouts. Read variable arrays within Size. */
+static int topo_record(WinTopo* t, const WinRelation* r, WORD group, DWORD_PTR allowed, int restricted) {
+    WORD count;
+    BYTE efficiency = 0;
+    size_t offset;
+    int cache = r->Relationship == RelationCache;
+    const unsigned char* bytes = (const unsigned char*)r;
+    if (cache) {
+        offset = offsetof(WinRelation, Cache.GroupMask);
+        if (r->Size < offset) return 0;
+        if (r->Cache.Level != 3 || (r->Cache.Type != CacheUnified && r->Cache.Type != CacheData)) return 1;
+        memcpy(&count, bytes + offset - sizeof count, sizeof count);
+        if (!count) count = 1; /* pre-Windows 11 */
+    } else {
+        offset = offsetof(WinRelation, Processor.GroupMask);
+        if (r->Size < offset) return 0;
+        count = r->Processor.GroupCount;
+        efficiency = bytes[offsetof(WinRelation, Processor.Flags) + 1];
+    }
+    if (!count || count > (r->Size - offset) / sizeof(GROUP_AFFINITY)) return 0;
+    for (unsigned i = 0; i < count; i++) {
+        GROUP_AFFINITY ga;
+        memcpy(&ga, bytes + offset + i * sizeof ga, sizeof ga);
+        if (ga.Group == group && allowed) ga.Mask &= allowed;
+        if (ga.Group != group && restricted) continue;
+        if (cache) {
+            if (!win_topo_add_l3(t, ga.Group, ga.Mask, r->Cache.CacheSize)) return 0;
+        } else if (!win_topo_add_core(t, ga.Group, ga.Mask, efficiency)) return 0;
+    }
+    return 1;
+}
+
+static int topo_read(WinTopo* t, LOGICAL_PROCESSOR_RELATIONSHIP kind, WORD group, DWORD_PTR allowed, int restricted) {
+    DWORD size = 0;
+    if (GetLogicalProcessorInformationEx(kind, NULL, &size) || GetLastError() != ERROR_INSUFFICIENT_BUFFER || !size)
+        return 0;
+    WinRelation* data = malloc(size);
+    if (!data) return 0;
+    int ok = GetLogicalProcessorInformationEx(kind, data, &size);
+    for (DWORD pos = 0; ok && pos < size;) {
+        const WinRelation* r = (const WinRelation*)((const unsigned char*)data + pos);
+        if (size - pos < offsetof(WinRelation, Processor) || r->Size > size - pos || r->Relationship != kind ||
+            !topo_record(t, r, group, allowed, restricted)) {
+            ok = 0;
+            break;
+        }
+        pos += r->Size;
+    }
+    free(data);
+    return ok;
+}
+
+void plat_affinity_init(int mode) {
+    WinTopo t = {0};
+    WinAffinityPlan* p = &g_win_plan;
+    DWORD_PTR allowed, system;
+    GROUP_AFFINITY current;
+    if (!mode) return;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system) &&
+        (allowed || GetActiveProcessorGroupCount() > 1) && GetThreadGroupAffinity(GetCurrentThread(), &current)) {
+        /* A zero mask can describe a process spanning several processor groups. */
+        int restricted = allowed && allowed != system;
+        if (topo_read(&t, RelationProcessorCore, current.Group, allowed, restricted) &&
+            topo_read(&t, RelationCache, current.Group, allowed, restricted))
+            win_topo_plan(&t, p);
+    }
+    if (!p->valid) {
+        WARN("win-affinity: no usable four-core domain, keeping system scheduling\n");
+        return;
+    }
+    g_win_affinity_mode = mode;
+    const WinL3Domain* d = p->primary_l3 < 0 ? NULL : &t.l3[p->primary_l3];
+    LOG("win-affinity: mode=%d l3_domains=%u (primary=%d size=%uMB cores=%u) total_phys=%u dual_ccd=%d "
+        "gpu=g%u:c%u rec=g%u:c%u g0=g%u:c%u bg=g%u:0x%llx\n",
+        mode, t.nl3, p->primary_l3, d ? d->size_bytes >> 20 : 0, d ? d->phys_cores : t.ncores, t.ncores,
+        p->dual_ccd, p->group, p->ideal[PLAT_ROLE_GPU].number, p->group, p->ideal[PLAT_ROLE_RECORDER].number,
+        p->group, p->ideal[PLAT_ROLE_GUEST_0].number, p->bg_group, (unsigned long long)p->bg_mask);
+    timer_period_1ms(1);
+}
+
+void plat_affinity_shutdown(void) {
+    if (g_aff_timer_end) {
+        g_aff_timer_end(1);
+        g_aff_timer_end = NULL;
+    }
+}
+
+void plat_thread_role(PlatThreadRole role) {
+    const WinAffinityPlan* p = &g_win_plan;
+    if (!g_win_affinity_mode || !p->valid || role <= PLAT_ROLE_DEFAULT || role >= PLAT_ROLE_COUNT) return;
+    HANDLE h = GetCurrentThread();
+    GROUP_AFFINITY ga = {0};
+    if (role == PLAT_ROLE_BG) {
+        ga.Group = p->bg_group;
+        ga.Mask = p->bg_mask;
+        if (SetThreadGroupAffinity(h, &ga, NULL)) SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
+        return;
+    }
+    WinCpuId cpu = p->ideal[role];
+    ga.Group = cpu.group;
+    if (g_win_affinity_mode == 2) {
+        ga.Mask = 1ull << cpu.number;
+        if (!SetThreadGroupAffinity(h, &ga, NULL)) return;
+    } else {
+        PROCESSOR_NUMBER pn = {cpu.group, cpu.number, 0};
+        ga.Mask = p->hot_ccd_mask;
+        if (p->dual_ccd && !SetThreadGroupAffinity(h, &ga, NULL)) return;
+        if (!SetThreadIdealProcessorEx(h, &pn, NULL)) return;
+    }
+    if (role == PLAT_ROLE_GPU || role == PLAT_ROLE_RECORDER) SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
 }
 
 /* ================================================================ condition variables */
@@ -61,7 +186,7 @@ static int cond_wait(PCond* c, PMutex* m, i64 timeout_ns) {
            so a long timeout neither wraps in the DWORD nor becomes a wait without end */
         u64 r = (u64)timeout_ns / 1000000u + ((u64)timeout_ns % 1000000u != 0);
         ms = r >= (u64)INFINITE ? INFINITE - 1 : (DWORD)r;
-        timer_period_1ms();
+        timer_period_1ms(0);
     }
     if (SleepConditionVariableSRW(&c->c, &m->l, ms, 0)) return 0;
     return GetLastError() == ERROR_TIMEOUT;

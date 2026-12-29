@@ -69,6 +69,8 @@ The host lit program is our own program for the behavior of the game's lit progr
 
 The program `0xfddd1ce88da11da0` (`BLS_LIT_HASH_SECOND`) lights the base ground (stencil 1) with its own 16-tap cascade shadow and cloud shadow. When `better_lighting` is On and `bls_debug_view` is Off or Contact shadows, it is replaced by the second variant of `bls_lit.frag` (`BLS_LIT_SECOND=1`). Its own interface check, `bls_iface_second` in `engine/src/nx/gpu/vk/bls.c` and `bls_iface_diff_second` in `bls_math.h`, checks 12 texture slots (`BLS_SLOT_COUNT_SECOND`), the constant banks and the size of bank 1. A difference writes one line, and only the second lit draw keeps the game's program. The first lit program is still replaced.
 
+The cascade shadow map uses texture slot 3. When bit 3 of `pc.texel.x` is set, the second lit program multiplies the map width and height by `render_scale.scale[0].x` (the reciprocal resolution scale) and rounds to the nearest integer, as the guest texture size query does. Both paths through the 16-tap filter use these guest dimensions for their UV offsets. At 1x or with the bit clear the dimensions stay unchanged.
+
 If the first lit module cannot be made, the substitution is off for the rest of the run, so the game's program is drawn. One line says so: `bls: the lit program cannot make its fragment module: the game's lit program is drawn`. If the second lit module cannot be made, only the second lit draw keeps the game's program, and the line is `bls: the second lit program cannot make its fragment module: the game's lit program is drawn`.
 
 `SNX_ARCEUS_BLS_FAST_4K` defaults to 1. Both host lit programs reuse the projected endpoints of
@@ -130,12 +132,11 @@ Three environment variables, all off by default and read once per run, log facts
 
 ## Limits and open points
 
-- The second lit program does not apply the render scale to the texel size of the cascade shadow map. At a render scale other than 1, the soft edge of the cascade shadows on the base ground can have a wrong width (issue #270).
 - The commit records one user test, in Jubilife Village at a render resolution of 2. The views at other resolutions are not checked.
 - The debug views write the alpha 1.0 into the scene colour. Whether a later pass that reads the scene alpha behaves differently is not checked.
 - The existing passes, the AO, the foliage light and the volumetric fog, read the G-buffer and not the lit colour. Whether they give the same result over a debug view as over the game's lit colour is not checked.
 - In one long run, one measured frame near the entry of a cave differed in all material classes. A later run that entered a cave did not show it. The diagnostic logs one measured frame in 300, so a fault of a single frame can be missed.
-- The host test `bls_math` in `engine/tests/bls_math.c` covers the pure rules. The shader and the GPU path have no host test.
+- The host test `bls_math` in `engine/tests/bls_math.c` covers the pure rules. The host test `bls_shadow_scale` checks both cascade tap paths in the second lit shader. It does not render a scene.
 - Contact shadows see only what is in the depth image on the screen. A fine comb of thin lines can stay at the edge of a shadow. A large vertical body gets less contact shadow than it should. A larger thickness gives false shadow behind thin parts such as a foot.
 
 ## Plan

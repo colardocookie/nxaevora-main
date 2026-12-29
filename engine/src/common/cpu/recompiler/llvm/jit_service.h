@@ -86,6 +86,7 @@ typedef struct {
        instead of compiling it when the code it was compiled from is the same, byte for byte, and the file was written
        by the same ABI, IR object version, target triple, LLVM, runtime library, host CPU and settings */
     const char* cache_path;
+    void (*worker_start)(void); /* optional host thread placement, once per compiler thread */
 } SnxJitConfig;
 
 /* NULL with the reason in error: no code arena, a host the loader doesn't support (Windows before 10 1803), entries out of
