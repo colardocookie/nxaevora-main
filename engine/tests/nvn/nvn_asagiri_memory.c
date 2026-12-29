@@ -163,6 +163,18 @@ asagiri_result asagiri_range_need_write(asagiri* instance, const asagiri_range* 
     return mock_write_result;
 }
 
+static VkPhysicalDeviceMemoryProperties mock_memory_properties;
+
+void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemoryProperties** out_properties) {
+    (void)allocator;
+    if (!out_properties) return;
+    memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
+    mock_memory_properties.memoryTypeCount = 1u;
+    mock_memory_properties.memoryTypes[0].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    *out_properties = &mock_memory_properties;
+}
+
 #include "nx/gpu/nvn/nvn_asagiri.c"
 
 /* ------------------------------------------------------------ hooks after the include */

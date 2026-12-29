@@ -110,6 +110,18 @@ endif()
 option(SNX_ASAGIRI "Build the runtime with the Asagiri renderer library" OFF)
 set(SNX_ASAGIRI_DIR "D:/.Developments/nxaevora/asagiri-renderer/asagiri-renderer" CACHE PATH
     "Path to the Asagiri renderer library")
+# A project that adds ScarletNX (CPM, add_subdirectory) builds none of its tests unless it asks: a plain variable here
+# rather than BUILD_TESTING in the cache, which the including project's own tests read
+option(SNX_BUILD_TESTING "Build ScarletNX's tests (off when another project includes it)" ${PROJECT_IS_TOP_LEVEL})
+if(NOT SNX_BUILD_TESTING)
+    set(BUILD_TESTING OFF)
+endif()
+# Before the dependencies: the tests' network fixtures link ENet and zstd, whatever the build
+include(CTest)
+# Before the sources: the C99 driver of a tools-only build links LZ4 too
+include(cmake/dependencies.cmake)
+# Asagiri is added after dependencies.cmake so that Vulkan::Headers already
+# exists (CPM provides it) when asagiri's CMakeLists.txt checks for it.
 if(SNX_ASAGIRI)
     if(EXISTS "${SNX_ASAGIRI_DIR}/CMakeLists.txt")
         # Asagiri's own tests are not part of the engine's tests
@@ -121,16 +133,6 @@ if(SNX_ASAGIRI)
                         "the build continues without Asagiri")
     endif()
 endif()
-# A project that adds ScarletNX (CPM, add_subdirectory) builds none of its tests unless it asks: a plain variable here
-# rather than BUILD_TESTING in the cache, which the including project's own tests read
-option(SNX_BUILD_TESTING "Build ScarletNX's tests (off when another project includes it)" ${PROJECT_IS_TOP_LEVEL})
-if(NOT SNX_BUILD_TESTING)
-    set(BUILD_TESTING OFF)
-endif()
-# Before the dependencies: the tests' network fixtures link ENet and zstd, whatever the build
-include(CTest)
-# Before the sources: the C99 driver of a tools-only build links LZ4 too
-include(cmake/dependencies.cmake)
 # every local include is a path from src/ ("nx/hle/kernel/ipc.h"); generated and third-party headers come with their
 # targets
 include_directories("${PROJECT_SOURCE_DIR}/src")

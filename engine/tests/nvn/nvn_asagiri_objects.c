@@ -278,6 +278,18 @@ VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence f
     return VK_SUCCESS;
 }
 
+static VkPhysicalDeviceMemoryProperties mock_memory_properties;
+
+void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemoryProperties** out_properties) {
+    (void)allocator;
+    if (!out_properties) return;
+    memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
+    mock_memory_properties.memoryTypeCount = 1u;
+    mock_memory_properties.memoryTypes[0].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    *out_properties = &mock_memory_properties;
+}
+
 /* ------------------------------------------------------------ Range and alias mocks */
 static u8 mock_gmem_ptr_buffer[0x3000];
 
