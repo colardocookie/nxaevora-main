@@ -60,14 +60,15 @@ enum { PRED_NONE = -3, PRED_ZERO = -2, PRED_NONZERO = -1 };
 
 _Static_assert(RQ_N == REL_PM_RQ_N && RQ_N == REL_PM_SLOTS, "one release bucket per possible queue slot");
 static Release g_rq[RQ_N];
-static u64 g_rhead, g_rtail; /* releases queued, performed */
-static u64 g_rheld;          /* the first release the stream still holds: those from it on aren't performed yet */
+SNX_CACHELINE_ALIGN static u64 g_rhead; /* releases queued */
+SNX_CACHELINE_ALIGN static u64 g_rheld; /* first release still held by the stream */
 int g_perf_release_mask;
 static RelPageMask g_rpage_mask; /* under g_rlock */
-static u32 g_rperforming; /* dequeued payloads still writing guest memory, under g_rlock */
+SNX_CACHELINE_ALIGN static u64 g_rtail; /* releases performed */
+SNX_CACHELINE_ALIGN static u32 g_rperforming; /* dequeued payloads still writing guest memory, under g_rlock */
 static u32 g_ractive_payloads; /* excludes syncpoint increments, under g_rlock */
 static u32 g_rincr[SYNC_N];  /* increments queued per syncpoint */
-static PMutex g_rlock = PMUTEX_INIT;
+SNX_CACHELINE_ALIGN static PMutex g_rlock = PMUTEX_INIT;
 static PCond g_rcv;
 static int g_rthread;
 /* the guest pages queued payloads cover, so a read or write that meets none (almost all) skips the queue: added when a
@@ -310,6 +311,7 @@ static void release_through(u64 gate, u64 cgate) {
 u64 vk_release_gain_gen(void) { return __atomic_load_n(&g_rpages.gain_gen, __ATOMIC_ACQUIRE); }
 int vk_release_pages_hit(u64 gva, u64 len) { return len && pend_hit(&g_rpages, gva, len); } /* PERF-37 */
 static void release_thread(void* p) {
+    plat_thread_role(PLAT_ROLE_RELEASE);
     (void)p;
     SNX_THREAD_NAME("Vulkan release");
     t_release_thread = 1;

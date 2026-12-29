@@ -54,7 +54,7 @@ static void buffer_index_forget(void* ctx, uint64_t addr, uint32_t kind, void* d
 static void buffer_index_release(void* ctx);
 static NvnObjTab objs = {
     .hooks = {.ctx = &buffer_index_map, .forget = buffer_index_forget, .release = buffer_index_release}};
-static PMutex objs_lock = PMUTEX_INIT;
+SNX_CACHELINE_ALIGN static PMutex objs_lock = PMUTEX_INIT;
 /* Lock order: virtual_map_lock -> objs_lock. virtual_map_lock keeps a virtual pool's page table alive while
    apply_virtual_range releases objs_lock around GPU map and unmap calls. */
 static PMutex virtual_map_lock = PMUTEX_INIT;
@@ -126,7 +126,7 @@ static void objs_lock_take_shared(void) {
 /* The frame job tells the guest waits that it freed an image and updated the syncs. */
 static PCond frame_done_cv;
 static NvnListStore lists; /* the command lists of the game, guarded by lists_lock */
-static PMutex lists_lock = PMUTEX_INIT;
+SNX_CACHELINE_ALIGN static PMutex lists_lock = PMUTEX_INIT;
 /* The live list store and its lock, for the Asagiri submission path (gpu/nvn/nvn_asagiri.c). */
 NvnListStore* nvn_asagiri_lists_store(void) { return &lists; }
 PMutex* nvn_asagiri_lists_lock(void) { return &lists_lock; }

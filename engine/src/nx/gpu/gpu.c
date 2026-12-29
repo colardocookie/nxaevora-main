@@ -54,7 +54,7 @@ GpuState g_gpu;
 volatile u64 g_gpu_submits;
 void (*g_gpu_mem_changed)(u64 cpu_addr, u64 len);
 void (*g_gpu_before_write)(u64 gva, u64 size, int overwrite);
-int g_gpu_releases;
+SNX_CACHELINE_ALIGN int g_gpu_releases;
 int g_vk_sync_validation;
 void (*g_gpu_mapping_begin)(const GpuMapChange* ch);
 void (*g_gpu_mapping_end)(void);
@@ -1062,6 +1062,7 @@ void gpu_report_stall(void) {
 }
 int gpu_on_gpu_thread(void) { return t_gpu; }
 static void gpu_thread(void* arg) {
+    plat_thread_role(PLAT_ROLE_GPU);
     (void)arg;
     t_gpu = 1;
     SNX_THREAD_NAME("GPU");

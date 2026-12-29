@@ -14,8 +14,10 @@ helper = main[start:main.index("\n}", start) + 2]
 settings = main[main.index("        int fence_bad;"):main.index("        int batch_bad;")]
 settings += main[main.index("        int ftz_unfused_bad;"):main.index("        const char* draw_fast =")]
 settings += main[main.index("        int uma_own_bad;"):main.index("        const char* compute_submit =")]
+settings += main[main.index("    int aff_bad;"):main.index("    kernel_init();")]
 # (Apple default, highest valid mode). Non-Apple mode defaults are zero except for barriers.
 modes = {
+    "WIN_AFFINITY": (0, 2),
     "PERF_OVERLAP": (0, 1),
     "PERF_REPLAY_FAST": (0, 7),
     "PERF_SMALL": (0, 15),
@@ -60,6 +62,7 @@ atlas = (src / "nx/gpu/vk/atlas_fresh.h").read_text()
 start = atlas.index("static inline int vk_atlas_fresh_parse(")
 atlas_parse = atlas[start:atlas.index("\n}", start) + 2]
 headers = """
+#include "nx/runtime/platform/win_topo.h"
 #include "nx/gpu/nvn/nvn_params.h"
 #include "nx/gpu/nvn/nvn_replay_fast.h"
 #include "nx/gpu/vk/perf_small.h"
@@ -99,6 +102,8 @@ headers = """
 #undef __APPLE__
 """ + atlas_parse + "\n"
 program = """
+static int g_perf_win_affinity = -1;
+static void plat_affinity_init(int mode) { g_perf_win_affinity = mode; }
 static int g_perf_write_subpage = -1;
 static void gpu_set_write_subpage(int mode) { g_perf_write_subpage = mode; }
 int main(void) {

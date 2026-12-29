@@ -9,6 +9,7 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| win-x3d-affinity | Windows `SNX_ARCEUS_WIN_AFFINITY` defaults to 0 (system scheduling). Mode 1 hints hot threads onto separate physical cores of the largest usable L3 domain. Mode 2 pins them to the chosen logical CPUs. Both isolate background work where possible, raise GPU and recorder priority, lower worker priority and request a 1 ms timer. Fewer than four usable cores per domain leaves scheduling unchanged. Hot queue counters, write-watch stages and locks use 64-byte alignment on all platforms. |
 | win-cpu-small | Optional SNX_ARCEUS_PERF_SMALL (default 0) limits redundant release wakes (1), skips clearing overwritten result bytes (2), batches release write notices outside detailed timing and order diagnostics (4), and indexes solitary held captures by address (8). |
 | win-cpu-replay | `SNX_ARCEUS_PERF_REPLAY_FAST` defaults to 0. Combine 1 for frame-local list lookup and redundant method filtering, 2 for Vulkan lock spans and 4 for merging repeated macro instances. `SNX_ARCEUS_PERF_MACRO_INSTANCES_CHECK=1` runs all instances and reports state differences. |
 | win-cpu-overlap | Opt in with `SNX_ARCEUS_PERF_OVERLAP=1` to let native NVN CPU waits on present fences settle at the same queue’s previous present. This can expose unfinished work to the guest. Other fences and window acquisition still wait in full. The default is 0. |

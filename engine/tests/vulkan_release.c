@@ -80,6 +80,9 @@ void pm_unlock(PMutex* m) {
         queue_locked = 0;
     }
 }
+#ifdef _WIN32
+void plat_thread_role(PlatThreadRole role) { (void)role; }
+#endif
 u64 plat_ns(void) { return 0; } /* release.c times its holds only with SNX_ARCEUS_PERF_TIMES */
 void plat_thread_cpu(u64* kernel_ns, u64* user_ns) { *kernel_ns = *user_ns = 0; }
 void pc_init(PCond* c) { (void)c; }
