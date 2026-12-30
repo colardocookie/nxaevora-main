@@ -9,14 +9,20 @@
 #include "nx/runtime/platform/log.h"
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct Watch {
     u64 cpu, end, gva;
     OwnWatchLand land;
     void* ctx;
     u32 wseen;
+    size_t bound_idx;
     struct Watch *prev, *next;
 } Watch;
+
+typedef struct {
+    u64 cpu, end;
+} LiveBound;
 
 typedef struct {
     u64 cpu, end, gva;
@@ -29,8 +35,8 @@ enum {
     PENDING_INLINE_CAP = 64,
     PENDING_STASH_MAX = 65536,
     BULK_STACK_CAP = 64,
-    LIVE_REGION_SHIFT = 22,
-    LIVE_REGION_SLOTS = 65536,
+    LIVE_REGION_SHIFT = 12,
+    LIVE_REGION_SLOTS = 262144,
     LIVE_REGION_MASK = LIVE_REGION_SLOTS - 1,
     LIVE_EXACT_MIN_CAP = 256,
 };
@@ -55,7 +61,12 @@ typedef struct {
 } WatchQueue;
 static WatchQueue live;
 static LiveExactTab live_exact;
+static LiveBound* live_bounds;
+static Watch** live_vec;
+static size_t live_bounds_count, live_bounds_cap;
 static int live_has_alias;
+static int g_watch_profile_on;
+static u64 g_watch_prof_ns, g_watch_prof_calls, g_watch_prof_fp, g_watch_prof_hits;
 static u64 landing_lo, landing_hi;
 static WatchSpan* pending_stash;
 static size_t pending_stash_cap;
@@ -175,6 +186,63 @@ static int live_region_any(u64 lo, u64 hi) {
     return 0;
 }
 
+static u64 watch_mono_ns(void) {
+#if defined(_WIN32)
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER now;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    const u64 f = (u64)freq.QuadPart, q = (u64)now.QuadPart;
+    return f ? (q / f) * 1000000000u + ((q % f) * 1000000000u) / f : 0;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (u64)ts.tv_sec * 1000000000u + (u64)ts.tv_nsec;
+#endif
+}
+
+void own_watch_profile_set(int on) {
+    __atomic_store_n(&g_watch_profile_on, on ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+void own_watch_profile_take(OwnWatchProfile* out) {
+    if (!out) return;
+    out->acq_ns = __atomic_exchange_n(&g_watch_prof_ns, 0, __ATOMIC_RELAXED);
+    out->acq_calls = __atomic_exchange_n(&g_watch_prof_calls, 0, __ATOMIC_RELAXED);
+    out->acq_fp = __atomic_exchange_n(&g_watch_prof_fp, 0, __ATOMIC_RELAXED);
+    out->acq_hits = __atomic_exchange_n(&g_watch_prof_hits, 0, __ATOMIC_RELAXED);
+}
+
+static void live_bounds_push(Watch* w) {
+    if (live_bounds_count == live_bounds_cap) {
+        const size_t next_cap = live_bounds_cap ? live_bounds_cap * 2u : LIVE_EXACT_MIN_CAP;
+        if (next_cap > SIZE_MAX / sizeof *live_bounds || next_cap > SIZE_MAX / sizeof *live_vec)
+            fatal("Out of memory tracking an Asagiri GPU write");
+        LiveBound* nb = realloc(live_bounds, next_cap * sizeof *nb);
+        if (!nb) fatal("Out of memory tracking an Asagiri GPU write");
+        live_bounds = nb;
+        Watch** nv = realloc(live_vec, next_cap * sizeof *nv);
+        if (!nv) fatal("Out of memory tracking an Asagiri GPU write");
+        live_vec = nv;
+        live_bounds_cap = next_cap;
+    }
+    const size_t idx = live_bounds_count++;
+    live_bounds[idx] = (LiveBound){w->cpu, w->end};
+    live_vec[idx] = w;
+    w->bound_idx = idx;
+}
+
+static void live_bounds_remove(Watch* w) {
+    const size_t idx = w->bound_idx;
+    const size_t last = --live_bounds_count;
+    if (idx != last) {
+        live_bounds[idx] = live_bounds[last];
+        live_vec[idx] = live_vec[last];
+        live_vec[idx]->bound_idx = idx;
+    }
+    w->bound_idx = SIZE_MAX;
+}
+
 static void live_link_node(Watch* w) {
     w->prev = live.tail;
     w->next = NULL;
@@ -183,11 +251,13 @@ static void live_link_node(Watch* w) {
     live.tail = w;
     live.count++;
     live_exact_insert(w);
+    live_bounds_push(w);
     live_region_add(w->cpu, w->end, 1u);
 }
 
 static void live_unlink_node(Watch* w) {
     live_exact_remove(w);
+    live_bounds_remove(w);
     live_region_add(w->cpu, w->end, (u32)-1);
     if (w->prev) w->prev->next = w->next;
     else live.head = w->next;
@@ -199,8 +269,9 @@ static void live_unlink_node(Watch* w) {
 
 static int live_overlaps_diff_gva(u64 cpu, u64 end, u64 delta) {
     if (!live_region_any(cpu, end)) return 0;
-    for (Watch* w = live.head; w; w = w->next) {
-        if (w->end <= cpu || w->cpu >= end) continue;
+    for (size_t i = 0; i < live_bounds_count; i++) {
+        if (live_bounds[i].end <= cpu || live_bounds[i].cpu >= end) continue;
+        const Watch* w = live_vec[i];
         if (w->gva - w->cpu != delta) return 1;
     }
     return 0;
@@ -284,66 +355,84 @@ static void pending_release(void) {
     pending.cap = 0;
 }
 
+static int watch_take_node(WatchQueue* queue, Watch* w, int is_live, u64 lo, u64 hi, const Watch* replacement,
+                           Watch* out) {
+    const u64 a = lo > w->cpu ? lo : w->cpu;
+    const u64 b = hi < w->end ? hi : w->end;
+    const u64 gva = w->gva + (a - w->cpu);
+    if (replacement && (replacement->gva + (a - lo) != gva || replacement->ctx != w->ctx ||
+                        replacement->land != w->land)) return 0;
+    if (out) *out = (Watch){a, b, gva, w->land, w->ctx, w->wseen, SIZE_MAX, NULL, NULL};
+    if (is_live) {
+        live_exact_remove(w);
+        live_region_add(w->cpu, w->end, (u32)-1);
+    }
+    if (a > w->cpu) {
+        if (b < w->end) {
+            Watch* right = watch_new();
+            *right = (Watch){b, w->end, w->gva + (b - w->cpu), w->land, w->ctx, w->wseen, SIZE_MAX, w, w->next};
+            if (w->next) w->next->prev = right;
+            w->next = right;
+            if (queue->tail == w) queue->tail = right;
+            queue->count++;
+            if (is_live) {
+                live_exact_insert(right);
+                live_bounds_push(right);
+                live_region_add(right->cpu, right->end, 1u);
+            }
+        }
+        w->end = a;
+        if (is_live) {
+            live_exact_insert(w);
+            live_bounds[w->bound_idx] = (LiveBound){w->cpu, w->end};
+            live_region_add(w->cpu, w->end, 1u);
+        }
+    } else if (b < w->end) {
+        w->gva += b - w->cpu;
+        w->cpu = b;
+        if (is_live) {
+            live_exact_insert(w);
+            live_bounds[w->bound_idx] = (LiveBound){w->cpu, w->end};
+            live_region_add(w->cpu, w->end, 1u);
+        }
+    } else {
+        if (is_live) live_bounds_remove(w);
+        if (w->prev) w->prev->next = w->next;
+        else queue->head = w->next;
+        if (w->next) w->next->prev = w->prev;
+        else queue->tail = w->prev;
+        queue->count--;
+        free(w);
+    }
+    return 1;
+}
+
 /* Remove exactly the intersection. A CPU access takes the oldest matching
    slice. A newer write replaces only slices through the same GPU alias. */
 static int watch_take(WatchQueue* queue, u64 lo, u64 hi, const Watch* replacement, Watch* out) {
     const int is_live = queue == &live;
+    if (is_live && !live_has_alias) {
+        for (size_t i = 0; i < live_bounds_count; i++) {
+            if (live_bounds[i].end <= lo || live_bounds[i].cpu >= hi) continue;
+            if (watch_take_node(queue, live_vec[i], 1, lo, hi, replacement, out)) return 1;
+        }
+        return 0;
+    }
     for (Watch* w = queue->head; w; w = w->next) {
         if (w->end <= lo || w->cpu >= hi) continue;
-        const u64 a = lo > w->cpu ? lo : w->cpu;
-        const u64 b = hi < w->end ? hi : w->end;
-        const u64 gva = w->gva + (a - w->cpu);
-        if (replacement && (replacement->gva + (a - lo) != gva || replacement->ctx != w->ctx ||
-                            replacement->land != w->land)) continue;
-        if (out) *out = (Watch){a, b, gva, w->land, w->ctx, w->wseen, NULL, NULL};
-        if (is_live) {
-            live_exact_remove(w);
-            live_region_add(w->cpu, w->end, (u32)-1);
-        }
-        if (a > w->cpu) {
-            if (b < w->end) {
-                Watch* right = watch_new();
-                *right = (Watch){b, w->end, w->gva + (b - w->cpu), w->land, w->ctx, w->wseen, w, w->next};
-                if (w->next) w->next->prev = right;
-                w->next = right;
-                if (queue->tail == w) queue->tail = right;
-                queue->count++;
-                if (is_live) {
-                    live_exact_insert(right);
-                    live_region_add(right->cpu, right->end, 1u);
-                }
-            }
-            w->end = a;
-            if (is_live) {
-                live_exact_insert(w);
-                live_region_add(w->cpu, w->end, 1u);
-            }
-        } else if (b < w->end) {
-            w->gva += b - w->cpu;
-            w->cpu = b;
-            if (is_live) {
-                live_exact_insert(w);
-                live_region_add(w->cpu, w->end, 1u);
-            }
-        } else {
-            if (w->prev) w->prev->next = w->next;
-            else queue->head = w->next;
-            if (w->next) w->next->prev = w->prev;
-            else queue->tail = w->prev;
-            queue->count--;
-            free(w);
-        }
-        return 1;
+        if (watch_take_node(queue, w, is_live, lo, hi, replacement, out)) return 1;
     }
     return 0;
 }
 
 static void watch_append_dedup(WatchQueue* queue, u64 cpu, u64 end, u64 gva, OwnWatchLand land, void* ctx, u32 wseen) {
     const int is_live = queue == &live;
-    const Watch added = {cpu, end, gva, land, ctx, wseen, NULL, NULL};
+    const Watch added = {cpu, end, gva, land, ctx, wseen, SIZE_MAX, NULL, NULL};
     /* Reading a GVA consumes its latest result. For alias writes A, B, A,
        reading A early would leave the final A clean and B in guest RAM. */
-    while (watch_take(queue, cpu, end, &added, NULL)) {}
+    if (!is_live || live_region_any(cpu, end)) {
+        while (watch_take(queue, cpu, end, &added, NULL)) {}
+    }
     Watch* tail = queue->tail;
     if (tail && tail->end == cpu && tail->gva + (cpu - tail->cpu) == gva && tail->land == land && tail->ctx == ctx &&
         tail->wseen == wseen) {
@@ -354,6 +443,7 @@ static void watch_append_dedup(WatchQueue* queue, u64 cpu, u64 end, u64 gva, Own
         tail->end = end;
         if (is_live) {
             live_exact_insert(tail);
+            live_bounds[tail->bound_idx].end = end;
             live_region_add(tail->cpu, tail->end, 1u);
         }
     } else {
@@ -517,18 +607,40 @@ static void watch_finish(u64 lo, u64 hi) { (void)watch_finish_ex(lo, hi, NULL, N
 
 int own_watch_acquire_bulk(u64 cpu, u64 size, OwnWatchAcquireBulkFn bulk_fn, void* bulk_ctx, u64 req_gva, u64 req_len) {
     if (reading || !size || size > UINT64_MAX - cpu || !__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return 0;
+    const int prof = __atomic_load_n(&g_watch_profile_on, __ATOMIC_RELAXED);
+    if (prof) __atomic_fetch_add(&g_watch_prof_calls, 1, __ATOMIC_RELAXED);
     /* An unrelated CPU access need never wait on a GPU fence. Check live_region
        before g_own_watch_landing to pair with watch_finish's release ordering. */
     const u64 end = cpu + size;
     if (size < (UINT64_C(1) << 30) && !live_region_any(cpu, end) &&
         !__atomic_load_n(&g_own_watch_landing, __ATOMIC_ACQUIRE))
         return 0;
+    const u64 t0 = prof ? watch_mono_ns() : 0;
     pm_lock(&ranges);
     int hit = cpu < landing_hi && end > landing_lo;
-    for (Watch* w = live.head; !hit && w; w = w->next) hit = cpu < w->end && end > w->cpu;
+    if (!hit) {
+        const size_t n = live_bounds_count;
+        for (size_t i = 0; i < n; i++) {
+            if (cpu < live_bounds[i].end && end > live_bounds[i].cpu) {
+                hit = 1;
+                break;
+            }
+        }
+    }
     pm_unlock(&ranges);
-    if (!hit) return 0;
-    return watch_finish_ex(cpu, end, bulk_fn, bulk_ctx, req_gva, req_len);
+    if (!hit) {
+        if (prof) {
+            __atomic_fetch_add(&g_watch_prof_fp, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_watch_prof_ns, watch_mono_ns() - t0, __ATOMIC_RELAXED);
+        }
+        return 0;
+    }
+    const int res = watch_finish_ex(cpu, end, bulk_fn, bulk_ctx, req_gva, req_len);
+    if (prof) {
+        __atomic_fetch_add(&g_watch_prof_hits, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_watch_prof_ns, watch_mono_ns() - t0, __ATOMIC_RELAXED);
+    }
+    return res;
 }
 
 void own_watch_acquire(u64 cpu, u64 size) { (void)own_watch_acquire_bulk(cpu, size, NULL, NULL, 0, 0); }

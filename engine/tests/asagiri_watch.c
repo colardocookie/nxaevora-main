@@ -442,6 +442,34 @@ static void acquire_bulk_and_alias_fallback(void) {
     free(newly);
 }
 
+static void page_granular_region_filter_and_bounds(void) {
+    /* Publish a live span on page 0x10000; an access on the adjacent 4 KiB page 0x11000
+       (same 4 MiB region!) MUST be rejected lock-free with 0 false positives (acq_fp == 0). */
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+    OwnWatchProfile wp = {0};
+    own_watch_profile_take(&wp);
+    own_watch_profile_set(1);
+
+    own_watch_begin();
+    own_watch_write(0x10000u, 32u, 0x200000u, land, guest);
+    assert(own_watch_publish(1u, &newly, &newly_cap) == 1 && g_own_watch_any);
+
+    /* Adjacent 4 KiB page inside same 4 MiB region: must NOT trigger lock/scan (acq_fp == 0). */
+    for (int i = 0; i < 16; i++) own_watch_acquire(0x11000u + (u64)i * 4u, 4u);
+    own_watch_profile_take(&wp);
+    assert(wp.acq_calls == 16 && wp.acq_fp == 0 && wp.acq_hits == 0);
+
+    /* Same 4 KiB page outside [0x10000, 0x10020): triggers contiguous live_bounds check, 0 hits. */
+    own_watch_acquire(0x10080u, 4u);
+    own_watch_profile_take(&wp);
+    assert(wp.acq_calls == 1 && wp.acq_fp == 1 && wp.acq_hits == 0);
+
+    assert(own_watch_drop_exact(0x10000u, 32u, 0x200000u, 1u) == 1 && !g_own_watch_any);
+    own_watch_profile_set(0);
+    free(newly);
+}
+
 int main(void) {
     partial_access();
     submission();
@@ -453,5 +481,6 @@ int main(void) {
     lazy_publish_exact_supersede();
     lazy_publish_cross_gva_alias();
     acquire_bulk_and_alias_fallback();
+    page_granular_region_filter_and_bounds();
     return 0;
 }

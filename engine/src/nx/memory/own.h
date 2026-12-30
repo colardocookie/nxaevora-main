@@ -98,6 +98,11 @@ int own_watch_drop_exact(u64 cpu, u64 size, u64 gva, u32 wseen);
 void own_watch_cancel(void);
 /* Acquire before reading or partially overwriting a span. Raw AOT loads
    bypass this hook, so flush also lands the remainder before the syncpoint. */
+typedef struct {
+    u64 acq_ns, acq_calls, acq_fp, acq_hits;
+} OwnWatchProfile;
+void own_watch_profile_set(int on);
+void own_watch_profile_take(OwnWatchProfile* out);
 extern int g_own_watch_any;
 void own_watch_acquire(u64 cpu, u64 size);
 int own_watch_acquire_bulk(u64 cpu, u64 size, OwnWatchAcquireBulkFn bulk_fn, void* bulk_ctx, u64 req_gva, u64 req_len);
