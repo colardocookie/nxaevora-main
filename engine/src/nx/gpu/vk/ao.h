@@ -5,7 +5,11 @@
    setting off, nothing is made and no pass is recorded. The rules are in ao_math.h. */
 #ifndef SNX_VK_AO_H
 #define SNX_VK_AO_H
+#include "nx/gpu/vk/asagiri_effects.h"
 #include "nx/gpu/vk/vk.h"
+
+/* The AO run's two paths: the apply into the scene colour, or the resolve into the host image before the lit draw. */
+enum { AO_RUN_APPLY = 0, AO_RUN_PRELIT = 1 };
 
 /* One colour slot's blend state as the pipeline key reads it, for the lit-order log: the Vulkan enums. */
 typedef struct {
@@ -34,5 +38,10 @@ void vk_ao_note_pass(int kind, Surf* const* rt, u32 n, const Surf* zt);
 void vk_ao_present(void);
 /* Drops the AO images and their views. Pipelines and layouts stay for the device lifetime, like other internal ones. */
 void vk_ao_free(void);
+/* Records the AO passes directly into cb for one Asagiri effect point, with the targets and the submission's captured
+   guest state, and restores each borrowed target to its entry layout. 1 when recorded, 0 when skipped with a log. */
+int vk_ao_record_direct(VkCommandBuffer cb, const AsagiriEffectTargets* t, const AsagiriEffectFrameState* s, int mode);
+/* Destroys the direct-path images and pipelines of one submission slot with direct Vulkan destroys. */
+void vk_ao_direct_slot_destroy(struct AoDirectSlot* slot);
 
 #endif

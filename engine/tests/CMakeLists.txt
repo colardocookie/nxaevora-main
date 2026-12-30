@@ -907,7 +907,7 @@ add_executable(snx-test-nvn-asagiri-lifecycle nvn/nvn_asagiri_lifecycle.c)
 snx_test_target(snx-test-nvn-asagiri-lifecycle 11)
 add_test(NAME nvn_asagiri_lifecycle COMMAND snx-test-nvn-asagiri-lifecycle)
 if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
-    target_compile_definitions(snx-test-nvn-asagiri-lifecycle PRIVATE SNX_HAVE_ASAGIRI=1)
+    target_compile_definitions(snx-test-nvn-asagiri-lifecycle PRIVATE SNX_HAVE_ASAGIRI=1 SNX_ASAGIRI_TEST_NO_EFFECTS=1 SNX_ASAGIRI_TEST_NO_INSERT_AT=1)
     target_include_directories(snx-test-nvn-asagiri-lifecycle PRIVATE
         "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
     target_link_libraries(snx-test-nvn-asagiri-lifecycle PRIVATE snx_nx_flags)
@@ -920,7 +920,7 @@ add_executable(snx-test-nvn-asagiri-submit nvn/nvn_asagiri_submit.c)
 snx_test_target(snx-test-nvn-asagiri-submit 11)
 add_test(NAME nvn_asagiri_submit COMMAND snx-test-nvn-asagiri-submit)
 if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
-    target_compile_definitions(snx-test-nvn-asagiri-submit PRIVATE SNX_HAVE_ASAGIRI=1)
+    target_compile_definitions(snx-test-nvn-asagiri-submit PRIVATE SNX_HAVE_ASAGIRI=1 SNX_ASAGIRI_TEST_NO_EFFECTS=1 SNX_ASAGIRI_TEST_NO_INSERT_AT=1)
     target_include_directories(snx-test-nvn-asagiri-submit PRIVATE
         "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
     target_link_libraries(snx-test-nvn-asagiri-submit PRIVATE snx_nx_flags)
@@ -937,7 +937,7 @@ if(NOT WIN32)
 endif()
 add_test(NAME nvn_asagiri_objects COMMAND snx-test-nvn-asagiri-objects)
 if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
-    target_compile_definitions(snx-test-nvn-asagiri-objects PRIVATE SNX_HAVE_ASAGIRI=1)
+    target_compile_definitions(snx-test-nvn-asagiri-objects PRIVATE SNX_HAVE_ASAGIRI=1 SNX_ASAGIRI_TEST_NO_EFFECTS=1 SNX_ASAGIRI_TEST_NO_INSERT_AT=1)
     target_include_directories(snx-test-nvn-asagiri-objects PRIVATE
         "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
     target_link_libraries(snx-test-nvn-asagiri-objects PRIVATE snx_nx_flags)
@@ -948,7 +948,7 @@ add_executable(snx-test-nvn-asagiri-memory nvn/nvn_asagiri_memory.c)
 snx_test_target(snx-test-nvn-asagiri-memory 11)
 add_test(NAME nvn_asagiri_memory COMMAND snx-test-nvn-asagiri-memory)
 if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
-    target_compile_definitions(snx-test-nvn-asagiri-memory PRIVATE SNX_HAVE_ASAGIRI=1)
+    target_compile_definitions(snx-test-nvn-asagiri-memory PRIVATE SNX_HAVE_ASAGIRI=1 SNX_ASAGIRI_TEST_NO_EFFECTS=1 SNX_ASAGIRI_TEST_NO_INSERT_AT=1)
     target_include_directories(snx-test-nvn-asagiri-memory PRIVATE
         "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
     target_link_libraries(snx-test-nvn-asagiri-memory PRIVATE snx_nx_flags)
@@ -961,12 +961,30 @@ add_executable(snx-test-nvn-asagiri-targets nvn/nvn_asagiri_targets.c)
 snx_test_target(snx-test-nvn-asagiri-targets 11)
 add_test(NAME nvn_asagiri_targets COMMAND snx-test-nvn-asagiri-targets)
 if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
-    target_compile_definitions(snx-test-nvn-asagiri-targets PRIVATE SNX_HAVE_ASAGIRI=1)
+    target_compile_definitions(snx-test-nvn-asagiri-targets PRIVATE SNX_HAVE_ASAGIRI=1 SNX_ASAGIRI_TEST_NO_EFFECTS=1)
     target_include_directories(snx-test-nvn-asagiri-targets PRIVATE
         "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
     target_link_libraries(snx-test-nvn-asagiri-targets PRIVATE snx_nx_flags)
     target_sources(snx-test-nvn-asagiri-targets PRIVATE
         "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_objtab.c")
+endif()
+
+# The Asagiri effect-point scanner, frame state and direct AO adapter (nvn_asagiri.c, asagiri_effects.c, ao.c) with
+# mocks, always built
+add_executable(snx-test-nvn-asagiri-effects nvn/nvn_asagiri_effects.c)
+snx_test_target(snx-test-nvn-asagiri-effects 11)
+if(NOT WIN32)
+    target_link_libraries(snx-test-nvn-asagiri-effects PRIVATE m)
+endif()
+add_test(NAME nvn_asagiri_effects COMMAND snx-test-nvn-asagiri-effects)
+if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
+    target_compile_definitions(snx-test-nvn-asagiri-effects PRIVATE SNX_HAVE_ASAGIRI=1)
+    target_include_directories(snx-test-nvn-asagiri-effects PRIVATE
+        "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
+    target_link_libraries(snx-test-nvn-asagiri-effects PRIVATE snx_nx_flags)
+    target_sources(snx-test-nvn-asagiri-effects PRIVATE
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_objtab.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c")
 endif()
 
 add_executable(snx-test-nvn-frame nvn/nvn_frame.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_frame.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmdlist.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_side.c")
@@ -1206,6 +1224,11 @@ add_executable(snx-test-pipe-parts pipe_parts.c)
 snx_test_target(snx-test-pipe-parts 11)
 target_link_libraries(snx-test-pipe-parts PRIVATE snx_nx_flags)
 add_test(NAME pipe_parts COMMAND snx-test-pipe-parts)
+
+add_executable(snx-test-victor-perf victor_perf.c)
+snx_test_target(snx-test-victor-perf 11)
+target_link_libraries(snx-test-victor-perf PRIVATE snx_nx_flags)
+add_test(NAME victor_perf COMMAND snx-test-victor-perf)
 
 # SNX_ARCEUS_XFB_ORDER's pure frame analysis (gpu/vk/xfb_order.c), with written event lists
 add_executable(snx-test-xfb-order xfb_order.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/xfb_order.c")

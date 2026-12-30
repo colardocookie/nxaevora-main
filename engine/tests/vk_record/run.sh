@@ -32,7 +32,8 @@ if command -v setarch >/dev/null 2>&1; then fixed="setarch $(uname -m) -R"; fi
 failed=0
 for build in opt asan tsan; do
     for mode in thread once; do
-        for scenario in order intruder failed-begin failed-end failed-submit refused unknown no-buffer wrap barrier xfb upload_cb_submit; do
+        for scenario in order intruder failed-begin failed-end failed-submit refused unknown no-buffer wrap barrier xfb upload_cb_submit set_vi_empty set_vi_nonempty \
+            desc_recycle_off desc_recycle_on_steady desc_recycle_on_spike desc_recycle_on_table_load; do
             run="$out/vk_record_$build"
             if [ $build = tsan ]; then run="$fixed $run"; fi
             if ! TSAN_OPTIONS=halt_on_error=1 $run $mode $scenario >"$out/last.txt" 2>&1; then
@@ -43,5 +44,5 @@ for build in opt asan tsan; do
         done
     done
 done
-[ $failed = 0 ] && echo "vk_record: ok (12 scenarios, 2 modes, O2, ASan+UBSan, TSan)"
+[ $failed = 0 ] && echo "vk_record: ok (18 scenarios, 2 modes, O2, ASan+UBSan, TSan)"
 exit $failed

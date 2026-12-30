@@ -661,6 +661,7 @@ static void plain_state(VkCommandBuffer cb, VkRect2D sc) {
     rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
     if (g_vk.has_feedback_dynamic) rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, VK_IMAGE_ASPECT_NONE);
     if (g_vk.has_pipe_parts) rec_CmdSetDepthClampEnableEXT(cb, VK_FALSE);
+    if (g_vk.has_dynamic_vi) rec_CmdSetVertexInputEXT(cb, 0, NULL, 0, NULL);
 }
 
 /* a channel's render enable predicate (gpu.h render_pred, 0 none) around one of its draws or clears, inside the
@@ -3241,6 +3242,10 @@ static struct {
     float lw, bias[3], bc[4];
     u32 sfront[7], sback[7];
     u8 pc_valid, vb_valid, ib_valid, has_stride;
+    u8 vi_valid;
+    u32 vi_nattr, vi_nbind;
+    struct { u32 loc, binding, format, offset; } vi_attr[32];
+    struct { u32 divisor, stride; } vi_bind[33];
     float pc[12];
     u32 vb_n;
     VkBuffer vbuf[33], ibuf;
@@ -3481,6 +3486,46 @@ typedef struct {
     u32 used;  /* the streams whose limits the bindings were planned with */
     u32 empty; /* attributes whose relative offsets are outside their guest bindings */
 } VertexPlan;
+
+static VkVertexInputBindingDescription2EXT vertex_binding(u32 binding, u32 stride, u32 divisor) {
+    return (VkVertexInputBindingDescription2EXT){
+        .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
+        .binding = binding, .stride = stride,
+        .inputRate = divisor ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX,
+        .divisor = divisor ? divisor : 1};
+}
+
+static VkVertexInputAttributeDescription2EXT vertex_attribute(const PipeKey* k, u32 i) {
+    return (VkVertexInputAttributeDescription2EXT){
+        .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+        .location = k->attr[i].loc, .binding = k->attr[i].binding,
+        .format = (VkFormat)k->attr[i].format, .offset = k->attr[i].offset};
+}
+
+/* The plan holds the actual stride after alignment, even when the key omits it. */
+static void draw_set_vertex_input(VkCommandBuffer cb, int fresh, const PipeKey* k, const VertexPlan* pl) {
+    const size_t bytes = k->nattr * sizeof k->attr[0];
+    if (!fresh && g_dyn.vi_valid && g_dyn.vi_nattr == k->nattr && g_dyn.vi_nbind == k->nbind &&
+        !memcmp(g_dyn.vi_attr, k->attr, bytes)) {
+        u32 i = 0;
+        while (i < k->nbind && g_dyn.vi_bind[i].divisor == k->bind[i].divisor &&
+               g_dyn.vi_bind[i].stride == (u32)pl->stride[i]) i++;
+        if (i == k->nbind) return;
+    }
+    VkVertexInputBindingDescription2EXT vb[33];
+    VkVertexInputAttributeDescription2EXT va[32];
+    for (u32 i = 0; i < k->nbind; i++) {
+        g_dyn.vi_bind[i].stride = (u32)pl->stride[i];
+        g_dyn.vi_bind[i].divisor = k->bind[i].divisor;
+        vb[i] = vertex_binding(i, (u32)pl->stride[i], k->bind[i].divisor);
+    }
+    for (u32 i = 0; i < k->nattr; i++) va[i] = vertex_attribute(k, i);
+    memcpy(g_dyn.vi_attr, k->attr, bytes);
+    g_dyn.vi_nattr = k->nattr;
+    g_dyn.vi_nbind = k->nbind;
+    g_dyn.vi_valid = 1;
+    rec_CmdSetVertexInputEXT(cb, k->nbind, k->nbind ? vb : NULL, k->nattr, k->nattr ? va : NULL);
+}
 /* what a pipeline key takes from the surfaces drawn to: the color slots up to the last bound one, those drawn to,
    which of them are integer, their formats, and the depth target's */
 typedef struct {
@@ -5322,7 +5367,7 @@ retry:
                 pipe = made;
             }
         }
-    } else if (g_draw.pipe && !memcmp(k, &g_draw.k, sizeof *k))
+    } else if (g_draw.pipe && vk_pipe_key_eq(k, &g_draw.k, g_vk.has_dynamic_vi))
         pipe = g_draw.pipe;
     else if (g_perf_async_pipelines) {
         const int storage_access = shader_has_storage(vs) || shader_has_storage(fs) || shader_has_storage(gs) ||
@@ -5491,6 +5536,7 @@ retry:
         g_dyn.cb = vk_cb_begun();
     }
     if (fresh || g_dyn.pipe != pipe) draw_bind_pipeline(cb, pipe);
+    if (g_vk.has_dynamic_vi) draw_set_vertex_input(cb, fresh, k, pl);
     if (g_vk.has_feedback_dynamic) {
         VkImageAspectFlags aspects = vk_depth_fb_aspects(fb, zt && zt->f.stencil);
         DYN(fb, aspects, rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, aspects));
@@ -5523,7 +5569,7 @@ retry:
                                       nd_b ? b_dyn[b] : NULL);
         }
     if (k->nbind) {
-        const VkDeviceSize* stride = g_vk.has_dynamic_stride ? pl->stride : NULL;
+        const VkDeviceSize* stride = !g_vk.has_dynamic_vi && g_vk.has_dynamic_stride ? pl->stride : NULL;
         if (!(g_perf_draw_fast & 1) || draw_vertices(k->nbind, vbuf, voff, vsize, stride))
             rec_CmdBindVertexBuffers2(cb, 0, k->nbind, vbuf, voff, vsize, stride);
     }
@@ -5768,12 +5814,14 @@ retry:
             bls_diff = 0;
             cb = vk_cmd();
             if (g_dyn.pipe != pipe) draw_bind_pipeline(cb, pipe);
+            if (g_vk.has_dynamic_vi) draw_set_vertex_input(cb, 1, k, pl);
             record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex,
                              base_instance, quads_indexed, ch->render_pred);
         } else {
             /* c. the host program */
             cb = vk_cmd();
             if (g_dyn.pipe != bls_second) draw_bind_pipeline(cb, bls_second);
+            if (g_vk.has_dynamic_vi) draw_set_vertex_input(cb, 1, k, pl);
             record_draw_call(cb, indexed, ibuf, ioff, itype, icount, count, first, instances, base_vertex,
                              base_instance, quads_indexed, ch->render_pred);
             /* d. compare the copy and the host result, then begin again */
@@ -5900,7 +5948,7 @@ retry:
             sk.blend[0].mask = 0xF;
             sk.dual_src = sk.feedback = sk.logic_op = sk.alpha_to_coverage = 0;
             for (u32 i = 0; i < skin_made_n && !spipe; i++)
-                if (!memcmp(&skin_made[i].k, &sk, sizeof sk)) spipe = skin_made[i].pipe;
+                if (vk_pipe_key_eq(&skin_made[i].k, &sk, g_vk.has_dynamic_vi)) spipe = skin_made[i].pipe;
             if (!spipe && (spipe = vk_pipeline_get(&sk)) && skin_made_n < 32) {
                 skin_made[skin_made_n].k = sk;
                 skin_made[skin_made_n++].pipe = spipe;
@@ -5934,12 +5982,18 @@ retry:
             if (vk_temporal_object_begin(cb, NULL, 0)) {
                 const VkDeviceSize before_offset = skin.before_offset, before_size = skin.before_size, stride = 12;
                 rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, spipe);
+                if (g_vk.has_dynamic_vi) {
+                    VkVertexInputBindingDescription2EXT svb[] = {vertex_binding(vb, 12, 0),
+                                                                  vertex_binding(k->nbind, 12, 0)};
+                    VkVertexInputAttributeDescription2EXT sva[] = {vertex_attribute(&sk, 0), vertex_attribute(&sk, 1)};
+                    rec_CmdSetVertexInputEXT(cb, 2, svb, 2, sva);
+                }
                 rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, (u32)vset_index, 1, &sets2[0],
                                           nd_vs, nd_vs ? skin_dyn_v : NULL);
                 rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, (u32)fset_index, 1, &sets2[1],
                                           nd_fs, nd_fs ? skin_dyn_f : NULL);
                 rec_CmdBindVertexBuffers2(cb, k->nbind, 1, &skin.before, &before_offset, &before_size,
-                                          g_vk.has_dynamic_stride ? &stride : NULL);
+                                          !g_vk.has_dynamic_vi && g_vk.has_dynamic_stride ? &stride : NULL);
                 if (g_vk.has_feedback_dynamic) rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, VK_IMAGE_ASPECT_NONE);
                 if (g_vk.has_pipe_parts) rec_CmdSetDepthClampEnableEXT(cb, sk.depth_clamp);
                 rec_CmdSetDepthTestEnable(cb, 0);
@@ -5969,7 +6023,7 @@ retry:
             ok.blend[0].mask = 0xF;
             ok.dual_src = ok.feedback = ok.logic_op = ok.alpha_to_coverage = 0;
             for (u32 i = 0; i < made_n && !opipe; i++)
-                if (!memcmp(&made[i].k, &ok, sizeof ok)) opipe = made[i].pipe;
+                if (vk_pipe_key_eq(&made[i].k, &ok, g_vk.has_dynamic_vi)) opipe = made[i].pipe;
             /* past the 64 kept here the pipeline table is asked each time: it keeps every one it made */
             if (!opipe && (opipe = vk_pipeline_get(&ok)) && made_n < 64) {
                 made[made_n].k = ok;
@@ -5999,6 +6053,7 @@ retry:
                                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
                 if (vk_temporal_object_begin(cb, &oz, zt->f.stencil)) {
                     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, opipe);
+                    if (g_vk.has_dynamic_vi) draw_set_vertex_input(cb, 1, &ok, pl);
                     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, (u32)fset_index, 1, &oset, nd_fs,
                                               nd_fs ? object_dyn : NULL);
                     if (g_vk.has_feedback_dynamic) rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, VK_IMAGE_ASPECT_NONE);

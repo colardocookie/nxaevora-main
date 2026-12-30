@@ -800,6 +800,36 @@ static void rec_array(RecFn fn, VkCommandBuffer cb, u32 first, u32 n, const void
     memcpy((u8*)x + REC_AL(sizeof *x), a, size);
     rec_commit();
 }
+typedef struct {
+    VkCommandBuffer cb;
+    u32 nb, na;
+} SetVertexInputArgs;
+
+static void set_vertex_input_run(const void* p) {
+    const SetVertexInputArgs* x = p;
+    const u8* base = (const u8*)p + REC_AL(sizeof *x);
+    const VkVertexInputBindingDescription2EXT* b = x->nb ? (const VkVertexInputBindingDescription2EXT*)base : NULL;
+    const VkVertexInputAttributeDescription2EXT* a =
+        x->na ? (const VkVertexInputAttributeDescription2EXT*)(base + REC_AL(x->nb * sizeof *b)) : NULL;
+    vkCmdSetVertexInputEXT(x->cb, x->nb, b, x->na, a);
+}
+
+void rec_CmdSetVertexInputEXT(VkCommandBuffer cb, u32 nb, const VkVertexInputBindingDescription2EXT* b, u32 na,
+                              const VkVertexInputAttributeDescription2EXT* a) {
+    if (!rec_on(cb)) {
+        vkCmdSetVertexInputEXT(cb, nb, b, na, a);
+        return;
+    }
+    const u64 bbytes = (u64)nb * sizeof *b;
+    const u64 abytes = (u64)na * sizeof *a;
+    SetVertexInputArgs* x = rec_push(set_vertex_input_run, REC_AL(sizeof *x) + REC_AL(bbytes) + abytes);
+    *x = (SetVertexInputArgs){cb, nb, na};
+    u8* base = (u8*)x + REC_AL(sizeof *x);
+    if (nb) memcpy(base, b, bbytes);
+    if (na) memcpy(base + REC_AL(bbytes), a, abytes);
+    rec_commit();
+}
+
 void rec_CmdSetViewportWithCount(VkCommandBuffer cb, u32 n, const VkViewport* v) {
     if (!rec_on(cb))
         vkCmdSetViewportWithCount(cb, n, v);
@@ -1082,6 +1112,18 @@ void rec_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) {
 #define REC_STANDIN     0x5EC5000000000000ull
 #define REC_SPARE_SETS  32
 #define REC_SPARE_KINDS 16
+int g_perf_desc_recycle;
+
+/* Only permanent graphics stage layouts reach these pools. Each frame slot
+   keeps up to eight 1024-set pools before reverting to a full reset. */
+#define REC_STOCK_TAB 64u
+#define REC_RECYCLE_MAX_POOLS 8
+typedef struct {
+    VkDescriptorSetLayout layout;
+    VkDescriptorSet* sets;
+    u32 next, count, cap;
+} RecSetStock;
+
 static VkDescriptorSet g_rset[REC_SETS];
 static u32 g_rset_next;
 typedef struct {
@@ -1092,6 +1134,10 @@ typedef struct {
         VkDescriptorSet set[REC_SPARE_SETS];
         u32 n;
     } spare[REC_SPARE_KINDS];
+    RecSetStock stock[REC_STOCK_TAB];
+    u16 stock_used[REC_STOCK_TAB];
+    u32 nstock_used;
+    int sets_untracked;
 } RecPools;
 _Static_assert(VK_FRAMES_MAX * 32768u < REC_SETS, "stand-in descriptor ring too small for VK_FRAMES_MAX");
 static RecPools g_rpools[VK_FRAMES_MAX];
@@ -1126,7 +1172,56 @@ static u32 rec_alloc_n(RecPools* f, VkDescriptorSetLayout layout, VkDescriptorSe
     }
     return 0;
 }
+
+static RecSetStock* rec_stock_find(RecPools* f, VkDescriptorSetLayout layout) {
+    u64 k = (u64)(uintptr_t)layout;
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdull;
+    k ^= k >> 33;
+    u32 i = (u32)k & (REC_STOCK_TAB - 1u);
+    for (u32 p = 0; p < REC_STOCK_TAB; p++, i = (i + 1u) & (REC_STOCK_TAB - 1u)) {
+        RecSetStock* s = &f->stock[i];
+        if (s->layout == layout) return s;
+        if (!s->layout) {
+            s->layout = layout;
+            f->stock_used[f->nstock_used++] = (u16)i;
+            return s;
+        }
+    }
+    return NULL;
+}
+
+static int rec_stock_grow(RecSetStock* s) {
+    if (s->count > UINT32_MAX - REC_SPARE_SETS) return 0;
+    const u32 need = s->count + REC_SPARE_SETS;
+    if (need <= s->cap) return 1;
+    u32 cap = s->cap ? s->cap : 64u;
+    while (cap < need) cap = cap > UINT32_MAX / 2 ? need : cap * 2;
+    size_t bytes;
+    if (__builtin_mul_overflow((size_t)cap, sizeof *s->sets, &bytes)) return 0;
+    VkDescriptorSet* grown = realloc(s->sets, bytes);
+    if (!grown) return 0;
+    s->sets = grown;
+    s->cap = cap;
+    return 1;
+}
+
+static VkDescriptorSet rec_alloc_recycle(RecPools* f, VkDescriptorSetLayout layout) {
+    RecSetStock* s = rec_stock_find(f, layout);
+    if (s && s->next < s->count) return s->sets[s->next++];
+    if (!s || !rec_stock_grow(s)) {
+        VkDescriptorSet one = VK_NULL_HANDLE;
+        f->sets_untracked = 1;
+        return rec_alloc_n(f, layout, &one, 1) ? one : VK_NULL_HANDLE;
+    }
+    const u32 got = rec_alloc_n(f, layout, s->sets + s->count, REC_SPARE_SETS);
+    if (!got) return VK_NULL_HANDLE;
+    s->count += got;
+    return s->sets[s->next++];
+}
+
 static VkDescriptorSet rec_alloc(RecPools* f, VkDescriptorSetLayout layout) {
+    if (g_perf_desc_recycle) return rec_alloc_recycle(f, layout);
     VkDescriptorSet set = VK_NULL_HANDLE;
     int i = 0;
     while (i < REC_SPARE_KINDS && f->spare[i].layout && f->spare[i].layout != layout) i++;
@@ -1137,6 +1232,22 @@ static VkDescriptorSet rec_alloc(RecPools* f, VkDescriptorSetLayout layout) {
 }
 static void frame_reset_run(const void* p) {
     RecPools* f = &g_rpools[*(const u32*)p];
+    /* frame_recycle waited for the slot. New writes follow this packet in FIFO order. */
+    if (g_perf_desc_recycle) {
+        const int keep = !f->sets_untracked && f->ipool < REC_RECYCLE_MAX_POOLS &&
+                         f->nstock_used <= (REC_STOCK_TAB * 3u) / 4u;
+        for (u32 i = 0; i < f->nstock_used; i++) {
+            RecSetStock* s = &f->stock[f->stock_used[i]];
+            s->next = 0;
+            if (!keep) {
+                s->layout = VK_NULL_HANDLE;
+                s->count = 0;
+            }
+        }
+        if (keep) return;
+        f->nstock_used = 0;
+        f->sets_untracked = 0;
+    }
     for (int i = 0; i < f->npool; i++) vkResetDescriptorPool(g_vk.dev, f->pool[i], 0);
     f->ipool = 0;
     memset(f->spare, 0, sizeof f->spare);

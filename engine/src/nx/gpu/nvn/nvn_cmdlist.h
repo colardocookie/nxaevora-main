@@ -643,6 +643,8 @@ void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer);
 int nvn_asagiri_emit_effect_point(NvnAsagiriBuffer* out, const char* point_name);
 int nvn_asagiri_emit_bind_target_name(NvnAsagiriBuffer* out, uint64_t texture_address, uint32_t texture_generation,
                                       const char* target_name);
+/* Inserts insert at offset of dst's data. 1 on success; 0 on bad arguments or out of memory (dst is unchanged). */
+int asagiri_insert_at(NvnAsagiriBuffer* dst, size_t offset, const NvnAsagiriBuffer* insert);
 
 /* The owner of one command buffer record: one thread at a time. A claim takes the owner from 0 to self with one
    compare-and-swap, and self 0 is never a valid thread id. A release stores 0. */
