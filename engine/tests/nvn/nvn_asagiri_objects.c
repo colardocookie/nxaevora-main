@@ -186,6 +186,7 @@ void pm_unlock(PMutex* m) {
 static NvnListStore mock_store;
 static NvnOpList mock_oplist;
 static int mock_serialize_calls;
+#define MOCK_PRESENT_BIND_BYTES 40u /* 16-byte entry header + 24-byte BIND_TARGET_NAME payload for "present" */
 
 NvnListStore* nvn_asagiri_lists_store(void) { return &mock_store; }
 PMutex* nvn_asagiri_lists_lock(void) { return &mock_lists_lock; }
@@ -194,6 +195,21 @@ const NvnOpList* nvn_list_find(const NvnListStore* store, uint64_t handle) {
     (void)store;
     (void)handle;
     return &mock_oplist;
+}
+
+int nvn_asagiri_emit_bind_target_name(NvnAsagiriBuffer* out, uint64_t texture_address, uint32_t texture_generation,
+                                      const char* target_name) {
+    (void)texture_address;
+    (void)texture_generation;
+    (void)target_name;
+    if (!out) return 0;
+    out->data = malloc(MOCK_PRESENT_BIND_BYTES);
+    if (!out->data) return 0;
+    memset(out->data, 0, MOCK_PRESENT_BIND_BYTES);
+    out->used = MOCK_PRESENT_BIND_BYTES;
+    out->cap = MOCK_PRESENT_BIND_BYTES;
+    out->ops = 1;
+    return 1;
 }
 
 int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
@@ -335,6 +351,40 @@ VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence f
     return VK_SUCCESS;
 }
 
+void pc_init(PCond* c) { (void)c; }
+void pc_signal(PCond* c) { (void)c; }
+void pc_broadcast(PCond* c) { (void)c; }
+int pc_wait(PCond* c, PMutex* m, i64 timeout_ns) {
+    (void)c;
+    (void)m;
+    (void)timeout_ns;
+    return 0;
+}
+
+asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target) {
+    (void)instance;
+    (void)target;
+    return ASAGIRI_RESULT_UNSUPPORTED;
+}
+
+asagiri_result asagiri_target_release(asagiri* instance, const asagiri_target* target) {
+    (void)instance;
+    (void)target;
+    return ASAGIRI_RESULT_OK;
+}
+
+int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout, u32 w, u32 h, u32 transform,
+                              int game) {
+    (void)image;
+    (void)semaphore;
+    (void)layout;
+    (void)w;
+    (void)h;
+    (void)transform;
+    (void)game;
+    return 1;
+}
+
 static VkPhysicalDeviceMemoryProperties mock_memory_properties;
 
 void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemoryProperties** out_properties) {
@@ -373,6 +423,52 @@ void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void
 }
 
 static int mock_range_read_calls, mock_range_write_calls;
+
+int g_own_any;
+u8* g_mem;
+u64 g_as_size = 0x1000000ull;
+MemLayout g_layout = {.base = 0x8000000ull, .end = AS_MAX};
+VkOwnRes g_asagiri_own_res;
+static int mock_own_lock_depth;
+void vk_lock(void) { mock_own_lock_depth++; }
+void vk_unlock(void) {
+    if (mock_own_lock_depth > 0) mock_own_lock_depth--;
+}
+void vk_finish(void) {}
+int own_traps(void) { return 1; }
+int own_begin(u64 addr, u64 size, void* res, u64 res_off) {
+    (void)addr;
+    (void)size;
+    (void)res;
+    (void)res_off;
+    return 0;
+}
+void own_drop(u64 addr, u64 size) {
+    (void)addr;
+    (void)size;
+}
+u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
+    (void)addr;
+    (void)size;
+    (void)out;
+    (void)max;
+    return 0;
+}
+void gpu_mem_written(u64 gva, u64 size) {
+    (void)gva;
+    (void)size;
+}
+int vk_own_asagiri_mirror(u64 addr, u64 length, u8** out) {
+    (void)addr;
+    (void)length;
+    if (out) *out = NULL;
+    return 0;
+}
+int vk_own_land_active(void) { return 0; }
+void own_acquire(u64 addr, u64 size) {
+    (void)addr;
+    (void)size;
+}
 
 asagiri_result asagiri_range_need_read(asagiri* instance, const asagiri_range* range) {
     (void)instance;
@@ -414,7 +510,7 @@ static uint64_t start_submission(void (*hook)(void)) {
     const int before = mock_submit_calls;
     mock_submit_hook = hook;
     mock_submit_result = ASAGIRI_RESULT_OK;
-    CHECK(nvn_asagiri_submit_frame(handles, 1, 1) == 1);
+    CHECK(nvn_asagiri_submit_frame(handles, 1, 1, 0x1000ull, 7u) == 1);
     CHECK(mock_submit_calls == before + 1);
     mock_submit_hook = NULL;
     CHECK(g_asagiri_current_submission == NULL);
@@ -1679,7 +1775,7 @@ static void test_object_event_program_cache(void) {
     mock_submit_result = ASAGIRI_RESULT_OUT_OF_MEMORY;
     mock_submit_hook = retire_during_failed_submit;
     const uint64_t handle = 0x1000;
-    CHECK(!nvn_asagiri_submit_frame(&handle, 1, 1));
+    CHECK(!nvn_asagiri_submit_frame(&handle, 1, 1, 0x1000ull, 7u));
     mock_submit_hook = NULL;
     mock_submit_result = ASAGIRI_RESULT_OK;
     CHECK(!g_asagiri_in_flight && !g_asagiri_retired_shaders);

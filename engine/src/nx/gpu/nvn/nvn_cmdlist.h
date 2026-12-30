@@ -55,6 +55,11 @@ typedef enum {
     NVN_OP_COUNT
 } NvnOpCode;
 
+/* Synthetic Asagiri op codes above the guest NVN_OP_COUNT (designer-asagiri-unit6-3, section 4). The guest enum
+   above stays unchanged. */
+#define NVN_ASAGIRI_OP_EFFECT_POINT     0x100u
+#define NVN_ASAGIRI_OP_BIND_TARGET_NAME 0x101u
+
 #define NVN_OP_MAX_PAYLOAD   768u /* bytes; the largest payload is NvnOpBindProgram with the transform feedback words */
 #define NVN_OP_ALIGN         8u
 #define NVN_RENDER_TARGETS_MAX 8u
@@ -630,6 +635,16 @@ typedef struct {
 int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                const NvnAsagiriSerializer* ser);
 void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer);
+
+/* Appends a synthetic Asagiri op with an 8-byte-aligned raw payload and native_bytes 0 (designer-asagiri-unit6-3,
+   section 4). EFFECT_POINT carries {name_bytes, flags = 0} then the NUL-padded UTF-8 point_name. BIND_TARGET_NAME
+   carries {texture_address, texture_generation, name_bytes} then the NUL-padded UTF-8 target_name. 1 on success; 0
+   on a NULL out or name, an empty name, a name too long for the payload, or out of memory (out is unchanged). */
+int nvn_asagiri_emit_effect_point(NvnAsagiriBuffer* out, const char* point_name);
+int nvn_asagiri_emit_bind_target_name(NvnAsagiriBuffer* out, uint64_t texture_address, uint32_t texture_generation,
+                                      const char* target_name);
+/* Inserts insert at offset of dst's data. 1 on success; 0 on bad arguments or out of memory (dst is unchanged). */
+int asagiri_insert_at(NvnAsagiriBuffer* dst, size_t offset, const NvnAsagiriBuffer* insert);
 
 /* The owner of one command buffer record: one thread at a time. A claim takes the owner from 0 to self with one
    compare-and-swap, and self 0 is never a valid thread id. A release stores 0. */
