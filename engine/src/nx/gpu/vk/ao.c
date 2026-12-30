@@ -1882,8 +1882,12 @@ int vk_ao_record_direct(VkCommandBuffer cb, const AsagiriEffectTargets* t, const
         return 0;
     AoDirectTarget color = {.image = sc->image, .entry = sc->layout, .cur = sc->layout,
                             .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .view = color_view, .tracked = 1};
+    const int depth_has_stencil = sd->format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                                  sd->format == VK_FORMAT_D32_SFLOAT_S8_UINT;
     AoDirectTarget depth = {.image = sd->image, .entry = sd->layout, .cur = sd->layout,
-                            .aspect = VK_IMAGE_ASPECT_DEPTH_BIT, .view = depth_view, .tracked = 1};
+                            .aspect = depth_has_stencil ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                                                        : VK_IMAGE_ASPECT_DEPTH_BIT,
+                            .view = depth_view, .tracked = 1};
     AoDirectTarget normal = {.image = use_normal ? gn->image : VK_NULL_HANDLE,
                              .entry = use_normal ? gn->layout : VK_IMAGE_LAYOUT_UNDEFINED,
                              .cur = use_normal ? gn->layout : VK_IMAGE_LAYOUT_UNDEFINED,
@@ -1891,7 +1895,8 @@ int vk_ao_record_direct(VkCommandBuffer cb, const AsagiriEffectTargets* t, const
                              .view = normal_view,
                              .tracked = use_normal};
     ao_direct_target_use(cb, &depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     AoPortPush push = {.consts = constants};
     push.size[0] = half;
     push.size[1] = (int)sc->width;
@@ -1981,7 +1986,8 @@ int vk_ao_record_direct(VkCommandBuffer cb, const AsagiriEffectTargets* t, const
                           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         ao_direct_target_use(cb, &color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         AoApplyPush ap = {0};
         ap.depth[0] = constants.DepthUnpackConsts[0];
         ap.depth[1] = constants.DepthUnpackConsts[1];

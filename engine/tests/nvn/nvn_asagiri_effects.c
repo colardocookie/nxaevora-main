@@ -181,7 +181,8 @@ static void setup_guest_banks(void) {
 
 static NvnObj* obj_at(uint64_t addr) { return nvn_objtab_find(&g_objtab, addr); }
 
-static void append_targets(NvnAsagiriBuffer* b, const uint64_t* colors, uint32_t n, uint64_t depth) {
+static void append_targets_views(NvnAsagiriBuffer* b, const uint64_t* colors, uint32_t n, uint64_t depth,
+                                 const NvnTextureView* color_view, const NvnTextureView* depth_view) {
     NvnOpRenderTargets op;
     memset(&op, 0, sizeof op);
     op.count = n;
@@ -189,13 +190,25 @@ static void append_targets(NvnAsagiriBuffer* b, const uint64_t* colors, uint32_t
         const NvnObj* o = obj_at(colors[i]);
         op.color[i].texture = colors[i];
         op.color[i].generation = o ? o->generation : 0;
+        if (color_view && i == 0) {
+            op.color[i].has_view = 1;
+            op.color[i].view = *color_view;
+        }
     }
     if (depth) {
         const NvnObj* o = obj_at(depth);
         op.depth.texture = depth;
         op.depth.generation = o ? o->generation : 0;
+        if (depth_view) {
+            op.depth.has_view = 1;
+            op.depth.view = *depth_view;
+        }
     }
     CHECK(buffer_append(b, NVN_OP_SET_RENDER_TARGETS, &op, sizeof op, NULL, 0));
+}
+
+static void append_targets(NvnAsagiriBuffer* b, const uint64_t* colors, uint32_t n, uint64_t depth) {
+    append_targets_views(b, colors, n, depth, NULL, NULL);
 }
 
 static void append_draw(NvnAsagiriBuffer* b) {
@@ -244,9 +257,10 @@ static void append_gbuffer(NvnAsagiriBuffer* b, uint64_t depth) {
     append_draw(b);
 }
 
-static void append_lit(NvnAsagiriBuffer* b, uint64_t normal_generation, uint32_t normal_resolved) {
+static void append_lit_views(NvnAsagiriBuffer* b, uint64_t normal_generation, uint32_t normal_resolved,
+                             const NvnTextureView* color_view, const NvnTextureView* depth_view) {
     const uint64_t colors[1] = {TEST_SCENE};
-    append_targets(b, colors, 1u, TEST_DEPTH);
+    append_targets_views(b, colors, 1u, TEST_DEPTH, color_view, depth_view);
     append_viewport(b);
     const NvnOpDepthRange range = {0u, 1u, 0u, 0u};
     float near_value = 0.0f, far_value = 1.0f;
@@ -260,6 +274,10 @@ static void append_lit(NvnAsagiriBuffer* b, uint64_t normal_generation, uint32_t
     append_bind_uniform(b, 5u, TEST_BANK5, TEST_BANK5_SIZE);
     append_bind_texture(b, 18u, TEST_NORMAL, normal_generation, normal_resolved);
     append_draw(b);
+}
+
+static void append_lit(NvnAsagiriBuffer* b, uint64_t normal_generation, uint32_t normal_resolved) {
+    append_lit_views(b, normal_generation, normal_resolved, NULL, NULL);
 }
 
 static void append_post_lit(NvnAsagiriBuffer* b) {
@@ -396,6 +414,8 @@ static void reset_effect_counters(void) {
     mock_pm_shared_depth = 0;
     mock_alloc_calls = 0;
     mock_fail_alloc_at = 0;
+    mock_effect_submit_result = ASAGIRI_RESULT_OK;
+    mock_effect_submit_hook = NULL;
 }
 
 static void reset_all_effects(void) {
@@ -492,6 +512,34 @@ static void test_splice_positions_and_capture(void) {
     CHECK(state.has_gbuffer_normal == 1);
     CHECK(state.fog.valid == 1);
     free_buffers(buffers, 4u);
+}
+
+static void test_layered_attachment_skips_splice(void) {
+    for (int attachment = 0; attachment < 2; attachment++) {
+        setup_objects();
+        setup_guest_banks();
+        reset_all_effects();
+        NvnTextureView layered = {0};
+        layered.flags = NVN_VIEW_LAYERS;
+        layered.base_layer = 1u;
+        layered.layer_count = 1u;
+        NvnAsagiriBuffer buffers[4];
+        memset(buffers, 0, sizeof buffers);
+        append_composite(&buffers[0]);
+        append_gbuffer(&buffers[1], TEST_DEPTH);
+        const NvnObj* normal = obj_at(TEST_NORMAL);
+        append_lit_views(&buffers[2], normal ? normal->native_epoch : 0u, 1u,
+                         attachment == 0 ? &layered : NULL, attachment == 1 ? &layered : NULL);
+        append_post_lit(&buffers[3]);
+        AsagiriEffectFrameState state;
+        CHECK(asagiri_effects_prepare_submission(buffers, 4u, &state) == 1);
+        CHECK(state.valid == 0);
+        for (int i = 0; i < 4; i++) {
+            CHECK(count_code(&buffers[i], NVN_ASAGIRI_OP_BIND_TARGET_NAME) == 0);
+            CHECK(count_code(&buffers[i], NVN_ASAGIRI_OP_EFFECT_POINT) == 0);
+        }
+        free_buffers(buffers, 4u);
+    }
 }
 
 static void test_same_list_and_errors(void) {
@@ -740,12 +788,185 @@ static AsagiriEffectFrameState make_ao_state(void) {
     return st;
 }
 
+static int find_barrier(VkImage image, VkImageLayout from, VkImageLayout to, int* out_index) {
+    for (int i = 0; i < mock_barrier_count; i++) {
+        if (mock_barrier_images[i] == image && mock_barrier_old_layouts[i] == from &&
+            mock_barrier_new_layouts[i] == to) {
+            if (out_index) *out_index = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int no_forbidden_lock(void) {
     for (int i = 0; i < mock_pm_lock_pointer_count; i++) {
         const PMutex* p = mock_pm_lock_pointers[i];
         if (p == &mock_lists_lock || p == &g_objs_lock || p == &g_asagiri_in_flight_lock) return 0;
     }
     return mock_pm_shared_calls == 0;
+}
+
+static void test_ao_direct_barriers(void) {
+    static const VkFormat depth_formats[3] = {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT,
+                                              VK_FORMAT_D32_SFLOAT_S8_UINT};
+    for (int f = 0; f < 3; f++) {
+        reset_all_effects();
+        reset_global_ao();
+        g_settings.ambient_occlusion = AO_MODE_XEGTAO;
+        g_settings.ao_strength = 1.0f;
+        g_settings.ao_radius = 1.0f;
+        g_asagiri_effects_prelit_override = 1;
+        AsagiriEffectFrameState st = make_ao_state();
+        st.scene_depth_format = depth_formats[f];
+        const uint64_t token = 7001u + (uint64_t)f;
+        asagiri_effects_store_frame(token, 1u, &st);
+        const asagiri_vulkan_handle cb = (asagiri_vulkan_handle)(uintptr_t)(0xcb71u + (uint64_t)f);
+        mock_cmd_expected_cb = (VkCommandBuffer)(uintptr_t)cb;
+        asagiri_target targets[3];
+        fill_targets(targets, 64u, 64u);
+        reset_effect_counters();
+        asagiri_cb_effect_point(NULL, "post_lit_ao", cb, targets, 3u);
+        CHECK(mock_cmd_draw_calls == 1);
+        int bi = -1;
+        CHECK(find_barrier((VkImage)(uintptr_t)0xa002u, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bi));
+        if (bi >= 0) {
+            const VkImageAspectFlags want =
+                f == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT
+                       : (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+            CHECK(mock_barrier_aspects[bi] == want);
+            CHECK(mock_barrier_dst_stages[bi] ==
+                  (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT));
+            CHECK(mock_barrier_dst_access[bi] == VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        }
+        int depth_views = 0;
+        for (int i = 0; i < mock_effect_view_create_calls && i < (int)MOCK_EFFECT_VIEW_HISTORY_MAX; i++) {
+            if (mock_effect_view_images[i] != (VkImage)(uintptr_t)0xa002u) continue;
+            depth_views++;
+            CHECK(mock_effect_view_aspects[i] == VK_IMAGE_ASPECT_DEPTH_BIT);
+        }
+        CHECK(depth_views == 1);
+        int ci = -1;
+        CHECK(find_barrier((VkImage)(uintptr_t)0xa001u, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &ci));
+        if (ci >= 0) {
+            CHECK(mock_barrier_dst_stages[ci] == VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+            CHECK(mock_barrier_dst_access[ci] ==
+                  (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT));
+        }
+        asagiri_effects_retire_submission(token);
+    }
+}
+
+static VkResult mock_failed_wait_result = VK_SUCCESS;
+static int mock_failed_wait_calls, mock_failed_wait_before_destroy;
+
+static VkResult mock_failed_submit_wait(VkDevice dev, uint32_t count, const VkFence* fences, VkBool32 all,
+                                        uint64_t timeout) {
+    mock_failed_wait_calls++;
+    if (mock_effect_view_destroy_calls == 0 && mock_effect_image_destroy_calls == 0 &&
+        mock_effect_pipeline_destroy_calls == 0 && mock_effect_sampler_destroy_calls == 0 &&
+        mock_effect_pool_reset_calls == 0)
+        mock_failed_wait_before_destroy = 1;
+    if (mock_failed_wait_result != VK_SUCCESS) return mock_failed_wait_result;
+    return mock_vkWaitForFences(dev, count, fences, all, timeout);
+}
+
+static int mock_failed_submit_queue;
+static void failed_submit_effects(const asagiri_submission* submission) {
+    if (!submission) return;
+    const AsagiriEffectFrameState st = make_ao_state();
+    asagiri_effects_store_frame(submission->sync_token, submission->frame_number, &st);
+    const asagiri_vulkan_handle cb = (asagiri_vulkan_handle)(uintptr_t)0xcb91u;
+    mock_cmd_expected_cb = (VkCommandBuffer)(uintptr_t)cb;
+    asagiri_target targets[3];
+    fill_targets(targets, 64u, 64u);
+    asagiri_cb_effect_point(NULL, "post_lit_ao", cb, targets, 3u);
+    if (mock_failed_submit_queue)
+        asagiri_cb_command_buffers_ready(NULL, submission->sync_token, NULL, 0u);
+}
+
+static void test_failed_submit_retire_after_wait(void) {
+    reset_all_effects();
+    reset_global_ao();
+    g_nvn_asagiri_native = 1;
+    __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(nvn_asagiri_active() == 1);
+    g_settings.ambient_occlusion = AO_MODE_XEGTAO;
+    g_settings.ao_strength = 1.0f;
+    g_settings.ao_radius = 1.0f;
+    g_asagiri_effects_prelit_override = 1;
+    const uint64_t handles[1] = {0x8801u};
+    const PFN_vkWaitForFences saved_wait = vkWaitForFences;
+    vkWaitForFences = mock_failed_submit_wait;
+    AsagiriEffectCtx* ctx = asagiri_effects_ctx();
+
+    /* Queued failed submit: the completion wait runs before the slot resources are destroyed. */
+    reset_effect_counters();
+    mock_fences_waited = 0;
+    mock_fences_destroyed = 0;
+    mock_effect_submit_result = ASAGIRI_RESULT_OUT_OF_MEMORY;
+    mock_effect_submit_hook = failed_submit_effects;
+    mock_failed_submit_queue = 1;
+    mock_failed_wait_result = VK_SUCCESS;
+    mock_failed_wait_calls = 0;
+    mock_failed_wait_before_destroy = 0;
+    CHECK(nvn_asagiri_submit_frame(handles, 1u, 0, 0x1000ull, 7u) == 0);
+    CHECK(mock_failed_wait_calls == 1 && mock_failed_wait_before_destroy == 1);
+    CHECK(mock_effect_view_destroy_calls > 0);
+    CHECK(mock_effect_pool_reset_calls == 1);
+    CHECK(mock_effect_image_destroy_calls == 4);
+    CHECK(mock_effect_pipeline_destroy_calls == 7);
+    CHECK(mock_fences_destroyed == 1);
+    CHECK(ctx->slots[0].used == 0 && ctx->slots[0].ao_direct == NULL);
+
+    /* The wait cannot confirm completion: the slot resources stay and the fence stays. */
+    reset_effect_counters();
+    mock_fences_waited = 0;
+    mock_fences_destroyed = 0;
+    mock_effect_submit_result = ASAGIRI_RESULT_OUT_OF_MEMORY;
+    mock_effect_submit_hook = failed_submit_effects;
+    mock_failed_submit_queue = 1;
+    mock_failed_wait_result = VK_TIMEOUT;
+    mock_failed_wait_calls = 0;
+    mock_failed_wait_before_destroy = 0;
+    CHECK(nvn_asagiri_submit_frame(handles, 1u, 0, 0x1000ull, 7u) == 0);
+    CHECK(mock_failed_wait_calls == 1 && mock_failed_wait_before_destroy == 1);
+    CHECK(mock_effect_view_destroy_calls == 0 && mock_effect_image_destroy_calls == 0);
+    CHECK(mock_effect_pipeline_destroy_calls == 0 && mock_effect_pool_reset_calls == 0);
+    CHECK(mock_fences_destroyed == 0);
+    CHECK(ctx->slots[0].used == 1 && ctx->slots[0].view_count == 3);
+    CHECK(ctx->slots[0].ao_direct != NULL);
+
+    /* Unqueued failed submit: no wait, the slot retires and the fence returns to the pool. */
+    reset_all_effects();
+    reset_global_ao();
+    g_settings.ambient_occlusion = AO_MODE_XEGTAO;
+    g_settings.ao_strength = 1.0f;
+    g_settings.ao_radius = 1.0f;
+    g_asagiri_effects_prelit_override = 1;
+    reset_effect_counters();
+    mock_fences_waited = 0;
+    mock_fences_destroyed = 0;
+    g_asagiri_fence_pool_count = 0;
+    mock_effect_submit_result = ASAGIRI_RESULT_OUT_OF_MEMORY;
+    mock_effect_submit_hook = failed_submit_effects;
+    mock_failed_submit_queue = 0;
+    mock_failed_wait_result = VK_SUCCESS;
+    mock_failed_wait_calls = 0;
+    CHECK(nvn_asagiri_submit_frame(handles, 1u, 0, 0x1000ull, 7u) == 0);
+    CHECK(mock_failed_wait_calls == 0 && mock_fences_destroyed == 0);
+    CHECK(g_asagiri_fence_pool_count == 1);
+    CHECK(mock_effect_view_destroy_calls > 0 && ctx->slots[0].used == 0);
+
+    mock_effect_submit_hook = NULL;
+    mock_effect_submit_result = ASAGIRI_RESULT_OK;
+    vkWaitForFences = saved_wait;
+    nvn_asagiri_shutdown();
+    g_nvn_asagiri_native = 0;
 }
 
 static void test_ao_direct_and_guards(void) {
@@ -1072,13 +1293,16 @@ static void test_submission_done_retires_slot(void) {
 int main(void) {
     set_vulkan_handles();
     test_ao_direct_and_guards();
+    test_ao_direct_barriers();
     test_splice_positions_and_capture();
+    test_layered_attachment_skips_splice();
     test_same_list_and_errors();
     test_composite_learning();
     test_prelit_dispatch_gate();
     test_submission_done_retires_slot();
     test_pipelined_slots_and_slot_views();
     test_direct_recreation_no_defer();
+    test_failed_submit_retire_after_wait();
     asagiri_effects_shutdown();
     nvn_objtab_free(&g_objtab);
     if (failures) {

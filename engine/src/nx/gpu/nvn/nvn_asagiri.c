@@ -257,6 +257,17 @@ static VkResult asagiri_fence_acquire(VkFence* out) {
     return result;
 }
 
+/* Waits for a fence. Returns the wait result. */
+static VkResult asagiri_fence_wait(VkFence fence) {
+    if (!fence || !g_vk.dev) return VK_ERROR_UNKNOWN;
+    return vkWaitForFences(g_vk.dev, 1, &fence, VK_TRUE, UINT64_MAX);
+}
+
+/* 1 when the wait result confirms that the GPU no longer uses the submission. */
+static int asagiri_fence_complete(VkResult result) {
+    return result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST;
+}
+
 static void asagiri_fence_release(VkFence fence, int reusable) {
     if (!fence || !g_vk.dev) return;
     if (reusable) {
@@ -270,8 +281,8 @@ static void asagiri_fence_release(VkFence fence, int reusable) {
         pm_unlock(&g_asagiri_in_flight_lock);
     } else {
         /* A failed renderer call can still have queued commands. Wait before destroying their fence. */
-        const VkResult result = vkWaitForFences(g_vk.dev, 1, &fence, VK_TRUE, UINT64_MAX);
-        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+        const VkResult result = asagiri_fence_wait(fence);
+        if (!asagiri_fence_complete(result)) {
             WARN("asagiri: cannot confirm completion of failed submit, retaining fence (result %d)\n", (int)result);
             return;
         }
@@ -1861,7 +1872,6 @@ static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_
     } else {
         WARN("asagiri: submission failed (result %d): %s\n", (int)result, reason ? reason : "(no reason)");
     }
-    asagiri_effects_retire_submission(sync_token);
     pm_lock(&g_asagiri_in_flight_lock);
     int queued = 0;
     const VkFence failed_fence = asagiri_in_flight_take(sync_token, &queued);
@@ -1869,7 +1879,20 @@ static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_
     AsagiriShaderEntry* ready = asagiri_retired_shaders_take_ready_locked();
     pm_unlock(&g_asagiri_in_flight_lock);
     asagiri_shaders_free(ready);
-    asagiri_fence_release(failed_fence, !queued);
+    if (!queued) {
+        asagiri_effects_retire_submission(sync_token);
+        asagiri_fence_release(failed_fence, 1);
+        return 0;
+    }
+    /* Queued work can still use the slot resources: wait outside the lock, then retire only after confirmation. */
+    const VkResult wait_result = asagiri_fence_wait(failed_fence);
+    if (!asagiri_fence_complete(wait_result)) {
+        WARN("asagiri: cannot confirm completion of failed submit, retaining fence and effect slot (result %d)\n",
+             (int)wait_result);
+        return 0;
+    }
+    asagiri_effects_retire_submission(sync_token);
+    if (failed_fence && g_vk.dev) vkDestroyFence(g_vk.dev, failed_fence, NULL);
     return 0;
 }
 

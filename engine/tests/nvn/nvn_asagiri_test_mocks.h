@@ -575,12 +575,15 @@ asagiri_result asagiri_destroy(asagiri* instance) {
     return ASAGIRI_RESULT_OK;
 }
 
+static asagiri_result mock_effect_submit_result = ASAGIRI_RESULT_OK;
+static void (*mock_effect_submit_hook)(const asagiri_submission* submission);
+
 asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submission* submission,
                                          const char** out_reason) {
     (void)instance;
-    (void)submission;
     if (out_reason) *out_reason = "mock";
-    return ASAGIRI_RESULT_OK;
+    if (mock_effect_submit_hook) mock_effect_submit_hook(submission);
+    return mock_effect_submit_result;
 }
 
 static VkPhysicalDeviceMemoryProperties mock_effect_memory_properties;
@@ -661,6 +664,9 @@ static void mock_effect_format_properties(VkPhysicalDevice dev, VkFormat format,
 PFN_vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties = mock_effect_format_properties;
 
 /* Effect image-view, descriptor and uniform-ring mocks. */
+#define MOCK_EFFECT_VIEW_HISTORY_MAX 128u
+static VkImage mock_effect_view_images[MOCK_EFFECT_VIEW_HISTORY_MAX];
+static VkImageAspectFlags mock_effect_view_aspects[MOCK_EFFECT_VIEW_HISTORY_MAX];
 static int mock_effect_view_create_calls, mock_effect_view_destroy_calls, mock_effect_fail_view;
 static VkFormat mock_effect_last_view_format;
 static VkImageAspectFlags mock_effect_last_view_aspect;
@@ -681,6 +687,11 @@ static VkResult mock_effect_create_image_view(VkDevice dev, const VkImageViewCre
     if (mock_effect_fail_view || !info || !out) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     mock_effect_last_view_format = info->format;
     mock_effect_last_view_aspect = info->subresourceRange.aspectMask;
+    const uint32_t view_index = (uint32_t)mock_effect_view_create_calls - 1u;
+    if (view_index < MOCK_EFFECT_VIEW_HISTORY_MAX) {
+        mock_effect_view_images[view_index] = info->image;
+        mock_effect_view_aspects[view_index] = info->subresourceRange.aspectMask;
+    }
     *out = (VkImageView)(uintptr_t)(0x9100u + (uint32_t)mock_effect_view_create_calls);
     return VK_SUCCESS;
 }
@@ -794,7 +805,11 @@ static int mock_cmd_calls, mock_cmd_bad_cb, mock_cmd_dispatch_calls, mock_cmd_dr
 static int mock_cmd_begin_rendering_calls, mock_cmd_end_rendering_calls, mock_cmd_barrier_calls;
 static VkCommandBuffer mock_cmd_expected_cb;
 static VkImage mock_barrier_images[MOCK_EFFECT_BARRIERS_MAX];
+static VkImageLayout mock_barrier_old_layouts[MOCK_EFFECT_BARRIERS_MAX];
 static VkImageLayout mock_barrier_new_layouts[MOCK_EFFECT_BARRIERS_MAX];
+static VkImageAspectFlags mock_barrier_aspects[MOCK_EFFECT_BARRIERS_MAX];
+static VkPipelineStageFlags2 mock_barrier_dst_stages[MOCK_EFFECT_BARRIERS_MAX];
+static VkAccessFlags2 mock_barrier_dst_access[MOCK_EFFECT_BARRIERS_MAX];
 static uint32_t mock_barrier_level_counts[MOCK_EFFECT_BARRIERS_MAX];
 static int mock_barrier_count;
 static uint8_t mock_cmd_last_push[128];
@@ -811,9 +826,14 @@ static void mock_cmd_pipeline_barrier2(VkCommandBuffer cb, const VkDependencyInf
     if (!d) return;
     for (uint32_t i = 0; i < d->imageMemoryBarrierCount; i++) {
         if (mock_barrier_count >= MOCK_EFFECT_BARRIERS_MAX) break;
-        mock_barrier_images[mock_barrier_count] = d->pImageMemoryBarriers[i].image;
-        mock_barrier_new_layouts[mock_barrier_count] = d->pImageMemoryBarriers[i].newLayout;
-        mock_barrier_level_counts[mock_barrier_count] = d->pImageMemoryBarriers[i].subresourceRange.levelCount;
+        const VkImageMemoryBarrier2* b = &d->pImageMemoryBarriers[i];
+        mock_barrier_images[mock_barrier_count] = b->image;
+        mock_barrier_old_layouts[mock_barrier_count] = b->oldLayout;
+        mock_barrier_new_layouts[mock_barrier_count] = b->newLayout;
+        mock_barrier_aspects[mock_barrier_count] = b->subresourceRange.aspectMask;
+        mock_barrier_dst_stages[mock_barrier_count] = b->dstStageMask;
+        mock_barrier_dst_access[mock_barrier_count] = b->dstAccessMask;
+        mock_barrier_level_counts[mock_barrier_count] = b->subresourceRange.levelCount;
         mock_barrier_count++;
     }
 }

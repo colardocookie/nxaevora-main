@@ -527,6 +527,11 @@ static void asagiri_effect_capture_state(AsagiriEffectFrameState* st, const Asag
     }
 }
 
+/* 1 when the target's attachment view selects a nonzero base layer. */
+static int asagiri_effect_target_layered(const NvnOpTarget* target) {
+    return target && target->has_view && (target->view.flags & NVN_VIEW_LAYERS) && target->view.base_layer != 0;
+}
+
 /* Evaluates one NVN_OP_DRAW: updates the pass and hook state, and plans the lit/post-lit splices and the frame
    state capture. Caller does not hold g_asagiri_effect_lock. */
 static void asagiri_effect_eval_draw(AsagiriEffectScan* sc, uint32_t buffer_index, size_t draw_offset,
@@ -608,25 +613,31 @@ static void asagiri_effect_eval_draw(AsagiriEffectScan* sc, uint32_t buffer_inde
     const int became_lit = lit_before == 0 && sc->hook.lit != 0;
     if (became_lit) {
         if (sc->learned_depth != 0 && sc->learned_color != 0 && colors[0].valid && depth.valid) {
-            emit->have_lit = 1;
-            emit->lit_buffer = buffer_index;
-            emit->lit_offset = draw_offset;
-            emit->emit_scene_color = 1;
-            emit->scene_color_addr = colors[0].object;
-            emit->scene_color_gen = colors[0].generation;
-            emit->emit_scene_depth = 1;
-            emit->scene_depth_addr = depth.object;
-            emit->scene_depth_gen = depth.generation;
-            if (normal_bind.valid) {
-                emit->emit_gbuffer_normal = 1;
-                emit->gbuffer_normal_addr = normal_bind.object;
-                emit->gbuffer_normal_gen = normal_bind.generation;
+            if (asagiri_effect_target_layered(&targets->color[0]) ||
+                asagiri_effect_target_layered(&targets->depth)) {
+                WARN_LIMIT(1, "asagiri: effect splice skipped: the lit draw uses a layered attachment view\n");
             } else {
-                WARN_LIMIT(1, "asagiri: gbuffer_normal bind omitted: the 0x2C texture bind is unresolved or stale\n");
+                emit->have_lit = 1;
+                emit->lit_buffer = buffer_index;
+                emit->lit_offset = draw_offset;
+                emit->emit_scene_color = 1;
+                emit->scene_color_addr = colors[0].object;
+                emit->scene_color_gen = colors[0].generation;
+                emit->emit_scene_depth = 1;
+                emit->scene_depth_addr = depth.object;
+                emit->scene_depth_gen = depth.generation;
+                if (normal_bind.valid) {
+                    emit->emit_gbuffer_normal = 1;
+                    emit->gbuffer_normal_addr = normal_bind.object;
+                    emit->gbuffer_normal_gen = normal_bind.generation;
+                } else {
+                    WARN_LIMIT(1,
+                               "asagiri: gbuffer_normal bind omitted: the 0x2C texture bind is unresolved or stale\n");
+                }
+                asagiri_effect_capture_state(st, sc, &colors[0], &depth, &normal_bind);
+                st->pre_lit = asagiri_effects_prelit_gate() ? 1u : 0u;
+                emit->pre_lit = st->pre_lit;
             }
-            asagiri_effect_capture_state(st, sc, &colors[0], &depth, &normal_bind);
-            st->pre_lit = asagiri_effects_prelit_gate() ? 1u : 0u;
-            emit->pre_lit = st->pre_lit;
         }
     }
     if (fired && emit->have_lit && vk_ao_on()) {
