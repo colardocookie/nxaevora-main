@@ -130,10 +130,19 @@ int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int
     (void)bump_epoch;
     return 0;
 }
-int vk_ww_sweep_all(u32 since, int emit_runs, int bump_epoch, void (*fn)(void*, u64, u64), void* user) {
+void vk_ww_track_host(const u8* host, u64 len) {
+    (void)host;
+    (void)len;
+}
+void vk_ww_track_reset(void) {}
+int vk_ww_sweep_tracked(u32 since, int emit_runs, int bump_epoch, const u8* const* extra_hosts, const u64* extra_lens,
+                        size_t extra_count, void (*fn)(void*, u64, u64), void* user) {
     (void)since;
     (void)emit_runs;
     (void)bump_epoch;
+    (void)extra_hosts;
+    (void)extra_lens;
+    (void)extra_count;
     (void)fn;
     (void)user;
     return 0;

@@ -393,7 +393,9 @@ static AsagiriInFlightDone asagiri_in_flight_take(uint64_t sync_token) {
 static void* asagiri_cb_memory_find(void* user_data, uint64_t address, uint64_t length) {
     (void)user_data;
     if (address == 0 || length == 0 || address > UINT64_MAX - length) return NULL;
-    return gmem_host(address, length);
+    u8* host = gmem_host(address, length);
+    if (host && g_nvn_asagiri_ww_buffers) vk_ww_track_host(host, length);
+    return host;
 }
 
 static void* asagiri_cb_memory_find_run(void* user_data, uint64_t address, uint64_t max_length,
@@ -1947,6 +1949,9 @@ void nvn_asagiri_shutdown(void) {
     g_asagiri_clean_lazy_cap = 0;
     g_asagiri_ww_buf_clock = 0;
     g_asagiri_ww_buf_has_clock = 0;
+    vk_lock();
+    vk_ww_track_reset();
+    vk_unlock();
     __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
 }
 
@@ -2476,6 +2481,15 @@ static int asagiri_ww_buf_prepare(asagiri* instance, u32* out_wseen, int* out_ra
         live_n = own_watch_snapshot_live(&g_asagiri_live_snap, &g_asagiri_live_snap_cap);
     if (g_asagiri_profile_on && lazy_on) __atomic_store_n(&g_asagiri_rb_lazy_live_n, (uint64_t)live_n, __ATOMIC_RELAXED);
 
+    if (live_n && !asagiri_sweep_buf_reserve(live_n)) {
+        *out_ww_buf_failed = 1;
+        return 0;
+    }
+    for (size_t i = 0; i < live_n; i++) {
+        g_asagiri_sweep_hosts[i] = gmem_host(g_asagiri_live_snap[i].gva, g_asagiri_live_snap[i].size);
+        g_asagiri_sweep_lens[i] = g_asagiri_live_snap[i].size;
+    }
+
     OwnWatchLiveSpan stack_dirty[64];
     OwnWatchLiveSpan* dirty_lazy = stack_dirty;
     size_t dirty_lazy_n = 0, dirty_lazy_cap = 64u;
@@ -2493,7 +2507,8 @@ static int asagiri_ww_buf_prepare(asagiri* instance, u32* out_wseen, int* out_ra
     const uint64_t ww_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     vk_lock();
     if (!vk_ww_ensure_active() ||
-        !vk_ww_sweep_all(g_asagiri_ww_buf_clock, g_asagiri_ww_buf_has_clock, 1, asagiri_cpu_dirty_cb, &cpu_ctx)) {
+        !vk_ww_sweep_tracked(g_asagiri_ww_buf_clock, g_asagiri_ww_buf_has_clock, 1, g_asagiri_sweep_hosts,
+                             g_asagiri_sweep_lens, live_n, asagiri_cpu_dirty_cb, &cpu_ctx)) {
         vk_unlock();
         if (dirty_lazy != stack_dirty) free(dirty_lazy);
         *out_ww_buf_failed = 1;
@@ -2503,7 +2518,7 @@ static int asagiri_ww_buf_prepare(asagiri* instance, u32* out_wseen, int* out_ra
     *out_ran_epoch = 1;
     for (size_t i = 0; !alloc_oom && i < live_n; i++) {
         const OwnWatchLiveSpan* s = &g_asagiri_live_snap[i];
-        const u8* host = gmem_host(s->gva, s->size);
+        const u8* host = g_asagiri_sweep_hosts[i];
         if (!host || vk_written_since(host, s->size, s->wseen) != 0) {
             if (dirty_lazy_n == dirty_lazy_cap) {
                 const size_t next_cap = dirty_lazy_cap * 2u;
@@ -3094,18 +3109,14 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                    syncpt_incr while keeping g_asagiri_ww_buf_clock at T0 for Frame N+1 neighbor invalidation. */
                 int swept = 0;
                 u32 clean_wseen = submit_wseen;
-                if (g_nvn_asagiri_ww_buffers) {
-                    vk_lock();
-                    swept = vk_ww_sweep_all(0, 0, 1, NULL, NULL);
-                    if (swept) clean_wseen = vk_ww_now();
-                    vk_unlock();
-                } else if (asagiri_sweep_buf_reserve(new_n)) {
+                if (asagiri_sweep_buf_reserve(new_n)) {
                     for (size_t k = 0; k < new_n; k++) {
                         g_asagiri_sweep_hosts[k] = gmem_host(g_asagiri_new_spans[k].gva, g_asagiri_new_spans[k].size);
                         g_asagiri_sweep_lens[k] = g_asagiri_new_spans[k].size;
                     }
                     vk_lock();
-                    swept = vk_ww_sweep_hosts(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, new_n, !prepare_ran_epoch);
+                    swept = vk_ww_sweep_hosts(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, new_n,
+                                              !prepare_ran_epoch || g_nvn_asagiri_ww_buffers);
                     if (swept) clean_wseen = vk_ww_now();
                     vk_unlock();
                 }

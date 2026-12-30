@@ -3550,6 +3550,10 @@ typedef struct {
 } WwDynBuf;
 static WwDynBuf g_wsweep_all_buf;
 static _Thread_local WwDynBuf* t_wsweep_buf;
+#define WW_MAX_LEAVES (AS_MAX >> WW_LEAF_SHIFT)
+#define WW_MASK_WORDS ((WW_MAX_LEAVES + 63u) >> 6)
+static u64 g_wtrack_mask[WW_MASK_WORDS];
+static u32 g_wtrack_any;
 static void ww_sweep_all_note(u8* p, u64 n) {
     WwDynBuf* buf = t_wsweep_buf;
     if (!buf || buf->oom || !n) return;
@@ -3579,10 +3583,33 @@ static void ww_sweep_all_note(u8* p, u64 n) {
     }
     buf->r[buf->n++] = (WwRange){a, a + n};
 }
-/* Sweeps [g_mem, g_mem + AS_SIZE) in one plat_ww_scan() call under vk_lock(), updates g_wleaf and
-   g_wleaf_seen for all leaves, and emits dirty CPU runs with clock > since when emit_runs != 0. */
-int vk_ww_sweep_all(u32 since, int emit_runs, int bump_epoch, void (*fn)(void* user, u64 cpu_off, u64 len),
-                    void* user) {
+void vk_ww_track_host(const u8* host, u64 len) {
+    if (!host || !len || !g_mem) return;
+    const uintptr_t base = (uintptr_t)g_mem;
+    const uintptr_t ptr = (uintptr_t)host;
+    if (ptr < base) return;
+    const u64 o = (u64)(ptr - base);
+    if (o >= AS_SIZE) return;
+    const u64 end_off = len > AS_SIZE - o ? AS_SIZE - 1u : o + len - 1u;
+    const u64 lo = o >> WW_LEAF_SHIFT;
+    const u64 hi = end_off >> WW_LEAF_SHIFT;
+    for (u64 l = lo; l <= hi; l++) {
+        const u64 bit = UINT64_C(1) << (l & 63u);
+        if (!(__atomic_load_n(&g_wtrack_mask[l >> 6], __ATOMIC_RELAXED) & bit)) {
+            __atomic_fetch_or(&g_wtrack_mask[l >> 6], bit, __ATOMIC_RELEASE);
+            if (!__atomic_load_n(&g_wtrack_any, __ATOMIC_RELAXED))
+                __atomic_store_n(&g_wtrack_any, 1u, __ATOMIC_RELEASE);
+        }
+    }
+}
+void vk_ww_track_reset(void) {
+    for (size_t w = 0; w < WW_MASK_WORDS; w++) __atomic_store_n(&g_wtrack_mask[w], 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_wtrack_any, 0u, __ATOMIC_RELEASE);
+}
+/* Sweeps only tracked leaves plus extra_hosts leaves under vk_lock(), updates g_wleaf and
+   g_wleaf_seen for swept leaves, and emits dirty CPU runs with clock > since from those leaves. */
+int vk_ww_sweep_tracked(u32 since, int emit_runs, int bump_epoch, const u8* const* extra_hosts, const u64* extra_lens,
+                        size_t extra_count, void (*fn)(void* user, u64 cpu_off, u64 len), void* user) {
     if (g_ww <= 0) return 0;
     if (__atomic_load_n(&g_wscan_failed, __ATOMIC_ACQUIRE)) {
         g_ww = 0;
@@ -3600,28 +3627,116 @@ int vk_ww_sweep_all(u32 since, int emit_runs, int bump_epoch, void (*fn)(void* u
     const u32 seen = vk_ww_epoch() + 1;
     const u64 nleaves = AS_SIZE >> WW_LEAF_SHIFT;
     if (!nleaves) return 1;
+    const size_t nwords = (size_t)((nleaves + 63u) >> 6);
 
-    for (u64 l = 0; l < nleaves; l++)
-        while (!ww_claim(l)) plat_yield();
+    static u64 sweep_mask[WW_MASK_WORDS];
+    static u64 swept_mask[WW_MASK_WORDS];
+    u64 min_leaf = nleaves, max_leaf = 0;
+    int any = 0;
+    if (__atomic_load_n(&g_wtrack_any, __ATOMIC_ACQUIRE)) {
+        for (size_t w = 0; w < nwords; w++) {
+            u64 bits = __atomic_load_n(&g_wtrack_mask[w], __ATOMIC_ACQUIRE);
+            const u64 base_l = (u64)w << 6;
+            if (base_l + 64u > nleaves) {
+                const unsigned rem = (unsigned)(nleaves - base_l);
+                bits &= (UINT64_C(1) << rem) - 1u;
+            }
+            sweep_mask[w] = bits;
+            if (bits) {
+                const u64 lo = base_l + (u64)__builtin_ctzll(bits);
+                const u64 hi = base_l + 63u - (u64)__builtin_clzll(bits);
+                if (lo < min_leaf) min_leaf = lo;
+                if (hi > max_leaf) max_leaf = hi;
+                any = 1;
+            }
+        }
+    } else {
+        memset(sweep_mask, 0, nwords * sizeof *sweep_mask);
+    }
+
+    if (extra_count && extra_hosts && extra_lens && g_mem) {
+        const uintptr_t base = (uintptr_t)g_mem;
+        for (size_t i = 0; i < extra_count; i++) {
+            const u8* h = extra_hosts[i];
+            const u64 len = extra_lens[i];
+            if (!h || !len) continue;
+            const uintptr_t p = (uintptr_t)h;
+            if (p < base || (u64)(p - base) >= AS_SIZE) continue;
+            const u64 o = (u64)(p - base);
+            const u64 e_off = len > AS_SIZE - o ? AS_SIZE - 1u : o + len - 1u;
+            const u64 lo = o >> WW_LEAF_SHIFT;
+            const u64 hi = e_off >> WW_LEAF_SHIFT;
+            for (u64 l = lo; l <= hi; l++) sweep_mask[l >> 6] |= UINT64_C(1) << (l & 63u);
+            if (lo < min_leaf) min_leaf = lo;
+            if (hi > max_leaf) max_leaf = hi;
+            any = 1;
+        }
+    }
+
+    if (!any) {
+        ww_take_changed();
+        if (g_wclock == UINT32_MAX) {
+            g_ww = 0;
+            return 0;
+        }
+        ww_take_scanned();
+        if (g_wclock == UINT32_MAX) {
+            g_ww = 0;
+            return 0;
+        }
+        return 1;
+    }
+
+    const size_t w_lo = (size_t)(min_leaf >> 6);
+    const size_t w_hi = (size_t)(max_leaf >> 6);
+    memset(swept_mask + w_lo, 0, (w_hi - w_lo + 1u) * sizeof *swept_mask);
 
     g_wsweep_all_buf.n = 0;
     g_wsweep_all_buf.oom = 0;
-    t_wsweep_buf = &g_wsweep_all_buf;
-    const u64 s0 = g_perf_probes ? plat_ns() : 0;
-    const int r = plat_ww_scan(g_mem, AS_SIZE, ww_sweep_all_note);
-    if (s0) perf_wait_note(PW_SCAN, __builtin_return_address(0), plat_ns() - s0);
-    t_wsweep_buf = NULL;
-
-    if (r < 0) __atomic_store_n(&g_wscan_failed, 1, __ATOMIC_RELEASE);
-    const int scan_ok = (r == 0 && !g_wsweep_all_buf.oom);
-    for (u64 l = 0; l < nleaves; l++) {
-        if (scan_ok) __atomic_store_n(&g_wleaf_done[l], seen, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_wleaf_busy[l], 0, __ATOMIC_RELEASE);
-    }
-    if (!scan_ok) {
-        g_ww = 0;
-        if (r < 0) LOG("vulkan: write tracking failed, caches check contents\n");
-        return 0;
+    enum { SWEEP_RUN_MAX = 64, SWEEP_GAP_MAX = 1 };
+    u64 l = min_leaf;
+    while (l <= max_leaf) {
+        if (!(sweep_mask[l >> 6] & (UINT64_C(1) << (l & 63u))) || (i32)(g_wleaf_seen[l] - seen) >= 0) {
+            l++;
+            continue;
+        }
+        const u64 run_lo = l;
+        u64 run_hi = l;
+        const u64 limit = run_lo + SWEEP_RUN_MAX - 1u < max_leaf ? run_lo + SWEEP_RUN_MAX - 1u : max_leaf;
+        for (u64 next = run_hi + 1u; next <= limit && next - run_hi <= SWEEP_GAP_MAX + 1u; next++) {
+            if ((sweep_mask[next >> 6] & (UINT64_C(1) << (next & 63u))) && (i32)(g_wleaf_seen[next] - seen) < 0)
+                run_hi = next;
+        }
+        for (u64 a = run_lo; a <= run_hi; a++)
+            while (!ww_claim(a)) plat_yield();
+        u64 scan_lo = run_lo, scan_hi = run_hi;
+        for (; scan_lo <= scan_hi && (i32)(__atomic_load_n(&g_wleaf_done[scan_lo], __ATOMIC_RELAXED) - seen) >= 0;
+             scan_lo++)
+            __atomic_store_n(&g_wleaf_busy[scan_lo], 0, __ATOMIC_RELEASE);
+        for (; scan_hi > scan_lo && (i32)(__atomic_load_n(&g_wleaf_done[scan_hi], __ATOMIC_RELAXED) - seen) >= 0;
+             scan_hi--)
+            __atomic_store_n(&g_wleaf_busy[scan_hi], 0, __ATOMIC_RELEASE);
+        if (scan_lo <= scan_hi) {
+            t_wsweep_buf = &g_wsweep_all_buf;
+            const u64 s0 = g_perf_probes ? plat_ns() : 0;
+            const int r = plat_ww_scan(g_mem + (scan_lo << WW_LEAF_SHIFT), (scan_hi - scan_lo + 1u) << WW_LEAF_SHIFT,
+                                       ww_sweep_all_note);
+            if (s0) perf_wait_note(PW_SCAN, __builtin_return_address(0), plat_ns() - s0);
+            t_wsweep_buf = NULL;
+            if (r < 0) __atomic_store_n(&g_wscan_failed, 1, __ATOMIC_RELEASE);
+            const int scan_ok = (r == 0 && !g_wsweep_all_buf.oom);
+            for (u64 a = scan_lo; a <= scan_hi; a++) {
+                if (scan_ok) __atomic_store_n(&g_wleaf_done[a], seen, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_wleaf_busy[a], 0, __ATOMIC_RELEASE);
+            }
+            if (!scan_ok) {
+                g_ww = 0;
+                if (r < 0) LOG("vulkan: write tracking failed, caches check contents\n");
+                return 0;
+            }
+        }
+        for (u64 a = run_lo; a <= run_hi; a++) swept_mask[a >> 6] |= UINT64_C(1) << (a & 63u);
+        l = run_hi + 1u;
     }
 
     ww_take_changed();
@@ -3655,62 +3770,81 @@ int vk_ww_sweep_all(u32 since, int emit_runs, int bump_epoch, void (*fn)(void* u
         g_ww = 0;
         return 0;
     }
-    for (u64 l = 0; l < nleaves; l++)
-        if ((i32)(g_wleaf_seen[l] - seen) < 0) g_wleaf_seen[l] = seen;
+    for (size_t w = w_lo; w <= w_hi; w++) {
+        u64 bits = swept_mask[w];
+        while (bits) {
+            const u64 b = (u64)__builtin_ctzll(bits);
+            bits &= bits - 1u;
+            const u64 leaf_idx = ((u64)w << 6) + b;
+            if (leaf_idx < nleaves && (i32)(g_wleaf_seen[leaf_idx] - seen) < 0) g_wleaf_seen[leaf_idx] = seen;
+        }
+    }
 
     if (emit_runs && fn) {
-        u64 run_pg = 0;
+        u64 run_pg = 0, run_end = 0;
         int in = 0;
-        for (u64 l = 0; l < nleaves; l++) {
-            const u64 l_pg = l << (WW_LEAF_SHIFT - 12);
-            if (g_wleaf_max[l] <= since) {
-                if (in) {
-                    fn(user, run_pg << 12, (l_pg - run_pg) << 12);
+        for (size_t w = w_lo; w <= w_hi; w++) {
+            u64 bits = sweep_mask[w];
+            while (bits) {
+                const u64 b = (u64)__builtin_ctzll(bits);
+                bits &= bits - 1u;
+                const u64 leaf_idx = ((u64)w << 6) + b;
+                if (leaf_idx >= nleaves) break;
+                const u64 l_pg = leaf_idx << (WW_LEAF_SHIFT - 12);
+                const u64 lend = (leaf_idx + 1u) << (WW_LEAF_SHIFT - 12);
+                if (in && run_end != l_pg) {
+                    fn(user, run_pg << 12, (run_end - run_pg) << 12);
                     in = 0;
                 }
-                continue;
-            }
-            if (!g_wleaf[l]) {
-                if (!in) {
-                    run_pg = l_pg;
-                    in = 1;
-                }
-                continue;
-            }
-            const WwLeaf* leaf = g_wleaf[l];
-            const u64 lend = (l + 1u) << (WW_LEAF_SHIFT - 12);
-            u64 pg = l_pg;
-            while (pg < lend) {
-                u64 limit = lend;
-                if (g_perf_ww_fast & VK_WW_FAST_SUBLEAF) {
-                    const u32 sub = (u32)(pg & (WW_LEAF_PAGES - 1u)) >> WW_SUB_SHIFT;
-                    const u64 next = ((pg >> WW_SUB_SHIFT) + 1u) << WW_SUB_SHIFT;
-                    if (leaf->sub[sub] <= since) {
-                        if (in) {
-                            fn(user, run_pg << 12, (pg - run_pg) << 12);
-                            in = 0;
-                        }
-                        pg = next < lend ? next : lend;
-                        continue;
-                    }
-                    if (next < limit) limit = next;
-                }
-                for (; pg < limit; pg++) {
-                    const int w = leaf->page[pg & (WW_LEAF_PAGES - 1u)] > since;
-                    if (w && !in) {
-                        run_pg = pg;
-                        in = 1;
-                    } else if (!w && in) {
-                        fn(user, run_pg << 12, (pg - run_pg) << 12);
+                if (g_wleaf_max[leaf_idx] <= since) {
+                    if (in) {
+                        fn(user, run_pg << 12, (run_end - run_pg) << 12);
                         in = 0;
                     }
+                    continue;
+                }
+                if (!g_wleaf[leaf_idx]) {
+                    if (!in) {
+                        run_pg = l_pg;
+                        in = 1;
+                    }
+                    run_end = lend;
+                    continue;
+                }
+                const WwLeaf* leaf = g_wleaf[leaf_idx];
+                u64 pg = l_pg;
+                while (pg < lend) {
+                    u64 limit = lend;
+                    if (g_perf_ww_fast & VK_WW_FAST_SUBLEAF) {
+                        const u32 sub = (u32)(pg & (WW_LEAF_PAGES - 1u)) >> WW_SUB_SHIFT;
+                        const u64 next = ((pg >> WW_SUB_SHIFT) + 1u) << WW_SUB_SHIFT;
+                        if (leaf->sub[sub] <= since) {
+                            if (in) {
+                                fn(user, run_pg << 12, (run_end - run_pg) << 12);
+                                in = 0;
+                            }
+                            pg = next < lend ? next : lend;
+                            continue;
+                        }
+                        if (next < limit) limit = next;
+                    }
+                    for (; pg < limit; pg++) {
+                        const int dirty = leaf->page[pg & (WW_LEAF_PAGES - 1u)] > since;
+                        if (dirty) {
+                            if (!in) {
+                                run_pg = pg;
+                                in = 1;
+                            }
+                            run_end = pg + 1u;
+                        } else if (in) {
+                            fn(user, run_pg << 12, (run_end - run_pg) << 12);
+                            in = 0;
+                        }
+                    }
                 }
             }
         }
-        if (in) {
-            const u64 end_pg = nleaves << (WW_LEAF_SHIFT - 12);
-            fn(user, run_pg << 12, (end_pg - run_pg) << 12);
-        }
+        if (in) fn(user, run_pg << 12, (run_end - run_pg) << 12);
     }
     return 1;
 }
