@@ -21,6 +21,8 @@ int nvn_asagiri_active(void);
 void nvn_asagiri_drain_submitted(void);
 /* GPU thread only, outside renderer and object locks. Include work still being recorded. */
 void nvn_asagiri_drain_queue(void);
+/* Retire all deferred async present slots (GPU thread only, outside renderer lock). */
+void nvn_asagiri_drain_async_present(void);
 
 typedef struct {
     const uint64_t* handles;

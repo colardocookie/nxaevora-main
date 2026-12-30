@@ -482,6 +482,8 @@ extern int g_nvn_oplist_marks;
 extern int g_perf_nvn_unref;
 /* SNX_ARCEUS_ASAGIRI_NATIVE: records the native side buffer (off by default, read once before any list exists). */
 extern int g_nvn_asagiri_native;
+/* Opt-in Unit P8 switches (off by default, defined in nvn_asagiri.c). */
+extern int g_nvn_asagiri_async_present, g_nvn_asagiri_lazy_watch;
 /* Strict fail-closed parser for SNX_ARCEUS_PERF_NVN_UNREF: ""/"0" -> 0, NULL/"1" -> 1, invalid -> 0 (*bad = 1). */
 static inline int nvn_perf_unref_parse(const char* text, int* bad) {
     if (bad) *bad = 0;

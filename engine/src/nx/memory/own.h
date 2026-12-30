@@ -80,11 +80,19 @@ typedef int (*OwnWatchLand)(void* ctx, u64 gva, u64 cpu, u64 size);
 typedef struct {
     u64 cpu, size, gva;
 } OwnWatchSpan;
+typedef struct {
+    u64 cpu, size, gva;
+    u32 wseen;
+} OwnWatchLiveSpan;
 typedef int (*OwnWatchBulkFn)(void* ctx, const OwnWatchSpan* spans, size_t count);
 void own_watch_begin(void);
 void own_watch_write(u64 cpu, u64 size, u64 gva, OwnWatchLand land, void* ctx);
 void own_watch_flush(void);
 void own_watch_flush_bulk(OwnWatchBulkFn bulk_land, void* ctx);
+size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap);
+size_t own_watch_snapshot_live(OwnWatchLiveSpan** out_buf, size_t* out_cap);
+void own_watch_refresh_wseen(const OwnWatchSpan* spans, size_t count, u32 expected_wseen, u32 new_wseen);
+int own_watch_drop_exact(u64 cpu, u64 size, u64 gva, u32 wseen);
 void own_watch_cancel(void);
 /* Acquire before reading or partially overwriting a span. Raw AOT loads
    bypass this hook, so flush also lands the remainder before the syncpoint. */

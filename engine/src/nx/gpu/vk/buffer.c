@@ -3444,6 +3444,10 @@ int vk_written_since(const u8* host, u64 len, u32 since) {
 }
 u32 vk_ww_now(void) { return g_wclock; }
 int vk_ww_active(void) { return g_ww > 0; }
+int vk_ww_ensure_active(void) {
+    if (g_ww < 0 && g_mem) (void)vk_written_since(g_mem, 4096, 0);
+    return g_ww > 0;
+}
 /* A reported write can be waiting for vk_written_since to advance the clock. */
 int vk_ww_current(void) {
     return g_ww > 0 && g_wclock != UINT32_MAX && !__atomic_load_n(&g_wscan_failed, __ATOMIC_ACQUIRE) &&

@@ -54,6 +54,29 @@ int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, 
     (void)crop;
     abort();
 }
+void vk_present_asagiri_wait_slot(u32 slot_idx) { (void)slot_idx; }
+int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32 width, u32 height,
+                             VkImageLayout* layout, const i32 crop[4]) {
+    (void)slot_idx;
+    (void)image;
+    (void)ready;
+    (void)width;
+    (void)height;
+    (void)layout;
+    (void)crop;
+    abort();
+}
+void vk_lock(void) {}
+void vk_unlock(void) {}
+int vk_ww_ensure_active(void) { return 0; }
+void vk_ww_new_epoch(void) {}
+u32 vk_ww_now(void) { return 0; }
+int vk_written_since(const u8* host, u64 len, u32 since) {
+    (void)host;
+    (void)len;
+    (void)since;
+    return -1;
+}
 #endif
 
 /* ------------------------------------------------------------ Fence mocks */

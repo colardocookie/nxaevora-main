@@ -1207,6 +1207,20 @@ int snx_main(int argc, char** argv) {
                 WARN("asagiri-native: '%s' is not 0 or 1, off\n", asagiri ? asagiri : "");
             else if (g_nvn_asagiri_native)
                 LOG("asagiri-native: requested native recording and presentation\n");
+            const char* async_present = getenv("SNX_ARCEUS_ASAGIRI_ASYNC_PRESENT");
+            bad = 0;
+            g_nvn_asagiri_async_present = nvn_asagiri_native_parse(async_present, &bad);
+            if (bad)
+                WARN("asagiri-async-present: '%s' is not 0 or 1, off\n", async_present ? async_present : "");
+            else if (g_nvn_asagiri_async_present)
+                LOG("asagiri-async-present: on (2-slot async display copy ring)\n");
+            const char* lazy_watch = getenv("SNX_ARCEUS_ASAGIRI_LAZY_WATCH");
+            bad = 0;
+            g_nvn_asagiri_lazy_watch = nvn_asagiri_native_parse(lazy_watch, &bad);
+            if (bad)
+                WARN("asagiri-lazy-watch: '%s' is not 0 or 1, off\n", lazy_watch ? lazy_watch : "");
+            else if (g_nvn_asagiri_lazy_watch)
+                LOG("asagiri-lazy-watch: on (lazy GPU-written range hold with write-watch sync)\n");
         }
         const char* patch_hash = getenv("SNX_ARCEUS_PATCH_HASH"); /* a fix, off by default (gpu/vk/buffer.c) */
         g_patch_hash = patch_hash && !strcmp(patch_hash, "1");

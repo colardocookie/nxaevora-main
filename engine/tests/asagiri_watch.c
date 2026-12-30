@@ -316,6 +316,74 @@ static void bulk_concurrent_access(void) {
     assert(bulk_calls == 1 && !g_own_watch_any);
 }
 
+static void lazy_publish_exact_supersede(void) {
+    memset(guest, 0, sizeof guest);
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+    OwnWatchLiveSpan* snap = NULL;
+    size_t snap_cap = 0;
+
+    /* Frame 1 publishes 1,000 disjoint spans lazily (0 landings, all 1,000 reported as new). */
+    const unsigned calls_before = calls;
+    own_watch_begin();
+    for (int i = 999; i >= 0; i--)
+        own_watch_write(4096u + (u64)i * 8u, 4u, 0x100000u + (u64)i * 8u, land, guest);
+    size_t new_n = own_watch_publish(10u, &newly, &newly_cap);
+    assert(new_n == 1000 && calls == calls_before && g_own_watch_any);
+    assert(own_watch_snapshot_live(&snap, &snap_cap) == 1000);
+    own_watch_refresh_wseen(newly, new_n, 10u, 11u);
+    assert(own_watch_snapshot_live(&snap, &snap_cap) == 1000 && snap[0].wseen == 11u);
+
+    /* Frames 2..5 republish the exact same 1,000 spans: 0 new spans, bounded at 1,000 nodes. */
+    for (u32 f = 2; f <= 5; f++) {
+        own_watch_begin();
+        for (int i = 0; i < 1000; i++)
+            own_watch_write(4096u + (u64)i * 8u, 4u, 0x100000u + (u64)i * 8u, land, guest);
+        new_n = own_watch_publish(10u + f, &newly, &newly_cap);
+        assert(new_n == 0 && calls == calls_before);
+        assert(own_watch_snapshot_live(&snap, &snap_cap) == 1000 && snap[0].wseen == 10u + f);
+    }
+
+    /* Unrelated acquire hits region filter without landing; exact drop checks wseen. */
+    own_watch_acquire(0x4000000u, 64u);
+    assert(calls == calls_before);
+    assert(!own_watch_drop_exact(4096u, 4u, 0x100000u, 999u));
+    assert(own_watch_drop_exact(4096u, 4u, 0x100000u, 15u));
+    assert(own_watch_snapshot_live(&snap, &snap_cap) == 999);
+
+    /* Drop remaining 999 spans cleanly via exact drop so guest[256] is not touched. */
+    for (size_t i = 1; i < 1000; i++)
+        assert(own_watch_drop_exact(4096u + (u64)i * 8u, 4u, 0x100000u + (u64)i * 8u, 15u));
+    assert(!g_own_watch_any && own_watch_snapshot_live(&snap, &snap_cap) == 0);
+    free(newly);
+    free(snap);
+}
+
+static void lazy_publish_cross_gva_alias(void) {
+    /* Publish A=[16,24) gva=0x4000 and B=[20,28) gva=0x5000, then overwrite A in a second
+       lazy publish. live_has_alias must move A to live.tail instead of refreshing in place. */
+    memset(guest, 0, sizeof guest);
+    memset(clean, 0, sizeof clean);
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+
+    own_watch_begin();
+    own_watch_write(16, 8, 0x4000, land, guest);
+    own_watch_write(20, 8, 0x5000, land, guest);
+    assert(own_watch_publish(20u, &newly, &newly_cap) == 2 && g_own_watch_any);
+
+    own_watch_begin();
+    own_watch_write(16, 8, 0x4000, land, guest);
+    assert(own_watch_publish(21u, &newly, &newly_cap) == 1 && g_own_watch_any);
+
+    /* Partial acquire on [20, 24) must land B first and second A last so A wins at [20..23]. */
+    own_watch_flush();
+    assert(!g_own_watch_any);
+    assert(guest[16] == 4 && guest[19] == 4 && guest[20] == 4 && guest[23] == 4);
+    assert(guest[24] == 5 && guest[27] == 5);
+    free(newly);
+}
+
 int main(void) {
     partial_access();
     submission();
@@ -324,5 +392,7 @@ int main(void) {
     bulk_cross_gva_alias_fallback();
     bulk_live_and_empty_paths();
     bulk_concurrent_access();
+    lazy_publish_exact_supersede();
+    lazy_publish_cross_gva_alias();
     return 0;
 }

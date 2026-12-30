@@ -42,9 +42,10 @@ static struct { int gfx, shader_generation; } g_vk = {4, 0};
 static int locked, queue_locked, submits, g_gsem = 3;
 static u64 g_gval, g_mapping_changes;
 static const u64 expected = (1ull << 32) + 11;
-static int active, drains, clears, shutdowns, display_frees;
+static int active, drains, async_drains, clears, shutdowns, display_frees;
 static int nvn_asagiri_active(void) { return active; }
 static void nvn_asagiri_drain_submitted(void) { assert(!locked); drains++; }
+static void nvn_asagiri_drain_async_present(void) { assert(!locked); async_drains++; }
 static void nvn_native_clear_deferred_init(void) { assert(!locked); clears++; }
 static void nvn_asagiri_shutdown(void) { assert(!locked); shutdowns++; }
 static void vk_lock(void) { assert(!locked && active == drains); locked = 1; }
@@ -145,7 +146,7 @@ int main(void) {
     assert(drains == 1 && !clears && !locked);
     drains = 0;
     vkr_reset();
-    assert(drains == 1 && clears == 1 && display_frees == 1 && !locked && g_vk.shader_generation == 1);
+    assert(drains == 1 && async_drains == 1 && clears == 1 && display_frees == 1 && !locked && g_vk.shader_generation == 1);
     vkr_shutdown();
     assert(shutdowns == 1 && clears == 2 && display_frees == 2 && !locked);
 }

@@ -98,14 +98,30 @@ enum { ASAGIRI_RECORDING, ASAGIRI_SUBMITTED, ASAGIRI_SUBMITTING };
 
 typedef struct AsagiriInFlight {
     uint64_t sync_token;
+    uint64_t frame_number;
     VkFence fence;
     AsagiriArenaChunk* arena;
     uint8_t submitted_to_queue;
     uint8_t has_syncpoint;
+    uint8_t is_present_frame;
     uint32_t syncpoint_id;
     VkSemaphoreSubmitInfo wait_sem, signal_sem;
     struct AsagiriInFlight* next;
 } AsagiriInFlight;
+
+enum { ASAGIRI_ASYNC_PRESENT_SLOTS = 2 };
+typedef struct {
+    int active;
+    asagiri_target target;
+    char name[sizeof "present:0000000000000000:00000000"];
+    VkSemaphore ready;
+} AsagiriAsyncSlot;
+static AsagiriAsyncSlot g_asagiri_async_slots[ASAGIRI_ASYNC_PRESENT_SLOTS];
+static uint32_t g_asagiri_async_next;
+static OwnWatchLiveSpan* g_asagiri_live_snap;
+static size_t g_asagiri_live_snap_cap;
+static OwnWatchSpan* g_asagiri_new_spans;
+static size_t g_asagiri_new_spans_cap;
 
 static asagiri* g_asagiri_instance;
 static int g_asagiri_active;
@@ -1375,6 +1391,8 @@ static void asagiri_cb_command_buffers_ready(void* user_data, uint64_t sync_toke
     const VkFence fence = entry ? entry->fence : VK_NULL_HANDLE;
     const VkSemaphoreSubmitInfo wait = entry ? entry->wait_sem : (VkSemaphoreSubmitInfo){0};
     const VkSemaphoreSubmitInfo signal = entry ? entry->signal_sem : (VkSemaphoreSubmitInfo){0};
+    const int is_present_frame = entry ? entry->is_present_frame : 0;
+    const uint64_t frame_number = entry ? entry->frame_number : 0;
     if (entry) entry->submitted_to_queue = ASAGIRI_SUBMITTING;
     pm_unlock(&g_asagiri_in_flight_lock);
     if (fence == VK_NULL_HANDLE)
@@ -1393,6 +1411,11 @@ static void asagiri_cb_command_buffers_ready(void* user_data, uint64_t sync_toke
                                                        !!signal.semaphore, fence);
     pm_lock(&g_asagiri_in_flight_lock);
     entry->submitted_to_queue = result == VK_SUCCESS ? ASAGIRI_SUBMITTED : ASAGIRI_RECORDING;
+    if (result == VK_SUCCESS && g_nvn_asagiri_async_present && is_present_frame && frame_number &&
+        g_asagiri_present_pending == frame_number) {
+        g_asagiri_present_pending = 0;
+        pc_signal(&g_asagiri_present_done);
+    }
     pm_unlock(&g_asagiri_in_flight_lock);
     if (cbs != stack_cbs) free(cbs);
     if (result == VK_ERROR_DEVICE_LOST) fatal("vulkan: the GPU device was lost (driver reset or crash)");
@@ -1561,9 +1584,29 @@ int nvn_asagiri_start(void) {
     return 1;
 }
 
+static void asagiri_async_slot_retire(asagiri* instance, uint32_t slot_idx) {
+    if (slot_idx >= ASAGIRI_ASYNC_PRESENT_SLOTS) return;
+    AsagiriAsyncSlot* slot = &g_asagiri_async_slots[slot_idx];
+    if (!slot->active) return;
+    vk_present_asagiri_wait_slot(slot_idx);
+    if (instance) {
+        const asagiri_result released = asagiri_target_release(instance, &slot->target);
+        if (released != ASAGIRI_RESULT_OK)
+            WARN("asagiri: release of %s failed (result %d)\n", slot->name, (int)released);
+    }
+    if (slot->ready && g_vk.dev) vkDestroySemaphore(g_vk.dev, slot->ready, NULL);
+    *slot = (AsagiriAsyncSlot){0};
+}
+
+static void asagiri_async_present_drain(asagiri* instance) {
+    for (uint32_t i = 0; i < ASAGIRI_ASYNC_PRESENT_SLOTS; i++) asagiri_async_slot_retire(instance, i);
+    g_asagiri_async_next = 0;
+}
+
 /* Drains pending GPU writes to host memory before the bridge stops admitting range reads. A failure is logged once
    and does not stop the caller. */
 static void asagiri_drain_pending_writes(asagiri* instance) {
+    asagiri_async_present_drain(instance);
     own_watch_flush();
     const asagiri_range range = {.size = (uint32_t)sizeof range,
                                  .version = ASAGIRI_INTERFACE_VERSION,
@@ -1627,6 +1670,12 @@ void nvn_asagiri_shutdown(void) {
     }
     asagiri_shaders_free(retired);
     asagiri_shader_cache_clear();
+    free(g_asagiri_live_snap);
+    g_asagiri_live_snap = NULL;
+    g_asagiri_live_snap_cap = 0;
+    free(g_asagiri_new_spans);
+    g_asagiri_new_spans = NULL;
+    g_asagiri_new_spans_cap = 0;
     __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
 }
 
@@ -1734,6 +1783,13 @@ static int asagiri_object_event_init(NvnObjKind nvn_kind, uint64_t address, uint
 static asagiri* asagiri_range_admit(void);
 static void asagiri_range_leave(void);
 
+void nvn_asagiri_drain_async_present(void) {
+    asagiri* instance = asagiri_range_admit();
+    if (!instance) return;
+    asagiri_async_present_drain(instance);
+    asagiri_range_leave();
+}
+
 void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation) {
     asagiri_object_event event;
     if (!asagiri_object_event_init(nvn_kind, address, generation, &event)) return;
@@ -1776,8 +1832,8 @@ static void asagiri_unpin_lists(NvnListStore* store, PMutex* lock, const uint64_
     pm_unlock(lock);
 }
 
-/* The GPU thread owns the semaphore and the window. frame_done only publishes the display target. Never
-   present from a renderer callback or keep a borrowed image around for screenshots or a later refresh. */
+/* The GPU thread owns the semaphore and the window. frame_done or command_buffers_ready publishes the
+   display target. Never present from a renderer callback or keep a borrowed image for screenshots. */
 static int asagiri_present(asagiri* instance, const char* name, VkSemaphore ready, const i32 crop[4]) {
     pm_lock(&g_asagiri_in_flight_lock);
     while (g_asagiri_present_pending)
@@ -1791,8 +1847,27 @@ static int asagiri_present(asagiri* instance, const char* name, VkSemaphore read
         LOG_LIMIT(1, "asagiri: no display target (result %d), using the window buffer\n", (int)result);
     } else if (target.image && target.width && target.height && target.semaphore == (uint64_t)(uintptr_t)ready) {
         VkImageLayout layout = (VkImageLayout)target.layout;
-        shown = vk_present_asagiri((VkImage)(uintptr_t)target.image, ready, target.width, target.height, &layout, crop);
-        target.layout = (uint32_t)layout;
+        if (g_nvn_asagiri_async_present) {
+            const uint32_t slot_idx = g_asagiri_async_next & (ASAGIRI_ASYNC_PRESENT_SLOTS - 1u);
+            asagiri_async_slot_retire(instance, slot_idx);
+            shown = vk_present_asagiri_async(slot_idx, (VkImage)(uintptr_t)target.image, ready, target.width,
+                                             target.height, &layout, crop);
+            target.layout = (uint32_t)layout;
+            if (shown) {
+                AsagiriAsyncSlot* slot = &g_asagiri_async_slots[slot_idx];
+                slot->active = 1;
+                snprintf(slot->name, sizeof slot->name, "%s", name);
+                slot->target = target;
+                slot->target.name = slot->name;
+                slot->ready = ready;
+                g_asagiri_async_next++;
+                return 1;
+            }
+        } else {
+            shown =
+                vk_present_asagiri((VkImage)(uintptr_t)target.image, ready, target.width, target.height, &layout, crop);
+            target.layout = (uint32_t)layout;
+        }
     }
     /* Only a successful copy has waited for the signal. On fallback the
        producer may still be writing the image and signaling ready. */
@@ -1806,6 +1881,69 @@ static int asagiri_present(asagiri* instance, const char* name, VkSemaphore read
     if (complete) vkDestroySemaphore(g_vk.dev, ready, NULL);
     else WARN("asagiri: cannot confirm display signal completion, retaining semaphore\n");
     return shown;
+}
+
+/* Check held GPU-written spans against Windows write-watch before submitting a new frame.
+   Drops and invalidates any span whose guest pages were modified by the CPU since wseen. */
+static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen) {
+    if (!g_nvn_asagiri_lazy_watch) return 0;
+    vk_lock();
+    const int ww_ok = vk_ww_ensure_active();
+    if (!ww_ok) {
+        vk_unlock();
+        return 0;
+    }
+    if (!__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) {
+        *out_wseen = vk_ww_now();
+        vk_unlock();
+        return 1;
+    }
+    vk_unlock();
+
+    vk_ww_new_epoch();
+    const size_t live_n = own_watch_snapshot_live(&g_asagiri_live_snap, &g_asagiri_live_snap_cap);
+    OwnWatchLiveSpan stack_dirty[64];
+    OwnWatchLiveSpan* dirty = stack_dirty;
+    size_t dirty_n = 0, dirty_cap = 64u;
+    vk_lock();
+    for (size_t i = 0; i < live_n; i++) {
+        const OwnWatchLiveSpan* s = &g_asagiri_live_snap[i];
+        const u8* host = gmem_host(s->gva, s->size);
+        if (!host || vk_written_since(host, s->size, s->wseen) != 0) {
+            if (dirty_n == dirty_cap) {
+                const size_t next_cap = dirty_cap * 2u;
+                OwnWatchLiveSpan* next =
+                    dirty == stack_dirty ? malloc(next_cap * sizeof *next) : realloc(dirty, next_cap * sizeof *next);
+                if (!next) {
+                    if (dirty != stack_dirty) free(dirty);
+                    vk_unlock();
+                    return 0;
+                }
+                if (dirty == stack_dirty) memcpy(next, stack_dirty, dirty_n * sizeof *next);
+                dirty = next;
+                dirty_cap = next_cap;
+            }
+            dirty[dirty_n++] = *s;
+        }
+    }
+    *out_wseen = vk_ww_now();
+    vk_unlock();
+
+    for (size_t i = 0; i < dirty_n; i++) {
+        const OwnWatchLiveSpan* d = &dirty[i];
+        if (own_watch_drop_exact(d->cpu, d->size, d->gva, d->wseen)) {
+            const asagiri_range range = {.size = (uint32_t)sizeof range,
+                                         .version = ASAGIRI_INTERFACE_VERSION,
+                                         .address = d->gva,
+                                         .length = d->size};
+            const asagiri_result r = asagiri_range_need_write(instance, &range);
+            if (r != ASAGIRI_RESULT_OK)
+                WARN("asagiri: lazy-watch write invalidate failed gva=%llx len=%llu (result %d)\n",
+                     (unsigned long long)d->gva, (unsigned long long)d->size, (int)r);
+        }
+    }
+    if (dirty != stack_dirty) free(dirty);
+    return 1;
 }
 
 /* Native replay stores the initialization epoch in BIND_TEXTURE. Interface v3 keys all texture references
@@ -1952,6 +2090,8 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     const asagiri_vulkan_handle wait = req->wait_semaphore;
     const asagiri_vulkan_handle signal = present ? (uint64_t)(uintptr_t)ready_sem : req->signal_semaphore;
     entry->has_syncpoint = !!req->has_syncpoint;
+    entry->is_present_frame = !!present;
+    entry->frame_number = frame_number;
     entry->syncpoint_id = req->syncpoint_id;
     entry->wait_sem = asagiri_sem(wait, req->wait_value, req->wait_stage_mask);
     entry->signal_sem = asagiri_sem(signal, present ? 0 : req->signal_value, present ? 0 : req->signal_stage_mask);
@@ -1981,14 +2121,33 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (present) g_asagiri_present_pending = frame_number;
     pm_unlock(&g_asagiri_in_flight_lock);
     vk_rec_sync();
+    u32 submit_wseen = 0;
+    const int lazy_ww_ok = asagiri_lazy_watch_prepare(instance, &submit_wseen);
     own_watch_begin();
     const asagiri_result result = asagiri_submission_submit(instance, &submission, &reason);
     /* A raw guest load can bypass the CPU hooks. Land remaining writes before the completion callback
-       can increment the guest syncpoint, including when the callback already ran during submission. */
-    if (result == ASAGIRI_RESULT_OK)
-        own_watch_flush_bulk(asagiri_land_all, instance);
-    else
+       can increment the guest syncpoint, unless lazy-watch is enabled with active write tracking. */
+    if (result == ASAGIRI_RESULT_OK) {
+        if (lazy_ww_ok) {
+            const size_t new_n = own_watch_publish(submit_wseen, &g_asagiri_new_spans, &g_asagiri_new_spans_cap);
+            if (new_n) {
+                /* Absorb pre-existing OS write-watch dirty bits on newly-published spans before syncpt_incr. */
+                vk_ww_new_epoch();
+                vk_lock();
+                for (size_t k = 0; k < new_n; k++) {
+                    const u8* host = gmem_host(g_asagiri_new_spans[k].gva, g_asagiri_new_spans[k].size);
+                    if (host) (void)vk_written_since(host, g_asagiri_new_spans[k].size, 0);
+                }
+                const u32 clean_wseen = vk_ww_now();
+                vk_unlock();
+                own_watch_refresh_wseen(g_asagiri_new_spans, new_n, submit_wseen, clean_wseen);
+            }
+        } else {
+            own_watch_flush_bulk(asagiri_land_all, instance);
+        }
+    } else {
         own_watch_cancel();
+    }
     pm_lock(&g_asagiri_in_flight_lock);
     /* Remove failures in this same critical section so a late callback cannot
        signal a syncpoint that now belongs to legacy replay. */
@@ -2282,6 +2441,7 @@ int nvn_asagiri_start(void) { return 1; }
 void nvn_asagiri_shutdown(void) {}
 void nvn_asagiri_drain_submitted(void) {}
 void nvn_asagiri_drain_queue(void) {}
+void nvn_asagiri_drain_async_present(void) {}
 int nvn_asagiri_active(void) { return 0; }
 int nvn_asagiri_submit_frame_ex(const NvnAsagiriSubmitReq* req) {
     if (req && req->presented) *req->presented = 0;
@@ -2328,6 +2488,8 @@ void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t 
     (void)generation;
 }
 #endif
+
+int g_nvn_asagiri_async_present, g_nvn_asagiri_lazy_watch;
 
 int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_frame_last) {
     const NvnAsagiriSubmitReq req = {.handles = handles, .count = count, .is_frame_last = is_frame_last};

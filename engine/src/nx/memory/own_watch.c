@@ -14,7 +14,8 @@ typedef struct Watch {
     u64 cpu, end, gva;
     OwnWatchLand land;
     void* ctx;
-    struct Watch* next;
+    u32 wseen;
+    struct Watch *prev, *next;
 } Watch;
 
 typedef struct {
@@ -28,6 +29,10 @@ enum {
     PENDING_INLINE_CAP = 64,
     PENDING_STASH_MAX = 65536,
     BULK_STACK_CAP = 64,
+    LIVE_REGION_SHIFT = 22,
+    LIVE_REGION_SLOTS = 65536,
+    LIVE_REGION_MASK = LIVE_REGION_SLOTS - 1,
+    LIVE_EXACT_MIN_CAP = 256,
 };
 
 typedef struct {
@@ -36,11 +41,21 @@ typedef struct {
     WatchSpan inline_items[PENDING_INLINE_CAP];
 } PendingBuf;
 
+typedef struct {
+    Watch** slots;
+    size_t cap, count;
+} LiveExactTab;
+
 int g_own_watch_any;
+static int g_own_watch_landing;
+static u32 live_region[LIVE_REGION_SLOTS];
 typedef struct {
     Watch *head, *tail;
+    size_t count;
 } WatchQueue;
 static WatchQueue live;
+static LiveExactTab live_exact;
+static int live_has_alias;
 static u64 landing_lo, landing_hi;
 static WatchSpan* pending_stash;
 static size_t pending_stash_cap;
@@ -59,6 +74,135 @@ static Watch* watch_new(void) {
     Watch* w = malloc(sizeof *w);
     if (!w) fatal("Out of memory tracking an Asagiri GPU write");
     return w;
+}
+
+static size_t live_exact_home(u64 cpu, u64 end, u64 gva, size_t cap) {
+    u64 h = cpu * UINT64_C(0x9e3779b97f4a7c15);
+    h ^= (end * UINT64_C(0xbf58476d1ce4e5b9)) >> 17;
+    h ^= gva * UINT64_C(0x94d049bb133111eb);
+    h ^= h >> 31;
+    return (size_t)(h & (u64)(cap - 1));
+}
+
+static void live_exact_grow(void) {
+    const size_t new_cap = live_exact.cap ? live_exact.cap * 2u : LIVE_EXACT_MIN_CAP;
+    if (new_cap > SIZE_MAX / sizeof *live_exact.slots) fatal("Out of memory tracking an Asagiri GPU write");
+    Watch** slots = calloc(new_cap, sizeof *slots);
+    if (!slots) fatal("Out of memory tracking an Asagiri GPU write");
+    const size_t mask = new_cap - 1;
+    for (size_t i = 0; i < live_exact.cap; i++) {
+        Watch* w = live_exact.slots[i];
+        if (!w) continue;
+        size_t pos = live_exact_home(w->cpu, w->end, w->gva, new_cap);
+        while (slots[pos]) pos = (pos + 1) & mask;
+        slots[pos] = w;
+    }
+    free(live_exact.slots);
+    live_exact.slots = slots;
+    live_exact.cap = new_cap;
+}
+
+static void live_exact_insert(Watch* w) {
+    if ((live_exact.count + 1) * 2u > live_exact.cap) live_exact_grow();
+    const size_t mask = live_exact.cap - 1;
+    size_t pos = live_exact_home(w->cpu, w->end, w->gva, live_exact.cap);
+    while (live_exact.slots[pos]) pos = (pos + 1) & mask;
+    live_exact.slots[pos] = w;
+    live_exact.count++;
+}
+
+static Watch* live_exact_find(u64 cpu, u64 end, u64 gva, OwnWatchLand land, void* ctx) {
+    if (!live_exact.count) return NULL;
+    const size_t mask = live_exact.cap - 1;
+    size_t pos = live_exact_home(cpu, end, gva, live_exact.cap);
+    while (live_exact.slots[pos]) {
+        Watch* w = live_exact.slots[pos];
+        if (w->cpu == cpu && w->end == end && w->gva == gva && w->land == land && w->ctx == ctx) return w;
+        pos = (pos + 1) & mask;
+    }
+    return NULL;
+}
+
+static Watch* live_exact_find_wseen(u64 cpu, u64 end, u64 gva, u32 wseen) {
+    if (!live_exact.count) return NULL;
+    const size_t mask = live_exact.cap - 1;
+    size_t pos = live_exact_home(cpu, end, gva, live_exact.cap);
+    while (live_exact.slots[pos]) {
+        Watch* w = live_exact.slots[pos];
+        if (w->cpu == cpu && w->end == end && w->gva == gva && w->wseen == wseen) return w;
+        pos = (pos + 1) & mask;
+    }
+    return NULL;
+}
+
+static void live_exact_remove(Watch* target) {
+    if (!live_exact.count) return;
+    const size_t mask = live_exact.cap - 1;
+    size_t hole = live_exact_home(target->cpu, target->end, target->gva, live_exact.cap);
+    while (live_exact.slots[hole] && live_exact.slots[hole] != target) hole = (hole + 1) & mask;
+    if (!live_exact.slots[hole]) return;
+    live_exact.count--;
+    for (size_t i = (hole + 1) & mask; live_exact.slots[i]; i = (i + 1) & mask) {
+        Watch* w = live_exact.slots[i];
+        const size_t start = live_exact_home(w->cpu, w->end, w->gva, live_exact.cap);
+        if (((hole - start) & mask) < ((i - start) & mask)) {
+            live_exact.slots[hole] = w;
+            hole = i;
+        }
+    }
+    live_exact.slots[hole] = NULL;
+}
+
+static void live_region_add(u64 lo, u64 hi, u32 delta) {
+    if (lo >= hi) return;
+    const u64 r0 = lo >> LIVE_REGION_SHIFT;
+    const u64 r1 = (hi - 1) >> LIVE_REGION_SHIFT;
+    if (r1 - r0 >= LIVE_REGION_SLOTS) {
+        for (size_t r = 0; r < LIVE_REGION_SLOTS; r++) __atomic_fetch_add(&live_region[r], delta, __ATOMIC_RELEASE);
+        return;
+    }
+    for (u64 r = r0; r <= r1; r++) __atomic_fetch_add(&live_region[r & LIVE_REGION_MASK], delta, __ATOMIC_RELEASE);
+}
+
+static int live_region_any(u64 lo, u64 hi) {
+    if (lo >= hi) return 0;
+    const u64 r0 = lo >> LIVE_REGION_SHIFT;
+    const u64 r1 = (hi - 1) >> LIVE_REGION_SHIFT;
+    if (r1 - r0 >= LIVE_REGION_SLOTS) return 1;
+    for (u64 r = r0; r <= r1; r++)
+        if (__atomic_load_n(&live_region[r & LIVE_REGION_MASK], __ATOMIC_ACQUIRE)) return 1;
+    return 0;
+}
+
+static void live_link_node(Watch* w) {
+    w->prev = live.tail;
+    w->next = NULL;
+    if (live.tail) live.tail->next = w;
+    else live.head = w;
+    live.tail = w;
+    live.count++;
+    live_exact_insert(w);
+    live_region_add(w->cpu, w->end, 1u);
+}
+
+static void live_unlink_node(Watch* w) {
+    live_exact_remove(w);
+    live_region_add(w->cpu, w->end, (u32)-1);
+    if (w->prev) w->prev->next = w->next;
+    else live.head = w->next;
+    if (w->next) w->next->prev = w->prev;
+    else live.tail = w->prev;
+    w->prev = w->next = NULL;
+    live.count--;
+}
+
+static int live_overlaps_diff_gva(u64 cpu, u64 end, u64 delta) {
+    if (!live_region_any(cpu, end)) return 0;
+    for (Watch* w = live.head; w; w = w->next) {
+        if (w->end <= cpu || w->cpu >= end) continue;
+        if (w->gva - w->cpu != delta) return 1;
+    }
+    return 0;
 }
 
 static void pending_ensure_buf(void) {
@@ -142,30 +286,50 @@ static void pending_release(void) {
 /* Remove exactly the intersection. A CPU access takes the oldest matching
    slice. A newer write replaces only slices through the same GPU alias. */
 static int watch_take(WatchQueue* queue, u64 lo, u64 hi, const Watch* replacement, Watch* out) {
-    Watch* prev = NULL;
-    for (Watch* w = queue->head; w; prev = w, w = w->next) {
+    const int is_live = queue == &live;
+    for (Watch* w = queue->head; w; w = w->next) {
         if (w->end <= lo || w->cpu >= hi) continue;
         const u64 a = lo > w->cpu ? lo : w->cpu;
         const u64 b = hi < w->end ? hi : w->end;
         const u64 gva = w->gva + (a - w->cpu);
         if (replacement && (replacement->gva + (a - lo) != gva || replacement->ctx != w->ctx ||
                             replacement->land != w->land)) continue;
-        if (out) *out = (Watch){a, b, gva, w->land, w->ctx, NULL};
+        if (out) *out = (Watch){a, b, gva, w->land, w->ctx, w->wseen, NULL, NULL};
+        if (is_live) {
+            live_exact_remove(w);
+            live_region_add(w->cpu, w->end, (u32)-1);
+        }
         if (a > w->cpu) {
             if (b < w->end) {
                 Watch* right = watch_new();
-                *right = (Watch){b, w->end, w->gva + (b - w->cpu), w->land, w->ctx, w->next};
+                *right = (Watch){b, w->end, w->gva + (b - w->cpu), w->land, w->ctx, w->wseen, w, w->next};
+                if (w->next) w->next->prev = right;
                 w->next = right;
                 if (queue->tail == w) queue->tail = right;
+                queue->count++;
+                if (is_live) {
+                    live_exact_insert(right);
+                    live_region_add(right->cpu, right->end, 1u);
+                }
             }
             w->end = a;
+            if (is_live) {
+                live_exact_insert(w);
+                live_region_add(w->cpu, w->end, 1u);
+            }
         } else if (b < w->end) {
             w->gva += b - w->cpu;
             w->cpu = b;
+            if (is_live) {
+                live_exact_insert(w);
+                live_region_add(w->cpu, w->end, 1u);
+            }
         } else {
-            if (prev) prev->next = w->next;
+            if (w->prev) w->prev->next = w->next;
             else queue->head = w->next;
-            if (queue->tail == w) queue->tail = prev;
+            if (w->next) w->next->prev = w->prev;
+            else queue->tail = w->prev;
+            queue->count--;
             free(w);
         }
         return 1;
@@ -173,20 +337,36 @@ static int watch_take(WatchQueue* queue, u64 lo, u64 hi, const Watch* replacemen
     return 0;
 }
 
-static void watch_append_dedup(WatchQueue* queue, u64 cpu, u64 end, u64 gva, OwnWatchLand land, void* ctx) {
-    const Watch added = {cpu, end, gva, land, ctx, NULL};
+static void watch_append_dedup(WatchQueue* queue, u64 cpu, u64 end, u64 gva, OwnWatchLand land, void* ctx, u32 wseen) {
+    const int is_live = queue == &live;
+    const Watch added = {cpu, end, gva, land, ctx, wseen, NULL, NULL};
     /* Reading a GVA consumes its latest result. For alias writes A, B, A,
        reading A early would leave the final A clean and B in guest RAM. */
     while (watch_take(queue, cpu, end, &added, NULL)) {}
     Watch* tail = queue->tail;
-    if (tail && tail->end == cpu && tail->gva + (cpu - tail->cpu) == gva && tail->land == land && tail->ctx == ctx) {
+    if (tail && tail->end == cpu && tail->gva + (cpu - tail->cpu) == gva && tail->land == land && tail->ctx == ctx &&
+        tail->wseen == wseen) {
+        if (is_live) {
+            live_exact_remove(tail);
+            live_region_add(tail->cpu, tail->end, (u32)-1);
+        }
         tail->end = end;
+        if (is_live) {
+            live_exact_insert(tail);
+            live_region_add(tail->cpu, tail->end, 1u);
+        }
     } else {
         Watch* w = watch_new();
         *w = added;
-        if (tail) tail->next = w;
-        else queue->head = w;
-        queue->tail = w;
+        if (is_live) {
+            live_link_node(w);
+        } else {
+            w->prev = tail;
+            if (tail) tail->next = w;
+            else queue->head = w;
+            queue->tail = w;
+            queue->count++;
+        }
     }
 }
 
@@ -206,7 +386,8 @@ void own_watch_write(u64 cpu, u64 size, u64 gva, OwnWatchLand land, void* ctx) {
         return;
     }
     pm_lock(&ranges);
-    watch_append_dedup(&live, cpu, cpu + size, gva, land, ctx);
+    if (!live_has_alias && live_overlaps_diff_gva(cpu, cpu + size, gva - cpu)) live_has_alias = 1;
+    watch_append_dedup(&live, cpu, cpu + size, gva, land, ctx, 0);
     __atomic_store_n(&g_own_watch_any, 1, __ATOMIC_RELEASE);
     pm_unlock(&ranges);
 }
@@ -215,11 +396,11 @@ static void watch_finish(u64 lo, u64 hi) {
     if (reading || !__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return;
     /* Only readers serialize. Keep the fast-path flag set until the last
        callback has returned so two readers of a span both see its result.
-       No range, ownership, alias or readwatch lock is held by this layer
-       across a readback. Process overlapping aliases in publication order. */
+       Publish g_own_watch_landing before decrementing live_region counters. */
     pm_lock(&readers);
     reading = 1;
     pm_lock(&ranges);
+    __atomic_store_n(&g_own_watch_landing, 1, __ATOMIC_RELEASE);
     Watch w;
     while (watch_take(&live, lo, hi, NULL, &w)) {
         landing_lo = w.cpu;
@@ -230,7 +411,11 @@ static void watch_finish(u64 lo, u64 hi) {
         pm_lock(&ranges);
         landing_lo = landing_hi = 0;
     }
-    if (!live.head) __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_own_watch_landing, 0, __ATOMIC_RELEASE);
+    if (!live.head) {
+        live_has_alias = 0;
+        __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
+    }
     pm_unlock(&ranges);
     reading = 0;
     pm_unlock(&readers);
@@ -238,9 +423,12 @@ static void watch_finish(u64 lo, u64 hi) {
 
 void own_watch_acquire(u64 cpu, u64 size) {
     if (reading || !size || size > UINT64_MAX - cpu || !__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return;
-    /* An unrelated CPU access need never wait on a GPU fence. Include the
-       bytes already taken by a reader until its callback has completed. */
+    /* An unrelated CPU access need never wait on a GPU fence. Check live_region
+       before g_own_watch_landing to pair with watch_finish's release ordering. */
     const u64 end = cpu + size;
+    if (size < (UINT64_C(1) << 30) && !live_region_any(cpu, end) &&
+        !__atomic_load_n(&g_own_watch_landing, __ATOMIC_ACQUIRE))
+        return;
     pm_lock(&ranges);
     int hit = cpu < landing_hi && end > landing_lo;
     for (Watch* w = live.head; !hit && w; w = w->next) hit = cpu < w->end && end > w->cpu;
@@ -258,13 +446,17 @@ static void pending_publish_to_live(void) {
     WatchQueue q = {0};
     for (size_t i = 0; i < pending.count; i++) {
         const WatchSpan* s = &pending.items[i];
-        watch_append_dedup(&q, s->cpu, s->end, s->gva, s->land, s->ctx);
+        watch_append_dedup(&q, s->cpu, s->end, s->gva, s->land, s->ctx, 0);
     }
     pm_lock(&ranges);
-    if (q.head) {
-        if (live.tail) live.tail->next = q.head;
-        else live.head = q.head;
-        live.tail = q.tail;
+    Watch* w = q.head;
+    if (w) {
+        live_has_alias = 1;
+        while (w) {
+            Watch* next = w->next;
+            live_link_node(w);
+            w = next;
+        }
         __atomic_store_n(&g_own_watch_any, 1, __ATOMIC_RELEASE);
     }
     pending_release_locked();
@@ -363,6 +555,19 @@ static OwnWatchSpan* bulk_spans_get(size_t need, OwnWatchSpan* stack_buf) {
     return bulk_spans;
 }
 
+static void span_list_push(OwnWatchSpan** buf, size_t* cap, size_t* count, u64 cpu, u64 size, u64 gva) {
+    if (!buf || !cap) return;
+    if (*count == *cap) {
+        size_t next_cap = *cap ? *cap * 2u : 64u;
+        if (next_cap > SIZE_MAX / sizeof **buf) fatal("Out of memory tracking an Asagiri GPU write");
+        OwnWatchSpan* next = realloc(*buf, next_cap * sizeof *next);
+        if (!next) fatal("Out of memory tracking an Asagiri GPU write");
+        *buf = next;
+        *cap = next_cap;
+    }
+    (*buf)[(*count)++] = (OwnWatchSpan){cpu, size, gva};
+}
+
 void own_watch_flush_bulk(OwnWatchBulkFn bulk_land, void* ctx) {
     submitting = 0;
     if (!pending.count) {
@@ -407,6 +612,7 @@ void own_watch_flush_bulk(OwnWatchBulkFn bulk_land, void* ctx) {
     }
     landing_lo = min_cpu;
     landing_hi = max_end;
+    __atomic_store_n(&g_own_watch_landing, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g_own_watch_any, 1, __ATOMIC_RELEASE);
     pm_unlock(&ranges);
 
@@ -417,11 +623,142 @@ void own_watch_flush_bulk(OwnWatchBulkFn bulk_land, void* ctx) {
     if (!bulk_land(ctx, out, n)) fatal("Could not read back Asagiri GPU bytes");
     pm_lock(&ranges);
     landing_lo = landing_hi = 0;
-    if (!live.head) __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_own_watch_landing, 0, __ATOMIC_RELEASE);
+    if (!live.head) {
+        live_has_alias = 0;
+        __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
+    }
     pending_release_locked();
     pm_unlock(&ranges);
     reading = 0;
     pm_unlock(&readers);
+}
+
+/* Publish pending spans into live lazily without landing them. Returns the
+   newly-inserted spans so callers can absorb pre-existing write-watch bits. */
+size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap) {
+    submitting = 0;
+    if (!pending.count) {
+        pending_release();
+        return 0;
+    }
+    const OwnWatchLand first_land = pending.items[0].land;
+    void* first_ctx = pending.items[0].ctx;
+    int uniform = 1, sorted = 1;
+    for (size_t i = 0; i < pending.count; i++) {
+        if (pending.items[i].land != first_land || pending.items[i].ctx != first_ctx) uniform = 0;
+        if (i && pending.items[i].cpu < pending.items[i - 1].cpu) sorted = 0;
+    }
+    int pend_alias = !uniform;
+    size_t merged = 0;
+    u64 min_cpu = 0, max_end = 0;
+    if (!pend_alias) {
+        if (!sorted) qsort(pending.items, pending.count, sizeof *pending.items, watch_span_cmp_cpu);
+        pend_alias = pending_check_alias_and_bounds(pending.items, pending.count, &merged, &min_cpu, &max_end);
+        if (pend_alias && !sorted) qsort(pending.items, pending.count, sizeof *pending.items, watch_span_cmp_seq);
+    }
+    size_t new_count = 0;
+    pm_lock(&ranges);
+    if (!live_has_alias && !pend_alias) {
+        u64 run_cpu = pending.items[0].cpu;
+        u64 run_end = pending.items[0].end;
+        u64 run_gva = pending.items[0].gva;
+        u64 run_delta = run_gva - run_cpu;
+        for (size_t i = 1; i <= pending.count; i++) {
+            int emit = i == pending.count;
+            if (!emit) {
+                const WatchSpan* s = &pending.items[i];
+                const u64 s_delta = s->gva - s->cpu;
+                if (s->cpu < run_end || (s->cpu == run_end && s_delta == run_delta)) {
+                    if (s->end > run_end) run_end = s->end;
+                } else {
+                    emit = 1;
+                }
+            }
+            if (emit) {
+                Watch* existing = !live_has_alias ? live_exact_find(run_cpu, run_end, run_gva, first_land, first_ctx) : NULL;
+                if (existing) {
+                    existing->wseen = wseen;
+                } else {
+                    if (!live_has_alias && live_overlaps_diff_gva(run_cpu, run_end, run_delta)) live_has_alias = 1;
+                    watch_append_dedup(&live, run_cpu, run_end, run_gva, first_land, first_ctx, wseen);
+                    span_list_push(out_new, out_new_cap, &new_count, run_cpu, run_end - run_cpu, run_gva);
+                }
+                if (i < pending.count) {
+                    run_cpu = pending.items[i].cpu;
+                    run_end = pending.items[i].end;
+                    run_gva = pending.items[i].gva;
+                    run_delta = run_gva - run_cpu;
+                }
+            }
+        }
+    } else {
+        if (!pend_alias && !sorted) qsort(pending.items, pending.count, sizeof *pending.items, watch_span_cmp_seq);
+        if (pend_alias) live_has_alias = 1;
+        for (size_t i = 0; i < pending.count; i++) {
+            const WatchSpan* s = &pending.items[i];
+            if (!live_has_alias && live_overlaps_diff_gva(s->cpu, s->end, s->gva - s->cpu)) live_has_alias = 1;
+            watch_append_dedup(&live, s->cpu, s->end, s->gva, s->land, s->ctx, wseen);
+            span_list_push(out_new, out_new_cap, &new_count, s->cpu, s->end - s->cpu, s->gva);
+        }
+    }
+    if (live.head) __atomic_store_n(&g_own_watch_any, 1, __ATOMIC_RELEASE);
+    pending_release_locked();
+    pm_unlock(&ranges);
+    return new_count;
+}
+
+size_t own_watch_snapshot_live(OwnWatchLiveSpan** out_buf, size_t* out_cap) {
+    if (!out_buf || !out_cap) return 0;
+    pm_lock(&ranges);
+    const size_t n = live.count;
+    if (n > *out_cap) {
+        size_t next_cap = *out_cap ? *out_cap : 64u;
+        while (next_cap < n) {
+            if (next_cap > SIZE_MAX / 2u / sizeof **out_buf) {
+                next_cap = n;
+                break;
+            }
+            next_cap *= 2u;
+        }
+        if (next_cap > SIZE_MAX / sizeof **out_buf) fatal("Out of memory tracking an Asagiri GPU write");
+        OwnWatchLiveSpan* next = realloc(*out_buf, next_cap * sizeof *next);
+        if (!next) fatal("Out of memory tracking an Asagiri GPU write");
+        *out_buf = next;
+        *out_cap = next_cap;
+    }
+    size_t i = 0;
+    for (Watch* w = live.head; w; w = w->next) (*out_buf)[i++] = (OwnWatchLiveSpan){w->cpu, w->end - w->cpu, w->gva, w->wseen};
+    pm_unlock(&ranges);
+    return i;
+}
+
+void own_watch_refresh_wseen(const OwnWatchSpan* spans, size_t count, u32 expected_wseen, u32 new_wseen) {
+    if (!spans || !count) return;
+    pm_lock(&ranges);
+    for (size_t i = 0; i < count; i++) {
+        Watch* w = live_exact_find_wseen(spans[i].cpu, spans[i].cpu + spans[i].size, spans[i].gva, expected_wseen);
+        if (w) w->wseen = new_wseen;
+    }
+    pm_unlock(&ranges);
+}
+
+int own_watch_drop_exact(u64 cpu, u64 size, u64 gva, u32 wseen) {
+    if (!size || size > UINT64_MAX - cpu) return 0;
+    int dropped = 0;
+    pm_lock(&ranges);
+    Watch* w = live_exact_find_wseen(cpu, cpu + size, gva, wseen);
+    if (w) {
+        live_unlink_node(w);
+        free(w);
+        if (!live.head) {
+            live_has_alias = 0;
+            if (!landing_hi) __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
+        }
+        dropped = 1;
+    }
+    pm_unlock(&ranges);
+    return dropped;
 }
 
 void own_watch_cancel(void) {
