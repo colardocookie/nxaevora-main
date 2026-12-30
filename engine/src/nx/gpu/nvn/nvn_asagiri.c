@@ -1467,6 +1467,11 @@ static uint64_t g_asagiri_rb_lazy_dirty_n;
 static uint64_t g_asagiri_rb_lazy_inv_calls;
 static uint64_t g_asagiri_rb_lazy_submits;
 static uint64_t g_asagiri_rb_land_gmem_ns;
+static uint64_t g_asagiri_rb_ser_ns;
+static uint64_t g_asagiri_rb_sub_ns;
+static uint64_t g_asagiri_rb_pw_ns;
+static uint64_t g_asagiri_rb_pr_ns;
+static uint64_t g_asagiri_rb_pc_ns;
 
 static uint64_t asagiri_mono_ns(void) {
 #if defined(_WIN32)
@@ -1539,13 +1544,19 @@ static void asagiri_rb_profile_frame_tick(void) {
     const uint64_t lazy_inv_calls = __atomic_exchange_n(&g_asagiri_rb_lazy_inv_calls, 0, __ATOMIC_RELAXED);
     const uint64_t lazy_submits = __atomic_exchange_n(&g_asagiri_rb_lazy_submits, 0, __ATOMIC_RELAXED);
     const uint64_t land_gmem_ns = __atomic_exchange_n(&g_asagiri_rb_land_gmem_ns, 0, __ATOMIC_RELAXED);
+    const uint64_t ser_ns = __atomic_exchange_n(&g_asagiri_rb_ser_ns, 0, __ATOMIC_RELAXED);
+    const uint64_t sub_ns = __atomic_exchange_n(&g_asagiri_rb_sub_ns, 0, __ATOMIC_RELAXED);
+    const uint64_t pw_ns = __atomic_exchange_n(&g_asagiri_rb_pw_ns, 0, __ATOMIC_RELAXED);
+    const uint64_t pr_ns = __atomic_exchange_n(&g_asagiri_rb_pr_ns, 0, __ATOMIC_RELAXED);
+    const uint64_t pc_ns = __atomic_exchange_n(&g_asagiri_rb_pc_ns, 0, __ATOMIC_RELAXED);
     OwnWatchProfile wp = {0};
     own_watch_profile_take(&wp);
     const double inv_f = frames ? 1.0 / (double)frames : 1.0;
     LOG("asagiri-rb-profile: frames=%llu rb_calls=%llu all=%llu flush_bulk=%llu mempool_inv=%llu "
         "buf_inv=%llu own_watch_acq=%llu gmem_read=%llu other=%llu total_entries=%llu inv_skip=%llu/%llu "
         "lazy_sync_us=%.1f(ww=%.1f inv=%.1f sub=%.1f dirty=%.1f inv_c=%.1f) lazy_pub_us=%.1f lazy_new_n=%.1f "
-        "lazy_live_n=%llu acq_us=%.1f(lock=%.1f wait=%.1f land=%.1f gmem=%.1f hits=%.1f) acq_calls=%.1f acq_fp=%.1f\n",
+        "lazy_live_n=%llu acq_us=%.1f(lock=%.1f wait=%.1f land=%.1f gmem=%.1f hits=%.1f) acq_calls=%.1f acq_fp=%.1f "
+        "frame_us(ser=%.1f sub=%.1f pw=%.1f pr=%.1f pc=%.1f)\n",
         (unsigned long long)frames, (unsigned long long)total, (unsigned long long)all, (unsigned long long)c_flush,
         (unsigned long long)c_mp, (unsigned long long)c_buf, (unsigned long long)c_acq, (unsigned long long)c_gmem,
         (unsigned long long)c_other, (unsigned long long)entries, (unsigned long long)skip_mp,
@@ -1555,7 +1566,8 @@ static void asagiri_rb_profile_frame_tick(void) {
         (unsigned long long)lazy_live_n, (double)wp.acq_ns * inv_f / 1000.0, (double)wp.acq_lock_ns * inv_f / 1000.0,
         (double)wp.acq_wait_ns * inv_f / 1000.0, (double)wp.acq_land_ns * inv_f / 1000.0,
         (double)land_gmem_ns * inv_f / 1000.0, (double)wp.acq_hits * inv_f, (double)wp.acq_calls * inv_f,
-        (double)wp.acq_fp * inv_f);
+        (double)wp.acq_fp * inv_f, (double)ser_ns * inv_f / 1000.0, (double)sub_ns * inv_f / 1000.0,
+        (double)pw_ns * inv_f / 1000.0, (double)pr_ns * inv_f / 1000.0, (double)pc_ns * inv_f / 1000.0);
 }
 
 /* The submitter retains the instance until every watch has landed. Direct host memory access here must
@@ -2007,10 +2019,12 @@ static void asagiri_unpin_lists(NvnListStore* store, PMutex* lock, const uint64_
 /* The GPU thread owns the semaphore and the window. frame_done or command_buffers_ready publishes the
    display target. Never present from a renderer callback or keep a borrowed image for screenshots. */
 static int asagiri_present(asagiri* instance, const char* name, VkSemaphore ready, const i32 crop[4]) {
+    const uint64_t pw_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     pm_lock(&g_asagiri_in_flight_lock);
     while (g_asagiri_present_pending)
         pc_wait(&g_asagiri_present_done, &g_asagiri_in_flight_lock, -1);
     pm_unlock(&g_asagiri_in_flight_lock);
+    if (pw_t0) __atomic_fetch_add(&g_asagiri_rb_pw_ns, asagiri_mono_ns() - pw_t0, __ATOMIC_RELAXED);
 
     asagiri_target target = {.size = sizeof target, .version = ASAGIRI_INTERFACE_VERSION, .name = name};
     const asagiri_result result = asagiri_target_acquire(instance, &target);
@@ -2021,9 +2035,13 @@ static int asagiri_present(asagiri* instance, const char* name, VkSemaphore read
         VkImageLayout layout = (VkImageLayout)target.layout;
         if (g_nvn_asagiri_async_present) {
             const uint32_t slot_idx = g_asagiri_async_next & (ASAGIRI_ASYNC_PRESENT_SLOTS - 1u);
+            const uint64_t pr_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
             asagiri_async_slot_retire(instance, slot_idx);
+            const uint64_t pc_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
+            if (pr_t0) __atomic_fetch_add(&g_asagiri_rb_pr_ns, pc_t0 - pr_t0, __ATOMIC_RELAXED);
             shown = vk_present_asagiri_async(slot_idx, (VkImage)(uintptr_t)target.image, ready, target.width,
                                              target.height, &layout, crop);
+            if (pc_t0) __atomic_fetch_add(&g_asagiri_rb_pc_ns, asagiri_mono_ns() - pc_t0, __ATOMIC_RELAXED);
             target.layout = (uint32_t)layout;
             if (shown) {
                 AsagiriAsyncSlot* slot = &g_asagiri_async_slots[slot_idx];
@@ -2036,8 +2054,10 @@ static int asagiri_present(asagiri* instance, const char* name, VkSemaphore read
                 return 1;
             }
         } else {
+            const uint64_t pc_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
             shown =
                 vk_present_asagiri((VkImage)(uintptr_t)target.image, ready, target.width, target.height, &layout, crop);
+            if (pc_t0) __atomic_fetch_add(&g_asagiri_rb_pc_ns, asagiri_mono_ns() - pc_t0, __ATOMIC_RELAXED);
             target.layout = (uint32_t)layout;
         }
     }
@@ -2277,6 +2297,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     uint64_t stack_pinned[ASAGIRI_PIN_STACK_MAX];
     uint64_t* pinned = count <= ASAGIRI_PIN_STACK_MAX ? stack_pinned : calloc(count, sizeof *pinned);
     uint32_t pin_count = 0, i = 0;
+    const uint64_t ser_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     if (count && pinned) {
         pm_lock(lists_lock);
         for (; i < count; i++) {
@@ -2305,6 +2326,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         for (i = 0; i < count; i++)
             if (!asagiri_texture_generations(&buffers[i], &cmd_lists[i])) break;
     }
+    if (ser_t0) __atomic_fetch_add(&g_asagiri_rb_ser_ns, asagiri_mono_ns() - ser_t0, __ATOMIC_RELAXED);
     if (i != count) {
         WARN("asagiri: serialize failed for frame handle %llx%s\n", (unsigned long long)handles[i],
              stats.budget_exhausted ? ": op budget exhausted" : "");
@@ -2376,7 +2398,9 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     int prepare_ran_epoch = 0;
     const int lazy_ww_ok = asagiri_lazy_watch_prepare(instance, &submit_wseen, &prepare_ran_epoch);
     own_watch_begin();
+    const uint64_t sub_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     const asagiri_result result = asagiri_submission_submit(instance, &submission, &reason);
+    if (sub_t0) __atomic_fetch_add(&g_asagiri_rb_sub_ns, asagiri_mono_ns() - sub_t0, __ATOMIC_RELAXED);
     /* A raw guest load can bypass the CPU hooks. Land remaining writes before the completion callback
        can increment the guest syncpoint, unless lazy-watch is enabled with active write tracking. */
     if (result == ASAGIRI_RESULT_OK) {
@@ -2428,14 +2452,14 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (pinned != stack_pinned) free(pinned);
     asagiri_scratch_put(&scratch);
     if (result == ASAGIRI_RESULT_OK) {
-        if (req->is_frame_last) {
-            g_asagiri_frame_number++;
-            asagiri_rb_profile_frame_tick();
-        }
         if (sync_done_seen && req->has_syncpoint) syncpt_incr(req->syncpoint_id);
         if (present) {
             const int shown = asagiri_present(instance, name, ready_sem, req->present_crop);
             if (req->presented) *req->presented = shown;
+        }
+        if (req->is_frame_last) {
+            g_asagiri_frame_number++;
+            asagiri_rb_profile_frame_tick();
         }
         return 1;
     }
