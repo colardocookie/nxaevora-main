@@ -378,6 +378,7 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 | `SNX_ARCEUS_PERF_QUERY` | 1 | A samples-passed report leaves the pass open and its counts are copied at the submission's end. The only level is 1. |
 | `SNX_ARCEUS_PERF_SAMPLE` | 1 | With write tracking, a buffer's full check takes no sampled hash. The only level is 1. |
 | `SNX_ARCEUS_PERF_COMPARE` | 2 | A landing's masked pass finds its changed runs, and the pending results are kept by mapped page. The only level is 2. |
+| `SNX_ARCEUS_PERF_DYNAMIC_VI` | 0 | Set 1 to record vertex input changes with VK_EXT_vertex_input_dynamic_state. Dynamic pipelines use a separate cache key. Unsupported devices keep static layouts. |
 | `SNX_ARCEUS_PERF_SCAN` | 1 | A command list keeps the offsets of its fence, wait and call ops, and the submit reads them there. The only level is 1. |
 | `SNX_ARCEUS_PERF_STORAGE` | 1 | The release queue walks translate the range they look for once. The only level is 1. |
 | `SNX_ARCEUS_PERF_INPLACE` | 4 | Reads bind pending results in place (1), a vertex stream is looked up at its exact length (2), a read skips the reuse barrier (3), and a writable composition skips `gfx_overlay` (4). Each level adds to those below, and the levels are 1 to 4. |

@@ -643,6 +643,38 @@ static void scenario_barrier(void) {
     CHECK(at == g_count && lock_is_free());
 }
 
+static const VkVertexInputBindingDescription2EXT bindings[] = {{0, 16, 0, 1}, {1, 32, 1, 2}};
+static const VkVertexInputAttributeDescription2EXT attributes[] = {{0, 0, 1, 0}, {1, 0, 2, 4}, {3, 1, 3, 8}};
+static int vi_empty;
+
+void vkCmdSetVertexInputEXT(VkCommandBuffer cb, u32 nb, const VkVertexInputBindingDescription2EXT* b, u32 na,
+                            const VkVertexInputAttributeDescription2EXT* a) {
+    if (vi_empty) CHECK(!nb && !na && !b && !a);
+    else {
+        CHECK(nb == 2 && na == 3);
+        CHECK(!memcmp(b, bindings, sizeof bindings) && !memcmp(a, attributes, sizeof attributes));
+        if (g_threaded) CHECK(b != bindings && a != attributes);
+    }
+    fake_command(cb, "vkCmdSetVertexInputEXT");
+}
+
+static void scenario_vi(void) {
+    struct VkCommandBuffer_T buffer;
+    size_t at = 0;
+    vk_lock();
+    begin(&buffer);
+    if (vi_empty) rec_CmdSetVertexInputEXT(&buffer, 0, NULL, 0, NULL);
+    else rec_CmdSetVertexInputEXT(&buffer, 2, bindings, 3, attributes);
+    submit(&buffer, 1);
+    vk_rec_sync();
+    vk_unlock();
+    expect(&at, BEGIN, NULL, queued_by(1));
+    expect(&at, COMMAND, "vkCmdSetVertexInputEXT", queued_by(1));
+    expect(&at, END, NULL, queued_by(1));
+    expect(&at, SUBMIT, NULL, queued_by(1));
+    CHECK(at == g_count);
+}
+
 static void scenario_xfb(void) {
     struct VkCommandBuffer_T buffer;
     VkCommandBuffer cb = &buffer;
@@ -700,11 +732,14 @@ int main(int argc, char** argv) {
                  {"no-buffer", scenario_no_buffer},
                  {"wrap", scenario_wrap},
                  {"barrier", scenario_barrier},
+                 {"set_vi_empty", scenario_vi},
+                 {"set_vi_nonempty", scenario_vi},
                  {"xfb", scenario_xfb}};
     if (argc != 3 || (strcmp(argv[1], "thread") && strcmp(argv[1], "once"))) {
         fprintf(stderr, "usage: fixture thread|once <scenario>\n");
         return 2;
     }
+    vi_empty = !strcmp(argv[2], "set_vi_empty");
     g_threaded = !strcmp(argv[1], "thread");
     g_settings.vulkan_recording_thread = g_threaded;
     t_who = 1;

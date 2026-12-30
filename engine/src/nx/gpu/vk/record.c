@@ -783,6 +783,36 @@ static void rec_array(RecFn fn, VkCommandBuffer cb, u32 first, u32 n, const void
     memcpy((u8*)x + REC_AL(sizeof *x), a, size);
     rec_commit();
 }
+typedef struct {
+    VkCommandBuffer cb;
+    u32 nb, na;
+} SetVertexInputArgs;
+
+static void set_vertex_input_run(const void* p) {
+    const SetVertexInputArgs* x = p;
+    const u8* base = (const u8*)p + REC_AL(sizeof *x);
+    const VkVertexInputBindingDescription2EXT* b = x->nb ? (const VkVertexInputBindingDescription2EXT*)base : NULL;
+    const VkVertexInputAttributeDescription2EXT* a =
+        x->na ? (const VkVertexInputAttributeDescription2EXT*)(base + REC_AL(x->nb * sizeof *b)) : NULL;
+    vkCmdSetVertexInputEXT(x->cb, x->nb, b, x->na, a);
+}
+
+void rec_CmdSetVertexInputEXT(VkCommandBuffer cb, u32 nb, const VkVertexInputBindingDescription2EXT* b, u32 na,
+                              const VkVertexInputAttributeDescription2EXT* a) {
+    if (!rec_on(cb)) {
+        vkCmdSetVertexInputEXT(cb, nb, b, na, a);
+        return;
+    }
+    const u64 bbytes = (u64)nb * sizeof *b;
+    const u64 abytes = (u64)na * sizeof *a;
+    SetVertexInputArgs* x = rec_push(set_vertex_input_run, REC_AL(sizeof *x) + REC_AL(bbytes) + abytes);
+    *x = (SetVertexInputArgs){cb, nb, na};
+    u8* base = (u8*)x + REC_AL(sizeof *x);
+    if (nb) memcpy(base, b, bbytes);
+    if (na) memcpy(base + REC_AL(bbytes), a, abytes);
+    rec_commit();
+}
+
 void rec_CmdSetViewportWithCount(VkCommandBuffer cb, u32 n, const VkViewport* v) {
     if (!rec_on(cb))
         vkCmdSetViewportWithCount(cb, n, v);

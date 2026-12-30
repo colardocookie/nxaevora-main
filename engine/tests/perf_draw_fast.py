@@ -109,16 +109,43 @@ static int vbs, pcs, ibs;
 #define rec_CmdBindIndexBuffer(...) (++ibs)
 static VkPipeline pipe;
 static VkPipeline bls_game_pipe, bls_second;
-static struct { int has_dynamic_stride; } g_vk;
-static struct Plan { VkDeviceSize stride[33]; } plan;
-static struct Key { u32 nbind; } key;
+static struct { int has_dynamic_stride, has_dynamic_vi; } g_vk;
+typedef struct Plan { VkDeviceSize stride[33]; } VertexPlan;
+typedef struct Key {
+    u32 nbind, nattr;
+    struct { u32 loc, binding, format, offset; } attr[32];
+    struct { u32 divisor, stride; } bind[33];
+} PipeKey;
+static VertexPlan plan;
+static PipeKey key;
+static const PipeKey* k = &key;
+static const VertexPlan* pl = &plan;
+typedef u32 VkFormat;
+enum { VK_VERTEX_INPUT_RATE_VERTEX, VK_VERTEX_INPUT_RATE_INSTANCE,
+       VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
+       VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT };
+typedef struct { u32 sType, binding, stride, inputRate, divisor; } VkVertexInputBindingDescription2EXT;
+typedef struct { u32 sType, location, binding, format, offset; } VkVertexInputAttributeDescription2EXT;
+static int layouts;
+static void rec_CmdSetVertexInputEXT(VkCommandBuffer cmd, u32 nb, const VkVertexInputBindingDescription2EXT* b,
+                                     u32 na, const VkVertexInputAttributeDescription2EXT* a) {
+    ++layouts;
+    assert(cmd == cb && nb == key.nbind && na == key.nattr && !!b == !!nb && !!a == !!na);
+    if (nb) {
+        assert(b->stride == plan.stride[0] && b->binding == 0);
+        assert(b->inputRate == !!key.bind[0].divisor);
+        assert(b->divisor == (key.bind[0].divisor ? key.bind[0].divisor : 1));
+    }
+    if (na) assert(a->offset == key.attr[0].offset && a->format == key.attr[0].format);
+}
+"""
+body += section("static VkVertexInputBindingDescription2EXT vertex_binding", "/* what a pipeline key takes")
+body += r"""
 static VkBuffer vbuf[33], ibuf;
 static VkDeviceSize voff[33], vsize[33], ioff;
 static VkIndexType itype;
 static float pc[12];
 static void record(int fresh) {
-    const struct Key* k = &key;
-    const struct Plan* pl = &plan;
     if (fresh) memset(&g_dyn, 0, sizeof g_dyn);
 """
 body += section("    if (fresh || g_dyn.pipe != pipe)", "    if (g_vk.has_feedback_dynamic)")
@@ -153,6 +180,29 @@ static void bls_diff_binds(void) {
     bls_bind(bls_game, &bls_game_pipe);
     bls_bind(bls_fallback, &pipe);
     bls_bind(bls_second_draw, &bls_second);
+    vbs = pcs = ibs = 0;
+}
+static void vertex_input(void) {
+    g_vk.has_dynamic_vi = 1;
+    key = (PipeKey){0};
+    layouts = 0;
+    record(1);
+    record(0);
+    assert(layouts == 1);
+    key.nbind = key.nattr = 1;
+    plan.stride[0] = 16;
+    record(0);
+    record(0);
+    assert(layouts == 2);
+    plan.stride[0] = 32;
+    record(0);
+    key.bind[0].divisor = 2;
+    record(0);
+    key.attr[0].offset = 4;
+    record(0);
+    record(1);
+    assert(layouts == 6);
+    g_vk.has_dynamic_vi = 0;
     vbs = pcs = ibs = 0;
 }
 static void commands(void) {
@@ -315,6 +365,7 @@ int main(int argc, char** argv) {
     }
     for (g_perf_draw_fast = 0; g_perf_draw_fast <= 7; ++g_perf_draw_fast) {
         commands();
+        vertex_input();
         targets();
         indices();
         bls_diff_binds();

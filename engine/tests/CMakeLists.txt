@@ -1189,6 +1189,11 @@ snx_test_target(snx-test-pipe-parts 11)
 target_link_libraries(snx-test-pipe-parts PRIVATE snx_nx_flags)
 add_test(NAME pipe_parts COMMAND snx-test-pipe-parts)
 
+add_executable(snx-test-victor-perf victor_perf.c)
+snx_test_target(snx-test-victor-perf 11)
+target_link_libraries(snx-test-victor-perf PRIVATE snx_nx_flags)
+add_test(NAME victor_perf COMMAND snx-test-victor-perf)
+
 # SNX_ARCEUS_XFB_ORDER's pure frame analysis (gpu/vk/xfb_order.c), with written event lists
 add_executable(snx-test-xfb-order xfb_order.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/xfb_order.c")
 snx_test_target(snx-test-xfb-order 11)

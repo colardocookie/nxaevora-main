@@ -9,6 +9,7 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| dynamic_vi | An opt-in Vulkan path shares pipelines across vertex layouts on devices with dynamic vertex input. |
 | win-302-uma | Enable ten [buffer, texture and NVN optimizations](../dev/engine/nvn-vulkan.md) across platforms. Only Apple platforms enable asynchronous blits by default. Each accepts an explicit 0 to disable it. DMA and blits respect earlier buffer writes and aliased render targets. NVN replay reevaluates conditional rendering and tracks shared image and texture slots. Write tracking falls back to content checks at generation exhaustion in every mode. The separate `SNX_ARCEUS_PERF_WW_FAST` defaults to 0. Set 1 to skip clean 64 KiB groups, 2 to advance write generations after clean contiguous buffer checks or 3 for both. |
 | capture-counts | SNX_ARCEUS_PERF_CAPTURE_COUNTS defaults to 0. Mode 1 skips a single-word capture count release when the stream already holds the count. Mode 2 also reuses up to 16 bytes within one capture while mappings and pending results are unchanged. |
 | ww-scan | SNX_ARCEUS_PERF_WW_FAST defaults to 0. Bit 2 (4) widens Windows write-watch scans and history to 64 leaves and epochs. Bit 3 (8) scans up to 16 more wanted leaves without waiting. Values 0 through 15 reserve bits 0 and 1 for sub-leaf checks and baseline advancement. |

@@ -34,6 +34,7 @@
 #include "common/cpu/aarch64/cpu.h"
 #include "common/utilities/endian.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
+#include "nx/gpu/vk/victor_perf.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/sample_peek.h"
 #include "nx/gpu/vk/dyn_ubo.h"
@@ -66,7 +67,7 @@ typedef struct {
        asks for it (experimental): FFmpeg's Vulkan decoder decodes on it (vk/nvdec.c), told of the device by the
        extensions and features enabled */
     u32 video_family;
-    const char* dev_ext[30]; /* 22 enabled names at most, and 8 from an upscaler adapter */
+    const char* dev_ext[32]; /* 23 enabled names at most, and 8 from an upscaler adapter */
     u32 dev_ext_n;
     VkPhysicalDeviceFeatures2 feat2; /* feat, with the 1.1 to 1.3 features enabled chained */
     VkPhysicalDeviceVulkan11Features feat11;
@@ -89,6 +90,7 @@ typedef struct {
     /* optional features that were enabled */
     VkPhysicalDeviceFeatures feat;
     int has_divisor;      /* VK_EXT_vertex_attribute_divisor: instance divisors above 1 */
+    int has_dynamic_vi;
     int has_dynamic_stride; /* a binding's stride is dynamic state, which MoltenVK refuses: a pipeline holds it then */
     int has_vertex_robustness2; /* exact zero/default components for out-of-range mesh fetches */
     int has_calibrated_host; /* VK_EXT_calibrated_timestamps with CLOCK_MONOTONIC_RAW: the GPU's clock goes next to
@@ -360,6 +362,8 @@ void rec_CmdSetPrimitiveRestartEnable(VkCommandBuffer cb, VkBool32 on);
 void rec_CmdSetRasterizerDiscardEnable(VkCommandBuffer cb, VkBool32 on);
 void rec_CmdSetLineWidth(VkCommandBuffer cb, float width);
 void rec_CmdSetDepthBiasEnable(VkCommandBuffer cb, VkBool32 on);
+void rec_CmdSetVertexInputEXT(VkCommandBuffer cb, u32 nb, const VkVertexInputBindingDescription2EXT* b, u32 na,
+                              const VkVertexInputAttributeDescription2EXT* a);
 void rec_CmdSetDepthClampEnableEXT(VkCommandBuffer cb, VkBool32 on);
 void rec_CmdSetDepthBias(VkCommandBuffer cb, float constant, float clamp, float slope);
 void rec_CmdSetDepthTestEnable(VkCommandBuffer cb, VkBool32 on);
@@ -1188,6 +1192,35 @@ typedef struct {
     u32 alpha_to_coverage; /* the 3D engine's ANTI_ALIAS_ALPHA_CONTROL bit 0: the fragment's alpha thins its coverage */
     u32 arrays;   /* the sets with texture arrays: its layout, vk_playout(arrays) */
 } PipeKey;
+
+/* The file keeps the full key. Dynamic vertex input skips exactly the layout
+   between these two offsets, both during prewarm and at draw time. */
+enum { PIPE_VI_BEGIN = offsetof(PipeKey, nattr), PIPE_VI_END = offsetof(PipeKey, ncolor) };
+_Static_assert(PIPE_VI_BEGIN < PIPE_VI_END &&
+              PIPE_VI_END - PIPE_VI_BEGIN == sizeof(((PipeKey*)0)->nattr) + sizeof(((PipeKey*)0)->nbind) +
+                                             sizeof(((PipeKey*)0)->attr) + sizeof(((PipeKey*)0)->bind),
+              "only vertex input fields may be omitted");
+
+static inline void vk_pipe_key_strip_vi(PipeKey* k) {
+    memset((u8*)k + PIPE_VI_BEGIN, 0, PIPE_VI_END - PIPE_VI_BEGIN);
+}
+
+static inline int vk_pipe_key_eq(const PipeKey* a, const PipeKey* b, int dynamic_vi) {
+    if (!dynamic_vi) return !memcmp(a, b, sizeof *a);
+    return !memcmp(a, b, PIPE_VI_BEGIN) &&
+           !memcmp((const u8*)a + PIPE_VI_END, (const u8*)b + PIPE_VI_END, sizeof *a - PIPE_VI_END);
+}
+
+static inline u64 vk_pipe_key_hash(const PipeKey* k, int dynamic_vi) {
+    if (!dynamic_vi) return vk_hash(k, sizeof *k);
+    const u64 prefix = vk_hash(k, PIPE_VI_BEGIN);
+    const u64 suffix = vk_hash((const u8*)k + PIPE_VI_END, sizeof *k - PIPE_VI_END);
+    return prefix ^ (suffix * 0x9e3779b97f4a7c15ull) ^ (suffix >> 32);
+}
+
+static inline int vk_pf_key_attrs_ok(int dynamic_vi, u32 attrs, u32 inputs) {
+    return dynamic_vi || attrs == inputs;
+}
 
 static inline int vk_src1_factor(u32 f) {
     return f == VK_BLEND_FACTOR_SRC1_COLOR || f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR ||

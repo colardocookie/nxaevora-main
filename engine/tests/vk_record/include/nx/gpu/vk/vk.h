@@ -15,6 +15,12 @@
 #define VK_NULL_HANDLE 0
 #define SNX_VKB_END 64
 typedef struct VkCommandBuffer_T* VkCommandBuffer;
+typedef struct { u32 binding, stride, rate, divisor; } VkVertexInputBindingDescription2EXT;
+typedef struct { u32 location, binding, format, offset; } VkVertexInputAttributeDescription2EXT;
+void vkCmdSetVertexInputEXT(VkCommandBuffer cb, u32 nb, const VkVertexInputBindingDescription2EXT* b, u32 na,
+                            const VkVertexInputAttributeDescription2EXT* a);
+void rec_CmdSetVertexInputEXT(VkCommandBuffer cb, u32 nb, const VkVertexInputBindingDescription2EXT* b, u32 na,
+                              const VkVertexInputAttributeDescription2EXT* a);
 typedef struct VkBuffer_T* VkBuffer;
 typedef struct VkBufferView_T* VkBufferView;
 typedef struct VkImage_T* VkImage;

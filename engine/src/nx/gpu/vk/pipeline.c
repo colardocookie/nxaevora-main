@@ -883,7 +883,7 @@ static VkPipeline pipe_create(Pipe* e) {
                                        .flags = feedback,
                                        .stageCount = nst,
                                        .pStages = st,
-                                       .pVertexInputState = &parts.vi.vi,
+                                       .pVertexInputState = g_vk.has_dynamic_vi ? NULL : &parts.vi.vi,
                                        .pInputAssemblyState = &parts.vi.ia,
                                        .pTessellationState = k->tes ? &parts.pre.ts : NULL,
                                        .pViewportState = &parts.pre.vp,
@@ -1171,10 +1171,10 @@ static VkPipeline pipe_wait_here(Pipe* p) {
 /* k's entry, found or added (NULL with no memory): *found says whether it was there */
 static Pipe* pipe_entry(const PipeKey* k, int* found) {
     pf_merge();
-    u64 h = vk_hash(k, sizeof *k);
+    u64 h = vk_pipe_key_hash(k, g_vk.has_dynamic_vi);
     u32 b = (u32)(h ^ (h >> 32)) & (PIPEH - 1);
     for (Pipe* p = g_pipeh[b]; p; p = p->next)
-        if (p->h == h && !memcmp(&p->k, k, sizeof *k)) {
+        if (p->h == h && vk_pipe_key_eq(&p->k, k, g_vk.has_dynamic_vi)) {
             *found = 1;
             return p;
         }
@@ -1183,6 +1183,7 @@ static Pipe* pipe_entry(const PipeKey* k, int* found) {
     if (!p) return NULL;
     p->k = *k;
     p->h = h;
+    if (g_vk.has_dynamic_vi) vk_pipe_key_strip_vi(&p->k);
     p->layout = vk_playout(k->arrays);
     p->fs = k->fs ? k->fs : null_fs();
     if (g_perf_pipes) {
@@ -1576,7 +1577,7 @@ static int pf_key_holds(const PipeKey* k) {
         if (i == 0) in = sh->si.in_mask;
     }
     for (u32 i = 0; i < k->nattr; i++) attrs |= 1u << k->attr[i].loc;
-    return arrays == k->arrays && attrs == in;
+    return arrays == k->arrays && vk_pf_key_attrs_ok(g_vk.has_dynamic_vi, attrs, in);
 }
 /* on the reading thread: a pipeline of the file, whose shaders were made, queued to the workers behind the draws'. In
    a file being rebuilt it is recorded in the new one, whose shader records its modules have */
@@ -1595,13 +1596,14 @@ static void pf_load_pipe(void* ctx, const u64 m[5], const void* key, u32 keylen)
     p->k.tes = mod_handle(m[2]);
     p->k.gs = mod_handle(m[3]);
     p->k.fs = mod_handle(m[4]);
+    if (g_vk.has_dynamic_vi) vk_pipe_key_strip_vi(&p->k);
     if (((const PfLoad*)ctx)->rebuild && !pf_key_holds(&p->k)) {
         free(p);
         return;
     }
-    p->h = vk_hash(&p->k, sizeof p->k);
+    p->h = vk_pipe_key_hash(&p->k, g_vk.has_dynamic_vi);
     for (Pipe* q = g_pf.pipes; q; q = q->next) /* the file has it twice */
-        if (q->h == p->h && !memcmp(&q->k, &p->k, sizeof p->k)) {
+        if (q->h == p->h && vk_pipe_key_eq(&q->k, &p->k, g_vk.has_dynamic_vi)) {
             free(p);
             return;
         }
@@ -1671,11 +1673,12 @@ static void pf_key(char* out, size_t n, size_t* guest) {
         free(self);
     }
     for (int i = 0; i < 16; i++) snprintf(uuid + 2 * i, 3, "%02x", d->pipelineCacheUUID[i]);
-    int g = snprintf(out, n, "guest=%d gpu=%04x:%04x features=%016llx caps=%016llx sizes=%u,%u,%u,%u;",
+    int g = snprintf(out, n, "guest=%d gpu=%04x:%04x features=%016llx caps=%016llx sizes=%u,%u,%u,%u%s;",
                      PF_GUEST_VERSION, d->vendorID, d->deviceID,
                      (unsigned long long)vk_hash(&g_vk.feat, sizeof g_vk.feat),
                      (unsigned long long)vk_hash(caps, sizeof caps), (unsigned)sizeof(PipeKey),
-                     (unsigned)sizeof(PfSource), (unsigned)sizeof(PfPipe), (unsigned)sizeof(ShXfb));
+                     (unsigned)sizeof(PfSource), (unsigned)sizeof(PfPipe), (unsigned)sizeof(ShXfb),
+                     g_vk.has_dynamic_vi ? " dynvi=1" : "");
     *guest = g > 0 && (size_t)g < n ? (size_t)g : 0;
     if (*guest)
         snprintf(out + *guest, n - *guest, " %s%s driver=%u api=%u uuid=%s ftz=%d quad=%d sizes=%u,%u vertex_bounds=%d",
