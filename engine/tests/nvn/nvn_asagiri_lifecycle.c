@@ -63,6 +63,8 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
 #include "nvn_asagiri_test_mocks.h"
 #undef vk_submit_external_cbs
 
+void vk_finish(void) {}
+
 static VkPhysicalDeviceMemoryProperties mock_memory_properties;
 static int mock_memory_properties_calls;
 

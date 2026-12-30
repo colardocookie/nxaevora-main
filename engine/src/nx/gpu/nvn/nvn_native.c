@@ -7849,14 +7849,16 @@ static void blend_targets_line(const FrameJob* job, const NvnBlendSlots* blend) 
     memset(binds, 0, sizeof binds);
     replaced = 0;
 }
-static void frame_replay_lists(const FrameJob* job, NvnReplayStats* stats, uint64_t* dispatches,
-                               uint32_t* dispatch_refusals) {
+static int frame_replay_lists(const FrameJob* job, NvnReplayStats* stats, uint64_t* dispatches,
+                              uint32_t* dispatch_refusals) {
     NvnNativeReplayHost host = {job->channel, NVN_REPLAY_CLIP_LIMIT};
     NvnReplayEnv env;
     nvn_native_replay_env(&host, job->window_origin_flip, &env);
-    const int submitted = job->kind == NVN_FRAME_PRESENT
-                              ? nvn_asagiri_submit_frame(job->frame.handles, job->frame.handle_count, 1)
-                              : 0;
+    const int submitted =
+        job->kind == NVN_FRAME_PRESENT
+            ? nvn_asagiri_submit_frame(job->frame.handles, job->frame.handle_count, 1, job->texture,
+                                       job->texture_generation)
+            : 0;
     if (submitted) {
         host.dispatches = 0;
         host.dispatch_refusals = 0;
@@ -7876,6 +7878,7 @@ static void frame_replay_lists(const FrameJob* job, NvnReplayStats* stats, uint6
     if (g_nvn_blend_targets) blend_targets_line(job, &host.blend);
     if (dispatches) *dispatches = host.dispatches;
     if (dispatch_refusals) *dispatch_refusals = host.dispatch_refusals;
+    return submitted;
 }
 /* The selftest replays one command list on its private channel. The host state is large, so it lives on the heap for
    this one call. GPU thread only. */
@@ -7917,7 +7920,23 @@ static void frame_end(const FrameJob* job) {
     }
     if (g_renderer->stream_run) g_renderer->stream_run(0);
 }
-static int frame_show(const FrameJob* job, const FrameParts* parts) {
+/* The GPU-thread present path of a frame Asagiri accepted: falls back to the legacy present_buffer when Asagiri
+   cannot give its present target, and always advances the frame markers. */
+static int frame_show_asagiri(const FrameParts* parts) {
+    if (!nvn_asagiri_present_frame() && parts->window_valid && parts->texture_valid && parts->pool_valid &&
+        g_renderer->present_buffer) {
+        NvnPresentArgs args;
+        if (nvn_window_present_args(&parts->texture, parts->pool_storage, &parts->crop, &args))
+            g_renderer->present_buffer(args.cpu_addr, args.w, args.h, args.pitch, args.layout, args.bhl, args.fmt,
+                                       args.crop, 0);
+    }
+    __atomic_add_fetch(&g_frames, 1, __ATOMIC_RELAXED);
+    cheats_frame();
+    SNX_FRAME_MARK();
+    return 1;
+}
+static int frame_show(const FrameJob* job, const FrameParts* parts, int submitted) {
+    if (submitted) return frame_show_asagiri(parts);
     if (!parts->window_valid || !parts->texture_valid || !parts->pool_valid) return 0;
     NvnPresentArgs args;
     if (!nvn_window_present_args(&parts->texture, parts->pool_storage, &parts->crop, &args)) {
@@ -8210,7 +8229,7 @@ static void frame_run(void* arg) {
     NvnReplayStats stats = {0};
     uint64_t dispatches = 0;
     uint32_t dispatch_refusals = 0;
-    frame_replay_lists(job, &stats, &dispatches, &dispatch_refusals);
+    const int submitted = frame_replay_lists(job, &stats, &dispatches, &dispatch_refusals);
     frame_end(job);
     if (perf_start) {
         const u64 end = plat_ns();
@@ -8220,7 +8239,7 @@ static void frame_run(void* arg) {
     if (measure) nvn_measure_native_gpu(plat_ns() - measure_t0);
     const u64 perf_show = perf_start && !flush ? plat_ns() : 0;
     if (g_latency_probe && !flush && !latency_take(&g_latency, &g_lat_next)) g_lat_next.no = 0;
-    int shown = flush ? 0 : frame_show(job, &parts);
+    int shown = flush ? 0 : frame_show(job, &parts, submitted);
     if (perf_show) perf_time_add(&g_perf, PT_SHOW, plat_ns() - perf_show);
     uint32_t list_count = job->frame.handle_count;
     uint32_t fences = job->frame.token_count;

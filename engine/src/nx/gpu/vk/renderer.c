@@ -1071,6 +1071,143 @@ static void vkr_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout
     if (prewait) vk_wait_submit_recycle(prewait);
 }
 
+/* Presents a caller-owned image in the window: blits it into the swapchain, then the engine UI and menu. Takes
+   vk_lock. If semaphore is not VK_NULL_HANDLE the submission waits on it. Moves the image from *layout to
+   TRANSFER_SRC_OPTIMAL and writes that layout back. Returns 1 when the frame advanced, 0 otherwise. */
+int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout, u32 w, u32 h, u32 transform, int game) {
+    if (!image || !layout || !w || !h) {
+        WARN_LIMIT(1, "vulkan: external present refused: invalid image, layout or size\n");
+        return 0;
+    }
+    vk_lock();
+    SNX_ZONE(z_present, "present");
+    if (g_perf_probes) perf_handoff_frame_draws(&g_perf_handoff, g_vk_drawn);
+    vk_buf_writable_abort();
+    vk_render_end();
+    const VkImageLayout from = (VkImageLayout)*layout;
+    int ww, wh, srgb = g_sc_srgb, shown = backend_window_shown();
+    backend_window_size(&ww, &wh);
+    if (shown && (g_lost || backend_window_generation() != g_generation)) {
+        vk_finish();
+        g_lost = !vk_surface_recreate();
+        g_generation = backend_window_generation();
+    }
+    shown = shown && !g_lost;
+    int tried = 0;
+    if (shown && ww > 0 && wh > 0 &&
+        (ww != g_vk.sc_win_w || wh != g_vk.sc_win_h || srgb != g_sc_srgb ||
+         __atomic_load_n(&g_settings.vsync, __ATOMIC_RELAXED) != g_vk.sc_vsync)) {
+        vk_finish();
+        g_sc_srgb = srgb;
+        vk_swapchain_create(srgb);
+        tried = 1;
+    }
+    VkSemaphore wait = VK_NULL_HANDLE, wait2 = semaphore, signal = VK_NULL_HANDLE;
+    VkPipelineStageFlags2 wait_stage = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    u32 idx = 0;
+    int recreate = 0, deferred = 0;
+    if (shown && (g_vk.swapchain || (!tried && vk_swapchain_create(srgb)))) {
+        VkCommandBuffer cb = vk_cmd();
+        VkSemaphore acq = g_acquired[vk_frame_slot()];
+        VkResult r = VK_SUCCESS;
+        if (g_vk_wsi_lock)
+            deferred = !vk_wsi_acquire_locked(game, acq, &idx, &r);
+        else
+            r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, 0, acq, VK_NULL_HANDLE, &idx);
+        if (deferred) {
+            vk_unlock();
+            return 0;
+        }
+        if (r == VK_NOT_READY || r == VK_TIMEOUT) {
+            static u64 dropped;
+            if (game && ++dropped % 600 == 1)
+                LOG("vulkan: %llu frames not shown, the display had every swapchain image\n",
+                    (unsigned long long)dropped);
+        } else if (r == VK_ERROR_OUT_OF_DATE_KHR)
+            recreate = 1;
+        else if (r == VK_ERROR_SURFACE_LOST_KHR)
+            g_lost = 1;
+        else if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+            wait = acq;
+            signal = g_vk.sc_done[idx];
+            int safe[4];
+            vk_ui_clear_part(safe);
+            u32 cw = (u32)safe[2], ch = (u32)safe[3], dw = cw, dh = (u32)((u64)cw * h / w);
+            if (dh > ch) {
+                dh = ch;
+                dw = (u32)((u64)ch * w / h);
+            }
+            i32 dx = safe[0] + (i32)((cw - dw) / 2), dy = safe[1] + (i32)((ch - dh) / 2);
+            VkImage sc = g_vk.sc_images[idx];
+            vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, wait_stage, 0, VK_IMAGE_LAYOUT_UNDEFINED, wait_stage,
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkClearColorValue black = {{0, 0, 0, 1}};
+            VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            rec_CmdClearColorImage(cb, sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+            vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, wait_stage, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            if (dw && dh) {
+                vk_barrier(cb, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           VK_ACCESS_2_MEMORY_WRITE_BIT, from, VK_PIPELINE_STAGE_2_BLIT_BIT,
+                           VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                *layout = (u32)VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                VkImageBlit blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                    .srcOffsets = {{0, 0, 0}, {(i32)w, (i32)h, 1}},
+                                    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                    .dstOffsets = {{dx, dy, 0}, {dx + (i32)dw, dy + (i32)dh, 1}}};
+                flip_src(&blit, transform);
+                rec_CmdBlitImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+            }
+            VkUpscalerState upscaler = {0};
+            vk_temporal_upscaler_state(&upscaler);
+            imgui_frame_upscaler(upscaler.kind, upscaler.quality, upscaler.in_w, upscaler.in_h, upscaler.out_w,
+                                 upscaler.out_h);
+            vk_ui_draw(cb, sc);
+            vk_imgui_draw(cb, sc, w, h, game ? g_vk_present + 1 : g_vk_present);
+            vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT,
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        } else
+            VK_OK(r);
+    }
+    if (game) {
+        g_vk_present++;
+        vk_temporal_gputime_present();
+        nvn_measure_present(plat_ns());
+        vk_mem_present();
+        if (g_last) vk_surf_touch(g_last);
+        vk_tex_frame();
+        vk_buf_frame();
+        vk_mem_trim(0, 0);
+    }
+    perf_submit_why(SW_PRESENT);
+    vk_submit_waits(wait, wait_stage, wait2, signal);
+    if (game) vk_renderdoc_present(g_vk_present);
+    vk_frame_next();
+    if (signal) {
+        VkResult r = vk_rec_present(g_vk.swapchain, idx, signal);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && !g_vk.sc_turned))
+            recreate = 1;
+        else if (r == VK_ERROR_SURFACE_LOST_KHR)
+            g_lost = 1;
+        else
+            VK_OK(r);
+    }
+    if (recreate && !g_lost && !g_vk.sc_lost) {
+        vk_finish();
+        vk_swapchain_create(srgb);
+    }
+    if (g_vk.sc_lost) {
+        g_vk.sc_lost = 0;
+        g_lost = 1;
+    }
+    if (game) __atomic_store_n(&g_shown_ns, plat_ns(), __ATOMIC_RELAXED);
+    vk_unlock();
+    return 1;
+}
+
 /* The last frame again, under the controls and the menu, while the game shows none: a game loading, stuck, or drawing
    nothing still has them. Not before a quarter second without a frame (a slow game's own come between), at 30 a second
    at most, and only when the GPU thread holds no Vulkan work: then the next call tries again */
@@ -1080,16 +1217,28 @@ static void vkr_refresh(void) {
     if (!backend_window_shown() || now - __atomic_load_n(&g_shown_ns, __ATOMIC_RELAXED) < 250000000ull ||
         now - last < 33000000ull)
         return;
-    if (!vk_trylock()) return;
+    NvnAsagiriTarget target;
+    const int acquired = nvn_asagiri_active() && !nvn_asagiri_fallen_back() &&
+                         nvn_asagiri_target_acquire(NVN_ASAGIRI_PRESENT_TARGET_NAME, &target);
+    if (!vk_trylock()) {
+        if (acquired) nvn_asagiri_target_release(&target);
+        return;
+    }
     /* Ending the pass or recycling a slot can wait on queued work. A published present may need the window pump. */
     if (g_vk_wsi_lock && vk_wsi_present_pending()) {
         vk_unlock();
+        if (acquired) nvn_asagiri_target_release(&target);
         return;
     }
     last = now;
     vk_render_end();
-    show(g_last, g_last_w, g_last_h, g_last_transform, 0);
+    if (acquired)
+        vk_present_external_image((VkImage)(uintptr_t)target.image, (VkSemaphore)(uintptr_t)target.semaphore,
+                                  &target.layout, target.width, target.height, 0, 0);
+    else
+        show(g_last, g_last_w, g_last_h, g_last_transform, 0);
     vk_unlock();
+    if (acquired) nvn_asagiri_target_release(&target);
 }
 
 /* a part of a surface (x, y, w x h), blitted to RGBA8 at dw x dh, scaled on the GPU, and read back: the pixels, good
@@ -1150,6 +1299,70 @@ static const u8* surf_read(Surf* s, u32 x, u32 y, u32 w, u32 h, u32 transform, u
     vmaDestroyImage(g_vk.vma, tmp, tmem);
     return p;
 }
+/* Reads a part (x, y, w x h) of a caller-owned image as RGBA8 scaled to dw x dh, under vk_lock. Waits on semaphore
+   if it is not VK_NULL_HANDLE. Moves the image from *layout to TRANSFER_SRC_OPTIMAL and writes that layout back.
+   The pixels are valid until the next readback, or NULL on failure. */
+static const u8* surf_read_external(VkImage image, VkSemaphore semaphore, u32* layout, u32 sw, u32 sh, u32 x, u32 y,
+                                    u32 w, u32 h, u32 transform, u32 dw, u32 dh) {
+    if (!image || !layout || !sw || !sh || !w || !h || !dw || !dh) return NULL;
+    if (x > sw || y > sh || w > sw - x || h > sh - y) return NULL;
+    const VkImageLayout from = (VkImageLayout)*layout;
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .imageType = VK_IMAGE_TYPE_2D,
+                            .format = VK_FORMAT_R8G8B8A8_UNORM,
+                            .extent = {dw, dh, 1},
+                            .mipLevels = 1,
+                            .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    VkImage tmp;
+    VmaAllocation tmem;
+    if (!VK_OK(vmaCreateImage(g_vk.vma, &ii, &aci, &tmp, &tmem, NULL))) return NULL;
+    vk_mem_track(tmem);
+    VkBuffer buf;
+    u8* p = vk_readback_buffer((u64)dw * dh * 4, &buf);
+    if (!p) {
+        vk_mem_untrack(tmem);
+        vmaDestroyImage(g_vk.vma, tmp, tmem);
+        return NULL;
+    }
+    vk_render_end();
+    VkCommandBuffer cb = vk_cmd();
+    vk_barrier(cb, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               VK_ACCESS_2_MEMORY_WRITE_BIT, from, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    *layout = (u32)VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    vk_barrier(cb, tmp, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT, 0, VK_IMAGE_LAYOUT_UNDEFINED,
+               VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageBlit blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                        .srcOffsets = {{(i32)x, (i32)y, 0}, {(i32)(x + w), (i32)(y + h), 1}},
+                        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                        .dstOffsets = {{0, 0, 0}, {(i32)dw, (i32)dh, 1}}};
+    flip_src(&blit, transform);
+    rec_CmdBlitImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tmp, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                     &blit, dw == w && dh == h ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+    vk_barrier(cb, tmp, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {dw, dh, 1}};
+    rec_CmdCopyImageToBuffer(cb, tmp, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &c);
+    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                           .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                           .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                           .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    rec_CmdPipelineBarrier2(cb, &di);
+    if (semaphore) vk_submit(semaphore, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_NULL_HANDLE);
+    vk_finish();
+    vk_readback_ready();
+    vk_mem_untrack(tmem);
+    vmaDestroyImage(g_vk.vma, tmp, tmem);
+    return p;
+}
 /* a screenshot's pixels, read back: their hash, and a .ppm at path if given (shot.h) */
 static u64 shot_finish(const u8* px, u32 w, u32 h, const char* path) {
     const u64 hash = shot_hash(px, w, h);
@@ -1171,19 +1384,29 @@ static u64 vkr_screenshot(const char* path) {
     u8* copy = NULL;
     u32 w = 0, h = 0;
     size_t bytes = 0;
+    NvnAsagiriTarget target;
+    const int acquired = nvn_asagiri_active() && !nvn_asagiri_fallen_back() &&
+                         nvn_asagiri_target_acquire(NVN_ASAGIRI_PRESENT_TARGET_NAME, &target);
     vk_lock();
-    if (g_last) {
+    const u8* px = NULL;
+    if (acquired) {
+        w = target.width;
+        h = target.height;
+        px = surf_read_external((VkImage)(uintptr_t)target.image, (VkSemaphore)(uintptr_t)target.semaphore,
+                                &target.layout, w, h, 0, 0, w, h, 0, w, h);
+    } else if (g_last) {
         w = g_last_w;
         h = g_last_h;
-        const u8* px = surf_read(g_last, g_last_x, g_last_y, w, h, g_last_transform, w, h);
-        if (px && shot_bytes(w, h, &bytes) && (copy = malloc(bytes)) != NULL)
-            memcpy(copy, px, bytes);
-        else if (px) { /* no memory for the copy: made under the lock, as before */
-            WARN_LIMIT(1, "vulkan: no memory to copy a screenshot out: it is made under the renderer's lock\n");
-            hash = shot_finish(px, w, h, path);
-        }
+        px = surf_read(g_last, g_last_x, g_last_y, w, h, g_last_transform, w, h);
+    }
+    if (px && shot_bytes(w, h, &bytes) && (copy = malloc(bytes)) != NULL) {
+        memcpy(copy, px, bytes);
+    } else if (px) { /* no memory for the copy: made under the lock, as before */
+        WARN_LIMIT(1, "vulkan: no memory to copy a screenshot out: it is made under the renderer's lock\n");
+        hash = shot_finish(px, w, h, path);
     }
     vk_unlock();
+    if (acquired) nvn_asagiri_target_release(&target);
     if (copy) {
         hash = shot_finish(copy, w, h, path);
         free(copy);
@@ -1193,12 +1416,22 @@ static u64 vkr_screenshot(const char* path) {
 
 /* the last presented frame scaled to w x h, RGBA8 as the display shows it, into rgba: 0, or -1 with none shown */
 static int vkr_thumbnail(u8* rgba, u32 w, u32 h) {
+    if (!rgba || !w || !h) return -1;
     const u8* px = NULL;
+    NvnAsagiriTarget target;
+    const int acquired = nvn_asagiri_active() && !nvn_asagiri_fallen_back() &&
+                         nvn_asagiri_target_acquire(NVN_ASAGIRI_PRESENT_TARGET_NAME, &target);
     vk_lock();
     /* a quarter turn shows the frame on its side: the thumbnail is of the picture as the player sees it */
-    if (g_last) px = surf_read(g_last, g_last_x, g_last_y, g_last_w, g_last_h, g_last_transform, w, h);
+    if (acquired)
+        px = surf_read_external((VkImage)(uintptr_t)target.image, (VkSemaphore)(uintptr_t)target.semaphore,
+                                &target.layout, target.width, target.height, 0, 0, target.width, target.height, 0, w,
+                                h);
+    else if (g_last)
+        px = surf_read(g_last, g_last_x, g_last_y, g_last_w, g_last_h, g_last_transform, w, h);
     if (px) memcpy(rgba, px, (size_t)w * h * 4);
     vk_unlock();
+    if (acquired) nvn_asagiri_target_release(&target);
     return px ? 0 : -1;
 }
 

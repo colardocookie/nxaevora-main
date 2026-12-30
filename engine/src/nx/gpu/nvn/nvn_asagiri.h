@@ -17,11 +17,37 @@ int nvn_asagiri_start(void);
 void nvn_asagiri_shutdown(void);
 /* 1 when the Asagiri instance was created successfully, else 0. */
 int nvn_asagiri_active(void);
-/* Submits the frame's listed handles to Asagiri when the instance is active and not fallen back. Returns 1 when
-   Asagiri accepted the submission (the caller skips the legacy replay), 0 when the caller runs the legacy replay. */
-int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_frame_last);
+/* Submits the frame's listed handles to Asagiri when the instance is active and not fallen back. present_texture and
+   present_generation are the present target's texture address and generation, emitted as the first serialized op.
+   Returns 1 when Asagiri accepted the submission (the caller skips the legacy replay), 0 when the caller runs the
+   legacy replay. */
+int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_frame_last, uint64_t present_texture,
+                             uint32_t present_generation);
 /* 1 when an Asagiri submission was refused or its serialization failed and the legacy path stays on, else 0. */
 int nvn_asagiri_fallen_back(void);
+/* The canonical name of the "present" target in the Asagiri v4 interface (a local constant until the lib header
+   has it). */
+#define NVN_ASAGIRI_PRESENT_TARGET_NAME "present"
+/* One Asagiri target borrowed by the engine from nvn_asagiri_target_acquire until nvn_asagiri_target_release. */
+typedef struct {
+    const char* name;
+    uint64_t image;
+    uint64_t semaphore;
+    uint32_t layout;
+    uint32_t width;
+    uint32_t height;
+} NvnAsagiriTarget;
+/* Acquires the named target from Asagiri when active and not fallen back. Returns 1 when target is filled, else 0
+   (the bridge is inactive, the target is unsupported, or the call failed; then no release is needed). Holds no
+   engine lock at the Asagiri call. */
+int nvn_asagiri_target_acquire(const char* name, NvnAsagiriTarget* target);
+/* Returns target to Asagiri with target->layout as its final layout. Does nothing when the bridge is inactive or
+   fallen back. Logs a warning when Asagiri refuses. Holds no engine lock at the Asagiri call. */
+void nvn_asagiri_target_release(NvnAsagiriTarget* target);
+/* The GPU-thread present path for the frame of the last accepted submission: waits for its frame_done, acquires the
+   "present" target, presents it with vk_present_external_image and releases the target. Returns 1 when it presented,
+   0 when the frame did not complete or the target was not acquired (the caller runs the legacy present). */
+int nvn_asagiri_present_frame(void);
 /* The live list store of nvn_native.c and its lock: the Asagiri submission path reads them on the GPU thread. */
 NvnListStore* nvn_asagiri_lists_store(void);
 PMutex* nvn_asagiri_lists_lock(void);

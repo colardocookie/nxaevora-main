@@ -326,6 +326,64 @@ static int asagiri_append(NvnAsagiriBuffer* out, uint32_t code, const void* raw,
     out->ops++;
     return 1;
 }
+
+/* Synthetic Asagiri op payload headers (designer-asagiri-unit6-3, section 4). Both are followed by the NUL-padded
+   UTF-8 name, so the raw payload stays 8-byte aligned. */
+#define NVN_ASAGIRI_EFFECT_POINT_HEADER_BYTES 8u
+#define NVN_ASAGIRI_BIND_TARGET_HEADER_BYTES  16u
+typedef struct {
+    uint32_t name_bytes, flags;
+} NvnAsagiriEffectPointHeader;
+typedef struct {
+    uint64_t texture_address;
+    uint32_t texture_generation, name_bytes;
+} NvnAsagiriBindTargetHeader;
+_Static_assert(sizeof(NvnAsagiriEffectPointHeader) == NVN_ASAGIRI_EFFECT_POINT_HEADER_BYTES,
+               "the effect point payload header is 8 bytes");
+_Static_assert(sizeof(NvnAsagiriBindTargetHeader) == NVN_ASAGIRI_BIND_TARGET_HEADER_BYTES,
+               "the bind target payload header is 16 bytes");
+
+/* 1 and the padded raw payload bytes for a name, else 0 (empty, or too long for the 32-bit length). */
+static int asagiri_name_raw_bytes(uint32_t header_bytes, const char* name, uint32_t* out_raw_bytes) {
+    if (!name || !out_raw_bytes) return 0;
+    const size_t name_bytes = strlen(name);
+    if (name_bytes == 0 || name_bytes > UINT32_MAX - header_bytes - (NVN_OP_ALIGN - 1u)) return 0;
+    *out_raw_bytes = padded(header_bytes + (uint32_t)name_bytes);
+    return 1;
+}
+/* Appends code with header then the name padded with NUL bytes, and native_bytes 0. 0 when out or name is NULL, the
+   name is empty or too long, or memory is out (out is unchanged). */
+static int asagiri_emit_named(NvnAsagiriBuffer* out, uint32_t code, const void* header, uint32_t header_bytes,
+                              const char* name) {
+    if (!out || !header) return 0;
+    uint32_t raw_bytes = 0;
+    if (!asagiri_name_raw_bytes(header_bytes, name, &raw_bytes)) return 0;
+    uint8_t* payload = calloc(1, raw_bytes);
+    if (!payload) return 0;
+    memcpy(payload, header, header_bytes);
+    memcpy(payload + header_bytes, name, strlen(name));
+    const int ok = asagiri_append(out, code, payload, raw_bytes, NULL, 0u);
+    free(payload);
+    return ok;
+}
+int nvn_asagiri_emit_effect_point(NvnAsagiriBuffer* out, const char* point_name) {
+    if (!out || !point_name) return 0;
+    const size_t name_bytes = strlen(point_name);
+    if (name_bytes == 0 || name_bytes > UINT32_MAX - NVN_ASAGIRI_EFFECT_POINT_HEADER_BYTES - (NVN_OP_ALIGN - 1u))
+        return 0;
+    const NvnAsagiriEffectPointHeader header = {(uint32_t)name_bytes, 0u};
+    return asagiri_emit_named(out, NVN_ASAGIRI_OP_EFFECT_POINT, &header, sizeof header, point_name);
+}
+int nvn_asagiri_emit_bind_target_name(NvnAsagiriBuffer* out, uint64_t texture_address, uint32_t texture_generation,
+                                      const char* target_name) {
+    if (!out || !target_name) return 0;
+    const size_t name_bytes = strlen(target_name);
+    if (name_bytes == 0 || name_bytes > UINT32_MAX - NVN_ASAGIRI_BIND_TARGET_HEADER_BYTES - (NVN_OP_ALIGN - 1u))
+        return 0;
+    const NvnAsagiriBindTargetHeader header = {texture_address, texture_generation, (uint32_t)name_bytes};
+    return asagiri_emit_named(out, NVN_ASAGIRI_OP_BIND_TARGET_NAME, &header, sizeof header, target_name);
+}
+
 static void asagiri_report(const NvnAsagiriSerializer* ser, const char* what, uint64_t value) {
     if (ser->log) ser->log(ser->ctx, what, value);
 }

@@ -123,7 +123,8 @@ static void mock_vk_unlock(void) {
 #define vk_unlock() mock_vk_unlock()
 static struct { int (*stream_incr_overlap)(u32); void (*stream_end)(void); void (*stream_run)(int);
                 int (*mem_pending)(u64, u64); void (*cs_mem_need)(u64, u64); void (*gfx_mem_need)(u64, u64);
-                void (*release_need)(u64, u64); int (*release_read)(u64, void*, u64); }
+                void (*release_need)(u64, u64); int (*release_read)(u64, void*, u64);
+                void (*present_buffer)(u64, u32, u32, u32, u32, u32, u32, int, int); }
     renderer = {overlap, end, run, NULL, mock_cs_mem_need, mock_gfx_mem_need, mock_release_need, mock_release_read},
     *g_renderer = &renderer;
 #define before_write_note(...) ((void)0)
@@ -193,6 +194,15 @@ static int mock_gpu_lock_mine_value;
 static int mock_gpu_lock_mine(void) { return mock_gpu_lock_mine_value; }
 static int (*gpu_lock_mine)(void) = mock_gpu_lock_mine;
 #define LOG_LIMIT(n, ...) ((void)0)
+typedef struct { int window_valid, texture_valid, pool_valid, texture, pool_storage, crop; } FrameParts;
+typedef struct { u64 cpu_addr; u32 w, h, pitch, layout, bhl, fmt; int crop; } NvnPresentArgs;
+static int nvn_asagiri_present_frame(void) { return 0; }
+static int nvn_window_present_args(const int* t, int p, const int* c, NvnPresentArgs* a) {
+    (void)t; (void)p; (void)c; (void)a; return 0;
+}
+static int g_frames;
+#define cheats_frame() ((void)0)
+#define SNX_FRAME_MARK() ((void)0)
 ''' + writes + "\n" + reads + frame + r'''
 int main(void) {
     const char *inputs[] = {NULL, "0", "1", "2", "3", "4", "5", "6", "7", "", "01", "10", " 1", "1 ", "-1", "8"};
