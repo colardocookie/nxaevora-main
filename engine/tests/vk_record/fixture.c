@@ -89,11 +89,17 @@ int vk_ok_(VkResult r, const char* what, const char* file, int line) {
 void vk_wait_foreground(void) {}
 VkCommandBuffer vk_cmd(void) { return VK_NULL_HANDLE; }
 u32 vk_frame_slot(void) { return 0; }
+static u32 npools, allocated[65], pool_limit = 32, allocs, resets, direct_sets, updates;
+static VkDescriptorSet written[512];
+
 VkDescriptorSet vk_desc_alloc(VkDescriptorSetLayout layout) {
-    (void)layout;
-    return VK_NULL_HANDLE;
+    assert(layout);
+    return (VkDescriptorSet)(uintptr_t)++direct_sets;
 }
-VkDescriptorPool vk_desc_pool_new(void) { return VK_NULL_HANDLE; }
+VkDescriptorPool vk_desc_pool_new(void) {
+    assert(npools < 64);
+    return (VkDescriptorPool)(uintptr_t)++npools;
+}
 #define DEFAULT_PIPE ((VkPipeline)1)
 #define PENDING_PIPE ((VkPipeline)2)
 #define FAILED_PIPE ((VkPipeline)3)
@@ -179,20 +185,29 @@ VkResult vkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR sc, uint64_t timeout
 }
 VkResult vkAllocateDescriptorSets(VkDevice dev, const VkDescriptorSetAllocateInfo* info, VkDescriptorSet* sets) {
     (void)dev;
-    (void)info;
-    (void)sets;
-    return VK_ERROR_UNKNOWN;
+    const u32 pool = (u32)(uintptr_t)info->descriptorPool;
+    const u32 count = info->descriptorSetCount;
+    allocs++;
+    assert(pool && pool <= npools && count);
+    if (allocated[pool] + count > pool_limit) return VK_ERROR_OUT_OF_POOL_MEMORY;
+    for (u32 i = 0; i < count; i++) {
+        assert(info->pSetLayouts[i] == info->pSetLayouts[0]);
+        sets[i] = (VkDescriptorSet)(uintptr_t)(pool * 10000 + ++allocated[pool]);
+    }
+    return VK_SUCCESS;
 }
 VkResult vkResetDescriptorPool(VkDevice dev, VkDescriptorPool pool, VkFlags flags) {
     (void)dev;
-    (void)pool;
+    allocated[(uintptr_t)pool] = 0;
+    resets++;
     (void)flags;
     return VK_SUCCESS;
 }
 void vkUpdateDescriptorSets(VkDevice dev, u32 n, const VkWriteDescriptorSet* writes, u32 copies, const void* none) {
     (void)dev;
-    (void)n;
-    (void)writes;
+    assert(n == 1 && updates < 512 && writes[0].dstSet);
+    assert(writes[0].pBufferInfo->range == updates + 1);
+    written[updates++] = writes[0].dstSet;
     (void)copies;
     (void)none;
 }
@@ -643,6 +658,84 @@ static void scenario_barrier(void) {
     CHECK(at == g_count && lock_is_free());
 }
 
+static const VkVertexInputBindingDescription2EXT bindings[] = {{0, 16, 0, 1}, {1, 32, 1, 2}};
+static const VkVertexInputAttributeDescription2EXT attributes[] = {{0, 0, 1, 0}, {1, 0, 2, 4}, {3, 1, 3, 8}};
+static void set_frame(u32 count, u32 layouts) {
+    vk_rec_frame_reset(0);
+    for (u32 i = 0; i < count; i++) {
+        const VkDescriptorBufferInfo info = {.range = i + 1};
+        const VkWriteDescriptorSet write = {.descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                            .pBufferInfo = &info};
+        CHECK(vk_rec_new_set((VkDescriptorSetLayout)(uintptr_t)(1 + i % layouts), 1, &write));
+    }
+    vk_rec_sync();
+    CHECK(updates == count);
+    updates = 0;
+}
+
+static void scenario_sets(void) {
+    VkDescriptorSet first[40];
+    vk_lock();
+    set_frame(40, 2);
+    memcpy(first, written, sizeof first);
+    for (u32 i = 0; i < 40; i++)
+        for (u32 j = 0; j < i; j++) CHECK(first[i] != first[j]);
+    const u32 calls = allocs, reset_count = resets;
+    set_frame(40, 2);
+    if (!g_threaded) {
+        CHECK(!allocs && !resets && direct_sets >= 80);
+    } else if (g_perf_desc_recycle) {
+        CHECK(npools >= 2 && calls && allocs == calls && resets == reset_count);
+        CHECK(!memcmp(first, written, sizeof first));
+    } else CHECK(resets == 2 && allocs > calls);
+    vk_unlock();
+}
+
+static void scenario_spike(void) {
+    set_frame(257, 1);
+    if (g_threaded) CHECK(npools == 9);
+    scenario_sets();
+    if (g_threaded) CHECK(resets == 9);
+}
+
+static void scenario_table(void) {
+    pool_limit = 1024;
+    set_frame(49, 49);
+    if (g_threaded) CHECK(npools == 2);
+    scenario_sets();
+    if (g_threaded) CHECK(resets == 2);
+}
+
+static int vi_empty;
+
+void vkCmdSetVertexInputEXT(VkCommandBuffer cb, u32 nb, const VkVertexInputBindingDescription2EXT* b, u32 na,
+                            const VkVertexInputAttributeDescription2EXT* a) {
+    if (vi_empty) CHECK(!nb && !na && !b && !a);
+    else {
+        CHECK(nb == 2 && na == 3);
+        CHECK(!memcmp(b, bindings, sizeof bindings) && !memcmp(a, attributes, sizeof attributes));
+        if (g_threaded) CHECK(b != bindings && a != attributes);
+    }
+    fake_command(cb, "vkCmdSetVertexInputEXT");
+}
+
+static void scenario_vi(void) {
+    struct VkCommandBuffer_T buffer;
+    size_t at = 0;
+    vk_lock();
+    begin(&buffer);
+    if (vi_empty) rec_CmdSetVertexInputEXT(&buffer, 0, NULL, 0, NULL);
+    else rec_CmdSetVertexInputEXT(&buffer, 2, bindings, 3, attributes);
+    submit(&buffer, 1);
+    vk_rec_sync();
+    vk_unlock();
+    expect(&at, BEGIN, NULL, queued_by(1));
+    expect(&at, COMMAND, "vkCmdSetVertexInputEXT", queued_by(1));
+    expect(&at, END, NULL, queued_by(1));
+    expect(&at, SUBMIT, NULL, queued_by(1));
+    CHECK(at == g_count);
+}
+
 static void scenario_xfb(void) {
     struct VkCommandBuffer_T buffer;
     VkCommandBuffer cb = &buffer;
@@ -700,11 +793,19 @@ int main(int argc, char** argv) {
                  {"no-buffer", scenario_no_buffer},
                  {"wrap", scenario_wrap},
                  {"barrier", scenario_barrier},
+                 {"set_vi_empty", scenario_vi},
+                 {"set_vi_nonempty", scenario_vi},
+                 {"desc_recycle_off", scenario_sets},
+                 {"desc_recycle_on_steady", scenario_sets},
+                 {"desc_recycle_on_spike", scenario_spike},
+                 {"desc_recycle_on_table_load", scenario_table},
                  {"xfb", scenario_xfb}};
     if (argc != 3 || (strcmp(argv[1], "thread") && strcmp(argv[1], "once"))) {
         fprintf(stderr, "usage: fixture thread|once <scenario>\n");
         return 2;
     }
+    g_perf_desc_recycle = !strncmp(argv[2], "desc_recycle_on_", 16);
+    vi_empty = !strcmp(argv[2], "set_vi_empty");
     g_threaded = !strcmp(argv[1], "thread");
     g_settings.vulkan_recording_thread = g_threaded;
     t_who = 1;

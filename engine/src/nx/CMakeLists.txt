@@ -340,6 +340,10 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     set_tests_properties(vulkan_depth_blit PROPERTIES TIMEOUT 60
         ENVIRONMENT "SNX_TEST_DEPTH_BLIT=1;SNX_NO_WW=1;VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1"
         FAIL_REGULAR_EXPRESSION "failed: VK_ERROR")
+    add_test(NAME vulkan_vertex_input COMMAND snx-test-vulkan -H --vk_validation=1)
+    set_tests_properties(vulkan_vertex_input PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+        ENVIRONMENT "SNX_TEST_VERTEX_INPUT=1;SNX_ARCEUS_PERF_DYNAMIC_VI=1;SNX_ARCEUS_PERF_DESC_RECYCLE=1;SNX_NO_WW=1"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
     add_test(NAME vulkan_headless_atlas COMMAND snx-test-vulkan -H --vk_validation=1)
     set_tests_properties(vulkan_headless_atlas PROPERTIES TIMEOUT 60 ENVIRONMENT "SNX_TEST_ATLAS_ONLY=1;SNX_NO_WW=1"
         FAIL_REGULAR_EXPRESSION "failed: VK_ERROR")

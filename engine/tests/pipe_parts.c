@@ -306,6 +306,22 @@ static void test_fill(void) {
     CHECK(has_dyn(p.vi.dyn, p.vi.ndyn, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY));
     CHECK(has_dyn(p.vi.dyn, p.vi.ndyn, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE));
     CHECK(has_dyn(p.vi.dyn, p.vi.ndyn, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE));
+    CHECK(!has_dyn(p.vi.dyn, p.vi.ndyn, VK_DYNAMIC_STATE_VERTEX_INPUT_EXT));
+    g_vk.has_dynamic_vi = 1;
+    PipePartsViState dyn;
+    pipe_parts_fill_vi(&k, &dyn);
+    CHECK(dyn.ndyn == 3 && has_dyn(dyn.dyn, dyn.ndyn, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY));
+    CHECK(has_dyn(dyn.dyn, dyn.ndyn, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE));
+    CHECK(has_dyn(dyn.dyn, dyn.ndyn, VK_DYNAMIC_STATE_VERTEX_INPUT_EXT));
+    CHECK(!has_dyn(dyn.dyn, dyn.ndyn, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE));
+    PipeKey a = k, b = k;
+    b.attr[0].offset++;
+    b.bind[0].stride++;
+    vk_pipe_key_strip_vi(&a);
+    vk_pipe_key_strip_vi(&b);
+    PipePartsViKey ka = pipe_parts_vi_key(&a), kb = pipe_parts_vi_key(&b);
+    CHECK(!memcmp(&ka, &kb, sizeof ka));
+    g_vk.has_dynamic_vi = 0;
 
     CHECK(p.pre.rs.depthClampEnable == 1 && p.pre.rs.polygonMode == VK_POLYGON_MODE_FILL);
     CHECK(p.pre.rs.pNext == &p.pre.provoking);

@@ -5,6 +5,7 @@
    handler stops the game unless nvn_native_missing=0. The hook order and the trace are in nvn-design.md, 2-3 and
    2-6. */
 #include "nx/gpu/nvn/nvn_replay_fast.h"
+#include "nx/gpu/vk/victor_perf.h"
 #include "nx/gpu/maxwell/maxwell_3d_regs.h"
 #include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/gpu.h"
@@ -8414,6 +8415,7 @@ static void queue_scan_list(u64 queue_addr, QueueRec* q, const char* name, const
 /* nvnQueueSubmitCommands(queue, count, handles): copies the handle array at once and adds the lists to the pending
    frame (decision 8). The game alternates two arrays and reuses them, so the copy is not optional. A fence op with
    FLUSH_FOR_CPU posts the frame after the scan. */
+#define QUEUE_SUBMIT_STACK_HANDLES 64u
 static void queue_submit_commands(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnQueueSubmitCommands";
@@ -8441,7 +8443,10 @@ static void queue_submit_commands(CPU* c, u64 entry) {
         pm_unlock(&objs_lock);
         return;
     }
-    uint64_t* handles = malloc((size_t)handle_count * sizeof *handles);
+    uint64_t stack_handles[QUEUE_SUBMIT_STACK_HANDLES];
+    uint64_t* handles = g_perf_desc_recycle && handle_count <= QUEUE_SUBMIT_STACK_HANDLES
+                            ? stack_handles
+                            : malloc((size_t)handle_count * sizeof *handles);
     if (!handles) fatal("nvn-native: out of memory for the submitted handles of a queue\n");
     for (uint32_t i = 0; i < handle_count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
     uint32_t skipped = 0;
@@ -8452,7 +8457,7 @@ static void queue_submit_commands(CPU* c, u64 entry) {
     const uint64_t t3 = t0 ? plat_ns() : 0;
     if (t0) perf_handoff_time(&g_perf_handoff, PH_SUBMIT_ADD, t3 - t2, 0, 0);
     if (result == NVN_FRAME_MEMORY) {
-        free(handles);
+        if (handles != stack_handles) free(handles);
         fatal("nvn-native: out of memory for the pending frame of a queue\n");
     }
     if (result == NVN_FRAME_LIMIT) {
@@ -8477,7 +8482,7 @@ static void queue_submit_commands(CPU* c, u64 entry) {
         const FrameTarget target = {.kind = NVN_FRAME_FLUSH};
         job = queue_post_frame(c->x[0], q, &target);
     }
-    free(handles);
+    if (handles != stack_handles) free(handles);
     if (job) gpu_call(frame_run, job, NULL, 0);
     pm_unlock(&objs_lock);
 }

@@ -1593,6 +1593,8 @@ static int check_sample_peek(void) {
 }
 
 int main(int argc, char** argv) {
+    g_perf_dynamic_vi = vk_dynamic_vi_parse(getenv("SNX_ARCEUS_PERF_DYNAMIC_VI"), NULL);
+    g_perf_desc_recycle = vk_desc_recycle_parse(getenv("SNX_ARCEUS_PERF_DESC_RECYCLE"), NULL);
     if (getenv("SNX_TEST_ATLAS_ONLY")) setvbuf(stdout, NULL, _IONBF, 0);
     const u32 w = 32, h = 16;
     const u64 address = HEAP_BASE;
@@ -1600,12 +1602,13 @@ int main(int argc, char** argv) {
     char *root = snx_temp_dir(NULL), *shot, *ppm;
     CHECK(root);
     CHECK(!snx_startup_options(argc, argv));
+    if (getenv("SNX_TEST_VERTEX_INPUT")) g_settings.vulkan_recording_thread = 1;
     for (int i = 1; i < argc; i++) /* --vk_validation=1 as the runtime takes it: the Khronos validation layer */
         if (!strcmp(argv[i], "--vk_validation=1")) g_settings.vulkan_validation_layer = 1;
     snprintf(g_exedir, 1024, "%s/", root);
     /* Keep unrelated cached pipelines out of each validation run. */
-    if (getenv("SNX_TEST_DEPTH_BLIT") || getenv("SNX_TEST_ATLAS_ONLY") || getenv("SNX_TEST_XS1_POSE") ||
-        getenv("SNX_TEST_XS1_EMPTY_CONTROLS"))
+    if (getenv("SNX_TEST_VERTEX_INPUT") || getenv("SNX_TEST_DEPTH_BLIT") || getenv("SNX_TEST_ATLAS_ONLY") ||
+        getenv("SNX_TEST_XS1_POSE") || getenv("SNX_TEST_XS1_EMPTY_CONTROLS"))
         snprintf(g_cachedir, sizeof g_cachedir, "%s/", root);
     shot = snx_path_join(root, "frame");
     ppm = snx_format("%s.ppm", shot);
@@ -1616,6 +1619,15 @@ int main(int argc, char** argv) {
     video_init("Headless Vulkan fixture", "");
     CHECK(g_opt_headless && g_renderer_up && g_vk.dev && !g_vk.surface && !g_vk.swapchain && !g_vk.sc_count);
     if (getenv("SNX_TEST_DEPTH_BLIT")) return check_depth_blits();
+    if (getenv("SNX_TEST_VERTEX_INPUT")) {
+        if (g_perf_dynamic_vi && !g_vk.has_dynamic_vi) return 77;
+        CHECK(vk_rec_threaded());
+        CHECK(!check_mesh_inputs());
+        CHECK(!check_targetless_stores());
+        CHECK(!g_vk_validation_messages);
+        printf("PASS vertex input (dynamic %d, pipeline libraries %d)\n", g_vk.has_dynamic_vi, g_vk.has_pipe_parts);
+        return 0;
+    }
     if (getenv("SNX_TEST_ATLAS_ONLY")) {
         const u32 startup_messages = g_vk_validation_messages;
         CHECK(!check_atlas());
