@@ -34,7 +34,7 @@ void nvn_asagiri_shader_cache_remove(uint64_t program_address);
    logs one warning and changes nothing. */
 void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation);
 /* Reports the removal of one NVN object to Asagiri when it is active. A removed program drops its cached shaders
-   first; internal NVN kinds are ignored; a refusal logs one warning and changes nothing. */
+   after the report; internal NVN kinds are ignored; a refusal logs one warning and changes nothing. */
 void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation);
 /* Reports that the guest CPU is about to read or write [address, address + length) to Asagiri when the bridge is
    active and not fallen back. A zero address or length is ignored; a refusal logs and changes nothing. */

@@ -13,6 +13,8 @@
 #include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/hle/services/nvdrv.h"
+#include "nx/memory/mem.h"
+#include "nx/memory/own.h"
 #include "nx/runtime/platform/log.h"
 
 extern int g_nvn_asagiri_native; /* defined in nvn_cmdlist.c, set from SNX_ARCEUS_ASAGIRI_NATIVE */
@@ -46,7 +48,7 @@ extern int g_nvn_asagiri_native; /* defined in nvn_cmdlist.c, set from SNX_ARCEU
 #define ASAGIRI_BINDING_IMG 3u
 #define ASAGIRI_BINDING_AUX 4u
 
-/* Object descriptor and binding layout types are defined in <asagiri/asagiri.h> (interface v3). */
+/* Object descriptor and binding layout types are defined in <asagiri/asagiri.h> (interface v4). */
 
 _Static_assert(sizeof(asagiri_texture_desc) == 120u && _Alignof(asagiri_texture_desc) == 8u,
                "asagiri_texture_desc is 120 bytes, aligned 8");
@@ -283,10 +285,107 @@ static VkFence asagiri_in_flight_take(uint64_t sync_token, int* queued) {
     return VK_NULL_HANDLE;
 }
 
+/* Under vk_lock: drops the Asagiri-owned entries in [cpu, cpu + length); other owners stay.
+   Returns bit 0 when a non-Asagiri entry overlaps and bit 1 when an Asagiri entry was dropped. */
+static int asagiri_own_drop_asagiri_locked(uint64_t cpu, uint64_t length) {
+    OwnRange own[64];
+    uint64_t cursor = cpu, remaining = length;
+    int seen = 0;
+    while (remaining) {
+        const uint32_t n = own_lookup(cursor, remaining, own, 64);
+        if (!n) break;
+        const uint32_t limit = n < 64 ? n : 64;
+        uint64_t next = cursor;
+        for (uint32_t i = 0; i < limit; i++) {
+            if (own[i].res == &g_asagiri_own_res) {
+                own_drop(own[i].addr, own[i].size);
+                seen |= 2;
+            } else {
+                seen |= 1;
+                if (own[i].addr + own[i].size > next) next = own[i].addr + own[i].size;
+            }
+        }
+        if (next > cursor) {
+            remaining -= next - cursor;
+            cursor = next;
+        }
+    }
+    return seen;
+}
+
+/* Under vk_lock: 1 when an Asagiri-owned entry overlaps [cpu, cpu + length). */
+static int asagiri_own_has_asagiri_locked(uint64_t cpu, uint64_t length) {
+    OwnRange own[64];
+    uint64_t cursor = cpu, remaining = length;
+    while (remaining) {
+        const uint32_t n = own_lookup(cursor, remaining, own, 64);
+        if (!n) return 0;
+        const uint32_t limit = n < 64 ? n : 64;
+        uint64_t next = cursor;
+        for (uint32_t i = 0; i < limit; i++) {
+            if (own[i].res == &g_asagiri_own_res) return 1;
+            if (own[i].addr + own[i].size > next) next = own[i].addr + own[i].size;
+        }
+        if (next <= cursor) return 0;
+        remaining -= next - cursor;
+        cursor = next;
+    }
+    return 0;
+}
+
 static void* asagiri_cb_memory_find(void* user_data, uint64_t address, uint64_t length) {
     (void)user_data;
     if (address == 0 || length == 0 || address > UINT64_MAX - length) return NULL;
+    u8* mirror = NULL;
+    if (vk_own_asagiri_mirror(address, length, &mirror)) return mirror;
     return gmem_ptr_untracked(address, length);
+}
+
+/* Returns the first mapped run of [address, address + max_length) and its length, or NULL with length 0. */
+static void* asagiri_cb_memory_find_run(void* user_data, uint64_t address, uint64_t max_length, uint64_t* out_length) {
+    (void)user_data;
+    if (!out_length) {
+        WARN("asagiri: memory_find_run refused: out_length is NULL\n");
+        return NULL;
+    }
+    if (address == 0 || max_length == 0 || address > UINT64_MAX - max_length) {
+        *out_length = 0;
+        WARN("asagiri: memory_find_run refused: address=%llx length=%llx\n", (unsigned long long)address,
+             (unsigned long long)max_length);
+        return NULL;
+    }
+    u8* mirror = NULL;
+    if (vk_own_asagiri_mirror(address, max_length, &mirror)) {
+        if (mirror) {
+            *out_length = max_length;
+            return mirror;
+        }
+        const uint64_t remain = vk_own_asagiri_mirror_remaining(address);
+        if (remain) {
+            if (!vk_own_asagiri_mirror(address, remain, &mirror)) mirror = NULL;
+            *out_length = mirror ? remain : 0;
+            return mirror;
+        }
+        *out_length = 0;
+        return NULL;
+    }
+    uint64_t cpu = 0;
+    const uint64_t run = gmmu_run(address, max_length, &cpu);
+    if (run == 0) {
+        *out_length = 0;
+        return NULL;
+    }
+    if (__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) {
+        int seen = 0;
+        if (!vk_own_land_active()) {
+            vk_lock();
+            seen = asagiri_own_drop_asagiri_locked(cpu, run);
+            vk_unlock();
+        }
+        if (seen != 2) own_acquire(cpu, run);
+    }
+    *out_length = run;
+    return GP(cpu);
 }
 
 /* Caller holds the object lock. */
@@ -1212,12 +1311,42 @@ static asagiri_result asagiri_cb_submit_readback(void* user_data, asagiri_vulkan
     return ASAGIRI_RESULT_UNSUPPORTED;
 }
 
-/* The Asagiri interface v3 range_gpu_written callback is void: this stub only logs. */
+/* Marks [address, address + length) GPU-written: legacy caches take it, then each mapped run is trapped so a CPU
+   touch lands Asagiri's copy. An untrappable range logs once and leaves the explicit range reads as the fallback. */
 static void asagiri_cb_range_gpu_written(void* user_data, uint64_t address, uint64_t length) {
     (void)user_data;
-    (void)address;
-    (void)length;
-    LOG("asagiri: range_gpu_written not yet implemented\n");
+    if (address == 0 || length == 0 || address > UINT64_MAX - length) {
+        WARN("asagiri: range_gpu_written refused: address=%llx length=%llx\n", (unsigned long long)address,
+             (unsigned long long)length);
+        return;
+    }
+    gpu_mem_written(address, length);
+    if (!own_traps()) {
+        LOG_LIMIT(1, "asagiri: range_gpu_written cannot trap guest memory, explicit range reads stay the fallback\n");
+        return;
+    }
+    uint64_t offset = 0;
+    while (offset < length) {
+        uint64_t cpu = 0;
+        const uint64_t run = gmmu_run(address + offset, length - offset, &cpu);
+        if (!run) {
+            LOG_LIMIT(1, "asagiri: range_gpu_written skipped unmapped address=%llx length=%llx\n",
+                      (unsigned long long)(address + offset), (unsigned long long)(length - offset));
+            const uint64_t skip = GMMU_PAGE_SIZE - ((address + offset) & GMMU_PAGE_MASK);
+            const uint64_t remaining = length - offset;
+            offset += skip < remaining ? skip : remaining;
+            continue;
+        }
+        vk_lock();
+        const int result = own_begin(cpu, run, &g_asagiri_own_res, address + offset);
+        vk_unlock();
+        if (result != 0) {
+            LOG_LIMIT(1, "asagiri: range_gpu_written could not trap address=%llx length=%llx, explicit range reads "
+                         "stay the fallback\n",
+                      (unsigned long long)(address + offset), (unsigned long long)run);
+        }
+        offset += run;
+    }
 }
 
 /* Chooses a host memory type in preference order: cached, coherent, any visible. Returns 0 when none is visible. */
@@ -1282,6 +1411,7 @@ int nvn_asagiri_start(void) {
                 .size = sizeof(asagiri_callbacks),
                 .version = ASAGIRI_INTERFACE_VERSION,
                 .memory_find = asagiri_cb_memory_find,
+                .memory_find_run = asagiri_cb_memory_find_run,
                 .object_find = asagiri_cb_object_find,
                 .shader_get = asagiri_cb_shader_get,
                 .submission_done = asagiri_cb_submission_done,
@@ -1427,8 +1557,8 @@ void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t 
     if (!asagiri_object_event_init(nvn_kind, address, generation, &event)) return;
     asagiri* instance = asagiri_range_admit();
     if (!instance) return;
-    if (nvn_kind == NVN_OBJ_PROGRAM) nvn_asagiri_shader_cache_remove(address);
     const asagiri_result result = asagiri_object_removed(instance, &event);
+    if (nvn_kind == NVN_OBJ_PROGRAM) nvn_asagiri_shader_cache_remove(address);
     asagiri_range_leave();
     if (result != ASAGIRI_RESULT_OK)
         WARN("asagiri: object_removed failed kind=%u address=%llx generation=%u (result %d)\n", (unsigned)nvn_kind,
@@ -1686,14 +1816,54 @@ void nvn_asagiri_range_need_read(uint64_t address, uint64_t length) {
             offset += skip < remaining ? skip : remaining;
             continue;
         }
+        if (!vk_own_land_active() && __atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) {
+            vk_lock();
+            const int owned = asagiri_own_has_asagiri_locked(cpu, run);
+            vk_unlock();
+            if (owned) own_acquire(cpu, run);
+        }
         asagiri_range_send_admitted(instance, address + offset, run, 0);
         offset += run;
     }
     asagiri_range_leave();
 }
 
+/* Drops ownership of the bytes an overwrite replaces, under vk_lock: stale traps go without landing. */
+static void asagiri_own_drop_range(uint64_t address, uint64_t length) {
+    if (!__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE) || vk_own_land_active()) return;
+    vk_lock();
+    if (address == ASAGIRI_RANGE_ALL_ADDRESS && length == ASAGIRI_RANGE_ALL_LENGTH) {
+        if (AS_END > AS_BASE) asagiri_own_drop_asagiri_locked(AS_BASE, AS_END - AS_BASE);
+    } else {
+        uint64_t offset = 0;
+        while (offset < length) {
+            uint64_t cpu = 0;
+            const uint64_t run = gmmu_run(address + offset, length - offset, &cpu);
+            if (!run) {
+                const uint64_t skip = GMMU_PAGE_SIZE - ((address + offset) & GMMU_PAGE_MASK);
+                const uint64_t remaining = length - offset;
+                offset += skip < remaining ? skip : remaining;
+                continue;
+            }
+            asagiri_own_drop_asagiri_locked(cpu, run);
+            offset += run;
+        }
+    }
+    vk_unlock();
+}
+
+/* Drops ownership of a CPU span, under vk_lock: stale traps go without landing. */
+static void asagiri_own_drop_cpu(uint64_t cpu_address, uint64_t length) {
+    if (!cpu_address || !length) return;
+    if (!__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE) || vk_own_land_active()) return;
+    vk_lock();
+    asagiri_own_drop_asagiri_locked(cpu_address, length);
+    vk_unlock();
+}
+
 void nvn_asagiri_range_need_write(uint64_t address, uint64_t length) {
     if (!address || !length) return;
+    asagiri_own_drop_range(address, length);
     asagiri_range_send(address, length, 1);
 }
 
@@ -1702,6 +1872,7 @@ void nvn_asagiri_range_need_read_all(void) {
 }
 
 void nvn_asagiri_range_need_write_all(void) {
+    asagiri_own_drop_range(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
     asagiri_range_send(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH, 1);
 }
 
@@ -1731,6 +1902,7 @@ void nvn_asagiri_range_need_read_cpu(uint64_t cpu_address, uint64_t length) {
 }
 
 void nvn_asagiri_range_need_write_cpu(uint64_t cpu_address, uint64_t length) {
+    asagiri_own_drop_cpu(cpu_address, length);
     asagiri_range_send_cpu(cpu_address, length, 1);
 }
 
@@ -1770,14 +1942,17 @@ static void asagiri_range_defer_cpu(uint64_t cpu_address, uint64_t length) {
 
 void nvn_asagiri_range_defer_write(uint64_t address, uint64_t length) {
     if (!address || !length) return;
+    asagiri_own_drop_range(address, length);
     asagiri_range_defer_enqueue(ASAGIRI_DEFERRED_WRITE, address, length);
 }
 
 void nvn_asagiri_range_defer_write_cpu(uint64_t cpu_address, uint64_t length) {
+    asagiri_own_drop_cpu(cpu_address, length);
     asagiri_range_defer_cpu(cpu_address, length);
 }
 
 void nvn_asagiri_range_defer_write_all(void) {
+    asagiri_own_drop_range(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
     asagiri_range_defer_enqueue(ASAGIRI_DEFERRED_WRITE_ALL, ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
 }
 

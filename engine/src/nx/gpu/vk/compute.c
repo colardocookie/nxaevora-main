@@ -975,7 +975,7 @@ static int res_bind(u64 gva, u64 len, int written, VkBuffer* buf, u64* off, VkOw
     *made = NULL;
     if (!gva) return vk_buf_copy(0, len, buf, off);
     if (gmmu_run(gva, len, &cpu) == len && own_lookup(cpu, len, o, 2) == 1 && o[0].addr == cpu && o[0].size == len &&
-        !(o[0].res_off & (vk_stage_align() - 1))) {
+        o[0].res != &g_asagiri_own_res && !(o[0].res_off & (vk_stage_align() - 1))) {
         *buf = ((const VkOwnRes*)o[0].res)->buf;
         *off = o[0].res_off;
         return 1;
