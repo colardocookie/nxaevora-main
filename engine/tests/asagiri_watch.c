@@ -15,6 +15,10 @@ static unsigned calls;
 static u64 last_gpu, last_cpu, last_size;
 static u8 clean[8];
 static int paused, entered, second_done;
+static unsigned bulk_calls;
+static size_t bulk_span_count;
+static OwnWatchSpan bulk_spans_seen[1024];
+static int bulk_paused, bulk_entered, bulk_second_done;
 
 void logf_(int level, const char* fmt, ...) {
     (void)level;
@@ -142,9 +146,183 @@ static void concurrent_access(void) {
     assert(calls == before + 1 && !g_own_watch_any);
 }
 
+static int bulk_land(void* ctx, const OwnWatchSpan* spans, size_t count) {
+    assert(ctx == guest && spans && count > 0);
+    bulk_calls++;
+    bulk_span_count = count;
+    if (count <= sizeof bulk_spans_seen / sizeof *bulk_spans_seen)
+        memcpy(bulk_spans_seen, spans, count * sizeof *spans);
+    /* Re-entrant acquire while reading=1 must not deadlock. */
+    readwatch_runtime_begin(spans[0].cpu, spans[0].size);
+    if (__atomic_load_n(&bulk_paused, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&bulk_entered, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&bulk_paused, __ATOMIC_ACQUIRE)) {}
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (spans[i].cpu < sizeof guest && spans[i].size <= sizeof guest - spans[i].cpu)
+            memset(guest + spans[i].cpu, (int)(spans[i].gva >> 12), spans[i].size);
+    }
+    readwatch_runtime_end(spans[0].cpu, spans[0].size);
+    return 1;
+}
+
+static void bulk_disjoint_and_coalesce(void) {
+    /* 1,000 disjoint spans pushed in reverse order, run twice to exercise stash reuse. */
+    for (int round = 0; round < 2; round++) {
+        const unsigned calls_before = calls;
+        bulk_calls = 0;
+        bulk_span_count = 0;
+        own_watch_begin();
+        for (int i = 999; i >= 0; i--)
+            own_watch_write(4096u + (u64)i * 8u, 4u, 0x100000u + (u64)i * 8u, land, guest);
+        own_watch_flush_bulk(bulk_land, guest);
+        assert(bulk_calls == 1 && calls == calls_before && bulk_span_count == 1000 && !g_own_watch_any);
+        for (size_t i = 0; i < 1000; i++) {
+            assert(bulk_spans_seen[i].cpu == 4096u + (u64)i * 8u);
+            assert(bulk_spans_seen[i].size == 4u);
+            assert(bulk_spans_seen[i].gva == 0x100000u + (u64)i * 8u);
+        }
+    }
+
+    /* Same-GVA overlapping and adjacent spans merge into one span. Different-GVA adjacent spans stay separate. */
+    bulk_calls = 0;
+    bulk_span_count = 0;
+    own_watch_begin();
+    own_watch_write(32, 16, 0x2000, land, guest);
+    own_watch_write(40, 16, 0x2008, land, guest);
+    own_watch_write(56, 8, 0x2018, land, guest);
+    own_watch_write(24, 8, 0x1ff8, land, guest);
+    own_watch_write(64, 8, 0x9000, land, guest);
+    own_watch_flush_bulk(bulk_land, guest);
+    assert(bulk_calls == 1 && bulk_span_count == 2 && !g_own_watch_any);
+    assert(bulk_spans_seen[0].cpu == 24 && bulk_spans_seen[0].size == 40 && bulk_spans_seen[0].gva == 0x1ff8);
+    assert(bulk_spans_seen[1].cpu == 64 && bulk_spans_seen[1].size == 8 && bulk_spans_seen[1].gva == 0x9000);
+}
+
+static void bulk_cross_gva_alias_fallback(void) {
+    /* Direct A -> B -> A alias must fall back to exact publication order. */
+    memset(guest, 0, sizeof guest);
+    memset(clean, 0, sizeof clean);
+    bulk_calls = 0;
+    own_watch_begin();
+    own_watch_write(16, 8, 0x4000, land, guest);
+    own_watch_write(20, 8, 0x5000, land, guest);
+    own_watch_write(20, 2, 0x4004, land, guest);
+    own_watch_flush_bulk(bulk_land, guest);
+    assert(bulk_calls == 0);
+    assert(guest[16] == 4 && guest[19] == 4 && guest[20] == 4 && guest[21] == 4);
+    assert(guest[22] == 5 && guest[27] == 5 && !g_own_watch_any);
+
+    /* Transitive out-of-order overlap: S2 overlaps S0 across same-GVA S1.
+       S2 written first, then S0, then S1: fallback must restore seq order so S0 wins over S2. */
+    memset(guest, 0, sizeof guest);
+    bulk_calls = 0;
+    own_watch_begin();
+    own_watch_write(70, 10, 0x8000, land, guest);
+    own_watch_write(40, 60, 0x7000, land, guest);
+    own_watch_write(50, 10, 0x700a, land, guest);
+    own_watch_flush_bulk(bulk_land, guest);
+    assert(bulk_calls == 0 && !g_own_watch_any);
+    assert(guest[40] == 7 && guest[55] == 7 && guest[70] == 7 && guest[79] == 7 && guest[99] == 7);
+
+    /* Reverse seq order (S0, S1, S2): S2 written last must win at [70, 80). */
+    memset(guest, 0, sizeof guest);
+    bulk_calls = 0;
+    own_watch_begin();
+    own_watch_write(40, 60, 0x7000, land, guest);
+    own_watch_write(50, 10, 0x700a, land, guest);
+    own_watch_write(70, 10, 0x8000, land, guest);
+    own_watch_flush_bulk(bulk_land, guest);
+    assert(bulk_calls == 0 && !g_own_watch_any);
+    assert(guest[40] == 7 && guest[69] == 7 && guest[70] == 8 && guest[79] == 8 && guest[80] == 7);
+}
+
+static void bulk_live_and_empty_paths(void) {
+    /* Empty pending flush does not call bulk_land. */
+    bulk_calls = 0;
+    own_watch_begin();
+    own_watch_flush_bulk(bulk_land, guest);
+    assert(bulk_calls == 0 && !g_own_watch_any);
+
+    /* Pre-existing live watch forces fallback to per-item ordering. */
+    memset(guest, 0, sizeof guest);
+    bulk_calls = 0;
+    own_watch_write(8, 4, 0x1000, land, guest);
+    own_watch_begin();
+    own_watch_write(32, 4, 0x2000, land, guest);
+    own_watch_flush_bulk(bulk_land, guest);
+    assert(bulk_calls == 0 && guest[8] == 1 && guest[32] == 2 && !g_own_watch_any);
+
+    /* Context mismatch forces fallback. */
+    memset(guest, 0, sizeof guest);
+    bulk_calls = 0;
+    own_watch_begin();
+    own_watch_write(32, 4, 0x2000, land, guest);
+    own_watch_flush_bulk(bulk_land, guest + 1);
+    assert(bulk_calls == 0 && guest[32] == 2 && !g_own_watch_any);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI bulk_worker(void* submit)
+#else
+static void* bulk_worker(void* submit)
+#endif
+{
+    if (submit) {
+        own_watch_begin();
+        /* 80 non-coalescing spans cross PENDING_INLINE_CAP=64 so worker heap stash is exercised. */
+        for (int i = 79; i >= 0; i--) own_watch_write(128u + (u64)i, 1u, 0x6000u + (u64)i * 4u, land, guest);
+        own_watch_flush_bulk(bulk_land, guest);
+    } else {
+        assert(gr64(128) == UINT64_C(0x0606060606060606));
+        __atomic_store_n(&bulk_second_done, 1, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+static void bulk_concurrent_access(void) {
+    memset(guest, 0, sizeof guest);
+    bulk_calls = 0;
+    __atomic_store_n(&bulk_entered, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&bulk_second_done, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&bulk_paused, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    HANDLE submitter = CreateThread(NULL, 0, bulk_worker, guest, 0, NULL);
+    assert(submitter);
+#else
+    pthread_t submitter, reader;
+    assert(!pthread_create(&submitter, NULL, bulk_worker, guest));
+#endif
+    while (!__atomic_load_n(&bulk_entered, __ATOMIC_ACQUIRE)) {}
+#ifdef _WIN32
+    HANDLE reader = CreateThread(NULL, 0, bulk_worker, NULL, 0, NULL);
+    assert(reader);
+#else
+    assert(!pthread_create(&reader, NULL, bulk_worker, NULL));
+#endif
+    PmWait waiter;
+    while (!pm_waits(&waiter, 1)) assert(!__atomic_load_n(&bulk_second_done, __ATOMIC_ACQUIRE));
+    assert(!gr64(216)); /* An unrelated access outside [128, 208) proceeds during bulk readback. */
+    assert(!__atomic_load_n(&bulk_second_done, __ATOMIC_ACQUIRE));
+    __atomic_store_n(&bulk_paused, 0, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    assert(WaitForSingleObject(submitter, INFINITE) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(reader, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(submitter);
+    CloseHandle(reader);
+#else
+    assert(!pthread_join(submitter, NULL) && !pthread_join(reader, NULL));
+#endif
+    assert(bulk_calls == 1 && !g_own_watch_any);
+}
+
 int main(void) {
     partial_access();
     submission();
     concurrent_access();
+    bulk_disjoint_and_coalesce();
+    bulk_cross_gva_alias_fallback();
+    bulk_live_and_empty_paths();
+    bulk_concurrent_access();
     return 0;
 }

@@ -5,6 +5,7 @@
 #ifndef SNX_MEMORY_OWN_H
 #define SNX_MEMORY_OWN_H
 #include "common/cpu/aarch64/cpu.h"
+#include <stddef.h>
 
 /* guest bytes [addr, addr + size) whose contents are in the producer's resource res, from res_off on */
 typedef struct {
@@ -76,9 +77,14 @@ extern int g_own_any;
    The sole submitter brackets one submission with begin and flush (accepted)
    or cancel (rejected). The context must survive the end of that bracket. */
 typedef int (*OwnWatchLand)(void* ctx, u64 gva, u64 cpu, u64 size);
+typedef struct {
+    u64 cpu, size, gva;
+} OwnWatchSpan;
+typedef int (*OwnWatchBulkFn)(void* ctx, const OwnWatchSpan* spans, size_t count);
 void own_watch_begin(void);
 void own_watch_write(u64 cpu, u64 size, u64 gva, OwnWatchLand land, void* ctx);
 void own_watch_flush(void);
+void own_watch_flush_bulk(OwnWatchBulkFn bulk_land, void* ctx);
 void own_watch_cancel(void);
 /* Acquire before reading or partially overwriting a span. Raw AOT loads
    bypass this hook, so flush also lands the remainder before the syncpoint. */

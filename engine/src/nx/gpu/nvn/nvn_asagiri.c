@@ -1434,6 +1434,16 @@ static int asagiri_land(void* ctx, u64 gva, u64 cpu, u64 size) {
     return 1;
 }
 
+static int asagiri_land_all(void* ctx, const OwnWatchSpan* spans, size_t count) {
+    const asagiri_range range = {.size = (uint32_t)sizeof range,
+                                 .version = ASAGIRI_INTERFACE_VERSION,
+                                 .address = ASAGIRI_RANGE_ALL_ADDRESS,
+                                 .length = ASAGIRI_RANGE_ALL_LENGTH};
+    if (asagiri_range_need_read(ctx, &range) != ASAGIRI_RESULT_OK) return 0;
+    for (size_t i = 0; i < count; i++) gpu_mem_written_cpu(spans[i].cpu, spans[i].size);
+    return 1;
+}
+
 static void asagiri_cb_range_gpu_written(void* user_data, uint64_t address, uint64_t length) {
     (void)user_data;
     asagiri* instance = asagiri_instance_load();
@@ -1976,7 +1986,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     /* A raw guest load can bypass the CPU hooks. Land remaining writes before the completion callback
        can increment the guest syncpoint, including when the callback already ran during submission. */
     if (result == ASAGIRI_RESULT_OK)
-        own_watch_flush();
+        own_watch_flush_bulk(asagiri_land_all, instance);
     else
         own_watch_cancel();
     pm_lock(&g_asagiri_in_flight_lock);

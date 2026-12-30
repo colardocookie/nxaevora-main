@@ -59,6 +59,7 @@ static int failures;
 
 /* ------------------------------------------------------------ Asagiri and list mocks */
 static int sync_done, increments, mock_lists_lock_depth, expected_written;
+static unsigned mock_bulk_write_count;
 static u32 last_sync;
 static asagiri_vulkan_handle wait_handle, signal_handle;
 void syncpt_incr(u32 id) {
@@ -219,6 +220,10 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
             CHECK(g_asagiri_present_pending == submission->frame_number);
             if (target_inline) mock_info.callbacks.frame_done(NULL, submission->frame_number);
         }
+    }
+    if (mock_bulk_write_count) {
+        for (unsigned i = 0; i < mock_bulk_write_count; i++)
+            mock_info.callbacks.range_gpu_written(NULL, 0x100000u + (uint64_t)i * 64u, 32u);
     }
     if (sync_done) mock_info.callbacks.submission_done(NULL, submission->sync_token);
     if (mock_submit_result == ASAGIRI_RESULT_UNSUPPORTED && out_reason) *out_reason = "unsupported op";
@@ -982,6 +987,35 @@ static void test_shutdown_drain(void) {
     CHECK(nvn_asagiri_active() == 0);
 }
 
+static void test_bulk_write_flush(void) {
+    const uint64_t handle = 1;
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    mock_serialize_calls = 0;
+    mock_range_read_calls = 0;
+    mock_range_read_result = ASAGIRI_RESULT_OK;
+    mock_written = 0;
+    mock_bulk_write_count = 128;
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
+    mock_bulk_write_count = 0;
+    CHECK(mock_range_read_calls == 1);
+    CHECK(mock_range_read_instance == mock_created);
+    CHECK(mock_range_read_last.address == ASAGIRI_RANGE_ALL_ADDRESS);
+    CHECK(mock_range_read_last.length == ASAGIRI_RANGE_ALL_LENGTH);
+    CHECK(mock_written == 128);
+    CHECK(!g_own_watch_any);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    /* A failed bulk readback must return 0 without marking gpu_mem_written_cpu. */
+    const OwnWatchSpan spans[2] = {{0x100000, 32, 0x100000}, {0x100040, 32, 0x100040}};
+    mock_range_read_result = ASAGIRI_RESULT_UNSUPPORTED;
+    mock_range_read_calls = 0;
+    mock_written = 0;
+    CHECK(asagiri_land_all(mock_created, spans, 2) == 0);
+    CHECK(mock_range_read_calls == 1 && mock_written == 0);
+    mock_range_read_result = ASAGIRI_RESULT_OK;
+    nvn_asagiri_shutdown();
+}
+
 int main(void) {
     set_vulkan_handles();
     test_inactive();
@@ -999,6 +1033,8 @@ int main(void) {
     test_budget_exhausted_and_fallback();
     test_shutdown_timeout_leaks();
     test_shutdown_drain();
+    start_asagiri();
+    test_bulk_write_flush();
     start_asagiri();
     test_present();
     if (failures) {
