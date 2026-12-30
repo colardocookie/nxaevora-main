@@ -580,8 +580,10 @@ static VkCommandBuffer frame_upload_cb(Frame* f) {
     return vk_vcache_flush(f->ucbs[f->icb]);
 }
 
-/* the frame's commands submitted, waiting for xw and signaling xs besides the graphics timeline (one each at most) */
-static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo* xs, int land) {
+/* the frame's commands submitted, waiting for xw and xw2 and signaling xs besides the graphics timeline (one each
+   at most, and the graphics timeline wait may add one more) */
+static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo* xw2, const VkSemaphoreSubmitInfo* xs,
+                   int land) {
     SNX_ZONE(z_submit, "vk submit");
     vk_barrier_mark_dirty();
     const int why = __atomic_exchange_n(&g_perf_submit_why, SW_OTHER, __ATOMIC_RELAXED); /* PERF_TIMES: the site */
@@ -594,13 +596,14 @@ static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo*
     /* staging memory may not be host coherent: the host writes are made visible to the GPU here */
     if (f->stage.mem) vmaFlushAllocation(g_vk.vma, f->stage.mem, 0, VK_WHOLE_SIZE);
     if (f->output.mem) vmaFlushAllocation(g_vk.vma, f->output.mem, 0, VK_WHOLE_SIZE);
-    VkSemaphoreSubmitInfo w[2];
+    VkSemaphoreSubmitInfo w[3];
     u32 nw = 0;
     if (g_after[0].semaphore) { /* at most one of the two: vk_submit_after's comes with no other */
         xw = &g_after[0];
         xs = &g_after[1];
     }
     if (xw) w[nw++] = *xw;
+    if (xw2) w[nw++] = *xw2;
     if (g_vk_cs_wait_value) { /* draws read compute results on the GPU: after that batch */
         w[nw++] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
                                           .semaphore = g_vk_csem,
@@ -639,14 +642,23 @@ void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore s
                                .stageMask = wait_stage};
     VkSemaphoreSubmitInfo s = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = signal,
                                .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-    submit(wait ? &w : NULL, signal ? &s : NULL, 1);
+    submit(wait ? &w : NULL, NULL, signal ? &s : NULL, 1);
+}
+void vk_submit_waits(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore wait2, VkSemaphore signal) {
+    VkSemaphoreSubmitInfo w1 = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = wait,
+                                .stageMask = wait_stage};
+    VkSemaphoreSubmitInfo w2 = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = wait2,
+                                .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    VkSemaphoreSubmitInfo s = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = signal,
+                               .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    submit(wait ? &w1 : NULL, wait2 ? &w2 : NULL, signal ? &s : NULL, 1);
 }
 /* Ownership readback runs while its ranges are marked landing. Flush only an
    open command buffer: starting/recycling a frame or landing completed results
    here could acquire those same ranges and wait for this thread itself. */
 void vk_submit_for_readback(void) {
     if (g_fr[g_cur].recording)
-        submit(NULL, NULL, 0);
+        submit(NULL, NULL, NULL, 0);
     else
         __atomic_store_n(&g_perf_submit_why, SW_OTHER, __ATOMIC_RELAXED); /* no submission: no site left over */
     vk_rec_sync(); /* the immediate copy must follow the recorder's queue calls */
@@ -726,7 +738,7 @@ void vk_frame_check(void) {
                                                                           : plat_ns() - g_sub_ns,
                                                        g_perf_submit_ns)) {
         perf_submit_why(SW_SLICE);
-        submit(NULL, NULL, 1);
+        submit(NULL, NULL, NULL, 1);
     }
 }
 

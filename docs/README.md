@@ -53,6 +53,7 @@ AI agents. They are kept as history. They are not a specification and can be out
 - [jit-analysis.md](records/analysis/jit-analysis.md): why the game reached code that the AOT module lacked.
 - [stutter-analysis.md](records/analysis/stutter-analysis.md): the short stops of the game. Stopped by the user.
 - [crash-analysis.md](records/analysis/crash-analysis.md): the crash of 2026-10-31. The cause is not found.
+- [fps-victor-compare.md](records/analysis/fps-victor-compare.md): why the frame rate of NXAevora differs from PokeLA-Victor.
 
 ### archive
 

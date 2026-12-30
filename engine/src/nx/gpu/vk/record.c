@@ -258,7 +258,7 @@ void vk_rec_upload_begin(VkCommandBuffer ucb) {
 
 typedef struct {
     VkCommandBuffer cb, ucb;
-    VkSemaphoreSubmitInfo w[2], s[2];
+    VkSemaphoreSubmitInfo w[3], s[2];
     u32 nw, ns;
     VkSemaphore timeline;
     u64 value;

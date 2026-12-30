@@ -202,6 +202,12 @@ u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem);
    The frame goes on: its staging, pools and deferred resources live until vk_frame_next and its slot's next use.
    Either semaphore may be VK_NULL_HANDLE */
 void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore signal);
+/* vk_submit with a second external wait semaphore, waited at all commands; either wait may be VK_NULL_HANDLE */
+void vk_submit_waits(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore wait2, VkSemaphore signal);
+/* Presents a caller-owned image in the window: blits it to the swapchain with the engine UI and menu, waits on
+   semaphore when it is not VK_NULL_HANDLE, moves the image from *layout to TRANSFER_SRC_OPTIMAL and writes that layout
+   back. Takes vk_lock. Returns 1 when the frame advanced, 0 otherwise. */
+int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout, u32 w, u32 h, u32 transform, int game);
 void vk_submit_for_readback(void);
 /* Submits count command buffers to the graphics queue with fence, under only g_vk_queue_lock: the caller runs
    vk_rec_sync() before submitting so the submit is ordered after the recorder. Any thread. Returns vkQueueSubmit2's
@@ -751,6 +757,14 @@ void vk_own_res_unref(VkOwnRes* r);
    where the host can't trap them, landed at once (the GPU waited for). Under vk_lock */
 void vk_own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off);
 void vk_own_publish_gva(u64 gva, u64 size, VkOwnRes* r);
+/* The sentinel resource of Asagiri-owned ranges: retain and release do nothing, res_off is the GVA */
+extern VkOwnRes g_asagiri_own_res;
+/* 1 while this thread lands an Asagiri range: *out is its mirror pointer for [addr, addr + length), or NULL */
+int vk_own_asagiri_mirror(u64 addr, u64 length, u8** out);
+/* bytes from addr to the end of the mirror while this thread lands an Asagiri range; 0 when inactive or out of range */
+u64 vk_own_asagiri_mirror_remaining(u64 addr);
+/* 1 while this thread runs own_land */
+int vk_own_land_active(void);
 /* guest bytes [gva, gva + size) (by GPU address) for the GPU to read, without landing what it holds: the CPU's
    copied into host (staging memory at `at` in buf), the GPU's copied into buf there by the GPU, recorded in the
    frame's command buffer with the barriers that order them. vk_cpu_read is the same by guest CPU address. Under
