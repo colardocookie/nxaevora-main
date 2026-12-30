@@ -1104,6 +1104,9 @@ int snx_main(int argc, char** argv) {
         int dynamic_vi_bad;
         g_perf_dynamic_vi = vk_dynamic_vi_parse(getenv("SNX_ARCEUS_PERF_DYNAMIC_VI"), &dynamic_vi_bad);
         if (dynamic_vi_bad) WARN("SNX_ARCEUS_PERF_DYNAMIC_VI expects 0 or 1, keeping off\n");
+        int desc_recycle_bad;
+        g_perf_desc_recycle = vk_desc_recycle_parse(getenv("SNX_ARCEUS_PERF_DESC_RECYCLE"), &desc_recycle_bad);
+        if (desc_recycle_bad) WARN("SNX_ARCEUS_PERF_DESC_RECYCLE expects 0 or 1, keeping off\n");
         int blit_bad;
         g_perf_blit_async = vk_blit_async_parse(apple_perf_env("SNX_ARCEUS_PERF_BLIT_ASYNC", "1"), &blit_bad);
         if (blit_bad) WARN("SNX_ARCEUS_PERF_BLIT_ASYNC expects 0 or 1, keeping off\n");

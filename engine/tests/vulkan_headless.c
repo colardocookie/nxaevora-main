@@ -1594,6 +1594,7 @@ static int check_sample_peek(void) {
 
 int main(int argc, char** argv) {
     g_perf_dynamic_vi = vk_dynamic_vi_parse(getenv("SNX_ARCEUS_PERF_DYNAMIC_VI"), NULL);
+    g_perf_desc_recycle = vk_desc_recycle_parse(getenv("SNX_ARCEUS_PERF_DESC_RECYCLE"), NULL);
     if (getenv("SNX_TEST_ATLAS_ONLY")) setvbuf(stdout, NULL, _IONBF, 0);
     const u32 w = 32, h = 16;
     const u64 address = HEAP_BASE;

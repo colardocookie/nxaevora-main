@@ -23,6 +23,7 @@ shared = {
     "PERF_STAGE_HASH_SKIP", "PERF_TEX_BIND_FAST", "PERF_BIND_DEDUPE",
 }
 modes = {
+    "PERF_DESC_RECYCLE": (0, 1),
     "PERF_DYNAMIC_VI": (0, 1),
     "PERF_CAPTURE_COUNTS": (0, 2),
     "PERF_WW_FAST": (0, 15),
@@ -119,6 +120,7 @@ static void plat_affinity_init(int mode) { g_perf_win_affinity = mode; }
 static int g_perf_write_subpage = -1;
 static void gpu_set_write_subpage(int mode) { g_perf_write_subpage = mode; }
 int main(void) {
+    int g_perf_desc_recycle;
     int g_perf_dynamic_vi;
     int g_perf_overlap;
     int g_perf_replay_fast, g_macro_instances;

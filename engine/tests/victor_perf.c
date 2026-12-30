@@ -22,6 +22,7 @@ static void check_parse(int (*parse)(const char*, int*)) {
 
 int main(void) {
     check_parse(vk_dynamic_vi_parse);
+    check_parse(vk_desc_recycle_parse);
     PipeKey live, saved;
     memset(&live, 1, sizeof live);
     memcpy(&saved, &live, sizeof live);

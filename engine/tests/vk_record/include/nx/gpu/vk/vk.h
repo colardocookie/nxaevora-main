@@ -281,6 +281,7 @@ typedef int (*VkRecDirect)(VkCommandBuffer cb, void* user);
 int vk_rec_direct(VkCommandBuffer cb, VkRecBefore before, VkRecDirect direct, void* user);
 VkResult vk_rec_present(VkSwapchainKHR sc, u32 idx, VkSemaphore wait);
 VkResult vk_rec_present_result(void);
+extern int g_perf_desc_recycle;
 VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWriteDescriptorSet* w);
 void vk_rec_frame_reset(u32 slot);
 u32 vk_rec_frame_sets(u32 slot);
