@@ -34,8 +34,7 @@ PokeL-ARecomp base) are MIT licensed.
 ### Method
 
 Both ports were run on 2026-12-30 on a Jubilife Village walk at `2560x1440`. PokeLA-Victor ran in true 60 FPS mode
-(`fps60=1`, present interval `1`, vsync off mailbox, `128 MB` transform-feedback mirror on). NXAevora ran at internal
-`2560x1440` with perf experiment level 2 and XFB hold off. A contrast run on NXAevora with the transform-feedback
+(`fps60=1`, present interval `1`, vsync off mailbox, `128 MB` transform-feedback mirror on). NXAevora ran at internal `2560x1440` with the default frame limit `fps_limit=game` (the game's own pace: the game asks for swap interval `2`, which paces the game at 30 FPS), perf experiment level 2 and XFB hold off. A contrast run on NXAevora with the transform-feedback
 hold disabled gave no FPS gain, so that hold is not the bottleneck.
 
 ### Comparison
@@ -52,8 +51,7 @@ hold disabled gave no FPS gain, so that hold is not the bottleneck.
 ### Reading
 
 The measurement supports causes 1 to 3. The PokeLA-Victor memory and data path (zero-copy host import, device-local
-vertex cache, and transform-feedback mirror) keeps the game's own sync waits cheap. The NXAevora GMMU copies and
-per-draw buffer checks make the game's own `nvnSyncWait` block about `19 ms` per frame.
+vertex cache, and transform-feedback mirror) keeps the game's own sync waits cheap. The measurement shows where the NXAevora frame time goes: about `19 ms` per frame inside the game's own `nvnSyncWait` handler `h_sync_wait`, which captures the full call, including a wait for a frame post or a syncpoint. Which mechanism inside that wait costs the time is not isolated by this measurement. The GMMU copies and the per-draw buffer checks (causes 1 and 2) are hypotheses for it, from the code analysis, not from an isolated measurement.
 
 ## Caveats
 
