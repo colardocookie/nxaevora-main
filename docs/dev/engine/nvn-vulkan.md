@@ -76,19 +76,33 @@ To track object lifetimes for native recording without changing legacy `generati
 
 `nvn_objtab_put` sets a fresh non-zero `native_epoch` and skips 0 on wrap, while `nvn_objtab_remove` sets `native_finalized = 1`. `h_buffer_initialize` calls `nvn_objtab_native_reinit` and `h_buffer_finalize` calls `nvn_objtab_native_finalize`. Texture pool initialization and sampler pool initialization call `nvn_objtab_native_reinit`, and `h_texture_pool_finalize`, `h_sampler_pool_finalize` and `h_texture_finalize` call `nvn_objtab_native_finalize`. `NvnTexture` records `pool_generation` and `DescriptorPoolRec` records `memory_pool_generation`. `CommandBufferRec` tracks `texture_pool_native_epoch`; `command_pool_track` copies the cached native epoch from the pool tracker, and `command_resolve_texture` validates the tracked epoch with `nvn_objtab_native_valid`.
 
-Unit 5 E1 routes NVN memory-range changes to Asagiri with memory finding, range read and write helpers, CPU alias collection, the all-range sentinel, and flush and invalidate forwarding. Locked Vulkan range calls are deferred to `vk_let_go`. GPU map and unmap acquire `virtual_map_lock` while `objs_lock` is released. The tests run with `SNX_ASAGIRI` set to `OFF` and use mocks. They verify parts of the surrounding routing, not the active Asagiri range paths. `ON` build and test support remains tracked in issue #362.
+The bridge uses the public Asagiri v3 interface. CPU memory access reports each GPU alias, and a full flush uses the all-range sentinel. Writes requested under the Vulkan lock wait until `vk_let_go`. Readback can run during a mapping change, so `memory_find` calls `gmem_host` without acquiring the object lock or changing memory ownership. External queue submissions use only the Vulkan queue lock.
+
+The runtime disables native recording when the build lacks Asagiri. In a native recording, a failed copy restores the original ops, marks, side records and texture pool metadata. It releases each reference acquired for a copied call. A pool replacement reports removal before releasing the old mappings. Descriptor writes, virtual page changes and sync transitions report the affected object generation after unlocking. A posted frame can already be gone at this point, so the queue keeps the sync addresses and generations separately.
+
+The recorder publishes each graphics timeline value after handing its signal to Vulkan. Before submitting a wait on that same queue, the bridge checks that the recorder has handed off the signal. A readback can already hold the renderer lock, so the check uses an atomic load and runs before taking the queue lock.
+
+Mapping changes, renderer idle and reset drain submitted work before taking the Vulkan lock. They skip jobs still recording, which can need access to the object table. Once queue submission starts, the bridge waits for the driver to return before waiting on the fence. Completion defers recycling until all concurrent waits finish.
+
+At the end of recording the host serializes lists without calls before taking the list store lock. A submission takes the lock once to resolve handles and pin cached lists. The bytes remain valid until the renderer returns from submission. The host releases all pins even if a later handle fails. When a called list would exceed the remaining op budget, the serializer walks it to emit the same prefix as an uncached call. Each list tracks the last texture pool in replay order. At the nesting limit the host walks the calls up to the depth limit.
+
+The bridge translates all six shader stages and reads indirect branch targets from the stage's constant buffer. It reports early fragment tests, full image dimensions and shared texture array bindings. Program removal notifies Asagiri before retiring cached shaders.
+
+The translator expects an 80-byte shader header. Compute code starts with instructions, so the bridge supplies a zero header and reads up to 64 KiB of code. A valid mapped compute declaration limits the read further. Graphics shaders retain their original header and 128 KiB window. Two reusable buffers hold code between translations and are freed at shutdown.
 
 ### The frame job and the replay
 
 `nvnQueueSubmitCommands` adds the lists to the pending frame of the queue. `nvnQueueFlush`, `nvnQueueFinish`, `nvnQueuePresentTexture`, a fence with the flush-for-CPU flag and a submit with such a fence call `queue_post_frame`. It promises one syncpoint increment and sets the fence values. The caller then queues `frame_run` with `gpu_call`.
 
-The GPU thread runs `frame_run`:
+The GPU thread first tries `frame_asagiri` for both flushes and presents. An accepted job advances its syncpoint once on completion. Only an accepted last submission advances the frame number. Before signaling an empty job or starting legacy replay after a refusal, the GPU thread drains all earlier jobs, including those still recording. It saves the queue initialization words for the first legacy job and clears them on reset or shutdown.
+
+An accepted Asagiri job skips `frame_show` and still runs `frame_finish`. Native display output requires a renderer target handoff. The following steps describe the legacy path in `frame_run`.
 
 1. `frame_begin` starts the frame.
 2. `frame_read_parts` reads the window or the texture target. A flush job skips this step.
-3. `frame_replay_init` replays the queue init macro words, in the first job of a queue only.
+3. `frame_legacy_init` replays any saved initialization words before the current job's macro stream.
 4. `frame_set_target` binds the window or the texture target. A flush job skips this step.
-5. `frame_replay_lists` calls `nvn_replay_list` for each submitted list.
+5. `frame_replay_lists_legacy` calls `nvn_replay_list` for each submitted list.
 6. `frame_end` ends the stream and increments the queue syncpoint.
 7. `frame_show` presents a window image through `g_renderer->present_buffer`. A flush job skips this step.
 8. `frame_finish` frees the image state and the list references.

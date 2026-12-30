@@ -199,9 +199,12 @@ u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem);
    Either semaphore may be VK_NULL_HANDLE */
 void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore signal);
 void vk_submit_for_readback(void);
-/* Submits count command buffers to the graphics queue with fence, under only g_vk_queue_lock: the caller runs
-   vk_rec_sync() before submitting so the submit is ordered after the recorder. Any thread. Returns vkQueueSubmit2's
-   result. */
+/* Any thread. Only the graphics queue lock is taken. Wait on the graphics timeline without advancing it.
+   The extended form also accepts semaphore-only or fence-only submissions. */
+VkResult vk_submit_external_cbs_ex(const VkCommandBuffer* cbs, u32 count,
+                                   const VkSemaphoreSubmitInfo* waits, u32 wait_count,
+                                   const VkSemaphoreSubmitInfo* signals, u32 signal_count,
+                                   VkFence fence);
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence);
 /* the next submission waits for a timeline semaphore of someone else's (FFmpeg's picture's) at one value and signals
    it at another: whichever submit comes next takes them, so commands recorded from now on never run before the wait */
@@ -316,6 +319,7 @@ void vk_rec_begin(VkCommandBuffer cb); /* begins cb, the frame's command buffer 
 void vk_rec_submit(VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw, const VkSemaphoreSubmitInfo* s,
                    u32 ns);
 void vk_rec_sync(void);        /* until everything queued is recorded and submitted */
+int vk_rec_wait_queued(u64 value); /* until the graphics signal is submitted, 0 if it cannot be issued */
 void vk_rec_queue(VkQueue q);  /* before submitting to or presenting on q outside the ring (vk_lock) */
 /* Under vk_lock. A queued present may still need the window thread to dispatch a message. */
 int vk_wsi_present_pending(void);

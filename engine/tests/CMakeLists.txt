@@ -928,7 +928,7 @@ add_executable(snx-test-nvn-asagiri-objects nvn/nvn_asagiri_objects.c
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_objtab.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c")
 snx_test_target(snx-test-nvn-asagiri-objects 11)
 if(NOT WIN32)
-    target_link_libraries(snx-test-nvn-asagiri-objects PRIVATE m)
+    target_link_libraries(snx-test-nvn-asagiri-objects PRIVATE m Threads::Threads)
 endif()
 add_test(NAME nvn_asagiri_objects COMMAND snx-test-nvn-asagiri-objects)
 if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
@@ -1164,7 +1164,7 @@ if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     endif()
     add_test(NAME ww_fast_buffer COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ww_fast.py"
              "${CMAKE_C_COMPILER}")
-    foreach(t capture_batch_draw stage_memo_draw bls_shadow_scale perf_slice_begin perf_frames vfog_setting barrier_record compute_submit dyn_ubo_bind own_arena_cache defer_clear copyable_cache image_pages rt_sample_hash rt_blit_src async_pipeline_lookup dual_src_key pipe_overlap apple_perf_defaults)
+    foreach(t asagiri_queue capture_batch_draw stage_memo_draw bls_shadow_scale perf_slice_begin perf_frames vfog_setting barrier_record compute_submit dyn_ubo_bind own_arena_cache defer_clear copyable_cache image_pages rt_sample_hash rt_blit_src async_pipeline_lookup dual_src_key pipe_overlap apple_perf_defaults)
         add_test(NAME ${t} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/${t}.py"
                  "${CMAKE_C_COMPILER}")
     endforeach()

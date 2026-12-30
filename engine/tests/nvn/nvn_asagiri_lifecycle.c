@@ -57,11 +57,9 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
     return ASAGIRI_RESULT_OK;
 }
 
-/* The shared header defines a fixed VK_SUCCESS submit mock. Rename it so this test can drive the result. */
-#define vk_submit_external_cbs asagiri_lifecycle_unused_submit
-#define NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT 1
+/* This test drives the readback submit result. */
+#define ASAGIRI_LIFECYCLE_TEST
 #include "nvn_asagiri_test_mocks.h"
-#undef vk_submit_external_cbs
 
 static VkPhysicalDeviceMemoryProperties mock_memory_properties;
 static int mock_memory_properties_calls;
@@ -78,7 +76,6 @@ static uint32_t mock_submit_count;
 static VkCommandBuffer mock_submit_cb;
 static VkFence mock_submit_fence;
 
-VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence);
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
     mock_submit_calls++;
     mock_submit_count = count;

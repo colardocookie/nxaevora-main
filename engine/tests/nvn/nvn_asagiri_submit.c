@@ -38,9 +38,13 @@ static void* count_calloc(size_t n, size_t size) {
     if (mock_allocations == fail_allocation) return NULL;
     return calloc(n, size);
 }
+static int fail_snapshot;
+static void* submit_malloc(size_t n) { return fail_snapshot ? NULL : malloc(n); }
+#define malloc submit_malloc
 #define calloc count_calloc
 #include "nx/gpu/nvn/nvn_asagiri.c"
 #undef calloc
+#undef malloc
 
 enum { MOCK_MAX_LISTS = 8, MOCK_MAX_CBS = 32, MOCK_SERIALIZED_BASE_BYTES = 24 };
 
@@ -54,6 +58,13 @@ static int failures;
     } while (0)
 
 /* ------------------------------------------------------------ Asagiri and list mocks */
+static int sync_done, increments;
+static u32 last_sync;
+static asagiri_vulkan_handle wait_handle, signal_handle;
+void syncpt_incr(u32 id) {
+    ++increments;
+    last_sync = id;
+}
 static int mock_create_calls, mock_destroy_calls, mock_submit_calls;
 static asagiri_result mock_create_result, mock_submit_result;
 static asagiri_create_info mock_info;
@@ -68,6 +79,8 @@ static NvnListStore mock_store;
 static PMutex mock_lists_lock = PMUTEX_INIT;
 static int mock_lists_lock_depth;
 static NvnOpList mock_oplist;
+static NvnOpList flat[3];
+static int pin_test, refs, unrefs, lock_calls, saturated;
 static const void* mock_expected_data[MOCK_MAX_LISTS];
 static size_t mock_expected_used[MOCK_MAX_LISTS];
 
@@ -100,9 +113,14 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
     mock_submit_calls++;
     mock_submitted_instance = instance;
     mock_rec_sync_at_submit = mock_vk_rec_sync_calls;
+    if (pin_test) CHECK(lock_calls == 1 && refs == (saturated ? 1 : 2) && !unrefs);
     CHECK(mock_lists_lock_depth == 0);
     if (submission) {
         mock_submission = *submission;
+        if (submission->wait_semaphore_count)
+            wait_handle = *submission->wait_semaphores;
+        if (submission->signal_semaphore_count)
+            signal_handle = *submission->signal_semaphores;
         uint32_t n = submission->command_list_count < MOCK_MAX_LISTS ? submission->command_list_count : MOCK_MAX_LISTS;
         for (uint32_t i = 0; i < n; i++) mock_submission_lists[i] = submission->command_lists[i];
     }
@@ -110,6 +128,7 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
         const asagiri_vulkan_handle cb = 123;
         mock_info.callbacks.command_buffers_ready(NULL, submission->sync_token, &cb, 1);
     }
+    if (sync_done) mock_info.callbacks.submission_done(NULL, submission->sync_token);
     if (mock_submit_result == ASAGIRI_RESULT_UNSUPPORTED && out_reason) *out_reason = "unsupported op";
     return mock_submit_result;
 }
@@ -117,21 +136,39 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
 void pm_lock_shared(PMutex* m) { (void)m; }
 void pm_unlock_shared(PMutex* m) { (void)m; }
 void pm_lock(PMutex* m) {
-    if (m == &mock_lists_lock) mock_lists_lock_depth++;
+    if (m == &mock_lists_lock) mock_lists_lock_depth++, lock_calls++;
 }
 
+static uint64_t ready_on_unlock;
 void pm_unlock(PMutex* m) {
     if (m == &mock_lists_lock) mock_lists_lock_depth--;
+    if (m == &g_asagiri_in_flight_lock && ready_on_unlock) {
+        const uint64_t token = ready_on_unlock;
+        ready_on_unlock = 0;
+        asagiri_cb_command_buffers_ready(NULL, token, NULL, 0);
+    }
 }
 
 NvnListStore* nvn_asagiri_lists_store(void) { return &mock_store; }
 PMutex* nvn_asagiri_lists_lock(void) { return &mock_lists_lock; }
+
+int nvn_list_ref(NvnListStore* store, uint64_t handle) {
+    CHECK(store == &mock_store && mock_lists_lock_depth == 1 && (handle == 1 || handle == 3));
+    if (saturated && handle == 1) return 0;
+    refs++;
+    return 1;
+}
+void nvn_list_unref(NvnListStore* store, uint64_t handle) {
+    CHECK(store == &mock_store && mock_lists_lock_depth == 1 && (handle == 1 || handle == 3));
+    unrefs++;
+}
 
 const NvnOpList* nvn_list_find(const NvnListStore* store, uint64_t handle) {
     (void)store;
     (void)handle;
     mock_find_calls++;
     CHECK(mock_lists_lock_depth > 0);
+    if (pin_test) return handle && handle <= 3 ? &flat[handle - 1] : NULL;
     return &mock_oplist;
 }
 
@@ -210,7 +247,6 @@ static void mock_vkDestroyFence(VkDevice device, VkFence fence, const VkAllocati
 }
 
 PFN_vkCreateFence vkCreateFence = mock_vkCreateFence;
-#include "nvn_asagiri_fence_mocks.h"
 PFN_vkDestroyFence vkDestroyFence = mock_vkDestroyFence;
 
 static int mock_vk_lock_calls, mock_vk_unlock_calls;
@@ -249,6 +285,9 @@ static VkCommandBuffer mock_submit_cbs[MOCK_MAX_CBS];
 static VkFence mock_submit_fence;
 static VkResult mock_queue_submit_result;
 
+static VkSemaphoreSubmitInfo last_wait, last_signal;
+static u32 waits_seen, signals_seen;
+
 static VkResult mock_vkQueueSubmit2(VkQueue queue, uint32_t submit_count, const VkSubmitInfo2* submits, VkFence fence) {
     mock_queue_submit_calls++;
     mock_submit_queue = queue;
@@ -259,6 +298,10 @@ static VkResult mock_vkQueueSubmit2(VkQueue queue, uint32_t submit_count, const 
     CHECK(mock_vk_queue_lock_depth > 0);
     if (submits && submit_count > 0) {
         const VkSubmitInfo2* s = &submits[0];
+        waits_seen = s->waitSemaphoreInfoCount;
+        signals_seen = s->signalSemaphoreInfoCount;
+        if (waits_seen) last_wait = s->pWaitSemaphoreInfos[0];
+        if (signals_seen) last_signal = s->pSignalSemaphoreInfos[0];
         mock_submit_cb_count = s->commandBufferInfoCount;
         if (s->commandBufferInfoCount) CHECK(s->pCommandBufferInfos != NULL);
         const uint32_t n = s->commandBufferInfoCount < MOCK_MAX_CBS ? s->commandBufferInfoCount : MOCK_MAX_CBS;
@@ -273,16 +316,6 @@ PFN_vkQueueSubmit2 vkQueueSubmit2 = mock_vkQueueSubmit2;
 void gmem_read_code_raw(u64 gva, void* dst, u64 size) {
     (void)gva;
     if (dst && size) memset(dst, 0, (size_t)size);
-}
-
-static u8 mock_gmem_ptr_buffer[0x3000];
-
-u8* gmem_ptr_untracked(u64 gva, u64 size) {
-    if (gva >= 0x100000ull && gva - 0x100000ull < 0x2000ull && size <= 0x2000ull - (gva - 0x100000ull))
-        return mock_gmem_ptr_buffer + (gva - 0x100000ull);
-    if (gva >= 0x104000ull && gva - 0x104000ull < 0x1000ull && size <= 0x1000ull - (gva - 0x104000ull))
-        return mock_gmem_ptr_buffer + 0x2000ull + (gva - 0x104000ull);
-    return NULL;
 }
 
 void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
@@ -320,7 +353,11 @@ u64 nvn_memory_pool_map(u32 flags, u64 cpu_va) {
     return cpu_va;
 }
 
-VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
+VkResult vk_submit_external_cbs_ex(const VkCommandBuffer* cbs, u32 count,
+                                   const VkSemaphoreSubmitInfo* waits, u32 wait_count,
+                                   const VkSemaphoreSubmitInfo* signals, u32 signal_count,
+                                   VkFence fence) {
+    CHECK(count <= MOCK_MAX_CBS);
     VkCommandBufferSubmitInfo cb_infos[MOCK_MAX_CBS];
     const uint32_t n = count < MOCK_MAX_CBS ? count : MOCK_MAX_CBS;
     for (uint32_t i = 0; i < n; i++) {
@@ -333,11 +370,62 @@ VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence f
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
         .commandBufferInfoCount = n,
         .pCommandBufferInfos = n ? cb_infos : NULL,
+        .waitSemaphoreInfoCount = wait_count,
+        .pWaitSemaphoreInfos = waits,
+        .signalSemaphoreInfoCount = signal_count,
+        .pSignalSemaphoreInfos = signals,
     };
     vk_queue_lock();
     const VkResult r = vkQueueSubmit2(g_vk.gfx, 1u, &si, fence);
     vk_queue_unlock();
     return r;
+}
+
+VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
+    CHECK(count && cbs);
+    return vk_submit_external_cbs_ex(cbs, count, NULL, 0, NULL, 0, fence);
+}
+
+static void test_frame_sync(void) {
+    const uint64_t handle = 1;
+    NvnAsagiriSubmitReq req = {.handles = &handle, .count = 1, .has_syncpoint = 1, .syncpoint_id = 7};
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    mock_serialize_calls = 0;
+    for (int i = 0; i < 4; ++i) {
+        req.is_frame_last = i == 2;
+        sync_done = i == 1;
+        CHECK(nvn_asagiri_submit_frame_ex(&req));
+        CHECK(mock_submission.is_frame_last == (unsigned)(i == 2));
+        CHECK(mock_submission.frame_number == (i == 3 ? 2u : 1u));
+        if (!sync_done) {
+            CHECK(increments == i);
+            asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+        }
+        CHECK(increments == i + 1 && last_sync == 7);
+    }
+    req.is_frame_last = sync_done = 1;
+    mock_submit_result = ASAGIRI_RESULT_INVALID_ARGUMENT;
+    CHECK(!nvn_asagiri_submit_frame_ex(&req));
+    CHECK(increments == 4 && g_asagiri_frame_number == 1);
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    sync_done = 0;
+    req.wait_semaphore = 0xaaa;
+    req.wait_value = 42;
+    req.wait_stage_mask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    req.signal_semaphore = 0xbbb;
+    req.signal_value = 43;
+    CHECK(nvn_asagiri_submit_frame_ex(&req));
+    CHECK(mock_submission.frame_number == 2 && mock_submission.wait_semaphore_count == 1 &&
+          mock_submission.signal_semaphore_count == 1 && wait_handle == 0xaaa && signal_handle == 0xbbb);
+    asagiri_cb_command_buffers_ready(NULL, mock_submission.sync_token, NULL, 0);
+    CHECK(!mock_submit_cb_count && mock_submit_fence == mock_created_fence && waits_seen == 1 && signals_seen == 1);
+    CHECK((uintptr_t)last_wait.semaphore == 0xaaa && last_wait.value == 42 && last_wait.stageMask == req.wait_stage_mask);
+    CHECK((uintptr_t)last_signal.semaphore == 0xbbb && last_signal.value == 43 &&
+          last_signal.stageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    nvn_asagiri_shutdown();
+    CHECK(increments == 5 && last_sync == 7);
+    mock_fences_reset = mock_fences_waited = 0;
+    mock_queue_submit_calls = 0;
 }
 
 /* ------------------------------------------------------------ tests */
@@ -469,6 +557,64 @@ static void test_submit_ok(void) {
     CHECK(mock_buffer_free_calls == 2);
 }
 
+static uint64_t drain_token;
+static void during_wait(uint32_t n, const VkFence* fences) {
+    CHECK(n == 1 && fences[0] == (VkFence)(uintptr_t)0x1111);
+    int destroyed = mock_fence_destroy_calls;
+    asagiri_cb_submission_done(NULL, drain_token);
+    CHECK(!g_asagiri_fence_pool_count && mock_fence_destroy_calls == destroyed);
+}
+static unsigned chunk_count;
+static void check_chunk(uint32_t n, const VkFence* fences) {
+    for (uint32_t i = 0; i < n; ++i) {
+        CHECK((uintptr_t)fences[i] == 35 - chunk_count);
+        if (++chunk_count > 35) abort();
+    }
+}
+
+static void test_drain_submitted_and_deferred_fence(void) {
+    start_asagiri();
+    const u64 handle = 1;
+    mock_serialize_calls = 0;
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 0));
+    drain_token = mock_submission.sync_token;
+    asagiri_cb_command_buffers_ready(NULL, drain_token, NULL, 0);
+    mock_created_fence = (VkFence)(uintptr_t)0x2222;
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 0));
+    mock_wait_hook = during_wait;
+    /* A failed frame must still drain the previously submitted work before legacy replay. */
+    __atomic_store_n(&g_asagiri_fallen_back, 1, __ATOMIC_RELEASE);
+    nvn_asagiri_drain_submitted();
+    __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+    CHECK(g_asagiri_fence_pool_count == 1 && !g_asagiri_drain_active && !g_asagiri_deferred_fences);
+    nvn_asagiri_drain_submitted();
+    CHECK(mock_fences_waited == 1);
+    /* The second job was still recording. It reaches the driver as soon
+       as the GPU thread releases the lock to let the worker proceed. */
+    mock_wait_hook = NULL;
+    ready_on_unlock = mock_submission.sync_token;
+    __atomic_store_n(&g_asagiri_fallen_back, 1, __ATOMIC_RELEASE);
+    nvn_asagiri_drain_queue();
+    __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+    CHECK(!ready_on_unlock && mock_fences_waited == 2);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    for (uintptr_t i = 1; i <= 35; ++i) {
+        AsagiriInFlight* e = calloc(1, sizeof *e);
+        e->fence = (VkFence)i;
+        e->submitted_to_queue = 1;
+        asagiri_in_flight_add(e);
+    }
+    mock_wait_hook = check_chunk;
+    fail_snapshot = 1;
+    nvn_asagiri_drain_submitted();
+    fail_snapshot = 0;
+    CHECK(chunk_count == 35 && mock_fences_waited == 5);
+    mock_wait_hook = NULL;
+    while (g_asagiri_in_flight) asagiri_cb_submission_done(NULL, g_asagiri_in_flight->sync_token);
+    nvn_asagiri_shutdown();
+    mock_fences_waited = 0;
+}
+
 static void test_scratch_limits(void) {
     AsagiriSubmitScratch first, other;
     CHECK(asagiri_scratch_take(1, &first));
@@ -591,6 +737,39 @@ static void test_budget_exhausted_and_fallback(void) {
     CHECK(g_asagiri_active_calls == 0);
 }
 
+static void test_flat_submit(void) {
+    uint8_t data[2][16] = {{1}, {2}};
+    flat[0] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY, .asagiri_flat = {data[0], 16, 16, 1}};
+    flat[1] = (NvnOpList){.has_call = 1};
+    flat[2] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY, .asagiri_flat = {data[1], 16, 16, 1}};
+    const uint64_t handles[] = {1, 2, 3};
+    pin_test = 1;
+    for (int i = 0; i < 3; ++i) {
+        saturated = i == 2;
+        refs = unrefs = lock_calls = mock_serialize_calls = 0;
+        mock_submit_result = i == 1 ? ASAGIRI_RESULT_INVALID_ARGUMENT : ASAGIRI_RESULT_OK;
+        CHECK(nvn_asagiri_submit_frame(handles, 3, 1) == (i != 1));
+        CHECK(lock_calls == 2 && refs == 2 - saturated && refs == unrefs);
+        CHECK(mock_serialize_calls == 1 + saturated);
+        if (!saturated) CHECK(mock_submission_lists[0].data == data[0]);
+        CHECK(mock_submission_lists[2].data == data[1] && mock_submission_lists[2].length == 16);
+        if (i != 1) asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    }
+    saturated = 0;
+    flat[1].asagiri_flat_state = NVN_FLAT_BUDGET;
+    uint64_t many[34];
+    for (unsigned i = 0; i < 33; i++) many[i] = 1;
+    for (int i = 0; i < 2; i++) {
+        refs = unrefs = lock_calls = 0;
+        many[33] = i ? 99 : 2;
+        CHECK(!nvn_asagiri_submit_frame(many, 34, 1) && nvn_asagiri_fallen_back());
+        CHECK(refs == 33 && refs == unrefs && lock_calls == 2);
+        __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+    }
+    pin_test = 0;
+    nvn_asagiri_shutdown();
+}
+
 static void test_shutdown_timeout_leaks(void) {
     __atomic_store_n(&g_asagiri_active_calls, 1, __ATOMIC_SEQ_CST);
     const int destroy_before = mock_destroy_calls;
@@ -649,8 +828,13 @@ int main(void) {
     set_vulkan_handles();
     test_inactive();
     start_asagiri();
+    test_frame_sync();
+    start_asagiri();
     test_submit_ok();
+    test_drain_submitted_and_deferred_fence();
     test_scratch_limits();
+    start_asagiri();
+    test_flat_submit();
     start_asagiri();
     test_submit_readback_fence_ownership();
     test_unsupported_and_fallback();

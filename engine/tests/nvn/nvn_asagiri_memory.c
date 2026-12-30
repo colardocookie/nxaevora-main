@@ -59,7 +59,7 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
 }
 
 /* This test supplies its own recording range, alias and guest memory mocks below. */
-#define SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM
+#define ASAGIRI_MEMORY_TEST
 #include "nvn_asagiri_test_mocks.h"
 
 /* ------------------------------------------------------------ Asagiri range mocks */
@@ -111,13 +111,13 @@ u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
 }
 
 static u8 mock_host_memory[MOCK_HOST_BYTES];
-static int mock_gmem_ptr_calls;
-static uint64_t mock_gmem_ptr_address, mock_gmem_ptr_length;
+static int mock_gmem_host_calls;
+static uint64_t mock_gmem_host_address, mock_gmem_host_length;
 
-u8* gmem_ptr_untracked(u64 gva, u64 size) {
-    mock_gmem_ptr_calls++;
-    mock_gmem_ptr_address = gva;
-    mock_gmem_ptr_length = size;
+u8* gmem_host(u64 gva, u64 size) {
+    mock_gmem_host_calls++;
+    mock_gmem_host_address = gva;
+    mock_gmem_host_length = size;
     for (size_t i = 0; i < sizeof mock_maps / sizeof mock_maps[0]; i++) {
         const MockMap* map = &mock_maps[i];
         if (gva < map->start || gva - map->start >= map->length) continue;
@@ -218,9 +218,9 @@ static void reset_deferred_state(void) { t_asagiri_deferred = (AsagiriDeferredQu
 
 /* ------------------------------------------------------------ helpers */
 static void reset_counts(void) {
-    mock_gmem_ptr_calls = 0;
-    mock_gmem_ptr_address = 0;
-    mock_gmem_ptr_length = 0;
+    mock_gmem_host_calls = 0;
+    mock_gmem_host_address = 0;
+    mock_gmem_host_length = 0;
     mock_alias_calls = 0;
     mock_alias_active = 0;
     mock_alias_count = 0;
@@ -314,14 +314,14 @@ static void test_memory_find(void) {
     CHECK(find(NULL, 0x100000ull, 0x2000ull) == (void*)mock_host_memory);
     CHECK(find(NULL, 0x100400ull, 0x100ull) == (void*)(mock_host_memory + 0x400));
     CHECK(find(NULL, 0x104800ull, 0x200ull) == (void*)(mock_host_memory + 0x4800));
-    CHECK(mock_gmem_ptr_calls == 3);
-    CHECK(mock_gmem_ptr_address == 0x104800ull && mock_gmem_ptr_length == 0x200ull);
+    CHECK(mock_gmem_host_calls == 3);
+    CHECK(mock_gmem_host_address == 0x104800ull && mock_gmem_host_length == 0x200ull);
 
     reset_counts();
     CHECK(find(NULL, 0x101000ull, 0x4000ull) == NULL); /* split across the two ranges */
     CHECK(find(NULL, 0x100000ull, 0x2001ull) == NULL); /* crosses the end of the range */
     CHECK(find(NULL, 0x200000ull, 0x1000ull) == NULL); /* unmapped */
-    CHECK(mock_gmem_ptr_calls == 3);
+    CHECK(mock_gmem_host_calls == 3);
 
     reset_counts();
     CHECK(find(NULL, 0ull, 0x100ull) == NULL);
@@ -329,7 +329,7 @@ static void test_memory_find(void) {
     CHECK(find(NULL, 0x100000ull, UINT64_MAX) == NULL);
     CHECK(find(NULL, UINT64_MAX, 2ull) == NULL);
     CHECK(find(NULL, 0x100000ull, UINT64_MAX - 0x100000ull + 1ull) == NULL);
-    CHECK(mock_gmem_ptr_calls == 0);
+    CHECK(mock_gmem_host_calls == 0);
 }
 
 static void test_range_forward(void) {

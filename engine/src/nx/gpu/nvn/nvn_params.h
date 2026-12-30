@@ -833,6 +833,9 @@ int nvn_program_header_stage(uint32_t version, uint32_t layout, uint32_t size_wo
 /* The stages that the host builder builds (see below) and the refusal texts of one entry. */
 #define NVN_PROGRAM_STAGE_VERTEX 0u
 #define NVN_PROGRAM_STAGE_FRAGMENT 1u
+#define NVN_PROGRAM_STAGE_GEOMETRY 2u
+#define NVN_PROGRAM_STAGE_TESS_CONTROL 3u
+#define NVN_PROGRAM_STAGE_TESS_EVALUATION 4u
 #define NVN_PROGRAM_STAGE_SUPPORTED_MASK 0x23u /* vertex, fragment and compute */
 #define NVN_PROGRAM_HEADER_ALIGNMENT 8u
 #define NVN_PROGRAM_REFUSAL_WORD_ZERO "entry word is zero"

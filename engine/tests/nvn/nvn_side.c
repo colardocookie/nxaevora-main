@@ -717,7 +717,7 @@ static void test_side_copy_failures(void) {
     NvnListStore store = {0};
     uint64_t failed = 1;
 
-    /* Side growth fails: raw ops and later valid side records stay. */
+    /* Side growth fails: restore the original side and raw ops. */
     NvnOpList dst = {0};
     CHECK(nvn_oplist_append(&dst, NVN_OP_BIND_TEXTURE, &bind, (uint32_t)sizeof bind));
     CHECK(nvn_oplist_side_append(&dst, NVN_OP_BIND_TEXTURE, 0u, &d0, (uint32_t)sizeof d0));
@@ -727,17 +727,17 @@ static void test_side_copy_failures(void) {
     CHECK(nvn_oplist_append(&src, NVN_OP_BIND_BUFFER, &buffer, (uint32_t)sizeof buffer));
     CHECK(nvn_oplist_side_append(&src, NVN_OP_BIND_BUFFER, 1u, &b0, (uint32_t)sizeof b0));
     test_fail_realloc_ptr = dst.side->data;
-    CHECK(nvn_oplist_copy(&dst, &src, &store, &failed) && failed == 0);
-    CHECK(dst.ops == 3u && dst.side && dst.side->records == 2u && nvn_side_valid(dst.side));
+    CHECK(!nvn_oplist_copy(&dst, &src, &store, &failed) && failed == 0);
+    CHECK(dst.ops == 1u && dst.side && dst.side->records == 1u && nvn_side_valid(dst.side));
     const void* block = NULL;
     uint32_t bytes = 0;
     CHECK(nvn_side_find(dst.side, 0u, &block, &bytes) && !memcmp(block, &d0, sizeof d0));
     CHECK(!nvn_side_find(dst.side, 1u, &block, &bytes));
-    CHECK(nvn_side_find(dst.side, 2u, &block, &bytes) && bytes == sizeof b0 && !memcmp(block, &b0, sizeof b0));
+    CHECK(!nvn_side_find(dst.side, 2u, &block, &bytes));
     nvn_oplist_free(&dst);
     nvn_oplist_free(&src);
 
-    /* First side allocation fails: all raw ops are still copied and side stays NULL. */
+    /* First side allocation fails: no new raw ops survive. */
     dst = (NvnOpList){0};
     const NvnOpViewport small_vp = {0u, 0.0f, 0.0f, 1.0f, 1.0f};
     CHECK(nvn_oplist_append(&dst, NVN_OP_SET_VIEWPORT, &small_vp, (uint32_t)sizeof small_vp));
@@ -745,8 +745,8 @@ static void test_side_copy_failures(void) {
     CHECK(nvn_oplist_append(&src, NVN_OP_BIND_TEXTURE, &bind, (uint32_t)sizeof bind));
     CHECK(nvn_oplist_side_append(&src, NVN_OP_BIND_TEXTURE, 0u, &t0, (uint32_t)sizeof t0));
     test_fail_next_malloc = 1;
-    CHECK(nvn_oplist_copy(&dst, &src, &store, &failed) && failed == 0);
-    CHECK(dst.ops == 2u && dst.side == NULL);
+    CHECK(!nvn_oplist_copy(&dst, &src, &store, &failed) && failed == 0);
+    CHECK(dst.ops == 1u && dst.side == NULL);
     nvn_oplist_free(&dst);
     nvn_oplist_free(&src);
 
@@ -764,7 +764,7 @@ static void test_side_copy_failures(void) {
     nvn_oplist_free(&dst);
     nvn_oplist_free(&src);
 
-    /* Raw append fails on the second op: the first copied raw op and its side record stay. */
+    /* Raw append fails on the second op: undo the first op and side record. */
     dst = (NvnOpList){0};
     CHECK(nvn_oplist_append(&dst, NVN_OP_BIND_TEXTURE, &bind, (uint32_t)sizeof bind));
     src = (NvnOpList){0};
@@ -777,13 +777,11 @@ static void test_side_copy_failures(void) {
     test_fail_realloc_ptr = dst.data;
     failed = 1;
     CHECK(!nvn_oplist_copy(&dst, &src, &store, &failed) && failed == 0);
-    CHECK(dst.ops == 2u && dst.side && dst.side->records == 1u && nvn_side_valid(dst.side));
-    CHECK(nvn_side_find(dst.side, 1u, &block, &bytes) && bytes == sizeof t0 && !memcmp(block, &t0, sizeof t0));
-    CHECK(!nvn_side_find(dst.side, 2u, &block, &bytes));
+    CHECK(dst.ops == 1u && dst.side == NULL);
     nvn_oplist_free(&dst);
     nvn_oplist_free(&src);
 
-    /* Dead CALL target: partial raw ops and their side records stay, with no record for the CALL. */
+    /* Dead CALL target: discard the copied prefix. */
     dst = (NvnOpList){0};
     CHECK(nvn_oplist_append(&dst, NVN_OP_BIND_TEXTURE, &bind, (uint32_t)sizeof bind));
     src = (NvnOpList){0};
@@ -793,9 +791,7 @@ static void test_side_copy_failures(void) {
     CHECK(nvn_oplist_append(&src, NVN_OP_CALL, &call, (uint32_t)sizeof call));
     failed = 0;
     CHECK(!nvn_oplist_copy(&dst, &src, &store, &failed) && failed == 0xDEADBEEFull);
-    CHECK(dst.ops == 2u && dst.side && dst.side->records == 1u && nvn_side_valid(dst.side));
-    CHECK(nvn_side_find(dst.side, 1u, &block, &bytes) && !memcmp(block, &t0, sizeof t0));
-    CHECK(!nvn_side_find(dst.side, 2u, &block, &bytes));
+    CHECK(dst.ops == 1u && dst.side == NULL);
     nvn_oplist_free(&dst);
     nvn_oplist_free(&src);
 

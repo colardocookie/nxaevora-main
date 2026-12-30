@@ -9,8 +9,8 @@
    is made at once, as are commands while vk_record=0. Whoever adds to the ring holds vk_lock, so there is one
    producer at a time. A present goes through the ring too, after the submission whose semaphore it waits on. What
    else has to happen after the queued commands are recorded and submitted waits for the ring to drain
-   (vk_rec_sync): a new command buffer from the frame's pool, a device wait. Waits on the graphics timeline need
-   none, as a timeline value can be waited for before its submission. */
+   (vk_rec_sync): a new command buffer from the frame's pool, a device wait. The host may wait on a timeline value
+   before its submission. A wait on the same graphics queue must follow the submission that signals it. */
 #include <stdlib.h>
 #include <string.h>
 #include "common/utilities/common.h"
@@ -232,6 +232,17 @@ int vk_rec_unknown(void) { return __atomic_load_n(&g_rec_unknown, __ATOMIC_ACQUI
 /* the run ends at once, nothing released: after a state a library left undefined (temporal.c upscaler_stop) */
 void vk_rec_end_run(int code) { plat_exit_now(code); }
 void vk_rec_mark_failed(void) { __atomic_store_n(&g_submit_failed, 1, __ATOMIC_RELEASE); }
+/* External submissions can race a packet still in the ring. Wait only for its signal to reach the queue,
+   without taking the renderer lock, draining later packets or waiting for the GPU. */
+static u64 g_gfx_queued;
+static int g_gfx_signal_failed;
+int vk_rec_wait_queued(u64 value) {
+    while (__atomic_load_n(&g_gfx_queued, __ATOMIC_ACQUIRE) < value) {
+        if (vk_rec_unknown() || __atomic_load_n(&g_gfx_signal_failed, __ATOMIC_ACQUIRE)) return 0;
+        plat_yield();
+    }
+    return 1;
+}
 /* Recorder state belongs to a single command buffer. Graphics bindings survive a render pass boundary. */
 static int g_rec_unbound, g_rec_xfb_active;
 static void begin_run(const void* p) {
@@ -292,8 +303,12 @@ static void submit_run(const void* p) {
     if (r != VK_SUCCESS) { /* never signaled by the GPU: the host signals it, so waits for it and later ones end */
         VkSemaphoreSignalInfo ss = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = x->timeline, .value = x->value};
-        VK_OK(vkSignalSemaphore(g_vk.dev, &ss));
+        if (!VK_OK(vkSignalSemaphore(g_vk.dev, &ss))) {
+            __atomic_store_n(&g_gfx_signal_failed, 1, __ATOMIC_RELEASE);
+            return;
+        }
     }
+    __atomic_store_n(&g_gfx_queued, x->value, __ATOMIC_RELEASE);
 }
 void vk_rec_submit(VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw, const VkSemaphoreSubmitInfo* s,
                    u32 ns) {

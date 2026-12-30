@@ -17,6 +17,27 @@ int nvn_asagiri_start(void);
 void nvn_asagiri_shutdown(void);
 /* 1 when the Asagiri instance was created successfully, else 0. */
 int nvn_asagiri_active(void);
+/* Wait for queued GPU work before changing mappings. Recording can still need the object lock. */
+void nvn_asagiri_drain_submitted(void);
+/* GPU thread only, outside renderer and object locks. Include work still being recorded. */
+void nvn_asagiri_drain_queue(void);
+
+typedef struct {
+    const uint64_t* handles;
+    uint32_t count;
+    int is_frame_last;
+    int has_syncpoint;
+    uint32_t syncpoint_id;
+    uint64_t wait_semaphore;      /* VkSemaphore cast to uint64_t, or 0 */
+    uint64_t wait_stage_mask;     /* VkPipelineStageFlags2 when wait_semaphore != 0; 0 -> ALL_COMMANDS */
+    uint64_t wait_value;          /* timeline value, or 0 for binary semaphore */
+    uint64_t signal_semaphore;    /* VkSemaphore cast to uint64_t, or 0 */
+    uint64_t signal_stage_mask;   /* VkPipelineStageFlags2 when signal_semaphore != 0; 0 -> ALL_COMMANDS */
+    uint64_t signal_value;        /* timeline value, or 0 for binary semaphore */
+} NvnAsagiriSubmitReq;
+
+int nvn_asagiri_submit_frame_ex(const NvnAsagiriSubmitReq* req);
+
 /* Submits the frame's listed handles to Asagiri when the instance is active and not fallen back. Returns 1 when
    Asagiri accepted the submission (the caller skips the legacy replay), 0 when the caller runs the legacy replay. */
 int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_frame_last);
@@ -33,8 +54,8 @@ void nvn_asagiri_shader_cache_remove(uint64_t program_address);
 /* Reports a new generation of one NVN object to Asagiri when it is active. Internal NVN kinds are ignored; a refusal
    logs one warning and changes nothing. */
 void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation);
-/* Reports the removal of one NVN object to Asagiri when it is active. A removed program drops its cached shaders
-   first; internal NVN kinds are ignored; a refusal logs one warning and changes nothing. */
+/* Reports the removal of one NVN object to Asagiri when it is active. Retire cached shaders after reporting a
+   program removal. Internal NVN kinds are ignored and a refusal logs one warning. */
 void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation);
 /* Reports that the guest CPU is about to read or write [address, address + length) to Asagiri when the bridge is
    active and not fallen back. A zero address or length is ignored; a refusal logs and changes nothing. */

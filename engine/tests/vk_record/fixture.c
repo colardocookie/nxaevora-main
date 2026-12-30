@@ -342,6 +342,7 @@ static void scenario_order(void) {
     CHECK(s.before_calls == 1 && s.direct_calls == 1);
     draws(cb, 300000, 100);
     submit(cb, 1);
+    CHECK(vk_rec_wait_queued(1) && cb->submitted);
     vk_rec_sync();
     vk_unlock();
     expect(&at, BEGIN, NULL, queued_by(1));
@@ -453,6 +454,7 @@ static void scenario_failed_earlier(int submission) {
     CHECK(second.begun && find_draw(59) != (size_t)-1 && find_draw(100001) != (size_t)-1);
     CHECK(find_draw(200000) == (size_t)-1 && g_events[g_count - 1].kind == FORGET);
     if (submission) {
+        CHECK(vk_rec_wait_queued(7)); /* the host signalled the rejected submit */
         CHECK(count_kind(SIGNAL) == 1 && count_kind(SUBMIT) == 0);
         for (size_t i = 0; i < g_count; i++)
             if (g_events[i].kind == SIGNAL) CHECK(g_events[i].tag == 7);
@@ -475,6 +477,7 @@ static void scenario_unknown(void) {
     CHECK(!vk_rec_unknown());
     CHECK(vk_rec_direct(cb, before, direct, &s) == VK_REC_DIRECT_UNKNOWN);
     CHECK(s.direct_calls == 1 && vk_rec_unknown() && !vk_rec_submit_failed());
+    CHECK(!vk_rec_wait_queued(1));
     vk_rec_sync();
     vk_unlock();
     CHECK(lock_is_free());

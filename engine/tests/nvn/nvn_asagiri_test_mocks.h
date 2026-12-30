@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
 /* Shared infrastructure mocks for the Asagiri host tests that include nvn_asagiri.c directly.
-   The submission test provides its own list, logging and Vulkan mocks. */
+   All four tests share the fence mocks. The object test provides the rest itself. */
 #ifndef SNX_NVN_ASAGIRI_TEST_MOCKS_H
 #define SNX_NVN_ASAGIRI_TEST_MOCKS_H
 
@@ -13,6 +13,29 @@
 #include <asagiri/asagiri.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* ------------------------------------------------------------ Fence mocks */
+static int mock_fences_reset, mock_fences_waited;
+static VkResult mock_reset_result;
+static VkResult mock_vkResetFences(VkDevice dev, uint32_t count, const VkFence* fences) {
+    if (!dev || count != 1 || !fences || !*fences) return VK_ERROR_UNKNOWN;
+    mock_fences_reset++;
+    return mock_reset_result;
+}
+
+static void (*mock_wait_hook)(uint32_t count, const VkFence* fences);
+static VkResult mock_vkWaitForFences(VkDevice dev, uint32_t count, const VkFence* fences, VkBool32 all,
+                                     uint64_t timeout) {
+    if (!dev || !count || !fences || !*fences || !all || timeout != UINT64_MAX) return VK_ERROR_UNKNOWN;
+    if (mock_wait_hook) mock_wait_hook(count, fences);
+    mock_fences_waited++;
+    return VK_SUCCESS;
+}
+
+PFN_vkResetFences vkResetFences = mock_vkResetFences;
+PFN_vkWaitForFences vkWaitForFences = mock_vkWaitForFences;
+
+#ifndef ASAGIRI_OBJECTS_TEST
 
 /* ------------------------------------------------------------ Asagiri event mocks (called from nvn_asagiri.c) */
 /* The memory tests use the original name for the shared shutdown counter. */
@@ -57,6 +80,16 @@ static NvnOpList mock_oplist;
 NvnListStore* nvn_asagiri_lists_store(void) { return &mock_store; }
 PMutex* nvn_asagiri_lists_lock(void) { return &mock_lists_lock; }
 
+int nvn_list_ref(NvnListStore* store, uint64_t handle) {
+    (void)store;
+    (void)handle;
+    return 0;
+}
+void nvn_list_unref(NvnListStore* store, uint64_t handle) {
+    (void)store;
+    (void)handle;
+}
+
 const NvnOpList* nvn_list_find(const NvnListStore* store, uint64_t handle) {
     (void)store;
     (void)handle;
@@ -92,6 +125,19 @@ int g_perf_dyn_ubo;
 int g_perf_own_arena;
 
 /* ------------------------------------------------------------ Memory and shader mocks */
+#ifndef ASAGIRI_MEMORY_TEST
+/* The two mapped ranges of the memory tests: [0x100000, 0x102000) and [0x104000, 0x105000). */
+static u8 mock_gmem_ptr_buffer[0x3000];
+
+u8* gmem_host(u64 gva, u64 size) {
+    if (gva >= 0x100000ull && gva - 0x100000ull < 0x2000ull && size <= 0x2000ull - (gva - 0x100000ull))
+        return mock_gmem_ptr_buffer + (gva - 0x100000ull);
+    if (gva >= 0x104000ull && gva - 0x104000ull < 0x1000ull && size <= 0x1000ull - (gva - 0x104000ull))
+        return mock_gmem_ptr_buffer + 0x2000ull + (gva - 0x104000ull);
+    return NULL;
+}
+#endif
+
 #ifndef ASAGIRI_SUBMIT_TEST
 void gmem_read_code_raw(u64 gva, void* dst, u64 size) {
     (void)gva;
@@ -166,37 +212,38 @@ static void mock_vkDestroyFence(VkDevice device, VkFence fence, const VkAllocati
 }
 
 PFN_vkCreateFence vkCreateFence = mock_vkCreateFence;
-#include "nvn_asagiri_fence_mocks.h"
 PFN_vkDestroyFence vkDestroyFence = mock_vkDestroyFence;
 
+void syncpt_incr(u32 id) { (void)id; }
+VkResult vk_submit_external_cbs_ex(const VkCommandBuffer* cbs, u32 count,
+                                   const VkSemaphoreSubmitInfo* waits, u32 wait_count,
+                                   const VkSemaphoreSubmitInfo* signals, u32 signal_count,
+                                   VkFence fence) {
+    (void)waits;
+    (void)wait_count;
+    (void)signals;
+    (void)signal_count;
+    return vk_submit_external_cbs(cbs, count, fence);
+}
+#ifndef ASAGIRI_LIFECYCLE_TEST
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
     (void)cbs;
     (void)count;
     (void)fence;
     return VK_SUCCESS;
 }
+#endif
 
 /* ------------------------------------------------------------ Range and alias mocks
-   Tests that supply their own mocks for these symbols define SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM
+   Tests that supply their own mocks for these symbols define ASAGIRI_MEMORY_TEST
    before this header. */
 static int mock_vk_rec_sync_calls;
 void vk_rec_sync(void) { mock_vk_rec_sync_calls++; }
 
-#ifndef SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM
-/* The two mapped ranges of the memory tests: [0x100000, 0x102000) and [0x104000, 0x105000). */
-static u8 mock_gmem_ptr_buffer[0x3000];
-
+#ifndef ASAGIRI_MEMORY_TEST
 u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
     if (cpu) *cpu = gva;
     return max;
-}
-
-u8* gmem_ptr_untracked(u64 gva, u64 size) {
-    if (gva >= 0x100000ull && gva - 0x100000ull < 0x2000ull && size <= 0x2000ull - (gva - 0x100000ull))
-        return mock_gmem_ptr_buffer + (gva - 0x100000ull);
-    if (gva >= 0x104000ull && gva - 0x104000ull < 0x1000ull && size <= 0x1000ull - (gva - 0x104000ull))
-        return mock_gmem_ptr_buffer + 0x2000ull + (gva - 0x104000ull);
-    return NULL;
 }
 
 void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
@@ -221,7 +268,8 @@ asagiri_result asagiri_range_need_write(asagiri* instance, const asagiri_range* 
     mock_range_write_calls++;
     return ASAGIRI_RESULT_OK;
 }
-#endif /* SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM */
+#endif /* ASAGIRI_MEMORY_TEST */
 
 #endif
+#endif /* ASAGIRI_OBJECTS_TEST */
 #endif /* SNX_NVN_ASAGIRI_TEST_MOCKS_H */

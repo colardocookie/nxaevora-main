@@ -36,6 +36,7 @@
 #include "nx/gpu/vk/upscaler_state.h"
 #include "nx/gpu/vk/debug_stats.h"
 #include "nx/gpu/vk/pass_guest.h"
+#include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/nvn/nvn_asagiri.h"
 #include "nx/gpu/nvn/diag/nvn_measure.h"
 #include "nx/memory/mem.h"
@@ -109,6 +110,7 @@ static void vkr_gfx_mem_need(u64 gva, u64 size) {
 /* the GPU range a mapping change is changing, from its begin to its end (size 0 for a change of guest memory) */
 static u64 g_mapping_gva, g_mapping_size;
 static void vkr_mapping_begin(const GpuMapChange* ch) {
+    if (nvn_asagiri_active()) nvn_asagiri_drain_submitted();
     const int asagiri_locked = vk_lock_depth() > 0;
     if (ch->full) {
         if (ch->ncpu > 0 && ch->cpu) {
@@ -1215,6 +1217,7 @@ static void vk_report_stall(void) {
          (unsigned long long)vk_rec_behind());
 }
 static void vkr_idle(void) {
+    if (nvn_asagiri_active()) nvn_asagiri_drain_submitted();
     vk_lock();
     vk_buf_land_syncwait(); /* results recorded since the last release, which a finish alone leaves pending */
     vk_gfx_image_land();
@@ -1246,6 +1249,8 @@ static int vkr_load_targets(struct StateIo* io) {
     return r;
 }
 static void vkr_reset(void) {
+    if (nvn_asagiri_active()) nvn_asagiri_drain_submitted();
+    nvn_native_clear_deferred_init();
     vk_lock();
     __atomic_fetch_add(&g_mapping_changes, 1, __ATOMIC_RELAXED);
     vk_barrier_mark_dirty();
@@ -1278,6 +1283,7 @@ static void vkr_replay_yield(void) {
 }
 static void vkr_shutdown(void) {
     nvn_asagiri_shutdown();
+    nvn_native_clear_deferred_init();
     vk_lock();
     vk_depth_blit_free();
     vk_unlock();

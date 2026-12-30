@@ -719,8 +719,9 @@ fix2_program = (fix2_mocks + "\n/* ---------------------------------------------
                 fix2_funcs + fix2_tests)
 
 # E3b: the real leaf-lock sites extracted from the production files and run against counter mocks.
-# Include the stack limit immediately preceding vk_submit_external_cbs.
-cmd_submit = function("vk/cmd.c", "#define VK_EXT_CB_STACK_MAX ")
+# Include the stack limits, extended submit and its readback wrapper.
+cmd_submit = (function("vk/cmd.c", "#define VK_EXT_CB_STACK_MAX ") + "\n" +
+              function("vk/cmd.c", "VkResult vk_submit_external_cbs("))
 e3b_cmd = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -737,11 +738,22 @@ typedef void* VkFence;
 #define VK_ERROR_OUT_OF_HOST_MEMORY (-2)
 #define VK_STRUCTURE_TYPE_SUBMIT_INFO_2 1
 #define VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO 2
+#define VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO 3
+#define VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT 4
 #define WARN(...) ((void)0)
 typedef struct { int sType; VkCommandBuffer commandBuffer; } VkCommandBufferSubmitInfo;
-typedef struct { int sType; u32 commandBufferInfoCount; const VkCommandBufferSubmitInfo* pCommandBufferInfos; } VkSubmitInfo2;
+typedef struct { int sType, semaphore; u64 value; int stageMask; } VkSemaphoreSubmitInfo;
+typedef struct {
+    int sType;
+    u32 commandBufferInfoCount, waitSemaphoreInfoCount, signalSemaphoreInfoCount;
+    const VkCommandBufferSubmitInfo* pCommandBufferInfos;
+    const VkSemaphoreSubmitInfo *pWaitSemaphoreInfos, *pSignalSemaphoreInfos;
+} VkSubmitInfo2;
 typedef struct { VkQueue gfx; } VkState;
 static VkState g_vk;
+static int g_gsem;
+static u64 g_gval;
+static int vk_rec_wait_queued(u64 value) { (void)value; abort(); }
 static int queue_lock_depth, queue_lock_calls, queue_unlock_calls;
 static int vk_lock_calls, vk_rec_queue_calls, submit_calls, submit_depth;
 static void vk_queue_lock(void) { queue_lock_calls++; queue_lock_depth++; }
@@ -842,7 +854,9 @@ typedef struct {
 #define perf_sub_handed(a, b, c) ((void)0)
 static int g_perf_probes, g_perf_times, g_perf;
 static int queue_lock_depth, queue_lock_calls, queue_unlock_calls, submit_calls, submit_depth;
-static int vk_rec_mark_failed_calls;
+static int vk_rec_mark_failed_calls, submit_result, signal_result;
+static u64 g_gfx_queued;
+static int g_gfx_signal_failed;
 static void vk_queue_lock(void) { queue_lock_calls++; queue_lock_depth++; }
 static void vk_queue_unlock(void) { queue_unlock_calls++; assert(queue_lock_depth > 0); queue_lock_depth--; }
 static int vk_rec_unknown(void) { return 0; }
@@ -853,24 +867,36 @@ static void vk_wait_foreground(void) {}
 static VkResult vkQueueSubmit2(VkQueue q, u32 n, const VkSubmitInfo2* si, VkFence fence) {
     (void)si; (void)fence;
     assert(q == g_vk.gfx && n == 1);
+    assert(g_gfx_queued == submit_calls);
     submit_calls++;
     submit_depth = queue_lock_depth;
-    return VK_SUCCESS;
+    return submit_result;
 }
 static VkResult vkSignalSemaphore(VkDevice d, const VkSemaphoreSignalInfo* info) {
-    (void)d; (void)info;
-    return VK_SUCCESS;
+    (void)d;
+    assert(info->value == g_gfx_queued + 1 && queue_lock_depth == 0);
+    return signal_result;
 }
 static void fatal(const char* fmt, ...) { (void)fmt; abort(); }
 ''' + submit_run + r'''
 int main(void) {
     Submit x = {0};
     x.cb = (VkCommandBuffer)(uintptr_t)0x10;
+    x.value = 1;
     g_vk.gfx = (VkQueue)7;
     submit_run(&x);
     assert(submit_calls == 1 && submit_depth == 1);
     assert(queue_lock_calls == 1 && queue_unlock_calls == 1 && queue_lock_depth == 0);
     assert(vk_rec_mark_failed_calls == 0);
+    assert(g_gfx_queued == 1 && !g_gfx_signal_failed);
+    submit_result = -1;
+    x.value = 2;
+    submit_run(&x);
+    assert(g_gfx_queued == 2 && !g_gfx_signal_failed);
+    signal_result = -1;
+    x.value = 3;
+    submit_run(&x);
+    assert(g_gfx_queued == 2 && g_gfx_signal_failed);
     return 0;
 }
 '''

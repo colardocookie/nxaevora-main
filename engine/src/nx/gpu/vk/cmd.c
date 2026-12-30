@@ -591,7 +591,7 @@ static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo*
        from the host there, so waits for it end) */
     vk_rec_submit(cb, w, nw, s, xs ? 2u : 1u);
     memset(g_after, 0, sizeof g_after);
-    __atomic_store_n(&g_gval, g_gval + 1, __ATOMIC_RELAXED); /* read by the stall report too */
+    __atomic_store_n(&g_gval, g_gval + 1, __ATOMIC_RELEASE); /* publish the recorder packet to external submitters */
     g_sub_ns = plat_ns();
     f->recording = 0;
     f->icb++;
@@ -625,11 +625,17 @@ void vk_submit_for_readback(void) {
     vk_rec_sync(); /* the immediate copy must follow the recorder's queue calls */
 }
 #define VK_EXT_CB_STACK_MAX 16u
-VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
-    if (!cbs || count == 0) {
-        WARN("vulkan: external submit without command buffers\n");
+#define VK_EXT_SEM_STACK_MAX 8u
+VkResult vk_submit_external_cbs_ex(const VkCommandBuffer* cbs, u32 count,
+                                   const VkSemaphoreSubmitInfo* waits, u32 wait_count,
+                                   const VkSemaphoreSubmitInfo* signals, u32 signal_count,
+                                   VkFence fence) {
+    if ((count && !cbs) || (wait_count && !waits) || (signal_count && !signals) ||
+        (!count && !wait_count && !signal_count && !fence) || wait_count == UINT32_MAX)
         return VK_ERROR_UNKNOWN;
-    }
+    /* Never put a timeline wait ahead of its own signal on the same queue. */
+    const u64 gval = g_gsem ? __atomic_load_n(&g_gval, __ATOMIC_ACQUIRE) : 0;
+    if (gval && !vk_rec_wait_queued(gval)) return VK_ERROR_UNKNOWN;
     VkCommandBufferSubmitInfo stack_infos[VK_EXT_CB_STACK_MAX];
     VkCommandBufferSubmitInfo* infos = count <= VK_EXT_CB_STACK_MAX ? stack_infos : calloc(count, sizeof *infos);
     if (!infos) {
@@ -640,14 +646,38 @@ VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence f
         infos[i] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
                                                .commandBuffer = cbs[i]};
     }
+    /* Wait for recorded legacy work without advancing the timeline used to retire its resources. */
+    const u32 chain = gval != 0;
+    const u32 total = wait_count + chain;
+    VkSemaphoreSubmitInfo local[VK_EXT_SEM_STACK_MAX];
+    VkSemaphoreSubmitInfo* all = total <= VK_EXT_SEM_STACK_MAX ? local : calloc(total, sizeof *all);
+    if (!all) {
+        if (infos != stack_infos) free(infos);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (chain)
+        all[0] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                                          .semaphore = g_gsem, .value = gval,
+                                          .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    if (wait_count) memcpy(all + chain, waits, wait_count * sizeof *all);
     const VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
                               .commandBufferInfoCount = count,
-                              .pCommandBufferInfos = infos};
+                              .pCommandBufferInfos = count ? infos : NULL,
+                              .waitSemaphoreInfoCount = total,
+                              .pWaitSemaphoreInfos = total ? all : NULL,
+                              .signalSemaphoreInfoCount = signal_count,
+                              .pSignalSemaphoreInfos = signal_count ? signals : NULL};
+    /* Readback callbacks can already hold the renderer lock. Take only the queue leaf lock here. */
     vk_queue_lock();
     const VkResult result = vkQueueSubmit2(g_vk.gfx, 1, &si, fence);
     vk_queue_unlock();
+    if (all != local) free(all);
     if (infos != stack_infos) free(infos);
     return result;
+}
+VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
+    if (!cbs || !count) return VK_ERROR_UNKNOWN;
+    return vk_submit_external_cbs_ex(cbs, count, NULL, 0, NULL, 0, fence);
 }
 void vk_submit_after(VkSemaphore sem, u64 wait, u64 signal) {
     g_after[0] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = sem,

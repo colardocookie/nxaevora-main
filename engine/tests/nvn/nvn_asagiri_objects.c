@@ -10,15 +10,22 @@
 #include <asagiri/asagiri.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sched.h>
+#endif
 
 enum { TEST_FREED_MAX = 512, TEST_FIND_MAX = 48 };
 static void* test_freed[TEST_FREED_MAX];
 static int test_freed_count;
 
-static int shared_depth, shared_calls, exclusive_calls, allocations_under_lock, fail_slots;
-static int mock_inflight_lock_depth, retire_on_growth, heap_calls;
+static int concurrent;
+static _Thread_local int shared_depth;
+static int shared_calls, exclusive_calls, allocations_under_lock, fail_slots;
+static _Thread_local int mock_inflight_lock_depth;
+static int retire_on_growth, heap_calls;
 static void retire_submission(void);
 static void* test_malloc(size_t size) {
+    if (concurrent) return malloc(size);
     heap_calls++;
     if (shared_depth || mock_inflight_lock_depth) allocations_under_lock++;
     if (retire_on_growth) {
@@ -28,6 +35,7 @@ static void* test_malloc(size_t size) {
     return malloc(size);
 }
 static void* test_calloc(size_t count, size_t size) {
+    if (concurrent) return calloc(count, size);
     heap_calls++;
     if (shared_depth || mock_inflight_lock_depth) allocations_under_lock++;
     if (fail_slots && count == (size_t)fail_slots) return NULL;
@@ -43,7 +51,7 @@ static void test_free(void* p);
 #undef calloc
 
 static void test_free(void* p) {
-    if (p && test_freed_count < TEST_FREED_MAX) test_freed[test_freed_count++] = p;
+    if (!concurrent && p && test_freed_count < TEST_FREED_MAX) test_freed[test_freed_count++] = p;
     free(p);
 }
 
@@ -60,7 +68,7 @@ static int failures;
     do {                                                                                                               \
         if (!(cond)) {                                                                                                 \
             printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                                     \
-            failures++;                                                                                                \
+            __atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED);                                                        \
         }                                                                                                              \
     } while (0)
 
@@ -142,12 +150,15 @@ static void reset_object_events(void) {
 static NvnObjTab g_objtab;
 static PMutex g_objs_lock = PMUTEX_INIT;
 static PMutex mock_lists_lock = PMUTEX_INIT;
-static int mock_objs_lock_depth, mock_lists_lock_depth;
+static _Thread_local int mock_objs_lock_depth, mock_lists_lock_depth;
 
 NvnObjTab* nvn_asagiri_objtab(void) { return &g_objtab; }
 PMutex* nvn_asagiri_objs_lock(void) { return &g_objs_lock; }
 
 void pm_lock(PMutex* m) {
+#ifndef _WIN32
+    if (concurrent) CHECK(!pthread_mutex_lock(&m->l));
+#endif
     if (m == &g_objs_lock) mock_objs_lock_depth++, exclusive_calls++;
     else if (m == &mock_lists_lock) mock_lists_lock_depth++;
     else if (m == &g_asagiri_in_flight_lock) mock_inflight_lock_depth++;
@@ -160,6 +171,9 @@ static void retire_submission(void) {
 static int retire_on_unlock;
 
 void pm_lock_shared(PMutex* m) {
+#ifndef _WIN32
+    if (concurrent) CHECK(!pthread_mutex_lock(&m->l));
+#endif
     CHECK(m == &g_objs_lock && !mock_inflight_lock_depth);
     shared_calls++;
     shared_depth++;
@@ -174,13 +188,29 @@ void pm_unlock_shared(PMutex* m) {
         retire_on_unlock = 0;
         asagiri_cb_submission_done(NULL, mock_submission.sync_token);
     }
+#ifndef _WIN32
+    if (concurrent) CHECK(!pthread_mutex_unlock(&m->l));
+#endif
 }
+
+#ifndef _WIN32
+static _Thread_local int draining;
+static int ready, checked_submit, drained;
+#endif
 
 void pm_unlock(PMutex* m) {
     if (m == &g_objs_lock) mock_objs_lock_depth--;
     else if (m == &mock_lists_lock) mock_lists_lock_depth--;
     else if (m == &g_asagiri_in_flight_lock) mock_inflight_lock_depth--;
     CHECK(mock_objs_lock_depth >= 0 && mock_lists_lock_depth >= 0 && mock_inflight_lock_depth >= 0);
+#ifndef _WIN32
+    if (draining && m == &g_asagiri_in_flight_lock && !__atomic_load_n(&checked_submit, __ATOMIC_RELAXED)) {
+        CHECK(g_asagiri_in_flight && g_asagiri_in_flight->submitted_to_queue == ASAGIRI_SUBMITTING);
+        CHECK(!g_asagiri_drain_active);
+        __atomic_store_n(&checked_submit, 1, __ATOMIC_RELEASE);
+    }
+    if (concurrent) CHECK(!pthread_mutex_unlock(&m->l));
+#endif
 }
 
 static NvnListStore mock_store;
@@ -189,6 +219,16 @@ static int mock_serialize_calls;
 
 NvnListStore* nvn_asagiri_lists_store(void) { return &mock_store; }
 PMutex* nvn_asagiri_lists_lock(void) { return &mock_lists_lock; }
+
+int nvn_list_ref(NvnListStore* store, uint64_t handle) {
+    (void)store;
+    (void)handle;
+    return 0;
+}
+void nvn_list_unref(NvnListStore* store, uint64_t handle) {
+    (void)store;
+    (void)handle;
+}
 
 const NvnOpList* nvn_list_find(const NvnListStore* store, uint64_t handle) {
     (void)store;
@@ -227,11 +267,41 @@ static uint64_t mock_shader_code_gva;
 static u64 mock_shader_code_size;
 static int mock_shader_code_calls;
 
+static int probe_brx;
+static u8 mock_pool[65536];
+static u64 mock_base, mock_size;
+static int lookups;
+u8* gmem_host(u64 addr, u64 length) {
+    CHECK(!shared_depth && !mock_objs_lock_depth && !mock_inflight_lock_depth && !mock_lists_lock_depth);
+    ++lookups;
+    if (addr < mock_base || length > mock_size || addr - mock_base > mock_size - length) return NULL;
+    return mock_pool + (addr - mock_base);
+}
+
+static void test_memory_find(void) {
+    /* A range read during MapVirtual can already hold the exclusive object lock.
+       Even briefly taking it in memory_find would self-deadlock. */
+    const int shared_before = shared_calls, exclusive_before = exclusive_calls;
+    mock_base = 0x400000000ull;
+    mock_size = sizeof mock_pool;
+    CHECK(!asagiri_cb_memory_find(NULL, 0, 1));
+    CHECK(!asagiri_cb_memory_find(NULL, mock_base, 0));
+    CHECK(!asagiri_cb_memory_find(NULL, UINT64_MAX - 8, 16));
+    CHECK(!lookups);
+    CHECK(asagiri_cb_memory_find(NULL, mock_base + 5, 20) == mock_pool + 5);
+    CHECK(!asagiri_cb_memory_find(NULL, mock_base + 65530, 10));
+    mock_size = 4096;
+    CHECK(!asagiri_cb_memory_find(NULL, mock_base + 4094, 4));
+    CHECK(lookups == 3);
+    mock_size = 0;
+    CHECK(shared_calls == shared_before && exclusive_calls == exclusive_before);
+}
+
 void gmem_read_code_raw(u64 gva, void* dst, u64 size) {
     mock_shader_code_gva = gva;
     mock_shader_code_size = size;
     mock_shader_code_calls++;
-    if (dst && size) memset(dst, 0, (size_t)size);
+    if (dst && size) memset(dst, 0x5a, (size_t)size);
 }
 
 int shader_vk_set(int stage) {
@@ -254,9 +324,23 @@ static int mock_shader_translate_mode; /* 0 ok, 1 NULL, 2 unsupported, 3 resolut
 
 u32* vk_translate_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, size_t* words, VkCbReader read,
                         VkCbReads* reads) {
-    (void)code;
-    (void)max_bytes;
-    (void)read;
+    if (stage == ST_CS) {
+        CHECK(max_bytes == mock_shader_code_size + 80);
+        CHECK(!memcmp(code, (u8[80]){0}, 80));
+        CHECK(!memcmp(code + 80, "ZZZZZZZZ", 8));
+    } else {
+        CHECK(max_bytes == 0x20000 && code[0] == 0x5a);
+    }
+    if (probe_brx) {
+        u32 value = 0;
+        if (stage == ST_VS) {
+            CHECK(read(0, 16, &value) && value == 0x87654321u);
+            CHECK(!read(1, 16, &value) && !read(0, 65536, &value));
+            CHECK(!read(0, 65533, &value) && !read(0, 16, NULL));
+        } else {
+            CHECK(!read(0, 0, &value));
+        }
+    }
     (void)reads;
     mock_shader_translate_calls++;
     mock_shader_translate_stage = stage;
@@ -325,9 +409,29 @@ static void mock_vkDestroyFence(VkDevice device, VkFence fence, const VkAllocati
 }
 
 PFN_vkCreateFence vkCreateFence = mock_vkCreateFence;
-#include "nvn_asagiri_fence_mocks.h"
+#define ASAGIRI_OBJECTS_TEST
+#include "nvn_asagiri_test_mocks.h"
 PFN_vkDestroyFence vkDestroyFence = mock_vkDestroyFence;
 
+void syncpt_incr(u32 id) { (void)id; }
+VkResult vk_submit_external_cbs_ex(const VkCommandBuffer* cbs, u32 count,
+                                   const VkSemaphoreSubmitInfo* waits, u32 wait_count,
+                                   const VkSemaphoreSubmitInfo* signals, u32 signal_count,
+                                   VkFence fence) {
+    (void)waits; (void)wait_count; (void)signals; (void)signal_count;
+#ifndef _WIN32
+    /* Block the first driver call until the drain has inspected its fence. */
+    if (concurrent && !__atomic_load_n(&ready, __ATOMIC_RELAXED)) {
+        CHECK(!mock_inflight_lock_depth);
+        __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
+        while (!__atomic_load_n(&checked_submit, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&drained, __ATOMIC_ACQUIRE)) abort();
+            sched_yield();
+        }
+    }
+#endif
+    return vk_submit_external_cbs(cbs, count, fence);
+}
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
     (void)cbs;
     (void)count;
@@ -348,21 +452,11 @@ void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemory
 }
 
 /* ------------------------------------------------------------ Range and alias mocks */
-static u8 mock_gmem_ptr_buffer[0x3000];
-
 void vk_rec_sync(void) {}
 
 u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
     if (cpu) *cpu = gva;
     return max;
-}
-
-u8* gmem_ptr_untracked(u64 gva, u64 size) {
-    if (gva >= 0x100000ull && gva - 0x100000ull < 0x2000ull && size <= 0x2000ull - (gva - 0x100000ull))
-        return mock_gmem_ptr_buffer + (gva - 0x100000ull);
-    if (gva >= 0x104000ull && gva - 0x104000ull < 0x1000ull && size <= 0x1000ull - (gva - 0x104000ull))
-        return mock_gmem_ptr_buffer + 0x2000ull + (gva - 0x104000ull);
-    return NULL;
 }
 
 void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
@@ -1194,11 +1288,6 @@ static void test_shader_get_refusals(void) {
     const uint64_t sync_gen = put_record(0x15100, NVN_OBJ_SYNC, &sync, sizeof sync);
     check_shader_refused(0x15100, sync_gen, 0, ASAGIRI_RESULT_UNSUPPORTED);
 
-    ProgramRec stage2;
-    memset(&stage2, 0, sizeof stage2);
-    stage2.stage_mask = 1u << 2;
-    const uint64_t stage2_gen = put_record(0x15200, NVN_OBJ_PROGRAM, &stage2, sizeof stage2);
-    check_shader_refused(0x15200, stage2_gen, 2, ASAGIRI_RESULT_UNSUPPORTED);
     CHECK(mock_shader_translate_calls == 0);
     CHECK(mock_shader_code_calls == 0);
 
@@ -1310,7 +1399,7 @@ static void test_shader_get_layout(void) {
         {34u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, 2u, 2u, 0x30u, 7u, 0x310012u},
         {98u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, 3u, 4u, 0x22u, 0u, 0x14u},
         {108u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, 4u, 0u, 0u, 0u, 0u},
-        {110u, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1u, 3u, 0u, 0x33u, 0u, 0x21u},
+        {110u, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1u, 3u, 0u, 0x33u, 0u, 0x121u},
         {117u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256u, 2u, 0u, 0x55u, 0u, 0x040E0000u},
         {118u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, 4u, 0u, 0u, 0u, 0u},
         {119u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256u, 4u, 0u, 0u, 0u, 0u},
@@ -1353,6 +1442,151 @@ static void test_shader_get_layout(void) {
 }
 
 /* ------------------------------------------------------------ shader_get compute and fragment stages */
+static uint64_t put_all_stages(void) {
+    reset_objtab();
+    reset_shader_mock();
+    ProgramRec program = {.stage_mask = 63, .early_fragment_tests = 1};
+    for (unsigned i = 0; i < 6; i++) program.stage[i].code_offset = 0x1000 * (1 + i);
+    program.stage[0].cb_offset = 0x8000;
+    mock_base = NVN_SHADER_REGION_BASE + 0x8000;
+    mock_size = sizeof mock_pool;
+    memcpy(mock_pool + 16, (u8[]){0x21, 0x43, 0x65, 0x87}, 4);
+    return put_record(0x15800, NVN_OBJ_PROGRAM, &program, sizeof program);
+}
+
+static void test_all_six_stages(void) {
+    static const int stages[] = {ST_VS, ST_FS, ST_GS, ST_TCS, ST_TES, ST_CS};
+    static const unsigned sets[] = {0, 1, 4, 2, 3, 0};
+    const uint64_t gen = put_all_stages();
+    probe_brx = 1;
+    for (unsigned i = 0; i < 6; i++) {
+        asagiri_shader shader = {0};
+        CHECK(asagiri_cb_shader_get(NULL, 0x15800, gen, i, &shader) == ASAGIRI_RESULT_OK);
+        CHECK(mock_shader_translate_stage == stages[i]);
+        CHECK(mock_shader_translate_in.early_fragment_tests == (i == 1));
+        CHECK(shader.binding_layout && test_rd32(shader.binding_layout, 12) == sets[i]);
+        CHECK(!t_asagiri_brx_cb0);
+    }
+    check_shader_refused(0x15800, gen, 6, ASAGIRI_RESULT_INVALID_ARGUMENT);
+    nvn_asagiri_shader_cache_remove(0x15800);
+    mock_shader_translate_mode = 1;
+    check_shader_refused(0x15800, gen, 0, ASAGIRI_RESULT_UNSUPPORTED);
+    CHECK(!t_asagiri_brx_cb0);
+    probe_brx = 0;
+}
+
+static void test_img_dim_and_texarray_shared_flag(void) {
+    const unsigned dims[] = {0, 1, 3, 4, 5};
+    ShaderInfo si = {.nimg = 5, .ntex = 2};
+    asagiri_binding_entry entries[7] = {0};
+    uint32_t count = 0;
+    for (unsigned i = 0; i < 5; i++) {
+        si.img[i].type = dims[i];
+        si.img[i].kind = 2;
+        si.img[i].bindless = 1;
+    }
+    asagiri_binding_add_img(&si, entries, &count);
+    CHECK(count == 5);
+    for (unsigned i = 0; i < 5; i++) {
+        CHECK((entries[i].aux_flags & 63u) == (0x24u | (dims[i] & 3u)));
+        CHECK(((entries[i].aux_flags & ASAGIRI_IMG_DIM_MASK) >> ASAGIRI_IMG_DIM_SHIFT) == dims[i]);
+    }
+    si.tex[0].flags = si.tex[1].flags = SNX_TEX_INDEXED;
+    si.tex[1].cbuf_off = 8;
+    asagiri_binding_add_tex(&si, entries, &count);
+    CHECK(count == 7 && entries[5].binding == SNX_VKB_TEXARRAY && entries[6].binding == SNX_VKB_TEXARRAY);
+    CHECK(!(entries[5].aux_flags & ASAGIRI_TEX_FLAG_SHARED_BINDING));
+    CHECK(entries[6].aux_flags & ASAGIRI_TEX_FLAG_SHARED_BINDING);
+    CHECK(entries[5].source_offset == 0 && entries[6].source_offset == 8);
+}
+
+#ifndef _WIN32
+/* Force one drain while a submission is still live, then race completion and
+   shader retirement against subsequent drains with the real mutexes. */
+static void* lookup_loop(void* arg) {
+    const uint64_t gen = *(const uint64_t*)arg;
+    for (int i = 0; i < 128; i++) {
+        CHECK(asagiri_cb_memory_find(NULL, mock_base, 8) == mock_pool);
+        asagiri_shader shader = {0};
+        CHECK(asagiri_cb_shader_get(NULL, 0x15800, gen, 0, &shader) == ASAGIRI_RESULT_OK);
+        nvn_asagiri_shader_cache_remove(0x15800);
+    }
+    return NULL;
+}
+
+static void* submit_loop(void* arg) {
+    (void)arg;
+    const uint64_t handle = 0x1000;
+    const NvnAsagiriSubmitReq req = {.handles = &handle, .count = 1};
+    for (int i = 0; i < 512; i++) {
+        mock_serialize_calls = 0;
+        if (!nvn_asagiri_submit_frame_ex(&req)) abort();
+        asagiri_cb_command_buffers_ready(NULL, mock_submission.sync_token, NULL, 0);
+        if (!i) {
+            while (!__atomic_load_n(&drained, __ATOMIC_ACQUIRE)) sched_yield();
+        }
+        retire_submission();
+    }
+    return NULL;
+}
+
+static void* drain_loop(void* arg) {
+    (void)arg;
+    while (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) sched_yield();
+    const int before = mock_fences_waited;
+    draining = 1;
+    nvn_asagiri_drain_submitted();
+    draining = 0;
+    CHECK(mock_fences_waited == before + 1);
+    __atomic_store_n(&drained, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 1024; i++) nvn_asagiri_drain_submitted();
+    return NULL;
+}
+
+static void test_concurrent_callbacks(void) {
+    uint64_t gen = put_all_stages();
+    const int waits = mock_fences_waited;
+    concurrent = probe_brx = 1;
+    pthread_t lookup, submit, drain;
+    if (pthread_create(&submit, NULL, submit_loop, NULL) || pthread_create(&drain, NULL, drain_loop, NULL) ||
+        pthread_create(&lookup, NULL, lookup_loop, &gen)) abort();
+    CHECK(!pthread_join(submit, NULL));
+    CHECK(!pthread_join(drain, NULL));
+    CHECK(!pthread_join(lookup, NULL));
+    concurrent = probe_brx = 0;
+    mock_serialize_calls = 0;
+    CHECK(mock_fences_waited > waits && mock_shader_translate_calls == 128);
+    CHECK(!g_asagiri_in_flight && !g_asagiri_deferred_fences && !g_asagiri_retired_shaders);
+}
+#endif
+
+static void test_compute_code(void) {
+    reset_objtab();
+    reset_shader_mock();
+    ProgramRec program = {.stage_mask = 1u << NVN_PROGRAM_STAGE_COMPUTE};
+    program.stage[NVN_PROGRAM_STAGE_COMPUTE].code_offset = 0x9000;
+    mock_base = NVN_SHADER_REGION_BASE + 0x8f00;
+    const unsigned sizes[] = {0x400, 0x400, 0x400, 0x78, 0x81, 0x10008, 0x400, 0x80, 0x200, 0x400};
+    u8* first = NULL;
+    for (unsigned i = 0; i < 10; i++) {
+        mock_size = !i ? 0 : i == 6 ? 0x200 : sizeof mock_pool;
+        memcpy(mock_pool, (u8[]){0x79, 0x56, 0x34, 0x12}, 4);
+        if (i == 2) mock_pool[0] = 0;
+        for (unsigned k = 0; k < 4; k++) mock_pool[4 + k] = (u8)(sizes[i] >> (8 * k));
+        const u64 addr = 0x30000 + i * 0x100;
+        const u64 gen = put_record(addr, NVN_OBJ_PROGRAM, &program, sizeof program);
+        asagiri_shader shader = {0};
+        CHECK(asagiri_cb_shader_get(NULL, addr, gen, 5, &shader) == ASAGIRI_RESULT_OK);
+        CHECK(mock_shader_code_size == (i == 1 || i >= 7 ? sizes[i] : 0x10000));
+        CHECK(g_asagiri_code_pool_count == 1);
+        if (!i) first = g_asagiri_code_pool[0];
+        CHECK(first && first == g_asagiri_code_pool[0]);
+        memset(first, 0xff, 80);
+        nvn_asagiri_shader_cache_remove(addr);
+    }
+    mock_size = 0;
+}
+
 static void test_shader_get_stage_mapping(void) {
     reset_objtab();
     reset_shader_mock();
@@ -1665,6 +1899,7 @@ static void test_object_event_program_cache(void) {
     layout = out.binding_layout;
     freed_reset();
     nvn_asagiri_object_removed(NVN_OBJ_PROGRAM, address, (uint32_t)generation);
+    CHECK(mock_removed_shader_cache_has_address == 1);
     CHECK(!asagiri_shader_cache_has_address(address) && g_asagiri_retired_shaders);
     CHECK(!was_freed(words) && !was_freed(layout));
     const uint64_t second = start_submission(NULL);
@@ -1733,6 +1968,7 @@ static void test_shader_miss_during_submission(void) {
 
 int main(void) {
     test_object_events_inactive();
+    test_memory_find();
     start_asagiri();
     check_layouts();
     test_refusals();
@@ -1745,13 +1981,20 @@ int main(void) {
     test_storage();
     test_shader_get_refusals();
     test_shader_get_layout();
+    test_compute_code();
+    test_all_six_stages();
+    test_img_dim_and_texarray_shared_flag();
     test_shader_get_stage_mapping();
     test_shader_table();
     test_shader_miss_during_submission();
     test_object_events_active();
     test_object_event_errors();
     test_object_event_program_cache();
+#ifndef _WIN32
+    test_concurrent_callbacks();
+#endif
     test_shader_shutdown_frees_cache();
+    CHECK(!g_asagiri_code_pool_count);
     reset_objtab();
     if (failures) {
         printf("%d failures\n", failures);

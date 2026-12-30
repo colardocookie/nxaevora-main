@@ -69,7 +69,12 @@ static struct {
     int removed;
 } events[4];
 static unsigned event_count;
+static int active = 1;
+static u64 watching;
+static unsigned changes;
+static void check_change(NvnObjKind kind, u64 addr, u32 generation);
 static void note_event(NvnObjKind kind, u64 addr, u32 generation, int removed) {
+    if (watching && addr == watching && !removed) check_change(kind, addr, generation);
     if (addr != WATCH) return;
     assert(event_count < 4 && generation);
     events[event_count].kind = kind;
@@ -77,6 +82,57 @@ static void note_event(NvnObjKind kind, u64 addr, u32 generation, int removed) {
     events[event_count++].removed = removed;
 }
 
+#include "nx/hle/services/nvdrv.h"
+static unsigned unmapped, released;
+static int map_page(void);
+static void check_unmap(u64 gva, u64 cpu, u64 size) {
+    if (size == NVN_POOL_VIRTUAL_PAGE_SIZE) return;
+    (void)gva; (void)cpu; (void)size;
+    assert(event_count == 1 && events[0].removed && events[0].kind == NVN_OBJ_MEMORY_POOL);
+    unmapped++;
+}
+static void check_free(u64 gva, u64 size) {
+    (void)gva; (void)size;
+    assert(unmapped == 2);
+    released++;
+}
+#include "nx/gpu/renderer.h"
+#include "nx/gpu/nvn/nvn_replay.h"
+#include "nx/runtime/cheats.h"
+
+static unsigned submits, drains, increments, legacy, replays, presents;
+static int accept, final;
+static int submit_job(const NvnAsagiriSubmitReq* req) {
+    assert(req->count == 1 && req->handles[0] && req->has_syncpoint && req->syncpoint_id == 7);
+    assert(req->is_frame_last == final);
+    submits++;
+    return accept;
+}
+static void stream_run(int on) {
+    assert(drains == 2 && !accept);
+    if (on) legacy++;
+}
+static const Renderer renderer = {.stream_run = stream_run};
+static void replay_saved(void) {
+    assert(legacy && channel.r3d[0x512] == 42);
+    replays++;
+}
+#define g_renderer (&renderer)
+#define nvn_asagiri_active() active
+static void retire_post(void* job);
+#define gpu_call(fn, job, chans, count) retire_post(job)
+#define syncpt_read(id) ((void)(id), 0u)
+#define syncpt_promise(id, n) ((void)(id), (n))
+#define nvn_gpu_map_range(gva, cpu, size) map_page()
+#define nvn_asagiri_fallen_back() 0
+#define nvn_asagiri_submit_frame_ex submit_job
+#define nvn_asagiri_drain_queue() (++drains)
+#define syncpt_incr(id) (assert((id) == 7 && drains == 1), ++increments)
+#define gpu_stream_incr(id) (assert((id) == 7), ++increments)
+#define cheats_frame() (++presents)
+#define nvn_replay_list(env, list, stats) ((void)(env), (void)(list), (void)(stats), replay_saved())
+#define nvn_gpu_unmap_range check_unmap
+#define nvn_gpu_va_free check_free
 #define nvn_asagiri_object_changed(k, a, g) note_event(k, a, g, 0)
 #define nvn_asagiri_object_removed(k, a, g) note_event(k, a, g, 1)
 /* Redirect the fixed high address of the format table pointer into the small guest fixture. */
@@ -95,6 +151,36 @@ static void note_event(NvnObjKind kind, u64 addr, u32 generation, int removed) {
 #undef gr64
 #undef nvn_asagiri_object_changed
 #undef nvn_asagiri_object_removed
+#undef nvn_replay_list
+
+static int fail_map, replace_on_map;
+static int map_page(void) {
+    assert(pm_trylock(&objs_lock));
+    if (replace_on_map) nvn_objtab_find(&objs, WATCH)->generation++;
+    pm_unlock(&objs_lock);
+    return !fail_map;
+}
+
+static void check_change(NvnObjKind kind, u64 addr, u32 generation) {
+    if (kind == NVN_OBJ_MEMORY_POOL) {
+        assert(pm_trylock(&virtual_map_lock));
+        pm_unlock(&virtual_map_lock);
+    }
+    assert(pm_trylock(&objs_lock));
+    const NvnObj* obj = nvn_objtab_find(&objs, addr);
+    assert(obj && obj->generation == generation && obj->kind == (u32)kind);
+    pm_unlock(&objs_lock);
+    changes++;
+}
+
+/* The posted tokens can disappear before the handler releases the object lock. */
+static void retire_post(void* arg) {
+    FrameJob* job = arg;
+    nvn_frame_release(&job->frame, &lists);
+    frames_in_flight--;
+    free(job->init_words);
+    free(job);
+}
 
 static NvnNativeReplayHost host;
 
@@ -359,6 +445,191 @@ static void present_wait(void) {
     g_perf_overlap = 0;
 }
 
+static void test_call_commands_pool_summary(CommandBufferRec* cb) {
+    g_nvn_asagiri_native = 1;
+    uint64_t handle = 0;
+    for (unsigned depth = 0; depth <= NVN_CALL_DEPTH_MAX; depth++) {
+        NvnOpList list = {0};
+        NvnOpPool pool = {.pool = POOL_A, .generation = 17, .native_epoch = 23};
+        if (!depth) assert(nvn_oplist_append(&list, NVN_OP_SET_TEXTURE_POOL, &pool, sizeof pool));
+        else assert(nvn_oplist_append(&list, NVN_OP_CALL, &handle, sizeof handle));
+        handle = nvn_list_publish(&lists, &list);
+        const NvnOpList* target = nvn_list_find(&lists, handle);
+        assert(target && target->call_depth == depth && target->has_texture_pool);
+        assert(target->last_texture_pool.pool == POOL_A);
+        invoke("nvnCommandBufferBeginRecording", CB, 0, 0, 0, 0);
+        cb->texture_pool = POOL_B;
+        gw64(HANDLES, handle);
+        invoke("nvnCommandBufferCallCommands", CB, 1, HANDLES, 0, 0);
+        if (depth < NVN_CALL_DEPTH_MAX) {
+            assert(cb->texture_pool == POOL_A && cb->texture_pool_generation == 17 && cb->texture_pool_native_epoch == 23);
+        } else assert(cb->texture_pool == POOL_B);
+        assert(invoke("nvnCommandBufferEndRecording", CB, 0, 0, 0, 0));
+    }
+    nvn_list_unref(&lists, handle);
+}
+
+static void test_pool_changes(void) {
+    enum { SAMPLERS = 0x1100, SAMPLER = 0x1200, SOURCE = 0x1300, REQUEST = 0x1400 };
+    watching = POOL_B;
+    invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, TEXTURE, 0, 0);
+    invoke("nvnTexturePoolRegisterImage", POOL_B, INDEX, TEXTURE, 0, 0);
+    invoke("nvnTexturePoolRegisterImage", POOL_B, 100, TEXTURE, 0, 0);
+    assert(changes == 2);
+    DescriptorPoolRec* desc = rec_get(SAMPLERS, NVN_OBJ_SAMPLER_POOL, sizeof *desc);
+    *desc = (DescriptorPoolRec){.memory_pool = MEMORY, .count = 3};
+    nvn_sampler_defaults(rec_get(SAMPLER, NVN_OBJ_SAMPLER, sizeof(NvnSampler)));
+    nvn_sampler_defaults(rec_get(SOURCE, NVN_OBJ_SAMPLER_BUILDER, sizeof(NvnSampler)));
+    watching = SAMPLERS;
+    invoke("nvnSamplerPoolRegisterSampler", SAMPLERS, 0, SAMPLER, 0, 0);
+    invoke("nvnSamplerPoolRegisterSamplerBuilder", SAMPLERS, 1, SOURCE, 0, 0);
+    invoke("nvnSamplerPoolRegisterSampler", SAMPLERS, 3, SAMPLER, 0, 0);
+    assert(changes == 4);
+    watching = WATCH;
+    MemoryPoolRec* pool = rec_get(WATCH, NVN_OBJ_MEMORY_POOL, sizeof *pool);
+    *pool = (MemoryPoolRec){.gpu_address = GPU_BASE, .size = 4096};
+    event_count = unmapped = released = 0;
+    const MemoryPoolRec replacement = {0};
+    assert(pool_record_put(WATCH, &replacement));
+    assert(released == 1 && changes == 5);
+    pool = known_record(WATCH, NVN_OBJ_MEMORY_POOL);
+    uint64_t page = STORAGE;
+    *pool = (MemoryPoolRec){.flags = NVN_POOL_VIRTUAL, .gpu_address = GPU_BASE,
+                            .size = NVN_POOL_VIRTUAL_PAGE_SIZE, .page_cpu = &page};
+    memset(GP(REQUEST), 0, NVN_POOL_MAP_VIRTUAL_REQUEST_BYTES);
+    gw64(REQUEST + 0x18, NVN_POOL_VIRTUAL_PAGE_SIZE);
+    assert(invoke("nvnMemoryPoolMapVirtual", WATCH, 0, REQUEST, 0, 0));
+    assert(changes == 5);
+    assert(invoke("nvnMemoryPoolMapVirtual", WATCH, 1, REQUEST, 0, 0));
+    assert(changes == 6 && !page);
+    /* Failed remaps must publish a completed unmap unless the unlocked map
+       callback invalidated the generation. */
+    const u64 physical = 0x1500;
+    MemoryPoolRec* src = rec_get(physical, NVN_OBJ_MEMORY_POOL, sizeof *src);
+    *src = (MemoryPoolRec){.storage = STORAGE, .size = NVN_POOL_VIRTUAL_PAGE_SIZE};
+    gw64(REQUEST, physical);
+    page = STORAGE;
+    fail_map = 1;
+    assert(!invoke("nvnMemoryPoolMapVirtual", WATCH, 1, REQUEST, 0, 0));
+    assert(changes == 7 && !page);
+    fail_map = 0;
+    page = STORAGE;
+    replace_on_map = 1;
+    assert(!invoke("nvnMemoryPoolMapVirtual", WATCH, 1, REQUEST, 0, 0));
+    assert(changes == 7 && !page);
+    replace_on_map = 0;
+    *pool = (MemoryPoolRec){0};
+    watching = 0;
+    changes = event_count = unmapped = released = 0;
+}
+
+static void test_sync_changes(void) {
+    enum { QUEUE = 0x1600, SYNC = 0x1700 };
+    QueueRec* q = rec_get(QUEUE, NVN_OBJ_QUEUE, sizeof *q);
+    q->channel_id = 7;
+    q->channel = &channel;
+    SyncRec* sync = rec_get(SYNC, NVN_OBJ_SYNC, sizeof *sync);
+    watching = SYNC;
+    const NvnOpFenceSync fence = {.sync = SYNC, .generation = nvn_objtab_find(&objs, SYNC)->generation};
+    NvnOpList list = {0};
+    for (unsigned i = 0; i < 19; i++) assert(nvn_oplist_append(&list, NVN_OP_FENCE_SYNC, &fence, sizeof fence));
+    const u64 handle = nvn_list_publish(&lists, &list);
+    gw64(HANDLES, handle);
+    invoke("nvnQueueSubmitCommands", QUEUE, 1, HANDLES, 0, 0);
+    assert(changes == 19 && sync->state == NVN_SYNC_PENDING);
+    invoke("nvnQueueFenceSync", QUEUE, SYNC, 0, 0, 0);
+    assert(changes == 20 && sync->state == NVN_SYNC_PENDING);
+    invoke("nvnQueueFlush", QUEUE, 0, 0, 0, 0);
+    assert(changes == 21 && sync->state == NVN_SYNC_FENCED && !frames_in_flight);
+    active = 0;
+    invoke("nvnQueueFenceSync", QUEUE, SYNC, 0, 0, 0);
+    assert(changes == 21);
+    active = 1;
+    invoke("nvnQueueFenceSync", QUEUE, SYNC, 0, 0, 0);
+    assert(changes == 22);
+    nvn_list_unref(&lists, handle);
+    watching = changes = 0;
+}
+
+static void test_fragment_header(void) {
+    enum { PROGRAM = 0xd00, ENTRY = 0xe00, HEADER = 0x2000 };
+    assert(invoke("nvnProgramInitialize", PROGRAM, DEVICE, 0, 0, 0));
+    gw64(ENTRY + 8, HEADER);
+    gw32(HEADER + 4, NVN_PROGRAM_HEADER_VERSION);
+    gw32(HEADER + 8, NVN_PROGRAM_LAYOUT_FIRST);
+    gw32(HEADER + 12, NVN_PROGRAM_HEADER_SIZE);
+    gw32(HEADER + 16, NVN_PROGRAM_HEADER_KIND);
+    gw32(HEADER + NVN_PROGRAM_STAGE_OFFSET, NVN_PROGRAM_STAGE_FRAGMENT);
+    gw32(HEADER + PROGRAM_FRAGMENT_G148_OFFSET, 1);
+    assert(invoke("nvnProgramSetShaders", PROGRAM, 1, ENTRY, 0, 0));
+    const ProgramRec* program = known_record(PROGRAM, NVN_OBJ_PROGRAM);
+    assert(program->early_fragment_tests);
+    assert(invoke("nvnProgramSetShaders", PROGRAM, 0, 0, 0, 0));
+    assert(!program->early_fragment_tests);
+}
+
+static void test_pool_finalize_event_order(void) {
+    MemoryPoolRec* pool = rec_get(WATCH, NVN_OBJ_MEMORY_POOL, sizeof *pool);
+    *pool = (MemoryPoolRec){.gpu_address = GPU_BASE, .block_linear_address = GPU_BASE + 4096,
+                            .storage = STORAGE, .size = 4096};
+    event_count = 0;
+    invoke("nvnMemoryPoolFinalize", WATCH, 0, 0, 0, 0);
+    assert(event_count == 1 && released == 1);
+}
+
+static FrameJob* new_job(u64 handle) {
+    FrameJob* job = calloc(1, sizeof *job);
+    assert(job);
+    job->channel = &channel;
+    job->kind = NVN_FRAME_FLUSH;
+    if (handle) {
+        assert(nvn_list_ref(&lists, handle));
+        job->frame.handles = malloc(sizeof handle);
+        job->frame.handles[0] = handle;
+        job->frame.handle_count = 1;
+    }
+    frames_in_flight++;
+    return job;
+}
+
+static void test_asagiri_jobs(u64 handle) {
+    channel.id = 7;
+    channel.r3d[0x512] = 0;
+    accept = 1;
+    FrameJob* job = new_job(handle);
+    job->init_words = malloc(sizeof(u32));
+    job->init_words[0] = 0x80000000u | (42u << 16) | 0x512;
+    job->init_word_count = 1;
+    frame_run(job);
+    assert(submits == 1 && !legacy && !increments && !channel.r3d[0x512]);
+    frame_run(new_job(0));
+    assert(submits == 1 && drains == 1 && increments == 1 && !legacy);
+
+    final = 1;
+    job = new_job(handle);
+    job->kind = NVN_FRAME_PRESENT;
+    job->window = 0xc00;
+    WindowRec* window = rec_get(job->window, NVN_OBJ_WINDOW, sizeof *window);
+    job->window_generation = nvn_objtab_find(&objs, job->window)->generation;
+    window->texture_count = 1;
+    window->states[0] = NVN_IMAGE_PRESENTED;
+    const int frames = g_frames;
+    frame_run(job);
+    assert(submits == 2 && !legacy && !replays && increments == 1);
+    assert(window->states[0] == NVN_IMAGE_FREE && presents == 1 && g_frames == frames + 1);
+
+    accept = final = 0;
+    frame_run(new_job(handle));
+    assert(submits == 3 && drains == 2 && legacy == 1 && replays == 1 && increments == 2);
+    assert(!asagiri_deferred_init[7].words && !frames_in_flight);
+    channel.id = GPU_CHANNELS;
+    job = new_job(handle);
+    assert(!frame_asagiri(job, 1));
+    frame_finish(job);
+    free(job);
+    channel.id = 0;
+}
+
 int main(void) {
     g_mem = guest;
     g_as_size = 1ull << 32;
@@ -366,9 +637,14 @@ int main(void) {
     builders();
     resources();
     lifecycle();
+    test_pool_finalize_event_order();
+    test_pool_changes();
+    test_sync_changes();
+    test_fragment_header();
     assert(invoke("nvnCommandBufferInitialize", CB, 0, 0, 0, 0));
     CommandBufferRec* cb = known_record(CB, NVN_OBJ_COMMAND_BUFFER);
     empty_list(cb);
+    test_call_commands_pool_summary(cb);
     for (int enabled = 0; enabled <= 1; enabled++) {
         g_nvn_asagiri_native = enabled;
         u64 handle = record_commands(cb);
@@ -376,6 +652,7 @@ int main(void) {
         check_stream(list);
         replay(list, enabled ? 3 : 0, 0);
         if (enabled) {
+            test_asagiri_jobs(handle);
             assert(nvn_objtab_native_reinit(&objs, TEXTURE, NVN_OBJ_TEXTURE));
             replay(list, 1, 2);
             assert(nvn_objtab_native_finalize(&objs, BUFFER, NVN_OBJ_BUFFER));
