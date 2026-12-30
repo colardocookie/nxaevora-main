@@ -63,6 +63,7 @@ typedef struct {
     uint32_t stage_mask;
     uint32_t shader_revision; /* incremented on each successful program_set_shaders; shader_get snapshots it */
     uint8_t early_fragment_tests; /* fragment method 0x084 */
+    uint8_t xfb_word_count; /* validated vertex header layout at the end of words, zero when disabled */
     ProgramStageRec stage[NVN_PROGRAM_STAGES];
     uint32_t compute_block[3];     /* block_x, block_y and block_z of the compute stage, else 0 */
     uint32_t compute_shared_bytes; /* shared_bytes of the compute stage, else 0 */

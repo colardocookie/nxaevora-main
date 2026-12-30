@@ -943,7 +943,7 @@ static asagiri_result asagiri_shader_translate(uint32_t code_offset, AsagiriShad
     } else {
         gmem_read_code_raw(code_address, code, max_bytes);
     }
-    memset(si, 0, sizeof *si);
+    /* shader_get initialized the stage inputs from the live program under the object lock. */
     if (tr_stage == ST_FS) si->early_fragment_tests = early_fragment_tests;
     if (tr_stage == ST_CS) {
         for (uint32_t i = 0; i < ASAGIRI_COMPUTE_BLOCK_AXES; i++) si->cs_local[i] = compute_block[i];
@@ -1133,6 +1133,39 @@ static int asagiri_stage_translate(uint32_t stage) {
     }
 }
 
+/* SetShaders reads header + NVN_PROGRAM_XFB_HEADER_OFFSET in program_append_xfb_words. Use that
+   revision's validated copy under objs_lock. The guest can reuse the header before shader_get.
+   Decode the four control and optional layout packets as vk/render.c's xfb_key sees them. */
+static const char* asagiri_vertex_xfb(const ProgramRec* program, ShXfb* xfb) {
+    const uint32_t n = program->xfb_word_count;
+    if (!n) return NULL;
+    const char* invalid = "invalid vertex transform feedback layout";
+    if (program->word_count > NVN_PROGRAM_WORDS_MAX || n > program->word_count || n > NVN_PROGRAM_XFB_WORDS_MAX)
+        return invalid;
+    const uint32_t* words = program->words + (program->word_count - n);
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < NVN_PROGRAM_XFB_STREAMS; i++) {
+        const uint32_t ctrl = NVN_PROGRAM_XFB_METHOD_FIRST + NVN_PROGRAM_XFB_METHOD_STREAM_STEP * i;
+        if (n - at < 4 || words[at] != (NVN_PROGRAM_XFB_WORD_HEADER | ctrl)) return invalid;
+        const uint32_t stride = words[at + 3];
+        if (stride > UINT16_MAX || (stride & 3) || words[at + 2] != stride / 4) return invalid;
+        at += 4;
+        const uint32_t layout = NVN_PROGRAM_XFB_METHOD_LAYOUT_FIRST + NVN_PROGRAM_XFB_METHOD_LAYOUT_STEP * i;
+        if (at == n || (words[at] & 0xffffu) != layout) continue;
+        const uint32_t header = words[at++];
+        const uint32_t packed = (header ^ NVN_PROGRAM_XFB_WORD_LAYOUT_HEADER) >> 16;
+        if (!packed || packed > NVN_PROGRAM_XFB_LAYOUT_WORDS_MAX || packed > n - at || packed > (stride + 12) / 16)
+            return invalid;
+        if (!g_vk.has_xfb) return "vertex capture requires VK_EXT_transform_feedback";
+        xfb->stride[i] = (uint16_t)stride;
+        xfb->count[i] = (uint8_t)(stride / 4 > SH_XFB_SLOTS ? SH_XFB_SLOTS : stride / 4);
+        for (uint32_t j = 0; j < packed * 4; j++)
+            xfb->layout[i][j] = (uint8_t)(words[at + j / 4] >> ((j % 4) * 8));
+        at += packed;
+    }
+    return at == n ? NULL : invalid;
+}
+
 static asagiri_result asagiri_cb_shader_get(void* user_data, uint64_t program_address, uint64_t program_generation,
                                             uint32_t stage, asagiri_shader* out_shader) {
     (void)user_data;
@@ -1171,6 +1204,7 @@ static asagiri_result asagiri_cb_shader_get(void* user_data, uint64_t program_ad
     uint32_t compute_block[ASAGIRI_COMPUTE_BLOCK_AXES] = {0};
     uint32_t compute_shared = 0;
     uint32_t shader_revision = 0;
+    ShaderInfo si;
     pm_lock_shared(lock);
     const NvnObj* object = nvn_objtab_find(objs, program_address);
     if (!object || object->kind != (uint32_t)NVN_OBJ_PROGRAM || !object->data) {
@@ -1182,7 +1216,12 @@ static asagiri_result asagiri_cb_shader_get(void* user_data, uint64_t program_ad
         const ProgramRec* program = object->data;
         if (!(program->stage_mask & (1u << stage))) {
             reason = "the program has no such stage";
+        } else if (asagiri_shader_cache_get(program_address, program_generation, stage, out_shader)) {
+            pm_unlock_shared(lock);
+            return ASAGIRI_RESULT_OK;
         } else {
+            memset(&si, 0, sizeof si);
+            if (stage == NVN_PROGRAM_STAGE_VERTEX) reason = asagiri_vertex_xfb(program, &si.xfb);
             code_offset = program->stage[stage].code_offset;
             cb1 = asagiri_shader_cb1(program, stage);
             early_fragment_tests = program->early_fragment_tests;
@@ -1197,8 +1236,6 @@ static asagiri_result asagiri_cb_shader_get(void* user_data, uint64_t program_ad
              (unsigned long long)program_address, (unsigned long long)program_generation, stage, reason);
         return refused;
     }
-    if (asagiri_shader_cache_get(program_address, program_generation, stage, out_shader)) return ASAGIRI_RESULT_OK;
-    ShaderInfo si;
     u32* words = NULL;
     size_t word_count = 0;
     const char* xlate_reason = NULL;

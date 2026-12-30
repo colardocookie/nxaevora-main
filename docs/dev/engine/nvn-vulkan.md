@@ -96,6 +96,10 @@ The bridge translates all six shader stages. For indirect branches, the translat
 
 The translator expects an 80-byte shader header. Compute code starts with instructions, so the bridge supplies a zero header and reads up to 64 KiB of code. A valid mapped compute declaration limits the read further. Graphics shaders retain their original header and 128 KiB window. Two reusable buffers hold code between translations and are freed at shutdown.
 
+`SetShaders` validates the vertex capture layout at header offset `0xdc` and appends its Maxwell words to `ProgramRec`. The guest can reuse the header after that call. On a vertex cache miss, `shader_get` decodes the saved words under the object lock and passes the buffer strides and component locations to the translator. The resulting SPIR-V uses `VK_EXT_transform_feedback`. A draw with the same shader outside a begin/end capture interval leaves the feedback buffers untouched. The bridge refuses a capture layout if the device lacks the feature.
+
+The v3 shader callback receives only a program address, generation and stage. Its base modules use float vertex inputs and fragment outputs. A renderer using integer formats must specialize the module for the effective vertex attributes and attachment views at each draw, preserving register bits. A sparse unsigned attachment at color location 1 needs bit `0x02` in `rt_int_mask` if the fragment shader exports that location. Unsigned vertex inputs need their location bits in `attr_int_mask`. Signed inputs also need them in `attr_sint_mask`. Normalized and scaled formats use float inputs.
+
 ### The frame job and the replay
 
 `nvnQueueSubmitCommands` adds the lists to the pending frame of the queue. `nvnQueueFlush`, `nvnQueueFinish`, `nvnQueuePresentTexture`, a fence with the flush-for-CPU flag and a submit with such a fence call `queue_post_frame`. It promises one syncpoint increment and sets the fence values. The caller then queues `frame_run` with `gpu_call`.

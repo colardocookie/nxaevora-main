@@ -2458,6 +2458,7 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
     ProgramRec next = *r;
     next.stage_mask = 0;
     next.early_fragment_tests = 0;
+    next.xfb_word_count = 0;
     memset(next.stage, 0, sizeof next.stage);
     memset(next.compute_block, 0, sizeof next.compute_block);
     next.compute_shared_bytes = 0;
@@ -2597,6 +2598,8 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
                           reason);
                 ok = 0;
             } else {
+                _Static_assert(NVN_PROGRAM_XFB_WORDS_MAX <= UINT8_MAX, "XFB word count must fit ProgramRec");
+                next.xfb_word_count = (uint8_t)xfb_count;
                 next.word_count += xfb_count;
             }
         }

@@ -1486,6 +1486,73 @@ static void test_shader_get_layout(void) {
     nvn_asagiri_shader_cache_remove(0x16000);
 }
 
+/* The vertex header can be overwritten immediately after SetShaders. Its validated
+   packets follow a variable number of graphics words, even when an FS is bound. */
+static void test_shader_get_xfb(void) {
+    reset_objtab();
+    reset_shader_mock();
+    const uint64_t addr = 0x16700;
+    const uint32_t vs = NVN_PROGRAM_STAGE_VERTEX, fs = NVN_PROGRAM_STAGE_FRAGMENT;
+    const int device_xfb = g_vk.has_xfb;
+    ProgramRec program = {.stage_mask = (1u << vs) | (1u << fs), .shader_revision = 1};
+    program.stage[vs].header = 0x1234000;
+    program.stage[vs].code_offset = 0x8000;
+    program.stage[fs].code_offset = 0x9000;
+    uint8_t blob[NVN_PROGRAM_XFB_BLOB_BYTES] = {0};
+    blob[0x610] = 1;
+    for (unsigned i = 0; i < 3; i++) {
+        blob[i * 0x80] = (uint8_t)(32 + i);
+        blob[0x400 + i * 0x80] = i ? 1 : 3;
+        blob[0x600 + i * 2] = i ? 4 : 12;
+        blob[0x60c + i] = 1;
+    }
+    const uint32_t prefix = NVN_PROGRAM_VERTEX_WORDS + NVN_PROGRAM_FRAGMENT_WORDS;
+    uint32_t count = 0;
+    const char* reason = NULL;
+    CHECK(nvn_program_xfb_words(blob, program.words + prefix, NVN_PROGRAM_WORDS_MAX - prefix, &count, &reason));
+    CHECK(!reason && count == 22);
+    program.word_count = prefix + count;
+    program.xfb_word_count = (uint8_t)count;
+    const uint64_t gen = put_record(addr, NVN_OBJ_PROGRAM, &program, sizeof program);
+    memset(blob, 0, sizeof blob);
+    g_vk.has_xfb = 0;
+    check_shader_refused(addr, gen, vs, ASAGIRI_RESULT_UNSUPPORTED);
+    CHECK(!mock_shader_translate_calls);
+    g_vk.has_xfb = 1;
+    const ShXfb expected = {.count = {3, 1, 1}, .stride = {12, 4, 4}, .layout = {{32, 33, 34}, {36}, {40}}};
+    const ShXfb empty = {0};
+    asagiri_shader first, again;
+    CHECK(mock_info.callbacks.shader_get(NULL, addr, gen, vs, &first) == ASAGIRI_RESULT_OK);
+    CHECK(!memcmp(&mock_shader_translate_in.xfb, &expected, sizeof expected));
+    CHECK(!mock_shader_translate_in.stage_key.clip_enable && !mock_shader_translate_in.attr_int_mask);
+    CHECK(mock_info.callbacks.shader_get(NULL, addr, gen, fs, &again) == ASAGIRI_RESULT_OK);
+    CHECK(!memcmp(&mock_shader_translate_in.xfb, &empty, sizeof empty));
+    CHECK(mock_info.callbacks.shader_get(NULL, addr, gen, vs, &again) == ASAGIRI_RESULT_OK);
+    CHECK(first.spirv_words == again.spirv_words && mock_shader_translate_calls == 2);
+    nvn_asagiri_shader_cache_remove(addr);
+
+    ProgramRec* live = nvn_objtab_find(&g_objtab, addr)->data;
+    live->xfb_word_count--;
+    check_shader_refused(addr, gen, vs, ASAGIRI_RESULT_UNSUPPORTED);
+    live->xfb_word_count++;
+    live->word_count = NVN_PROGRAM_WORDS_MAX + 1u;
+    check_shader_refused(addr, gen, vs, ASAGIRI_RESULT_UNSUPPORTED);
+    live->word_count = program.word_count;
+    live->words[prefix + 4] = 0x20210a00; /* 33 packed words exceed the 128 slots */
+    check_shader_refused(addr, gen, vs, ASAGIRI_RESULT_UNSUPPORTED);
+    CHECK(mock_shader_translate_calls == 2);
+
+    /* SetShaders can replace the same generation and leave the previous tail in memory. */
+    live->shader_revision++;
+    live->word_count = NVN_PROGRAM_VERTEX_WORDS;
+    live->xfb_word_count = 0;
+    live->stage_mask = 1u << vs;
+    CHECK(mock_info.callbacks.shader_get(NULL, addr, gen, vs, &again) == ASAGIRI_RESULT_OK);
+    CHECK(mock_shader_translate_calls == 3 && !memcmp(&mock_shader_translate_in.xfb, &empty, sizeof empty));
+    nvn_asagiri_shader_cache_remove(addr);
+    g_vk.has_xfb = device_xfb;
+}
+
 /* ------------------------------------------------------------ shader_get compute and fragment stages */
 static uint64_t put_all_stages(void) {
     reset_objtab();
@@ -2038,6 +2105,7 @@ int main(void) {
     test_storage();
     test_shader_get_refusals();
     test_shader_get_layout();
+    test_shader_get_xfb();
     test_compute_code();
     test_all_six_stages();
     test_img_dim_and_texarray_shared_flag();

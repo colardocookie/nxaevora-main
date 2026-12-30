@@ -865,6 +865,12 @@ int nvn_program_unsupported_stage(uint32_t stage_mask);
 #define NVN_PROGRAM_XFB_HEADER_OFFSET 0xDCu    /* the blob starts at the vertex header plus this offset */
 #define NVN_PROGRAM_XFB_STREAMS 4u
 #define NVN_PROGRAM_XFB_LAYOUT_WORDS_MAX 32u   /* the method range 0xA00+0x20i holds 32 words */
+#define NVN_PROGRAM_XFB_METHOD_FIRST 0x1C0u
+#define NVN_PROGRAM_XFB_METHOD_STREAM_STEP 4u
+#define NVN_PROGRAM_XFB_METHOD_LAYOUT_FIRST 0xA00u
+#define NVN_PROGRAM_XFB_METHOD_LAYOUT_STEP 0x20u
+#define NVN_PROGRAM_XFB_WORD_HEADER 0x20030000u
+#define NVN_PROGRAM_XFB_WORD_LAYOUT_HEADER 0x20000000u
 #define NVN_PROGRAM_XFB_WORDS_MAX (NVN_PROGRAM_XFB_STREAMS * (4u + 1u + NVN_PROGRAM_XFB_LAYOUT_WORDS_MAX))
 #define NVN_PROGRAM_WORDS_MAX (30u + NVN_PROGRAM_XFB_WORDS_MAX) /* graphics 30, then the transform feedback block */
 #define NVN_PROGRAM_VERTEX_WORDS 8u

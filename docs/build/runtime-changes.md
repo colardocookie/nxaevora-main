@@ -9,6 +9,7 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| asagiri-transform-feedback | Vertex translation uses the capture layout saved by NVN when the program was set. Vulkan writes the selected components only during transform feedback. |
 | asagiri-display | An NVN present names the live window texture and generation. Once the target is published, Vulkan waits on its semaphore and copies it into a retained surface for the swapchain, menus, refresh and screenshots. Display fallback waits for submitted work before releasing an acquired image and destroying the semaphore. |
 | asagiri-readback | CPU reads and partial host writes acquire overlapping Asagiri bytes through the ownership and readwatch hooks. Raw guest loads can bypass both, so outstanding bytes land before guest synchronization. |
 | asagiri-fences | Renderer idle and reset wait for native Asagiri submissions before taking the Vulkan lock. Reset also clears deferred initialization. External waits follow the recorder's graphics signal on the same queue. |

@@ -558,7 +558,7 @@ static void test_sync_changes(void) {
     watching = changes = 0;
 }
 
-static void test_fragment_header(void) {
+static void test_program_headers(void) {
     enum { PROGRAM = 0xd00, ENTRY = 0xe00, HEADER = 0x2000 };
     assert(invoke("nvnProgramInitialize", PROGRAM, DEVICE, 0, 0, 0));
     gw64(ENTRY + 8, HEADER);
@@ -573,6 +573,24 @@ static void test_fragment_header(void) {
     assert(program->early_fragment_tests);
     assert(invoke("nvnProgramSetShaders", PROGRAM, 0, 0, 0, 0));
     assert(!program->early_fragment_tests);
+
+    gw32(HEADER + NVN_PROGRAM_STAGE_OFFSET, NVN_PROGRAM_STAGE_VERTEX);
+    u8* blob = guest + HEADER + NVN_PROGRAM_XFB_HEADER_OFFSET;
+    memset(blob, 0, NVN_PROGRAM_XFB_BLOB_BYTES);
+    blob[0x610] = 1;
+    blob[0x60c] = 1;
+    blob[0x600] = 12;
+    blob[0x400] = 3;
+    blob[0] = 32;
+    assert(invoke("nvnProgramSetShaders", PROGRAM, 1, ENTRY, 0, 0));
+    assert(program->xfb_word_count == 18);
+    const u32 revision = program->shader_revision;
+    blob[0x60c] = 0xff;
+    assert(!invoke("nvnProgramSetShaders", PROGRAM, 1, ENTRY, 0, 0));
+    assert(program->shader_revision == revision && program->xfb_word_count == 18);
+    blob[0x610] = 0;
+    assert(invoke("nvnProgramSetShaders", PROGRAM, 1, ENTRY, 0, 0));
+    assert(program->shader_revision == revision + 1 && !program->xfb_word_count);
 }
 
 static void test_pool_finalize_event_order(void) {
@@ -748,7 +766,7 @@ int main(void) {
     test_pool_finalize_event_order();
     test_pool_changes();
     test_sync_changes();
-    test_fragment_header();
+    test_program_headers();
     assert(invoke("nvnCommandBufferInitialize", CB, 0, 0, 0, 0));
     CommandBufferRec* cb = known_record(CB, NVN_OBJ_COMMAND_BUFFER);
     empty_list(cb);
