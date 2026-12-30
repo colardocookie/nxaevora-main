@@ -472,6 +472,14 @@ void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void
     (void)fn;
     (void)ctx;
 }
+void gmmu_aliases_batch(const u64* cpu, const u64* size, u32 count,
+                        void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
+    (void)cpu;
+    (void)size;
+    (void)count;
+    (void)fn;
+    (void)ctx;
+}
 
 static int mock_range_read_calls, mock_range_write_calls;
 

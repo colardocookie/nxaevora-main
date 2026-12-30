@@ -130,6 +130,14 @@ int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int
     (void)bump_epoch;
     return 0;
 }
+int vk_ww_sweep_all(u32 since, int emit_runs, int bump_epoch, void (*fn)(void*, u64, u64), void* user) {
+    (void)since;
+    (void)emit_runs;
+    (void)bump_epoch;
+    (void)fn;
+    (void)user;
+    return 0;
+}
 void vk_ww_new_epoch(void) {}
 u32 vk_ww_now(void) { return 0; }
 int vk_written_since(const u8* host, u64 len, u32 since) {
@@ -439,6 +447,14 @@ u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
 void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
     (void)cpu;
     (void)size;
+    (void)fn;
+    (void)ctx;
+}
+void gmmu_aliases_batch(const u64* cpu, const u64* size, u32 count,
+                        void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
+    (void)cpu;
+    (void)size;
+    (void)count;
     (void)fn;
     (void)ctx;
 }

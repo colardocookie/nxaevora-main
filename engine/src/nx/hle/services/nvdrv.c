@@ -392,6 +392,15 @@ void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void
     aliases_locked(cpu, size, ~0u, fn, ctx);
     pm_unlock(&g_host.nvdrv.alias_lock);
 }
+void gmmu_aliases_batch(const u64* cpu, const u64* size, u32 count,
+                        void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
+    if (!count || !cpu || !size || !fn) return;
+    pm_lock(&g_host.nvdrv.alias_lock);
+    if (g_hle.nvdrv.alias.stale) alias_build();
+    for (u32 i = 0; i < count; i++)
+        if (size[i]) aliases_locked(cpu[i], size[i], ~0u, fn, ctx);
+    pm_unlock(&g_host.nvdrv.alias_lock);
+}
 /* Each piece already has a direct stamp. Skip only its own run, including when the write spans two aliases. */
 static void other_aliases_one_locked(const AliasFlags* flags, u64 gva, u64 size,
                                      void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {

@@ -14,6 +14,7 @@ table = text[text.index("#define WW_LEAF_SHIFT"):text.index("static void written
 # Observe the failed scan before its early return hides the bookkeeping.
 table = table.replace("if (r < 0) {\n                g_ww = 0;",
                       "assert(r >= 0 || scan_hi == hi); if (r < 0) {\n                g_ww = 0;")
+table = table.replace("realloc(buf->r,", "ww_test_realloc(buf->r,")
 
 host = r"""
 #include <assert.h>
@@ -50,7 +51,11 @@ static int g_perf_ww_fast, g_perf_probes;
 #define vk_hash(p, n) 0
 static _Thread_local u8* write_at;
 static u64 sizes[80];
-static int calls, fail;
+static int calls, fail, fail_realloc;
+static void* ww_test_realloc(void* ptr, size_t size) {
+    if (fail_realloc) return NULL;
+    return realloc(ptr, size);
+}
 static int plat_ww_scan(u8* base, u64 len, void (*note)(u8*, u64)) {
     assert(calls < 80 && base + len <= g_mem + AS_SIZE);
     sizes[calls++] = len;
@@ -188,6 +193,55 @@ static void written_runs_test(void) {
         assert(wr_count == 1 && wr_runs[0].at == 0 && wr_runs[0].n == 4096u);
     }
 }
+static void sweep_all_test(void) {
+    for (int sub = 0; sub < 2; sub++) {
+        reset(sub ? VK_WW_FAST_SUBLEAF : 0);
+        for (unsigned l = 0; l < N; l++) {
+            free(g_wleaf[l]);
+            g_wleaf[l] = NULL;
+            g_wleaf_max[l] = 0;
+        }
+        g_wclock = 200;
+        /* Combine all 3 dirty sources: vk_mem_changed (leaf 0 pg 1), g_wres scanner (leaf 1 pg 2),
+           and plat_ww_scan (leaf 2 pg 0). */
+        vk_mem_changed(4096u, 4096u);
+        g_wres[0] = (WwRange){LEAF + 8192u, LEAF + 12288u};
+        g_wres_n = 1;
+        write_at = g_mem + 2u * LEAF;
+        wr_count = 0;
+        assert(vk_ww_sweep_all(200u, 1, 1, wr_cb, NULL) == 1);
+        assert(calls == 1 && sizes[0] == AS_SIZE && g_ww_epoch == 65);
+        assert(wr_count == 3);
+        assert(wr_runs[0].at == 4096u && wr_runs[0].n == 4096u);
+        assert(wr_runs[1].at == LEAF + 8192u && wr_runs[1].n == 4096u);
+        assert(wr_runs[2].at == 2u * LEAF && wr_runs[2].n == 4096u);
+        /* Subsequent vk_written_since across all leaves makes 0 extra plat_ww_scan calls. */
+        assert(vk_written_since(g_mem + 4096u, 4096u, 200u) == 1 && calls == 1);
+        assert(vk_written_since(g_mem + 3u * LEAF, 4096u, 200u) == 0 && calls == 1);
+        /* Whole-leaf marked (!g_wleaf[l]) emits the full 256 KiB leaf. */
+        const u32 c_before = g_wclock;
+        g_wleaf_max[4] = c_before + 1u;
+        wr_count = 0;
+        assert(vk_ww_sweep_all(c_before, 1, 1, wr_cb, NULL) == 1 && calls == 2);
+        assert(wr_count == 1 && wr_runs[0].at == 4u * LEAF && wr_runs[0].n == LEAF);
+        for (unsigned l = 0; l < N; l++) assert(!g_wleaf_busy[l]);
+    }
+    /* OOM during plat_ww_scan callback after reset disables g_ww cleanly (kills Mutant M4). */
+    reset(0);
+    free(g_wsweep_all_buf.r);
+    g_wsweep_all_buf.r = NULL;
+    g_wsweep_all_buf.cap = 0;
+    fail_realloc = 1;
+    write_at = g_mem + LEAF;
+    assert(vk_ww_sweep_all(10u, 1, 1, wr_cb, NULL) == 0 && !g_ww);
+    fail_realloc = 0;
+    for (unsigned l = 0; l < N; l++) assert(!g_wleaf_busy[l]);
+    /* Clock saturation at UINT32_MAX disables g_ww cleanly. */
+    reset(0);
+    g_wclock = UINT32_MAX;
+    assert(vk_ww_sweep_all(10u, 1, 1, wr_cb, NULL) == 0 && !g_ww);
+    for (unsigned l = 0; l < N; l++) assert(!g_wleaf_busy[l]);
+}
 int main(void) {
     for (int mode = 0; mode < 16; mode++) {
         reset(mode);
@@ -223,6 +277,10 @@ int main(void) {
     busy();
     sweep_hosts();
     written_runs_test();
+    sweep_all_test();
+    free(g_wsweep_all_buf.r);
+    g_wsweep_all_buf.r = NULL;
+    g_wsweep_all_buf.cap = 0;
     for (unsigned l = 0; l < N; l++) free(g_wleaf[l]);
 }
 """

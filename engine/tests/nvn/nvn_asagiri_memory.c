@@ -156,6 +156,10 @@ void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void
     CHECK(mock_read_calls == read_before && mock_write_calls == write_before);
     mock_alias_active = 0;
 }
+void gmmu_aliases_batch(const u64* cpu, const u64* size, u32 count,
+                        void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
+    for (u32 i = 0; i < count; i++) gmmu_aliases(cpu[i], size[i], fn, ctx);
+}
 
 /* ------------------------------------------------------------ Asagiri range mocks */
 static void mock_range_record(int is_write, asagiri_range* ranges, int* calls, asagiri* instance,

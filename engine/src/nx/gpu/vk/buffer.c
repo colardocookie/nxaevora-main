@@ -3542,6 +3542,178 @@ int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int
     }
     return 1;
 }
+typedef struct {
+    WwRange* r;
+    size_t n;
+    size_t cap;
+    int oom;
+} WwDynBuf;
+static WwDynBuf g_wsweep_all_buf;
+static _Thread_local WwDynBuf* t_wsweep_buf;
+static void ww_sweep_all_note(u8* p, u64 n) {
+    WwDynBuf* buf = t_wsweep_buf;
+    if (!buf || buf->oom || !n) return;
+    const uintptr_t base = (uintptr_t)g_mem;
+    const uintptr_t ptr = (uintptr_t)p;
+    if (ptr < base) return;
+    const u64 a = (u64)(ptr - base);
+    if (a >= AS_SIZE) return;
+    if (n > AS_SIZE - a) n = AS_SIZE - a;
+    if (buf->n && buf->r[buf->n - 1u].e == a) {
+        buf->r[buf->n - 1u].e = a + n;
+        return;
+    }
+    if (buf->n == buf->cap) {
+        size_t next_cap = buf->cap ? buf->cap * 2u : 4096u;
+        if (next_cap < buf->cap || next_cap > SIZE_MAX / sizeof *buf->r) {
+            buf->oom = 1;
+            return;
+        }
+        WwRange* nr = (WwRange*)realloc(buf->r, next_cap * sizeof *nr);
+        if (!nr) {
+            buf->oom = 1;
+            return;
+        }
+        buf->r = nr;
+        buf->cap = next_cap;
+    }
+    buf->r[buf->n++] = (WwRange){a, a + n};
+}
+/* Sweeps [g_mem, g_mem + AS_SIZE) in one plat_ww_scan() call under vk_lock(), updates g_wleaf and
+   g_wleaf_seen for all leaves, and emits dirty CPU runs with clock > since when emit_runs != 0. */
+int vk_ww_sweep_all(u32 since, int emit_runs, int bump_epoch, void (*fn)(void* user, u64 cpu_off, u64 len),
+                    void* user) {
+    if (g_ww <= 0) return 0;
+    if (__atomic_load_n(&g_wscan_failed, __ATOMIC_ACQUIRE)) {
+        g_ww = 0;
+        LOG("vulkan: write tracking failed, caches check contents\n");
+        return 0;
+    }
+    if (g_wclock == UINT32_MAX) {
+        g_ww = 0;
+        return 0;
+    }
+    if (bump_epoch) {
+        u32 e = __atomic_add_fetch(&g_ww_epoch, 1, __ATOMIC_RELEASE);
+        if (t_ww_streaming) t_ww_stream = e;
+    }
+    const u32 seen = vk_ww_epoch() + 1;
+    const u64 nleaves = AS_SIZE >> WW_LEAF_SHIFT;
+    if (!nleaves) return 1;
+
+    for (u64 l = 0; l < nleaves; l++)
+        while (!ww_claim(l)) plat_yield();
+
+    g_wsweep_all_buf.n = 0;
+    g_wsweep_all_buf.oom = 0;
+    t_wsweep_buf = &g_wsweep_all_buf;
+    const u64 s0 = g_perf_probes ? plat_ns() : 0;
+    const int r = plat_ww_scan(g_mem, AS_SIZE, ww_sweep_all_note);
+    if (s0) perf_wait_note(PW_SCAN, __builtin_return_address(0), plat_ns() - s0);
+    t_wsweep_buf = NULL;
+
+    if (r < 0) __atomic_store_n(&g_wscan_failed, 1, __ATOMIC_RELEASE);
+    const int scan_ok = (r == 0 && !g_wsweep_all_buf.oom);
+    for (u64 l = 0; l < nleaves; l++) {
+        if (scan_ok) __atomic_store_n(&g_wleaf_done[l], seen, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_wleaf_busy[l], 0, __ATOMIC_RELEASE);
+    }
+    if (!scan_ok) {
+        g_ww = 0;
+        if (r < 0) LOG("vulkan: write tracking failed, caches check contents\n");
+        return 0;
+    }
+
+    ww_take_changed();
+    if (g_wclock == UINT32_MAX) {
+        g_ww = 0;
+        return 0;
+    }
+    ww_take_scanned();
+    if (g_wclock == UINT32_MAX) {
+        g_ww = 0;
+        return 0;
+    }
+    if (g_wsweep_all_buf.n) {
+        g_wclock++;
+        pm_lock(&g_wland_lk);
+        if (g_wland_n) {
+            u32 keep = 0;
+            landed_sort();
+            for (size_t i = 0; i < g_wsweep_all_buf.n; i++)
+                ww_mark_scanned(g_wsweep_all_buf.r[i].a, g_wsweep_all_buf.r[i].e);
+            for (u32 i = 0; i < g_wland_n; i++)
+                if (g_wland[i].bytes) g_wland[keep++] = g_wland[i];
+            g_wland_n = keep;
+        } else {
+            for (size_t i = 0; i < g_wsweep_all_buf.n; i++)
+                ww_mark_range(g_wsweep_all_buf.r[i].a, g_wsweep_all_buf.r[i].e);
+        }
+        pm_unlock(&g_wland_lk);
+    }
+    if (g_wclock == UINT32_MAX) {
+        g_ww = 0;
+        return 0;
+    }
+    for (u64 l = 0; l < nleaves; l++)
+        if ((i32)(g_wleaf_seen[l] - seen) < 0) g_wleaf_seen[l] = seen;
+
+    if (emit_runs && fn) {
+        u64 run_pg = 0;
+        int in = 0;
+        for (u64 l = 0; l < nleaves; l++) {
+            const u64 l_pg = l << (WW_LEAF_SHIFT - 12);
+            if (g_wleaf_max[l] <= since) {
+                if (in) {
+                    fn(user, run_pg << 12, (l_pg - run_pg) << 12);
+                    in = 0;
+                }
+                continue;
+            }
+            if (!g_wleaf[l]) {
+                if (!in) {
+                    run_pg = l_pg;
+                    in = 1;
+                }
+                continue;
+            }
+            const WwLeaf* leaf = g_wleaf[l];
+            const u64 lend = (l + 1u) << (WW_LEAF_SHIFT - 12);
+            u64 pg = l_pg;
+            while (pg < lend) {
+                u64 limit = lend;
+                if (g_perf_ww_fast & VK_WW_FAST_SUBLEAF) {
+                    const u32 sub = (u32)(pg & (WW_LEAF_PAGES - 1u)) >> WW_SUB_SHIFT;
+                    const u64 next = ((pg >> WW_SUB_SHIFT) + 1u) << WW_SUB_SHIFT;
+                    if (leaf->sub[sub] <= since) {
+                        if (in) {
+                            fn(user, run_pg << 12, (pg - run_pg) << 12);
+                            in = 0;
+                        }
+                        pg = next < lend ? next : lend;
+                        continue;
+                    }
+                    if (next < limit) limit = next;
+                }
+                for (; pg < limit; pg++) {
+                    const int w = leaf->page[pg & (WW_LEAF_PAGES - 1u)] > since;
+                    if (w && !in) {
+                        run_pg = pg;
+                        in = 1;
+                    } else if (!w && in) {
+                        fn(user, run_pg << 12, (pg - run_pg) << 12);
+                        in = 0;
+                    }
+                }
+            }
+        }
+        if (in) {
+            const u64 end_pg = nleaves << (WW_LEAF_SHIFT - 12);
+            fn(user, run_pg << 12, (end_pg - run_pg) << 12);
+        }
+    }
+    return 1;
+}
 /* A reported write can be waiting for vk_written_since to advance the clock. */
 int vk_ww_current(void) {
     return g_ww > 0 && g_wclock != UINT32_MAX && !__atomic_load_n(&g_wscan_failed, __ATOMIC_ACQUIRE) &&
