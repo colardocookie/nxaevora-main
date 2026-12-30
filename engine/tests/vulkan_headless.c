@@ -1513,6 +1513,7 @@ static int check_rt_overlap(void) {
 #include "vulkan_owned_readback.inc"
 #include "vulkan_mesh_inputs.inc"
 #include "vulkan_xs1_pose.inc"
+#include "vulkan_vcache.inc"
 #include "vulkan_targetless_stores.inc"
 #include "vulkan_atlas.inc"
 #include "vulkan_nvn_atlas.inc"
@@ -1602,10 +1603,16 @@ int main(int argc, char** argv) {
     CHECK(!snx_startup_options(argc, argv));
     for (int i = 1; i < argc; i++) /* --vk_validation=1 as the runtime takes it: the Khronos validation layer */
         if (!strcmp(argv[i], "--vk_validation=1")) g_settings.vulkan_validation_layer = 1;
+    const int vcache = getenv("SNX_TEST_VCACHE") != NULL;
+    if (vcache) {
+        /* The headless fixture bypasses snx_main. Device creation needs the mode for host import. */
+        g_perf_vcache = vk_vcache_parse(getenv("SNX_ARCEUS_PERF_VCACHE"), NULL);
+        CHECK(g_perf_vcache & VK_VCACHE_ON);
+    }
     snprintf(g_exedir, 1024, "%s/", root);
     /* Keep unrelated cached pipelines out of each validation run. */
     if (getenv("SNX_TEST_DEPTH_BLIT") || getenv("SNX_TEST_ATLAS_ONLY") || getenv("SNX_TEST_XS1_POSE") ||
-        getenv("SNX_TEST_XS1_EMPTY_CONTROLS"))
+        getenv("SNX_TEST_XS1_EMPTY_CONTROLS") || vcache)
         snprintf(g_cachedir, sizeof g_cachedir, "%s/", root);
     shot = snx_path_join(root, "frame");
     ppm = snx_format("%s.ppm", shot);
@@ -1615,6 +1622,7 @@ int main(int argc, char** argv) {
     g_settings.vulkan_video_decode = 1; /* a Vulkan Video decode queue where the device has one (lavapipe has none) */
     video_init("Headless Vulkan fixture", "");
     CHECK(g_opt_headless && g_renderer_up && g_vk.dev && !g_vk.surface && !g_vk.swapchain && !g_vk.sc_count);
+    if (vcache) return check_vcache();
     if (getenv("SNX_TEST_DEPTH_BLIT")) return check_depth_blits();
     if (getenv("SNX_TEST_ATLAS_ONLY")) {
         const u32 startup_messages = g_vk_validation_messages;

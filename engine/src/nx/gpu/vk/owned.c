@@ -232,6 +232,16 @@ void vk_own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off) {
     u8* d;
     if (!size) return;
     vk_rt_before_write_cpu(cpu, size);
+    if (g_perf_vcache & VK_VCACHE_ON) {
+        /* own_begin can replace these pages with pool mappings in mem_own_prepare.
+           Retire overlapping imports after any submit from flushing the targets. */
+        if (g_owned.traps && g_vk.has_host_import) {
+            const u64 lo = cpu & ~4095ull, hi = (cpu + size + 4095) & ~4095ull;
+            const GuestSpan span = {.addr = lo, .size = hi - lo};
+            vk_vcache_on_cpu_unmap(&span, 1);
+        } else
+            vk_vcache_before_write_cpu(cpu, size);
+    }
     gpu_mem_written_cpu(cpu, size); /* what is built from the bytes (textures, buffers) takes the new ones */
     if (g_perf_probes && g_owned.traps) __atomic_fetch_add(&g_perf_vkx.own_begin, 1, __ATOMIC_RELAXED); /* PERF-36G */
     if (g_owned.traps && !own_begin(cpu, size, r, off)) return;
@@ -273,6 +283,7 @@ void vk_own_publish_gva(u64 gva, u64 size, VkOwnRes* r) {
             continue;
         }
         vk_rt_before_write_cpu(cpu, k);
+        if (g_perf_vcache & VK_VCACHE_ON) vk_vcache_before_write_cpu(cpu, k);
         gpu_mem_written_cpu(cpu, k);
         own_drop(cpu, k);
         own_acquire(cpu, k);

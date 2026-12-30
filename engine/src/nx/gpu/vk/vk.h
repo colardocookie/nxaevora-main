@@ -1065,6 +1065,7 @@ extern int g_perf_vcache;
 VkCommandBuffer vk_vcache_flush(VkCommandBuffer ucb);
 int vk_vcache_lookup(u64 gva, u64 len, VkBuffer* buf, u64* off);
 void vk_vcache_before_write(u64 gva, u64 size);
+void vk_vcache_before_write_cpu(u64 cpu, u64 size);
 void vk_vcache_on_cpu_unmap(const GuestSpan* cpu, int ncpu);
 void vk_vcache_shutdown(void);
 void vk_vcache_stats(void);

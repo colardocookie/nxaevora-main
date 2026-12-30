@@ -71,6 +71,7 @@ static void before_write_note(u64 gva, u64 size) {
 }
 static void vkr_before_write(u64 gva, u64 size, int overwrite) {
     vk_lock();
+    if (g_perf_vcache & VK_VCACHE_ON) vk_vcache_before_write(gva, size);
     if (g_perf_probes) before_write_note(gva, size);
     if (size && overwrite && vk_pipe_overlap_supersede(g_perf_pipe_overlap))
         vk_release_before_write(gva, size);
@@ -132,6 +133,11 @@ static void vkr_mapping_begin(const GpuMapChange* ch) {
     const u64 landed0 = g_perf_times ? vk_buf_held_landed() : 0;
     g_mapping_gva = ch->gva;
     g_mapping_size = ch->full ? 0 : ch->size;
+    /* Both pending staging copies and live host imports need the old mapping.
+       Complete them here, before mem.c takes its block lock and unmaps. */
+    const int cache_unmap = ch->full && (g_perf_vcache & VK_VCACHE_ON);
+    if (cache_unmap) vk_vcache_on_cpu_unmap(ch->cpu, ch->ncpu);
+    const u64 checked_submit = cache_unmap && g_vk.has_host_import ? vk_submit_number() : 0;
     vk_release_drain();
     if (ch->full) {
         if (ch->ncpu > 0 && ch->ncpu <= (int)READWATCH_SPANS) {
@@ -149,6 +155,9 @@ static void vkr_mapping_begin(const GpuMapChange* ch) {
             vk_buf_land_map();
         vk_gfx_image_land();
         vk_compute_land();
+        /* A drain can submit a disjoint upload whose new host import also
+           spans the retiring pages. Retire that import before unmapping. */
+        if (checked_submit && checked_submit != vk_submit_number()) vk_vcache_on_cpu_unmap(ch->cpu, ch->ncpu);
     } else {
         vk_buf_mem_need_map(ch->gva, ch->size);
         vk_gfx_image_mem_need(ch->gva, ch->size);
@@ -903,6 +912,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
                 LOG("%s\n", line);
             }
             if (g_perf_times) vk_depth_fb_line(PRESENT_REPORT_FRAMES);
+            if (g_perf_times && (g_perf_vcache & VK_VCACHE_ON)) vk_vcache_stats();
             if (g_perf_times && g_perf_defer_clear) vk_defer_clear_line(PRESENT_REPORT_FRAMES);
             if (g_perf_stage_memo) vk_stage_memo_line(PRESENT_REPORT_FRAMES);
             if (g_perf_capture_batch) vk_xfb_batch_line();
@@ -1279,7 +1289,12 @@ static void vkr_replay_yield(void) {
 static void vkr_shutdown(void) {
     nvn_asagiri_shutdown();
     vk_lock();
+    if (g_perf_vcache & VK_VCACHE_ON) {
+        vk_finish();
+        vk_vcache_shutdown();
+    }
     vk_depth_blit_free();
+    if (g_perf_vcache & VK_VCACHE_ON) vk_cmd_free_buffers();
     vk_unlock();
 }
 

@@ -134,6 +134,28 @@ At a clean exit, `nvn_native_report` lists the resolved addresses, the number wi
 
 The translator is shared by both NVN paths. The renderer makes pipelines from the game's shader code in `engine/src/nx/gpu/vk/`. The translated shaders and the pipelines are cached in `shader_cache/`. The runtime change `0002-global-red-add-u64` adds `RED.E.ADD.64` to the translator and declares `Int64Atomics`, so each global buffer gets a 64-bit aliased view. It also needs the device feature `shaderBufferInt64Atomics`. A device without the feature refuses the program.
 
+### Vertex and index uploads
+
+`SNX_ARCEUS_PERF_VCACHE` is read at startup. The default 0 and mode 2 keep the usual buffer path.
+Mode 1 tries `VK_EXT_external_memory_host` for the copy source. Mode 3 always stages the source.
+Both enabled modes draw from device-local buffers. Invalid values log a warning and leave the cache off.
+
+An eligible binding shares a buffer with other bindings of the same contiguous guest CPU pages.
+Submeshes reuse the full index range. Draws whose vertex streams all qualify skip the last-vertex scan.
+Restrided streams, pending GPU results, owned pages and ranges over 64 MiB use the existing input path.
+The cache also needs native write tracking and turns off when readwatch is active.
+
+At submit, `gpu/vk/vcache.inc` consults the shared write generations in `buffer.c`. Only dirty pages need
+copies. The recorder submits those copies ahead of the draw commands, after earlier vertex and index reads.
+Only coherent, compatible host allocations inside a committed block qualify for direct copies. A front-end
+write that overlaps an open draw snapshots the old data through staging. Unmapping flushes pending reads
+while the pages are still mapped and retires overlapping imports after GPU completion.
+
+With `SNX_ARCEUS_PERF_TIMES` enabled, the `perf-vcache` line every 600 presents reports cumulative hits,
+misses, copy counts, host and staging bytes, and write hazard flushes alongside current memory usage.
+The `vcache_unit` test covers tracking, eviction and unmapping. The `vulkan_vcache_1` and `vulkan_vcache_3`
+tests require a Vulkan 1.3 device with synchronization validation and skip when native write tracking is unavailable.
+
 ### Storage result landing
 
 A storage shader result lands in guest memory by copying its changed bytes. A byte lands when the result changed it and the guest still holds the original byte. The landing uses one of three passes, chosen once at start:
@@ -371,6 +393,7 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 | `SNX_ARCEUS_PERF_ALIAS_SKIP` | 1 | Skip redundant write stamps on mappings without aliases. |
 | `SNX_ARCEUS_PERF_WRITE_SUBPAGE` | 2 | Track writes in 64-byte regions and reuse unchanged sample hashes. |
 | `SNX_ARCEUS_PERF_STAGE_HASH_SKIP` | 1 | Skip repeated hashes of frequently changing staged buffers between periodic checks. |
+| `SNX_ARCEUS_PERF_VCACHE` | 0 | Batch [vertex and index uploads](#vertex-and-index-uploads) in device memory. Use 1 for host import with staging fallback or 3 for staging only. Mode 2 keeps the cache off. |
 | `SNX_ARCEUS_PERF_WW_FAST` | 0 | With native write tracking, skip clean 64 KiB groups within 4 MiB leaves (1), advance the last checked generation of clean contiguous staged and owned buffers (2), or do both (3). Multi-run checks and patches keep their existing baselines. All modes fall back to content checks before the generation counter wraps. |
 | `SNX_ARCEUS_PERF_LANDING` | 3 | Storage results land with one of three passes, chosen at start, as [Storage result landing](#storage-result-landing) describes. The only level is 3. |
 | `SNX_ARCEUS_PERF_CONST_FAST` | 5 | Add 1 to skip unchanged constant writes and 4 to group graphics binds. Set 0 to disable both. |

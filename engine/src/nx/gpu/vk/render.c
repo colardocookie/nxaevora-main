@@ -3965,6 +3965,8 @@ static u32 top_memo_slot(u64 a) { return (u32)((a * 0x9E3779B97F4A7C15ull) >> 52
    in the middle of its setup, the entry above the most frequent last-level miss in vk_render_draw's own code in one
    game */
 static void draw_indices_prefetch(const GpuChannel* ch, int indexed, u32 first, u32 count, int step) {
+    /* The cache binds the whole index buffer and looks up no submesh in g_vbi. */
+    if (g_perf_vcache & VK_VCACHE_ON) return;
     const u32* r = ch->r3d;
     u32 ifmt = r[0x5F6], isz = ifmt == 0 ? 1 : ifmt == 1 ? 2 : 4;
     u64 a = (((u64)r[0x5F2] << 32) | r[0x5F3]) + (u64)first * isz;
@@ -4928,15 +4930,19 @@ retry:
     int bls_game_key = 0;
     if (bls_diff)
         bls_game_key = draw_key(ch, &sh, sh.fs0, rt, zt, n, &bls_game_k, &bls_game_pl);
-    /* each binding's buffer: all of them prefetched first (vk_buf_prefetch), then looked up */
+    /* Prefetch and look up only the streams that need the draw's exact range. */
     VkBuffer vbuf[33];
     VkDeviceSize voff[33], vsize[33];
     XfbOrderStream vq[33];
     u32 nvq = 0;
     PERF_DRAW_BEGIN(PD_BUFS);
     PERF_SUB(PDS_BUFS_VTX);
-    /* each stream up to the last vertex or instance the draw reads, rather than to its limit */
-    u64 last_vertex = k->nbind ? draw_last_vertex(ch, indexed, first, count, base_vertex) : ~0ull;
+    /* The temporal and XFB probes inspect the full list of clamped streams. Otherwise
+       the first miss pays for the index scan, and an all-cache draw needs no scan. */
+    const int cache_streams = (g_perf_vcache & VK_VCACHE_ON) && !vk_temporal_enabled() &&
+                              __atomic_load_n(&g_xfb_order_on, __ATOMIC_RELAXED) <= 0;
+    int have_last_vertex = !cache_streams && k->nbind;
+    u64 last_vertex = have_last_vertex ? draw_last_vertex(ch, indexed, first, count, base_vertex) : ~0ull;
     u64 last_instance = (u64)base_instance + instances - 1;
     for (u32 v = 0; v < k->nbind; v++) {
         if (pl->key[v] == ~0u || pl->key[v] == ~1u) {
@@ -4951,9 +4957,24 @@ retry:
             continue;
         }
         u32 sbuf = pl->key[v] & 31;
+        u32 base = pl->key[v] >> 5;
+        u64 limit = stream_len(r, sbuf), len = limit, exact = 0;
+        if (cache_streams && !pl->guest_stride[v] && limit > base && limit <= VC_MAX_RANGE) {
+            const u64 start = stream_start(r, sbuf);
+            /* Direct binding retains the guest page offset. Preserve the four-byte
+               alignment that vk_buf_get_input supplies for vertex attributes. */
+            if (!(start & 3) && vk_vcache_lookup(start, limit, &vbuf[v], &voff[v])) {
+                voff[v] += base;
+                vsize[v] = limit - base;
+                continue;
+            }
+        }
+        if (!have_last_vertex) {
+            last_vertex = draw_last_vertex(ch, indexed, first, count, base_vertex);
+            have_last_vertex = 1;
+        }
         /* up to a power of two of the bytes it reads: the cache keeps a range by its length, and draws of a mesh's parts
            that end at different vertices then share a few ranges, not one each */
-        u64 limit = stream_len(r, sbuf), len = limit, exact = 0;
         u64 last = k->bind[v].divisor ? last_instance : last_vertex;
         u64 gstride = pl->guest_stride[v] ? pl->guest_stride[v] : pl->stride[v];
         if (gstride && last < len / gstride) {
@@ -4967,7 +4988,6 @@ retry:
            but never beyond the guest binding's inclusive limit. */
         len += pl->pad[v] < limit - len ? pl->pad[v] : limit - len;
         if (g_perf_times && !k->bind[v].divisor && last == ~0ull && g_last_pending) vk_perf_extra(PX_LAST_PENDING);
-        u32 base = pl->key[v] >> 5;
         if (base >= len) {
             if (!frame_consts(&vbuf[v], &voff[v])) {
                 g_vk_skipped++;
@@ -5240,6 +5260,11 @@ retry:
                         memset(o + (u64)j * 2, 0xFF, 2);
                     else if (isz == 4 && snx_ld_le32(o + (u64)j * 4) == ri)
                         memset(o + (u64)j * 4, 0xFF, 4);
+            } else if ((g_perf_vcache & VK_VCACHE_ON) && !(ia & (isz - 1)) && iend >= ia &&
+                       iend - ia < VC_MAX_RANGE && (u64)first * isz + bytes <= iend - ia + 1 &&
+                       vk_vcache_lookup(ia, iend - ia + 1, &ibuf, &ioff)) {
+                /* All submeshes share the inclusive range [ia, iend]. */
+                ioff += (u64)first * isz;
             } else {
                 perf_bind(PBK_INDEX, 0);
                 const int got = vk_buf_get_input(ia + (u64)first * isz, bytes, isz, &ibuf, &ioff);
