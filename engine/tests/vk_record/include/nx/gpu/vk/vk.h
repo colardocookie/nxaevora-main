@@ -271,6 +271,9 @@ void vk_rec_init(void);
 int vk_rec_threaded(void);
 u64 vk_rec_behind(void);
 void vk_rec_begin(VkCommandBuffer cb);
+void vk_rec_upload_begin(VkCommandBuffer ucb);
+void vk_rec_submit_ex(VkCommandBuffer ucb, VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw,
+                      const VkSemaphoreSubmitInfo* s, u32 ns);
 void vk_rec_submit(VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw, const VkSemaphoreSubmitInfo* s,
                    u32 ns);
 void vk_rec_sync(void);
@@ -298,6 +301,7 @@ void rec_CmdDraw(VkCommandBuffer cb, u32 vertices, u32 instances, u32 first_vert
 void rec_CmdEndRendering(VkCommandBuffer cb);
 void rec_CmdDispatch(VkCommandBuffer cb, u32 x, u32 y, u32 z);
 void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo* d);
+void rec_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u32 n, const VkBufferCopy* r);
 
 /* Vulkan's calls as fakes. The ones the fixture steers or reads have a function of their own. */
 VkResult vkBeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo* info);

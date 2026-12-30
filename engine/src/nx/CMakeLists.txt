@@ -347,6 +347,12 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     add_test(NAME vulkan_headless_atlas COMMAND snx-test-vulkan -H --vk_validation=1)
     set_tests_properties(vulkan_headless_atlas PROPERTIES TIMEOUT 60 ENVIRONMENT "SNX_TEST_ATLAS_ONLY=1;SNX_NO_WW=1"
         FAIL_REGULAR_EXPRESSION "failed: VK_ERROR")
+    foreach(mode 1 3)
+        add_test(NAME vulkan_vcache_${mode} COMMAND snx-test-vulkan -H --vk_validation=1)
+        set_tests_properties(vulkan_vcache_${mode} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "SNX_TEST_VCACHE=1;SNX_ARCEUS_PERF_VCACHE=${mode}"
+            FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    endforeach()
     foreach(mode 0 3)
         add_test(NAME vulkan_stage_slices_${mode} COMMAND snx-test-vulkan -H --vk_validation=1)
         set_tests_properties(vulkan_stage_slices_${mode} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
