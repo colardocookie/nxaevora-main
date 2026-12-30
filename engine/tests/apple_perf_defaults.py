@@ -10,12 +10,18 @@ import tempfile
 src = Path(__file__).resolve().parents[1] / "src"
 main = (src / "nx/runtime/main.c").read_text()
 start = main.index("static const char* apple_perf_env(")
-helper = main[start:main.index("\n}", start) + 2]
+end = main.index("static const char* default_perf_env(")
+helper = main[start:main.index("\n}", end) + 2]
 settings = main[main.index("        int fence_bad;"):main.index("        int batch_bad;")]
 settings += main[main.index("        int ftz_unfused_bad;"):main.index("        const char* draw_fast =")]
 settings += main[main.index("        int uma_own_bad;"):main.index("        const char* compute_submit =")]
 settings += main[main.index("    int aff_bad;"):main.index("    kernel_init();")]
-# (Apple default, highest valid mode). Non-Apple mode defaults are zero except for barriers.
+# (Apple default, highest valid mode). These settings also use the Apple value on other platforms.
+shared = {
+    "PERF_OWN_PUBLISH_BATCH", "PERF_GUEST_READ_GPU", "PERF_RELEASE_MASK",
+    "PERF_COPYABLE_FAST", "PERF_PEND_BITMAP", "PERF_ALIAS_SKIP", "PERF_WRITE_SUBPAGE",
+    "PERF_STAGE_HASH_SKIP", "PERF_TEX_BIND_FAST", "PERF_BIND_DEDUPE",
+}
 modes = {
     "PERF_CAPTURE_COUNTS": (0, 2),
     "PERF_WW_FAST": (0, 15),
@@ -166,6 +172,7 @@ with tempfile.TemporaryDirectory() as tmp:
         off = dict.fromkeys(modes, 0)
         off.update(PERF_SUBMIT_US=1000000, PERF_FRAMES=2, prewait=0)
         defaults = dict(off, PERF_BARRIER_COALESCE=7)
+        defaults.update({name: modes[name][0] for name in shared})
         if apple:
             defaults.update({name: default for name, (default, _) in modes.items()})
             defaults.update(PERF_SUBMIT_US=6000000, PERF_FRAMES=3, prewait=1)

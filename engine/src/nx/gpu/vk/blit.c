@@ -10,8 +10,10 @@
    Under vk_lock, in the frame's command buffer */
 #include <string.h>
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/vk/blit_async.h"
+#include "nx/gpu/vk/own_publish_batch.h"
 #include "nx/gpu/vk/copyable_fast.h"
 #include "nx/memory/own.h"
 #include "nx/gpu/perf_times.h"
@@ -61,6 +63,13 @@ static int blit(const GpuBlit* b) {
     if (async_want) {
         vk_release_need(b->dst.addr, dspan);
         if (g_gfx_img_any) vk_gfx_image_mem_need(b->dst.addr, dspan);
+        /* Async outputs bypass vk_own_publish_gva. Flush targets on every alias in
+           write order before the direct-address check and the source snapshot. */
+        for (u64 off = 0; off < dspan;) {
+            u64 cpu, at = b->dst.addr + off, n = gmmu_run(at, dspan - off, &cpu);
+            if (n) vk_rt_before_write_cpu(cpu, n);
+            off += n ? n : vk_own_publish_gap(at, dspan - off);
+        }
         vk_rt_before_write(b->dst.addr, dspan);
         if (vk_rt_writeback_pages_hit(b->dst.addr, dspan) ||
             (g_gfx_img_any && vk_gfx_image_pending(b->dst.addr, dspan)))
@@ -122,6 +131,13 @@ static int blit(const GpuBlit* b) {
             async_dst = vk_buf_copy_writable(b->dst.addr, (u32)dspan, &dst, &dst_off);
     }
     if (!async_dst) {
+        /* A separate publication must retire older draws even if the destination
+           could be read on the GPU. Landing them can reuse the source scratch. */
+        if (vk_guest_read_gpu_copy(g_perf_guest_read_gpu) && vk_buf_pending_pages_hit(b->dst.addr, dspan)) {
+            vk_buf_mem_need(b->dst.addr, dspan);
+            if (cached && !stage_range(b->src.addr, sspan, &sb, &sat)) return 0;
+            cached = 0;
+        }
         d = vk_own_res_new(dspan);
         if (!d || !stage_range(b->dst.addr, dspan, &db, &dat)) {
             if (d) vk_own_res_unref(d);

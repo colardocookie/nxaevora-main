@@ -49,6 +49,8 @@ static void replay_bind_refuse(NvnNativeReplayHost* h, const char* name, int32_t
     ++refusals;
 }
 """ + section("#define NVN_DG_", "/* Consumer validation") + section("u32 g_perf_bind_dedupe;", "/* Native side consumers") + section(
+    "static int replay_host_bind_image(", "static int replay_host_clear_depth_stencil("
+) + section(
     "static int replay_host_bind_state(", "/* One refusal line"
 ) + section(
     "static void replay_bind_send_blend_slots", "/* The replay thread writes these"
@@ -130,6 +132,63 @@ static void runs(void) {
     replay_bind_send_all(&h);
     assert(sends == 1 && last_count == 514 && !h.storage_dirty_n[4]);
 }
+static void render_enable(void) {
+    NvnOpBindState op = {.kind = NVN_STATE_RENDER_ENABLE, .words = NVN_RENDER_ENABLE_STATE_WORDS,
+                         .w = {NVN_RENDER_ENABLE_FORM_VALUE, 1}};
+    reset(7);
+    for (int i = 0; i < 2; ++i) {
+        assert(replay_host_bind_state(&h, &op));
+        replay_bind_send_all(&h);
+    }
+    assert(sends == 1 && !refusals);
+    op.w[0] = NVN_RENDER_ENABLE_FORM_CONDITIONAL;
+    op.w[3] = 0x1000;
+    for (unsigned condition = 0; condition < NVN_RENDER_ENABLE_CONDITION_COUNT; ++condition) {
+        reset(7);
+        op.w[1] = condition;
+        for (int i = 0; i < 2; ++i) {
+            /* The report can change between draws without changing the command words. */
+            assert(replay_host_bind_state(&h, &op));
+            replay_bind_send_all(&h);
+            assert(sends == i + 1 && last_count == 4 && !refusals);
+        }
+    }
+}
+static void images(void) {
+    NvnOpBindImage image = {.stage = 2, .count = 1, .handle = {0x42}};
+    for (int before = 0; before <= 1; ++before) {
+        reset(7);
+        assert(replay_host_bind_texture(&h, 2, 32, 0x11));
+        replay_bind_send_all(&h);
+        assert(sends == 1 && h.texture_sent[2][32]);
+        if (before) assert(replay_host_bind_texture(&h, 2, 32, 0x11));
+        assert(replay_host_bind_image(&h, &image));
+        assert(sends == 2 && !h.texture_sent[2][32] && h.texture_dirty_n[2] == before);
+        if (!before) assert(replay_host_bind_texture(&h, 2, 32, 0x11));
+        replay_bind_send_all(&h);
+        assert(sends == 3 && !refusals && h.texture_sent[2][32]);
+        assert(replay_host_bind_texture(&h, 2, 32, 0x11));
+        replay_bind_send_all(&h);
+        assert(sends == 3);
+        assert(replay_host_bind_image(&h, &image));
+        replay_bind_send_all(&h);
+        assert(sends == 4 && !h.texture_dirty_n[2]); /* no repeat in this draw */
+    }
+    reset(7);
+    image.first = 31;
+    image.count = 2;
+    image.plural = 1;
+    memset(h.texture_sent, 1, sizeof h.texture_sent);
+    assert(replay_host_bind_image(&h, &image));
+    assert(h.texture_sent[2][62] && !h.texture_sent[2][63] && !h.texture_sent[2][64] && h.texture_sent[2][65]);
+    assert(h.texture_sent[1][63] && h.texture_sent[3][64]);
+    image.first = 95;
+    assert(replay_host_bind_image(&h, &image));
+    assert(h.texture_sent[2][126] && !h.texture_sent[2][127] && h.texture_sent[3][0]);
+    image.first = 96;
+    assert(replay_host_bind_image(&h, &image));
+    assert(h.texture_sent[3][0] && h.texture_sent[3][1] && !refusals);
+}
 static void guards(void) {
     reset(7);
     bind_all(1);
@@ -181,6 +240,8 @@ int main(void) {
             modes();
             runs();
             guards();
+            render_enable();
+            images();
             reset(1);
             for (int repeat = 0; repeat < 2; ++repeat) {
                 assert(replay_host_bind_texture_plural(&h, 0, 0, 1));

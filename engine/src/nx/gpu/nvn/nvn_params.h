@@ -371,6 +371,7 @@ uint32_t nvn_bind_textures_words(uint32_t stage, uint32_t first, uint32_t count,
 #define NVN_REPORT_WORDS_MAX 21u
 #define NVN_REPORT_VALUE_WORDS_MAX 5u
 #define NVN_BIND_IMAGE_WORDS_MAX 96u
+#define NVN_BIND_IMAGE_TEXTURE_FIRST 32u /* image slot 0 shares texture slot 32 in the stage constants */
 #define NVN_CLEAR_DEPTH_STENCIL_WORDS_MAX 12u
 uint32_t nvn_report_counter_words(uint32_t type, uint64_t address, uint32_t* out);
 /* ReportValue: the report of one value at the address, in the shape of a type 0 report. The library's trigger word

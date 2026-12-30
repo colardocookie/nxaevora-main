@@ -3,7 +3,7 @@
 #pragma once
 #include <stdint.h>
 
-/* Strict 0/1 parser for SNX_ARCEUS_PERF_STAGE_HASH_SKIP (default 0, fail-closed). */
+/* Strict 0/1 parser for SNX_ARCEUS_PERF_STAGE_HASH_SKIP (invalid input disables it). */
 static inline int vk_stage_hash_skip_parse(const char* v, int* bad) {
     if (bad) *bad = 0;
     if (!v || !*v) return 0;

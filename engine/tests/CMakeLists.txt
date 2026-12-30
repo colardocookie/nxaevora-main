@@ -1162,6 +1162,8 @@ if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
         add_test(NAME ww_scan COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ww_scan.py"
                  "${CMAKE_C_COMPILER}")
     endif()
+    add_test(NAME ww_fast_buffer COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ww_fast.py"
+             "${CMAKE_C_COMPILER}")
     foreach(t capture_batch_draw stage_memo_draw bls_shadow_scale perf_slice_begin perf_frames vfog_setting barrier_record compute_submit dyn_ubo_bind own_arena_cache defer_clear copyable_cache image_pages rt_sample_hash rt_blit_src async_pipeline_lookup dual_src_key pipe_overlap apple_perf_defaults)
         add_test(NAME ${t} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/${t}.py"
                  "${CMAKE_C_COMPILER}")
@@ -1700,7 +1702,7 @@ if(NOT SNX_TOOLS_ONLY)
     target_compile_definitions(snx-test-tex-upload-rows PRIVATE SNX_TEST_VMA_STUBS=1 SNX_TEST_PERF_DRAW_STUBS=1)
     target_link_libraries(snx-test-tex-upload-rows PRIVATE snx_nx_flags)
     add_test(NAME tex_upload_rows COMMAND snx-test-tex-upload-rows)
-    add_executable(snx-test-blit-async blit_async.c)
+    add_executable(snx-test-blit-async blit_async.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/dma.c")
     snx_test_target(snx-test-blit-async 23)
     target_link_libraries(snx-test-blit-async PRIVATE snx_nx_flags)
     add_test(NAME blit_async COMMAND snx-test-blit-async)

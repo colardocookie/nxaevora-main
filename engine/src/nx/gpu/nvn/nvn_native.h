@@ -126,6 +126,7 @@ typedef struct {
     uint8_t vertex_sent[NVN_VERTEX_SLOT_MAX], state_sent[NVN_STATE_COUNT];
     uint8_t vattrib_sent, vstream_sent;
     uint32_t const_base_sent;
+    uint64_t texture_skipped[NVN_BIND_STAGE_COMPUTE][(NVN_BIND_SLOT_MAX + 63u) / 64u];
     uint16_t storage_skipped[NVN_BIND_STAGE_COMPUTE]; /* low slots skipped since the last draw */
     uint8_t storage_alias;
     /* The blend binds by colour target, unused with SNX_ARCEUS_NVN_BLEND_TARGETS=0 */

@@ -3011,7 +3011,14 @@ static int gfx_composed(u64 gva, u64 len, VkBuffer* buf, u64* off) {
    from another entry over the same memory. The table has a leaf of 1024 pages per 4 MB that has been written, with
    the newest generation in the leaf beside it so whole leaves are skipped */
 #define WW_LEAF_SHIFT 22
-static u32* g_wleaf[AS_MAX >> WW_LEAF_SHIFT];
+#define WW_LEAF_PAGES (1u << (WW_LEAF_SHIFT - 12))
+#define WW_SUB_SHIFT  4 /* 16 pages per 64 KiB block */
+#define WW_SUB_COUNT  (WW_LEAF_PAGES >> WW_SUB_SHIFT)
+typedef struct {
+    u32 sub[WW_SUB_COUNT]; /* newest page generation in each block */
+    u32 page[WW_LEAF_PAGES];
+} WwLeaf;
+static WwLeaf* g_wleaf[AS_MAX >> WW_LEAF_SHIFT];
 static u32 g_wleaf_max[AS_MAX >> WW_LEAF_SHIFT];
 /* The CPU writes a GPU stream may see come before its submission or the end of one of its waits: each of those starts
    a write epoch (vk_ww_new_epoch). A leaf scanned whole in an epoch isn't scanned again in it, and a scan covers whole
@@ -3035,19 +3042,25 @@ static void ww_mark(u8* p, u64 n) {
         if (!g_wleaf[l]) {
             /* a leaf without a table stands for all its pages at its newest generation (ww_mark_range, or a table
                that couldn't be allocated): a new table starts them there */
-            u32* t = calloc(1u << (WW_LEAF_SHIFT - 12), 4);
-            if (t && g_wleaf_max[l])
-                for (u32 i = 0; i < 1u << (WW_LEAF_SHIFT - 12); i++) t[i] = g_wleaf_max[l];
+            WwLeaf* t = calloc(1, sizeof *t);
+            if (t && g_wleaf_max[l]) {
+                for (u32 i = 0; i < WW_SUB_COUNT; i++) t->sub[i] = g_wleaf_max[l];
+                for (u32 i = 0; i < WW_LEAF_PAGES; i++) t->page[i] = g_wleaf_max[l];
+            }
             g_wleaf[l] = t;
         }
-        if (g_wleaf[l]) g_wleaf[l][pg & ((1u << (WW_LEAF_SHIFT - 12)) - 1)] = g_wclock;
+        if (g_wleaf[l]) {
+            u32 idx = (u32)(pg & (WW_LEAF_PAGES - 1));
+            g_wleaf[l]->page[idx] = g_wclock;
+            g_wleaf[l]->sub[idx >> WW_SUB_SHIFT] = g_wclock;
+        }
         g_wleaf_max[l] = g_wclock;
     }
 }
 /* the pages of guest memory [o, e) as written now. A leaf the range covers whole, and that has no table, only gets
    its newest generation: kernel/mem.c can unmap gigabytes at once */
 static void ww_mark_range(u64 o, u64 e) {
-    const u64 lp = 1ull << (WW_LEAF_SHIFT - 12);
+    const u64 lp = WW_LEAF_PAGES;
     for (u64 pg = o >> 12, pe = (e + 4095) >> 12; pg < pe;) {
         u64 l = pg >> (WW_LEAF_SHIFT - 12), lend = (l + 1) * lp, end = pe < lend ? pe : lend;
         if (!g_wleaf[l] && pg == l * lp && end == lend)
@@ -3408,8 +3421,22 @@ int vk_written_since(const u8* host, u64 len, u32 since) {
         u64 l = pg >> (WW_LEAF_SHIFT - 12), lend = (l + 1) << (WW_LEAF_SHIFT - 12);
         if (g_wleaf_max[l] > since) {
             if (!g_wleaf[l]) return 1; /* the whole leaf was marked */
-            for (u64 q = pg; q <= e && q < lend; q++)
-                if (g_wleaf[l][q & ((1u << (WW_LEAF_SHIFT - 12)) - 1)] > since) return 1;
+            const WwLeaf* leaf = g_wleaf[l];
+            const u64 end = e < lend ? e + 1 : lend;
+            for (u64 q = pg; q < end;) {
+                u64 limit = end;
+                if (g_perf_ww_fast & VK_WW_FAST_SUBLEAF) {
+                    u32 sub = (u32)(q & (WW_LEAF_PAGES - 1)) >> WW_SUB_SHIFT;
+                    u64 next = ((q >> WW_SUB_SHIFT) + 1) << WW_SUB_SHIFT;
+                    if (leaf->sub[sub] <= since) {
+                        q = next;
+                        continue;
+                    }
+                    if (next < limit) limit = next;
+                }
+                for (; q < limit; q++)
+                    if (leaf->page[q & (WW_LEAF_PAGES - 1)] > since) return 1;
+            }
         }
         pg = lend;
     }
@@ -3426,7 +3453,7 @@ int vk_ww_current(void) {
    a range vk_written_since(host, len, since) has just found written, so its pages are marked */
 static int page_written(u64 pg, u32 since) {
     u64 l = pg >> (WW_LEAF_SHIFT - 12);
-    return g_wleaf_max[l] > since && (!g_wleaf[l] || g_wleaf[l][pg & ((1u << (WW_LEAF_SHIFT - 12)) - 1)] > since);
+    return g_wleaf_max[l] > since && (!g_wleaf[l] || g_wleaf[l]->page[pg & (WW_LEAF_PAGES - 1)] > since);
 }
 static void written_runs(const u8* host, u64 len, u32 since, void (*fn)(void*, u64, u64), void* user) {
     u64 o = (u64)(host - g_mem), first = o >> 12, last = (o + len - 1) >> 12, run = 0, pg;
@@ -4748,6 +4775,8 @@ static int buf_get_slot(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u
             const u8* host = entry_host(e, gva, len);
             int written = host ? vk_written_since(host, len, e->wseen) : written_since_gva(gva, len, e->wseen);
             if (!written) {
+                /* Only a contiguous check sees all drained writes. A later run can mark an earlier run. */
+                if ((g_perf_ww_fast & VK_WW_FAST_ADVANCE) && g_ww > 0 && host) e->wseen = vk_ww_now();
                 e->frame = cur_sub;
                 e->epoch = g_vk_epoch;
                 if (strict) e->strict_epoch = g_vk_epoch;
@@ -4793,7 +4822,10 @@ static int buf_get_slot(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u
             }
         }
         if (w == 0) {
-            if (wt0 && seen_w == 0) vk_perf_quiet(pre_written);
+            if (seen_w == 0) {
+                if ((g_perf_ww_fast & VK_WW_FAST_ADVANCE) && g_ww > 0 && host) e->wseen = vk_ww_now();
+                if (wt0) vk_perf_quiet(pre_written);
+            }
             e->epoch = g_vk_epoch;
             if (strict) e->strict_epoch = g_vk_epoch;
             use(i, buf, off);

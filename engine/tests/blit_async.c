@@ -1,20 +1,23 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
-/* Run the renderer's memory blit against a command recorder without a Vulkan device. */
+/* Run memory blits and DMA against a command recorder without a Vulkan device. */
 #include <assert.h>
 #include <stdio.h>
-#define SNX_LOG_H
-#define LOG_LIMIT(...) ((void)0)
 #include "nx/gpu/vk/blit.c"
 
 #define BUF(i) ((VkBuffer)(uintptr_t)(i))
-enum { SRC = 1024, DST = 2048, OFFSET = 4096, LO = 128 };
+enum { SRC = 1024, DST = 4096 - 8, OFFSET = 4096, LO = 128 };
 VkState g_vk;
 int g_perf_times, g_perf_pass_why, g_perf_copyable_fast;
 static int cached, rt_hit, full_rect;
 _Atomic int g_gfx_img_any;
 static int packed_depth, dst_rt, src_image, dst_image, src_release, dst_release;
 static int scratch_id, grow;
+int g_perf_guest_read_gpu = 3;
+static int older_draw, alias_runs, hole, dma_copy;
+void logf_(int level, const char* fmt, ...) { (void)level; (void)fmt; }
+void vk_perf_copy(int site) { assert(site == PK_DMA); }
+void vk_perf_copy_bytes(u64 n) { assert(n == 64); }
 void vk_release_need(u64 a, u64 n) {
     assert(n && (a == SRC || a == DST));
     if (a == SRC) src_release = 0;
@@ -44,7 +47,39 @@ void vk_lock(void) { mark('L'); }
 void vk_unlock(void) { assert(!pending); mark('U'); }
 int own_traps(void) { return traps; }
 void vk_render_end(void) { mark('E'); }
+static u64 span(void) { return tiled ? 512 : full_rect ? 16 : 64; }
+/* The destination crosses into a second mapping after eight bytes. */
+u64 gmmu_run(u64 a, u64 n, u64* cpu) {
+    assert(!stages && n == DST + span() - a);
+    if (a == DST) {
+        *cpu = 0x2ff8;
+        return hole ? 0 : 8;
+    }
+    assert(a == DST + 8);
+    *cpu = 0x5000;
+    return n;
+}
+void vk_rt_before_write_cpu(u64 cpu, u64 n) {
+    assert(!stages && !pending);
+    if (cpu == 0x2ff8) {
+        assert(!hole && n == 8 && !alias_runs);
+        alias_runs |= 1;
+    } else {
+        assert(cpu == 0x5000 && n == span() - 8 && alias_runs == !hole);
+        alias_runs |= 2;
+    }
+}
+int vk_buf_pending_pages_hit(u64 a, u64 n) {
+    assert(a == DST && n == span());
+    return older_draw;
+}
+void vk_buf_mem_need(u64 a, u64 n) {
+    assert(!pending && older_draw && a == DST && n == span());
+    older_draw = 0;
+    scratch_id++;
+}
 void vk_rt_before_write(u64 a, u64 n) {
+    assert(alias_runs == (hole ? 2 : 3));
     assert(!pending && a == DST && n == (tiled ? 512 : full_rect ? 16 : 64));
     mark('F');
 }
@@ -59,6 +94,7 @@ u8* vk_stage(u64 size, u64 align, VkBuffer* buf, u64* at) {
 }
 void vk_guest_read(u64 a, u64 n, u8* p, VkBuffer b, u64 at) {
     assert(n && p && b && at == 16);
+    if (a == DST) assert(!older_draw && n == span());
     if (grow && a == DST) scratch_id++;
     mark(a == SRC ? 'R' : 'D');
 }
@@ -97,6 +133,7 @@ void vk_buf_writable_abort(void) { pending = 0; mark('A'); }
 int vk_buf_copy_writable(u64 a, u32 n, VkBuffer* b, u64* at) {
     assert(!pending && a == DST && n == (tiled ? 512 : full_rect ? 16 : 64));
     assert(!dst_release && !dst_image && !dst_rt);
+    assert(older_draw && alias_runs == (hole ? 2 : 3));
     if (grow && !cached) scratch_id++;
     mark('W');
     *b = BUF(8);
@@ -113,7 +150,7 @@ VkOwnRes* vk_own_res_new(u64 size) {
 }
 void vk_own_res_unref(VkOwnRes* o) { assert(o == &stock); mark('X'); }
 void vk_own_publish_gva(u64 a, u64 n, VkOwnRes* o) {
-    assert(!pending && a == DST && n && o == &stock);
+    assert(!pending && !older_draw && a == DST && n == span() && o == &stock);
     mark('P');
 }
 void gpu_mem_written_by(u64 a, u64 n, GpuWriter who) {
@@ -136,6 +173,12 @@ int vk_bl_move(VkCommandBuffer cb, const VkBlMove* m, int to, VkBuffer b, u64 at
     mark(to ? 'B' : 'T');
     return fail != (to ? 6 : 5);
 }
+int vk_tc_dma_remap(VkCommandBuffer cb, const GpuDmaOp* op, u32 lines, VkBuffer in, u64 at, u32 pitch,
+                    VkBuffer out, u64 off, u32 stride) {
+    (void)cb; (void)op; (void)lines; (void)in; (void)at; (void)pitch; (void)out; (void)off; (void)stride;
+    assert(0);
+    return 0;
+}
 int vk_tc_blit(VkCommandBuffer cb, u32 bpp, u32 fmt, u32 nb, u32 rows, VkBuffer in, u64 size, u64 src_at,
                u32 pitch, u64 col, u64 row, VkBuffer out, u64 out_at, u32 out_pitch) {
     assert(cb && bpp == 4 && !fmt && nb == 8 && rows == 2 && in == out && size > out_at);
@@ -145,6 +188,11 @@ int vk_tc_blit(VkCommandBuffer cb, u32 bpp, u32 fmt, u32 nb, u32 rows, VkBuffer 
 }
 void vk_copy_rows(VkCommandBuffer cb, VkBuffer src, u64 at, u32 pitch, VkBuffer dst, u64 off,
                   u32 stride, u32 bytes, u32 rows) {
+    if (dma_copy) {
+        assert(src == BUF(1) && dst == stock.buf && !off && bytes == 16 && rows == 4);
+        mark('M');
+        return;
+    }
     assert(cb && src == BUF(scratch_id) && at && pitch && stride == (full_rect && !tiled ? 8 : 16) && bytes == 8 && rows == 2);
     if (tiled) assert(dst == src);
     else {
@@ -169,7 +217,8 @@ static void run(const char* value, int trap, int fallback, int bl, int failure, 
     tiled = bl;
     scratch_id = 9;
     src_release = dst_release = 1;
-    pos = stages = 0;
+    pos = stages = alias_runs = 0;
+    older_draw = 1;
     g_vk.alloc_cap = 4096;
     traps = trap;
     refuse = fallback;
@@ -178,7 +227,19 @@ static void run(const char* value, int trap, int fallback, int bl, int failure, 
     assert(vk_blit_mem(&b) == !failure);
     assert(!strcmp(trace, expected));
 }
+static void check_dma(void) {
+    GpuDmaOp op = {.src = {.addr = SRC, .pitch = 16}, .dst = {.addr = DST, .pitch = 16},
+                   .line_in = 16, .line_out = 16, .lines = 4};
+    pos = stages = 0;
+    g_vk.alloc_cap = 4096;
+    scratch_id = 9;
+    older_draw = dma_copy = 1;
+    assert(vk_dma_copy(&op) && !older_draw);
+    assert(!strcmp(trace, "LESRONSDOIMPGXU"));
+    dma_copy = 0;
+}
 int main(void) {
+    check_dma();
     const char* values[] = {NULL, "0", "1", "", "01", "-1", "2", " 1", "1 "};
     for (unsigned i = 0; i < sizeof values / sizeof values[0]; i++) {
         int bad = -1;
@@ -193,7 +254,9 @@ int main(void) {
     run("0", 0, 0, 0, 0, "LESSRONSDOIKMPGXU");
     run("1", 1, 0, 0, 0, "LESSRONSDOIKMPGXU");
     run("1", 0, 0, 0, 0, "LEFSSROAWKMCGU");
+    hole = 1;
     run("1", 0, 0, 1, 0, "LEFSSROAWTKMBCGU");
+    hole = 0;
     run("1", 0, 1, 0, 0, "LEFSSROAWNSDOIKMPGXU");
     run("1", 0, 0, 0, 1, "LEFSU");
     run("1", 0, 0, 0, 2, "LEFSSU");
@@ -207,6 +270,7 @@ int main(void) {
     run("1", 0, 0, 0, 0, "LEFSQSROAWKMCGU");
     cached = 1;
     run("1", 0, 0, 0, 0, "LEFSQAWKMCGU");
+    run("1", 0, 1, 0, 0, "LEFSQAWSRONSDOIKMPGXU"); /* drain replaces the cached source scratch */
     grow = 1;
     g_gfx_img_any = src_image = dst_image = 1;
     run("1", 0, 0, 0, 0, "LEFSQAWKMCGU"); /* image flush and strict lookup replace scratch */

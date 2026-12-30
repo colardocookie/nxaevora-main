@@ -10,6 +10,7 @@
    comes after it */
 #include <string.h>
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/guest_read_gpu.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/memory/mem.h"
@@ -51,7 +52,11 @@ static int dma(const GpuDmaOp* o) {
     VkOwnRes* d;
     vk_perf_copy(PK_DMA);
     vk_render_end();
-    if (dspan > g_vk.alloc_cap || sspan > g_vk.alloc_cap || !(scr = vk_bl_scratch(scratch_size, &cap))) return 0;
+    if (dspan > g_vk.alloc_cap || sspan > g_vk.alloc_cap) return 0;
+    /* The destination is published independently. A GPU read can leave an older draw
+       pending, which could later overwrite bytes the DMA restored to their original value. */
+    if (vk_guest_read_gpu_copy(g_perf_guest_read_gpu)) vk_buf_mem_need(o->dst.addr, dspan);
+    if (!(scr = vk_bl_scratch(scratch_size, &cap))) return 0;
     if (g_perf_times) vk_perf_copy_bytes(dspan);
     if (!o->fill) {
         u8* p;

@@ -5,7 +5,7 @@
 
 enum { VK_OWN_PUB_STACK_CAP = 64 };
 
-/* Strict 0/1 parser for SNX_ARCEUS_PERF_OWN_PUBLISH_BATCH (default 0, fail-closed). */
+/* Strict 0/1 parser for SNX_ARCEUS_PERF_OWN_PUBLISH_BATCH (invalid input disables it). */
 static inline int vk_own_publish_batch_parse(const char* v, int* bad) {
     if (bad) *bad = 0;
     if (!v || !*v) return 0;
