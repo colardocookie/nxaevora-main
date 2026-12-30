@@ -65,6 +65,7 @@ static LiveBound* live_bounds;
 static Watch** live_vec;
 static size_t live_bounds_count, live_bounds_cap;
 static int live_has_alias;
+static u64 live_insert_gen;
 static int g_watch_profile_on;
 static u64 g_watch_prof_ns, g_watch_prof_lock_ns, g_watch_prof_wait_ns, g_watch_prof_land_ns;
 static u64 g_watch_prof_calls, g_watch_prof_fp, g_watch_prof_hits;
@@ -254,6 +255,7 @@ static void live_link_node(Watch* w) {
     else live.head = w;
     live.tail = w;
     live.count++;
+    live_insert_gen++;
     live_exact_insert(w);
     live_bounds_push(w);
     live_region_add(w->cpu, w->end, 1u);
@@ -446,6 +448,7 @@ static void watch_append_dedup(WatchQueue* queue, u64 cpu, u64 end, u64 gva, Own
         }
         tail->end = end;
         if (is_live) {
+            live_insert_gen++;
             live_exact_insert(tail);
             live_bounds[tail->bound_idx].end = end;
             live_region_add(tail->cpu, tail->end, 1u);
@@ -511,22 +514,57 @@ static int watch_finish_ex(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* 
     OwnWatchSpan stack_s[BULK_STACK_CAP];
     OwnWatchSpan* spans = stack_s;
     size_t spans_cap = BULK_STACK_CAP;
+    int drained_clean = 0;
     if (fn && !live_has_alias) {
         for (;;) {
             size_t n = 0;
-            Watch w;
-            while (watch_take(&live, lo, hi, NULL, &w)) {
-                if (n == taken_cap) {
-                    const size_t next_cap = taken_cap * 2u;
-                    Watch* nw = taken == stack_w ? malloc(next_cap * sizeof *nw) : realloc(taken, next_cap * sizeof *nw);
-                    if (!nw) fatal("Out of memory landing Asagiri GPU writes");
-                    if (taken == stack_w) memcpy(nw, stack_w, n * sizeof *nw);
-                    taken = nw;
-                    taken_cap = next_cap;
+            if (lo == 0 && hi == UINT64_MAX) {
+                for (Watch* cur = live.head; cur;) {
+                    Watch* next = cur->next;
+                    Watch w;
+                    if (watch_take_node(&live, cur, 1, lo, hi, NULL, &w)) {
+                        if (n == taken_cap) {
+                            const size_t next_cap = taken_cap * 2u;
+                            Watch* nw = taken == stack_w ? malloc(next_cap * sizeof *nw) :
+                                                           realloc(taken, next_cap * sizeof *nw);
+                            if (!nw) fatal("Out of memory landing Asagiri GPU writes");
+                            if (taken == stack_w) memcpy(nw, stack_w, n * sizeof *nw);
+                            taken = nw;
+                            taken_cap = next_cap;
+                        }
+                        taken[n++] = w;
+                    }
+                    cur = next;
                 }
-                taken[n++] = w;
+            } else {
+                /* Reverse scan stays exact under swap-remove and right-split pushes at the end. */
+                for (size_t i = live_bounds_count; i-- > 0;) {
+                    if (live_bounds[i].end <= lo || live_bounds[i].cpu >= hi) continue;
+                    Watch w;
+                    if (watch_take_node(&live, live_vec[i], 1, lo, hi, NULL, &w)) {
+                        if (n == taken_cap) {
+                            const size_t next_cap = taken_cap * 2u;
+                            Watch* nw = taken == stack_w ? malloc(next_cap * sizeof *nw) :
+                                                           realloc(taken, next_cap * sizeof *nw);
+                            if (!nw) fatal("Out of memory landing Asagiri GPU writes");
+                            if (taken == stack_w) memcpy(nw, stack_w, n * sizeof *nw);
+                            taken = nw;
+                            taken_cap = next_cap;
+                        }
+                        taken[n++] = w;
+                    }
+                }
+                for (size_t a = 0, b = n ? n - 1 : 0; a < b; a++, b--) {
+                    const Watch tmp = taken[a];
+                    taken[a] = taken[b];
+                    taken[b] = tmp;
+                }
             }
-            if (!n) break;
+            if (!n) {
+                drained_clean = 1;
+                break;
+            }
+            const u64 gen_before = live_insert_gen;
             const int full_drain = lo == 0 && hi == UINT64_MAX;
             const int has_req = req_len > 0 && req_gva <= UINT64_MAX - req_len;
             const u64 ref_delta = has_req ? req_gva - lo : taken[0].gva - taken[0].cpu;
@@ -589,21 +627,27 @@ static int watch_finish_ex(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* 
                 }
             }
             if (live_has_alias) break;
+            if (live_insert_gen == gen_before) {
+                drained_clean = 1;
+                break;
+            }
         }
     }
     if (taken != stack_w) free(taken);
     if (spans != stack_s) free(spans);
-    Watch w;
-    while (watch_take(&live, lo, hi, NULL, &w)) {
-        landing_lo = w.cpu;
-        landing_hi = w.end;
-        pm_unlock(&ranges);
-        const u64 tl0 = prof ? watch_mono_ns() : 0;
-        const int ok = w.land(w.ctx, w.gva, w.cpu, w.end - w.cpu);
-        if (prof) __atomic_fetch_add(&g_watch_prof_land_ns, watch_mono_ns() - tl0, __ATOMIC_RELAXED);
-        if (!ok) fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)w.gva);
-        pm_lock(&ranges);
-        landing_lo = landing_hi = 0;
+    if (!drained_clean) {
+        Watch w;
+        while (watch_take(&live, lo, hi, NULL, &w)) {
+            landing_lo = w.cpu;
+            landing_hi = w.end;
+            pm_unlock(&ranges);
+            const u64 tl0 = prof ? watch_mono_ns() : 0;
+            const int ok = w.land(w.ctx, w.gva, w.cpu, w.end - w.cpu);
+            if (prof) __atomic_fetch_add(&g_watch_prof_land_ns, watch_mono_ns() - tl0, __ATOMIC_RELAXED);
+            if (!ok) fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)w.gva);
+            pm_lock(&ranges);
+            landing_lo = landing_hi = 0;
+        }
     }
     __atomic_store_n(&g_own_watch_landing, 0, __ATOMIC_RELEASE);
     if (!live.head) {

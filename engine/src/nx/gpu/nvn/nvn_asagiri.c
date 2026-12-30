@@ -2141,6 +2141,24 @@ static int asagiri_sweep_buf_reserve(size_t need) {
     return 1;
 }
 
+static inline u32 asagiri_clean_page_bit(u64 page) {
+    return (u32)(((page * UINT64_C(0x9e3779b97f4a7c15)) >> 54) & 1023u);
+}
+
+static inline void asagiri_clean_page_mark(u64 bits[16], u64 page) {
+    const u32 b = asagiri_clean_page_bit(page);
+    bits[b >> 6] |= UINT64_C(1) << (b & 63u);
+}
+
+static inline int asagiri_clean_page_has(const u64 bits[16], u64 page) {
+    const u32 b = asagiri_clean_page_bit(page);
+    return (bits[b >> 6] & (UINT64_C(1) << (b & 63u))) != 0;
+}
+
+static inline int asagiri_span_single_page(u64 gva, u64 end) {
+    return end > gva && (gva >> 12) == ((end - 1u) >> 12);
+}
+
 static int asagiri_dirty_cmp_gva(const void* a, const void* b) {
     const OwnWatchLiveSpan* x = (const OwnWatchLiveSpan*)a;
     const OwnWatchLiveSpan* y = (const OwnWatchLiveSpan*)b;
@@ -2191,6 +2209,8 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
     OwnWatchLiveSpan stack_dirty[64];
     OwnWatchLiveSpan* dirty = stack_dirty;
     size_t dirty_n = 0, dirty_cap = 64u;
+    u64 clean_page_bits[16] = {0};
+    int has_wide_clean = 0;
     const uint64_t ww_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     vk_lock();
     if (!vk_ww_sweep_hosts(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, live_n, 1)) {
@@ -2216,6 +2236,11 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
                 dirty_cap = next_cap;
             }
             dirty[dirty_n++] = *s;
+        } else if (!has_wide_clean && s->size) {
+            const u64 s_end = s->size > UINT64_MAX - s->gva ? UINT64_MAX : s->gva + s->size;
+            const u64 p0 = s->gva >> 12, p1 = (s_end - 1u) >> 12;
+            if (p1 - p0 >= 16u) has_wide_clean = 1;
+            else for (u64 p = p0; p <= p1; p++) asagiri_clean_page_mark(clean_page_bits, p);
         }
     }
     *out_wseen = vk_ww_now();
@@ -2234,11 +2259,36 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
         for (size_t i = 0; i < dropped_n;) {
             const u64 run_start = dirty[i].gva;
             u64 run_end = dirty[i].size > UINT64_MAX - run_start ? UINT64_MAX : run_start + dirty[i].size;
+            int run_tail_single = asagiri_span_single_page(run_start, run_end);
+            u64 run_tail_page = run_end ? (run_end - 1u) >> 12 : 0;
             i++;
-            while (i < dropped_n && dirty[i].gva <= run_end) {
-                const u64 e = dirty[i].size > UINT64_MAX - dirty[i].gva ? UINT64_MAX : dirty[i].gva + dirty[i].size;
-                if (e > run_end) run_end = e;
-                i++;
+            while (i < dropped_n) {
+                const u64 d_start = dirty[i].gva;
+                const u64 d_end = dirty[i].size > UINT64_MAX - d_start ? UINT64_MAX : d_start + dirty[i].size;
+                const int d_single = asagiri_span_single_page(d_start, d_end);
+                const u64 d_page = d_start >> 12;
+                if (d_start <= run_end) {
+                    if (d_end > run_end) {
+                        run_end = d_end;
+                        run_tail_single = d_single;
+                        run_tail_page = (run_end - 1u) >> 12;
+                    }
+                    i++;
+                    continue;
+                }
+                /* Single-page dirty spans on pages with no clean live spans can coalesce safely. */
+                if (!has_wide_clean && run_tail_single && d_single &&
+                    (d_page == run_tail_page ||
+                     (run_tail_page < (UINT64_MAX >> 12) && d_page == run_tail_page + 1u)) &&
+                    !asagiri_clean_page_has(clean_page_bits, run_tail_page) &&
+                    !asagiri_clean_page_has(clean_page_bits, d_page)) {
+                    run_end = d_end;
+                    run_tail_single = 1;
+                    run_tail_page = d_page;
+                    i++;
+                    continue;
+                }
+                break;
             }
             const asagiri_range range = {.size = (uint32_t)sizeof range,
                                          .version = ASAGIRI_INTERFACE_VERSION,

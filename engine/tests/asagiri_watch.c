@@ -479,6 +479,74 @@ static void page_granular_region_filter_and_bounds(void) {
     free(newly);
 }
 
+static int reinsert_once;
+
+static int acq_bulk_land_reinsert(void* ctx, const OwnWatchSpan* spans, size_t count, u64 range_gva, u64 range_len) {
+    u8* base = ctx;
+    acq_bulk_calls++;
+    acq_bulk_spans += count;
+    acq_bulk_last_gva = range_gva;
+    acq_bulk_last_len = range_len;
+    for (size_t i = 0; i < count; i++) memset(base + spans[i].cpu, (u8)(spans[i].gva >> 12), (size_t)spans[i].size);
+    if (reinsert_once) {
+        reinsert_once = 0;
+        /* Simulate a concurrent producer publishing a fresh overlapping span while landing. */
+        own_watch_write(80u, 8u, 0x3050u, land, guest);
+    }
+    return 2;
+}
+
+static void reverse_scan_split_and_reinsert(void) {
+    memset(guest, 0, sizeof guest);
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+    OwnWatchLiveSpan* snap = NULL;
+    size_t snap_cap = 0;
+    acq_bulk_calls = 0;
+    acq_bulk_spans = 0;
+
+    /* 4 adjacent removable spans + 1 partial-trim span + 1 untouched tail span.
+       A buggy forward scan with swap-remove skips the swapped-in span and leaves it unlanded. */
+    own_watch_begin();
+    own_watch_write(16u, 8u, 0x3010u, land, guest);
+    own_watch_write(32u, 8u, 0x3020u, land, guest);
+    own_watch_write(48u, 8u, 0x3030u, land, guest);
+    own_watch_write(64u, 8u, 0x3040u, land, guest);
+    own_watch_write(72u, 56u, 0x3048u, land, guest);
+    own_watch_write(140u, 8u, 0x308cu, land, guest);
+    assert(own_watch_publish(10u, &newly, &newly_cap) == 5 && g_own_watch_any);
+
+    reinsert_once = 1;
+    assert(own_watch_acquire_bulk(16u, 96u, acq_bulk_land_reinsert, guest, 0x3010u, 96u) == 1);
+    /* Pass 1 drains all 4 overlapping spans; concurrent write bumps live_insert_gen -> Pass 2 drains [80, 88). */
+    assert(acq_bulk_calls == 2 && acq_bulk_spans == 5);
+    assert(guest[16] == 3 && guest[32] == 3 && guest[48] == 3 && guest[64] == 3 && guest[72] == 3);
+    assert(guest[80] == 3 && guest[87] == 3 && guest[111] == 3);
+    assert(guest[112] == 0 && guest[140] == 0);
+    /* Only trimmed [112, 128) and untouched [140, 148) remain live. */
+    assert(own_watch_snapshot_live(&snap, &snap_cap) == 2);
+    own_watch_flush();
+    assert(!g_own_watch_any && guest[112] == 3 && guest[140] == 3);
+
+    /* Mid-span right-split during reverse scan must keep both left [160, 176) and right [192, 224) intact. */
+    memset(guest, 0, sizeof guest);
+    acq_bulk_calls = 0;
+    acq_bulk_spans = 0;
+    own_watch_begin();
+    own_watch_write(160u, 64u, 0x6000u, land, guest);
+    own_watch_write(176u, 8u, 0x6010u, land, guest);
+    assert(own_watch_publish(11u, &newly, &newly_cap) == 1);
+    assert(own_watch_acquire_bulk(176u, 16u, acq_bulk_land, guest, 0x6010u, 16u) == 1);
+    assert(acq_bulk_calls == 1 && acq_bulk_spans == 1);
+    assert(guest[175] == 0 && guest[176] == 6 && guest[191] == 6 && guest[192] == 0);
+    assert(own_watch_snapshot_live(&snap, &snap_cap) == 2);
+    own_watch_flush();
+    assert(!g_own_watch_any && guest[160] == 6 && guest[192] == 6 && guest[223] == 6);
+
+    free(newly);
+    free(snap);
+}
+
 int main(void) {
     partial_access();
     submission();
@@ -491,5 +559,6 @@ int main(void) {
     lazy_publish_cross_gva_alias();
     acquire_bulk_and_alias_fallback();
     page_granular_region_filter_and_bounds();
+    reverse_scan_split_and_reinsert();
     return 0;
 }
