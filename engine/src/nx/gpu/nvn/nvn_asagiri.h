@@ -65,9 +65,21 @@ void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t 
 /* Reports the removal of one NVN object to Asagiri when it is active. Retire cached shaders after reporting a
    program removal. Internal NVN kinds are ignored and a refusal logs one warning. */
 void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation);
+/* Caller tags for SNX_ARCEUS_ASAGIRI_PROFILE=1 range_need_read attribution. */
+typedef enum {
+    NVN_ASAGIRI_RB_OTHER = 0,
+    NVN_ASAGIRI_RB_FLUSH_BULK = 1,
+    NVN_ASAGIRI_RB_MEMPOOL_INV = 2,
+    NVN_ASAGIRI_RB_BUF_INV = 3,
+    NVN_ASAGIRI_RB_OWN_WATCH_ACQ = 4,
+    NVN_ASAGIRI_RB_GMEM_READ = 5,
+    NVN_ASAGIRI_RB_COUNT = 6
+} NvnAsagiriReadCaller;
 /* Reports that the guest CPU is about to read or write [address, address + length) to Asagiri when the bridge is
    active and not fallen back. A zero address or length is ignored; a refusal logs and changes nothing. */
 void nvn_asagiri_range_need_read(uint64_t address, uint64_t length);
+void nvn_asagiri_range_need_read_tagged(uint64_t address, uint64_t length, NvnAsagiriReadCaller caller);
+void nvn_asagiri_profile_note_inv_skip(int is_buf);
 void nvn_asagiri_range_need_write(uint64_t address, uint64_t length);
 /* Reports a guest CPU span to Asagiri once for each GPU alias of the span, after gmmu_aliases returns. */
 void nvn_asagiri_range_need_read_cpu(uint64_t cpu_address, uint64_t length);

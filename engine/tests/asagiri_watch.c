@@ -384,6 +384,64 @@ static void lazy_publish_cross_gva_alias(void) {
     free(newly);
 }
 
+static unsigned acq_bulk_calls;
+static size_t acq_bulk_spans;
+static u64 acq_bulk_last_gva, acq_bulk_last_len;
+
+static int acq_bulk_land(void* ctx, const OwnWatchSpan* spans, size_t count, u64 range_gva, u64 range_len) {
+    u8* base = ctx;
+    acq_bulk_calls++;
+    acq_bulk_spans += count;
+    acq_bulk_last_gva = range_gva;
+    acq_bulk_last_len = range_len;
+    for (size_t i = 0; i < count; i++) memset(base + spans[i].cpu, (u8)(spans[i].gva >> 12), (size_t)spans[i].size);
+    return 2;
+}
+
+static void acquire_bulk_and_alias_fallback(void) {
+    memset(guest, 0, sizeof guest);
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+    acq_bulk_calls = 0;
+    acq_bulk_spans = 0;
+    acq_bulk_last_gva = acq_bulk_last_len = 0;
+
+    /* Publish 16 disjoint spans in pool 1 ([16, 144) -> GVA [0x3010, 0x3090)) and 1 span in pool 2 ([200, 208)). */
+    own_watch_begin();
+    for (u64 i = 0; i < 16; i++) own_watch_write(16u + i * 8u, 4u, 0x3010u + i * 8u, land, guest);
+    own_watch_write(200u, 8u, 0x9000u, land, guest);
+    assert(own_watch_publish(1u, &newly, &newly_cap) == 17 && g_own_watch_any);
+
+    /* Bulk acquire of pool 1 must land all 16 spans in ONE bulk callback without touching pool 2. */
+    const unsigned calls_before = calls;
+    assert(own_watch_acquire_bulk(16u, 128u, acq_bulk_land, guest, 0x3010u, 128u) == 1);
+    assert(acq_bulk_calls == 1 && acq_bulk_spans == 16 && calls == calls_before);
+    assert(acq_bulk_last_gva == 0x3010u && acq_bulk_last_len == 128u);
+    assert(guest[16] == 3 && guest[136] == 3 && guest[200] == 0 && g_own_watch_any);
+
+    /* Pool 2 remains live until explicitly acquired or flushed. */
+    own_watch_flush();
+    assert(!g_own_watch_any && guest[200] == 9);
+
+    /* Cross-GVA alias forces fallback to exact per-span land() ordering (A->B->A -> A wins). */
+    memset(guest, 0, sizeof guest);
+    memset(clean, 0, sizeof clean);
+    acq_bulk_calls = 0;
+    own_watch_set_acquire_bulk(acq_bulk_land);
+    own_watch_begin();
+    own_watch_write(16u, 8u, 0x4000u, land, guest);
+    own_watch_write(20u, 8u, 0x5000u, land, guest);
+    assert(own_watch_publish(2u, &newly, &newly_cap) == 2);
+    own_watch_begin();
+    own_watch_write(16u, 8u, 0x4000u, land, guest);
+    assert(own_watch_publish(3u, &newly, &newly_cap) == 1);
+    assert(own_watch_acquire_bulk(16u, 12u, acq_bulk_land, guest, 0x4000u, 12u) == 0);
+    assert(acq_bulk_calls == 0 && !g_own_watch_any);
+    assert(guest[16] == 4 && guest[20] == 4 && guest[24] == 5);
+    own_watch_set_acquire_bulk(NULL);
+    free(newly);
+}
+
 int main(void) {
     partial_access();
     submission();
@@ -394,5 +452,6 @@ int main(void) {
     bulk_concurrent_access();
     lazy_publish_exact_supersede();
     lazy_publish_cross_gva_alias();
+    acquire_bulk_and_alias_fallback();
     return 0;
 }

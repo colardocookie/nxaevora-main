@@ -85,10 +85,12 @@ typedef struct {
     u32 wseen;
 } OwnWatchLiveSpan;
 typedef int (*OwnWatchBulkFn)(void* ctx, const OwnWatchSpan* spans, size_t count);
+typedef int (*OwnWatchAcquireBulkFn)(void* ctx, const OwnWatchSpan* spans, size_t count, u64 range_gva, u64 range_len);
 void own_watch_begin(void);
 void own_watch_write(u64 cpu, u64 size, u64 gva, OwnWatchLand land, void* ctx);
 void own_watch_flush(void);
 void own_watch_flush_bulk(OwnWatchBulkFn bulk_land, void* ctx);
+void own_watch_set_acquire_bulk(OwnWatchAcquireBulkFn bulk_fn);
 size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap);
 size_t own_watch_snapshot_live(OwnWatchLiveSpan** out_buf, size_t* out_cap);
 void own_watch_refresh_wseen(const OwnWatchSpan* spans, size_t count, u32 expected_wseen, u32 new_wseen);
@@ -98,6 +100,7 @@ void own_watch_cancel(void);
    bypass this hook, so flush also lands the remainder before the syncpoint. */
 extern int g_own_watch_any;
 void own_watch_acquire(u64 cpu, u64 size);
+int own_watch_acquire_bulk(u64 cpu, u64 size, OwnWatchAcquireBulkFn bulk_fn, void* bulk_ctx, u64 req_gva, u64 req_len);
 static inline int own_cpu_pending(void) {
 #if SNX_ASAGIRI_WATCH
     if (__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return 1;

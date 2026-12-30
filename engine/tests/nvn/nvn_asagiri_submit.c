@@ -1181,9 +1181,38 @@ static void test_lazy_watch_and_dirty_sync(void) {
     CHECK(g_own_watch_any);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
 
-    /* Shutdown drains the remaining 127 live spans cleanly. */
+    /* Bulk-land on tagged range_need_read covering first 32 spans: MUST be 1 batched readback (not 32+1!). */
+    g_asagiri_profile_on = 1;
+    g_asagiri_rb_calls[NVN_ASAGIRI_RB_MEMPOOL_INV] = 0;
+    g_asagiri_rb_total_entries = 0;
+    g_asagiri_rb_inv_skip_mp = g_asagiri_rb_inv_skip_buf = 0;
+    mock_range_read_calls = 0;
+    mock_written = 0;
+    nvn_asagiri_range_need_read_tagged(0x100000u, 32u * 64u, NVN_ASAGIRI_RB_MEMPOOL_INV);
+    CHECK(mock_range_read_calls == 1 && mock_written == 32);
+    CHECK(mock_range_read_last.address == 0x100000u && mock_range_read_last.length == 32u * 64u);
+    CHECK(g_asagiri_rb_calls[NVN_ASAGIRI_RB_MEMPOOL_INV] == 1 && g_asagiri_rb_total_entries == 32);
+    nvn_asagiri_profile_note_inv_skip(0);
+    nvn_asagiri_profile_note_inv_skip(1);
+    CHECK(g_asagiri_rb_inv_skip_mp == 1 && g_asagiri_rb_inv_skip_buf == 1);
+    g_asagiri_profile_on = 0;
+    CHECK(g_own_watch_any); /* remaining 95 spans stay lazy-held */
+
+    /* Shutdown drains the remaining 95 live spans in 1 bulk readback (+ 1 final drain sentinel = 2, not 96). */
+    mock_range_read_calls = 0;
+    mock_written = 0;
     nvn_asagiri_shutdown();
-    CHECK(!g_own_watch_any);
+    CHECK(!g_own_watch_any && mock_written == 95 && mock_range_read_calls == 2);
+
+    /* Verify lazy_watch strict parser accepts 0, 1, 2 and rejects anything else. */
+    int bad = 0;
+    CHECK(nvn_asagiri_lazy_watch_parse(NULL, &bad) == 0 && !bad);
+    CHECK(nvn_asagiri_lazy_watch_parse("", &bad) == 0 && !bad);
+    CHECK(nvn_asagiri_lazy_watch_parse("0", &bad) == 0 && !bad);
+    CHECK(nvn_asagiri_lazy_watch_parse("1", &bad) == 1 && !bad);
+    CHECK(nvn_asagiri_lazy_watch_parse("2", &bad) == 2 && !bad);
+    CHECK(nvn_asagiri_lazy_watch_parse("3", &bad) == 0 && bad == 1);
+    CHECK(nvn_asagiri_lazy_watch_parse("yes", &bad) == 0 && bad == 1);
 
     /* When write-watch is unavailable (ww_ok==0), auto-fallback to P4 own_watch_flush_bulk. */
     start_asagiri();

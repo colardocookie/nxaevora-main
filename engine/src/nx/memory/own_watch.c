@@ -62,6 +62,7 @@ static size_t pending_stash_cap;
 static int pending_stash_avail;
 static OwnWatchSpan* bulk_spans;
 static size_t bulk_spans_cap;
+static OwnWatchAcquireBulkFn g_acquire_bulk_fn;
 static PMutex ranges = PMUTEX_INIT, readers = PMUTEX_INIT;
 /* Keep unaccepted ranges private. A submission that gets rejected will
    never signal its fence. Neither the producer nor a reader may wait on it. */
@@ -392,8 +393,12 @@ void own_watch_write(u64 cpu, u64 size, u64 gva, OwnWatchLand land, void* ctx) {
     pm_unlock(&ranges);
 }
 
-static void watch_finish(u64 lo, u64 hi) {
-    if (reading || !__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return;
+void own_watch_set_acquire_bulk(OwnWatchAcquireBulkFn bulk_fn) {
+    __atomic_store_n(&g_acquire_bulk_fn, bulk_fn, __ATOMIC_RELEASE);
+}
+
+static int watch_finish_ex(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* bulk_ctx, u64 req_gva, u64 req_len) {
+    if (reading || !__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return 0;
     /* Only readers serialize. Keep the fast-path flag set until the last
        callback has returned so two readers of a span both see its result.
        Publish g_own_watch_landing before decrementing live_region counters. */
@@ -401,6 +406,92 @@ static void watch_finish(u64 lo, u64 hi) {
     reading = 1;
     pm_lock(&ranges);
     __atomic_store_n(&g_own_watch_landing, 1, __ATOMIC_RELEASE);
+    OwnWatchAcquireBulkFn fn = bulk_fn ? bulk_fn : __atomic_load_n(&g_acquire_bulk_fn, __ATOMIC_ACQUIRE);
+    int covered_req = 0;
+    Watch stack_w[BULK_STACK_CAP];
+    Watch* taken = stack_w;
+    size_t taken_cap = BULK_STACK_CAP;
+    OwnWatchSpan stack_s[BULK_STACK_CAP];
+    OwnWatchSpan* spans = stack_s;
+    size_t spans_cap = BULK_STACK_CAP;
+    if (fn && !live_has_alias) {
+        for (;;) {
+            size_t n = 0;
+            Watch w;
+            while (watch_take(&live, lo, hi, NULL, &w)) {
+                if (n == taken_cap) {
+                    const size_t next_cap = taken_cap * 2u;
+                    Watch* nw = taken == stack_w ? malloc(next_cap * sizeof *nw) : realloc(taken, next_cap * sizeof *nw);
+                    if (!nw) fatal("Out of memory landing Asagiri GPU writes");
+                    if (taken == stack_w) memcpy(nw, stack_w, n * sizeof *nw);
+                    taken = nw;
+                    taken_cap = next_cap;
+                }
+                taken[n++] = w;
+            }
+            if (!n) break;
+            const int full_drain = lo == 0 && hi == UINT64_MAX;
+            const int has_req = req_len > 0 && req_gva <= UINT64_MAX - req_len;
+            const u64 ref_delta = has_req ? req_gva - lo : taken[0].gva - taken[0].cpu;
+            int uniform = !live_has_alias && (has_req || n > 1);
+            u64 min_cpu = has_req ? lo : taken[0].cpu;
+            u64 max_end = has_req ? hi : taken[0].end;
+            u64 min_gva = has_req ? req_gva : taken[0].gva;
+            u64 max_gva_end = has_req ? req_gva + req_len : taken[0].gva + (taken[0].end - taken[0].cpu);
+            for (size_t i = 0; i < n && uniform; i++) {
+                if (taken[i].land != taken[0].land || taken[i].ctx != taken[0].ctx) {
+                    uniform = 0;
+                    break;
+                }
+                if (!full_drain) {
+                    const u64 sz = taken[i].end - taken[i].cpu;
+                    if (taken[i].gva - taken[i].cpu != ref_delta || taken[i].gva > UINT64_MAX - sz) {
+                        uniform = 0;
+                        break;
+                    }
+                    if (taken[i].cpu < min_cpu) min_cpu = taken[i].cpu;
+                    if (taken[i].end > max_end) max_end = taken[i].end;
+                    if (taken[i].gva < min_gva) min_gva = taken[i].gva;
+                    if (taken[i].gva + sz > max_gva_end) max_gva_end = taken[i].gva + sz;
+                }
+            }
+            if (uniform) {
+                if (n > spans_cap) {
+                    OwnWatchSpan* ns =
+                        spans == stack_s ? malloc(n * sizeof *ns) : realloc(spans, n * sizeof *ns);
+                    if (!ns) fatal("Out of memory landing Asagiri GPU writes");
+                    spans = ns;
+                    spans_cap = n;
+                }
+                for (size_t i = 0; i < n; i++)
+                    spans[i] = (OwnWatchSpan){taken[i].cpu, taken[i].end - taken[i].cpu, taken[i].gva};
+                const u64 r_gva = full_drain ? 0 : min_gva;
+                const u64 r_len = full_drain ? UINT64_MAX : (max_gva_end - min_gva);
+                landing_lo = full_drain ? 0 : min_cpu;
+                landing_hi = full_drain ? UINT64_MAX : max_end;
+                pm_unlock(&ranges);
+                const int ok = fn(bulk_fn ? bulk_ctx : taken[0].ctx, spans, n, r_gva, r_len);
+                if (!ok) fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)r_gva);
+                covered_req = ok == 2 && has_req;
+                pm_lock(&ranges);
+                landing_lo = landing_hi = 0;
+            } else {
+                covered_req = 0;
+                for (size_t i = 0; i < n; i++) {
+                    landing_lo = taken[i].cpu;
+                    landing_hi = taken[i].end;
+                    pm_unlock(&ranges);
+                    if (!taken[i].land(taken[i].ctx, taken[i].gva, taken[i].cpu, taken[i].end - taken[i].cpu))
+                        fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)taken[i].gva);
+                    pm_lock(&ranges);
+                    landing_lo = landing_hi = 0;
+                }
+            }
+            if (live_has_alias) break;
+        }
+    }
+    if (taken != stack_w) free(taken);
+    if (spans != stack_s) free(spans);
     Watch w;
     while (watch_take(&live, lo, hi, NULL, &w)) {
         landing_lo = w.cpu;
@@ -419,22 +510,28 @@ static void watch_finish(u64 lo, u64 hi) {
     pm_unlock(&ranges);
     reading = 0;
     pm_unlock(&readers);
+    return covered_req;
 }
 
-void own_watch_acquire(u64 cpu, u64 size) {
-    if (reading || !size || size > UINT64_MAX - cpu || !__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return;
+static void watch_finish(u64 lo, u64 hi) { (void)watch_finish_ex(lo, hi, NULL, NULL, 0, 0); }
+
+int own_watch_acquire_bulk(u64 cpu, u64 size, OwnWatchAcquireBulkFn bulk_fn, void* bulk_ctx, u64 req_gva, u64 req_len) {
+    if (reading || !size || size > UINT64_MAX - cpu || !__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return 0;
     /* An unrelated CPU access need never wait on a GPU fence. Check live_region
        before g_own_watch_landing to pair with watch_finish's release ordering. */
     const u64 end = cpu + size;
     if (size < (UINT64_C(1) << 30) && !live_region_any(cpu, end) &&
         !__atomic_load_n(&g_own_watch_landing, __ATOMIC_ACQUIRE))
-        return;
+        return 0;
     pm_lock(&ranges);
     int hit = cpu < landing_hi && end > landing_lo;
     for (Watch* w = live.head; !hit && w; w = w->next) hit = cpu < w->end && end > w->cpu;
     pm_unlock(&ranges);
-    if (hit) watch_finish(cpu, end);
+    if (!hit) return 0;
+    return watch_finish_ex(cpu, end, bulk_fn, bulk_ctx, req_gva, req_len);
 }
+
+void own_watch_acquire(u64 cpu, u64 size) { (void)own_watch_acquire_bulk(cpu, size, NULL, NULL, 0, 0); }
 
 /* Publish pending spans into live in original seq order, applying the exact
    same-GVA deduplication rules that preserve A->B->A alias ordering. */

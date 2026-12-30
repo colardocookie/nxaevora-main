@@ -1216,11 +1216,13 @@ int snx_main(int argc, char** argv) {
                 LOG("asagiri-async-present: on (2-slot async display copy ring)\n");
             const char* lazy_watch = getenv("SNX_ARCEUS_ASAGIRI_LAZY_WATCH");
             bad = 0;
-            g_nvn_asagiri_lazy_watch = nvn_asagiri_native_parse(lazy_watch, &bad);
+            g_nvn_asagiri_lazy_watch = nvn_asagiri_lazy_watch_parse(lazy_watch, &bad);
             if (bad)
-                WARN("asagiri-lazy-watch: '%s' is not 0 or 1, off\n", lazy_watch ? lazy_watch : "");
-            else if (g_nvn_asagiri_lazy_watch)
-                LOG("asagiri-lazy-watch: on (lazy GPU-written range hold with write-watch sync)\n");
+                WARN("asagiri-lazy-watch: '%s' is not 0, 1 or 2, off\n", lazy_watch ? lazy_watch : "");
+            else if (g_nvn_asagiri_lazy_watch == 1)
+                LOG("asagiri-lazy-watch: 1 (lazy GPU-written range hold with write-watch sync)\n");
+            else if (g_nvn_asagiri_lazy_watch == 2)
+                LOG("asagiri-lazy-watch: 2 (lazy hold + skip InvalidateMappedRange eager readback)\n");
         }
         const char* patch_hash = getenv("SNX_ARCEUS_PATCH_HASH"); /* a fix, off by default (gpu/vk/buffer.c) */
         g_patch_hash = patch_hash && !strcmp(patch_hash, "1");

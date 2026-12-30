@@ -1445,12 +1445,85 @@ static asagiri_result asagiri_cb_submit_readback(void* user_data, asagiri_vulkan
     return ASAGIRI_RESULT_UNSUPPORTED;
 }
 
+static int g_asagiri_profile_on;
+static uint64_t g_asagiri_rb_last_ms;
+static uint64_t g_asagiri_rb_frames;
+static uint64_t g_asagiri_rb_calls[NVN_ASAGIRI_RB_COUNT];
+static uint64_t g_asagiri_rb_total_calls;
+static uint64_t g_asagiri_rb_all_calls;
+static uint64_t g_asagiri_rb_total_entries;
+static uint64_t g_asagiri_rb_inv_skip_mp;
+static uint64_t g_asagiri_rb_inv_skip_buf;
+
+static uint64_t asagiri_mono_ms(void) {
+#if defined(_WIN32)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#endif
+}
+
+static int asagiri_profile_env_on(void) {
+    const char* a = getenv("SNX_ARCEUS_ASAGIRI_PROFILE");
+    if (a && a[0] == '1' && a[1] == '\0') return 1;
+    const char* b = getenv("ASAGIRI_PROFILE");
+    return b && b[0] == '1' && b[1] == '\0';
+}
+
+static void asagiri_rb_profile_note(NvnAsagiriReadCaller caller, int is_all, uint64_t entries) {
+    if (!g_asagiri_profile_on) return;
+    if ((unsigned)caller >= (unsigned)NVN_ASAGIRI_RB_COUNT) caller = NVN_ASAGIRI_RB_OTHER;
+    __atomic_fetch_add(&g_asagiri_rb_calls[caller], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_asagiri_rb_total_calls, 1, __ATOMIC_RELAXED);
+    if (is_all) __atomic_fetch_add(&g_asagiri_rb_all_calls, 1, __ATOMIC_RELAXED);
+    if (entries) __atomic_fetch_add(&g_asagiri_rb_total_entries, entries, __ATOMIC_RELAXED);
+}
+
+void nvn_asagiri_profile_note_inv_skip(int is_buf) {
+    if (!g_asagiri_profile_on) return;
+    __atomic_fetch_add(is_buf ? &g_asagiri_rb_inv_skip_buf : &g_asagiri_rb_inv_skip_mp, 1, __ATOMIC_RELAXED);
+}
+
+static void asagiri_rb_profile_frame_tick(void) {
+    if (!g_asagiri_profile_on) return;
+    g_asagiri_rb_frames++;
+    const uint64_t now = asagiri_mono_ms();
+    if (!g_asagiri_rb_last_ms) {
+        g_asagiri_rb_last_ms = now;
+        return;
+    }
+    if (now < g_asagiri_rb_last_ms || now - g_asagiri_rb_last_ms < 5000u) return;
+    const uint64_t frames = g_asagiri_rb_frames;
+    g_asagiri_rb_frames = 0;
+    g_asagiri_rb_last_ms = now;
+    const uint64_t total = __atomic_exchange_n(&g_asagiri_rb_total_calls, 0, __ATOMIC_RELAXED);
+    const uint64_t all = __atomic_exchange_n(&g_asagiri_rb_all_calls, 0, __ATOMIC_RELAXED);
+    const uint64_t c_other = __atomic_exchange_n(&g_asagiri_rb_calls[NVN_ASAGIRI_RB_OTHER], 0, __ATOMIC_RELAXED);
+    const uint64_t c_flush = __atomic_exchange_n(&g_asagiri_rb_calls[NVN_ASAGIRI_RB_FLUSH_BULK], 0, __ATOMIC_RELAXED);
+    const uint64_t c_mp = __atomic_exchange_n(&g_asagiri_rb_calls[NVN_ASAGIRI_RB_MEMPOOL_INV], 0, __ATOMIC_RELAXED);
+    const uint64_t c_buf = __atomic_exchange_n(&g_asagiri_rb_calls[NVN_ASAGIRI_RB_BUF_INV], 0, __ATOMIC_RELAXED);
+    const uint64_t c_acq = __atomic_exchange_n(&g_asagiri_rb_calls[NVN_ASAGIRI_RB_OWN_WATCH_ACQ], 0, __ATOMIC_RELAXED);
+    const uint64_t c_gmem = __atomic_exchange_n(&g_asagiri_rb_calls[NVN_ASAGIRI_RB_GMEM_READ], 0, __ATOMIC_RELAXED);
+    const uint64_t entries = __atomic_exchange_n(&g_asagiri_rb_total_entries, 0, __ATOMIC_RELAXED);
+    const uint64_t skip_mp = __atomic_exchange_n(&g_asagiri_rb_inv_skip_mp, 0, __ATOMIC_RELAXED);
+    const uint64_t skip_buf = __atomic_exchange_n(&g_asagiri_rb_inv_skip_buf, 0, __ATOMIC_RELAXED);
+    LOG("asagiri-rb-profile: frames=%llu rb_calls=%llu all=%llu flush_bulk=%llu mempool_inv=%llu "
+        "buf_inv=%llu own_watch_acq=%llu gmem_read=%llu other=%llu total_entries=%llu inv_skip=%llu/%llu\n",
+        (unsigned long long)frames, (unsigned long long)total, (unsigned long long)all, (unsigned long long)c_flush,
+        (unsigned long long)c_mp, (unsigned long long)c_buf, (unsigned long long)c_acq, (unsigned long long)c_gmem,
+        (unsigned long long)c_other, (unsigned long long)entries, (unsigned long long)skip_mp,
+        (unsigned long long)skip_buf);
+}
+
 /* The submitter retains the instance until every watch has landed. Direct host memory access here must
    bypass own_acquire, including when the guest read that called us already holds a renderer lock. */
 static int asagiri_land(void* ctx, u64 gva, u64 cpu, u64 size) {
     const asagiri_range range = {.size = sizeof range, .version = ASAGIRI_INTERFACE_VERSION,
                                  .address = gva, .length = size};
     u64 current = 0;
+    asagiri_rb_profile_note(NVN_ASAGIRI_RB_OWN_WATCH_ACQ, 0, 1);
     if (gmmu_run(gva, size, &current) != size || current != cpu || !gmem_host(gva, size) ||
         asagiri_range_need_read(ctx, &range) != ASAGIRI_RESULT_OK) return 0;
     gpu_mem_written_cpu(cpu, size);
@@ -1462,9 +1535,52 @@ static int asagiri_land_all(void* ctx, const OwnWatchSpan* spans, size_t count) 
                                  .version = ASAGIRI_INTERFACE_VERSION,
                                  .address = ASAGIRI_RANGE_ALL_ADDRESS,
                                  .length = ASAGIRI_RANGE_ALL_LENGTH};
+    asagiri_rb_profile_note(NVN_ASAGIRI_RB_FLUSH_BULK, 1, (uint64_t)count);
     if (asagiri_range_need_read(ctx, &range) != ASAGIRI_RESULT_OK) return 0;
     for (size_t i = 0; i < count; i++) gpu_mem_written_cpu(spans[i].cpu, spans[i].size);
     return 1;
+}
+
+typedef struct {
+    asagiri* instance;
+    NvnAsagiriReadCaller caller;
+} AsagiriRangeBulkCtx;
+
+static int asagiri_land_bulk_common(asagiri* instance, NvnAsagiriReadCaller caller, const OwnWatchSpan* spans,
+                                    size_t count, u64 range_gva, u64 range_len) {
+    if (!instance || !spans || !count) return 0;
+    const int is_all = range_gva == ASAGIRI_RANGE_ALL_ADDRESS && range_len == ASAGIRI_RANGE_ALL_LENGTH;
+    int contiguous = is_all;
+    if (!is_all && range_gva && range_len) {
+        const u64 delta = spans[0].gva - spans[0].cpu;
+        u64 cur_cpu = 0;
+        if (gmmu_run(range_gva, range_len, &cur_cpu) == range_len && cur_cpu == (u64)(range_gva - delta))
+            contiguous = 1;
+    }
+    if (contiguous) {
+        const asagiri_range range = {.size = (uint32_t)sizeof range,
+                                     .version = ASAGIRI_INTERFACE_VERSION,
+                                     .address = range_gva,
+                                     .length = range_len};
+        asagiri_rb_profile_note(caller, is_all, (uint64_t)count);
+        if (asagiri_range_need_read(instance, &range) != ASAGIRI_RESULT_OK) return 0;
+        for (size_t i = 0; i < count; i++) gpu_mem_written_cpu(spans[i].cpu, spans[i].size);
+        return 2;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (!asagiri_land(instance, spans[i].gva, spans[i].cpu, spans[i].size)) return 0;
+    }
+    return 1;
+}
+
+static int asagiri_land_bulk_generic(void* ctx, const OwnWatchSpan* spans, size_t count, u64 range_gva,
+                                     u64 range_len) {
+    return asagiri_land_bulk_common((asagiri*)ctx, NVN_ASAGIRI_RB_OWN_WATCH_ACQ, spans, count, range_gva, range_len);
+}
+
+static int asagiri_land_range_bulk(void* ctx, const OwnWatchSpan* spans, size_t count, u64 range_gva, u64 range_len) {
+    const AsagiriRangeBulkCtx* b = (const AsagiriRangeBulkCtx*)ctx;
+    return asagiri_land_bulk_common(b->instance, b->caller, spans, count, range_gva, range_len);
 }
 
 static void asagiri_cb_range_gpu_written(void* user_data, uint64_t address, uint64_t length) {
@@ -1579,6 +1695,10 @@ int nvn_asagiri_start(void) {
         pc_init(&g_asagiri_present_done);
         cond_initialized = 1;
     }
+    g_asagiri_profile_on = asagiri_profile_env_on();
+    g_asagiri_rb_last_ms = 0;
+    g_asagiri_rb_frames = 0;
+    own_watch_set_acquire_bulk(asagiri_land_bulk_generic);
     asagiri_instance_store(instance);
     asagiri_active_store(1);
     return 1;
@@ -2165,7 +2285,10 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (pinned != stack_pinned) free(pinned);
     asagiri_scratch_put(&scratch);
     if (result == ASAGIRI_RESULT_OK) {
-        if (req->is_frame_last) g_asagiri_frame_number++;
+        if (req->is_frame_last) {
+            g_asagiri_frame_number++;
+            asagiri_rb_profile_frame_tick();
+        }
         if (sync_done_seen && req->has_syncpoint) syncpt_incr(req->syncpoint_id);
         if (present) {
             const int shown = asagiri_present(instance, name, ready_sem, req->present_crop);
@@ -2280,11 +2403,16 @@ static void asagiri_range_leave(void) {
 
 /* Sends one range to Asagiri on an admitted instance. A refusal logs once for UNSUPPORTED and warns for every
    other error result; neither latches the fallback. */
-static void asagiri_range_send_admitted(asagiri* instance, uint64_t address, uint64_t length, int is_write) {
+static void asagiri_range_send_admitted_tagged(asagiri* instance, uint64_t address, uint64_t length, int is_write,
+                                               NvnAsagiriReadCaller caller) {
     const asagiri_range range = {.size = (uint32_t)sizeof range,
                                  .version = ASAGIRI_INTERFACE_VERSION,
                                  .address = address,
                                  .length = length};
+    if (!is_write) {
+        const int is_all = address == ASAGIRI_RANGE_ALL_ADDRESS && length == ASAGIRI_RANGE_ALL_LENGTH;
+        asagiri_rb_profile_note(caller, is_all, 0);
+    }
     const asagiri_result result =
         is_write ? asagiri_range_need_write(instance, &range) : asagiri_range_need_read(instance, &range);
     if (result == ASAGIRI_RESULT_OK) return;
@@ -2299,6 +2427,10 @@ static void asagiri_range_send_admitted(asagiri* instance, uint64_t address, uin
          (unsigned long long)address, (unsigned long long)length, (int)result);
 }
 
+static void asagiri_range_send_admitted(asagiri* instance, uint64_t address, uint64_t length, int is_write) {
+    asagiri_range_send_admitted_tagged(instance, address, length, is_write, NVN_ASAGIRI_RB_OTHER);
+}
+
 static void asagiri_range_send(uint64_t address, uint64_t length, int is_write) {
     asagiri* instance = asagiri_range_admit();
     if (!instance) return;
@@ -2306,10 +2438,11 @@ static void asagiri_range_send(uint64_t address, uint64_t length, int is_write) 
     asagiri_range_leave();
 }
 
-void nvn_asagiri_range_need_read(uint64_t address, uint64_t length) {
+void nvn_asagiri_range_need_read_tagged(uint64_t address, uint64_t length, NvnAsagiriReadCaller caller) {
     if (!address || !length) return;
     asagiri* instance = asagiri_range_admit();
     if (!instance) return;
+    AsagiriRangeBulkCtx bulk_ctx = {.instance = instance, .caller = caller};
     uint64_t offset = 0;
     while (offset < length) {
         uint64_t cpu = 0;
@@ -2322,11 +2455,16 @@ void nvn_asagiri_range_need_read(uint64_t address, uint64_t length) {
             offset += skip < remaining ? skip : remaining;
             continue;
         }
-        own_watch_acquire(cpu, run);
-        asagiri_range_send_admitted(instance, address + offset, run, 0);
+        const int landed =
+            own_watch_acquire_bulk(cpu, run, asagiri_land_range_bulk, &bulk_ctx, address + offset, run);
+        if (!landed) asagiri_range_send_admitted_tagged(instance, address + offset, run, 0, caller);
         offset += run;
     }
     asagiri_range_leave();
+}
+
+void nvn_asagiri_range_need_read(uint64_t address, uint64_t length) {
+    nvn_asagiri_range_need_read_tagged(address, length, NVN_ASAGIRI_RB_OTHER);
 }
 
 void nvn_asagiri_range_need_write(uint64_t address, uint64_t length) {
@@ -2453,6 +2591,12 @@ void nvn_asagiri_range_need_read(uint64_t address, uint64_t length) {
     (void)address;
     (void)length;
 }
+void nvn_asagiri_range_need_read_tagged(uint64_t address, uint64_t length, NvnAsagiriReadCaller caller) {
+    (void)address;
+    (void)length;
+    (void)caller;
+}
+void nvn_asagiri_profile_note_inv_skip(int is_buf) { (void)is_buf; }
 void nvn_asagiri_range_need_write(uint64_t address, uint64_t length) {
     (void)address;
     (void)length;

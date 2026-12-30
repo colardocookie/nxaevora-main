@@ -395,11 +395,10 @@ static void test_written_guest_reads(void) {
     CHECK(mock_written == 1 && mock_written_cpu == 0x500fa0 && mock_written_size == 0x20);
     own_watch_acquire(0x500fa0, 0x20);
     CHECK(mock_read_calls == 1 && mock_written == 1);
+    /* Bulk-land drains all 3 remaining non-aliased spans in one ASAGIRI_RANGE_ALL readback. */
     own_watch_flush();
-    CHECK(mock_read_calls == 4 && !mock_write_calls && mock_written == 4 && !g_own_watch_any);
-    check_range(&mock_read_ranges[1], 0x100f80, 0x20);
-    check_range(&mock_read_ranges[2], 0x100fc0, 0x40);
-    check_range(&mock_read_ranges[3], 0x104000, 0x80);
+    CHECK(mock_read_calls == 2 && !mock_write_calls && mock_written == 4 && !g_own_watch_any);
+    check_range(&mock_read_ranges[1], ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
     CHECK(mock_written_cpu == 0x504000 && mock_written_size == 0x80);
 }
 

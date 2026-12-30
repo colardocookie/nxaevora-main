@@ -1423,6 +1423,10 @@ static void h_memory_pool_invalidate_mapped_range(CPU* c, u64 entry) {
         host_cache_range_noop("nvnMemoryPoolInvalidateMappedRange");
         return;
     }
+    if (g_nvn_asagiri_lazy_watch >= 2) {
+        nvn_asagiri_profile_note_inv_skip(0);
+        return;
+    }
     const u64 handle = c->x[0], offset = c->x[1], size = c->x[2];
     if (!size) return;
     u64 gpu_addr = 0, bl_addr = 0;
@@ -1435,8 +1439,8 @@ static void h_memory_pool_invalidate_mapped_range(CPU* c, u64 entry) {
             bl_addr = pool->block_linear_address + offset;
     }
     pm_unlock(&objs_lock);
-    if (gpu_addr) nvn_asagiri_range_need_read(gpu_addr, size);
-    if (bl_addr) nvn_asagiri_range_need_read(bl_addr, size);
+    if (gpu_addr) nvn_asagiri_range_need_read_tagged(gpu_addr, size, NVN_ASAGIRI_RB_MEMPOOL_INV);
+    if (bl_addr) nvn_asagiri_range_need_read_tagged(bl_addr, size, NVN_ASAGIRI_RB_MEMPOOL_INV);
 }
 
 /* Store the memory pool generation and give the descriptor pool a fresh native epoch. */
@@ -1687,6 +1691,10 @@ static void h_buffer_invalidate_mapped_range(CPU* c, u64 entry) {
         host_cache_range_noop("nvnBufferInvalidateMappedRange");
         return;
     }
+    if (g_nvn_asagiri_lazy_watch >= 2) {
+        nvn_asagiri_profile_note_inv_skip(1);
+        return;
+    }
     const u64 offset = c->x[1], size = c->x[2];
     if (!size) return;
     u64 gpu_addr = 0, bl_addr = 0;
@@ -1701,8 +1709,8 @@ static void h_buffer_invalidate_mapped_range(CPU* c, u64 entry) {
             bl_addr = pool->block_linear_address + pool_offset;
     }
     pm_unlock(&objs_lock);
-    if (gpu_addr) nvn_asagiri_range_need_read(gpu_addr, size);
-    if (bl_addr) nvn_asagiri_range_need_read(bl_addr, size);
+    if (gpu_addr) nvn_asagiri_range_need_read_tagged(gpu_addr, size, NVN_ASAGIRI_RB_BUF_INV);
+    if (bl_addr) nvn_asagiri_range_need_read_tagged(bl_addr, size, NVN_ASAGIRI_RB_BUF_INV);
 }
 static void h_buffer_flush_mapped_range(CPU* c, u64 entry) {
     (void)entry;

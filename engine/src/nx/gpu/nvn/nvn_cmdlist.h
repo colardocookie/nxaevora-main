@@ -504,6 +504,16 @@ static inline int nvn_asagiri_native_parse(const char* text, int* bad) {
     if (bad) *bad = 1;
     return 0;
 }
+/* Strict fail-closed parser for SNX_ARCEUS_ASAGIRI_LAZY_WATCH: NULL, "", "0" -> 0, "1" -> 1, "2" -> 2, else *bad = 1. */
+static inline int nvn_asagiri_lazy_watch_parse(const char* text, int* bad) {
+    if (bad) *bad = 0;
+    if (!text || !*text) return 0;
+    if (text[0] == '0' && text[1] == '\0') return 0;
+    if (text[0] == '1' && text[1] == '\0') return 1;
+    if (text[0] == '2' && text[1] == '\0') return 2;
+    if (bad) *bad = 1;
+    return 0;
+}
 /* 1 when the list's marks hold every FENCE_SYNC, WAIT_SYNC and CALL op: with the marks on and none lost */
 static inline int nvn_oplist_marked(const NvnOpList* list) { return g_nvn_oplist_marks && !list->marks_lost; }
 
