@@ -1592,6 +1592,8 @@ static int check_sample_peek(void) {
     return 0;
 }
 
+#include "vulkan_asagiri_present.inc"
+
 int main(int argc, char** argv) {
     if (getenv("SNX_TEST_ATLAS_ONLY")) setvbuf(stdout, NULL, _IONBF, 0);
     const u32 w = 32, h = 16;
@@ -1605,7 +1607,7 @@ int main(int argc, char** argv) {
     snprintf(g_exedir, 1024, "%s/", root);
     /* Keep unrelated cached pipelines out of each validation run. */
     if (getenv("SNX_TEST_DEPTH_BLIT") || getenv("SNX_TEST_ATLAS_ONLY") || getenv("SNX_TEST_XS1_POSE") ||
-        getenv("SNX_TEST_XS1_EMPTY_CONTROLS"))
+        getenv("SNX_TEST_XS1_EMPTY_CONTROLS") || getenv("SNX_TEST_ASAGIRI_PRESENT"))
         snprintf(g_cachedir, sizeof g_cachedir, "%s/", root);
     shot = snx_path_join(root, "frame");
     ppm = snx_format("%s.ppm", shot);
@@ -1615,6 +1617,7 @@ int main(int argc, char** argv) {
     g_settings.vulkan_video_decode = 1; /* a Vulkan Video decode queue where the device has one (lavapipe has none) */
     video_init("Headless Vulkan fixture", "");
     CHECK(g_opt_headless && g_renderer_up && g_vk.dev && !g_vk.surface && !g_vk.swapchain && !g_vk.sc_count);
+    if (getenv("SNX_TEST_ASAGIRI_PRESENT")) return check_asagiri_present();
     if (getenv("SNX_TEST_DEPTH_BLIT")) return check_depth_blits();
     if (getenv("SNX_TEST_ATLAS_ONLY")) {
         const u32 startup_messages = g_vk_validation_messages;

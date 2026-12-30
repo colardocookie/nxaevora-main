@@ -133,6 +133,13 @@ if(WIN32)
     set_source_files_properties(gpu/vk/upscaler_xess.cpp PROPERTIES INCLUDE_DIRECTORIES
                                 "${PROJECT_SOURCE_DIR}/third_party/XeSS/inc")
 endif()
+# Guest CPU accesses must observe pending writes even when the readwatch probe is disabled.
+if(SNX_ASAGIRI AND TARGET asagiri)
+    target_sources(snx_kernel PRIVATE memory/own_watch.c)
+    foreach(component IN ITEMS snx_kernel snx_hle snx_core snx_gpu snx_vk)
+        target_compile_definitions(${component} PRIVATE SNX_ASAGIRI_WATCH=1)
+    endforeach()
+endif()
 # Dear ImGui's own files, with the Vulkan backend that loads its functions through volk (gpu/vk/imgui_glue.cpp)
 target_include_directories(snx_vk PRIVATE "${imgui_SOURCE_DIR}" "${imgui_SOURCE_DIR}/backends")
 # ImWchar holds a whole code point: the game counts a character past U+FFFF as two UTF-16 units and must get it whole
@@ -340,6 +347,10 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     set_tests_properties(vulkan_depth_blit PROPERTIES TIMEOUT 60
         ENVIRONMENT "SNX_TEST_DEPTH_BLIT=1;SNX_NO_WW=1;VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1"
         FAIL_REGULAR_EXPRESSION "failed: VK_ERROR")
+    add_test(NAME vulkan_asagiri_present COMMAND snx-test-vulkan -H --vk_validation=1)
+    set_tests_properties(vulkan_asagiri_present PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_ASAGIRI_PRESENT=1;SNX_NO_WW=1"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
     add_test(NAME vulkan_headless_atlas COMMAND snx-test-vulkan -H --vk_validation=1)
     set_tests_properties(vulkan_headless_atlas PROPERTIES TIMEOUT 60 ENVIRONMENT "SNX_TEST_ATLAS_ONLY=1;SNX_NO_WW=1"
         FAIL_REGULAR_EXPRESSION "failed: VK_ERROR")

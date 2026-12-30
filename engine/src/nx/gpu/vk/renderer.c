@@ -836,7 +836,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
         static u64 was_drawn __attribute__((unused)); /* the draws plot's base; only the profiler reads it */
         /* the counters as of the last present: a slow frame says what it did, which names what a hitch waited for */
         static u64 was[12];
-        u64 now_ns = plat_ns(), is[11], cs_pipes, cs_ms;
+        u64 now_ns = plat_ns(), is[10], cs_pipes, cs_ms;
         vk_pipeline_stats(&is[0], &is[1], &is[2], &is[3], &is[4], &is[5]);
         vk_tex_stats(&is[6], &is[7]);
         vk_compute_stats(&cs_pipes, &cs_ms);
@@ -884,7 +884,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
             }
             if (d > slowest_ns) slowest_ns = d;
         }
-        memcpy(was, is, sizeof was);
+        memcpy(was, is, sizeof is); /* was[10] and was[11] are Tracy's independent compute counters */
         cs_pipes_was = cs_pipes;
         cs_ms_was = cs_ms;
         last_present_ns = now_ns;
@@ -1020,23 +1020,114 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
     }
 }
 
-/* the game queued a buffer for display: show it, letterboxed to the window. A frame that can't be shown (minimized,
-   no image to draw to) is still submitted, with the per-present bookkeeping, so frames don't pile up */
-static void vkr_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const i32 crop[4],
-                               u32 transform) {
-    SNX_ZONE(z_present, "present");
-    vk_lock();
-    if (g_perf_probes) perf_handoff_frame_draws(&g_perf_handoff, g_vk_drawn); /* PERF-33: the frame's draws */
-    vk_buf_writable_abort(); /* a draw abandoned during setup has no shader writes to land */
-    vk_render_end();
-    Surf* src = NULL;
-    if (w && h && w <= g_vk.props.limits.maxImageDimension2D && h <= g_vk.props.limits.maxImageDimension2D) {
-        src = vk_rt_for_cpu(cpu_addr, w, h);
-        if (!src || src->f.is_int) src = cpu_frame(cpu_addr, w, h, pitch, layout, bhl, fmt);
+/* A borrowed Asagiri image is valid only through target_release. Keep the displayed pixels, including
+   when the window is hidden, so refresh and screenshot always use an image owned by this renderer. */
+static struct {
+    VkCommandPool pool;
+    VkCommandBuffer cb;
+    VkFence fence;
+    Surf frame;
+} g_asagiri_present;
+
+static void asagiri_present_free(void) {
+    if (!g_asagiri_present.pool) return;
+    Surf* frame = &g_asagiri_present.frame;
+    if (g_last == frame) g_last = NULL;
+    if (frame->img) vk_defer_image(frame->img, frame->mem, VK_NULL_HANDLE, frame->att);
+    vkDestroyFence(g_vk.dev, g_asagiri_present.fence, NULL);
+    vkDestroyCommandPool(g_vk.dev, g_asagiri_present.pool, NULL);
+    memset(&g_asagiri_present, 0, sizeof g_asagiri_present);
+}
+
+static int asagiri_present_prepare(u32 w, u32 h) {
+    if (!g_asagiri_present.pool) {
+        VkCommandPool pool;
+        VkCommandBuffer cb;
+        VkFence fence;
+        VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                      .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+                                      .queueFamilyIndex = g_vk.gfx_family};
+        if (!VK_OK(vkCreateCommandPool(g_vk.dev, &pi, NULL, &pool))) return 0;
+        VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                          .commandPool = pool,
+                                          .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                          .commandBufferCount = 1};
+        VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (!VK_OK(vkAllocateCommandBuffers(g_vk.dev, &ai, &cb)) ||
+            !VK_OK(vkCreateFence(g_vk.dev, &fi, NULL, &fence))) {
+            vkDestroyCommandPool(g_vk.dev, pool, NULL);
+            return 0;
+        }
+        g_asagiri_present.pool = pool;
+        g_asagiri_present.cb = cb;
+        g_asagiri_present.fence = fence;
     }
+    Surf* dst = &g_asagiri_present.frame;
+    if (dst->img && dst->w == w && dst->h == h) return 1;
+    Surf frame = {.w = w, .h = h, .sw = w, .sh = h, .layers = 1, .levels = 1,
+                  .type = VK_IMAGE_VIEW_TYPE_2D, .f = vk_rt_format(0xD5)};
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .imageType = VK_IMAGE_TYPE_2D,
+                            .format = frame.f.vk,
+                            .extent = {w, h, 1},
+                            .mipLevels = 1,
+                            .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                     VK_IMAGE_USAGE_SAMPLED_BIT,
+                            .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    if (!VK_OK(vmaCreateImage(g_vk.vma, &ii, &aci, &frame.img, &frame.mem, NULL))) return 0;
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                .image = frame.img, .viewType = frame.type, .format = frame.f.vk,
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (!VK_OK(vkCreateImageView(g_vk.dev, &vi, NULL, &frame.att))) {
+        vmaDestroyImage(g_vk.vma, frame.img, frame.mem);
+        return 0;
+    }
+    vk_mem_track(frame.mem);
+    if (g_last == dst) g_last = NULL;
+    if (dst->img) vk_defer_image(dst->img, dst->mem, VK_NULL_HANDLE, dst->att);
+    *dst = frame;
+    return 1;
+}
+
+/* One direct copy on the graphics queue. The external submit also waits on the preceding graphics
+   timeline value. The destination barrier orders this overwrite after reads by show and surf_read. */
+static int asagiri_present_copy(VkImage image, VkSemaphore ready) {
+    Surf* dst = &g_asagiri_present.frame;
+    VkCommandBuffer cb = g_asagiri_present.cb;
+    VkFence fence = g_asagiri_present.fence;
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                   .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (!VK_OK(vkResetCommandPool(g_vk.dev, g_asagiri_present.pool, 0)) ||
+        !VK_OK(vkBeginCommandBuffer(cb, &bi))) return 0;
+    vk_ui_barrier_direct(cb, dst->img, dst->stage, dst->access, dst->layout,
+                         VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                          .extent = {dst->w, dst->h, 1}};
+    vkCmdCopyImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->img,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                                  .semaphore = ready, .stageMask = VK_PIPELINE_STAGE_2_COPY_BIT};
+    if (!VK_OK(vkEndCommandBuffer(cb)) || !VK_OK(vkResetFences(g_vk.dev, 1, &fence)) ||
+        !VK_OK(vk_submit_external_cbs_ex(&cb, 1, &wait, 1, NULL, 0, fence))) return 0;
+    /* Returning lets the producer reuse the image and the caller destroy the semaphore. */
+    if (vkWaitForFences(g_vk.dev, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+        fatal("vulkan: cannot confirm completion of Asagiri display copy");
+    dst->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    dst->stage = VK_PIPELINE_STAGE_2_COPY_BIT;
+    dst->access = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    return 1;
+}
+
+static void present_surface(Surf* src, u32 w, u32 h, const i32 crop[4], u32 transform) {
     /* the part of the buffer shown: vi's crop, or all of it */
     u32 x0 = 0, y0 = 0, x1 = w, y1 = h;
-    if (crop[2] > crop[0] && crop[3] > crop[1] && crop[0] >= 0 && crop[1] >= 0) {
+    if (crop && crop[2] > crop[0] && crop[3] > crop[1] && crop[0] >= 0 && crop[1] >= 0) {
         x0 = (u32)crop[0] < w ? (u32)crop[0] : 0;
         y0 = (u32)crop[1] < h ? (u32)crop[1] : 0;
         x1 = (u32)crop[2] < w ? (u32)crop[2] : w;
@@ -1067,10 +1158,48 @@ static void vkr_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout
     vk_pass_census_present(src);
     xfb_order_present(g_vk_present);
     __atomic_store_n(&g_shown_ns, plat_ns(), __ATOMIC_RELAXED);
-    /* Snapshot under the lock. The first command still rechecks the slot before recycling it. */
+}
+/* Snapshot under the lock. The first command still rechecks the slot before recycling it. */
+static void present_unlock(void) {
     const u64 prewait = g_vk_recycle_prewait ? vk_frame_recycle_done() : 0;
     vk_unlock();
     if (prewait) vk_wait_submit_recycle(prewait);
+}
+
+int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, VkImageLayout* layout,
+                       const i32 crop[4]) {
+    if (!image || !ready || !layout || *layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
+        !width || !height || width > g_vk.props.limits.maxImageDimension2D ||
+        height > g_vk.props.limits.maxImageDimension2D) return 0;
+    vk_lock();
+    vk_buf_writable_abort();
+    vk_render_end();
+    if (!asagiri_present_prepare(width, height) || !asagiri_present_copy(image, ready)) {
+        vk_unlock();
+        return 0;
+    }
+    *layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    present_surface(&g_asagiri_present.frame, width, height, crop, 0);
+    present_unlock();
+    return 1;
+}
+
+/* the game queued a buffer for display: show it, letterboxed to the window. A frame that can't be shown (minimized,
+   no image to draw to) is still submitted, with the per-present bookkeeping, so frames don't pile up */
+static void vkr_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const i32 crop[4],
+                               u32 transform) {
+    SNX_ZONE(z_present, "present");
+    vk_lock();
+    if (g_perf_probes) perf_handoff_frame_draws(&g_perf_handoff, g_vk_drawn); /* PERF-33: the frame's draws */
+    vk_buf_writable_abort(); /* a draw abandoned during setup has no shader writes to land */
+    vk_render_end();
+    Surf* src = NULL;
+    if (w && h && w <= g_vk.props.limits.maxImageDimension2D && h <= g_vk.props.limits.maxImageDimension2D) {
+        src = vk_rt_for_cpu(cpu_addr, w, h);
+        if (!src || src->f.is_int) src = cpu_frame(cpu_addr, w, h, pitch, layout, bhl, fmt);
+    }
+    present_surface(src, w, h, crop, transform);
+    present_unlock();
 }
 
 /* The last frame again, under the controls and the menu, while the game shows none: a game loading, stuck, or drawing
@@ -1265,6 +1394,7 @@ static void vkr_reset(void) {
     vk_ao_free(); /* the AO's images are of the scene the state replaces */
     vk_foliage_free(); /* the foliage light's objects are released; the next enable makes them again */
     vk_vfog_free(); /* the volumetric fog's objects are of the scene the state replaces */
+    asagiri_present_free();
     if (g_cpu_img) {
         vk_defer_image(g_cpu_img->img, g_cpu_img->mem, VK_NULL_HANDLE, g_cpu_img->att);
         free(g_cpu_img);
@@ -1285,6 +1415,7 @@ static void vkr_shutdown(void) {
     nvn_asagiri_shutdown();
     nvn_native_clear_deferred_init();
     vk_lock();
+    asagiri_present_free();
     vk_depth_blit_free();
     vk_unlock();
 }

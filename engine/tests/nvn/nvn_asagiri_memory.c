@@ -107,6 +107,11 @@ u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
         return max < run ? max : run;
     }
     if (mock_gmmu_mode == 3) return 0;
+    if (mock_gmmu_mode == 4) {
+        if (gva >= 0x101000 && gva < 0x104000) return 0;
+        if (cpu) *cpu = gva + 0x400000;
+        if (gva < 0x101000 && max > 0x101000 - gva) return 0x101000 - gva;
+    }
     return max;
 }
 
@@ -374,6 +379,28 @@ static void test_range_forward(void) {
     CHECK(mock_write_instance == mock_created);
     CHECK(mock_write_ranges[0].address == 0ull && mock_write_ranges[0].length == UINT64_MAX);
     check_range(&mock_write_ranges[0], ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
+}
+
+static void test_written_guest_reads(void) {
+    reset_counts();
+    mock_gmmu_mode = 4;
+    mock_written = 0;
+    mock_info.callbacks.range_gpu_written(NULL, 0x100f80, 0x3100);
+    CHECK(g_own_watch_any && !mock_read_calls && !mock_written);
+    own_watch_acquire(0x501000, 0x3000); /* CPU hole */
+    CHECK(!mock_read_calls && !mock_written);
+    own_watch_acquire(0x500fa0, 0x20);
+    CHECK(mock_read_calls == 1 && mock_read_instance == mock_created);
+    check_range(&mock_read_ranges[0], 0x100fa0, 0x20);
+    CHECK(mock_written == 1 && mock_written_cpu == 0x500fa0 && mock_written_size == 0x20);
+    own_watch_acquire(0x500fa0, 0x20);
+    CHECK(mock_read_calls == 1 && mock_written == 1);
+    own_watch_flush();
+    CHECK(mock_read_calls == 4 && !mock_write_calls && mock_written == 4 && !g_own_watch_any);
+    check_range(&mock_read_ranges[1], 0x100f80, 0x20);
+    check_range(&mock_read_ranges[2], 0x100fc0, 0x40);
+    check_range(&mock_read_ranges[3], 0x104000, 0x80);
+    CHECK(mock_written_cpu == 0x504000 && mock_written_size == 0x80);
 }
 
 static void test_range_read_multi_run(void) {
@@ -742,6 +769,7 @@ int main(void) {
     test_memory_find();
     test_range_forward();
     test_range_read_multi_run();
+    test_written_guest_reads();
     test_cpu_alias_forward();
     test_fallback_and_shutdown_guards();
     test_unsupported_and_errors();

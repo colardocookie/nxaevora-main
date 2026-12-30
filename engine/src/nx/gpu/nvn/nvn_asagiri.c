@@ -6,6 +6,7 @@
 
 #if defined(SNX_HAVE_ASAGIRI) && SNX_HAVE_ASAGIRI
 #include <asagiri/asagiri.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -13,7 +14,9 @@
 #include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/hle/services/nvdrv.h"
+#include "nx/memory/own.h"
 #include "nx/runtime/platform/log.h"
+#include "nx/runtime/platform/plat.h"
 
 extern int g_nvn_asagiri_native; /* defined in nvn_cmdlist.c, set from SNX_ARCEUS_ASAGIRI_NATIVE */
 
@@ -121,6 +124,9 @@ static AsagiriInFlight* g_asagiri_current_submission; /* the submission that run
 static PMutex g_asagiri_in_flight_lock = PMUTEX_INIT;
 static uint64_t g_asagiri_sync_token; /* in-flight lock */
 static uint64_t g_asagiri_frame_number; /* GPU thread only */
+/* Only the GPU thread presents. Register the exact frame before submit, since callbacks can run inline. */
+static uint64_t g_asagiri_present_pending; /* in-flight lock */
+static PCond g_asagiri_present_done;
 
 /* The shader cache: SPIR-V words and binding layout per (program, generation, stage), valid until removal. */
 typedef struct AsagiriShaderEntry {
@@ -581,6 +587,8 @@ static bool asagiri_cb_object_find(void* user_data, uint64_t address, uint64_t g
         const NvnObj* object = nvn_objtab_find(objs, address);
         if (!object || !object->data) {
             reason = "the object record has no data";
+        } else if (object->native_finalized) {
+            reason = "the native object was finalized";
         } else if (!asagiri_object_type(object->kind, &kind, &payload_size)) {
             reason = "the object kind is not an Asagiri object";
         } else {
@@ -1274,7 +1282,12 @@ static void asagiri_cb_submission_done(void* user_data, uint64_t sync_token) {
 
 static void asagiri_cb_frame_done(void* user_data, uint64_t frame_number) {
     (void)user_data;
-    (void)frame_number;
+    pm_lock(&g_asagiri_in_flight_lock);
+    if (frame_number && frame_number == g_asagiri_present_pending) {
+        g_asagiri_present_pending = 0;
+        pc_signal(&g_asagiri_present_done);
+    }
+    pm_unlock(&g_asagiri_in_flight_lock);
 }
 
 static void asagiri_cb_effect_point(void* user_data, const char* point_name, asagiri_vulkan_handle command_buffer,
@@ -1354,12 +1367,35 @@ static asagiri_result asagiri_cb_submit_readback(void* user_data, asagiri_vulkan
     return ASAGIRI_RESULT_UNSUPPORTED;
 }
 
-/* The Asagiri interface v3 range_gpu_written callback is void: this stub only logs. */
+/* The submitter retains the instance until every watch has landed. Direct host memory access here must
+   bypass own_acquire, including when the guest read that called us already holds a renderer lock. */
+static int asagiri_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    const asagiri_range range = {.size = sizeof range, .version = ASAGIRI_INTERFACE_VERSION,
+                                 .address = gva, .length = size};
+    u64 current = 0;
+    if (gmmu_run(gva, size, &current) != size || current != cpu || !gmem_host(gva, size) ||
+        asagiri_range_need_read(ctx, &range) != ASAGIRI_RESULT_OK) return 0;
+    gpu_mem_written_cpu(cpu, size);
+    return 1;
+}
+
 static void asagiri_cb_range_gpu_written(void* user_data, uint64_t address, uint64_t length) {
     (void)user_data;
-    (void)address;
-    (void)length;
-    LOG("asagiri: range_gpu_written not yet implemented\n");
+    asagiri* instance = asagiri_instance_load();
+    if (!instance || !address || !length || address > UINT64_MAX - length ||
+        length > (UINT64_C(1) << GMMU_ADDRESS_SPACE_BITS)) return;
+    while (length) {
+        u64 cpu = 0;
+        u64 n = gmmu_run(address, length, &cpu);
+        if (n) {
+            own_watch_write(cpu, n, address, asagiri_land, instance);
+        } else {
+            n = GMMU_PAGE_SIZE - (address & GMMU_PAGE_MASK);
+            if (n > length) break;
+        }
+        address += n;
+        length -= n;
+    }
 }
 
 /* Chooses a host memory type in preference order: cached, coherent, any visible. Returns 0 when none is visible. */
@@ -1450,6 +1486,11 @@ int nvn_asagiri_start(void) {
     }
     LOG("asagiri: instance created\n");
     /* Publish the instance before the active flag: a reader that sees active holds the instance. */
+    static int cond_initialized;
+    if (!cond_initialized) {
+        pc_init(&g_asagiri_present_done);
+        cond_initialized = 1;
+    }
     asagiri_instance_store(instance);
     asagiri_active_store(1);
     return 1;
@@ -1458,6 +1499,7 @@ int nvn_asagiri_start(void) {
 /* Drains pending GPU writes to host memory before the bridge stops admitting range reads. A failure is logged once
    and does not stop the caller. */
 static void asagiri_drain_pending_writes(asagiri* instance) {
+    own_watch_flush();
     const asagiri_range range = {.size = (uint32_t)sizeof range,
                                  .version = ASAGIRI_INTERFACE_VERSION,
                                  .address = ASAGIRI_RANGE_ALL_ADDRESS,
@@ -1664,13 +1706,87 @@ static void asagiri_unpin_lists(NvnListStore* store, PMutex* lock, const uint64_
     pm_unlock(lock);
 }
 
+/* The GPU thread owns the semaphore and the window. frame_done only hands it the completed frame. Never
+   present from a renderer callback or keep a borrowed image around for screenshots or a later refresh. */
+static int asagiri_present(asagiri* instance, const char* name, VkSemaphore ready, const i32 crop[4]) {
+    pm_lock(&g_asagiri_in_flight_lock);
+    while (g_asagiri_present_pending)
+        pc_wait(&g_asagiri_present_done, &g_asagiri_in_flight_lock, -1);
+    pm_unlock(&g_asagiri_in_flight_lock);
+
+    asagiri_target target = {.size = sizeof target, .version = ASAGIRI_INTERFACE_VERSION, .name = name};
+    const asagiri_result result = asagiri_target_acquire(instance, &target);
+    if (result != ASAGIRI_RESULT_OK) {
+        LOG_LIMIT(1, "asagiri: no display target (result %d), using the window buffer\n", (int)result);
+        return 0;
+    }
+    int shown = 0;
+    if (target.image && target.width && target.height && target.semaphore == (uint64_t)(uintptr_t)ready) {
+        VkImageLayout layout = (VkImageLayout)target.layout;
+        shown = vk_present_asagiri((VkImage)(uintptr_t)target.image, ready, target.width, target.height, &layout, crop);
+        target.layout = (uint32_t)layout;
+    }
+    if (!shown) WARN_LIMIT(1, "asagiri: cannot display %s, using the window buffer\n", name);
+    /* Acquire pins the image even if the descriptor or the copy failed. The layout is unchanged in that case. */
+    const asagiri_result released = asagiri_target_release(instance, &target);
+    if (released != ASAGIRI_RESULT_OK)
+        WARN("asagiri: release of %s failed (result %d)\n", name, (int)released);
+    return shown;
+}
+
+/* Native replay stores the initialization epoch in BIND_TEXTURE. Interface v3 keys all texture references
+   by object generation. Validate the epoch after dropping lists_lock, and translate only the private copy.
+   The list may be pinned and shared across submits, including after a texture is reinitialized in place. */
+static int asagiri_texture_generations(NvnAsagiriBuffer* scratch, asagiri_command_list* wire) {
+    if (!scratch->has_texture_binds) return 1;
+    if (wire->data != scratch->data) {
+        if (scratch->cap < wire->length) {
+            uint8_t* copy = realloc(scratch->data, wire->length);
+            if (!copy) return 0;
+            scratch->data = copy;
+            scratch->cap = wire->length;
+        }
+        memcpy(scratch->data, wire->data, wire->length);
+        wire->data = scratch->data;
+    }
+    NvnObjTab* objs = nvn_asagiri_objtab();
+    PMutex* lock = nvn_asagiri_objs_lock();
+    size_t pos = 0;
+    pm_lock_shared(lock);
+    while (pos < wire->length) {
+        NvnAsagiriEntryHeader header;
+        if (wire->length - pos < sizeof header) break;
+        memcpy(&header, scratch->data + pos, sizeof header);
+        const size_t payload = pos + sizeof header;
+        if (header.bytes > wire->length - payload || header.raw_bytes > header.bytes ||
+            header.native_bytes != header.bytes - header.raw_bytes) break;
+        if (header.code == NVN_OP_BIND_TEXTURE && header.native_bytes) {
+            NvnNativeBindTexture bind;
+            if (header.native_bytes != sizeof bind) break;
+            uint8_t* side = scratch->data + payload + header.raw_bytes;
+            memcpy(&bind, side, sizeof bind);
+            if (bind.resolved) {
+                const NvnObj* o = nvn_objtab_find(objs, bind.texture);
+                if (!o || o->kind != NVN_OBJ_TEXTURE || !o->data || o->native_finalized ||
+                    !bind.generation || o->native_epoch != bind.generation) break;
+                memcpy(side + offsetof(NvnNativeBindTexture, generation), &o->generation, sizeof o->generation);
+            }
+        }
+        pos = payload + header.bytes;
+    }
+    pm_unlock_shared(lock);
+    return pos == wire->length;
+}
+
 static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     const uint64_t* handles = req->handles;
     const uint32_t count = req->count;
     asagiri* instance = asagiri_instance_load();
     if (!instance || !nvn_asagiri_active() || nvn_asagiri_fallen_back()) return 0;
-    if (count == 0) return 0;
-    if (!handles) {
+    const int present = req->present_texture != 0;
+    if (present && (!req->is_frame_last || !req->present_generation || req->signal_semaphore)) return 0;
+    if (!count && !present) return 0;
+    if (count && !handles) {
         WARN("asagiri: submit frame refused: no handles\n");
         return 0;
     }
@@ -1698,7 +1814,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     uint64_t stack_pinned[ASAGIRI_PIN_STACK_MAX];
     uint64_t* pinned = count <= ASAGIRI_PIN_STACK_MAX ? stack_pinned : calloc(count, sizeof *pinned);
     uint32_t pin_count = 0, i = 0;
-    if (pinned) {
+    if (count && pinned) {
         pm_lock(lists_lock);
         for (; i < count; i++) {
             const NvnOpList* list = nvn_list_find(store, handles[i]);
@@ -1715,11 +1831,16 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                        stats.budget_exhausted) {
                 break;
             }
+            buffers[i].has_texture_binds = wire->has_texture_binds;
             cmd_lists[i] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
                                                    .version = ASAGIRI_INTERFACE_VERSION,
                                                    .data = wire->data, .length = wire->used};
         }
         pm_unlock(lists_lock);
+    }
+    if (i == count) {
+        for (i = 0; i < count; i++)
+            if (!asagiri_texture_generations(&buffers[i], &cmd_lists[i])) break;
     }
     if (i != count) {
         WARN("asagiri: serialize failed for frame handle %llx%s\n", (unsigned long long)handles[i],
@@ -1733,26 +1854,47 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         __atomic_store_n(&g_asagiri_fallen_back, 1, __ATOMIC_RELEASE);
         return 0;
     }
+    char name[sizeof "present:0000000000000000:00000000"];
+    const asagiri_submission_target target = {.size = sizeof target, .version = ASAGIRI_INTERFACE_VERSION,
+                                               .name = name, .entry_layout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                               .exit_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+    VkSemaphore ready_sem = VK_NULL_HANDLE;
+    if (present) {
+        snprintf(name, sizeof name, "present:%016llx:%08x", (unsigned long long)req->present_texture,
+                 (unsigned)req->present_generation);
+        const VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        const VkResult created = vkCreateSemaphore(g_vk.dev, &info, NULL, &ready_sem);
+        if (created != VK_SUCCESS || !ready_sem) {
+            WARN("asagiri: cannot create display semaphore (result %d)\n", (int)created);
+            asagiri_unpin_lists(store, lists_lock, pinned, pin_count);
+            if (pinned != stack_pinned) free(pinned);
+            asagiri_scratch_put(&scratch);
+            asagiri_fence_release(fence, 1);
+            free(entry);
+            return 0;
+        }
+    }
     const uint64_t frame_number = g_asagiri_frame_number + 1;
-    const asagiri_vulkan_handle wait = req->wait_semaphore, signal = req->signal_semaphore;
+    const asagiri_vulkan_handle wait = req->wait_semaphore;
+    const asagiri_vulkan_handle signal = present ? (uint64_t)(uintptr_t)ready_sem : req->signal_semaphore;
     entry->has_syncpoint = !!req->has_syncpoint;
     entry->syncpoint_id = req->syncpoint_id;
     entry->wait_sem = asagiri_sem(wait, req->wait_value, req->wait_stage_mask);
-    entry->signal_sem = asagiri_sem(signal, req->signal_value, req->signal_stage_mask);
+    entry->signal_sem = asagiri_sem(signal, present ? 0 : req->signal_value, present ? 0 : req->signal_stage_mask);
     entry->fence = fence;
     const uint64_t sync_token = asagiri_in_flight_add(entry);
     const asagiri_submission submission = {
         .size = sizeof(asagiri_submission),
         .version = ASAGIRI_INTERFACE_VERSION,
-        .command_lists = cmd_lists,
+        .command_lists = count ? cmd_lists : NULL,
         .command_list_count = count,
         .sync_token = sync_token,
         .wait_semaphores = wait ? &wait : NULL,
         .wait_semaphore_count = !!wait,
         .signal_semaphores = signal ? &signal : NULL,
         .signal_semaphore_count = !!signal,
-        .targets = NULL,
-        .target_count = 0,
+        .targets = present ? &target : NULL,
+        .target_count = present,
         .frame_number = frame_number,
         .completion_fence = (asagiri_vulkan_handle)(uintptr_t)fence,
         .is_frame_last = req->is_frame_last ? 1u : 0u,
@@ -1762,15 +1904,24 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     int sync_done_seen = 0;
     g_asagiri_current_sync_done = &sync_done_seen;
     g_asagiri_current_submission = entry;
+    if (present) g_asagiri_present_pending = frame_number;
     pm_unlock(&g_asagiri_in_flight_lock);
     vk_rec_sync();
+    own_watch_begin();
     const asagiri_result result = asagiri_submission_submit(instance, &submission, &reason);
+    /* A raw guest load can bypass the CPU hooks. Land remaining writes before the completion callback
+       can increment the guest syncpoint, including when the callback already ran during submission. */
+    if (result == ASAGIRI_RESULT_OK)
+        own_watch_flush();
+    else
+        own_watch_cancel();
     pm_lock(&g_asagiri_in_flight_lock);
     /* Remove failures in this same critical section so a late callback cannot
        signal a syncpoint that now belongs to legacy replay. */
     AsagiriInFlightDone failed = {0};
     AsagiriShaderEntry* ready = NULL;
     if (result != ASAGIRI_RESULT_OK) {
+        if (present) g_asagiri_present_pending = 0;
         failed = asagiri_in_flight_take(sync_token);
         ready = asagiri_retired_shaders_take_ready_locked();
     }
@@ -1783,6 +1934,11 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (result == ASAGIRI_RESULT_OK) {
         if (req->is_frame_last) g_asagiri_frame_number++;
         if (sync_done_seen && req->has_syncpoint) syncpt_incr(req->syncpoint_id);
+        if (present) {
+            const int shown = asagiri_present(instance, name, ready_sem, req->present_crop);
+            if (req->presented) *req->presented = shown;
+            vkDestroySemaphore(g_vk.dev, ready_sem, NULL);
+        }
         return 1;
     }
     if (result == ASAGIRI_RESULT_UNSUPPORTED) {
@@ -1794,10 +1950,12 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     }
     asagiri_shaders_free(ready);
     asagiri_fence_release(failed.fence, !failed.submitted_to_queue);
+    if (ready_sem) vkDestroySemaphore(g_vk.dev, ready_sem, NULL);
     return 0;
 }
 
 int nvn_asagiri_submit_frame_ex(const NvnAsagiriSubmitReq* req) {
+    if (req && req->presented) *req->presented = 0;
     if (!req || !asagiri_call_enter()) return 0;
     const int submitted = asagiri_submit_frame(req);
     asagiri_call_leave();
@@ -1932,6 +2090,7 @@ void nvn_asagiri_range_need_read(uint64_t address, uint64_t length) {
             offset += skip < remaining ? skip : remaining;
             continue;
         }
+        own_watch_acquire(cpu, run);
         asagiri_range_send_admitted(instance, address + offset, run, 0);
         offset += run;
     }
@@ -1944,6 +2103,7 @@ void nvn_asagiri_range_need_write(uint64_t address, uint64_t length) {
 }
 
 void nvn_asagiri_range_need_read_all(void) {
+    own_watch_acquire(0, UINT64_MAX);
     asagiri_range_send(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH, 0);
 }
 
@@ -1955,6 +2115,7 @@ static void asagiri_range_send_cpu(uint64_t cpu_address, uint64_t length, int is
     if (!cpu_address || !length) return;
     asagiri* instance = asagiri_range_admit();
     if (!instance) return;
+    own_watch_acquire(cpu_address, length);
     AsagiriAliasCollector collector = {0};
     collector.spans = collector.stack;
     collector.capacity = ASAGIRI_ALIAS_STACK_MAX;
@@ -2050,7 +2211,7 @@ void nvn_asagiri_drain_submitted(void) {}
 void nvn_asagiri_drain_queue(void) {}
 int nvn_asagiri_active(void) { return 0; }
 int nvn_asagiri_submit_frame_ex(const NvnAsagiriSubmitReq* req) {
-    (void)req;
+    if (req && req->presented) *req->presented = 0;
     return 0;
 }
 int nvn_asagiri_fallen_back(void) { return 0; }

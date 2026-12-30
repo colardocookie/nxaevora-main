@@ -179,6 +179,11 @@ int vk_mem_heap(void); /* that heap's index */
 void vk_mem_present(void);
 u32 vk_present_before(u64 ago_ns, u32 presents);
 
+/* GPU thread, after frame_done. Borrow a single-sample RGBA8_UNORM image in TRANSFER_SRC_OPTIMAL.
+   Success waits ready once and completes the copy. Failure before submission leaves ready untouched. */
+int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, VkImageLayout* layout,
+                       const i32 crop[4]);
+
 /* cmd.c */
 void vk_cmd_init(void);
 VkCommandBuffer vk_cmd(void); /* the current frame's command buffer, begun on first use */

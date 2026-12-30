@@ -34,6 +34,12 @@ typedef struct {
     uint64_t signal_semaphore;    /* VkSemaphore cast to uint64_t, or 0 */
     uint64_t signal_stage_mask;   /* VkPipelineStageFlags2 when signal_semaphore != 0; 0 -> ALL_COMMANDS */
     uint64_t signal_value;        /* timeline value, or 0 for binary semaphore */
+    /* A present names the NVN window texture, even after a flush left no lists. The GPU thread waits for
+       frame_done and copies the acquired image before returning. A flush leaves these fields zero. */
+    uint64_t present_texture;
+    uint32_t present_generation;
+    int32_t present_crop[4];
+    int* presented;               /* optional output, 1 after the display copy, 0 for display fallback */
 } NvnAsagiriSubmitReq;
 
 int nvn_asagiri_submit_frame_ex(const NvnAsagiriSubmitReq* req);

@@ -1306,9 +1306,11 @@ static void test_flat_lists(void) {
     const NvnOpList* published = nvn_list_find(&store, call.handle);
     CHECK(published && published->asagiri_flat_state == NVN_FLAT_READY);
     const NvnAsagiriBuffer* flat = &published->asagiri_flat;
+    CHECK(flat->has_texture_binds && out.has_texture_binds);
     CHECK(flat->used == out.used && flat->ops == 2 && !memcmp(flat->data, out.data, out.used));
     CHECK(nvn_oplist_append(&parent, NVN_OP_CALL, &call, sizeof call));
     CHECK(nvn_asagiri_serialize_list(&out, &parent, NULL, &ser));
+    CHECK(out.has_texture_binds);
     CHECK(flat->used == out.used && out.ops == 2 && !memcmp(flat->data, out.data, out.used));
     uint64_t failed;
     parent.has_call = 0; /* inconsistent metadata must never cause an unlocked lookup */
@@ -1319,6 +1321,7 @@ static void test_flat_lists(void) {
     nvn_oplist_preserialize(&leaf);
     CHECK(leaf.asagiri_flat_state == NVN_FLAT_FAILED);
     CHECK(nvn_asagiri_serialize_list(&out, &leaf, leaf.side, &ser) && stats.malformed_sides == 1);
+    CHECK(!out.has_texture_binds);
     nvn_oplist_preserialize(&empty);
     CHECK(empty.asagiri_flat_state == NVN_FLAT_READY && !empty.asagiri_flat.used);
     NvnOpList huge = {.ops = NVN_ASAGIRI_OPS_BUDGET + 1};

@@ -13,6 +13,48 @@
 #include <asagiri/asagiri.h>
 #include <stdlib.h>
 #include <string.h>
+#include "nx/runtime/platform/plat.h"
+#include "nx/memory/own.h"
+
+static int mock_written;
+static u64 mock_written_cpu, mock_written_size;
+void gpu_mem_written_cpu(u64 cpu, u64 size) {
+    mock_written++;
+    mock_written_cpu = cpu;
+    mock_written_size = size;
+}
+void pc_init(PCond* c) { (void)c; }
+#ifndef ASAGIRI_SUBMIT_TEST
+void pc_signal(PCond* c) { (void)c; }
+int pc_wait(PCond* c, PMutex* m, i64 timeout_ns) {
+    (void)c;
+    (void)m;
+    (void)timeout_ns;
+    abort();
+}
+PFN_vkCreateSemaphore vkCreateSemaphore;
+PFN_vkDestroySemaphore vkDestroySemaphore;
+asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target) {
+    (void)instance;
+    (void)target;
+    return ASAGIRI_RESULT_UNSUPPORTED;
+}
+asagiri_result asagiri_target_release(asagiri* instance, const asagiri_target* target) {
+    (void)instance;
+    (void)target;
+    abort();
+}
+int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, VkImageLayout* layout,
+                       const i32 crop[4]) {
+    (void)image;
+    (void)ready;
+    (void)width;
+    (void)height;
+    (void)layout;
+    (void)crop;
+    abort();
+}
+#endif
 
 /* ------------------------------------------------------------ Fence mocks */
 static int mock_fences_reset, mock_fences_waited;

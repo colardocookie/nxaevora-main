@@ -418,16 +418,16 @@ static void test_range_gpu_written(void) {
         nvn_asagiri_shutdown();
         return;
     }
-    const int log_before = mock_log_calls;
-    cb(NULL, 0x1000u, 0x100u);
-    CHECK(mock_log_calls == log_before + 1);
+    const int before = mock_range_read_calls;
+    cb(NULL, 0x100000u, 0x100u);
+    CHECK(g_own_watch_any && mock_range_read_calls == before);
     cb(NULL, 0u, 0x100u);
-    CHECK(mock_log_calls == log_before + 2);
     cb(NULL, 0x1000u, 0u);
-    CHECK(mock_log_calls == log_before + 3);
     cb(NULL, 0u, 0u);
-    CHECK(mock_log_calls == log_before + 4);
+    cb(NULL, UINT64_MAX - 8u, 16u);
     nvn_asagiri_shutdown();
+    CHECK(!g_own_watch_any && mock_range_read_calls == before + 2); /* pending bytes and all-range drain */
+    CHECK(mock_written == 1 && mock_written_cpu == 0x100000u && mock_written_size == 0x100u);
 }
 
 static void test_shutdown_timeout(void) {

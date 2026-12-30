@@ -376,6 +376,7 @@ static int asagiri_append(NvnAsagiriBuffer* out, uint32_t code, const void* raw,
     if (raw_bytes) memcpy(out->data + out->used + sizeof header, raw, raw_bytes);
     if (native_bytes) memcpy(out->data + out->used + sizeof header + raw_bytes, native, native_bytes);
     out->used += sizeof header + bytes;
+    if (code == NVN_OP_BIND_TEXTURE && native_bytes) out->has_texture_binds = 1;
     out->ops++;
     return 1;
 }
@@ -432,6 +433,7 @@ static int asagiri_list_at(NvnAsagiriBuffer* out, const NvnOpList* list, const N
                         out->used += flat->used;
                     }
                     out->ops += flat->ops;
+                    out->has_texture_binds |= flat->has_texture_binds;
                     *ops_left -= flat->ops;
                 } else if (!asagiri_list_at(out, target, target->side, ser, depth + 1u, ops_left)) {
                     return 0;
@@ -452,6 +454,7 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
     if (!out || !list || !ser || !ser->store) return 0;
     out->used = 0;
     out->ops = 0;
+    out->has_texture_binds = 0;
     uint32_t ops_left = NVN_ASAGIRI_OPS_BUDGET;
     return asagiri_list_at(out, list, side, ser, 0u, &ops_left);
 }

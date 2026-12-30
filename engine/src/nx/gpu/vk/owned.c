@@ -327,7 +327,7 @@ static void read_barrier(VkCommandBuffer cb, int before) {
 static void cpu_read(u64 cpu, u64 size, u8* host, VkBuffer buf, u64 at, int* any) {
     OwnRange o[16];
     u32 n, i;
-    if (!__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) {
+    if (!own_cpu_pending()) {
         memcpy(host, GP(cpu), (size_t)size);
         return;
     }
@@ -392,6 +392,9 @@ int vk_guest_peek_sample(u64 gva, u64 len, u8 tmp[VK_SAMPLE_TMP_SIZE], u32* out_
         return 1;
     }
     if (gva + len < gva || g_readwatch_on) return 0;
+#if SNX_ASAGIRI_WATCH
+    if (__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return 0;
+#endif
     vk_lock();
     const int pending =
         (__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_held_any ||

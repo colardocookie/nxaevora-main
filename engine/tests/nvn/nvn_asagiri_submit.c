@@ -58,10 +58,14 @@ static int failures;
     } while (0)
 
 /* ------------------------------------------------------------ Asagiri and list mocks */
-static int sync_done, increments;
+static int sync_done, increments, mock_lists_lock_depth, expected_written;
 static u32 last_sync;
 static asagiri_vulkan_handle wait_handle, signal_handle;
 void syncpt_incr(u32 id) {
+    if (id == 12) {
+        CHECK(!g_own_watch_any && mock_written == expected_written);
+        CHECK(mock_written_cpu == 0x100080 && mock_written_size == 32);
+    }
     ++increments;
     last_sync = id;
 }
@@ -74,10 +78,75 @@ static int mock_instance_marker;
 static asagiri_submission mock_submission;
 static asagiri_command_list mock_submission_lists[MOCK_MAX_LISTS];
 
+/* Display lifecycle. A mock wait delivers frame_done after submit returns, or the producer can finish inline. */
+static int target_inline, target_signals, target_waits, target_acquires, target_releases, target_copies;
+static int target_created, target_destroyed, target_no_memory, target_invalid, target_copy_failed;
+static asagiri_result target_result;
+static VkSemaphore target_ready;
+static const char target_name[] = "present:00000001abcdef90:00000007";
+static VkResult make_ready(VkDevice dev, const VkSemaphoreCreateInfo* info, const VkAllocationCallbacks* allocator,
+                           VkSemaphore* out) {
+    CHECK(dev == g_vk.dev && info && info->sType == VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
+    CHECK(!info->pNext && !allocator && !target_ready);
+    if (target_no_memory) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    target_ready = (VkSemaphore)(uintptr_t)(0x4321 + ++target_created);
+    *out = target_ready;
+    return VK_SUCCESS;
+}
+static void destroy_ready(VkDevice dev, VkSemaphore sem, const VkAllocationCallbacks* allocator) {
+    CHECK(dev == g_vk.dev && sem == target_ready && !allocator && !g_asagiri_present_pending);
+    target_ready = VK_NULL_HANDLE;
+    target_destroyed++;
+}
+PFN_vkCreateSemaphore vkCreateSemaphore = make_ready;
+PFN_vkDestroySemaphore vkDestroySemaphore = destroy_ready;
+void pc_signal(PCond* c) {
+    CHECK(c == &g_asagiri_present_done && !g_asagiri_present_pending);
+    target_signals++;
+}
+int pc_wait(PCond* c, PMutex* m, i64 timeout_ns) {
+    CHECK(c == &g_asagiri_present_done && m == &g_asagiri_in_flight_lock && timeout_ns < 0);
+    CHECK(!target_inline && g_asagiri_present_pending == mock_submission.frame_number);
+    CHECK(!g_asagiri_current_submission && !mock_lists_lock_depth);
+    target_waits++;
+    mock_info.callbacks.frame_done(NULL, mock_submission.frame_number);
+    return 0;
+}
+asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target) {
+    CHECK(instance == mock_created && !g_asagiri_present_pending && target_signals == target_acquires + 1);
+    CHECK(target->size == sizeof *target && target->version == ASAGIRI_INTERFACE_VERSION);
+    CHECK(!strcmp(target->name, target_name) && target_ready && !mock_lists_lock_depth);
+    target_acquires++;
+    if (target_result != ASAGIRI_RESULT_OK) return target_result;
+    target->image = 0xf00d;
+    target->semaphore = (uintptr_t)target_ready + (target_invalid == 1);
+    target->width = target_invalid == 2 ? 0 : 1280;
+    target->height = 720;
+    target->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    return ASAGIRI_RESULT_OK;
+}
+int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, VkImageLayout* layout,
+                       const i32 crop[4]) {
+    CHECK((uintptr_t)image == 0xf00d && ready == target_ready && width == 1280 && height == 720);
+    CHECK(*layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && !target_invalid);
+    CHECK(crop[0] == 2 && crop[1] == 4 && crop[2] == 1000 && crop[3] == 700);
+    target_copies++;
+    if (target_copy_failed) return 0;
+    *layout = VK_IMAGE_LAYOUT_GENERAL; /* Prove release forwards the actual final layout. */
+    return 1;
+}
+asagiri_result asagiri_target_release(asagiri* instance, const asagiri_target* target) {
+    CHECK(instance == mock_created && !strcmp(target->name, target_name) && target_ready);
+    CHECK(target->image == 0xf00d && target_result == ASAGIRI_RESULT_OK);
+    CHECK(target->layout == (target_invalid || target_copy_failed ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                                                                 : VK_IMAGE_LAYOUT_GENERAL));
+    target_releases++;
+    return ASAGIRI_RESULT_OK;
+}
+
 static int mock_find_calls, mock_serialize_calls, mock_buffer_free_calls, mock_serialize_budget_exhausted;
 static NvnListStore mock_store;
 static PMutex mock_lists_lock = PMUTEX_INIT;
-static int mock_lists_lock_depth;
 static NvnOpList mock_oplist;
 static NvnOpList flat[3];
 static int pin_test, refs, unrefs, lock_calls, saturated;
@@ -127,6 +196,21 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
     if (mock_submit_result == ASAGIRI_RESULT_UNSUPPORTED) {
         const asagiri_vulkan_handle cb = 123;
         mock_info.callbacks.command_buffers_ready(NULL, submission->sync_token, &cb, 1);
+    }
+    if (submission->target_count) {
+        const asagiri_submission_target* t = submission->targets;
+        CHECK(submission->target_count == 1 && submission->is_frame_last);
+        CHECK(t && t->size == sizeof *t && t->version == ASAGIRI_INTERFACE_VERSION && !strcmp(t->name, target_name));
+        CHECK(t->entry_layout == VK_IMAGE_LAYOUT_UNDEFINED && t->exit_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        CHECK(submission->signal_semaphore_count == 1 && signal_handle == (uintptr_t)target_ready);
+        mock_info.callbacks.range_gpu_written(NULL, 0x100080, 32);
+        if (mock_submit_result == ASAGIRI_RESULT_OK) {
+            mock_info.callbacks.command_buffers_ready(NULL, submission->sync_token, NULL, 0);
+            mock_info.callbacks.submission_done(NULL, submission->sync_token);
+            mock_info.callbacks.frame_done(NULL, submission->frame_number - 1);
+            CHECK(g_asagiri_present_pending == submission->frame_number);
+            if (target_inline) mock_info.callbacks.frame_done(NULL, submission->frame_number);
+        }
     }
     if (sync_done) mock_info.callbacks.submission_done(NULL, submission->sync_token);
     if (mock_submit_result == ASAGIRI_RESULT_UNSUPPORTED && out_reason) *out_reason = "unsupported op";
@@ -384,6 +468,48 @@ VkResult vk_submit_external_cbs_ex(const VkCommandBuffer* cbs, u32 count,
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
     CHECK(count && cbs);
     return vk_submit_external_cbs_ex(cbs, count, NULL, 0, NULL, 0, fence);
+}
+
+static void test_present(void) {
+    int shown = -1;
+    const uint64_t handle = 1;
+    NvnAsagiriSubmitReq req = {.is_frame_last = 1, .has_syncpoint = 1, .syncpoint_id = 12,
+                               .present_texture = 0x1abcdef90, .present_generation = 7,
+                               .present_crop = {2, 4, 1000, 700}, .presented = &shown};
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    mock_serialize_calls = 0;
+    const int before = increments;
+    const uint64_t first = g_asagiri_frame_number;
+    for (int i = 0; i < 6; ++i) {
+        expected_written = mock_written + 1;
+        target_inline = i & 1;
+        req.handles = target_inline ? &handle : NULL;
+        req.count = target_inline;
+        target_invalid = i == 3 ? 1 : i == 4 ? 2 : 0;
+        target_copy_failed = i == 5;
+        target_result = i == 2 ? ASAGIRI_RESULT_UNSUPPORTED : ASAGIRI_RESULT_OK;
+        shown = -1;
+        CHECK(nvn_asagiri_submit_frame_ex(&req));
+        CHECK(shown == (i < 2));
+        CHECK(signals_seen == 1 && last_signal.value == 0 && (uintptr_t)last_signal.semaphore == signal_handle);
+        CHECK(last_signal.stageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+        CHECK(increments == before + i + 1 && last_sync == 12);
+        CHECK(target_created == i + 1 && target_destroyed == target_created && !target_ready);
+        CHECK(target_acquires == i + 1 && target_releases == i + (i < 2));
+        CHECK(g_asagiri_frame_number == first + i + 1 && !g_asagiri_in_flight);
+        CHECK(mock_submission.command_list_count == req.count && (req.count || !mock_submission.command_lists));
+    }
+    CHECK(target_copies == 3 && target_waits == 3 && target_signals == 6);
+    target_no_memory = 1;
+    CHECK(!nvn_asagiri_submit_frame_ex(&req) && !shown);
+    target_no_memory = 0;
+    mock_submit_result = ASAGIRI_RESULT_INVALID_ARGUMENT;
+    CHECK(!nvn_asagiri_submit_frame_ex(&req) && !shown);
+    CHECK(target_created == 7 && target_destroyed == 7 && target_acquires == 6);
+    CHECK(!g_asagiri_present_pending && !g_asagiri_in_flight && increments == before + 6);
+    CHECK(g_asagiri_frame_number == first + 6 && !g_own_watch_any);
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    nvn_asagiri_shutdown();
 }
 
 static void test_frame_sync(void) {
@@ -739,9 +865,9 @@ static void test_budget_exhausted_and_fallback(void) {
 
 static void test_flat_submit(void) {
     uint8_t data[2][16] = {{1}, {2}};
-    flat[0] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY, .asagiri_flat = {data[0], 16, 16, 1}};
+    flat[0] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY, .asagiri_flat = {data[0], 16, 16, 1, 0}};
     flat[1] = (NvnOpList){.has_call = 1};
-    flat[2] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY, .asagiri_flat = {data[1], 16, 16, 1}};
+    flat[2] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY, .asagiri_flat = {data[1], 16, 16, 1, 0}};
     const uint64_t handles[] = {1, 2, 3};
     pin_test = 1;
     for (int i = 0; i < 3; ++i) {
@@ -841,6 +967,8 @@ int main(void) {
     test_budget_exhausted_and_fallback();
     test_shutdown_timeout_leaks();
     test_shutdown_drain();
+    start_asagiri();
+    test_present();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

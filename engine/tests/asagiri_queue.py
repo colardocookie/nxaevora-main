@@ -42,7 +42,7 @@ static struct { int gfx, shader_generation; } g_vk = {4, 0};
 static int locked, queue_locked, submits, g_gsem = 3;
 static u64 g_gval, g_mapping_changes;
 static const u64 expected = (1ull << 32) + 11;
-static int active, drains, clears, shutdowns;
+static int active, drains, clears, shutdowns, display_frees;
 static int nvn_asagiri_active(void) { return active; }
 static void nvn_asagiri_drain_submitted(void) { assert(!locked); drains++; }
 static void nvn_native_clear_deferred_init(void) { assert(!locked); clears++; }
@@ -94,6 +94,7 @@ static void *g_cpu_img, *g_last;
 #define vk_stage_memo_reset() abort()
 #define vk_xfb_reset() abort()
 #define vk_depth_blit_free() assert(locked)
+static void asagiri_present_free(void) { assert(locked); display_frees++; }
 #define vk_defer_image(...) abort()
 #define vk_buf_land_syncwait() assert(locked)
 #define vk_gfx_image_land() assert(locked)
@@ -144,9 +145,9 @@ int main(void) {
     assert(drains == 1 && !clears && !locked);
     drains = 0;
     vkr_reset();
-    assert(drains == 1 && clears == 1 && !locked && g_vk.shader_generation == 1);
+    assert(drains == 1 && clears == 1 && display_frees == 1 && !locked && g_vk.shader_generation == 1);
     vkr_shutdown();
-    assert(shutdowns == 1 && clears == 2 && !locked);
+    assert(shutdowns == 1 && clears == 2 && display_frees == 2 && !locked);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

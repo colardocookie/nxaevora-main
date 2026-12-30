@@ -682,6 +682,38 @@ static void test_refusals(void) {
 }
 
 /* ------------------------------------------------------------ texture descriptor */
+static void test_texture_identities(void) {
+    reset_objtab();
+    const uint64_t addr = 0xD500;
+    const uint64_t generation = put_record(addr, NVN_OBJ_TEXTURE, &(NvnTexture){0}, sizeof(NvnTexture));
+    CHECK(nvn_objtab_native_reinit(&g_objtab, addr, NVN_OBJ_TEXTURE));
+    NvnObj* obj = nvn_objtab_find(&g_objtab, addr);
+    CHECK(obj && obj->native_epoch != generation);
+    NvnNativeBindTexture bind = {{NVN_NATIVE_VERSION, sizeof bind}, addr, obj->native_epoch, 1};
+    const NvnAsagiriEntryHeader header = {NVN_OP_BIND_TEXTURE, sizeof bind + 1, 1, sizeof bind};
+    /* The wire bytes need not align the native payload. The original side block stays immutable. */
+    uint8_t raw[sizeof header + 1 + sizeof bind] = {0};
+    memcpy(raw, &header, sizeof header);
+    memcpy(raw + sizeof header + 1, &bind, sizeof bind);
+    asagiri_command_list wire = {.data = raw, .length = sizeof raw};
+    NvnAsagiriBuffer scratch = {.has_texture_binds = 1};
+    CHECK(asagiri_texture_generations(&scratch, &wire));
+    CHECK(wire.data == scratch.data && wire.data != raw);
+    NvnNativeBindTexture mapped;
+    memcpy(&mapped, scratch.data + sizeof header + 1, sizeof mapped);
+    CHECK(mapped.generation == generation && mapped.texture == addr && mapped.resolved);
+    CHECK(!memcmp(raw + sizeof header + 1, &bind, sizeof bind));
+    CHECK(nvn_objtab_native_reinit(&g_objtab, addr, NVN_OBJ_TEXTURE));
+    wire.data = raw;
+    CHECK(!asagiri_texture_generations(&scratch, &wire));
+    nvn_asagiri_buffer_free(&scratch);
+    CHECK(nvn_objtab_native_finalize(&g_objtab, addr, NVN_OBJ_TEXTURE));
+    CHECK(nvn_objtab_valid(&g_objtab, addr, (uint32_t)generation));
+    const uint64_t token = find_batch(&addr, &generation, 1);
+    check_refused(0);
+    end_submission(token);
+}
+
 static void test_texture(void) {
     reset_objtab();
     NvnTexture texture;
@@ -931,6 +963,12 @@ static void test_descriptor_pools(void) {
     CHECK(samp->entry_count == exp.entry_count);
     CHECK(memcmp(samp, &exp, sizeof exp) == 0);
     end_submission(token);
+    CHECK(nvn_objtab_native_finalize(&g_objtab, addrs[0], NVN_OBJ_TEXTURE_POOL));
+    CHECK(nvn_objtab_native_finalize(&g_objtab, addrs[1], NVN_OBJ_SAMPLER_POOL));
+    const uint64_t finalized = find_batch(addrs, gens, 2);
+    check_refused(0);
+    check_refused(1);
+    end_submission(finalized);
 }
 
 /* ------------------------------------------------------------ program descriptors */
@@ -1972,6 +2010,7 @@ int main(void) {
     start_asagiri();
     check_layouts();
     test_refusals();
+    test_texture_identities();
     test_texture();
     test_memory_pool();
     test_descriptor_pools();

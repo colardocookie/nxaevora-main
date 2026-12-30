@@ -457,6 +457,7 @@ typedef struct {
     uint8_t* data;
     size_t used, cap;
     uint32_t ops; /* emitted non-CALL ops */
+    uint8_t has_texture_binds; /* native epochs need validation before handing the list to Asagiri */
 } NvnAsagiriBuffer;
 typedef enum { NVN_FLAT_NONE, NVN_FLAT_READY, NVN_FLAT_BUDGET, NVN_FLAT_FAILED } NvnAsagiriFlatState;
 

@@ -100,19 +100,20 @@ static void check_free(u64 gva, u64 size) {
 #include "nx/gpu/nvn/nvn_replay.h"
 #include "nx/runtime/cheats.h"
 
-static unsigned submits, drains, increments, legacy, replays, presents;
-static int accept, final;
-static int submit_job(const NvnAsagiriSubmitReq* req) {
-    assert(req->count == 1 && req->handles[0] && req->has_syncpoint && req->syncpoint_id == 7);
-    assert(req->is_frame_last == final);
-    submits++;
-    return accept;
-}
+static unsigned submits, drains, increments, legacy, replays, presents, buffer_shows;
+static int accept, final, target_shown, expected_target, replace_pool_on_submit;
+static u64 expected_handle;
+static int submit_job(const NvnAsagiriSubmitReq* req);
+static void present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt,
+                           const i32 crop[4], u32 transform);
 static void stream_run(int on) {
-    assert(drains == 2 && !accept);
-    if (on) legacy++;
+    assert(!accept);
+    if (on) {
+        if (active) assert(drains == 2 + legacy);
+        legacy++;
+    }
 }
-static const Renderer renderer = {.stream_run = stream_run};
+static const Renderer renderer = {.stream_run = stream_run, .present_buffer = present_buffer};
 static void replay_saved(void) {
     assert(legacy && channel.r3d[0x512] == 42);
     replays++;
@@ -127,7 +128,7 @@ static void retire_post(void* job);
 #define nvn_asagiri_fallen_back() 0
 #define nvn_asagiri_submit_frame_ex submit_job
 #define nvn_asagiri_drain_queue() (++drains)
-#define syncpt_incr(id) (assert((id) == 7 && drains == 1), ++increments)
+#define syncpt_incr(id) (assert((id) == 7 && drains), ++increments)
 #define gpu_stream_incr(id) (assert((id) == 7), ++increments)
 #define cheats_frame() (++presents)
 #define nvn_replay_list(env, list, stats) ((void)(env), (void)(list), (void)(stats), replay_saved())
@@ -173,9 +174,15 @@ static void check_change(NvnObjKind kind, u64 addr, u32 generation) {
     changes++;
 }
 
-/* The posted tokens can disappear before the handler releases the object lock. */
+/* Run presents after the posting thread drops the object lock. Flush tokens can disappear before that unlock. */
+static FrameJob* posted_present;
 static void retire_post(void* arg) {
     FrameJob* job = arg;
+    if (job->kind == NVN_FRAME_PRESENT) {
+        assert(!posted_present);
+        posted_present = job;
+        return;
+    }
     nvn_frame_release(&job->frame, &lists);
     frames_in_flight--;
     free(job->init_words);
@@ -577,9 +584,48 @@ static void test_pool_finalize_event_order(void) {
     assert(event_count == 1 && released == 1);
 }
 
+static const i32 expected_crop[4] = {2, 3, 12, 7};
+
+static void check_frame_unlocked(void) {
+    assert(pm_trylock(&objs_lock));
+    pm_unlock(&objs_lock);
+    assert(pm_trylock(&lists_lock));
+    pm_unlock(&lists_lock);
+}
+
+static int submit_job(const NvnAsagiriSubmitReq* req) {
+    check_frame_unlocked();
+    assert(req->count == (expected_handle != 0));
+    if (expected_handle) assert(req->handles[0] == expected_handle);
+    assert(req->has_syncpoint && req->syncpoint_id == 7 && req->is_frame_last == final);
+    if (final && expected_target) {
+        assert(req->present_texture == TEXTURE);
+        assert(req->present_generation == nvn_objtab_find(&objs, TEXTURE)->generation);
+        assert(!memcmp(req->present_crop, expected_crop, sizeof expected_crop));
+        assert(req->presented && !*req->presented);
+        if (replace_pool_on_submit) nvn_objtab_find(&objs, MEMORY)->generation++;
+        if (accept) *req->presented = target_shown;
+    } else {
+        assert(!req->present_texture && !req->present_generation && !req->presented);
+    }
+    submits++;
+    return accept;
+}
+
+static void present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt,
+                           const i32 crop[4], u32 transform) {
+    check_frame_unlocked();
+    assert(final && !target_shown && cpu_addr == STORAGE && !transform);
+    assert(w == 16 && h == 8 && pitch == 64 && layout == NVN_PRESENT_LAYOUT_BLOCK);
+    assert(bhl == 1 && fmt == NVN_PRESENT_FORMAT_RGBA8888);
+    assert(!memcmp(crop, expected_crop, sizeof expected_crop));
+    buffer_shows++;
+}
+
 static FrameJob* new_job(u64 handle) {
     FrameJob* job = calloc(1, sizeof *job);
     assert(job);
+    expected_handle = handle;
     job->channel = &channel;
     job->kind = NVN_FRAME_FLUSH;
     if (handle) {
@@ -590,6 +636,44 @@ static FrameJob* new_job(u64 handle) {
     }
     frames_in_flight++;
     return job;
+}
+
+enum { CURRENT, STALE_WINDOW, STALE_TEXTURE, STALE_EPOCH, STALE_POOL };
+
+static void run_present(u64 handle, int stale) {
+    enum { QUEUE = 0x1800, WINDOW = 0xc00 };
+    QueueRec* queue = rec_get(QUEUE, NVN_OBJ_QUEUE, sizeof *queue);
+    queue->channel_id = channel.id;
+    queue->channel = &channel;
+    WindowRec* window = rec_get(WINDOW, NVN_OBJ_WINDOW, sizeof *window);
+    window->texture_count = 1;
+    window->textures[0] = TEXTURE;
+    window->states[0] = NVN_IMAGE_ACQUIRED;
+    window->crop = (NvnWindowCrop){2, 3, 10, 4};
+    if (handle) {
+        gw64(HANDLES, handle);
+        invoke("nvnQueueSubmitCommands", QUEUE, 1, HANDLES, 0, 0);
+    }
+    invoke("nvnQueuePresentTexture", QUEUE, WINDOW, 0, 0, 0);
+    FrameJob* job = posted_present;
+    posted_present = NULL;
+    assert(job && window->states[0] == NVN_IMAGE_PRESENTED && frames_in_flight == 1);
+    const u32 pool_generation = nvn_objtab_find(&objs, MEMORY)->generation;
+    if (stale == STALE_WINDOW) job->window_generation++;
+    if (stale == STALE_TEXTURE) job->texture_generation++;
+    if (stale == STALE_EPOCH) job->texture_native_epoch++;
+    if (stale == STALE_POOL) nvn_objtab_find(&objs, MEMORY)->generation++;
+    const int frames = g_frames;
+    const unsigned ticks = presents;
+    expected_handle = handle;
+    expected_target = stale == CURRENT;
+    final = 1;
+    frame_run(job);
+    final = 0;
+    nvn_objtab_find(&objs, MEMORY)->generation = pool_generation;
+    assert(window->states[0] == (stale == STALE_WINDOW ? NVN_IMAGE_PRESENTED : NVN_IMAGE_FREE));
+    assert(!frames_in_flight);
+    assert(presents == ticks + 1 && g_frames == frames + 1);
 }
 
 static void test_asagiri_jobs(u64 handle) {
@@ -605,26 +689,50 @@ static void test_asagiri_jobs(u64 handle) {
     frame_run(new_job(0));
     assert(submits == 1 && drains == 1 && increments == 1 && !legacy);
 
-    final = 1;
-    job = new_job(handle);
-    job->kind = NVN_FRAME_PRESENT;
-    job->window = 0xc00;
-    WindowRec* window = rec_get(job->window, NVN_OBJ_WINDOW, sizeof *window);
-    job->window_generation = nvn_objtab_find(&objs, job->window)->generation;
-    window->texture_count = 1;
-    window->states[0] = NVN_IMAGE_PRESENTED;
-    const int frames = g_frames;
-    frame_run(job);
-    assert(submits == 2 && !legacy && !replays && increments == 1);
-    assert(window->states[0] == NVN_IMAGE_FREE && presents == 1 && g_frames == frames + 1);
+    assert(!presents && !buffer_shows);
+    TextureRec* texture = known_record(TEXTURE, NVN_OBJ_TEXTURE);
+    texture->builder.width = 16;
+    texture->builder.height = 8;
+    texture->layout.block_width = texture->layout.block_height = 1;
+    texture->layout.bytes_per_block = 4;
+    target_shown = 1;
+    run_present(handle, CURRENT);
+    run_present(0, CURRENT); /* The window image is still required after a flush consumed all lists. */
+    assert(submits == 3 && !legacy && !replays && increments == 1 && !buffer_shows);
 
-    accept = final = 0;
+    target_shown = 0;
+    run_present(handle, CURRENT); /* Target unavailable after acceptance. Only the display path falls back. */
+    assert(submits == 4 && !legacy && !replays && increments == 1 && buffer_shows == 1);
+    texture->builder.format = 0x01; /* The legacy display path cannot show this format. */
+    run_present(0, CURRENT);
+    texture->builder.format = 0x25;
+    assert(submits == 5 && !legacy && !replays && increments == 1 && buffer_shows == 1);
+
+    accept = 0;
     frame_run(new_job(handle));
-    assert(submits == 3 && drains == 2 && legacy == 1 && replays == 1 && increments == 2);
+    assert(submits == 6 && drains == 2 && legacy == 1 && replays == 1 && increments == 2);
     assert(!asagiri_deferred_init[7].words && !frames_in_flight);
+    run_present(handle, CURRENT); /* Rejected commands must also replay and signal once. */
+    assert(submits == 7 && drains == 3 && legacy == 2 && replays == 2 && increments == 3 && buffer_shows == 2);
+
+    accept = 1;
+    run_present(handle, STALE_WINDOW);
+    run_present(handle, STALE_TEXTURE);
+    run_present(handle, STALE_EPOCH);
+    run_present(handle, STALE_POOL);
+    replace_pool_on_submit = 1;
+    run_present(0, CURRENT); /* A pool replaced during frame_done cannot supply the fallback image. */
+    replace_pool_on_submit = 0;
+    assert(submits == 12 && drains == 3 && legacy == 2 && replays == 2 && increments == 3 && buffer_shows == 2);
+    run_present(0, STALE_TEXTURE); /* Nothing to submit. Drain and signal the pending fence exactly once. */
+    assert(submits == 12 && drains == 4 && increments == 4 && buffer_shows == 2);
+    active = accept = 0;
+    run_present(handle, STALE_EPOCH); /* Legacy display does not depend on a native epoch. */
+    assert(submits == 12 && drains == 4 && legacy == 3 && replays == 3 && increments == 5 && buffer_shows == 3);
+    active = 1;
     channel.id = GPU_CHANNELS;
     job = new_job(handle);
-    assert(!frame_asagiri(job, 1));
+    assert(!frame_asagiri(job, &(FrameParts){0}, &(int){0}));
     frame_finish(job);
     free(job);
     channel.id = 0;

@@ -7775,7 +7775,7 @@ typedef struct {
     NvnPendingFrame frame;
     NvnFrameKind kind;
     uint64_t queue, window, texture;
-    uint32_t window_generation, texture_generation, index;
+    uint32_t window_generation, texture_generation, texture_native_epoch, index;
     int window_origin_flip;
     GpuChannel* channel; /* the private channel of the queue, used on the GPU thread only */
     uint32_t* init_words; /* the queue's macro code, copied so that it outlives the record */
@@ -7786,7 +7786,7 @@ typedef struct {
 typedef struct {
     NvnFrameKind kind;
     uint64_t window, texture;
-    uint32_t window_generation, texture_generation, index;
+    uint32_t window_generation, texture_generation, texture_native_epoch, index;
     int window_origin_flip;
 } FrameTarget;
 #define FRAME_LOG_LIMIT 4u           /* log lines for the faults of the frame job */
@@ -7810,7 +7810,7 @@ static void frame_begin(void) {
     if (g_renderer->stream_run) g_renderer->stream_run(1);
     if (g_renderer->mem_may_have_changed) g_renderer->mem_may_have_changed();
 }
-static void frame_read_parts(const FrameJob* job, FrameParts* parts) {
+static void frame_read_parts(const FrameJob* job, FrameParts* parts, int native) {
     *parts = (FrameParts){0};
     objs_lock_take();
     NvnObj* wo = nvn_objtab_valid(&objs, job->window, job->window_generation) ? nvn_objtab_find(&objs, job->window) : NULL;
@@ -7822,11 +7822,14 @@ static void frame_read_parts(const FrameJob* job, FrameParts* parts) {
     NvnObj* to = nvn_objtab_valid(&objs, job->texture, job->texture_generation)
                      ? nvn_objtab_find(&objs, job->texture) : NULL;
     TextureRec* texture = to && to->kind == NVN_OBJ_TEXTURE ? to->data : NULL;
+    /* Finalize keeps the legacy record readable. Reinitializing it in place changes only the native epoch. */
+    if (texture && native && (to->native_finalized || to->native_epoch != job->texture_native_epoch)) texture = NULL;
     if (texture) {
         parts->texture = *texture;
         parts->texture_valid = 1;
-        MemoryPoolRec* pool = known_record(texture->builder.pool, NVN_OBJ_MEMORY_POOL);
-        if (pool) {
+        NvnObj* po = nvn_objtab_find(&objs, texture->builder.pool);
+        MemoryPoolRec* pool = po && po->kind == NVN_OBJ_MEMORY_POOL ? po->data : NULL;
+        if (pool && (!native || po->generation == texture->pool_generation)) {
             parts->pool_valid = 1;
             parts->pool_storage = pool->storage;
         }
@@ -7959,9 +7962,6 @@ static int frame_show(const FrameJob* job, const FrameParts* parts) {
         return 0;
     }
     g_renderer->present_buffer(args.cpu_addr, args.w, args.h, args.pitch, args.layout, args.bhl, args.fmt, args.crop, 0);
-    __atomic_add_fetch(&g_frames, 1, __ATOMIC_RELAXED);
-    cheats_frame();
-    SNX_FRAME_MARK();
     return 1;
 }
 static void frame_finish(FrameJob* job) {
@@ -8230,17 +8230,36 @@ void nvn_native_clear_deferred_init(void) {
     memset(asagiri_deferred_init, 0, sizeof asagiri_deferred_init);
 }
 
-static int frame_asagiri(FrameJob* job, int flush) {
+static int frame_asagiri(FrameJob* job, FrameParts* parts, int* shown) {
     if (!nvn_asagiri_active() || nvn_asagiri_fallen_back()) return 0;
     const u32 id = job->channel->id;
     if (id >= GPU_CHANNELS) return 0;
-    if (job->frame.handle_count) {
-        const NvnAsagiriSubmitReq req = {.handles = job->frame.handles, .count = job->frame.handle_count,
-                                         .is_frame_last = !flush, .has_syncpoint = 1, .syncpoint_id = id};
+    const int present = job->kind == NVN_FRAME_PRESENT;
+    if (present) frame_read_parts(job, parts, 1);
+    const int target = present && parts->window_valid && parts->texture_valid && parts->pool_valid;
+    if (job->frame.handle_count || target) {
+        NvnAsagiriSubmitReq req = {.handles = job->frame.handles, .count = job->frame.handle_count,
+                                   .is_frame_last = present, .has_syncpoint = 1, .syncpoint_id = id};
+        if (target) {
+            /* A present can close a frame whose lists all went out in earlier flushes. */
+            req.present_texture = job->texture;
+            req.present_generation = job->texture_generation;
+            req.presented = shown;
+            const NvnWindowCrop* crop = &parts->crop;
+            const u64 right = (u64)crop->x + crop->width, bottom = (u64)crop->y + crop->height;
+            if (right <= INT32_MAX && bottom <= INT32_MAX) {
+                req.present_crop[0] = (int32_t)crop->x;
+                req.present_crop[1] = (int32_t)crop->y;
+                req.present_crop[2] = (int32_t)right;
+                req.present_crop[3] = (int32_t)bottom;
+            }
+        }
         if (!nvn_asagiri_submit_frame_ex(&req)) {
             nvn_asagiri_drain_queue();
             return 0;
         }
+        /* The guest could have replaced the window, texture or backing pool during the frame_done wait. */
+        if (target && !*shown) frame_read_parts(job, parts, 1);
     } else {
         nvn_asagiri_drain_queue();
         syncpt_incr(id);
@@ -8250,11 +8269,6 @@ static int frame_asagiri(FrameJob* job, int flush) {
         asagiri_deferred_init[id] = (DeferredInit){job->init_words, job->init_word_count};
         job->init_words = NULL;
         job->init_word_count = 0;
-    }
-    if (!flush) {
-        __atomic_add_fetch(&g_frames, 1, __ATOMIC_RELAXED);
-        cheats_frame();
-        SNX_FRAME_MARK();
     }
     return 1;
 }
@@ -8280,11 +8294,14 @@ static void frame_run(void* arg) {
     const u64 perf_start = g_perf_times ? plat_ns() : 0;
     if (g_perf_probes) perf_who_set(PTH_GPU); /* PERF-32's label for the GPU thread */
     if (perf_start) perf_time_add(&g_perf, PT_POST_START, (uint32_t)((uint32_t)perf_start - job->post_ns));
-    const int submitted = frame_asagiri(job, flush);
-    if (!submitted) frame_begin();
     FrameParts parts = {0};
+    int shown = 0;
+    /* The native handoff can show the image inside frame_asagiri. Dequeue its sample exactly once. */
+    if (g_latency_probe && !flush && !latency_take(&g_latency, &g_lat_next)) g_lat_next.no = 0;
+    const int submitted = frame_asagiri(job, &parts, &shown);
+    if (!submitted) frame_begin();
     if (!flush) {
-        frame_read_parts(job, &parts);
+        if (!submitted) frame_read_parts(job, &parts, 0);
         frame_first_log(job, &parts);
     }
     NvnReplayStats stats = {0};
@@ -8303,8 +8320,16 @@ static void frame_run(void* arg) {
     }
     if (measure) nvn_measure_native_gpu(plat_ns() - measure_t0);
     const u64 perf_show = perf_start && !flush ? plat_ns() : 0;
-    if (g_latency_probe && !flush && !latency_take(&g_latency, &g_lat_next)) g_lat_next.no = 0;
-    int shown = flush || submitted ? 0 : frame_show(job, &parts);
+    if (!flush) {
+        /* An accepted submission owns the syncpoint even when the renderer
+           cannot supply a display image. Only the display step falls back. */
+        if (!submitted || !shown) shown = frame_show(job, &parts);
+        if (submitted || shown) {
+            __atomic_add_fetch(&g_frames, 1, __ATOMIC_RELAXED);
+            cheats_frame();
+            SNX_FRAME_MARK();
+        }
+    }
     if (perf_show) perf_time_add(&g_perf, PT_SHOW, plat_ns() - perf_show);
     uint32_t list_count = job->frame.handle_count;
     uint32_t fences = job->frame.token_count;
@@ -8390,6 +8415,7 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
     job->window_generation = target->window_generation;
     job->texture = target->texture;
     job->texture_generation = target->texture_generation;
+    job->texture_native_epoch = target->texture_native_epoch;
     job->index = target->index;
     job->window_origin_flip = target->kind == NVN_FRAME_PRESENT ? target->window_origin_flip : queue_origin_flip(q);
     job->channel = q->channel;
@@ -8806,6 +8832,7 @@ static void queue_present_texture(CPU* c, u64 entry) {
     target.texture = window->textures[index];
     NvnObj* to = nvn_objtab_find(&objs, target.texture);
     target.texture_generation = to ? to->generation : 0;
+    target.texture_native_epoch = to ? to->native_epoch : 0;
     target.index = (uint32_t)index;
     const DeviceRec* device = known_record(window->device, NVN_OBJ_DEVICE);
     target.window_origin_flip = device && device->window_origin == 1;
