@@ -34,6 +34,18 @@ void vk_unlock(void) {
 static PMutex g_vk_queue_lock = PMUTEX_INIT;
 void vk_queue_lock(void) { pm_lock(&g_vk_queue_lock); }
 void vk_queue_unlock(void) { pm_unlock(&g_vk_queue_lock); }
+#ifdef _WIN32
+/* MinGW supplies pthreads for the test threads, but the recorder's PMutex is an SRW lock. */
+void plat_thread_role(PlatThreadRole role) { (void)role; }
+void pc_init(PCond* c) { InitializeConditionVariable(&c->c); }
+void pc_signal(PCond* c) { WakeConditionVariable(&c->c); }
+void pc_broadcast(PCond* c) { WakeAllConditionVariable(&c->c); }
+int pc_wait(PCond* c, PMutex* m, i64 timeout_ns) {
+    assert(timeout_ns < 0);
+    if (!SleepConditionVariableSRW(&c->c, &m->l, INFINITE, 0)) abort();
+    return 0;
+}
+#else
 void pc_init(PCond* c) { pthread_cond_init(&c->c, NULL); }
 void pc_signal(PCond* c) { pthread_cond_signal(&c->c); }
 void pc_broadcast(PCond* c) { pthread_cond_broadcast(&c->c); }
@@ -42,6 +54,7 @@ int pc_wait(PCond* c, PMutex* m, i64 timeout_ns) {
     pthread_cond_wait(&c->c, &m->l);
     return 0;
 }
+#endif
 typedef struct {
     PThreadFn fn;
     void* arg;
@@ -150,15 +163,20 @@ VkResult vkEndCommandBuffer(VkCommandBuffer cb) {
     return VK_SUCCESS;
 }
 VkResult vkQueueSubmit2(VkQueue queue, u32 n, const VkSubmitInfo2* submits, VkFence fence) {
-    VkCommandBuffer cb = submits->pCommandBufferInfos[0].commandBuffer;
     (void)fence;
     assert(queue == g_vk.gfx && n == 1);
     if (g_fail_submit) {
         pause_ms(g_slow_ms);
         return VK_ERROR_UNKNOWN;
     }
-    cb->submitted = 1;
-    note(SUBMIT, cb, "vkQueueSubmit2", 0);
+    const u32 count = submits->commandBufferInfoCount;
+    assert(count == 1 || count == 2);
+    for (u32 i = 0; i < count; i++) {
+        VkCommandBuffer cb = submits->pCommandBufferInfos[i].commandBuffer;
+        assert(cb);
+        cb->submitted = (int)i + 1;
+    }
+    note(SUBMIT, submits->pCommandBufferInfos[0].commandBuffer, "vkQueueSubmit2", count);
     return VK_SUCCESS;
 }
 VkResult vkSignalSemaphore(VkDevice dev, const VkSemaphoreSignalInfo* info) {
@@ -475,8 +493,12 @@ static void scenario_unknown(void) {
     CHECK(!vk_rec_unknown());
     CHECK(vk_rec_direct(cb, before, direct, &s) == VK_REC_DIRECT_UNKNOWN);
     CHECK(s.direct_calls == 1 && vk_rec_unknown() && !vk_rec_submit_failed());
+    struct VkCommandBuffer_T upload = {0};
+    vk_rec_upload_begin(&upload);
+    submit(cb, 1);
     vk_rec_sync();
     vk_unlock();
+    CHECK(!upload.begun && !cb->submitted);
     CHECK(lock_is_free());
     expect(&at, BEGIN, NULL, queued_by(1));
     expect_draws(&at, cb, 1, 3, queued_by(1));
@@ -643,6 +665,57 @@ static void scenario_barrier(void) {
     CHECK(at == g_count && lock_is_free());
 }
 
+/* Record the upload last on the same thread as the draws, then submit it first. A clean frame omits it. */
+static void scenario_upload_cb_submit(void) {
+    struct VkCommandBuffer_T main, upload = {0}, clean;
+    const VkMemoryBarrier2 memory = {.sType = 1};
+    const VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                  .memoryBarrierCount = 1, .pMemoryBarriers = &memory};
+    const VkBufferCopy copy = {.size = 4096};
+    VkSemaphoreSubmitInfo signal = {.semaphore = (VkSemaphore)0x30, .value = 1};
+    vk_lock();
+    begin(&main);
+    draws(&main, 1, 2);
+    vk_rec_upload_begin(&upload);
+    rec_CmdPipelineBarrier2(&upload, &dep);
+    rec_CmdCopyBuffer(&upload, (VkBuffer)1, (VkBuffer)2, 1, &copy);
+    rec_CmdPipelineBarrier2(&upload, &dep);
+    vk_rec_submit_ex(&upload, &main, NULL, 0, &signal, 1);
+    begin(&clean);
+    draws(&clean, 3, 1);
+    signal.value++;
+    vk_rec_submit_ex(VK_NULL_HANDLE, &clean, NULL, 0, &signal, 1);
+    vk_rec_sync();
+    vk_unlock();
+
+    const int who = queued_by(1);
+    size_t at = 0;
+    expect(&at, BEGIN, NULL, who);
+    CHECK(g_events[at - 1].cb == &main);
+    expect_draws(&at, &main, 1, 2, who);
+    expect(&at, BEGIN, NULL, who);
+    CHECK(g_events[at - 1].cb == &upload);
+    expect(&at, COMMAND, "vkCmdPipelineBarrier2", who);
+    CHECK(g_events[at - 1].cb == &upload);
+    expect(&at, COMMAND, "vkCmdCopyBuffer", who);
+    CHECK(g_events[at - 1].cb == &upload);
+    expect(&at, COMMAND, "vkCmdPipelineBarrier2", who);
+    CHECK(g_events[at - 1].cb == &upload);
+    expect(&at, END, NULL, who);
+    CHECK(g_events[at - 1].cb == &upload);
+    expect(&at, END, NULL, who);
+    CHECK(g_events[at - 1].cb == &main);
+    expect(&at, SUBMIT, NULL, who);
+    CHECK(g_events[at - 1].tag == 2 && upload.submitted == 1 && main.submitted == 2);
+    expect(&at, BEGIN, NULL, who);
+    expect_draws(&at, &clean, 3, 1, who);
+    expect(&at, END, NULL, who);
+    CHECK(g_events[at - 1].cb == &clean);
+    expect(&at, SUBMIT, NULL, who);
+    CHECK(g_events[at - 1].tag == 1 && clean.submitted == 1);
+    CHECK(at == g_count && !vk_rec_submit_failed() && lock_is_free());
+}
+
 static void scenario_xfb(void) {
     struct VkCommandBuffer_T buffer;
     VkCommandBuffer cb = &buffer;
@@ -700,6 +773,7 @@ int main(int argc, char** argv) {
                  {"no-buffer", scenario_no_buffer},
                  {"wrap", scenario_wrap},
                  {"barrier", scenario_barrier},
+                 {"upload_cb_submit", scenario_upload_cb_submit},
                  {"xfb", scenario_xfb}};
     if (argc != 3 || (strcmp(argv[1], "thread") && strcmp(argv[1], "once"))) {
         fprintf(stderr, "usage: fixture thread|once <scenario>\n");

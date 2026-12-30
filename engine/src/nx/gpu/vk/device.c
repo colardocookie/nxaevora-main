@@ -21,6 +21,7 @@
 #include "common/gpu/vk/vk_common.h"
 
 int g_perf_shaders_4k;
+int g_perf_vcache;
 int g_vk_preserve_infnan;
 int g_vk_preserve_infnan64;
 int g_vk_flush_denorm;
@@ -438,6 +439,21 @@ static int create_device(void) {
         has_provoking = snx_vk_extensions_has(&e, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
         has_pipeline_robustness = snx_vk_extensions_has(&e, VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
         has_robustness2 = snx_vk_extensions_has(&e, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+        g_vk.has_host_import = 0;
+        g_vk.host_import_align = 0;
+        if ((g_perf_vcache & VK_VCACHE_ON) && !(g_perf_vcache & VK_VCACHE_NO_HOST_IMPORT) &&
+            snx_vk_extensions_has(&e, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+            VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 pp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp};
+            vkGetPhysicalDeviceProperties2(g_vk.phys, &pp);
+            const u64 align = hp.minImportedHostPointerAlignment;
+            if (align && align <= 65536u && !(align & (align - 1))) {
+                ext[next++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+                g_vk.has_host_import = 1;
+                g_vk.host_import_align = align < 4096u ? 4096u : align;
+            }
+        }
         /* the driver's budget for each heap, the other processes' use taken out, for VMA: without it VMA took
            80% of a heap's size as its budget, blind to what the desktop and other programs hold */
         has_budget = snx_vk_extensions_has(&e, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -823,6 +839,14 @@ static int create_device(void) {
     g_vk.feat2 = (VkPhysicalDeviceFeatures2){
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &g_vk.feat11, .features = g_vk.feat};
     volkLoadDevice(g_vk.dev);
+    if (g_vk.has_host_import && !vkGetMemoryHostPointerPropertiesEXT) {
+        g_vk.has_host_import = 0;
+        g_vk.host_import_align = 0;
+        WARN("vulkan: external_memory_host missing proc, using staging fallback\n");
+    }
+    if (g_perf_vcache & VK_VCACHE_ON)
+        LOG("vulkan: vcache enabled (host_import=%d align=%llu)\n", g_vk.has_host_import,
+            (unsigned long long)g_vk.host_import_align);
     pm_lock_announce(&g_vklock, "vulkan"); /* the device's calls, every thread's */
     vkGetDeviceQueue(g_vk.dev, g_vk.gfx_family, 0, &g_vk.gfx);
     vkGetDeviceQueue(g_vk.dev, g_vk.compute_family, second ? 1 : 0, &g_vk.compute);

@@ -38,6 +38,7 @@
 #include "nx/gpu/vk/sample_peek.h"
 #include "nx/gpu/vk/dyn_ubo.h"
 #include "nx/gpu/vk/frame_ring.h"
+#include "nx/gpu/vk/vcache.h"
 #include "nx/gpu/vk/aa_label.h"
 #include "nx/runtime/platform/tracy.h"
 #include "volk.h"
@@ -66,7 +67,7 @@ typedef struct {
        asks for it (experimental): FFmpeg's Vulkan decoder decodes on it (vk/nvdec.c), told of the device by the
        extensions and features enabled */
     u32 video_family;
-    const char* dev_ext[30]; /* 22 enabled names at most, and 8 from an upscaler adapter */
+    const char* dev_ext[34]; /* room for 24 renderer extensions and 8 from an upscaler adapter */
     u32 dev_ext_n;
     VkPhysicalDeviceFeatures2 feat2; /* feat, with the 1.1 to 1.3 features enabled chained */
     VkPhysicalDeviceVulkan11Features feat11;
@@ -117,6 +118,8 @@ typedef struct {
     /* VK_EXT_provoking_vertex's provokingVertexLast: flat inputs take a primitive's last vertex, as the 3D engine's
        PROVOKING_VERTEX (0x5A1) can ask */
     int has_provoking_last;
+    int has_host_import;   /* VK_EXT_external_memory_host for vertex and index uploads */
+    u64 host_import_align; /* minimum imported host pointer alignment, at least one guest page */
 } VkState;
 extern VkState g_vk;
 
@@ -181,6 +184,7 @@ u32 vk_present_before(u64 ago_ns, u32 presents);
 
 /* cmd.c */
 void vk_cmd_init(void);
+void vk_cmd_free_buffers(void); /* free the frame slots' handle arrays on shutdown under vk_lock */
 VkCommandBuffer vk_cmd(void); /* the current frame's command buffer, begun on first use */
 /* size bytes of the current frame's mapped staging memory (flushed when the frame is submitted), valid until
    that frame's work is done. NULL past g_vk.alloc_cap: a big upload stages in parts */
@@ -312,6 +316,10 @@ void vk_rec_init(void);
 int vk_rec_threaded(void); /* the frame's commands go through the recording thread */
 u64 vk_rec_behind(void); /* bytes of commands handed to the recording thread and not recorded yet (any thread) */
 void vk_rec_begin(VkCommandBuffer cb); /* begins cb, the frame's command buffer from now on */
+/* Switch recording to the upload buffer after the last command for the main buffer. */
+void vk_rec_upload_begin(VkCommandBuffer ucb);
+void vk_rec_submit_ex(VkCommandBuffer ucb, VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw,
+                      const VkSemaphoreSubmitInfo* s, u32 ns);
 /* ends and submits cb with those semaphores (s[0] the graphics timeline's) */
 void vk_rec_submit(VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw, const VkSemaphoreSubmitInfo* s,
                    u32 ns);
@@ -1052,6 +1060,14 @@ void vk_query_pred_hold(u32 slot);
 void vk_query_pred_drop(u32 slot);
 VkBuffer vk_query_pred_buffer(void); /* a predicate's word is at slot * 4 */
 void vk_buf_mem_need_map(u64 gva, u64 len);
+/* Vertex and index cache. A clean submission leaves the upload command buffer unused. */
+extern int g_perf_vcache;
+VkCommandBuffer vk_vcache_flush(VkCommandBuffer ucb);
+int vk_vcache_lookup(u64 gva, u64 len, VkBuffer* buf, u64* off);
+void vk_vcache_before_write(u64 gva, u64 size);
+void vk_vcache_on_cpu_unmap(const GuestSpan* cpu, int ncpu);
+void vk_vcache_shutdown(void);
+void vk_vcache_stats(void);
 void vk_buf_before_write(u64 gva, u64 len);
 void vk_buf_land_syncwait(void);
 void vk_buf_land_map(void);

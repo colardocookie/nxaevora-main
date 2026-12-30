@@ -5284,3 +5284,9 @@ void vk_buf_forget_all(void) {
     vk_buf_mapping_changed();
     out_pool_drain(&g_out_pool);
 }
+
+/* The vertex and index cache adds its copies in the next change. */
+VkCommandBuffer vk_vcache_flush(VkCommandBuffer ucb) {
+    (void)ucb;
+    return VK_NULL_HANDLE;
+}

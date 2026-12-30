@@ -822,7 +822,7 @@ typedef struct { int sType; VkSemaphore semaphore; u64 value; } VkSemaphoreSigna
 typedef struct { VkDevice dev; VkQueue gfx; } VkState;
 static VkState g_vk;
 typedef struct {
-    VkCommandBuffer cb;
+    VkCommandBuffer cb, ucb;
     VkSemaphoreSubmitInfo w[2], s[2];
     u32 nw, ns;
     VkSemaphore timeline;

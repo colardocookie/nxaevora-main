@@ -1059,6 +1059,9 @@ int snx_main(int argc, char** argv) {
         int buf_fast_bad;
         g_perf_buf_fast = vk_buf_fast_parse(getenv("SNX_ARCEUS_PERF_BUF_FAST"), &buf_fast_bad);
         if (buf_fast_bad) WARN("SNX_ARCEUS_PERF_BUF_FAST expects 0 through 7, keeping off\n");
+        int vcache_bad;
+        g_perf_vcache = vk_vcache_parse(getenv("SNX_ARCEUS_PERF_VCACHE"), &vcache_bad);
+        if (vcache_bad) WARN("SNX_ARCEUS_PERF_VCACHE expects 0 through 3, keeping off\n");
         int defer_clear_bad;
         g_perf_defer_clear = vk_defer_clear_parse(apple_perf_env("SNX_ARCEUS_PERF_DEFER_CLEAR", "3"), &defer_clear_bad);
         if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1, 2 or 3, keeping off\n");

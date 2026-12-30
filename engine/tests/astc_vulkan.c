@@ -29,6 +29,7 @@ VkSemaphore g_vk_csem;
 u64 g_vk_cs_wait_value;
 int g_perf_guest_read_gpu;
 int g_perf_pipe_overlap;
+int g_perf_vcache;
 static unsigned errors;
 
 /* Only the window/game and guest pipeline services are stubbed. cmd.c and
@@ -66,6 +67,10 @@ int vk_buf_frame_land_one(u64 frame) {
 }
 int vk_render_is_open(void) { return 0; }
 /* The standalone upload test has no guest buffer cache to flush or retire. */
+VkCommandBuffer vk_vcache_flush(VkCommandBuffer ucb) {
+    (void)ucb;
+    return VK_NULL_HANDLE;
+}
 void vk_buf_frame_done(u64 frame) { (void)frame; }
 void vk_release_unhold_submitted(u64 submitted) { (void)submitted; }
 void vk_gfx_image_frame_done(u64 sub) { (void)sub; }
@@ -104,6 +109,9 @@ int gmem_read(u64 gva, void* dst, u64 size) {
 /* one thread adds commands here, so record.c's drain has no other producer to keep out (device.c's vk_lock) */
 void vk_lock(void) {}
 void vk_unlock(void) {}
+static PMutex g_vk_queue_lock = PMUTEX_INIT;
+void vk_queue_lock(void) { pm_lock(&g_vk_queue_lock); }
+void vk_queue_unlock(void) { pm_unlock(&g_vk_queue_lock); }
 /* record.c resolves stand-ins for pipelines still being made (pipeline.c, not here): the test binds real ones */
 VkPipeline vk_pipeline_resolve(VkPipeline h) { return h; }
 VkPipeline vk_pipeline_now(VkPipeline h, int* pending) {
