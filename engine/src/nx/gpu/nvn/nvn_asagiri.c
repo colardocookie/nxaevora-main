@@ -152,7 +152,7 @@ static PMutex g_asagiri_in_flight_lock = PMUTEX_INIT;
 static uint64_t g_asagiri_sync_token; /* in-flight lock */
 static uint64_t g_asagiri_frame_number; /* GPU thread only */
 /* Only the GPU thread presents. Register the exact frame before submit, since callbacks can run inline. */
-static uint64_t g_asagiri_present_pending; /* in-flight lock */
+static uint64_t g_asagiri_present_ready_frame; /* in-flight lock */
 static PCond g_asagiri_present_done;
 
 /* The shader cache: SPIR-V words and binding layout per (program, generation, stage), valid until removal. */
@@ -1365,8 +1365,8 @@ static void asagiri_cb_submission_done(void* user_data, uint64_t sync_token) {
 static void asagiri_cb_frame_done(void* user_data, uint64_t frame_number) {
     (void)user_data;
     pm_lock(&g_asagiri_in_flight_lock);
-    if (frame_number && frame_number == g_asagiri_present_pending) {
-        g_asagiri_present_pending = 0;
+    if (frame_number > g_asagiri_present_ready_frame) {
+        g_asagiri_present_ready_frame = frame_number;
         pc_signal(&g_asagiri_present_done);
     }
     pm_unlock(&g_asagiri_in_flight_lock);
@@ -1422,9 +1422,9 @@ static void asagiri_cb_command_buffers_ready(void* user_data, uint64_t sync_toke
                                                        !!signal.semaphore, fence);
     pm_lock(&g_asagiri_in_flight_lock);
     entry->submitted_to_queue = result == VK_SUCCESS ? ASAGIRI_SUBMITTED : ASAGIRI_RECORDING;
-    if (result == VK_SUCCESS && g_nvn_asagiri_async_present && is_present_frame && frame_number &&
-        g_asagiri_present_pending == frame_number) {
-        g_asagiri_present_pending = 0;
+    if (result == VK_SUCCESS && g_nvn_asagiri_async_present && is_present_frame &&
+        frame_number > g_asagiri_present_ready_frame) {
+        g_asagiri_present_ready_frame = frame_number;
         pc_signal(&g_asagiri_present_done);
     }
     pm_unlock(&g_asagiri_in_flight_lock);
@@ -1833,6 +1833,7 @@ void nvn_asagiri_shutdown(void) {
     /* Destroy has joined the renderer. Release any submissions it did not complete. */
     pm_lock(&g_asagiri_in_flight_lock);
     g_asagiri_current_submission = NULL;
+    g_asagiri_present_ready_frame = 0;
     AsagiriDeferredFence* deferred = g_asagiri_deferred_fences;
     g_asagiri_deferred_fences = NULL;
     AsagiriInFlight* leftover = g_asagiri_in_flight;
@@ -2035,10 +2036,11 @@ static void asagiri_unpin_lists(NvnListStore* store, PMutex* lock, const uint64_
 
 /* The GPU thread owns the semaphore and the window. frame_done or command_buffers_ready publishes the
    display target. Never present from a renderer callback or keep a borrowed image for screenshots. */
-static int asagiri_present(asagiri* instance, const char* name, VkSemaphore ready, const i32 crop[4]) {
+static int asagiri_present(asagiri* instance, uint64_t wait_frame, const char* name, VkSemaphore ready,
+                           const i32 crop[4]) {
     const uint64_t pw_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     pm_lock(&g_asagiri_in_flight_lock);
-    while (g_asagiri_present_pending)
+    while (g_asagiri_present_ready_frame < wait_frame)
         pc_wait(&g_asagiri_present_done, &g_asagiri_in_flight_lock, -1);
     pm_unlock(&g_asagiri_in_flight_lock);
     if (pw_t0) __atomic_fetch_add(&g_asagiri_rb_pw_ns, asagiri_mono_ns() - pw_t0, __ATOMIC_RELAXED);
@@ -2097,11 +2099,11 @@ static void asagiri_deferred_present_flush(asagiri* instance, int show_on_screen
     AsagiriDeferredPresent dp = g_asagiri_deferred_present;
     g_asagiri_deferred_present = (AsagiriDeferredPresent){0};
     if (show_on_screen) {
-        (void)asagiri_present(instance, dp.name, dp.ready, dp.crop);
+        (void)asagiri_present(instance, dp.frame_number, dp.name, dp.ready, dp.crop);
         return;
     }
     pm_lock(&g_asagiri_in_flight_lock);
-    while (g_asagiri_present_pending)
+    while (g_asagiri_present_ready_frame < dp.frame_number)
         pc_wait(&g_asagiri_present_done, &g_asagiri_in_flight_lock, -1);
     pm_unlock(&g_asagiri_in_flight_lock);
     const int complete = asagiri_drain_admitted(0);
@@ -2153,6 +2155,18 @@ static inline void asagiri_clean_page_mark(u64 bits[16], u64 page) {
 static inline int asagiri_clean_page_has(const u64 bits[16], u64 page) {
     const u32 b = asagiri_clean_page_bit(page);
     return (bits[b >> 6] & (UINT64_C(1) << (b & 63u))) != 0;
+}
+
+typedef struct {
+    u64 p0, p1;
+} AsagiriPageSpan;
+
+static inline int asagiri_clean_page_blocked(const u64 bits[16], const AsagiriPageSpan* wide, size_t wide_n,
+                                             u64 page) {
+    if (asagiri_clean_page_has(bits, page)) return 1;
+    for (size_t i = 0; i < wide_n; i++)
+        if (page >= wide[i].p0 && page <= wide[i].p1) return 1;
+    return 0;
 }
 
 static inline int asagiri_span_single_page(u64 gva, u64 end) {
@@ -2210,6 +2224,8 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
     OwnWatchLiveSpan* dirty = stack_dirty;
     size_t dirty_n = 0, dirty_cap = 64u;
     u64 clean_page_bits[16] = {0};
+    AsagiriPageSpan wide_clean[64];
+    size_t wide_clean_n = 0;
     int has_wide_clean = 0;
     const uint64_t ww_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     vk_lock();
@@ -2239,8 +2255,17 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
         } else if (!has_wide_clean && s->size) {
             const u64 s_end = s->size > UINT64_MAX - s->gva ? UINT64_MAX : s->gva + s->size;
             const u64 p0 = s->gva >> 12, p1 = (s_end - 1u) >> 12;
-            if (p1 - p0 >= 16u) has_wide_clean = 1;
-            else for (u64 p = p0; p <= p1; p++) asagiri_clean_page_mark(clean_page_bits, p);
+            if (p1 - p0 < 16u) {
+                for (u64 p = p0; p <= p1; p++) asagiri_clean_page_mark(clean_page_bits, p);
+            } else if (wide_clean_n && p0 <= wide_clean[wide_clean_n - 1].p1 + (wide_clean[wide_clean_n - 1].p1 < UINT64_MAX) &&
+                       p1 >= wide_clean[wide_clean_n - 1].p0) {
+                if (p0 < wide_clean[wide_clean_n - 1].p0) wide_clean[wide_clean_n - 1].p0 = p0;
+                if (p1 > wide_clean[wide_clean_n - 1].p1) wide_clean[wide_clean_n - 1].p1 = p1;
+            } else if (wide_clean_n < 64u) {
+                wide_clean[wide_clean_n++] = (AsagiriPageSpan){p0, p1};
+            } else {
+                has_wide_clean = 1;
+            }
         }
     }
     *out_wseen = vk_ww_now();
@@ -2280,8 +2305,8 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
                 if (!has_wide_clean && run_tail_single && d_single &&
                     (d_page == run_tail_page ||
                      (run_tail_page < (UINT64_MAX >> 12) && d_page == run_tail_page + 1u)) &&
-                    !asagiri_clean_page_has(clean_page_bits, run_tail_page) &&
-                    !asagiri_clean_page_has(clean_page_bits, d_page)) {
+                    !asagiri_clean_page_blocked(clean_page_bits, wide_clean, wide_clean_n, run_tail_page) &&
+                    !asagiri_clean_page_blocked(clean_page_bits, wide_clean, wide_clean_n, d_page)) {
                     run_end = d_end;
                     run_tail_single = 1;
                     run_tail_page = d_page;
@@ -2464,9 +2489,6 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     u32 submit_wseen = 0;
     int prepare_ran_epoch = 0;
     const int lazy_ww_ok = asagiri_lazy_watch_prepare(instance, &submit_wseen, &prepare_ran_epoch);
-    /* Flush any prior deferred present only after serialize and lazy-watch prepare so
-       Frame N-1's worker recording overlaps with Guest Frame N and Frame N's bridge setup. */
-    if (present) asagiri_deferred_present_flush(instance, 1);
     const uint64_t frame_number = g_asagiri_frame_number + 1;
     const asagiri_vulkan_handle wait = req->wait_semaphore;
     const asagiri_vulkan_handle signal = present ? (uint64_t)(uintptr_t)ready_sem : req->signal_semaphore;
@@ -2499,7 +2521,6 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     int sync_done_seen = 0;
     g_asagiri_current_sync_done = &sync_done_seen;
     g_asagiri_current_submission = entry;
-    if (present) g_asagiri_present_pending = frame_number;
     pm_unlock(&g_asagiri_in_flight_lock);
     own_watch_begin();
     const uint64_t sub_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
@@ -2545,7 +2566,6 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     AsagiriInFlightDone failed = {0};
     AsagiriShaderEntry* ready = NULL;
     if (result != ASAGIRI_RESULT_OK) {
-        if (present) g_asagiri_present_pending = 0;
         failed = asagiri_in_flight_take(sync_token);
         ready = asagiri_retired_shaders_take_ready_locked();
     }
@@ -2559,6 +2579,8 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         if (sync_done_seen && req->has_syncpoint) syncpt_incr(req->syncpoint_id);
         if (present) {
             if (g_nvn_asagiri_async_present >= 2) {
+                /* Flush Frame N-1 after Frame N submits so Frame N-1's worker overlaps Frame N's prepare. */
+                asagiri_deferred_present_flush(instance, 1);
                 g_asagiri_deferred_present.active = 1;
                 g_asagiri_deferred_present.frame_number = frame_number;
                 snprintf(g_asagiri_deferred_present.name, sizeof g_asagiri_deferred_present.name, "%s", name);
@@ -2566,7 +2588,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                 memcpy(g_asagiri_deferred_present.crop, req->present_crop, sizeof g_asagiri_deferred_present.crop);
                 if (req->presented) *req->presented = 1;
             } else {
-                const int shown = asagiri_present(instance, name, ready_sem, req->present_crop);
+                const int shown = asagiri_present(instance, frame_number, name, ready_sem, req->present_crop);
                 if (req->presented) *req->presented = shown;
             }
         }
@@ -2576,6 +2598,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         }
         return 1;
     }
+    if (present) asagiri_deferred_present_flush(instance, 1);
     if (result == ASAGIRI_RESULT_UNSUPPORTED) {
         WARN("asagiri: submission unsupported: %s\n", reason ? reason : "(no reason)");
         asagiri_drain_pending_writes(instance);

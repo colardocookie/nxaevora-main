@@ -200,12 +200,20 @@ int g_perf_own_arena;
 #ifndef ASAGIRI_MEMORY_TEST
 /* The two mapped ranges of the memory tests: [0x100000, 0x102000) and [0x104000, 0x105000). */
 static u8 mock_gmem_ptr_buffer[0x3000];
+#ifdef ASAGIRI_SUBMIT_TEST
+static u8 mock_gmem_wide_buf[0x24000];
+#endif
 
 u8* gmem_host(u64 gva, u64 size) {
     if (gva >= 0x100000ull && gva - 0x100000ull < 0x2000ull && size <= 0x2000ull - (gva - 0x100000ull))
         return mock_gmem_ptr_buffer + (gva - 0x100000ull);
     if (gva >= 0x104000ull && gva - 0x104000ull < 0x1000ull && size <= 0x1000ull - (gva - 0x104000ull))
         return mock_gmem_ptr_buffer + 0x2000ull + (gva - 0x104000ull);
+#ifdef ASAGIRI_SUBMIT_TEST
+    if (gva >= 0x200000ull && gva - 0x200000ull < sizeof mock_gmem_wide_buf &&
+        size <= sizeof mock_gmem_wide_buf - (gva - 0x200000ull))
+        return mock_gmem_wide_buf + (gva - 0x200000ull);
+#endif
     return NULL;
 }
 #endif
