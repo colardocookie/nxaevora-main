@@ -1307,11 +1307,36 @@ static void test_flat_lists(void) {
     CHECK(published && published->asagiri_flat_state == NVN_FLAT_READY);
     const NvnAsagiriBuffer* flat = &published->asagiri_flat;
     CHECK(flat->has_texture_binds && out.has_texture_binds);
+    CHECK(flat->tex_bind_count == 1 && !flat->tex_bind_overflow);
+    CHECK(out.tex_bind_count == 1 && !out.tex_bind_overflow && flat->tex_bind_offsets[0] == out.tex_bind_offsets[0]);
     CHECK(flat->used == out.used && flat->ops == 2 && !memcmp(flat->data, out.data, out.used));
+    /* Prepend a non-CALL op before NVN_OP_CALL so spliced tex_bind_offsets must shift by base (kills M1). */
+    CHECK(nvn_oplist_append(&parent, NVN_OP_BARRIER, NULL, 0));
     CHECK(nvn_oplist_append(&parent, NVN_OP_CALL, &call, sizeof call));
     CHECK(nvn_asagiri_serialize_list(&out, &parent, NULL, &ser));
-    CHECK(out.has_texture_binds);
-    CHECK(flat->used == out.used && out.ops == 2 && !memcmp(flat->data, out.data, out.used));
+    CHECK(out.has_texture_binds && !out.tex_bind_overflow && out.tex_bind_count == 1);
+    const size_t base_off = sizeof(NvnAsagiriEntryHeader);
+    CHECK(out.tex_bind_offsets[0] == base_off + flat->tex_bind_offsets[0]);
+    NvnNativeBindTexture spliced = {0};
+    memcpy(&spliced, out.data + out.tex_bind_offsets[0], sizeof spliced);
+    CHECK(spliced.texture == 42 && spliced.generation == 7 && spliced.resolved == 1);
+    CHECK(out.ops == 3 && out.used == base_off + flat->used);
+    /* Unresolved NVN_OP_BIND_TEXTURE (resolved == 0) must NOT set has_texture_binds or record offsets. */
+    NvnOpList unres = {0};
+    NvnNativeBindTexture side_unres = {{NVN_NATIVE_VERSION, sizeof side_unres}, 0, 0, 0};
+    CHECK(nvn_oplist_append(&unres, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+    CHECK(nvn_oplist_side_append(&unres, NVN_OP_BIND_TEXTURE, 0, &side_unres, sizeof side_unres));
+    CHECK(nvn_asagiri_serialize_list(&out, &unres, unres.side, &ser));
+    CHECK(!out.has_texture_binds && out.tex_bind_count == 0 && !out.tex_bind_overflow);
+    nvn_oplist_free(&unres);
+    /* Malformed BIND_TEXTURE side size must flag has_texture_binds + tex_bind_overflow for full-scan rejection. */
+    NvnOpList bad_side = {0};
+    NvnNativeHeader short_side = {NVN_NATIVE_VERSION, sizeof short_side};
+    CHECK(nvn_oplist_append(&bad_side, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+    CHECK(nvn_oplist_side_append(&bad_side, NVN_OP_BIND_TEXTURE, 0, &short_side, sizeof short_side));
+    CHECK(nvn_asagiri_serialize_list(&out, &bad_side, bad_side.side, &ser));
+    CHECK(out.has_texture_binds && out.tex_bind_overflow);
+    nvn_oplist_free(&bad_side);
     uint64_t failed;
     parent.has_call = 0; /* inconsistent metadata must never cause an unlocked lookup */
     nvn_oplist_preserialize(&parent);

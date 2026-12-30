@@ -39,6 +39,7 @@ enum {
     LIVE_REGION_SLOTS = 262144,
     LIVE_REGION_MASK = LIVE_REGION_SLOTS - 1,
     LIVE_EXACT_MIN_CAP = 256,
+    WATCH_FREE_MAX = 4096,
 };
 
 typedef struct {
@@ -76,6 +77,8 @@ static int pending_stash_avail;
 static OwnWatchSpan* bulk_spans;
 static size_t bulk_spans_cap;
 static OwnWatchAcquireBulkFn g_acquire_bulk_fn;
+static Watch* watch_free_head;
+static size_t watch_free_count;
 static PMutex ranges = PMUTEX_INIT, readers = PMUTEX_INIT;
 /* Keep unaccepted ranges private. A submission that gets rejected will
    never signal its fence. Neither the producer nor a reader may wait on it. */
@@ -88,6 +91,26 @@ static Watch* watch_new(void) {
     Watch* w = malloc(sizeof *w);
     if (!w) fatal("Out of memory tracking an Asagiri GPU write");
     return w;
+}
+
+static Watch* watch_alloc_locked(void) {
+    if (watch_free_head) {
+        Watch* w = watch_free_head;
+        watch_free_head = w->next;
+        watch_free_count--;
+        return w;
+    }
+    return watch_new();
+}
+
+static void watch_free_locked(Watch* w) {
+    if (watch_free_count < WATCH_FREE_MAX) {
+        w->next = watch_free_head;
+        watch_free_head = w;
+        watch_free_count++;
+        return;
+    }
+    free(w);
 }
 
 static size_t live_exact_home(u64 cpu, u64 end, u64 gva, size_t cap) {
@@ -375,7 +398,7 @@ static int watch_take_node(WatchQueue* queue, Watch* w, int is_live, u64 lo, u64
     }
     if (a > w->cpu) {
         if (b < w->end) {
-            Watch* right = watch_new();
+            Watch* right = is_live ? watch_alloc_locked() : watch_new();
             *right = (Watch){b, w->end, w->gva + (b - w->cpu), w->land, w->ctx, w->wseen, SIZE_MAX, w, w->next};
             if (w->next) w->next->prev = right;
             w->next = right;
@@ -408,7 +431,8 @@ static int watch_take_node(WatchQueue* queue, Watch* w, int is_live, u64 lo, u64
         if (w->next) w->next->prev = w->prev;
         else queue->tail = w->prev;
         queue->count--;
-        free(w);
+        if (is_live) watch_free_locked(w);
+        else free(w);
     }
     return 1;
 }
@@ -454,7 +478,7 @@ static void watch_append_dedup(WatchQueue* queue, u64 cpu, u64 end, u64 gva, Own
             live_region_add(tail->cpu, tail->end, 1u);
         }
     } else {
-        Watch* w = watch_new();
+        Watch* w = is_live ? watch_alloc_locked() : watch_new();
         *w = added;
         if (is_live) {
             live_link_node(w);
@@ -1018,7 +1042,7 @@ int own_watch_drop_exact(u64 cpu, u64 size, u64 gva, u32 wseen) {
     Watch* w = live_exact_find_wseen(cpu, cpu + size, gva, wseen);
     if (w) {
         live_unlink_node(w);
-        free(w);
+        watch_free_locked(w);
         if (!live.head) {
             live_has_alias = 0;
             if (!landing_hi) __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
@@ -1027,6 +1051,27 @@ int own_watch_drop_exact(u64 cpu, u64 size, u64 gva, u32 wseen) {
     }
     pm_unlock(&ranges);
     return dropped;
+}
+
+size_t own_watch_drop_exact_batch(OwnWatchLiveSpan* spans, size_t count) {
+    if (!spans || !count) return 0;
+    size_t dropped_n = 0;
+    pm_lock(&ranges);
+    for (size_t i = 0; i < count; i++) {
+        const OwnWatchLiveSpan s = spans[i];
+        if (!s.size || s.size > UINT64_MAX - s.cpu) continue;
+        Watch* w = live_exact_find_wseen(s.cpu, s.cpu + s.size, s.gva, s.wseen);
+        if (!w) continue;
+        live_unlink_node(w);
+        watch_free_locked(w);
+        spans[dropped_n++] = s;
+    }
+    if (dropped_n && !live.head) {
+        live_has_alias = 0;
+        if (!landing_hi) __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
+    }
+    pm_unlock(&ranges);
+    return dropped_n;
 }
 
 void own_watch_cancel(void) {

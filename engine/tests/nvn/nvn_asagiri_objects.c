@@ -704,7 +704,7 @@ static void test_texture_identities(void) {
     memcpy(raw + sizeof header + 1, &bind, sizeof bind);
     asagiri_command_list wire = {.data = raw, .length = sizeof raw};
     NvnAsagiriBuffer scratch = {.has_texture_binds = 1};
-    CHECK(asagiri_texture_generations(&scratch, &wire));
+    CHECK(asagiri_texture_generations_ex(&scratch, &scratch, &wire));
     CHECK(wire.data == scratch.data && wire.data != raw);
     NvnNativeBindTexture mapped;
     memcpy(&mapped, scratch.data + sizeof header + 1, sizeof mapped);
@@ -712,8 +712,50 @@ static void test_texture_identities(void) {
     CHECK(!memcmp(raw + sizeof header + 1, &bind, sizeof bind));
     CHECK(nvn_objtab_native_reinit(&g_objtab, addr, NVN_OBJ_TEXTURE));
     wire.data = raw;
-    CHECK(!asagiri_texture_generations(&scratch, &wire));
+    CHECK(!asagiri_texture_generations_ex(&scratch, &scratch, &wire));
     nvn_asagiri_buffer_free(&scratch);
+
+    /* W6-D1 offset-indexed fast path + 64-entry stack cache (kills M2): repeated valid bind hits cache,
+       distinct texture resolves its own generation, and a stale epoch for the same texture is rejected. */
+    const uint64_t addr2 = 0xD600;
+    const uint64_t gen2 = put_record(addr2, NVN_OBJ_TEXTURE, &(NvnTexture){0}, sizeof(NvnTexture));
+    NvnObj* obj1 = nvn_objtab_find(&g_objtab, addr);
+    NvnObj* obj2 = nvn_objtab_find(&g_objtab, addr2);
+    CHECK(obj1 && obj2);
+    const uint32_t gen1_now = obj1->generation;
+    const uint32_t ep1 = obj1->native_epoch, ep2 = obj2->native_epoch;
+    NvnNativeBindTexture b1 = {{NVN_NATIVE_VERSION, sizeof b1}, addr, ep1, 1};
+    NvnNativeBindTexture b2 = {{NVN_NATIVE_VERSION, sizeof b2}, addr2, ep2, 1};
+    const size_t step = sizeof header + 1 + sizeof b1;
+    uint8_t multi[3 * (sizeof header + 1 + sizeof b1)] = {0};
+    for (int k = 0; k < 3; k++) {
+        memcpy(multi + (size_t)k * step, &header, sizeof header);
+        memcpy(multi + (size_t)k * step + sizeof header + 1, k == 1 ? &b2 : &b1, sizeof b1);
+    }
+    uint32_t offs[3] = {(uint32_t)(sizeof header + 1), (uint32_t)(step + sizeof header + 1),
+                        (uint32_t)(2 * step + sizeof header + 1)};
+    NvnAsagiriBuffer meta = {.has_texture_binds = 1, .tex_bind_offsets = offs, .tex_bind_count = 3};
+    NvnAsagiriBuffer priv = {0};
+    asagiri_command_list mwire = {.data = multi, .length = sizeof multi};
+    CHECK(asagiri_texture_generations_ex(&meta, &priv, &mwire));
+    CHECK(mwire.data == priv.data && mwire.data != multi);
+    for (int k = 0; k < 3; k++) {
+        NvnNativeBindTexture got = {0};
+        memcpy(&got, priv.data + offs[k], sizeof got);
+        CHECK(got.generation == (k == 1 ? (uint32_t)gen2 : gen1_now));
+    }
+    /* Same texture addr with stale epoch on the 3rd bind MUST fail even after 1st bind warmed cache (kills M2). */
+    NvnNativeBindTexture b1_stale = b1;
+    b1_stale.generation = ep1 + 1u;
+    memcpy(multi + offs[2], &b1_stale, sizeof b1_stale);
+    mwire.data = multi;
+    CHECK(!asagiri_texture_generations_ex(&meta, &priv, &mwire));
+    /* Overflow fallback path also rejects the stale 3rd bind cleanly. */
+    meta.tex_bind_overflow = 1;
+    mwire.data = multi;
+    CHECK(!asagiri_texture_generations_ex(&meta, &priv, &mwire));
+    nvn_asagiri_buffer_free(&priv);
+
     CHECK(nvn_objtab_native_finalize(&g_objtab, addr, NVN_OBJ_TEXTURE));
     CHECK(nvn_objtab_valid(&g_objtab, addr, (uint32_t)generation));
     const uint64_t token = find_batch(&addr, &generation, 1);

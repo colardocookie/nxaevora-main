@@ -547,6 +547,50 @@ static void reverse_scan_split_and_reinsert(void) {
     free(snap);
 }
 
+static void drop_exact_batch_and_freelist(void) {
+    memset(guest, 0, sizeof guest);
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+    OwnWatchLiveSpan* snap = NULL;
+    size_t snap_cap = 0;
+
+    /* Mixed batch: 2 matching, 1 stale wseen (kills M3), 1 non-existent -> compacts only the 2 matching. */
+    own_watch_begin();
+    own_watch_write(16u, 8u, 0x7010u, land, guest);
+    own_watch_write(32u, 8u, 0x7020u, land, guest);
+    assert(own_watch_publish(50u, &newly, &newly_cap) == 2 && g_own_watch_any);
+    own_watch_begin();
+    own_watch_write(48u, 8u, 0x7030u, land, guest);
+    assert(own_watch_publish(55u, &newly, &newly_cap) == 1);
+
+    OwnWatchLiveSpan batch[4] = {
+        {16u, 8u, 0x7010u, 50u},  /* matches */
+        {48u, 8u, 0x7030u, 50u},  /* stale wseen (live is 55) -> MUST NOT drop */
+        {96u, 8u, 0x7060u, 50u},  /* non-existent */
+        {32u, 8u, 0x7020u, 50u},  /* matches */
+    };
+    assert(own_watch_drop_exact_batch(batch, 4) == 2);
+    assert(batch[0].cpu == 16u && batch[1].cpu == 32u);
+    assert(g_own_watch_any && own_watch_snapshot_live(&snap, &snap_cap) == 1);
+    assert(snap[0].cpu == 48u && snap[0].wseen == 55u);
+
+    /* Dropping the final remaining span clears g_own_watch_any. */
+    OwnWatchLiveSpan last = {48u, 8u, 0x7030u, 55u};
+    assert(own_watch_drop_exact_batch(&last, 1) == 1 && !g_own_watch_any);
+
+    /* Repeated publish/drop cycles exercise Watch intrusive free list recycling under ASan/TSan. */
+    for (u32 cycle = 1; cycle <= 64; cycle++) {
+        own_watch_begin();
+        for (u64 k = 0; k < 16; k++) own_watch_write(16u + k * 8u, 4u, 0x8010u + k * 8u, land, guest);
+        assert(own_watch_publish(100u + cycle, &newly, &newly_cap) == 16);
+        const size_t n = own_watch_snapshot_live(&snap, &snap_cap);
+        assert(n == 16);
+        assert(own_watch_drop_exact_batch(snap, n) == 16 && !g_own_watch_any);
+    }
+    free(newly);
+    free(snap);
+}
+
 int main(void) {
     partial_access();
     submission();
@@ -560,5 +604,6 @@ int main(void) {
     acquire_bulk_and_alias_fallback();
     page_granular_region_filter_and_bounds();
     reverse_scan_split_and_reinsert();
+    drop_exact_batch_and_freelist();
     return 0;
 }

@@ -95,6 +95,7 @@ size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap)
 size_t own_watch_snapshot_live(OwnWatchLiveSpan** out_buf, size_t* out_cap);
 void own_watch_refresh_wseen(const OwnWatchSpan* spans, size_t count, u32 expected_wseen, u32 new_wseen);
 int own_watch_drop_exact(u64 cpu, u64 size, u64 gva, u32 wseen);
+size_t own_watch_drop_exact_batch(OwnWatchLiveSpan* spans, size_t count);
 void own_watch_cancel(void);
 /* Acquire before reading or partially overwriting a span. Raw AOT loads
    bypass this hook, so flush also lands the remainder before the syncpoint. */

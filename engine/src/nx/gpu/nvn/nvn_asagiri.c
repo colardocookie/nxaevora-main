@@ -1476,6 +1476,7 @@ static uint64_t g_asagiri_rb_lazy_inv_calls;
 static uint64_t g_asagiri_rb_lazy_submits;
 static uint64_t g_asagiri_rb_land_gmem_ns;
 static uint64_t g_asagiri_rb_ser_ns;
+static uint64_t g_asagiri_rb_ser_gen_ns;
 static uint64_t g_asagiri_rb_sub_ns;
 static uint64_t g_asagiri_rb_pw_ns;
 static uint64_t g_asagiri_rb_pr_ns;
@@ -1553,6 +1554,7 @@ static void asagiri_rb_profile_frame_tick(void) {
     const uint64_t lazy_submits = __atomic_exchange_n(&g_asagiri_rb_lazy_submits, 0, __ATOMIC_RELAXED);
     const uint64_t land_gmem_ns = __atomic_exchange_n(&g_asagiri_rb_land_gmem_ns, 0, __ATOMIC_RELAXED);
     const uint64_t ser_ns = __atomic_exchange_n(&g_asagiri_rb_ser_ns, 0, __ATOMIC_RELAXED);
+    const uint64_t ser_gen_ns = __atomic_exchange_n(&g_asagiri_rb_ser_gen_ns, 0, __ATOMIC_RELAXED);
     const uint64_t sub_ns = __atomic_exchange_n(&g_asagiri_rb_sub_ns, 0, __ATOMIC_RELAXED);
     const uint64_t pw_ns = __atomic_exchange_n(&g_asagiri_rb_pw_ns, 0, __ATOMIC_RELAXED);
     const uint64_t pr_ns = __atomic_exchange_n(&g_asagiri_rb_pr_ns, 0, __ATOMIC_RELAXED);
@@ -1564,7 +1566,7 @@ static void asagiri_rb_profile_frame_tick(void) {
         "buf_inv=%llu own_watch_acq=%llu gmem_read=%llu other=%llu total_entries=%llu inv_skip=%llu/%llu "
         "lazy_sync_us=%.1f(ww=%.1f inv=%.1f sub=%.1f dirty=%.1f inv_c=%.1f) lazy_pub_us=%.1f lazy_new_n=%.1f "
         "lazy_live_n=%llu acq_us=%.1f(lock=%.1f wait=%.1f land=%.1f gmem=%.1f hits=%.1f) acq_calls=%.1f acq_fp=%.1f "
-        "frame_us(ser=%.1f sub=%.1f pw=%.1f pr=%.1f pc=%.1f)\n",
+        "frame_us(ser=%.1f(gen=%.1f) sub=%.1f pw=%.1f pr=%.1f pc=%.1f)\n",
         (unsigned long long)frames, (unsigned long long)total, (unsigned long long)all, (unsigned long long)c_flush,
         (unsigned long long)c_mp, (unsigned long long)c_buf, (unsigned long long)c_acq, (unsigned long long)c_gmem,
         (unsigned long long)c_other, (unsigned long long)entries, (unsigned long long)skip_mp,
@@ -1574,8 +1576,9 @@ static void asagiri_rb_profile_frame_tick(void) {
         (unsigned long long)lazy_live_n, (double)wp.acq_ns * inv_f / 1000.0, (double)wp.acq_lock_ns * inv_f / 1000.0,
         (double)wp.acq_wait_ns * inv_f / 1000.0, (double)wp.acq_land_ns * inv_f / 1000.0,
         (double)land_gmem_ns * inv_f / 1000.0, (double)wp.acq_hits * inv_f, (double)wp.acq_calls * inv_f,
-        (double)wp.acq_fp * inv_f, (double)ser_ns * inv_f / 1000.0, (double)sub_ns * inv_f / 1000.0,
-        (double)pw_ns * inv_f / 1000.0, (double)pr_ns * inv_f / 1000.0, (double)pc_ns * inv_f / 1000.0);
+        (double)wp.acq_fp * inv_f, (double)ser_ns * inv_f / 1000.0, (double)ser_gen_ns * inv_f / 1000.0,
+        (double)sub_ns * inv_f / 1000.0, (double)pw_ns * inv_f / 1000.0, (double)pr_ns * inv_f / 1000.0,
+        (double)pc_ns * inv_f / 1000.0);
 }
 
 /* The submitter retains the instance until every watch has landed. Direct host memory access here must
@@ -2274,11 +2277,7 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
 
     if (dirty_n) {
         const uint64_t inv_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
-        size_t dropped_n = 0;
-        for (size_t i = 0; i < dirty_n; i++) {
-            const OwnWatchLiveSpan* d = &dirty[i];
-            if (own_watch_drop_exact(d->cpu, d->size, d->gva, d->wseen)) dirty[dropped_n++] = *d;
-        }
+        const size_t dropped_n = own_watch_drop_exact_batch(dirty, dirty_n);
         if (dropped_n > 1) qsort(dirty, dropped_n, sizeof *dirty, asagiri_dirty_cmp_gva);
         uint64_t inv_calls = 0;
         for (size_t i = 0; i < dropped_n;) {
@@ -2336,11 +2335,36 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
     return 1;
 }
 
+typedef struct {
+    uint64_t texture;
+    uint32_t epoch, gen;
+} AsagiriTexGenSlot;
+
+static inline int asagiri_lookup_tex_gen(NvnObjTab* objs, AsagiriTexGenSlot cache[64], uint64_t texture,
+                                         uint32_t epoch, uint32_t* out_gen) {
+    if (!epoch) return 0;
+    AsagiriTexGenSlot* slot = &cache[((uint32_t)(texture >> 4) * 2654435761u) & 63u];
+    if (slot->gen && slot->texture == texture && slot->epoch == epoch) {
+        *out_gen = slot->gen;
+        return 1;
+    }
+    const NvnObj* o = nvn_objtab_find(objs, texture);
+    if (!o || o->kind != NVN_OBJ_TEXTURE || !o->data || o->native_finalized || o->native_epoch != epoch ||
+        !o->generation)
+        return 0;
+    slot->texture = texture;
+    slot->epoch = epoch;
+    slot->gen = o->generation;
+    *out_gen = o->generation;
+    return 1;
+}
+
 /* Native replay stores the initialization epoch in BIND_TEXTURE. Interface v3 keys all texture references
    by object generation. Validate the epoch after dropping lists_lock, and translate only the private copy.
    The list may be pinned and shared across submits, including after a texture is reinitialized in place. */
-static int asagiri_texture_generations(NvnAsagiriBuffer* scratch, asagiri_command_list* wire) {
-    if (!scratch->has_texture_binds) return 1;
+static int asagiri_texture_generations_ex(const NvnAsagiriBuffer* meta, NvnAsagiriBuffer* scratch,
+                                          asagiri_command_list* wire) {
+    if (!meta->has_texture_binds) return 1;
     if (wire->data != scratch->data) {
         if (scratch->cap < wire->length) {
             uint8_t* copy = realloc(scratch->data, wire->length);
@@ -2353,31 +2377,55 @@ static int asagiri_texture_generations(NvnAsagiriBuffer* scratch, asagiri_comman
     }
     NvnObjTab* objs = nvn_asagiri_objtab();
     PMutex* lock = nvn_asagiri_objs_lock();
-    size_t pos = 0;
+    AsagiriTexGenSlot cache[64] = {0};
+    int ok = 1;
     pm_lock_shared(lock);
-    while (pos < wire->length) {
-        NvnAsagiriEntryHeader header;
-        if (wire->length - pos < sizeof header) break;
-        memcpy(&header, scratch->data + pos, sizeof header);
-        const size_t payload = pos + sizeof header;
-        if (header.bytes > wire->length - payload || header.raw_bytes > header.bytes ||
-            header.native_bytes != header.bytes - header.raw_bytes) break;
-        if (header.code == NVN_OP_BIND_TEXTURE && header.native_bytes) {
+    if (meta->tex_bind_offsets && !meta->tex_bind_overflow) {
+        for (uint32_t k = 0; k < meta->tex_bind_count; k++) {
+            const size_t off = meta->tex_bind_offsets[k];
+            if (off > wire->length || wire->length - off < sizeof(NvnNativeBindTexture)) {
+                ok = 0;
+                break;
+            }
+            uint8_t* side = scratch->data + off;
             NvnNativeBindTexture bind;
-            if (header.native_bytes != sizeof bind) break;
-            uint8_t* side = scratch->data + payload + header.raw_bytes;
             memcpy(&bind, side, sizeof bind);
             if (bind.resolved) {
-                const NvnObj* o = nvn_objtab_find(objs, bind.texture);
-                if (!o || o->kind != NVN_OBJ_TEXTURE || !o->data || o->native_finalized ||
-                    !bind.generation || o->native_epoch != bind.generation) break;
-                memcpy(side + offsetof(NvnNativeBindTexture, generation), &o->generation, sizeof o->generation);
+                uint32_t gen = 0;
+                if (!asagiri_lookup_tex_gen(objs, cache, bind.texture, bind.generation, &gen)) {
+                    ok = 0;
+                    break;
+                }
+                memcpy(side + offsetof(NvnNativeBindTexture, generation), &gen, sizeof gen);
             }
         }
-        pos = payload + header.bytes;
+    } else {
+        size_t pos = 0;
+        while (pos < wire->length) {
+            NvnAsagiriEntryHeader header;
+            if (wire->length - pos < sizeof header) break;
+            memcpy(&header, scratch->data + pos, sizeof header);
+            const size_t payload = pos + sizeof header;
+            if (header.bytes > wire->length - payload || header.raw_bytes > header.bytes ||
+                header.native_bytes != header.bytes - header.raw_bytes)
+                break;
+            if (header.code == NVN_OP_BIND_TEXTURE && header.native_bytes) {
+                NvnNativeBindTexture bind;
+                if (header.native_bytes != sizeof bind) break;
+                uint8_t* side = scratch->data + payload + header.raw_bytes;
+                memcpy(&bind, side, sizeof bind);
+                if (bind.resolved) {
+                    uint32_t gen = 0;
+                    if (!asagiri_lookup_tex_gen(objs, cache, bind.texture, bind.generation, &gen)) break;
+                    memcpy(side + offsetof(NvnNativeBindTexture, generation), &gen, sizeof gen);
+                }
+            }
+            pos = payload + header.bytes;
+        }
+        ok = pos == wire->length;
     }
     pm_unlock_shared(lock);
-    return pos == wire->length;
+    return ok;
 }
 
 static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
@@ -2420,10 +2468,12 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     NvnAsagiriStats stats = {0};
     const NvnAsagiriSerializer serializer = {.store = store, .stats = &stats};
     uint64_t stack_pinned[ASAGIRI_PIN_STACK_MAX];
+    const NvnAsagiriBuffer* stack_metas[ASAGIRI_PIN_STACK_MAX];
     uint64_t* pinned = count <= ASAGIRI_PIN_STACK_MAX ? stack_pinned : calloc(count, sizeof *pinned);
+    const NvnAsagiriBuffer** metas = count <= ASAGIRI_PIN_STACK_MAX ? stack_metas : calloc(count, sizeof *metas);
     uint32_t pin_count = 0, i = 0;
     const uint64_t ser_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
-    if (count && pinned) {
+    if (count && pinned && metas) {
         pm_lock(lists_lock);
         for (; i < count; i++) {
             const NvnOpList* list = nvn_list_find(store, handles[i]);
@@ -2440,7 +2490,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                        stats.budget_exhausted) {
                 break;
             }
-            buffers[i].has_texture_binds = wire->has_texture_binds;
+            metas[i] = wire;
             cmd_lists[i] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
                                                    .version = ASAGIRI_INTERFACE_VERSION,
                                                    .data = wire->data, .length = wire->used};
@@ -2448,9 +2498,12 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         pm_unlock(lists_lock);
     }
     if (i == count) {
+        const uint64_t gen_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
         for (i = 0; i < count; i++)
-            if (!asagiri_texture_generations(&buffers[i], &cmd_lists[i])) break;
+            if (!asagiri_texture_generations_ex(metas[i], &buffers[i], &cmd_lists[i])) break;
+        if (gen_t0) __atomic_fetch_add(&g_asagiri_rb_ser_gen_ns, asagiri_mono_ns() - gen_t0, __ATOMIC_RELAXED);
     }
+    if (metas != stack_metas) free(metas);
     if (ser_t0) __atomic_fetch_add(&g_asagiri_rb_ser_ns, asagiri_mono_ns() - ser_t0, __ATOMIC_RELAXED);
     if (i != count) {
         WARN("asagiri: serialize failed for frame handle %llx%s\n", (unsigned long long)handles[i],
@@ -2547,8 +2600,12 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                     if (swept) clean_wseen = vk_ww_now();
                     vk_unlock();
                 }
-                if (swept) own_watch_refresh_wseen(g_asagiri_new_spans, new_n, submit_wseen, clean_wseen);
-                else own_watch_acquire(0, UINT64_MAX);
+                if (swept) {
+                    if (clean_wseen != submit_wseen)
+                        own_watch_refresh_wseen(g_asagiri_new_spans, new_n, submit_wseen, clean_wseen);
+                } else {
+                    own_watch_acquire(0, UINT64_MAX);
+                }
             }
             if (g_asagiri_profile_on) {
                 __atomic_fetch_add(&g_asagiri_rb_lazy_new_n, (uint64_t)new_n, __ATOMIC_RELAXED);

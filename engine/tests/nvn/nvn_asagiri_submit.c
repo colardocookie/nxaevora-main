@@ -1039,9 +1039,11 @@ static void test_budget_exhausted_and_fallback(void) {
 
 static void test_flat_submit(void) {
     uint8_t data[2][16] = {{1}, {2}};
-    flat[0] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY, .asagiri_flat = {data[0], 16, 16, 1, 0}};
+    flat[0] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY,
+                          .asagiri_flat = {.data = data[0], .used = 16, .cap = 16, .ops = 1}};
     flat[1] = (NvnOpList){.has_call = 1};
-    flat[2] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY, .asagiri_flat = {data[1], 16, 16, 1, 0}};
+    flat[2] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY,
+                          .asagiri_flat = {.data = data[1], .used = 16, .cap = 16, .ops = 1}};
     const uint64_t handles[] = {1, 2, 3};
     pin_test = 1;
     for (int i = 0; i < 3; ++i) {
@@ -1380,7 +1382,8 @@ static void test_lazy_watch_and_dirty_sync(void) {
     memset(mock_ww_os_dirty, 1, sizeof mock_ww_os_dirty);
 
     /* Frame 1: 128 GPU writes stay lazy-held (0 readbacks) and pre-existing dirty bits are absorbed
-       via quiet batched vk_ww_sweep_hosts without calling vk_ww_new_epoch (0 ww_scanner wakeups). */
+       via quiet batched vk_ww_sweep_hosts without calling vk_ww_new_epoch (0 ww_scanner wakeups).
+       Clock advances from 10 -> 138 so wseen refreshes to 138. */
     mock_ww_new_epoch_calls = 0;
     mock_ww_sweep_calls = 0;
     mock_serialize_calls = 0;
@@ -1390,16 +1393,22 @@ static void test_lazy_watch_and_dirty_sync(void) {
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     mock_bulk_write_count = 0;
     CHECK(mock_range_read_calls == 0 && mock_range_write_calls == 0 && g_own_watch_any);
-    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 1);
+    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 1 && mock_ww_clock == 138);
+    {
+        OwnWatchLiveSpan* snap = NULL;
+        size_t cap = 0;
+        CHECK(own_watch_snapshot_live(&snap, &cap) == 128 && snap[0].wseen == 138u);
+        free(snap);
+    }
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
 
-    /* Frame 2: no new CPU writes -> pre-Frame-1 dirty bits MUST NOT trigger false-dirty invalidation. */
+    /* Frame 2: no new CPU writes -> clean_wseen == submit_wseen (skips refresh_wseen) and 0 false dirty. */
     mock_serialize_calls = 0;
     mock_bulk_write_count = 128;
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     mock_bulk_write_count = 0;
     CHECK(mock_range_read_calls == 0 && mock_range_write_calls == 0 && g_own_watch_any);
-    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 2);
+    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 2 && mock_ww_clock == 138);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
 
     /* Frame 3: real CPU write to span #42 invalidates ONLY span #42. */
