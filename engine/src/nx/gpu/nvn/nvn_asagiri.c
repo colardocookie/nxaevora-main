@@ -1598,17 +1598,12 @@ static int asagiri_call_enter(void) {
     return 0;
 }
 
-/* A mapping change may hold locks needed by recording, so it can only wait
-   on work handed to Vulkan. On the GPU thread an empty flush or a switch
-   to legacy replay must also follow accepted work still being recorded. */
-static void asagiri_drain(int wait_recording) {
-    if (!asagiri_call_enter()) return;
-    if (!nvn_asagiri_active() || !g_vk.dev) {
-        asagiri_call_leave();
-        return;
-    }
+/* The caller already holds an active call. Shutdown can close admission
+   and clear the active flag while that caller still owns Vulkan objects. */
+static int asagiri_drain_admitted(int wait_recording) {
     VkFence local[ASAGIRI_CB_STACK_MAX], *fences = local;
     uint32_t count = 0, cap = ASAGIRI_CB_STACK_MAX;
+    int complete = 1;
     pm_lock(&g_asagiri_in_flight_lock);
     for (;;) {
         count = 0;
@@ -1623,8 +1618,7 @@ static void asagiri_drain(int wait_recording) {
     }
     if (!count) {
         pm_unlock(&g_asagiri_in_flight_lock);
-        asagiri_call_leave();
-        return;
+        return 1;
     }
     if (count > cap) {
         VkFence* all = malloc(count * sizeof *all);
@@ -1645,8 +1639,10 @@ static void asagiri_drain(int wait_recording) {
         if (!n) break;
         pm_unlock(&g_asagiri_in_flight_lock);
         VkResult result = vkWaitForFences(g_vk.dev, n, fences, VK_TRUE, UINT64_MAX);
-        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
+        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+            complete = 0;
             WARN("asagiri: waiting for submitted work failed (result %d)\n", (int)result);
+        }
         pm_lock(&g_asagiri_in_flight_lock);
         if (n < cap || cap >= count) break;
     }
@@ -1658,6 +1654,15 @@ static void asagiri_drain(int wait_recording) {
     pm_unlock(&g_asagiri_in_flight_lock);
     if (fences != local) free(fences);
     asagiri_release_deferred(deferred);
+    return complete;
+}
+
+/* A mapping change may hold locks needed by recording, so it can only wait
+   on work handed to Vulkan. On the GPU thread an empty flush or a switch
+   to legacy replay must also follow accepted work still being recorded. */
+static void asagiri_drain(int wait_recording) {
+    if (!asagiri_call_enter()) return;
+    if (nvn_asagiri_active() && g_vk.dev) asagiri_drain_admitted(wait_recording);
     asagiri_call_leave();
 }
 
@@ -1724,7 +1729,7 @@ static void asagiri_unpin_lists(NvnListStore* store, PMutex* lock, const uint64_
     pm_unlock(lock);
 }
 
-/* The GPU thread owns the semaphore and the window. frame_done only hands it the completed frame. Never
+/* The GPU thread owns the semaphore and the window. frame_done only publishes the display target. Never
    present from a renderer callback or keep a borrowed image around for screenshots or a later refresh. */
 static int asagiri_present(asagiri* instance, const char* name, VkSemaphore ready, const i32 crop[4]) {
     pm_lock(&g_asagiri_in_flight_lock);
@@ -1734,21 +1739,25 @@ static int asagiri_present(asagiri* instance, const char* name, VkSemaphore read
 
     asagiri_target target = {.size = sizeof target, .version = ASAGIRI_INTERFACE_VERSION, .name = name};
     const asagiri_result result = asagiri_target_acquire(instance, &target);
+    int shown = 0;
     if (result != ASAGIRI_RESULT_OK) {
         LOG_LIMIT(1, "asagiri: no display target (result %d), using the window buffer\n", (int)result);
-        return 0;
-    }
-    int shown = 0;
-    if (target.image && target.width && target.height && target.semaphore == (uint64_t)(uintptr_t)ready) {
+    } else if (target.image && target.width && target.height && target.semaphore == (uint64_t)(uintptr_t)ready) {
         VkImageLayout layout = (VkImageLayout)target.layout;
         shown = vk_present_asagiri((VkImage)(uintptr_t)target.image, ready, target.width, target.height, &layout, crop);
         target.layout = (uint32_t)layout;
     }
-    if (!shown) WARN_LIMIT(1, "asagiri: cannot display %s, using the window buffer\n", name);
-    /* Acquire pins the image even if the descriptor or the copy failed. The layout is unchanged in that case. */
-    const asagiri_result released = asagiri_target_release(instance, &target);
-    if (released != ASAGIRI_RESULT_OK)
-        WARN("asagiri: release of %s failed (result %d)\n", name, (int)released);
+    /* Only a successful copy has waited for the signal. On fallback the
+       producer may still be writing the image and signaling ready. */
+    const int complete = shown || asagiri_drain_admitted(0);
+    if (result == ASAGIRI_RESULT_OK) {
+        if (!shown) WARN_LIMIT(1, "asagiri: cannot display %s, using the window buffer\n", name);
+        const asagiri_result released = asagiri_target_release(instance, &target);
+        if (released != ASAGIRI_RESULT_OK)
+            WARN("asagiri: release of %s failed (result %d)\n", name, (int)released);
+    }
+    if (complete) vkDestroySemaphore(g_vk.dev, ready, NULL);
+    else WARN("asagiri: cannot confirm display signal completion, retaining semaphore\n");
     return shown;
 }
 
@@ -1955,7 +1964,6 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         if (present) {
             const int shown = asagiri_present(instance, name, ready_sem, req->present_crop);
             if (req->presented) *req->presented = shown;
-            vkDestroySemaphore(g_vk.dev, ready_sem, NULL);
         }
         return 1;
     }

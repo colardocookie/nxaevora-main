@@ -81,6 +81,7 @@ static asagiri_command_list mock_submission_lists[MOCK_MAX_LISTS];
 /* Display lifecycle. A mock wait delivers frame_done after submit returns, or the producer can finish inline. */
 static int target_inline, target_signals, target_waits, target_acquires, target_releases, target_copies;
 static int target_created, target_destroyed, target_no_memory, target_invalid, target_copy_failed;
+static int target_defer_done, target_close_admission, target_expected_waits;
 static asagiri_result target_result;
 static VkSemaphore target_ready;
 static const char target_name[] = "present:00000001abcdef90:00000007";
@@ -95,6 +96,7 @@ static VkResult make_ready(VkDevice dev, const VkSemaphoreCreateInfo* info, cons
 }
 static void destroy_ready(VkDevice dev, VkSemaphore sem, const VkAllocationCallbacks* allocator) {
     CHECK(dev == g_vk.dev && sem == target_ready && !allocator && !g_asagiri_present_pending);
+    CHECK(mock_fences_waited == target_expected_waits);
     target_ready = VK_NULL_HANDLE;
     target_destroyed++;
 }
@@ -117,6 +119,11 @@ asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target)
     CHECK(target->size == sizeof *target && target->version == ASAGIRI_INTERFACE_VERSION);
     CHECK(!strcmp(target->name, target_name) && target_ready && !mock_lists_lock_depth);
     target_acquires++;
+    if (target_close_admission) {
+        /* Shutdown closes admission before waiting for this submitter. */
+        __atomic_store_n(&g_asagiri_shutting_down, 1, __ATOMIC_SEQ_CST);
+        asagiri_active_store(0);
+    }
     if (target_result != ASAGIRI_RESULT_OK) return target_result;
     target->image = 0xf00d;
     target->semaphore = (uintptr_t)target_ready + (target_invalid == 1);
@@ -137,6 +144,7 @@ int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, 
 }
 asagiri_result asagiri_target_release(asagiri* instance, const asagiri_target* target) {
     CHECK(instance == mock_created && !strcmp(target->name, target_name) && target_ready);
+    CHECK(mock_fences_waited == target_expected_waits);
     CHECK(target->image == 0xf00d && target_result == ASAGIRI_RESULT_OK);
     CHECK(target->layout == (target_invalid || target_copy_failed ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
                                                                  : VK_IMAGE_LAYOUT_GENERAL));
@@ -206,7 +214,7 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
         mock_info.callbacks.range_gpu_written(NULL, 0x100080, 32);
         if (mock_submit_result == ASAGIRI_RESULT_OK) {
             mock_info.callbacks.command_buffers_ready(NULL, submission->sync_token, NULL, 0);
-            mock_info.callbacks.submission_done(NULL, submission->sync_token);
+            if (!target_defer_done) mock_info.callbacks.submission_done(NULL, submission->sync_token);
             mock_info.callbacks.frame_done(NULL, submission->frame_number - 1);
             CHECK(g_asagiri_present_pending == submission->frame_number);
             if (target_inline) mock_info.callbacks.frame_done(NULL, submission->frame_number);
@@ -470,6 +478,12 @@ VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence f
     return vk_submit_external_cbs_ex(cbs, count, NULL, 0, NULL, 0, fence);
 }
 
+static void wait_present_signal(uint32_t n, const VkFence* fences) {
+    CHECK(n == 1 && fences[0] == (VkFence)(uintptr_t)mock_submission.completion_fence);
+    CHECK(target_ready && g_asagiri_active_calls == 1 && !mock_vk_queue_lock_depth);
+    CHECK(!g_asagiri_present_pending && g_asagiri_in_flight && g_asagiri_drain_active);
+}
+
 static void test_present(void) {
     int shown = -1;
     const uint64_t handle = 1;
@@ -480,6 +494,7 @@ static void test_present(void) {
     mock_serialize_calls = 0;
     const int before = increments;
     const uint64_t first = g_asagiri_frame_number;
+    mock_wait_hook = wait_present_signal;
     for (int i = 0; i < 6; ++i) {
         expected_written = mock_written + 1;
         target_inline = i & 1;
@@ -488,9 +503,23 @@ static void test_present(void) {
         target_invalid = i == 3 ? 1 : i == 4 ? 2 : 0;
         target_copy_failed = i == 5;
         target_result = i == 2 ? ASAGIRI_RESULT_UNSUPPORTED : ASAGIRI_RESULT_OK;
+        /* Publish the target before GPU completion. A successful copy has
+           its own wait. Every fallback must wait for the producer fence. */
+        target_defer_done = i != 0;
+        target_close_admission = i == 5;
+        target_expected_waits = mock_fences_waited + (i >= 2);
         shown = -1;
         CHECK(nvn_asagiri_submit_frame_ex(&req));
         CHECK(shown == (i < 2));
+        CHECK(!g_asagiri_active_calls && !g_asagiri_drain_active);
+        if (target_close_admission) {
+            asagiri_active_store(1);
+            __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
+        }
+        if (target_defer_done) {
+            CHECK(increments == before + i && g_asagiri_in_flight);
+            mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
+        }
         CHECK(signals_seen == 1 && last_signal.value == 0 && (uintptr_t)last_signal.semaphore == signal_handle);
         CHECK(last_signal.stageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
         CHECK(increments == before + i + 1 && last_sync == 12);
@@ -499,6 +528,9 @@ static void test_present(void) {
         CHECK(g_asagiri_frame_number == first + i + 1 && !g_asagiri_in_flight);
         CHECK(mock_submission.command_list_count == req.count && (req.count || !mock_submission.command_lists));
     }
+    mock_wait_hook = NULL;
+    target_defer_done = target_close_admission = 0;
+    target_expected_waits = mock_fences_waited;
     CHECK(target_copies == 3 && target_waits == 3 && target_signals == 6);
     target_no_memory = 1;
     CHECK(!nvn_asagiri_submit_frame_ex(&req) && !shown);

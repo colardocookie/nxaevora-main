@@ -106,7 +106,9 @@ A present names the live NVN texture object in `targets[0]`, including when an e
 
 The GPU thread waits for the matching `frame_done` and calls `asagiri_target_acquire`. The producer returns a single-sample RGBA8 UNORM image and the same semaphore. The receiver waits on it once, copies the pixels into its own surface and waits for completion before `asagiri_target_release` with the final layout. Both display paths use the same crop, swapchain, ImGui and retained screenshot source. The retained copy survives target reuse and is cleared on reset and shutdown.
 
-If acquisition is unsupported or the copy fails, `frame_show` tries the window buffer after rechecking the window, texture and pool. A submission refusal runs legacy replay. An accepted job already owns the syncpoint and skips replay. Both paths run `frame_finish`. The opt-in `vulkan_asagiri_present` CTest checks screenshot and thumbnail pixels after releasing the producer image. Configure with `SNX_TEST_VULKAN=ON` and run with a Vulkan 1.3 driver.
+`frame_done` can publish the target while the GPU is still writing it. If acquisition is unsupported, the target is invalid or the copy fails, the submitter waits for submitted fences before releasing any acquired image and destroying the signal semaphore. It uses its existing admission so shutdown cannot skip that wait. A successful copy already waits on its own fence.
+
+On display fallback, `frame_show` tries the window buffer after rechecking the window, texture and pool. A submission refusal runs legacy replay. An accepted job already owns the syncpoint and skips replay. Both paths run `frame_finish`. The opt-in `vulkan_asagiri_present` CTest checks screenshot and thumbnail pixels after releasing the producer image. Configure with `SNX_TEST_VULKAN=ON` and run with a Vulkan 1.3 driver.
 
 The legacy path in `frame_run` proceeds as follows.
 
