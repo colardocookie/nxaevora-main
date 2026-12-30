@@ -1209,11 +1209,13 @@ int snx_main(int argc, char** argv) {
                 LOG("asagiri-native: requested native recording and presentation\n");
             const char* async_present = getenv("SNX_ARCEUS_ASAGIRI_ASYNC_PRESENT");
             bad = 0;
-            g_nvn_asagiri_async_present = nvn_asagiri_native_parse(async_present, &bad);
+            g_nvn_asagiri_async_present = nvn_asagiri_async_present_parse(async_present, &bad);
             if (bad)
-                WARN("asagiri-async-present: '%s' is not 0 or 1, off\n", async_present ? async_present : "");
-            else if (g_nvn_asagiri_async_present)
-                LOG("asagiri-async-present: on (2-slot async display copy ring)\n");
+                WARN("asagiri-async-present: '%s' is not 0, 1 or 2, off\n", async_present ? async_present : "");
+            else if (g_nvn_asagiri_async_present == 1)
+                LOG("asagiri-async-present: 1 (2-slot async display copy ring)\n");
+            else if (g_nvn_asagiri_async_present == 2)
+                LOG("asagiri-async-present: 2 (2-slot deferred async display copy ring)\n");
             const char* lazy_watch = getenv("SNX_ARCEUS_ASAGIRI_LAZY_WATCH");
             bad = 0;
             g_nvn_asagiri_lazy_watch = nvn_asagiri_lazy_watch_parse(lazy_watch, &bad);

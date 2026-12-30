@@ -82,12 +82,12 @@ static asagiri_command_list mock_submission_lists[MOCK_MAX_LISTS];
 /* Display lifecycle. A mock wait delivers frame_done after submit returns, or the producer can finish inline. */
 static int target_inline, target_signals, target_waits, target_acquires, target_releases, target_copies;
 static int target_created, target_destroyed, target_no_memory, target_invalid, target_copy_failed;
-static int target_defer_done, target_close_admission, target_expected_waits;
+static int target_defer_done, target_defer_ready, target_close_admission, target_expected_waits;
 static int async_present_mode, async_present_fail;
 static int async_wait_calls, async_copy_calls;
 static u32 async_last_wait_slot, async_last_copy_slot;
 static int async_releases_at_destroy, async_destroys_at_destroy;
-static VkSemaphore async_slot_sems[2];
+static VkSemaphore async_slot_sems[2], async_submitted_sem;
 static asagiri_result target_result;
 static VkSemaphore target_ready;
 static const char target_name[] = "present:00000001abcdef90:00000007";
@@ -137,7 +137,8 @@ asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target)
     }
     if (target_result != ASAGIRI_RESULT_OK) return target_result;
     target->image = 0xf00d;
-    target->semaphore = (uintptr_t)target_ready + (target_invalid == 1);
+    const VkSemaphore expect_sem = async_present_mode && async_submitted_sem ? async_submitted_sem : target_ready;
+    target->semaphore = (uintptr_t)expect_sem + (target_invalid == 1);
     target->width = target_invalid == 2 ? 0 : 1280;
     target->height = 720;
     target->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -160,7 +161,8 @@ void vk_present_asagiri_wait_slot(u32 slot_idx) {
 }
 int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32 width, u32 height,
                              VkImageLayout* layout, const i32 crop[4]) {
-    CHECK(slot_idx < 2 && (uintptr_t)image == 0xf00d && ready == target_ready && width == 1280 && height == 720);
+    const VkSemaphore expect_sem = async_submitted_sem ? async_submitted_sem : target_ready;
+    CHECK(slot_idx < 2 && (uintptr_t)image == 0xf00d && ready == expect_sem && width == 1280 && height == 720);
     CHECK(*layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && !target_invalid);
     CHECK(crop[0] == 2 && crop[1] == 4 && crop[2] == 1000 && crop[3] == 700);
     async_copy_calls++;
@@ -247,9 +249,10 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
         CHECK(t && t->size == sizeof *t && t->version == ASAGIRI_INTERFACE_VERSION && !strcmp(t->name, target_name));
         CHECK(t->entry_layout == VK_IMAGE_LAYOUT_UNDEFINED && t->exit_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         CHECK(submission->signal_semaphore_count == 1 && signal_handle == (uintptr_t)target_ready);
+        async_submitted_sem = (VkSemaphore)(uintptr_t)signal_handle;
         mock_info.callbacks.range_gpu_written(NULL, 0x100080, 32);
         if (mock_submit_result == ASAGIRI_RESULT_OK) {
-            mock_info.callbacks.command_buffers_ready(NULL, submission->sync_token, NULL, 0);
+            if (!target_defer_ready) mock_info.callbacks.command_buffers_ready(NULL, submission->sync_token, NULL, 0);
             if (!target_defer_done) mock_info.callbacks.submission_done(NULL, submission->sync_token);
             if (!async_present_mode) {
                 mock_info.callbacks.frame_done(NULL, submission->frame_number - 1);
@@ -1155,8 +1158,143 @@ static void test_async_present(void) {
 
     async_present_fail = 0;
     async_present_mode = 0;
+    async_submitted_sem = VK_NULL_HANDLE;
     g_nvn_asagiri_async_present = 0;
     target_defer_done = 0;
+    target_ready = VK_NULL_HANDLE;
+    target_waits = target_signals = target_acquires = target_releases = target_created = target_destroyed = 0;
+    target_copies = 0;
+    mock_fences_waited = 0;
+}
+
+static void test_deferred_async_present(void) {
+    /* Strict parser accepts 0, 1, 2 and rejects anything else. */
+    int bad = 0;
+    CHECK(nvn_asagiri_async_present_parse(NULL, &bad) == 0 && !bad);
+    CHECK(nvn_asagiri_async_present_parse("", &bad) == 0 && !bad);
+    CHECK(nvn_asagiri_async_present_parse("0", &bad) == 0 && !bad);
+    CHECK(nvn_asagiri_async_present_parse("1", &bad) == 1 && !bad);
+    CHECK(nvn_asagiri_async_present_parse("2", &bad) == 2 && !bad);
+    CHECK(nvn_asagiri_async_present_parse("3", &bad) == 0 && bad == 1);
+    CHECK(nvn_asagiri_async_present_parse("-1", &bad) == 0 && bad == 1);
+    CHECK(nvn_asagiri_async_present_parse("yes", &bad) == 0 && bad == 1);
+
+    int shown = -1;
+    const uint64_t handle = 1;
+    NvnAsagiriSubmitReq req = {.is_frame_last = 1, .present_texture = 0x1abcdef90, .present_generation = 7,
+                               .present_crop = {2, 4, 1000, 700}, .presented = &shown};
+    g_nvn_asagiri_async_present = 2;
+    async_present_mode = 1;
+    async_present_fail = 0;
+    target_defer_done = 1;
+    target_defer_ready = 1;
+    target_inline = 0;
+    target_invalid = 0;
+    target_no_memory = 0;
+    target_result = ASAGIRI_RESULT_OK;
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    mock_serialize_calls = 0;
+    target_waits = target_signals = target_acquires = target_releases = target_created = target_destroyed = 0;
+    async_wait_calls = async_copy_calls = 0;
+    target_ready = async_submitted_sem = VK_NULL_HANDLE;
+
+    /* Frame 1 returns immediately while worker is still recording (0 waits, 0 display copies). */
+    CHECK(nvn_asagiri_submit_frame_ex(&req) && shown == 1);
+    const uint64_t tok1 = mock_submission.sync_token;
+    CHECK(target_waits == 0 && async_copy_calls == 0 && g_asagiri_deferred_present.active == 1);
+    CHECK(g_asagiri_present_pending == mock_submission.frame_number);
+
+    /* Intermediate non-present flush must NOT wait on or flush Frame 1's deferred present. */
+    NvnAsagiriSubmitReq flush_req = {.handles = &handle, .count = 1, .is_frame_last = 0};
+    mock_serialize_calls = 0;
+    CHECK(nvn_asagiri_submit_frame_ex(&flush_req) == 1);
+    const uint64_t flush_tok = mock_submission.sync_token;
+    CHECK(target_waits == 0 && async_copy_calls == 0 && g_asagiri_deferred_present.active == 1);
+    asagiri_cb_command_buffers_ready(NULL, flush_tok, NULL, 0);
+    asagiri_cb_submission_done(NULL, flush_tok);
+
+    /* Worker finishes Frame 1 while Guest prepares Frame 2 -> Frame 2 flushes Frame 1 with 0 waits. */
+    asagiri_cb_command_buffers_ready(NULL, tok1, NULL, 0);
+    asagiri_cb_submission_done(NULL, tok1);
+    CHECK(g_asagiri_present_pending == 0);
+    shown = -1;
+    CHECK(nvn_asagiri_submit_frame_ex(&req) && shown == 1);
+    const uint64_t tok2 = mock_submission.sync_token;
+    CHECK(target_waits == 0 && async_copy_calls == 1 && target_acquires == 1);
+    CHECK(g_asagiri_deferred_present.active == 1 && g_asagiri_present_pending == mock_submission.frame_number);
+
+    /* nvn_asagiri_drain_queue() flushes deferred Frame 2 to screen. */
+    asagiri_cb_command_buffers_ready(NULL, tok2, NULL, 0);
+    asagiri_cb_submission_done(NULL, tok2);
+    nvn_asagiri_drain_queue();
+    CHECK(async_copy_calls == 2 && target_acquires == 2 && g_asagiri_deferred_present.active == 0);
+
+    /* Frame 3 stays deferred; shutdown must flush Frame 3 (acquire+release+destroy) AND retire slots 0..1
+       BEFORE asagiri_destroy. */
+    shown = -1;
+    CHECK(nvn_asagiri_submit_frame_ex(&req) && shown == 1);
+    const uint64_t tok3 = mock_submission.sync_token;
+    CHECK(g_asagiri_deferred_present.active == 1 && async_copy_calls == 2);
+    asagiri_cb_command_buffers_ready(NULL, tok3, NULL, 0);
+    mock_fences_waited = 0;
+    nvn_asagiri_shutdown();
+    CHECK(g_asagiri_deferred_present.active == 0 && async_copy_calls == 2);
+    CHECK(mock_fences_waited == 2 && async_wait_calls == 2);
+    CHECK(target_acquires == 3 && target_releases == 3 && target_destroyed == 3);
+    CHECK(async_releases_at_destroy == 3 && async_destroys_at_destroy == 3);
+
+    /* Early present==1 refusal (vkCreateSemaphore OOM or bad generation) must flush prior deferred frame
+       so Frame N-1 never displays out of order after a legacy-replayed Frame N. */
+    start_asagiri();
+    target_waits = target_signals = target_acquires = target_releases = target_created = target_destroyed = 0;
+    async_wait_calls = async_copy_calls = 0;
+    target_ready = async_submitted_sem = VK_NULL_HANDLE;
+    shown = -1;
+    CHECK(nvn_asagiri_submit_frame_ex(&req) && shown == 1);
+    const uint64_t tok4 = mock_submission.sync_token;
+    asagiri_cb_command_buffers_ready(NULL, tok4, NULL, 0);
+    asagiri_cb_submission_done(NULL, tok4);
+    target_no_memory = 1;
+    CHECK(nvn_asagiri_submit_frame_ex(&req) == 0);
+    target_no_memory = 0;
+    CHECK(async_copy_calls == 1 && g_asagiri_deferred_present.active == 0);
+
+    shown = -1;
+    CHECK(nvn_asagiri_submit_frame_ex(&req) && shown == 1);
+    const uint64_t tok5 = mock_submission.sync_token;
+    asagiri_cb_command_buffers_ready(NULL, tok5, NULL, 0);
+    asagiri_cb_submission_done(NULL, tok5);
+    NvnAsagiriSubmitReq bad_req = req;
+    bad_req.present_generation = 0;
+    CHECK(nvn_asagiri_submit_frame_ex(&bad_req) == 0);
+    CHECK(async_copy_calls == 2 && g_asagiri_deferred_present.active == 0);
+    nvn_asagiri_shutdown();
+    CHECK(target_releases == 2 && target_destroyed == 2);
+
+    /* ASAGIRI_RESULT_UNSUPPORTED fallback drains deferred present cleanly with 0 leaked targets/semaphores. */
+    start_asagiri();
+    target_waits = target_signals = target_acquires = target_releases = target_created = target_destroyed = 0;
+    async_wait_calls = async_copy_calls = 0;
+    target_ready = async_submitted_sem = VK_NULL_HANDLE;
+    shown = -1;
+    CHECK(nvn_asagiri_submit_frame_ex(&req) && shown == 1);
+    const uint64_t tok6 = mock_submission.sync_token;
+    asagiri_cb_command_buffers_ready(NULL, tok6, NULL, 0);
+    asagiri_cb_submission_done(NULL, tok6);
+    mock_submit_result = ASAGIRI_RESULT_UNSUPPORTED;
+    CHECK(nvn_asagiri_submit_frame_ex(&req) == 0);
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    CHECK(g_asagiri_deferred_present.active == 0 && async_copy_calls == 1);
+    CHECK(target_releases == 1 && target_destroyed == 2); /* Frame 1 sem + failed Frame 2 sem */
+    nvn_asagiri_shutdown();
+    __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+
+    async_present_fail = 0;
+    async_present_mode = 0;
+    async_submitted_sem = VK_NULL_HANDLE;
+    g_nvn_asagiri_async_present = 0;
+    target_defer_done = 0;
+    target_defer_ready = 0;
     target_ready = VK_NULL_HANDLE;
     target_waits = target_signals = target_acquires = target_releases = target_created = target_destroyed = 0;
     target_copies = 0;
@@ -1302,6 +1440,8 @@ int main(void) {
     test_bulk_write_flush();
     start_asagiri();
     test_async_present();
+    start_asagiri();
+    test_deferred_async_present();
     start_asagiri();
     test_lazy_watch_and_dirty_sync();
     start_asagiri();

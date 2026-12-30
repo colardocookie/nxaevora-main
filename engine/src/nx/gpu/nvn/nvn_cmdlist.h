@@ -504,6 +504,16 @@ static inline int nvn_asagiri_native_parse(const char* text, int* bad) {
     if (bad) *bad = 1;
     return 0;
 }
+/* Strict fail-closed parser for SNX_ARCEUS_ASAGIRI_ASYNC_PRESENT: NULL, "", "0" -> 0, "1" -> 1, "2" -> 2, else *bad = 1. */
+static inline int nvn_asagiri_async_present_parse(const char* text, int* bad) {
+    if (bad) *bad = 0;
+    if (!text || !*text) return 0;
+    if (text[0] == '0' && text[1] == '\0') return 0;
+    if (text[0] == '1' && text[1] == '\0') return 1;
+    if (text[0] == '2' && text[1] == '\0') return 2;
+    if (bad) *bad = 1;
+    return 0;
+}
 /* Strict fail-closed parser for SNX_ARCEUS_ASAGIRI_LAZY_WATCH: NULL, "", "0" -> 0, "1" -> 1, "2" -> 2, else *bad = 1. */
 static inline int nvn_asagiri_lazy_watch_parse(const char* text, int* bad) {
     if (bad) *bad = 0;

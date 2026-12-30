@@ -118,6 +118,14 @@ typedef struct {
 } AsagiriAsyncSlot;
 static AsagiriAsyncSlot g_asagiri_async_slots[ASAGIRI_ASYNC_PRESENT_SLOTS];
 static uint32_t g_asagiri_async_next;
+typedef struct {
+    int active;
+    uint64_t frame_number;
+    char name[sizeof "present:0000000000000000:00000000"];
+    VkSemaphore ready;
+    i32 crop[4];
+} AsagiriDeferredPresent;
+static AsagiriDeferredPresent g_asagiri_deferred_present;
 static OwnWatchLiveSpan* g_asagiri_live_snap;
 static size_t g_asagiri_live_snap_cap;
 static OwnWatchSpan* g_asagiri_new_spans;
@@ -1776,7 +1784,10 @@ static void asagiri_async_slot_retire(asagiri* instance, uint32_t slot_idx) {
     *slot = (AsagiriAsyncSlot){0};
 }
 
+static void asagiri_deferred_present_flush(asagiri* instance, int show_on_screen);
+
 static void asagiri_async_present_drain(asagiri* instance) {
+    asagiri_deferred_present_flush(instance, 0);
     for (uint32_t i = 0; i < ASAGIRI_ASYNC_PRESENT_SLOTS; i++) asagiri_async_slot_retire(instance, i);
     g_asagiri_async_next = 0;
 }
@@ -1942,7 +1953,13 @@ static int asagiri_drain_admitted(int wait_recording) {
    to legacy replay must also follow accepted work still being recorded. */
 static void asagiri_drain(int wait_recording) {
     if (!asagiri_call_enter()) return;
-    if (nvn_asagiri_active() && g_vk.dev) asagiri_drain_admitted(wait_recording);
+    if (nvn_asagiri_active() && g_vk.dev) {
+        asagiri_drain_admitted(wait_recording);
+        if (wait_recording && g_asagiri_deferred_present.active) {
+            asagiri* instance = asagiri_instance_load();
+            if (instance) asagiri_deferred_present_flush(instance, 1);
+        }
+    }
     asagiri_call_leave();
 }
 
@@ -2073,6 +2090,33 @@ static int asagiri_present(asagiri* instance, const char* name, VkSemaphore read
     if (complete) vkDestroySemaphore(g_vk.dev, ready, NULL);
     else WARN("asagiri: cannot confirm display signal completion, retaining semaphore\n");
     return shown;
+}
+
+static void asagiri_deferred_present_flush(asagiri* instance, int show_on_screen) {
+    if (!g_asagiri_deferred_present.active) return;
+    AsagiriDeferredPresent dp = g_asagiri_deferred_present;
+    g_asagiri_deferred_present = (AsagiriDeferredPresent){0};
+    if (show_on_screen) {
+        (void)asagiri_present(instance, dp.name, dp.ready, dp.crop);
+        return;
+    }
+    pm_lock(&g_asagiri_in_flight_lock);
+    while (g_asagiri_present_pending)
+        pc_wait(&g_asagiri_present_done, &g_asagiri_in_flight_lock, -1);
+    pm_unlock(&g_asagiri_in_flight_lock);
+    const int complete = asagiri_drain_admitted(0);
+    if (instance) {
+        asagiri_target target = {.size = sizeof target, .version = ASAGIRI_INTERFACE_VERSION, .name = dp.name};
+        if (asagiri_target_acquire(instance, &target) == ASAGIRI_RESULT_OK) {
+            const asagiri_result released = asagiri_target_release(instance, &target);
+            if (released != ASAGIRI_RESULT_OK)
+                WARN("asagiri: release of %s failed (result %d)\n", dp.name, (int)released);
+        }
+    }
+    if (dp.ready && g_vk.dev) {
+        if (complete) vkDestroySemaphore(g_vk.dev, dp.ready, NULL);
+        else WARN("asagiri: cannot confirm display signal completion, retaining semaphore\n");
+    }
 }
 
 static int asagiri_sweep_buf_reserve(size_t need) {
@@ -2267,10 +2311,14 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     asagiri* instance = asagiri_instance_load();
     if (!instance || !nvn_asagiri_active() || nvn_asagiri_fallen_back()) return 0;
     const int present = req->present_texture != 0;
-    if (present && (!req->is_frame_last || !req->present_generation || req->signal_semaphore)) return 0;
+    if (present && (!req->is_frame_last || !req->present_generation || req->signal_semaphore)) {
+        asagiri_deferred_present_flush(instance, 1);
+        return 0;
+    }
     if (!count && !present) return 0;
     if (count && !handles) {
         WARN("asagiri: submit frame refused: no handles\n");
+        if (present) asagiri_deferred_present_flush(instance, 1);
         return 0;
     }
     AsagiriSubmitScratch scratch;
@@ -2278,6 +2326,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (!entry || !asagiri_scratch_take(count, &scratch)) {
         WARN("asagiri: out of memory for %u frame handles\n", count);
         free(entry);
+        if (present) asagiri_deferred_present_flush(instance, 1);
         return 0;
     }
     NvnAsagiriBuffer* buffers = scratch.buffers;
@@ -2288,6 +2337,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         WARN("asagiri: cannot acquire submission fence (result %d)\n", (int)fence_result);
         free(entry);
         asagiri_scratch_put(&scratch);
+        if (present) asagiri_deferred_present_flush(instance, 1);
         return 0;
     }
     NvnListStore* store = nvn_asagiri_lists_store();
@@ -2356,9 +2406,17 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
             asagiri_scratch_put(&scratch);
             asagiri_fence_release(fence, 1);
             free(entry);
+            asagiri_deferred_present_flush(instance, 1);
             return 0;
         }
     }
+    vk_rec_sync();
+    u32 submit_wseen = 0;
+    int prepare_ran_epoch = 0;
+    const int lazy_ww_ok = asagiri_lazy_watch_prepare(instance, &submit_wseen, &prepare_ran_epoch);
+    /* Flush any prior deferred present only after serialize and lazy-watch prepare so
+       Frame N-1's worker recording overlaps with Guest Frame N and Frame N's bridge setup. */
+    if (present) asagiri_deferred_present_flush(instance, 1);
     const uint64_t frame_number = g_asagiri_frame_number + 1;
     const asagiri_vulkan_handle wait = req->wait_semaphore;
     const asagiri_vulkan_handle signal = present ? (uint64_t)(uintptr_t)ready_sem : req->signal_semaphore;
@@ -2393,10 +2451,6 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     g_asagiri_current_submission = entry;
     if (present) g_asagiri_present_pending = frame_number;
     pm_unlock(&g_asagiri_in_flight_lock);
-    vk_rec_sync();
-    u32 submit_wseen = 0;
-    int prepare_ran_epoch = 0;
-    const int lazy_ww_ok = asagiri_lazy_watch_prepare(instance, &submit_wseen, &prepare_ran_epoch);
     own_watch_begin();
     const uint64_t sub_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     const asagiri_result result = asagiri_submission_submit(instance, &submission, &reason);
@@ -2454,8 +2508,17 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (result == ASAGIRI_RESULT_OK) {
         if (sync_done_seen && req->has_syncpoint) syncpt_incr(req->syncpoint_id);
         if (present) {
-            const int shown = asagiri_present(instance, name, ready_sem, req->present_crop);
-            if (req->presented) *req->presented = shown;
+            if (g_nvn_asagiri_async_present >= 2) {
+                g_asagiri_deferred_present.active = 1;
+                g_asagiri_deferred_present.frame_number = frame_number;
+                snprintf(g_asagiri_deferred_present.name, sizeof g_asagiri_deferred_present.name, "%s", name);
+                g_asagiri_deferred_present.ready = ready_sem;
+                memcpy(g_asagiri_deferred_present.crop, req->present_crop, sizeof g_asagiri_deferred_present.crop);
+                if (req->presented) *req->presented = 1;
+            } else {
+                const int shown = asagiri_present(instance, name, ready_sem, req->present_crop);
+                if (req->presented) *req->presented = shown;
+            }
         }
         if (req->is_frame_last) {
             g_asagiri_frame_number++;
