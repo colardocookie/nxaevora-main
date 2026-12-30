@@ -168,6 +168,7 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
     (void)side;
     (void)ser;
     if (!out) return 0;
+    free(out->data);
     out->data = malloc(8);
     if (!out->data) return 0;
     memset(out->data, 0x5a, 8);

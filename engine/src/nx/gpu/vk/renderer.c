@@ -1232,10 +1232,11 @@ static void vkr_refresh(void) {
     }
     last = now;
     vk_render_end();
-    if (acquired)
-        vk_present_external_image((VkImage)(uintptr_t)target.image, (VkSemaphore)(uintptr_t)target.semaphore,
-                                  &target.layout, target.width, target.height, 0, 0);
-    else
+    if (acquired) {
+        if (vk_present_external_image((VkImage)(uintptr_t)target.image, (VkSemaphore)(uintptr_t)target.semaphore,
+                                      &target.layout, target.width, target.height, 0, 0))
+            vk_finish();
+    } else
         show(g_last, g_last_w, g_last_h, g_last_transform, 0);
     vk_unlock();
     if (acquired) nvn_asagiri_target_release(&target);

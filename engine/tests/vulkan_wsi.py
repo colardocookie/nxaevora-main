@@ -49,6 +49,7 @@ HEAD = r'''
 #define FRAMES 1200
 
 typedef int VkSemaphore, VkSwapchainKHR, VkResult;
+typedef uint64_t VkImage;
 typedef uint64_t u64;
 typedef uint32_t u32;
 typedef pthread_mutex_t PMutex;
@@ -143,6 +144,26 @@ static void* rec_push(void (*fn)(const void*), u64 size) {
 static void publish(void) { assert(!held); }
 static void vk_queue_lock(void) {}
 static void vk_queue_unlock(void) {}
+static void vk_finish(void) {}
+#define NVN_ASAGIRI_PRESENT_TARGET_NAME "present"
+typedef struct {
+    const char* name;
+    uint64_t image;
+    uint64_t semaphore;
+    u32 layout, width, height;
+} NvnAsagiriTarget;
+static int nvn_asagiri_active(void) { return 0; }
+static int nvn_asagiri_fallen_back(void) { return 0; }
+static int nvn_asagiri_target_acquire(const char* name, NvnAsagiriTarget* target) {
+    (void)name; (void)target;
+    return 0;
+}
+static void nvn_asagiri_target_release(NvnAsagiriTarget* target) { (void)target; }
+static int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout, u32 w, u32 h, u32 transform,
+                                     int game) {
+    (void)image; (void)semaphore; (void)layout; (void)w; (void)h; (void)transform; (void)game;
+    return 0;
+}
 static VkResult vk_rec_present_result(void);
 '''
 
