@@ -3553,6 +3553,78 @@ static int page_written(u64 pg, u32 since) {
     u64 l = pg >> (WW_LEAF_SHIFT - 12);
     return g_wleaf_max[l] > since && (!g_wleaf[l] || g_wleaf[l]->page[pg & (WW_LEAF_PAGES - 1)] > since);
 }
+/* Calls fn(user, at, n) for each contiguous dirty run of [host, host + len) with write clock > since,
+   skipping clean 256 KiB leaves and 16 KiB sub-leaves. Caller holds vk_lock after sweep. */
+void vk_ww_written_runs(const u8* host, u64 len, u32 since, void (*fn)(void* user, u64 at, u64 n), void* user) {
+    if (g_ww <= 0 || !host || !len || !g_mem || !fn) return;
+    const uintptr_t base = (uintptr_t)g_mem;
+    const uintptr_t p = (uintptr_t)host;
+    if (p < base || (u64)(p - base) >= AS_SIZE) return;
+    const u64 o = (u64)(p - base);
+    const u64 clamped = len > AS_SIZE - o ? AS_SIZE - o : len;
+    const u64 first = o >> 12, last = (o + clamped - 1u) >> 12;
+    u64 run_pg = 0, pg = first;
+    int in = 0;
+    while (pg <= last) {
+        const u64 l = pg >> (WW_LEAF_SHIFT - 12);
+        const u64 lend = (l + 1u) << (WW_LEAF_SHIFT - 12);
+        const u64 end = last + 1u < lend ? last + 1u : lend;
+        if (g_wleaf_max[l] <= since) {
+            if (in) {
+                const u64 a = (run_pg << 12) > o ? (run_pg << 12) - o : 0;
+                const u64 b = (pg << 12) < o + clamped ? (pg << 12) - o : clamped;
+                if (b > a) fn(user, a, b - a);
+                in = 0;
+            }
+            pg = end;
+            continue;
+        }
+        if (!g_wleaf[l]) {
+            if (!in) {
+                run_pg = pg;
+                in = 1;
+            }
+            pg = end;
+            continue;
+        }
+        const WwLeaf* leaf = g_wleaf[l];
+        while (pg < end) {
+            u64 limit = end;
+            if (g_perf_ww_fast & VK_WW_FAST_SUBLEAF) {
+                const u32 sub = (u32)(pg & (WW_LEAF_PAGES - 1u)) >> WW_SUB_SHIFT;
+                const u64 next = ((pg >> WW_SUB_SHIFT) + 1u) << WW_SUB_SHIFT;
+                if (leaf->sub[sub] <= since) {
+                    if (in) {
+                        const u64 a = (run_pg << 12) > o ? (run_pg << 12) - o : 0;
+                        const u64 b = (pg << 12) < o + clamped ? (pg << 12) - o : clamped;
+                        if (b > a) fn(user, a, b - a);
+                        in = 0;
+                    }
+                    pg = next < end ? next : end;
+                    continue;
+                }
+                if (next < limit) limit = next;
+            }
+            for (; pg < limit; pg++) {
+                const int w = leaf->page[pg & (WW_LEAF_PAGES - 1u)] > since;
+                if (w && !in) {
+                    run_pg = pg;
+                    in = 1;
+                } else if (!w && in) {
+                    const u64 a = (run_pg << 12) > o ? (run_pg << 12) - o : 0;
+                    const u64 b = (pg << 12) < o + clamped ? (pg << 12) - o : clamped;
+                    if (b > a) fn(user, a, b - a);
+                    in = 0;
+                }
+            }
+        }
+    }
+    if (in) {
+        const u64 a = (run_pg << 12) > o ? (run_pg << 12) - o : 0;
+        const u64 b = (pg << 12) < o + clamped ? (pg << 12) - o : clamped;
+        if (b > a) fn(user, a, b - a);
+    }
+}
 static void written_runs(const u8* host, u64 len, u32 since, void (*fn)(void*, u64, u64), void* user) {
     u64 o = (u64)(host - g_mem), first = o >> 12, last = (o + len - 1) >> 12, run = 0, pg;
     int in = 0;

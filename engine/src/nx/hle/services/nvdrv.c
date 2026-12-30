@@ -445,6 +445,19 @@ void gmmu_pieces(u64 gva, u64 size, void (*fn)(void* ctx, u64 gva, u64 cpu, u64 
     }
     pm_unlock(&g_host.nvdrv.alias_lock);
 }
+size_t gmmu_snapshot_runs(GmmuRunSpan* out, size_t cap) {
+    pm_lock(&g_host.nvdrv.alias_lock);
+    const size_t n = (size_t)g_hle.nvdrv.ngruns;
+    const size_t copy = out && cap < n ? cap : (out ? n : 0u);
+    for (size_t i = 0; i < copy; i++) {
+        const GRun* r = &g_hle.nvdrv.gruns[i];
+        out[i].gva = r->gpage << GMMU_PAGE_BITS;
+        out[i].cpu = r->cpage << GMMU_PAGE_BITS;
+        out[i].size = r->pages << GMMU_PAGE_BITS;
+    }
+    pm_unlock(&g_host.nvdrv.alias_lock);
+    return n;
+}
 void gmmu_map(u64 gva, u64 cpu, u64 size) {
     u64 first, last, p;
     if (!size) return;

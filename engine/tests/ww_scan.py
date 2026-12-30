@@ -147,6 +147,47 @@ static void sweep_hosts(void) {
     assert(vk_ww_sweep_hosts(hosts, lens, 1, 1) == 0 && !g_ww);
     for (unsigned l = 0; l < N; l++) assert(!g_wleaf_busy[l]);
 }
+static struct { u64 at, n; } wr_runs[16];
+static int wr_count;
+static void wr_cb(void* user, u64 at, u64 n) {
+    (void)user;
+    assert(wr_count < 16);
+    wr_runs[wr_count].at = at;
+    wr_runs[wr_count].n = n;
+    wr_count++;
+}
+static void written_runs_test(void) {
+    for (int sub = 0; sub < 2; sub++) {
+        reset(sub ? VK_WW_FAST_SUBLEAF : 0);
+        for (unsigned l = 0; l < 6; l++) {
+            free(g_wleaf[l]);
+            g_wleaf[l] = NULL;
+            g_wleaf_max[l] = 0;
+        }
+        /* Leaf 0: clean (skipped in O(1)). Leaf 1: pages 1, 2 and page 20 dirty. Leaf 2+3: whole-dirty (!g_wleaf). */
+        g_wleaf[1] = calloc(1, sizeof(WwLeaf));
+        assert(g_wleaf[1]);
+        g_wleaf_max[1] = 20;
+        g_wleaf[1]->page[1] = 20;
+        g_wleaf[1]->page[2] = 20;
+        g_wleaf[1]->page[20] = 20;
+        g_wleaf[1]->sub[0] = 20;
+        g_wleaf[1]->sub[20 >> WW_SUB_SHIFT] = 20;
+        g_wleaf_max[2] = 20; /* whole leaf 2 dirty */
+        g_wleaf_max[3] = 20; /* whole leaf 3 dirty -> merges with leaf 2 */
+        g_wleaf_max[4] = 5;  /* <= since (10): skipped */
+        wr_count = 0;
+        vk_ww_written_runs(g_mem + 128u, 5u * LEAF - 128u, 10u, wr_cb, NULL);
+        assert(wr_count == 3);
+        assert(wr_runs[0].at == LEAF + 4096u - 128u && wr_runs[0].n == 8192u);
+        assert(wr_runs[1].at == LEAF + 20u * 4096u - 128u && wr_runs[1].n == 4096u);
+        assert(wr_runs[2].at == 2u * LEAF - 128u && wr_runs[2].n == 2u * LEAF);
+        /* Unaligned end clipping inside a dirty page. */
+        wr_count = 0;
+        vk_ww_written_runs(g_mem + LEAF + 4096u + 512u, 4096u, 10u, wr_cb, NULL);
+        assert(wr_count == 1 && wr_runs[0].at == 0 && wr_runs[0].n == 4096u);
+    }
+}
 int main(void) {
     for (int mode = 0; mode < 16; mode++) {
         reset(mode);
@@ -181,6 +222,7 @@ int main(void) {
     }
     busy();
     sweep_hosts();
+    written_runs_test();
     for (unsigned l = 0; l < N; l++) free(g_wleaf[l]);
 }
 """

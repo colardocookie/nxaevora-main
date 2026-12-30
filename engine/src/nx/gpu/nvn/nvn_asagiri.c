@@ -126,6 +126,14 @@ typedef struct {
     i32 crop[4];
 } AsagiriDeferredPresent;
 static AsagiriDeferredPresent g_asagiri_deferred_present;
+typedef struct {
+    u64 start, end;
+} AsagiriGvaInterval;
+typedef struct {
+    u64 gva;
+    const u8* host;
+    u64 len;
+} AsagiriMappedRun;
 static OwnWatchLiveSpan* g_asagiri_live_snap;
 static size_t g_asagiri_live_snap_cap;
 static OwnWatchSpan* g_asagiri_new_spans;
@@ -133,6 +141,16 @@ static size_t g_asagiri_new_spans_cap;
 static const u8** g_asagiri_sweep_hosts;
 static u64* g_asagiri_sweep_lens;
 static size_t g_asagiri_sweep_cap;
+static GmmuRunSpan* g_asagiri_gmmu_runs;
+static size_t g_asagiri_gmmu_runs_cap;
+static AsagiriMappedRun* g_asagiri_mapped_runs;
+static size_t g_asagiri_mapped_runs_cap;
+static AsagiriGvaInterval* g_asagiri_ww_dirty;
+static size_t g_asagiri_ww_dirty_cap;
+static AsagiriGvaInterval* g_asagiri_clean_lazy;
+static size_t g_asagiri_clean_lazy_cap;
+static u32 g_asagiri_ww_buf_clock;
+static int g_asagiri_ww_buf_has_clock;
 
 static asagiri* g_asagiri_instance;
 static int g_asagiri_active;
@@ -1481,6 +1499,8 @@ static uint64_t g_asagiri_rb_sub_ns;
 static uint64_t g_asagiri_rb_pw_ns;
 static uint64_t g_asagiri_rb_pr_ns;
 static uint64_t g_asagiri_rb_pc_ns;
+static uint64_t g_asagiri_rb_ww_buf_ns;
+static uint64_t g_asagiri_rb_ww_buf_inv_calls;
 
 static uint64_t asagiri_mono_ns(void) {
 #if defined(_WIN32)
@@ -1559,21 +1579,24 @@ static void asagiri_rb_profile_frame_tick(void) {
     const uint64_t pw_ns = __atomic_exchange_n(&g_asagiri_rb_pw_ns, 0, __ATOMIC_RELAXED);
     const uint64_t pr_ns = __atomic_exchange_n(&g_asagiri_rb_pr_ns, 0, __ATOMIC_RELAXED);
     const uint64_t pc_ns = __atomic_exchange_n(&g_asagiri_rb_pc_ns, 0, __ATOMIC_RELAXED);
+    const uint64_t ww_buf_ns = __atomic_exchange_n(&g_asagiri_rb_ww_buf_ns, 0, __ATOMIC_RELAXED);
+    const uint64_t ww_buf_inv_calls = __atomic_exchange_n(&g_asagiri_rb_ww_buf_inv_calls, 0, __ATOMIC_RELAXED);
     OwnWatchProfile wp = {0};
     own_watch_profile_take(&wp);
     const double inv_f = frames ? 1.0 / (double)frames : 1.0;
     LOG("asagiri-rb-profile: frames=%llu rb_calls=%llu all=%llu flush_bulk=%llu mempool_inv=%llu "
         "buf_inv=%llu own_watch_acq=%llu gmem_read=%llu other=%llu total_entries=%llu inv_skip=%llu/%llu "
         "lazy_sync_us=%.1f(ww=%.1f inv=%.1f sub=%.1f dirty=%.1f inv_c=%.1f) lazy_pub_us=%.1f lazy_new_n=%.1f "
-        "lazy_live_n=%llu acq_us=%.1f(lock=%.1f wait=%.1f land=%.1f gmem=%.1f hits=%.1f) acq_calls=%.1f acq_fp=%.1f "
-        "frame_us(ser=%.1f(gen=%.1f) sub=%.1f pw=%.1f pr=%.1f pc=%.1f)\n",
+        "lazy_live_n=%llu ww_buf_us=%.1f ww_buf_inv_c=%.1f acq_us=%.1f(lock=%.1f wait=%.1f land=%.1f gmem=%.1f "
+        "hits=%.1f) acq_calls=%.1f acq_fp=%.1f frame_us(ser=%.1f(gen=%.1f) sub=%.1f pw=%.1f pr=%.1f pc=%.1f)\n",
         (unsigned long long)frames, (unsigned long long)total, (unsigned long long)all, (unsigned long long)c_flush,
         (unsigned long long)c_mp, (unsigned long long)c_buf, (unsigned long long)c_acq, (unsigned long long)c_gmem,
         (unsigned long long)c_other, (unsigned long long)entries, (unsigned long long)skip_mp,
         (unsigned long long)skip_buf, (double)lazy_sync_ns * inv_f / 1000.0, (double)lazy_ww_ns * inv_f / 1000.0,
         (double)lazy_inv_ns * inv_f / 1000.0, (double)lazy_submits * inv_f, (double)lazy_dirty_n * inv_f,
         (double)lazy_inv_calls * inv_f, (double)lazy_pub_ns * inv_f / 1000.0, (double)lazy_new_n * inv_f,
-        (unsigned long long)lazy_live_n, (double)wp.acq_ns * inv_f / 1000.0, (double)wp.acq_lock_ns * inv_f / 1000.0,
+        (unsigned long long)lazy_live_n, (double)ww_buf_ns * inv_f / 1000.0, (double)ww_buf_inv_calls * inv_f,
+        (double)wp.acq_ns * inv_f / 1000.0, (double)wp.acq_lock_ns * inv_f / 1000.0,
         (double)wp.acq_wait_ns * inv_f / 1000.0, (double)wp.acq_land_ns * inv_f / 1000.0,
         (double)land_gmem_ns * inv_f / 1000.0, (double)wp.acq_hits * inv_f, (double)wp.acq_calls * inv_f,
         (double)wp.acq_fp * inv_f, (double)ser_ns * inv_f / 1000.0, (double)ser_gen_ns * inv_f / 1000.0,
@@ -1767,6 +1790,8 @@ int nvn_asagiri_start(void) {
     own_watch_profile_set(g_asagiri_profile_on);
     g_asagiri_rb_last_ms = 0;
     g_asagiri_rb_frames = 0;
+    g_asagiri_ww_buf_clock = 0;
+    g_asagiri_ww_buf_has_clock = 0;
     own_watch_set_acquire_bulk(asagiri_land_bulk_generic);
     asagiri_instance_store(instance);
     asagiri_active_store(1);
@@ -1875,6 +1900,20 @@ void nvn_asagiri_shutdown(void) {
     free(g_asagiri_sweep_lens);
     g_asagiri_sweep_lens = NULL;
     g_asagiri_sweep_cap = 0;
+    free(g_asagiri_gmmu_runs);
+    g_asagiri_gmmu_runs = NULL;
+    g_asagiri_gmmu_runs_cap = 0;
+    free(g_asagiri_mapped_runs);
+    g_asagiri_mapped_runs = NULL;
+    g_asagiri_mapped_runs_cap = 0;
+    free(g_asagiri_ww_dirty);
+    g_asagiri_ww_dirty = NULL;
+    g_asagiri_ww_dirty_cap = 0;
+    free(g_asagiri_clean_lazy);
+    g_asagiri_clean_lazy = NULL;
+    g_asagiri_clean_lazy_cap = 0;
+    g_asagiri_ww_buf_clock = 0;
+    g_asagiri_ww_buf_has_clock = 0;
     __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
 }
 
@@ -2184,10 +2223,286 @@ static int asagiri_dirty_cmp_gva(const void* a, const void* b) {
     return 0;
 }
 
+static int asagiri_interval_cmp(const void* a, const void* b) {
+    const AsagiriGvaInterval* x = (const AsagiriGvaInterval*)a;
+    const AsagiriGvaInterval* y = (const AsagiriGvaInterval*)b;
+    if (x->start != y->start) return x->start < y->start ? -1 : 1;
+    if (x->end != y->end) return x->end < y->end ? -1 : 1;
+    return 0;
+}
+
+static size_t asagiri_interval_sort_merge(AsagiriGvaInterval* arr, size_t n) {
+    if (n <= 1u) return n;
+    qsort(arr, n, sizeof *arr, asagiri_interval_cmp);
+    size_t out = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (arr[i].end <= arr[i].start) continue;
+        if (out && arr[i].start <= arr[out - 1u].end) {
+            if (arr[i].end > arr[out - 1u].end) arr[out - 1u].end = arr[i].end;
+        } else {
+            arr[out++] = arr[i];
+        }
+    }
+    return out;
+}
+
+static int asagiri_interval_push(AsagiriGvaInterval** buf, size_t* count, size_t* cap, u64 start, u64 end) {
+    if (end <= start) return 1;
+    if (*count && start <= (*buf)[*count - 1u].end && end >= (*buf)[*count - 1u].start) {
+        if (start < (*buf)[*count - 1u].start) (*buf)[*count - 1u].start = start;
+        if (end > (*buf)[*count - 1u].end) (*buf)[*count - 1u].end = end;
+        return 1;
+    }
+    if (*count == *cap) {
+        size_t next_cap = *cap ? *cap * 2u : 128u;
+        if (next_cap > SIZE_MAX / sizeof **buf) return 0;
+        AsagiriGvaInterval* next = realloc(*buf, next_cap * sizeof *next);
+        if (!next) return 0;
+        *buf = next;
+        *cap = next_cap;
+    }
+    (*buf)[(*count)++] = (AsagiriGvaInterval){start, end};
+    return 1;
+}
+
+static int asagiri_mapped_run_push(AsagiriMappedRun** buf, size_t* count, size_t* cap, u64 gva, const u8* host,
+                                   u64 len) {
+    if (!host || !len) return 1;
+    if (*count == *cap) {
+        size_t next_cap = *cap ? *cap * 2u : 128u;
+        if (next_cap > SIZE_MAX / sizeof **buf) return 0;
+        AsagiriMappedRun* next = realloc(*buf, next_cap * sizeof *next);
+        if (!next) return 0;
+        *buf = next;
+        *cap = next_cap;
+    }
+    (*buf)[(*count)++] = (AsagiriMappedRun){gva, host, len};
+    return 1;
+}
+
+typedef struct {
+    u64 run_gva;
+    AsagiriGvaInterval** out;
+    size_t* count;
+    size_t* cap;
+    int oom;
+} AsagiriWwDirtyCtx;
+
+static void asagiri_ww_dirty_cb(void* user, u64 at, u64 n) {
+    AsagiriWwDirtyCtx* ctx = (AsagiriWwDirtyCtx*)user;
+    if (ctx->oom || !n) return;
+    const u64 start = ctx->run_gva + at;
+    const u64 end = n > UINT64_MAX - start ? UINT64_MAX : start + n;
+    if (!asagiri_interval_push(ctx->out, ctx->count, ctx->cap, start, end)) ctx->oom = 1;
+}
+
+/* Unified write-watch preparation for SNX_ARCEUS_ASAGIRI_WW_BUFFERS=1: sweeps live lazy-watch spans
+   and all mapped GMMU runs in one vk_ww_sweep_hosts call, then subtracts clean GPU-written spans
+   before emitting asagiri_range_need_write so range_table stays intact while shared pages re-hash. */
+static int asagiri_ww_buf_prepare(asagiri* instance, u32* out_wseen, int* out_ran_epoch, int* out_ww_buf_failed) {
+    const uint64_t t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
+    const int lazy_on = g_nvn_asagiri_lazy_watch != 0;
+    if (g_asagiri_profile_on && lazy_on) __atomic_fetch_add(&g_asagiri_rb_lazy_submits, 1, __ATOMIC_RELAXED);
+
+    size_t live_n = 0;
+    if (lazy_on && __atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE))
+        live_n = own_watch_snapshot_live(&g_asagiri_live_snap, &g_asagiri_live_snap_cap);
+    if (g_asagiri_profile_on && lazy_on) __atomic_store_n(&g_asagiri_rb_lazy_live_n, (uint64_t)live_n, __ATOMIC_RELAXED);
+
+    size_t gmmu_n = gmmu_snapshot_runs(g_asagiri_gmmu_runs, g_asagiri_gmmu_runs_cap);
+    while (gmmu_n > g_asagiri_gmmu_runs_cap) {
+        size_t next_cap = g_asagiri_gmmu_runs_cap ? g_asagiri_gmmu_runs_cap : 128u;
+        while (next_cap < gmmu_n) {
+            if (next_cap > SIZE_MAX / 2u / sizeof *g_asagiri_gmmu_runs) {
+                next_cap = gmmu_n;
+                break;
+            }
+            next_cap *= 2u;
+        }
+        if (next_cap > SIZE_MAX / sizeof *g_asagiri_gmmu_runs) {
+            *out_ww_buf_failed = 1;
+            return 0;
+        }
+        GmmuRunSpan* next = realloc(g_asagiri_gmmu_runs, next_cap * sizeof *next);
+        if (!next) {
+            *out_ww_buf_failed = 1;
+            return 0;
+        }
+        g_asagiri_gmmu_runs = next;
+        g_asagiri_gmmu_runs_cap = next_cap;
+        gmmu_n = gmmu_snapshot_runs(g_asagiri_gmmu_runs, g_asagiri_gmmu_runs_cap);
+    }
+
+    size_t mapped_n = 0;
+    for (size_t i = 0; i < gmmu_n; i++) {
+        const GmmuRunSpan r = g_asagiri_gmmu_runs[i];
+        u64 off = 0;
+        while (off < r.size) {
+            u64 cpu = 0;
+            const u64 n = gmmu_run(r.gva + off, r.size - off, &cpu);
+            if (!n) {
+                const u64 step = GMMU_PAGE_SIZE - ((r.gva + off) & GMMU_PAGE_MASK);
+                off += step < r.size - off ? step : r.size - off;
+                continue;
+            }
+            const u8* host = gmem_host(r.gva + off, n);
+            if (host && !asagiri_mapped_run_push(&g_asagiri_mapped_runs, &mapped_n, &g_asagiri_mapped_runs_cap,
+                                                 r.gva + off, host, n)) {
+                *out_ww_buf_failed = 1;
+                return 0;
+            }
+            off += n;
+        }
+    }
+
+    const size_t total_n = live_n + mapped_n;
+    if (total_n && !asagiri_sweep_buf_reserve(total_n)) {
+        *out_ww_buf_failed = 1;
+        return 0;
+    }
+    for (size_t i = 0; i < live_n; i++) {
+        g_asagiri_sweep_hosts[i] = gmem_host(g_asagiri_live_snap[i].gva, g_asagiri_live_snap[i].size);
+        g_asagiri_sweep_lens[i] = g_asagiri_live_snap[i].size;
+    }
+    for (size_t i = 0; i < mapped_n; i++) {
+        g_asagiri_sweep_hosts[live_n + i] = g_asagiri_mapped_runs[i].host;
+        g_asagiri_sweep_lens[live_n + i] = g_asagiri_mapped_runs[i].len;
+    }
+
+    OwnWatchLiveSpan stack_dirty[64];
+    OwnWatchLiveSpan* dirty_lazy = stack_dirty;
+    size_t dirty_lazy_n = 0, dirty_lazy_cap = 64u;
+    size_t clean_lazy_n = 0, ww_dirty_n = 0;
+    int alloc_oom = 0;
+
+    const uint64_t ww_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
+    vk_lock();
+    if (!vk_ww_ensure_active() || !vk_ww_sweep_hosts(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, total_n, 1)) {
+        vk_unlock();
+        if (dirty_lazy != stack_dirty) free(dirty_lazy);
+        *out_ww_buf_failed = 1;
+        return 0;
+    }
+    *out_ran_epoch = 1;
+    for (size_t i = 0; i < live_n; i++) {
+        const OwnWatchLiveSpan* s = &g_asagiri_live_snap[i];
+        const u8* host = g_asagiri_sweep_hosts[i];
+        if (!host || vk_written_since(host, s->size, s->wseen) != 0) {
+            if (dirty_lazy_n == dirty_lazy_cap) {
+                const size_t next_cap = dirty_lazy_cap * 2u;
+                OwnWatchLiveSpan* next = dirty_lazy == stack_dirty ? malloc(next_cap * sizeof *next)
+                                                                   : realloc(dirty_lazy, next_cap * sizeof *next);
+                if (!next) {
+                    alloc_oom = 1;
+                    break;
+                }
+                if (dirty_lazy == stack_dirty) memcpy(next, stack_dirty, dirty_lazy_n * sizeof *next);
+                dirty_lazy = next;
+                dirty_lazy_cap = next_cap;
+            }
+            dirty_lazy[dirty_lazy_n++] = *s;
+        } else if (s->size) {
+            const u64 s_end = s->size > UINT64_MAX - s->gva ? UINT64_MAX : s->gva + s->size;
+            if (!asagiri_interval_push(&g_asagiri_clean_lazy, &clean_lazy_n, &g_asagiri_clean_lazy_cap, s->gva,
+                                       s_end)) {
+                alloc_oom = 1;
+                break;
+            }
+        }
+    }
+    if (!alloc_oom && g_asagiri_ww_buf_has_clock) {
+        AsagiriWwDirtyCtx ctx = {.out = &g_asagiri_ww_dirty, .count = &ww_dirty_n, .cap = &g_asagiri_ww_dirty_cap};
+        for (size_t i = 0; i < mapped_n && !ctx.oom; i++) {
+            ctx.run_gva = g_asagiri_mapped_runs[i].gva;
+            vk_ww_written_runs(g_asagiri_mapped_runs[i].host, g_asagiri_mapped_runs[i].len, g_asagiri_ww_buf_clock,
+                               asagiri_ww_dirty_cb, &ctx);
+        }
+        if (ctx.oom) alloc_oom = 1;
+    }
+    const u32 now = vk_ww_now();
+    *out_wseen = now;
+    if (!alloc_oom) {
+        g_asagiri_ww_buf_clock = now;
+        g_asagiri_ww_buf_has_clock = 1;
+    }
+    vk_unlock();
+    if (ww_t0) __atomic_fetch_add(&g_asagiri_rb_lazy_ww_ns, asagiri_mono_ns() - ww_t0, __ATOMIC_RELAXED);
+
+    if (alloc_oom) {
+        if (dirty_lazy != stack_dirty) free(dirty_lazy);
+        *out_ww_buf_failed = 1;
+        return 0;
+    }
+
+    const uint64_t inv_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
+    size_t dropped_n = 0;
+    if (dirty_lazy_n) {
+        dropped_n = own_watch_drop_exact_batch(dirty_lazy, dirty_lazy_n);
+        for (size_t i = 0; i < dropped_n; i++) {
+            const u64 s = dirty_lazy[i].gva;
+            const u64 e = dirty_lazy[i].size > UINT64_MAX - s ? UINT64_MAX : s + dirty_lazy[i].size;
+            if (!asagiri_interval_push(&g_asagiri_ww_dirty, &ww_dirty_n, &g_asagiri_ww_dirty_cap, s, e)) {
+                if (dirty_lazy != stack_dirty) free(dirty_lazy);
+                *out_ww_buf_failed = 1;
+                return 0;
+            }
+        }
+    }
+    if (dirty_lazy != stack_dirty) free(dirty_lazy);
+
+    clean_lazy_n = asagiri_interval_sort_merge(g_asagiri_clean_lazy, clean_lazy_n);
+    ww_dirty_n = asagiri_interval_sort_merge(g_asagiri_ww_dirty, ww_dirty_n);
+
+    uint64_t inv_calls = 0;
+    size_t c = 0;
+    for (size_t i = 0; i < ww_dirty_n; i++) {
+        u64 cur = g_asagiri_ww_dirty[i].start;
+        const u64 end = g_asagiri_ww_dirty[i].end;
+        while (c < clean_lazy_n && g_asagiri_clean_lazy[c].end <= cur) c++;
+        size_t k = c;
+        while (cur < end) {
+            u64 piece_end = end;
+            if (k < clean_lazy_n && g_asagiri_clean_lazy[k].start < end) {
+                if (g_asagiri_clean_lazy[k].start > cur) {
+                    piece_end = g_asagiri_clean_lazy[k].start;
+                } else {
+                    cur = g_asagiri_clean_lazy[k].end;
+                    k++;
+                    continue;
+                }
+            }
+            const asagiri_range range = {.size = (uint32_t)sizeof range,
+                                         .version = ASAGIRI_INTERFACE_VERSION,
+                                         .address = cur,
+                                         .length = piece_end - cur};
+            const asagiri_result r = asagiri_range_need_write(instance, &range);
+            inv_calls++;
+            if (r != ASAGIRI_RESULT_OK)
+                WARN("asagiri: ww-buf write invalidate failed gva=%llx len=%llu (result %d)\n",
+                     (unsigned long long)cur, (unsigned long long)(piece_end - cur), (int)r);
+            cur = piece_end;
+        }
+    }
+    if (g_asagiri_profile_on) {
+        const uint64_t end_ns = asagiri_mono_ns();
+        __atomic_fetch_add(&g_asagiri_rb_ww_buf_ns, end_ns - t0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_asagiri_rb_ww_buf_inv_calls, inv_calls, __ATOMIC_RELAXED);
+        if (lazy_on) {
+            __atomic_fetch_add(&g_asagiri_rb_lazy_inv_ns, end_ns - inv_t0, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_asagiri_rb_lazy_dirty_n, (uint64_t)dropped_n, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_asagiri_rb_lazy_inv_calls, inv_calls, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_asagiri_rb_lazy_sync_ns, end_ns - t0, __ATOMIC_RELAXED);
+        }
+    }
+    return lazy_on;
+}
+
 /* Check held GPU-written spans against Windows write-watch before submitting a new frame.
    Sweeps active leaves quietly in large runs, then drops and coalesces dirty spans. */
-static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* out_ran_epoch) {
+static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* out_ran_epoch, int* out_ww_buf_failed) {
     *out_ran_epoch = 0;
+    *out_ww_buf_failed = 0;
+    if (g_nvn_asagiri_ww_buffers) return asagiri_ww_buf_prepare(instance, out_wseen, out_ran_epoch, out_ww_buf_failed);
     if (!g_nvn_asagiri_lazy_watch) return 0;
     const uint64_t t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     if (g_asagiri_profile_on) __atomic_fetch_add(&g_asagiri_rb_lazy_submits, 1, __ATOMIC_RELAXED);
@@ -2541,7 +2856,26 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     vk_rec_sync();
     u32 submit_wseen = 0;
     int prepare_ran_epoch = 0;
-    const int lazy_ww_ok = asagiri_lazy_watch_prepare(instance, &submit_wseen, &prepare_ran_epoch);
+    int ww_buf_failed = 0;
+    const int lazy_ww_ok = asagiri_lazy_watch_prepare(instance, &submit_wseen, &prepare_ran_epoch, &ww_buf_failed);
+    if (ww_buf_failed) {
+        WARN("asagiri: write-watch buffer sweep failed, falling back to legacy Vulkan\n");
+        asagiri_unpin_lists(store, lists_lock, pinned, pin_count);
+        if (pinned != stack_pinned) free(pinned);
+        asagiri_scratch_put(&scratch);
+        asagiri_fence_release(fence, 1);
+        free(entry);
+        if (ready_sem) vkDestroySemaphore(g_vk.dev, ready_sem, NULL);
+        if (present) asagiri_deferred_present_flush(instance, 1);
+        asagiri_drain_pending_writes(instance);
+        const asagiri_range all = {.size = (uint32_t)sizeof all,
+                                   .version = ASAGIRI_INTERFACE_VERSION,
+                                   .address = ASAGIRI_RANGE_ALL_ADDRESS,
+                                   .length = ASAGIRI_RANGE_ALL_LENGTH};
+        (void)asagiri_range_need_write(instance, &all);
+        __atomic_store_n(&g_asagiri_fallen_back, 1, __ATOMIC_RELEASE);
+        return 0;
+    }
     const uint64_t frame_number = g_asagiri_frame_number + 1;
     const asagiri_vulkan_handle wait = req->wait_semaphore;
     const asagiri_vulkan_handle signal = present ? (uint64_t)(uintptr_t)ready_sem : req->signal_semaphore;
@@ -2596,7 +2930,8 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                         g_asagiri_sweep_lens[k] = g_asagiri_new_spans[k].size;
                     }
                     vk_lock();
-                    swept = vk_ww_sweep_hosts(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, new_n, !prepare_ran_epoch);
+                    swept = vk_ww_sweep_hosts(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, new_n,
+                                              !prepare_ran_epoch || g_nvn_asagiri_ww_buffers);
                     if (swept) clean_wseen = vk_ww_now();
                     vk_unlock();
                 }
@@ -2993,7 +3328,7 @@ void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t 
 }
 #endif
 
-int g_nvn_asagiri_async_present, g_nvn_asagiri_lazy_watch;
+int g_nvn_asagiri_async_present, g_nvn_asagiri_lazy_watch, g_nvn_asagiri_ww_buffers;
 
 int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_frame_last) {
     const NvnAsagiriSubmitReq req = {.handles = handles, .count = count, .is_frame_last = is_frame_last};

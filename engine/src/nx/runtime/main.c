@@ -1225,6 +1225,19 @@ int snx_main(int argc, char** argv) {
                 LOG("asagiri-lazy-watch: 1 (lazy GPU-written range hold with write-watch sync)\n");
             else if (g_nvn_asagiri_lazy_watch == 2)
                 LOG("asagiri-lazy-watch: 2 (lazy hold + skip InvalidateMappedRange eager readback)\n");
+            const char* ww_bufs = getenv("SNX_ARCEUS_ASAGIRI_WW_BUFFERS");
+            bad = 0;
+            const int ww_req = nvn_asagiri_ww_buffers_parse(ww_bufs, &bad);
+            if (bad)
+                WARN("asagiri-ww-buffers: '%s' is not 0 or 1, off\n", ww_bufs ? ww_bufs : "");
+            else if (ww_req) {
+#if defined(_WIN32)
+                g_nvn_asagiri_ww_buffers = 1;
+                LOG("asagiri-ww-buffers: 1 (unified write-watch buffer dirty tracking)\n");
+#else
+                WARN("asagiri-ww-buffers: write-watch buffer tracking requires Windows, off\n");
+#endif
+            }
         }
         const char* patch_hash = getenv("SNX_ARCEUS_PATCH_HASH"); /* a fix, off by default (gpu/vk/buffer.c) */
         g_patch_hash = patch_hash && !strcmp(patch_hash, "1");

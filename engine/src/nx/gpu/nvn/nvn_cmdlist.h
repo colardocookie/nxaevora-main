@@ -485,8 +485,8 @@ extern int g_nvn_oplist_marks;
 extern int g_perf_nvn_unref;
 /* SNX_ARCEUS_ASAGIRI_NATIVE: records the native side buffer (off by default, read once before any list exists). */
 extern int g_nvn_asagiri_native;
-/* Opt-in Unit P8 switches (off by default, defined in nvn_asagiri.c). */
-extern int g_nvn_asagiri_async_present, g_nvn_asagiri_lazy_watch;
+/* Opt-in Unit P8 / W7-A2 switches (off by default, defined in nvn_asagiri.c). */
+extern int g_nvn_asagiri_async_present, g_nvn_asagiri_lazy_watch, g_nvn_asagiri_ww_buffers;
 /* Strict fail-closed parser for SNX_ARCEUS_PERF_NVN_UNREF: ""/"0" -> 0, NULL/"1" -> 1, invalid -> 0 (*bad = 1). */
 static inline int nvn_perf_unref_parse(const char* text, int* bad) {
     if (bad) *bad = 0;
@@ -524,6 +524,15 @@ static inline int nvn_asagiri_lazy_watch_parse(const char* text, int* bad) {
     if (text[0] == '0' && text[1] == '\0') return 0;
     if (text[0] == '1' && text[1] == '\0') return 1;
     if (text[0] == '2' && text[1] == '\0') return 2;
+    if (bad) *bad = 1;
+    return 0;
+}
+/* Strict fail-closed parser for SNX_ARCEUS_ASAGIRI_WW_BUFFERS: NULL, "", "0" -> 0, "1" -> 1, else *bad = 1. */
+static inline int nvn_asagiri_ww_buffers_parse(const char* text, int* bad) {
+    if (bad) *bad = 0;
+    if (!text || !*text) return 0;
+    if (text[0] == '0' && text[1] == '\0') return 0;
+    if (text[0] == '1' && text[1] == '\0') return 1;
     if (bad) *bad = 1;
     return 0;
 }

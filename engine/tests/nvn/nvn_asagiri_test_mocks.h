@@ -84,6 +84,18 @@ int vk_written_since(const u8* host, u64 len, u32 since) {
     (void)since;
     return -1;
 }
+void vk_ww_written_runs(const u8* host, u64 len, u32 since, void (*fn)(void*, u64, u64), void* user) {
+    (void)host;
+    (void)len;
+    (void)since;
+    (void)fn;
+    (void)user;
+}
+size_t gmmu_snapshot_runs(GmmuRunSpan* out, size_t cap) {
+    (void)out;
+    (void)cap;
+    return 0;
+}
 #endif
 
 /* ------------------------------------------------------------ Fence mocks */
