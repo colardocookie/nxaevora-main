@@ -42,7 +42,14 @@ static void* count_calloc(size_t n, size_t size) {
 #include "nx/gpu/nvn/nvn_asagiri.c"
 #undef calloc
 
-enum { MOCK_MAX_LISTS = 8, MOCK_MAX_CBS = 32, MOCK_SERIALIZED_BASE_BYTES = 24 };
+enum {
+    MOCK_MAX_LISTS = 8,
+    MOCK_MAX_CBS = 32,
+    MOCK_SERIALIZED_BASE_BYTES = 24,
+    /* 16-byte entry header + 24-byte BIND_TARGET_NAME payload (16-byte header + "present" padded to 8). */
+    MOCK_PRESENT_BIND_BYTES = 40,
+    MOCK_PRESENT_PAYLOAD_BYTES = 24
+};
 
 static int failures;
 #define CHECK(cond)                                                                                                    \
@@ -135,6 +142,23 @@ const NvnOpList* nvn_list_find(const NvnListStore* store, uint64_t handle) {
     return &mock_oplist;
 }
 
+int nvn_asagiri_emit_bind_target_name(NvnAsagiriBuffer* out, uint64_t texture_address, uint32_t texture_generation,
+                                      const char* target_name) {
+    (void)texture_generation;
+    (void)target_name;
+    if (!out) return 0;
+    out->data = malloc(MOCK_PRESENT_BIND_BYTES);
+    if (!out->data) return 0;
+    memset(out->data, 0, MOCK_PRESENT_BIND_BYTES);
+    const NvnAsagiriEntryHeader header = {NVN_ASAGIRI_OP_BIND_TARGET_NAME, MOCK_PRESENT_PAYLOAD_BYTES,
+                                          MOCK_PRESENT_PAYLOAD_BYTES, 0u};
+    memcpy(out->data, &header, sizeof header);
+    memcpy(out->data + sizeof header, &texture_address, sizeof texture_address);
+    out->used = out->cap = MOCK_PRESENT_BIND_BYTES;
+    out->ops = 1;
+    return 1;
+}
+
 int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                const NvnAsagiriSerializer* ser) {
     (void)list;
@@ -144,14 +168,18 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
     if (!out || mock_serialize_calls >= MOCK_MAX_LISTS) return 0;
     const int idx = mock_serialize_calls++;
     const size_t bytes = (size_t)MOCK_SERIALIZED_BASE_BYTES + (size_t)idx;
-    if (out->cap < bytes) out->data = realloc(out->data, bytes);
-    if (!out->data) return 0;
+    const size_t cap = bytes + MOCK_PRESENT_BIND_BYTES; /* room for the prepended present bind on list 0 */
+    if (out->cap < cap) {
+        uint8_t* fresh = realloc(out->data, cap);
+        if (!fresh) return 0;
+        out->data = fresh;
+        out->cap = cap;
+    }
     memset(out->data, 0x5a, bytes);
     out->used = bytes;
-    if (out->cap < bytes) out->cap = bytes;
     out->ops = 1;
     mock_expected_data[idx] = out->data;
-    mock_expected_used[idx] = bytes;
+    mock_expected_used[idx] = bytes + (idx == 0 ? MOCK_PRESENT_BIND_BYTES : 0u);
     if (mock_serialize_budget_exhausted && ser->stats) ser->stats->budget_exhausted = 1;
     return 1;
 }
@@ -224,6 +252,8 @@ void vk_lock(void) {
 void vk_unlock(void) {
     mock_vk_unlock_calls++;
 }
+
+void vk_finish(void) {}
 
 void vk_queue_lock(void) {
     mock_vk_queue_lock_calls++;
@@ -352,7 +382,7 @@ static void test_inactive(void) {
     const uint64_t handles[1] = {0x1001};
     CHECK(nvn_asagiri_active() == 0);
     CHECK(nvn_asagiri_fallen_back() == 0);
-    CHECK(nvn_asagiri_submit_frame(handles, 1, 1) == 0);
+    CHECK(nvn_asagiri_submit_frame(handles, 1, 1, 0x1000ull, 7u) == 0);
     CHECK(mock_find_calls == 0);
     CHECK(mock_serialize_calls == 0);
     CHECK(mock_fence_create_calls == 0);
@@ -389,7 +419,7 @@ static void test_submit_ok(void) {
     mock_vk_rec_sync_calls = 0;
     mock_rec_sync_at_submit = 0;
     const int log_before = mock_log_calls;
-    CHECK(nvn_asagiri_submit_frame(handles, 2, 1) == 1);
+    CHECK(nvn_asagiri_submit_frame(handles, 2, 1, 0x1000ull, 7u) == 1);
     CHECK(mock_vk_rec_sync_calls == 1);
     CHECK(mock_rec_sync_at_submit == 1);
     CHECK(mock_find_calls == 2);
@@ -408,8 +438,15 @@ static void test_submit_ok(void) {
     CHECK(mock_submission.wait_semaphore_count == 0);
     CHECK(mock_submission.signal_semaphores == NULL);
     CHECK(mock_submission.signal_semaphore_count == 0);
-    CHECK(mock_submission.targets == NULL);
-    CHECK(mock_submission.target_count == 0);
+    CHECK(mock_submission.targets != NULL);
+    CHECK(mock_submission.target_count == 1);
+    if (mock_submission.targets) {
+        CHECK(mock_submission.targets[0].size == (uint32_t)sizeof(asagiri_submission_target));
+        CHECK(mock_submission.targets[0].version == ASAGIRI_INTERFACE_VERSION);
+        CHECK(mock_submission.targets[0].name && strcmp(mock_submission.targets[0].name, "present") == 0);
+        CHECK(mock_submission.targets[0].entry_layout == (uint32_t)VK_IMAGE_LAYOUT_UNDEFINED);
+        CHECK(mock_submission.targets[0].exit_layout == (uint32_t)VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    }
     CHECK(mock_submission.completion_fence == (asagiri_vulkan_handle)(uintptr_t)mock_created_fence);
     CHECK(mock_submission.is_frame_last == 1);
     for (uint32_t i = 0; i < 2; i++) {
@@ -459,7 +496,7 @@ static void test_submit_ok(void) {
     CHECK(g_asagiri_scratch.cap == 2 && g_asagiri_in_flight == NULL);
     void* data = g_asagiri_scratch.buffers[0].data;
     mock_serialize_calls = 0;
-    CHECK(nvn_asagiri_submit_frame(handles, 2, 1));
+    CHECK(nvn_asagiri_submit_frame(handles, 2, 1, 0x1000ull, 7u));
     CHECK(mock_fence_create_calls == 1 && mock_fences_reset == 1);
     CHECK(g_asagiri_scratch.buffers[0].data == data);
     mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
@@ -527,7 +564,7 @@ static void test_unsupported_and_fallback(void) {
     mock_submit_result = ASAGIRI_RESULT_UNSUPPORTED;
     mock_range_read_calls = 0;
     mock_range_read_fallen_back = -1;
-    CHECK(nvn_asagiri_submit_frame(handles, 1, 1) == 0);
+    CHECK(nvn_asagiri_submit_frame(handles, 1, 1, 0x1000ull, 7u) == 0);
     CHECK(mock_range_read_calls == 1);
     CHECK(mock_range_read_instance == mock_created);
     CHECK(mock_range_read_last.address == ASAGIRI_RANGE_ALL_ADDRESS);
@@ -545,7 +582,7 @@ static void test_unsupported_and_fallback(void) {
 
     const int find_before = mock_find_calls, serialize_before = mock_serialize_calls;
     const int fence_before = mock_fence_create_calls, submit_before = mock_submit_calls;
-    CHECK(nvn_asagiri_submit_frame(handles, 1, 1) == 0);
+    CHECK(nvn_asagiri_submit_frame(handles, 1, 1, 0x1000ull, 7u) == 0);
     CHECK(nvn_asagiri_fallen_back() == 1);
     CHECK(mock_find_calls == find_before);
     CHECK(mock_serialize_calls == serialize_before);
@@ -566,7 +603,7 @@ static void test_budget_exhausted_and_fallback(void) {
     mock_serialize_budget_exhausted = 1;
     mock_range_read_calls = 0;
     mock_range_read_fallen_back = -1;
-    CHECK(nvn_asagiri_submit_frame(handles, 1, 1) == 0);
+    CHECK(nvn_asagiri_submit_frame(handles, 1, 1, 0x1000ull, 7u) == 0);
     mock_serialize_budget_exhausted = 0;
     CHECK(mock_range_read_calls == 1);
     CHECK(mock_range_read_instance == mock_created);
@@ -583,7 +620,7 @@ static void test_budget_exhausted_and_fallback(void) {
     CHECK(nvn_asagiri_fallen_back() == 1);
     __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
     mock_reset_result = VK_ERROR_DEVICE_LOST;
-    CHECK(!nvn_asagiri_submit_frame(handles, 1, 1));
+    CHECK(!nvn_asagiri_submit_frame(handles, 1, 1, 0x1000ull, 7u));
     CHECK(!g_asagiri_fence_pool_count && mock_fence_destroy_calls == 1);
     CHECK(mock_destroyed_fence == mock_created_fence && !mock_submit_calls);
     mock_reset_result = VK_SUCCESS;

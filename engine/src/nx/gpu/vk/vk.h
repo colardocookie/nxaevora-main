@@ -198,6 +198,12 @@ u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem);
    The frame goes on: its staging, pools and deferred resources live until vk_frame_next and its slot's next use.
    Either semaphore may be VK_NULL_HANDLE */
 void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore signal);
+/* vk_submit with a second external wait semaphore, waited at all commands; either wait may be VK_NULL_HANDLE */
+void vk_submit_waits(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore wait2, VkSemaphore signal);
+/* Presents a caller-owned image in the window: blits it to the swapchain with the engine UI and menu, waits on
+   semaphore when it is not VK_NULL_HANDLE, moves the image from *layout to TRANSFER_SRC_OPTIMAL and writes that layout
+   back. Takes vk_lock. Returns 1 when the frame advanced, 0 otherwise. */
+int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout, u32 w, u32 h, u32 transform, int game);
 void vk_submit_for_readback(void);
 /* Submits count command buffers to the graphics queue with fence, under only g_vk_queue_lock: the caller runs
    vk_rec_sync() before submitting so the submit is ordered after the recorder. Any thread. Returns vkQueueSubmit2's

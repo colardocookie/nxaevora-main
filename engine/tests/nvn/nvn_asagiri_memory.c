@@ -62,6 +62,8 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
 #define SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM
 #include "nvn_asagiri_test_mocks.h"
 
+void vk_finish(void) {}
+
 /* ------------------------------------------------------------ Asagiri range mocks */
 static asagiri_result mock_read_result, mock_write_result;
 static int mock_read_calls, mock_write_calls;

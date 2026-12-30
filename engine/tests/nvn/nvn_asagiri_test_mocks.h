@@ -16,6 +16,90 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* ------------------------------------------------------------ Condition variable mocks */
+static int mock_pc_init_calls, mock_pc_signal_calls, mock_pc_broadcast_calls, mock_pc_wait_calls;
+static const PCond* mock_pc_last_cond;
+static void (*mock_pc_wait_hook)(void);
+
+void pc_init(PCond* c) {
+    (void)c;
+    mock_pc_init_calls++;
+}
+void pc_signal(PCond* c) {
+    mock_pc_signal_calls++;
+    mock_pc_last_cond = c;
+}
+void pc_broadcast(PCond* c) {
+    mock_pc_broadcast_calls++;
+    mock_pc_last_cond = c;
+}
+int pc_wait(PCond* c, PMutex* m, i64 timeout_ns) {
+    (void)c;
+    (void)m;
+    (void)timeout_ns;
+    mock_pc_wait_calls++;
+    if (mock_pc_wait_hook) mock_pc_wait_hook();
+    return 0;
+}
+
+/* ------------------------------------------------------------ Target mocks */
+static int mock_target_acquire_calls, mock_target_release_calls;
+static asagiri_result mock_target_acquire_result = ASAGIRI_RESULT_OK;
+static asagiri_result mock_target_release_result = ASAGIRI_RESULT_OK;
+static asagiri_target mock_target_acquire_request;
+static asagiri_target mock_target_release_request;
+static void (*mock_target_hook)(int release);
+
+asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target) {
+    (void)instance;
+    mock_target_acquire_calls++;
+    if (target) mock_target_acquire_request = *target;
+    if (mock_target_hook) mock_target_hook(0);
+    if (mock_target_acquire_result != ASAGIRI_RESULT_OK) return mock_target_acquire_result;
+    if (!target) return ASAGIRI_RESULT_INVALID_ARGUMENT;
+    target->image = 0x7101ull;
+    target->semaphore = 0x7102ull;
+    target->layout = 7u;
+    target->width = 1920u;
+    target->height = 1080u;
+    return ASAGIRI_RESULT_OK;
+}
+
+asagiri_result asagiri_target_release(asagiri* instance, const asagiri_target* target) {
+    (void)instance;
+    mock_target_release_calls++;
+    if (target) mock_target_release_request = *target;
+    if (mock_target_hook) mock_target_hook(1);
+    if (!target) return ASAGIRI_RESULT_INVALID_ARGUMENT;
+    return mock_target_release_result;
+}
+
+/* ------------------------------------------------------------ External present mock */
+static int mock_vk_present_external_calls;
+static int mock_vk_present_external_result = 1;
+static VkImage mock_vk_present_external_image;
+static VkSemaphore mock_vk_present_external_semaphore;
+static u32 mock_vk_present_external_layout;
+static u32 mock_vk_present_external_width, mock_vk_present_external_height;
+static u32 mock_vk_present_external_transform;
+static int mock_vk_present_external_game;
+
+int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout, u32 w, u32 h, u32 transform,
+                              int game) {
+    mock_vk_present_external_calls++;
+    mock_vk_present_external_image = image;
+    mock_vk_present_external_semaphore = semaphore;
+    if (layout) {
+        mock_vk_present_external_layout = *layout;
+        *layout = (u32)VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    }
+    mock_vk_present_external_width = w;
+    mock_vk_present_external_height = h;
+    mock_vk_present_external_transform = transform;
+    mock_vk_present_external_game = game;
+    return mock_vk_present_external_result;
+}
+
 /* ------------------------------------------------------------ Asagiri event mocks (called from nvn_asagiri.c) */
 /* The memory tests use the original name for the shared shutdown counter. */
 #define g_asagiri_active_submissions g_asagiri_active_calls
@@ -47,10 +131,23 @@ PMutex* nvn_asagiri_objs_lock(void) { return &g_objs_lock; }
 
 #ifndef ASAGIRI_SUBMIT_TEST
 static PMutex mock_lists_lock = PMUTEX_INIT;
-void pm_lock_shared(PMutex* m) { (void)m; }
-void pm_unlock_shared(PMutex* m) { (void)m; }
-void pm_lock(PMutex* m) { (void)m; }
-void pm_unlock(PMutex* m) { (void)m; }
+static int mock_pm_lock_depth, mock_pm_shared_depth;
+void pm_lock_shared(PMutex* m) {
+    (void)m;
+    mock_pm_shared_depth++;
+}
+void pm_unlock_shared(PMutex* m) {
+    (void)m;
+    if (mock_pm_shared_depth > 0) mock_pm_shared_depth--;
+}
+void pm_lock(PMutex* m) {
+    (void)m;
+    mock_pm_lock_depth++;
+}
+void pm_unlock(PMutex* m) {
+    (void)m;
+    if (mock_pm_lock_depth > 0) mock_pm_lock_depth--;
+}
 
 /* ------------------------------------------------------------ List store mocks */
 static NvnListStore mock_store;
@@ -71,6 +168,7 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
     (void)side;
     (void)ser;
     if (!out) return 0;
+    free(out->data);
     out->data = malloc(8);
     if (!out->data) return 0;
     memset(out->data, 0x5a, 8);
@@ -85,6 +183,23 @@ void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
     free(buffer->data);
     *buffer = (NvnAsagiriBuffer){0};
 }
+
+#ifndef ASAGIRI_TARGETS_TEST
+int nvn_asagiri_emit_bind_target_name(NvnAsagiriBuffer* out, uint64_t texture_address, uint32_t texture_generation,
+                                      const char* target_name) {
+    (void)texture_address;
+    (void)texture_generation;
+    (void)target_name;
+    if (!out) return 0;
+    out->data = malloc(40);
+    if (!out->data) return 0;
+    memset(out->data, 0, 40);
+    out->used = 40;
+    out->cap = 40;
+    out->ops = 1;
+    return 1;
+}
+#endif
 
 /* ------------------------------------------------------------ Global state */
 VkState g_vk;
@@ -239,7 +354,7 @@ void vk_unlock(void) {
     mock_vk_unlock_calls++;
     if (mock_vk_lock_depth > 0) mock_vk_lock_depth--;
 }
-static void mock_own_reset(void) {
+static inline void mock_own_reset(void) {
     mock_own_traps = 1;
     mock_own_begin_result = 0;
     mock_own_begin_calls = 0;
