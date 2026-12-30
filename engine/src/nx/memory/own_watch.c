@@ -66,7 +66,8 @@ static Watch** live_vec;
 static size_t live_bounds_count, live_bounds_cap;
 static int live_has_alias;
 static int g_watch_profile_on;
-static u64 g_watch_prof_ns, g_watch_prof_calls, g_watch_prof_fp, g_watch_prof_hits;
+static u64 g_watch_prof_ns, g_watch_prof_lock_ns, g_watch_prof_wait_ns, g_watch_prof_land_ns;
+static u64 g_watch_prof_calls, g_watch_prof_fp, g_watch_prof_hits;
 static u64 landing_lo, landing_hi;
 static WatchSpan* pending_stash;
 static size_t pending_stash_cap;
@@ -208,6 +209,9 @@ void own_watch_profile_set(int on) {
 void own_watch_profile_take(OwnWatchProfile* out) {
     if (!out) return;
     out->acq_ns = __atomic_exchange_n(&g_watch_prof_ns, 0, __ATOMIC_RELAXED);
+    out->acq_lock_ns = __atomic_exchange_n(&g_watch_prof_lock_ns, 0, __ATOMIC_RELAXED);
+    out->acq_wait_ns = __atomic_exchange_n(&g_watch_prof_wait_ns, 0, __ATOMIC_RELAXED);
+    out->acq_land_ns = __atomic_exchange_n(&g_watch_prof_land_ns, 0, __ATOMIC_RELAXED);
     out->acq_calls = __atomic_exchange_n(&g_watch_prof_calls, 0, __ATOMIC_RELAXED);
     out->acq_fp = __atomic_exchange_n(&g_watch_prof_fp, 0, __ATOMIC_RELAXED);
     out->acq_hits = __atomic_exchange_n(&g_watch_prof_hits, 0, __ATOMIC_RELAXED);
@@ -487,14 +491,17 @@ void own_watch_set_acquire_bulk(OwnWatchAcquireBulkFn bulk_fn) {
     __atomic_store_n(&g_acquire_bulk_fn, bulk_fn, __ATOMIC_RELEASE);
 }
 
-static int watch_finish_ex(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* bulk_ctx, u64 req_gva, u64 req_len) {
+static int watch_finish_ex(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* bulk_ctx, u64 req_gva, u64 req_len,
+                           int prof) {
     if (reading || !__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return 0;
     /* Only readers serialize. Keep the fast-path flag set until the last
        callback has returned so two readers of a span both see its result.
        Publish g_own_watch_landing before decrementing live_region counters. */
+    const u64 tw0 = prof ? watch_mono_ns() : 0;
     pm_lock(&readers);
     reading = 1;
     pm_lock(&ranges);
+    if (prof) __atomic_fetch_add(&g_watch_prof_wait_ns, watch_mono_ns() - tw0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_own_watch_landing, 1, __ATOMIC_RELEASE);
     OwnWatchAcquireBulkFn fn = bulk_fn ? bulk_fn : __atomic_load_n(&g_acquire_bulk_fn, __ATOMIC_ACQUIRE);
     int covered_req = 0;
@@ -560,7 +567,9 @@ static int watch_finish_ex(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* 
                 landing_lo = full_drain ? 0 : min_cpu;
                 landing_hi = full_drain ? UINT64_MAX : max_end;
                 pm_unlock(&ranges);
+                const u64 tl0 = prof ? watch_mono_ns() : 0;
                 const int ok = fn(bulk_fn ? bulk_ctx : taken[0].ctx, spans, n, r_gva, r_len);
+                if (prof) __atomic_fetch_add(&g_watch_prof_land_ns, watch_mono_ns() - tl0, __ATOMIC_RELAXED);
                 if (!ok) fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)r_gva);
                 covered_req = ok == 2 && has_req;
                 pm_lock(&ranges);
@@ -571,8 +580,10 @@ static int watch_finish_ex(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* 
                     landing_lo = taken[i].cpu;
                     landing_hi = taken[i].end;
                     pm_unlock(&ranges);
-                    if (!taken[i].land(taken[i].ctx, taken[i].gva, taken[i].cpu, taken[i].end - taken[i].cpu))
-                        fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)taken[i].gva);
+                    const u64 tl0 = prof ? watch_mono_ns() : 0;
+                    const int ok = taken[i].land(taken[i].ctx, taken[i].gva, taken[i].cpu, taken[i].end - taken[i].cpu);
+                    if (prof) __atomic_fetch_add(&g_watch_prof_land_ns, watch_mono_ns() - tl0, __ATOMIC_RELAXED);
+                    if (!ok) fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)taken[i].gva);
                     pm_lock(&ranges);
                     landing_lo = landing_hi = 0;
                 }
@@ -587,8 +598,10 @@ static int watch_finish_ex(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* 
         landing_lo = w.cpu;
         landing_hi = w.end;
         pm_unlock(&ranges);
-        if (!w.land(w.ctx, w.gva, w.cpu, w.end - w.cpu))
-            fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)w.gva);
+        const u64 tl0 = prof ? watch_mono_ns() : 0;
+        const int ok = w.land(w.ctx, w.gva, w.cpu, w.end - w.cpu);
+        if (prof) __atomic_fetch_add(&g_watch_prof_land_ns, watch_mono_ns() - tl0, __ATOMIC_RELAXED);
+        if (!ok) fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)w.gva);
         pm_lock(&ranges);
         landing_lo = landing_hi = 0;
     }
@@ -603,7 +616,7 @@ static int watch_finish_ex(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* 
     return covered_req;
 }
 
-static void watch_finish(u64 lo, u64 hi) { (void)watch_finish_ex(lo, hi, NULL, NULL, 0, 0); }
+static void watch_finish(u64 lo, u64 hi) { (void)watch_finish_ex(lo, hi, NULL, NULL, 0, 0, 0); }
 
 int own_watch_acquire_bulk(u64 cpu, u64 size, OwnWatchAcquireBulkFn bulk_fn, void* bulk_ctx, u64 req_gva, u64 req_len) {
     if (reading || !size || size > UINT64_MAX - cpu || !__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return 0;
@@ -628,14 +641,16 @@ int own_watch_acquire_bulk(u64 cpu, u64 size, OwnWatchAcquireBulkFn bulk_fn, voi
         }
     }
     pm_unlock(&ranges);
+    const u64 t1 = prof ? watch_mono_ns() : 0;
+    if (prof) __atomic_fetch_add(&g_watch_prof_lock_ns, t1 - t0, __ATOMIC_RELAXED);
     if (!hit) {
         if (prof) {
             __atomic_fetch_add(&g_watch_prof_fp, 1, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&g_watch_prof_ns, watch_mono_ns() - t0, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_watch_prof_ns, t1 - t0, __ATOMIC_RELAXED);
         }
         return 0;
     }
-    const int res = watch_finish_ex(cpu, end, bulk_fn, bulk_ctx, req_gva, req_len);
+    const int res = watch_finish_ex(cpu, end, bulk_fn, bulk_ctx, req_gva, req_len, prof);
     if (prof) {
         __atomic_fetch_add(&g_watch_prof_hits, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_watch_prof_ns, watch_mono_ns() - t0, __ATOMIC_RELAXED);

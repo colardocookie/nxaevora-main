@@ -402,6 +402,7 @@ void vk_unlock(void) {
 static int mock_ww_enabled;
 static u32 mock_ww_clock = 10;
 static u32 mock_ww_epoch;
+static int mock_ww_new_epoch_calls, mock_ww_sweep_calls;
 static u8 mock_ww_os_dirty[128];
 static u32 mock_ww_slot_clock[128];
 
@@ -409,10 +410,29 @@ int vk_ww_ensure_active(void) {
     CHECK(mock_vk_lock_depth > 0);
     return mock_ww_enabled;
 }
-void vk_ww_new_epoch(void) { mock_ww_epoch++; }
+void vk_ww_new_epoch(void) {
+    mock_ww_epoch++;
+    mock_ww_new_epoch_calls++;
+}
 u32 vk_ww_now(void) {
     CHECK(mock_vk_lock_depth > 0);
     return mock_ww_clock;
+}
+int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int bump_epoch) {
+    CHECK(mock_vk_lock_depth > 0);
+    if (!mock_ww_enabled) return 0;
+    mock_ww_sweep_calls++;
+    if (bump_epoch) mock_ww_epoch++;
+    for (size_t i = 0; i < count; i++) {
+        if (!hosts || !lens || !hosts[i] || !lens[i]) continue;
+        if (hosts[i] < mock_gmem_ptr_buffer || hosts[i] >= mock_gmem_ptr_buffer + 0x2000) continue;
+        const size_t idx = (size_t)(hosts[i] - mock_gmem_ptr_buffer) / 64u;
+        if (idx < 128 && mock_ww_os_dirty[idx]) {
+            mock_ww_os_dirty[idx] = 0;
+            mock_ww_slot_clock[idx] = ++mock_ww_clock;
+        }
+    }
+    return 1;
 }
 int vk_written_since(const u8* host, u64 len, u32 since) {
     CHECK(mock_vk_lock_depth > 0);
@@ -1153,7 +1173,10 @@ static void test_lazy_watch_and_dirty_sync(void) {
     /* Seed pre-existing OS GetWriteWatch dirty bits on all 128 spans BEFORE Frame 1. */
     memset(mock_ww_os_dirty, 1, sizeof mock_ww_os_dirty);
 
-    /* Frame 1: 128 GPU writes stay lazy-held (0 readbacks) and pre-existing dirty bits are absorbed. */
+    /* Frame 1: 128 GPU writes stay lazy-held (0 readbacks) and pre-existing dirty bits are absorbed
+       via quiet batched vk_ww_sweep_hosts without calling vk_ww_new_epoch (0 ww_scanner wakeups). */
+    mock_ww_new_epoch_calls = 0;
+    mock_ww_sweep_calls = 0;
     mock_serialize_calls = 0;
     mock_range_read_calls = 0;
     mock_range_write_calls = 0;
@@ -1161,6 +1184,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     mock_bulk_write_count = 0;
     CHECK(mock_range_read_calls == 0 && mock_range_write_calls == 0 && g_own_watch_any);
+    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 1);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
 
     /* Frame 2: no new CPU writes -> pre-Frame-1 dirty bits MUST NOT trigger false-dirty invalidation. */
@@ -1169,6 +1193,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     mock_bulk_write_count = 0;
     CHECK(mock_range_read_calls == 0 && mock_range_write_calls == 0 && g_own_watch_any);
+    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 2);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
 
     /* Frame 3: real CPU write to span #42 invalidates ONLY span #42. */
@@ -1178,6 +1203,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     CHECK(mock_range_read_calls == 0 && mock_range_write_calls == 1);
     CHECK(mock_range_write_last.address == 0x100000u + 42u * 64u && mock_range_write_last.length == 32u);
+    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 3);
     CHECK(g_own_watch_any);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
 
@@ -1203,6 +1229,30 @@ static void test_lazy_watch_and_dirty_sync(void) {
     mock_written = 0;
     nvn_asagiri_shutdown();
     CHECK(!g_own_watch_any && mock_written == 95 && mock_range_read_calls == 2);
+
+    /* Out-of-order adjacent dirty spans (distinct wseen) sort and coalesce into 1 range_need_write. */
+    start_asagiri();
+    mock_ww_enabled = 1;
+    mock_ww_clock = 101;
+    memset(mock_ww_slot_clock, 0, sizeof mock_ww_slot_clock);
+    memset(mock_ww_os_dirty, 0, sizeof mock_ww_os_dirty);
+    own_watch_begin();
+    own_watch_write(0x100040u, 64u, 0x100040u, asagiri_land, mock_created);
+    CHECK(own_watch_publish(100u, NULL, NULL) == 0);
+    own_watch_begin();
+    own_watch_write(0x100000u, 64u, 0x100000u, asagiri_land, mock_created);
+    CHECK(own_watch_publish(101u, NULL, NULL) == 0);
+    mock_ww_os_dirty[0] = 1;
+    mock_ww_os_dirty[1] = 1;
+    mock_serialize_calls = 0;
+    mock_range_write_calls = 0;
+    mock_bulk_write_count = 0;
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
+    CHECK(mock_range_write_calls == 1);
+    CHECK(mock_range_write_last.address == 0x100000u && mock_range_write_last.length == 128u);
+    CHECK(!g_own_watch_any);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    nvn_asagiri_shutdown();
 
     /* Verify lazy_watch strict parser accepts 0, 1, 2 and rejects anything else. */
     int bad = 0;

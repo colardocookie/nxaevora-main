@@ -121,6 +121,32 @@ static void busy(void) {
     assert(!pthread_join(t, NULL));
     assert(vk_written_since(g_mem + LEAF, 4, 10) == 1 && calls == 2);
 }
+static void sweep_hosts(void) {
+    reset(0);
+    g_wclock = 100;
+    const u8* hosts[3] = {g_mem + 1 * LEAF, g_mem + 5 * LEAF, g_mem + 11 * LEAF};
+    const u64 lens[3] = {4096, 4096, 4096};
+    write_at = g_mem + 5 * LEAF;
+    /* Gap 1..5 (3 leaves <= 4) bridges into one 5-leaf run; gap 5..11 (5 leaves > 4) splits. */
+    assert(vk_ww_sweep_hosts(hosts, lens, 3, 1) == 1);
+    assert(g_ww_epoch == 65 && calls == 2);
+    assert(sizes[0] == 5u * LEAF && sizes[1] == 1u * LEAF);
+    /* Subsequent vk_written_since queries over swept leaves make 0 extra plat_ww_scan calls. */
+    assert(vk_written_since(hosts[0], 4096, 100) == 0 && calls == 2);
+    assert(vk_written_since(hosts[1], 4096, 100) == 1 && calls == 2);
+    assert(vk_written_since(hosts[2], 4096, 100) == 0 && calls == 2);
+    /* Same-epoch re-sweep makes 0 calls; adding an unswept leaf scans only that new leaf. */
+    assert(vk_ww_sweep_hosts(hosts, lens, 3, 0) == 1 && calls == 2);
+    const u8* extra_h[1] = {g_mem + 12 * LEAF};
+    const u64 extra_l[1] = {4096};
+    assert(vk_ww_sweep_hosts(extra_h, extra_l, 1, 0) == 1 && calls == 3 && sizes[2] == 1u * LEAF);
+    for (unsigned l = 0; l < N; l++) assert(!g_wleaf_busy[l]);
+    /* Failure path disables g_ww cleanly and leaks no leaf claims. */
+    reset(0);
+    fail = 1;
+    assert(vk_ww_sweep_hosts(hosts, lens, 1, 1) == 0 && !g_ww);
+    for (unsigned l = 0; l < N; l++) assert(!g_wleaf_busy[l]);
+}
 int main(void) {
     for (int mode = 0; mode < 16; mode++) {
         reset(mode);
@@ -154,6 +180,7 @@ int main(void) {
         assert(!g_wleaf_seen[0] && g_wres_n);
     }
     busy();
+    sweep_hosts();
     for (unsigned l = 0; l < N; l++) free(g_wleaf[l]);
 }
 """

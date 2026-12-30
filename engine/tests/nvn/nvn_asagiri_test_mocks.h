@@ -69,6 +69,13 @@ int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32
 void vk_lock(void) {}
 void vk_unlock(void) {}
 int vk_ww_ensure_active(void) { return 0; }
+int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int bump_epoch) {
+    (void)hosts;
+    (void)lens;
+    (void)count;
+    (void)bump_epoch;
+    return 0;
+}
 void vk_ww_new_epoch(void) {}
 u32 vk_ww_now(void) { return 0; }
 int vk_written_since(const u8* host, u64 len, u32 since) {

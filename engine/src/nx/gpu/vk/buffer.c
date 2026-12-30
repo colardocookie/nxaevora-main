@@ -3448,6 +3448,100 @@ int vk_ww_ensure_active(void) {
     if (g_ww < 0 && g_mem) (void)vk_written_since(g_mem, 4096, 0);
     return g_ww > 0;
 }
+/* Quietly sweep write-watch leaves covering hosts[0..count) in large runs (up to 64 leaves per syscall)
+   without waking ww_scanner. Caller holds vk_lock. Returns 1 on success, 0 if tracking is unavailable. */
+int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int bump_epoch) {
+    if (g_ww <= 0) return 0;
+    if (__atomic_load_n(&g_wscan_failed, __ATOMIC_ACQUIRE)) {
+        g_ww = 0;
+        LOG("vulkan: write tracking failed, caches check contents\n");
+        return 0;
+    }
+    if (g_wclock == UINT32_MAX) {
+        g_ww = 0;
+        return 0;
+    }
+    if (bump_epoch) {
+        u32 e = __atomic_add_fetch(&g_ww_epoch, 1, __ATOMIC_RELEASE);
+        if (t_ww_streaming) t_ww_stream = e;
+    }
+    ww_take_changed();
+    if (g_wclock == UINT32_MAX) {
+        g_ww = 0;
+        return 0;
+    }
+    const u64 nleaves = AS_SIZE >> WW_LEAF_SHIFT;
+    if (!count || !hosts || !lens || !nleaves) return 1;
+
+    static u64 leaf_mask[((AS_MAX >> WW_LEAF_SHIFT) + 63u) >> 6];
+    const size_t nwords = (size_t)((nleaves + 63u) >> 6);
+    memset(leaf_mask, 0, nwords * sizeof *leaf_mask);
+
+    const u32 seen = vk_ww_epoch() + 1;
+    const uintptr_t base = (uintptr_t)g_mem;
+    u64 min_leaf = nleaves, max_leaf = 0;
+    int any = 0;
+    for (size_t i = 0; i < count; i++) {
+        const u8* h = hosts[i];
+        const u64 len = lens[i];
+        if (!h || !len) continue;
+        const uintptr_t p = (uintptr_t)h;
+        if (p < base || (u64)(p - base) >= AS_SIZE) continue;
+        const u64 o = (u64)(p - base);
+        const u64 e_off = len > AS_SIZE - o ? AS_SIZE - 1 : o + len - 1;
+        const u64 lo = o >> WW_LEAF_SHIFT;
+        const u64 hi = e_off >> WW_LEAF_SHIFT;
+        for (u64 l = lo; l <= hi; l++) {
+            if ((i32)(g_wleaf_seen[l] - seen) < 0) {
+                leaf_mask[l >> 6] |= UINT64_C(1) << (l & 63u);
+                if (l < min_leaf) min_leaf = l;
+                if (l > max_leaf) max_leaf = l;
+                any = 1;
+            }
+        }
+    }
+    if (!any) return 1;
+
+    enum { SWEEP_RUN_MAX = 64, SWEEP_GAP_MAX = 4 };
+    u64 l = min_leaf;
+    while (l <= max_leaf) {
+        if (!(leaf_mask[l >> 6] & (UINT64_C(1) << (l & 63u)))) {
+            l++;
+            continue;
+        }
+        const u64 run_lo = l;
+        u64 run_hi = l;
+        const u64 limit = run_lo + SWEEP_RUN_MAX - 1 < max_leaf ? run_lo + SWEEP_RUN_MAX - 1 : max_leaf;
+        for (u64 next = run_hi + 1; next <= limit && next - run_hi <= SWEEP_GAP_MAX + 1; next++) {
+            if (leaf_mask[next >> 6] & (UINT64_C(1) << (next & 63u))) run_hi = next;
+        }
+        for (u64 a = run_lo; a <= run_hi; a++)
+            while (!ww_claim(a)) plat_yield();
+        u64 scan_lo = run_lo, scan_hi = run_hi;
+        for (; scan_lo <= scan_hi && (i32)(__atomic_load_n(&g_wleaf_done[scan_lo], __ATOMIC_RELAXED) - seen) >= 0;
+             scan_lo++)
+            __atomic_store_n(&g_wleaf_busy[scan_lo], 0, __ATOMIC_RELEASE);
+        for (; scan_hi > scan_lo && (i32)(__atomic_load_n(&g_wleaf_done[scan_hi], __ATOMIC_RELAXED) - seen) >= 0;
+             scan_hi--)
+            __atomic_store_n(&g_wleaf_busy[scan_hi], 0, __ATOMIC_RELEASE);
+        if (scan_lo <= scan_hi) {
+            if (ww_scan_leaves(scan_lo, scan_hi, seen, &g_wstage_check) < 0) {
+                g_ww = 0;
+                LOG("vulkan: write tracking failed, caches check contents\n");
+                return 0;
+            }
+        }
+        if (g_wclock == UINT32_MAX) {
+            g_ww = 0;
+            return 0;
+        }
+        ww_take_scanned();
+        for (u64 a = run_lo; a <= run_hi; a++)
+            if ((i32)(g_wleaf_seen[a] - seen) < 0) g_wleaf_seen[a] = seen;
+        l = run_hi + 1;
+    }
+    return 1;
+}
 /* A reported write can be waiting for vk_written_since to advance the clock. */
 int vk_ww_current(void) {
     return g_ww > 0 && g_wclock != UINT32_MAX && !__atomic_load_n(&g_wscan_failed, __ATOMIC_ACQUIRE) &&

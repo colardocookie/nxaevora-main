@@ -99,7 +99,8 @@ void own_watch_cancel(void);
 /* Acquire before reading or partially overwriting a span. Raw AOT loads
    bypass this hook, so flush also lands the remainder before the syncpoint. */
 typedef struct {
-    u64 acq_ns, acq_calls, acq_fp, acq_hits;
+    u64 acq_ns, acq_lock_ns, acq_wait_ns, acq_land_ns;
+    u64 acq_calls, acq_fp, acq_hits;
 } OwnWatchProfile;
 void own_watch_profile_set(int on);
 void own_watch_profile_take(OwnWatchProfile* out);

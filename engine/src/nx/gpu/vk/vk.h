@@ -915,6 +915,7 @@ void vk_buf_prefetch(u64 gva, u64 len, int step);
 u32 vk_buf_map_gen(void);
 int vk_ww_active(void);
 int vk_ww_ensure_active(void); /* initialize write tracking once if pending; 1 when active */
+int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int bump_epoch);
 int vk_ww_current(void); /* tracking is active and has no unconsumed writes */
 void vk_buf_mapping_changed(void); /* the GPU mappings or the guest memory under them changed: translations go */
 int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off); /* no delayed content checks */

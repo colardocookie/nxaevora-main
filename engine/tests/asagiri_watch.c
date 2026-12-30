@@ -464,8 +464,17 @@ static void page_granular_region_filter_and_bounds(void) {
     own_watch_acquire(0x10080u, 4u);
     own_watch_profile_take(&wp);
     assert(wp.acq_calls == 1 && wp.acq_fp == 1 && wp.acq_hits == 0);
-
+    assert(wp.acq_wait_ns == 0 && wp.acq_land_ns == 0 && wp.acq_lock_ns == wp.acq_ns);
     assert(own_watch_drop_exact(0x10000u, 32u, 0x200000u, 1u) == 1 && !g_own_watch_any);
+
+    /* Actual hit on guest[8..24) records acq_hits == 1 and accounts lock/wait/land timers cleanly. */
+    own_watch_begin();
+    own_watch_write(8u, 16u, 0x300000u, land, guest);
+    assert(own_watch_publish(2u, &newly, &newly_cap) == 1 && g_own_watch_any);
+    own_watch_acquire(8u, 16u);
+    own_watch_profile_take(&wp);
+    assert(wp.acq_calls == 1 && wp.acq_fp == 0 && wp.acq_hits == 1 && !g_own_watch_any);
+    assert(wp.acq_lock_ns + wp.acq_wait_ns + wp.acq_land_ns <= wp.acq_ns + 1000000u);
     own_watch_profile_set(0);
     free(newly);
 }
