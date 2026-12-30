@@ -282,11 +282,18 @@ static void start_asagiri(void) {
     CHECK(mock_created != NULL);
     CHECK(mock_info.callbacks.memory_find != NULL);
     CHECK(mock_info.callbacks.memory_find == asagiri_cb_memory_find);
+    CHECK(mock_info.callbacks.memory_find_run == asagiri_cb_memory_find_run);
 }
 
 /* ------------------------------------------------------------ tests */
-static void test_interface_v3(void) {
-    CHECK(ASAGIRI_INTERFACE_VERSION == 3u);
+static void test_interface_v4(void) {
+    CHECK(ASAGIRI_INTERFACE_VERSION == 4u);
+    CHECK(strcmp(ASAGIRI_TARGET_PRESENT, NVN_ASAGIRI_PRESENT_TARGET_NAME) == 0);
+    CHECK(strcmp(ASAGIRI_TARGET_SCENE_COLOR, NVN_ASAGIRI_TARGET_SCENE_COLOR) == 0);
+    CHECK(strcmp(ASAGIRI_TARGET_SCENE_DEPTH, NVN_ASAGIRI_TARGET_SCENE_DEPTH) == 0);
+    CHECK(strcmp(ASAGIRI_TARGET_GBUFFER_NORMAL, NVN_ASAGIRI_TARGET_GBUFFER_NORMAL) == 0);
+    CHECK(strcmp(ASAGIRI_EFFECT_POINT_PRE_LIT_AO, NVN_ASAGIRI_EFFECT_POINT_PRE_LIT_AO) == 0);
+    CHECK(strcmp(ASAGIRI_EFFECT_POINT_POST_LIT_AO, NVN_ASAGIRI_EFFECT_POINT_POST_LIT_AO) == 0);
     CHECK(ASAGIRI_RANGE_ALL_ADDRESS == 0ull);
     CHECK(ASAGIRI_RANGE_ALL_LENGTH == UINT64_MAX);
     CHECK(sizeof(asagiri_range) == 24u);
@@ -335,6 +342,40 @@ static void test_memory_find(void) {
     CHECK(find(NULL, UINT64_MAX, 2ull) == NULL);
     CHECK(find(NULL, 0x100000ull, UINT64_MAX - 0x100000ull + 1ull) == NULL);
     CHECK(mock_gmem_host_calls == 0);
+}
+
+static void test_memory_find_run(void) {
+    asagiri_memory_find_run_fn find_run = mock_info.callbacks.memory_find_run;
+    reset_counts();
+    memset(mock_host_memory, 0, sizeof mock_host_memory);
+
+    uint64_t out_len = 0xdeadbeefull;
+    CHECK(find_run(NULL, 0x100000ull, 0x2000ull, NULL) == NULL);
+    CHECK(find_run(NULL, 0ull, 0x100ull, &out_len) == NULL && out_len == 0ull);
+    out_len = 1u;
+    CHECK(find_run(NULL, 0x100000ull, 0ull, &out_len) == NULL && out_len == 0ull);
+    out_len = 1u;
+    CHECK(find_run(NULL, UINT64_MAX, 2ull, &out_len) == NULL && out_len == 0ull);
+    CHECK(mock_gmmu_run_calls == 0 && mock_gmem_host_calls == 0);
+
+    /* Full contiguous run. */
+    reset_counts();
+    CHECK(find_run(NULL, 0x100400ull, 0x400ull, &out_len) == (void*)(mock_host_memory + 0x400));
+    CHECK(out_len == 0x400ull && mock_gmmu_run_calls == 1 && mock_gmem_host_calls == 1);
+
+    /* Split run across virtual mapping boundary at 0x101000. */
+    reset_counts();
+    mock_gmmu_mode = 1;
+    CHECK(find_run(NULL, 0x100800ull, 0x1400ull, &out_len) == (void*)(mock_host_memory + 0x800));
+    CHECK(out_len == 0x800ull);
+    CHECK(find_run(NULL, 0x101000ull, 0x0c00ull, &out_len) == (void*)(mock_host_memory + 0x1000));
+    CHECK(out_len == 0x0c00ull);
+
+    /* Unmapped hole returns NULL and out_len == 0. */
+    reset_counts();
+    mock_gmmu_mode = 2;
+    out_len = 99u;
+    CHECK(find_run(NULL, 0x101000ull, 0x1000ull, &out_len) == NULL && out_len == 0ull);
 }
 
 static void test_range_forward(void) {
@@ -761,11 +802,12 @@ static void test_shutdown_skips(void) {
 }
 
 int main(void) {
-    test_interface_v3();
+    test_interface_v4();
     set_vulkan_handles();
     test_inactive();
     start_asagiri();
     test_memory_find();
+    test_memory_find_run();
     test_range_forward();
     test_range_read_multi_run();
     test_written_guest_reads();

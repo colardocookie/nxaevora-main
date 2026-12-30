@@ -91,7 +91,7 @@ static VkSemaphore async_slot_sems[2], async_sem_q[16], async_acquired_sem;
 static int async_sem_head, async_sem_tail, async_copies_at_submit;
 static asagiri_result target_result;
 static VkSemaphore target_ready;
-static const char target_name[] = "present:00000001abcdef90:00000007";
+static const char target_name[] = ASAGIRI_TARGET_PRESENT;
 static VkResult make_ready(VkDevice dev, const VkSemaphoreCreateInfo* info, const VkAllocationCallbacks* allocator,
                            VkSemaphore* out) {
     CHECK(dev == g_vk.dev && info && info->sType == VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
@@ -711,7 +711,8 @@ static void test_present(void) {
         CHECK(target_created == i + 1 && target_destroyed == target_created && !target_ready);
         CHECK(target_acquires == i + 1 && target_releases == i + (i < 2));
         CHECK(g_asagiri_frame_number == first + i + 1 && !g_asagiri_in_flight);
-        CHECK(mock_submission.command_list_count == req.count && (req.count || !mock_submission.command_lists));
+        CHECK(mock_submission.command_list_count == req.count + 1u && mock_submission.command_lists != NULL);
+        CHECK(mock_submission_lists[0].length == ASAGIRI_PRESENT_BIND_BYTES);
     }
     mock_wait_hook = NULL;
     target_defer_done = target_close_admission = 0;
@@ -1111,6 +1112,32 @@ static void test_flat_submit(void) {
         CHECK(!nvn_asagiri_submit_frame(many, 34, 1) && nvn_asagiri_fallen_back());
         CHECK(refs == 33 && refs == unrefs && lock_calls == 2);
         __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+    }
+    /* V4 zero-copy present prepend (Mutant M5): BIND_TARGET_NAME("present") goes in stack cmd_lists[0],
+       leaving NVN_FLAT_READY lists untouched at cmd_lists[1..count] with exact pointer identity. */
+    {
+        flat[1].asagiri_flat_state = NVN_FLAT_NONE;
+        int shown = -1;
+        NvnAsagiriSubmitReq preq = {.handles = handles, .count = 3, .is_frame_last = 1,
+                                    .present_texture = 0x1abcdef90ull, .present_generation = 7u,
+                                    .present_crop = {2, 4, 1000, 700}, .presented = &shown};
+        refs = unrefs = lock_calls = mock_serialize_calls = 0;
+        mock_submit_result = ASAGIRI_RESULT_OK;
+        target_inline = 1;
+        target_result = ASAGIRI_RESULT_OK;
+        target_defer_done = 0;
+        target_invalid = target_copy_failed = 0;
+        target_expected_waits = mock_fences_waited;
+        CHECK(nvn_asagiri_submit_frame_ex(&preq) == 1);
+        CHECK(shown == 1);
+        CHECK(mock_submission.command_list_count == 4u);
+        CHECK(mock_submission_lists[0].length == ASAGIRI_PRESENT_BIND_BYTES);
+        CHECK(mock_submission_lists[1].data == data[0] && mock_submission_lists[1].length == 16u);
+        CHECK(mock_submission_lists[3].data == data[1] && mock_submission_lists[3].length == 16u);
+        CHECK(lock_calls == 2 && refs == 2 && refs == unrefs && mock_serialize_calls == 1);
+        target_inline = 0;
+        target_created = target_destroyed = target_acquires = target_releases = 0;
+        target_copies = target_waits = target_signals = 0;
     }
     pin_test = 0;
     nvn_asagiri_shutdown();

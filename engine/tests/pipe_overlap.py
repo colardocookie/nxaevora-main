@@ -160,6 +160,11 @@ static void defer_record(int kind, u64 addr, u64 len) {
 static void nvn_asagiri_range_need_read(u64 addr, u64 len) {
     asagiri_record(ASAGIRI_READ, addr, len);
 }
+enum { NVN_ASAGIRI_RB_GMEM_READ = 5 };
+static void nvn_asagiri_range_need_read_tagged(u64 addr, u64 len, int caller) {
+    (void)caller;
+    nvn_asagiri_range_need_read(addr, len);
+}
 static void nvn_asagiri_range_need_write(u64 addr, u64 len) {
     asagiri_record(ASAGIRI_WRITE, addr, len);
 }

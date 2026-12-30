@@ -42,9 +42,6 @@ enum {
     AO_SKIP_COUNT
 };
 
-/* The AO run's two paths: the apply into the scene colour, or the resolve into the host image before the lit draw. */
-enum { AO_RUN_APPLY, AO_RUN_PRELIT };
-
 typedef struct {
     VkImage img;
     VmaAllocation mem;
@@ -96,6 +93,27 @@ typedef struct {
 } AoNormalUbo;
 _Static_assert(sizeof(AoNormalUbo) == 64, "the normal uniform is 64 bytes");
 
+/* The sampler, set layouts, pipeline layouts and pipelines of one AO pipeline bank: the legacy g_ao bank and each
+   direct-path submission slot have one. */
+typedef struct {
+    VkSampler point;
+    VkDescriptorSetLayout dsl_prefilter, dsl_main, dsl_denoise, dsl_blur, dsl_apply;
+    VkPipelineLayout pl_prefilter, pl_main, pl_denoise, pl_blur, pl_apply;
+    VkPipeline prefilter, main_pass, denoise, blur, apply, apply_mask, resolve;
+    VkFormat apply_format;
+} AoPipeBank;
+
+/* One submission slot's direct-path AO images and pipelines, owned by AsagiriEffectSlot and destroyed directly at
+   slot retire or shutdown. Replaced objects go on the retire list and stay alive until the slot is destroyed. */
+struct AoDirectSlot {
+    AoPipeBank pipes;
+    AoImage depth_mips, ao, edges, denoised, resolved;
+    AoImage* retired_images;
+    u32 retired_image_count, retired_image_cap;
+    VkPipeline* retired_pipes;
+    u32 retired_pipe_count, retired_pipe_cap;
+};
+
 static struct {
     int active;      /* images exist for the settings of the last frame */
     int support;     /* -1 not asked, 0 not supported, 1 supported */
@@ -129,18 +147,14 @@ static struct {
     u64 frames;
     AoImage depth_mips, ao, edges, denoised, resolved, white;
     VkSampler white_sampler; /* the sampler of the 1 x 1 white image, made on first use and freed at vk_ao_free */
-    VkDescriptorSetLayout dsl_prefilter, dsl_main, dsl_denoise, dsl_blur, dsl_apply;
-    VkPipelineLayout pl_prefilter, pl_main, pl_denoise, pl_blur, pl_apply;
-    VkPipeline prefilter, main_pass, denoise, blur, apply, apply_mask, resolve;
-    VkFormat apply_format;
-    VkSampler point;
+    AoPipeBank pipes;
     AoFog fog;
     int fog_said; /* the one line of a lit draw whose fog banks do not fit */
     int normal_said;         /* the one line of a lit draw whose G-buffer normal is not captured */
     const char* normal_why;  /* why the last normal capture failed; the fire's one line names it */
     int normal_ok_said;      /* the one line of the first lit draw whose G-buffer normal is captured */
     AoNormal normal;
-} g_ao = {.support = -1, .apply_format = VK_FORMAT_UNDEFINED};
+} g_ao = {.support = -1, .pipes = {.apply_format = VK_FORMAT_UNDEFINED}};
 
 /* the port passes' push block: AoConstants (ao_math.h) then the size word and the quality */
 typedef struct {
@@ -262,12 +276,61 @@ static void ao_image_drop(AoImage* image) {
     *image = (AoImage){0};
 }
 
-static int ao_image_ensure_usage(AoImage* image, VkFormat fmt, u32 w, u32 h, u32 levels, VkImageUsageFlags usage,
-                                 const char* what) {
+/* Destroys an image of a direct-path submission slot with direct Vulkan destroys. */
+static void ao_image_drop_direct(AoImage* image) {
+    for (u32 l = 0; l < image->levels && l < AO_DEPTH_MIPS; ++l)
+        if (image->mips[l]) vkDestroyImageView(g_vk.dev, image->mips[l], NULL);
+    if (image->chain) vkDestroyImageView(g_vk.dev, image->chain, NULL);
+    if (image->img) vk_image_destroy(image->img, image->mem);
+    *image = (AoImage){0};
+}
+
+/* Puts a replaced direct-path image on the slot's retire list: it stays alive until the slot is destroyed. On a missing
+   allocation the image is leaked, never destroyed early. */
+static void ao_direct_retire_image(struct AoDirectSlot* d, AoImage* image) {
+    if (d->retired_image_count == d->retired_image_cap) {
+        const u32 cap = d->retired_image_cap ? d->retired_image_cap * 2u : 8u;
+        AoImage* grown = realloc(d->retired_images, cap * sizeof *grown);
+        if (!grown) {
+            LOG_LIMIT(1, "ao: no memory to retire the old direct image, it is leaked\n");
+            *image = (AoImage){0};
+            return;
+        }
+        d->retired_images = grown;
+        d->retired_image_cap = cap;
+    }
+    d->retired_images[d->retired_image_count++] = *image;
+    *image = (AoImage){0};
+}
+
+/* Puts a replaced direct-path pipeline on the slot's retire list: it stays alive until the slot is destroyed. On a
+   missing allocation the pipeline is leaked, never destroyed early. */
+static void ao_direct_retire_pipeline(struct AoDirectSlot* d, VkPipeline pipe) {
+    if (!pipe) return;
+    if (d->retired_pipe_count == d->retired_pipe_cap) {
+        const u32 cap = d->retired_pipe_cap ? d->retired_pipe_cap * 2u : 8u;
+        VkPipeline* grown = realloc(d->retired_pipes, cap * sizeof *grown);
+        if (!grown) {
+            LOG_LIMIT(1, "ao: no memory to retire the old direct pipeline, it is leaked\n");
+            return;
+        }
+        d->retired_pipes = grown;
+        d->retired_pipe_cap = cap;
+    }
+    d->retired_pipes[d->retired_pipe_count++] = pipe;
+}
+
+static void ao_image_drop_mode(AoImage* image, struct AoDirectSlot* direct) {
+    if (direct) ao_direct_retire_image(direct, image);
+    else ao_image_drop(image);
+}
+
+static int ao_image_ensure_usage_mode(AoImage* image, VkFormat fmt, u32 w, u32 h, u32 levels, VkImageUsageFlags usage,
+                                      const char* what, struct AoDirectSlot* direct) {
     if (image->img && image->fmt == fmt && image->w == w && image->h == h && image->levels == levels &&
         image->usage == usage)
         return 1;
-    ao_image_drop(image);
+    ao_image_drop_mode(image, direct);
     VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                             .imageType = VK_IMAGE_TYPE_2D,
                             .format = fmt,
@@ -295,24 +358,40 @@ static int ao_image_ensure_usage(AoImage* image, VkFormat fmt, u32 w, u32 h, u32
                                    .format = fmt,
                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1}};
     if (!VK_OK(vkCreateImageView(g_vk.dev, &chain, NULL, &image->chain))) {
-        ao_image_drop(image);
+        ao_image_drop_mode(image, direct);
         return 0;
     }
     for (u32 l = 0; l < levels && l < AO_DEPTH_MIPS; ++l) {
         VkImageViewCreateInfo one = chain;
         one.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, l, 1, 0, 1};
         if (!VK_OK(vkCreateImageView(g_vk.dev, &one, NULL, &image->mips[l]))) {
-            ao_image_drop(image);
+            ao_image_drop_mode(image, direct);
             return 0;
         }
     }
     return 1;
 }
 
+static int ao_image_ensure_usage(AoImage* image, VkFormat fmt, u32 w, u32 h, u32 levels, VkImageUsageFlags usage,
+                                 const char* what) {
+    return ao_image_ensure_usage_mode(image, fmt, w, h, levels, usage, what, NULL);
+}
+
+static int ao_direct_image_ensure_usage(struct AoDirectSlot* direct, AoImage* image, VkFormat fmt, u32 w, u32 h,
+                                        u32 levels, VkImageUsageFlags usage, const char* what) {
+    return ao_image_ensure_usage_mode(image, fmt, w, h, levels, usage, what, direct);
+}
+
 /* An image of the AO's own: storage and sampled, as the compute passes and the apply use it. */
 static int ao_image_ensure(AoImage* image, VkFormat fmt, u32 w, u32 h, u32 levels, const char* what) {
     return ao_image_ensure_usage(image, fmt, w, h, levels, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                  what);
+}
+
+static int ao_direct_image_ensure(struct AoDirectSlot* direct, AoImage* image, VkFormat fmt, u32 w, u32 h,
+                                  u32 levels, const char* what) {
+    return ao_direct_image_ensure_usage(direct, image, fmt, w, h, levels,
+                                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, what);
 }
 
 static void ao_images_drop(void) {
@@ -595,33 +674,33 @@ static void ao_hold_destroy_deferred(void* arg) {
 
 /* Releases the pipelines, the layouts and the sampler; the next enable makes them again. */
 static void ao_objects_drop(void) {
-    if (!g_ao.point && !g_ao.dsl_prefilter && !g_ao.pl_prefilter && !g_ao.prefilter) return;
+    if (!g_ao.pipes.point && !g_ao.pipes.dsl_prefilter && !g_ao.pipes.pl_prefilter && !g_ao.pipes.prefilter) return;
     AoHold* hold = malloc(sizeof *hold);
     if (!hold) {
         LOG_LIMIT(1, "ao: no memory for the deferred drop, the drop is deferred to the next call\n");
         return;
     }
-    ao_pipeline_retire(g_ao.prefilter);
-    ao_pipeline_retire(g_ao.main_pass);
-    ao_pipeline_retire(g_ao.denoise);
-    ao_pipeline_retire(g_ao.blur);
-    ao_pipeline_retire(g_ao.apply);
-    ao_pipeline_retire(g_ao.apply_mask);
-    ao_pipeline_retire(g_ao.resolve);
-    g_ao.prefilter = g_ao.main_pass = g_ao.denoise = g_ao.blur = g_ao.apply = g_ao.apply_mask = VK_NULL_HANDLE;
-    g_ao.resolve = VK_NULL_HANDLE;
-    g_ao.apply_format = VK_FORMAT_UNDEFINED;
-    *hold = (AoHold){.sampler = g_ao.point,
-                     .dsl = {g_ao.dsl_prefilter, g_ao.dsl_main, g_ao.dsl_denoise, g_ao.dsl_blur, g_ao.dsl_apply},
-                     .pl = {g_ao.pl_prefilter, g_ao.pl_main, g_ao.pl_denoise, g_ao.pl_blur, g_ao.pl_apply}};
-    g_ao.point = VK_NULL_HANDLE;
-    g_ao.dsl_prefilter = g_ao.dsl_main = g_ao.dsl_denoise = g_ao.dsl_blur = g_ao.dsl_apply = VK_NULL_HANDLE;
-    g_ao.pl_prefilter = g_ao.pl_main = g_ao.pl_denoise = g_ao.pl_blur = g_ao.pl_apply = VK_NULL_HANDLE;
+    ao_pipeline_retire(g_ao.pipes.prefilter);
+    ao_pipeline_retire(g_ao.pipes.main_pass);
+    ao_pipeline_retire(g_ao.pipes.denoise);
+    ao_pipeline_retire(g_ao.pipes.blur);
+    ao_pipeline_retire(g_ao.pipes.apply);
+    ao_pipeline_retire(g_ao.pipes.apply_mask);
+    ao_pipeline_retire(g_ao.pipes.resolve);
+    g_ao.pipes.prefilter = g_ao.pipes.main_pass = g_ao.pipes.denoise = g_ao.pipes.blur = g_ao.pipes.apply = g_ao.pipes.apply_mask = VK_NULL_HANDLE;
+    g_ao.pipes.resolve = VK_NULL_HANDLE;
+    g_ao.pipes.apply_format = VK_FORMAT_UNDEFINED;
+    *hold = (AoHold){.sampler = g_ao.pipes.point,
+                     .dsl = {g_ao.pipes.dsl_prefilter, g_ao.pipes.dsl_main, g_ao.pipes.dsl_denoise, g_ao.pipes.dsl_blur, g_ao.pipes.dsl_apply},
+                     .pl = {g_ao.pipes.pl_prefilter, g_ao.pipes.pl_main, g_ao.pipes.pl_denoise, g_ao.pipes.pl_blur, g_ao.pipes.pl_apply}};
+    g_ao.pipes.point = VK_NULL_HANDLE;
+    g_ao.pipes.dsl_prefilter = g_ao.pipes.dsl_main = g_ao.pipes.dsl_denoise = g_ao.pipes.dsl_blur = g_ao.pipes.dsl_apply = VK_NULL_HANDLE;
+    g_ao.pipes.pl_prefilter = g_ao.pipes.pl_main = g_ao.pipes.pl_denoise = g_ao.pipes.pl_blur = g_ao.pipes.pl_apply = VK_NULL_HANDLE;
     vk_defer_call(ao_hold_destroy_deferred, hold);
 }
 
-static int ao_pipelines(VkFormat scene_format) {
-    if (!g_ao.point) {
+static int ao_pipe_bank_ensure(AoPipeBank* b, VkFormat scene_format, struct AoDirectSlot* direct) {
+    if (!b->point) {
         VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
                                    .magFilter = VK_FILTER_NEAREST,
                                    .minFilter = VK_FILTER_NEAREST,
@@ -631,10 +710,10 @@ static int ao_pipelines(VkFormat scene_format) {
                                    .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                    .minLod = 0.0f,
                                    .maxLod = (float)AO_DEPTH_MIPS};
-        if (!VK_OK(vkCreateSampler(g_vk.dev, &sci, NULL, &g_ao.point))) g_ao.point = VK_NULL_HANDLE;
-        if (!g_ao.point) return 0;
+        if (!VK_OK(vkCreateSampler(g_vk.dev, &sci, NULL, &b->point))) b->point = VK_NULL_HANDLE;
+        if (!b->point) return 0;
     }
-    if (!g_ao.prefilter) {
+    if (!b->prefilter) {
         const VkDescriptorType prefilter[6] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
@@ -677,8 +756,7 @@ static int ao_pipelines(VkFormat scene_format) {
         made.pipe[3] = ao_frag_make(made.pl[3], scene_format, VK_TRUE, 0xF, ao_apply_spv, ao_apply_spv_size);
         made.pipe[4] = ao_frag_make(made.pl[3], scene_format, VK_FALSE, 0x7, ao_apply_spv, ao_apply_spv_size);
         made.pipe[5] = ao_compute_make(made.pl[4], ao_blur_spv, ao_blur_spv_size);
-        if (!made.pipe[0] || !made.pipe[1] || !made.pipe[2] || !made.pipe[3] || !made.pipe[4] ||
-            !made.pipe[5]) {
+        if (!made.pipe[0] || !made.pipe[1] || !made.pipe[2] || !made.pipe[3] || !made.pipe[4] || !made.pipe[5]) {
             ao_pipe_set_drop(&made);
             return 0;
         }
@@ -688,43 +766,53 @@ static int ao_pipelines(VkFormat scene_format) {
             ao_pipe_set_drop(&made);
             return 0;
         }
-        g_ao.dsl_prefilter = made.dsl[0];
-        g_ao.dsl_main = made.dsl[1];
-        g_ao.dsl_denoise = made.dsl[2];
-        g_ao.dsl_blur = made.dsl[4];
-        g_ao.dsl_apply = made.dsl[3];
-        g_ao.pl_prefilter = made.pl[0];
-        g_ao.pl_main = made.pl[1];
-        g_ao.pl_denoise = made.pl[2];
-        g_ao.pl_blur = made.pl[4];
-        g_ao.pl_apply = made.pl[3];
-        g_ao.prefilter = made.pipe[0];
-        g_ao.main_pass = made.pipe[1];
-        g_ao.denoise = made.pipe[2];
-        g_ao.blur = made.pipe[5];
-        g_ao.apply = made.pipe[3];
-        g_ao.apply_mask = made.pipe[4];
-        g_ao.resolve = resolve;
-        g_ao.apply_format = scene_format;
+        b->dsl_prefilter = made.dsl[0];
+        b->dsl_main = made.dsl[1];
+        b->dsl_denoise = made.dsl[2];
+        b->dsl_blur = made.dsl[4];
+        b->dsl_apply = made.dsl[3];
+        b->pl_prefilter = made.pl[0];
+        b->pl_main = made.pl[1];
+        b->pl_denoise = made.pl[2];
+        b->pl_blur = made.pl[4];
+        b->pl_apply = made.pl[3];
+        b->prefilter = made.pipe[0];
+        b->main_pass = made.pipe[1];
+        b->denoise = made.pipe[2];
+        b->blur = made.pipe[5];
+        b->apply = made.pipe[3];
+        b->apply_mask = made.pipe[4];
+        b->resolve = resolve;
+        b->apply_format = scene_format;
     }
-    if (g_ao.apply_format != scene_format) {
-        VkPipeline apply = ao_frag_make(g_ao.pl_apply, scene_format, VK_TRUE, 0xF, ao_apply_spv, ao_apply_spv_size);
-        VkPipeline mask =
-            ao_frag_make(g_ao.pl_apply, scene_format, VK_FALSE, 0x7, ao_apply_spv, ao_apply_spv_size);
+    if (b->apply_format != scene_format) {
+        VkPipeline apply = ao_frag_make(b->pl_apply, scene_format, VK_TRUE, 0xF, ao_apply_spv, ao_apply_spv_size);
+        VkPipeline mask = ao_frag_make(b->pl_apply, scene_format, VK_FALSE, 0x7, ao_apply_spv, ao_apply_spv_size);
         if (!apply || !mask) {
-            if (apply) vkDestroyPipeline(g_vk.dev, apply, NULL);
-            if (mask) vkDestroyPipeline(g_vk.dev, mask, NULL);
+            if (direct) {
+                ao_direct_retire_pipeline(direct, apply);
+                ao_direct_retire_pipeline(direct, mask);
+            } else {
+                if (apply) vkDestroyPipeline(g_vk.dev, apply, NULL);
+                if (mask) vkDestroyPipeline(g_vk.dev, mask, NULL);
+            }
             return 0;
         }
-        ao_pipeline_retire(g_ao.apply);
-        ao_pipeline_retire(g_ao.apply_mask);
-        g_ao.apply = apply;
-        g_ao.apply_mask = mask;
-        g_ao.apply_format = scene_format;
+        if (direct) {
+            ao_direct_retire_pipeline(direct, b->apply);
+            ao_direct_retire_pipeline(direct, b->apply_mask);
+        } else {
+            ao_pipeline_retire(b->apply);
+            ao_pipeline_retire(b->apply_mask);
+        }
+        b->apply = apply;
+        b->apply_mask = mask;
+        b->apply_format = scene_format;
     }
     return 1;
 }
 
+static int ao_pipelines(VkFormat scene_format) { return ao_pipe_bank_ensure(&g_ao.pipes, scene_format, NULL); }
 /* The device's features and formats. One answer for the session: a missing one keeps the AO off, with one line. */
 static int ao_supported(VkFormat scene_format) {
     if (g_ao.support == 0) return 0;
@@ -762,12 +850,13 @@ static int ao_supported(VkFormat scene_format) {
 static VkDescriptorSet ao_set_make(VkDescriptorSetLayout dsl) { return vk_desc_alloc(dsl); }
 
 /* Writes n image bindings into a fresh set; sampled ones read, the rest are storage images. */
-static void ao_set_write(VkDescriptorSet set, const VkDescriptorType* types, const VkImageView* views, u32 n) {
+static void ao_set_write_sampler(VkDescriptorSet set, const VkDescriptorType* types, const VkImageView* views, u32 n,
+                                 VkSampler sampler) {
     VkDescriptorImageInfo di[6];
     VkWriteDescriptorSet wr[6];
     for (u32 i = 0; i < n; ++i) {
         const int sampled = types[i] == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        di[i] = (VkDescriptorImageInfo){sampled ? g_ao.point : VK_NULL_HANDLE, views[i],
+        di[i] = (VkDescriptorImageInfo){sampled ? sampler : VK_NULL_HANDLE, views[i],
                                         sampled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
         wr[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                        .dstSet = set,
@@ -777,6 +866,10 @@ static void ao_set_write(VkDescriptorSet set, const VkDescriptorType* types, con
                                        .pImageInfo = &di[i]};
     }
     vkUpdateDescriptorSets(g_vk.dev, n, wr, 0, NULL);
+}
+
+static void ao_set_write(VkDescriptorSet set, const VkDescriptorType* types, const VkImageView* views, u32 n) {
+    ao_set_write_sampler(set, types, views, n, g_ao.pipes.point);
 }
 
 static void ao_use_storage(VkCommandBuffer cb, AoImage* image) {
@@ -887,10 +980,10 @@ static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoC
                                            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
     const VkImageView prefilter_views[6] = {depth_view,           g_ao.depth_mips.mips[0], g_ao.depth_mips.mips[1],
                                             g_ao.depth_mips.mips[2], g_ao.depth_mips.mips[3], g_ao.depth_mips.mips[4]};
-    VkDescriptorSet set = ao_set_make(g_ao.dsl_prefilter);
+    VkDescriptorSet set = ao_set_make(g_ao.pipes.dsl_prefilter);
     if (!set) return 0;
     ao_set_write(set, prefilter, prefilter_views, 6);
-    ao_dispatch(cb, g_ao.prefilter, g_ao.pl_prefilter, set, &push, sizeof push, aw, ah);
+    ao_dispatch(cb, g_ao.pipes.prefilter, g_ao.pipes.pl_prefilter, set, &push, sizeof push, aw, ah);
     /* 2. the main pass: the depth mips, the AO and edges images, the lit draw's G-buffer normal and its uniform */
     ao_use_sampled(cb, &g_ao.depth_mips, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
     ao_use_storage(cb, &g_ao.ao);
@@ -910,7 +1003,7 @@ static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoC
                                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
     const VkImageView main_views[4] = {g_ao.depth_mips.chain, g_ao.ao.mips[0], g_ao.edges.mips[0], normal_view};
-    set = ao_set_make(g_ao.dsl_main);
+    set = ao_set_make(g_ao.pipes.dsl_main);
     if (!set) return 0;
     ao_set_write(set, main_types, main_views, 4);
     VkBuffer normal_buf;
@@ -922,7 +1015,7 @@ static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoC
     }
     ao_normal_ubo_fill((AoNormalUbo*)normal_bytes);
     vk_set_write_ubo(set, 4, normal_buf, normal_off, sizeof(AoNormalUbo));
-    ao_dispatch(cb, g_ao.main_pass, g_ao.pl_main, set, &push, sizeof push, aw, ah);
+    ao_dispatch(cb, g_ao.pipes.main_pass, g_ao.pipes.pl_main, set, &push, sizeof push, aw, ah);
     /* 3. the denoise: ping-pong between the AO and denoised images, the last pass writes denoised */
     ao_use_sampled(cb, &g_ao.edges, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
     const VkDescriptorType denoise_types[3] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -934,13 +1027,13 @@ static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoC
         ao_use_sampled(cb, in, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
         ao_use_storage(cb, out);
         const VkImageView denoise_views[3] = {in->mips[0], g_ao.edges.mips[0], out->mips[0]};
-        set = ao_set_make(g_ao.dsl_denoise);
+        set = ao_set_make(g_ao.pipes.dsl_denoise);
         if (!set) return 0;
         ao_set_write(set, denoise_types, denoise_views, 3);
         const int final = ao_denoise_final(pass);
         AoDenoisePush dp = {.consts = *consts, .final_pass = final,
                             .denoise_beta = ao_denoise_beta(consts->DenoiseBlurBeta, final)};
-        ao_dispatch(cb, g_ao.denoise, g_ao.pl_denoise, set, &dp, sizeof dp, aw, ah);
+        ao_dispatch(cb, g_ao.pipes.denoise, g_ao.pipes.pl_denoise, set, &dp, sizeof dp, aw, ah);
     }
     /* 4. the wide blur after the denoise: horizontal into ao, then vertical into denoised, a 7-tap depth-stopped
        Gaussian */
@@ -954,11 +1047,11 @@ static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoC
         ao_use_sampled(cb, &g_ao.depth_mips, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
         ao_use_storage(cb, out);
         const VkImageView blur_views[3] = {in->mips[0], g_ao.depth_mips.mips[0], out->mips[0]};
-        set = ao_set_make(g_ao.dsl_blur);
+        set = ao_set_make(g_ao.pipes.dsl_blur);
         if (!set) return 0;
         ao_set_write(set, blur_types, blur_views, 3);
         const AoBlurPush bp = {.direction = dir};
-        ao_dispatch(cb, g_ao.blur, g_ao.pl_blur, set, &bp, sizeof bp, aw, ah);
+        ao_dispatch(cb, g_ao.pipes.blur, g_ao.pipes.pl_blur, set, &bp, sizeof bp, aw, ah);
     }
     const VkDescriptorType apply_types[4] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -990,7 +1083,7 @@ static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoC
         rp.area[1] = (float)origin_y;
         rp.area[2] = (float)area_w;
         rp.area[3] = (float)area_h;
-        set = ao_set_make(g_ao.dsl_apply);
+        set = ao_set_make(g_ao.pipes.dsl_apply);
         if (!set) return 0;
         ao_set_write(set, apply_types, apply_views, 3);
         VkBuffer rfog_buf;
@@ -1016,11 +1109,11 @@ static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoC
         VkViewport rvp = {0, 0, (float)scene->sw, (float)scene->sh, 0, 1};
         rec_CmdBeginRendering(cb, &rri);
         vk_render_forget_state();
-        rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ao.resolve);
+        rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ao.pipes.resolve);
         rec_CmdSetViewport(cb, 0, 1, &rvp);
         rec_CmdSetScissor(cb, 0, 1, &rsc);
-        rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ao.pl_apply, 0, 1, &set, 0, NULL);
-        rec_CmdPushConstants(cb, g_ao.pl_apply, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof rp, &rp);
+        rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ao.pipes.pl_apply, 0, 1, &set, 0, NULL);
+        rec_CmdPushConstants(cb, g_ao.pipes.pl_apply, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof rp, &rp);
         rec_CmdDraw(cb, 3, 1, 0, 0);
         rec_CmdEndRendering(cb);
         vk_render_forget_state();
@@ -1051,7 +1144,7 @@ static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoC
     ap.area[1] = probe->use_area ? (float)probe->area_y : 0.0f;
     ap.area[2] = (float)aw;
     ap.area[3] = (float)ah;
-    set = ao_set_make(g_ao.dsl_apply);
+    set = ao_set_make(g_ao.pipes.dsl_apply);
     if (!set) return 0;
     ao_set_write(set, apply_types, apply_views, 3);
     VkBuffer fog_buf;
@@ -1078,11 +1171,11 @@ static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoC
     VkViewport vp = {0, 0, (float)scene->sw, (float)scene->sh, 0, 1};
     rec_CmdBeginRendering(cb, &ri);
     vk_render_forget_state();
-    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, debug_mask ? g_ao.apply_mask : g_ao.apply);
+    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, debug_mask ? g_ao.pipes.apply_mask : g_ao.pipes.apply);
     rec_CmdSetViewport(cb, 0, 1, &vp);
     rec_CmdSetScissor(cb, 0, 1, &sc);
-    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ao.pl_apply, 0, 1, &set, 0, NULL);
-    rec_CmdPushConstants(cb, g_ao.pl_apply, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof ap, &ap);
+    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ao.pipes.pl_apply, 0, 1, &set, 0, NULL);
+    rec_CmdPushConstants(cb, g_ao.pipes.pl_apply, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof ap, &ap);
     rec_CmdDraw(cb, 3, 1, 0, 0);
     rec_CmdEndRendering(cb);
     /* 6. the scene colour changed, and the game's next draw sets its state again */
@@ -1360,7 +1453,7 @@ void vk_ao_after_substitute(const VkSh* fs, Surf* const* rt, u32 n, Surf* zt) {
 int vk_ao_lit_image(VkImageView* view, VkSampler* sampler, VkImageLayout* layout) {
     if (g_ao.owned_frame != 0 && g_ao.owned_frame == g_ao.frame && g_ao.resolved.img) {
         *view = g_ao.resolved.mips[0];
-        *sampler = g_ao.point;
+        *sampler = g_ao.pipes.point;
         *layout = g_ao.resolved.layout;
         return 1;
     }
@@ -1445,7 +1538,494 @@ void vk_ao_present(void) {
     g_ao.bls_lit_writes = 0;
 }
 
-/* Frees the white image's sampler after the frames in flight, as ao_objects_drop defers g_ao.point. A submitted
+/* One borrowed target during an Asagiri effect point: its tracked layout and the view of its image. */
+typedef struct {
+    VkImage image;
+    VkImageLayout entry, cur;
+    VkImageAspectFlags aspect;
+    VkImageView view;
+    int tracked;
+} AoDirectTarget;
+
+#define AO_DIRECT_SRC_ACCESS (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT)
+
+/* One transition of an image with a barrier recorded straight into cb. */
+static void ao_direct_barrier(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect,
+                              VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkImageLayout from,
+                              VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access, VkImageLayout to) {
+    VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                               .srcStageMask = src_stage,
+                               .srcAccessMask = src_access,
+                               .dstStageMask = dst_stage,
+                               .dstAccessMask = dst_access,
+                               .oldLayout = from,
+                               .newLayout = to,
+                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .image = img,
+                               .subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, 1}};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                          .imageMemoryBarrierCount = 1,
+                          .pImageMemoryBarriers = &b};
+    vkCmdPipelineBarrier2(cb, &d);
+}
+
+/* Moves an internal AO image to a layout for a direct use. cb and image must be valid. */
+static void ao_direct_use_storage(VkCommandBuffer cb, AoImage* image) {
+    if (image->layout == VK_IMAGE_LAYOUT_GENERAL) return;
+    ao_direct_barrier(cb, image->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                      image->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_MEMORY_WRITE_BIT, image->layout,
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                      VK_IMAGE_LAYOUT_GENERAL);
+    image->layout = VK_IMAGE_LAYOUT_GENERAL;
+}
+
+static void ao_direct_use_sampled(VkCommandBuffer cb, AoImage* image, VkPipelineStageFlags2 stage) {
+    if (image->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
+    ao_direct_barrier(cb, image->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                      image->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_MEMORY_WRITE_BIT, image->layout,
+                      stage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    image->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
+static void ao_direct_use_color_attachment(VkCommandBuffer cb, AoImage* image) {
+    if (image->layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) return;
+    ao_direct_barrier(cb, image->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                      image->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_MEMORY_WRITE_BIT, image->layout,
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    image->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+}
+
+/* Moves a borrowed target to a layout for a direct use and remembers its current layout. */
+static void ao_direct_target_use(VkCommandBuffer cb, AoDirectTarget* target, VkImageLayout want,
+                                 VkPipelineStageFlags2 stage, VkAccessFlags2 access) {
+    if (!target->tracked || target->cur == want) return;
+    ao_direct_barrier(cb, target->image, target->aspect, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, AO_DIRECT_SRC_ACCESS,
+                      target->cur, stage, access, want);
+    target->cur = want;
+}
+
+/* Returns a borrowed target to the layout it had on entry, when the pass moved it. */
+static void ao_direct_target_restore(VkCommandBuffer cb, AoDirectTarget* target) {
+    if (!target->tracked || target->cur == target->entry) return;
+    ao_direct_barrier(cb, target->image, target->aspect, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, AO_DIRECT_SRC_ACCESS,
+                      target->cur, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, AO_DIRECT_SRC_ACCESS, target->entry);
+    target->cur = target->entry;
+}
+
+static void ao_direct_dispatch(VkCommandBuffer cb, VkPipeline pipe, VkPipelineLayout pl, VkDescriptorSet set,
+                               const void* push, u32 push_size, int w, int h) {
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push);
+    vkCmdDispatch(cb, (u32)ao_groups(w, AO_GROUP), (u32)ao_groups(h, AO_GROUP), 1);
+}
+
+/* Fills the apply's fog uniform from the captured frame state. A viewport with no area leaves the factor unknown. */
+static void ao_fog_fill_state(const AsagiriEffectFrameState* s, AoApplyFog* out) {
+    *out = (AoApplyFog){0};
+    if (!s->fog.valid) return;
+    memcpy(out->c, s->fog.c, sizeof out->c);
+    memcpy(out->e64, s->fog.e64, sizeof out->e64);
+    memcpy(out->e19, s->fog.e19, sizeof out->e19);
+    memcpy(out->m, s->fog.m, sizeof out->m);
+    out->b1[0] = s->fog.b1;
+    if (s->has_viewport && s->viewport[2] != 0.0f && s->viewport[3] != 0.0f) {
+        memcpy(out->viewport, s->viewport, sizeof out->viewport);
+        out->b1[1] = 1.0f;
+    } else {
+        LOG_LIMIT(1, "ao: direct pre-lit/apply fog factor is not known: the scene viewport has no area\n");
+    }
+}
+
+/* Fills the main pass's normal uniform from the captured frame state. */
+static void ao_normal_ubo_fill_state(const AsagiriEffectFrameState* s, int normal_w, int normal_h,
+                                     AoNormalUbo* out) {
+    *out = (AoNormalUbo){0};
+    if (!s->normal.valid) return;
+    for (int c = 0; c < 3; c++) {
+        out->view[c][0] = s->normal.view[3 * c + 0];
+        out->view[c][1] = s->normal.view[3 * c + 1];
+        out->view[c][2] = s->normal.view[3 * c + 2];
+    }
+    out->info[0] = s->normal.scale;
+    out->info[1] = (float)normal_w;
+    out->info[2] = (float)normal_h;
+    out->info[3] = 1.0f;
+}
+
+/* The descriptor sets and uniform slices of one direct AO recording, allocated before any command is recorded. */
+typedef struct {
+    VkDescriptorSet prefilter, main, denoise[AO_DENOISE_PASSES], blur[2], apply;
+    VkBuffer normal_buf, fog_buf;
+    VkDeviceSize normal_off, fog_off;
+} AoDirectSets;
+
+/* The direct-path state of the active slot; created on first use inside the slot. Caller holds g_asagiri_effect_lock. */
+static struct AoDirectSlot* ao_direct_slot_ensure(AsagiriEffectSlot* slot) {
+    if (slot->ao_direct) return slot->ao_direct;
+    struct AoDirectSlot* d = calloc(1, sizeof *d);
+    if (!d) {
+        WARN_LIMIT(1, "asagiri: no memory for the direct AO slot\n");
+        return NULL;
+    }
+    d->pipes.apply_format = VK_FORMAT_UNDEFINED;
+    slot->ao_direct = d;
+    return d;
+}
+
+/* Destroys one submission slot's direct-path images and pipelines with direct Vulkan destroys. */
+void vk_ao_direct_slot_destroy(struct AoDirectSlot* d) {
+    if (!d) return;
+    ao_image_drop_direct(&d->depth_mips);
+    ao_image_drop_direct(&d->ao);
+    ao_image_drop_direct(&d->edges);
+    ao_image_drop_direct(&d->denoised);
+    ao_image_drop_direct(&d->resolved);
+    AoPipeBank* b = &d->pipes;
+    if (b->prefilter) vkDestroyPipeline(g_vk.dev, b->prefilter, NULL);
+    if (b->main_pass) vkDestroyPipeline(g_vk.dev, b->main_pass, NULL);
+    if (b->denoise) vkDestroyPipeline(g_vk.dev, b->denoise, NULL);
+    if (b->blur) vkDestroyPipeline(g_vk.dev, b->blur, NULL);
+    if (b->apply) vkDestroyPipeline(g_vk.dev, b->apply, NULL);
+    if (b->apply_mask) vkDestroyPipeline(g_vk.dev, b->apply_mask, NULL);
+    if (b->resolve) vkDestroyPipeline(g_vk.dev, b->resolve, NULL);
+    if (b->pl_prefilter) vkDestroyPipelineLayout(g_vk.dev, b->pl_prefilter, NULL);
+    if (b->pl_main) vkDestroyPipelineLayout(g_vk.dev, b->pl_main, NULL);
+    if (b->pl_denoise) vkDestroyPipelineLayout(g_vk.dev, b->pl_denoise, NULL);
+    if (b->pl_blur) vkDestroyPipelineLayout(g_vk.dev, b->pl_blur, NULL);
+    if (b->pl_apply) vkDestroyPipelineLayout(g_vk.dev, b->pl_apply, NULL);
+    if (b->dsl_prefilter) vkDestroyDescriptorSetLayout(g_vk.dev, b->dsl_prefilter, NULL);
+    if (b->dsl_main) vkDestroyDescriptorSetLayout(g_vk.dev, b->dsl_main, NULL);
+    if (b->dsl_denoise) vkDestroyDescriptorSetLayout(g_vk.dev, b->dsl_denoise, NULL);
+    if (b->dsl_blur) vkDestroyDescriptorSetLayout(g_vk.dev, b->dsl_blur, NULL);
+    if (b->dsl_apply) vkDestroyDescriptorSetLayout(g_vk.dev, b->dsl_apply, NULL);
+    if (b->point) vkDestroySampler(g_vk.dev, b->point, NULL);
+    for (u32 i = 0; i < d->retired_image_count; ++i) ao_image_drop_direct(&d->retired_images[i]);
+    free(d->retired_images);
+    for (u32 i = 0; i < d->retired_pipe_count; ++i)
+        if (d->retired_pipes[i]) vkDestroyPipeline(g_vk.dev, d->retired_pipes[i], NULL);
+    free(d->retired_pipes);
+    free(d);
+}
+
+/* Allocates all sets and uniform slices and writes them. 0 leaves cb untouched and logs one warning. */
+static int ao_direct_sets_prepare(AsagiriEffectCtx* ctx, const struct AoDirectSlot* d,
+                                  const AsagiriEffectTargets* t, const AsagiriEffectFrameState* s,
+                                  VkImageView depth_view, VkImageView normal_view, int use_normal,
+                                  AoDirectSets* out) {
+    if (!ctx || !d) {
+        LOG_LIMIT(1, "ao: direct record skipped: the effect context is not available\n");
+        return 0;
+    }
+    const VkDescriptorType prefilter_types[6] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+    const VkDescriptorType main_types[5] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
+    const VkDescriptorType denoise_types[3] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                               VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+    const VkDescriptorType blur_types[3] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+    const VkDescriptorType apply_types[4] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
+    const AoPipeBank* pipes = &d->pipes;
+    out->prefilter = asagiri_effects_desc_alloc(ctx, pipes->dsl_prefilter);
+    out->main = asagiri_effects_desc_alloc(ctx, pipes->dsl_main);
+    for (int i = 0; i < AO_DENOISE_PASSES; ++i) out->denoise[i] = asagiri_effects_desc_alloc(ctx, pipes->dsl_denoise);
+    for (int i = 0; i < 2; ++i) out->blur[i] = asagiri_effects_desc_alloc(ctx, pipes->dsl_blur);
+    out->apply = asagiri_effects_desc_alloc(ctx, pipes->dsl_apply);
+    if (!out->prefilter || !out->main || !out->denoise[0] || !out->denoise[1] || !out->denoise[2] || !out->blur[0] ||
+        !out->blur[1] || !out->apply) {
+        LOG_LIMIT(1, "ao: direct record skipped: a descriptor set could not be allocated\n");
+        return 0;
+    }
+    AoApplyFog fog;
+    ao_fog_fill_state(s, &fog);
+    AoNormalUbo normal_ubo;
+    if (use_normal)
+        ao_normal_ubo_fill_state(s, (int)t->gbuffer_normal.width, (int)t->gbuffer_normal.height, &normal_ubo);
+    else
+        normal_ubo = (AoNormalUbo){0};
+    if (!asagiri_effects_ubo_write(ctx, &normal_ubo, sizeof normal_ubo, &out->normal_buf, &out->normal_off) ||
+        !asagiri_effects_ubo_write(ctx, &fog, sizeof fog, &out->fog_buf, &out->fog_off)) {
+        LOG_LIMIT(1, "ao: direct record skipped: the uniform buffer slice could not be made\n");
+        return 0;
+    }
+    const VkImageView prefilter_views[6] = {depth_view,           d->depth_mips.mips[0], d->depth_mips.mips[1],
+                                            d->depth_mips.mips[2], d->depth_mips.mips[3], d->depth_mips.mips[4]};
+    ao_set_write_sampler(out->prefilter, prefilter_types, prefilter_views, 6, pipes->point);
+    const VkImageView main_views[4] = {d->depth_mips.chain, d->ao.mips[0], d->edges.mips[0], normal_view};
+    ao_set_write_sampler(out->main, main_types, main_views, 4, pipes->point);
+    vk_set_write_ubo(out->main, 4, out->normal_buf, out->normal_off, sizeof normal_ubo);
+    for (int pass = 0; pass < AO_DENOISE_PASSES; ++pass) {
+        const AoImage* in = pass % 2 == 0 ? &d->ao : &d->denoised;
+        const AoImage* dst = pass % 2 == 0 ? &d->denoised : &d->ao;
+        const VkImageView denoise_views[3] = {in->mips[0], d->edges.mips[0], dst->mips[0]};
+        ao_set_write_sampler(out->denoise[pass], denoise_types, denoise_views, 3, pipes->point);
+    }
+    for (int dir = 0; dir < 2; ++dir) {
+        const AoImage* in = dir == 0 ? &d->denoised : &d->ao;
+        const AoImage* dst = dir == 0 ? &d->ao : &d->denoised;
+        const VkImageView blur_views[3] = {in->mips[0], d->depth_mips.mips[0], dst->mips[0]};
+        ao_set_write_sampler(out->blur[dir], blur_types, blur_views, 3, pipes->point);
+    }
+    const VkImageView apply_views[3] = {d->denoised.mips[0], depth_view, d->depth_mips.mips[0]};
+    ao_set_write_sampler(out->apply, apply_types, apply_views, 3, pipes->point);
+    vk_set_write_ubo(out->apply, 3, out->fog_buf, out->fog_off, sizeof fog);
+    return 1;
+}
+int vk_ao_record_direct(VkCommandBuffer cb, const AsagiriEffectTargets* t, const AsagiriEffectFrameState* s,
+                        int mode) {
+    if (!cb || !t || !s || !s->valid) {
+        LOG_LIMIT(1, "ao: direct record skipped: missing command buffer, targets or frame state\n");
+        return 0;
+    }
+    if (!vk_ao_on()) return 0;
+    const AsagiriEffectTarget* sc = &t->scene_color;
+    const AsagiriEffectTarget* sd = &t->scene_depth;
+    const AsagiriEffectTarget* gn = &t->gbuffer_normal;
+    if (!sc->valid || !sd->valid || !sc->image || !sd->image || !sc->width || !sc->height || !sd->width ||
+        !sd->height || sc->width != sd->width || sc->height != sd->height) {
+        LOG_LIMIT(1, "ao: direct record skipped: the scene color and depth targets are missing or of different sizes\n");
+        return 0;
+    }
+    if (sc->format == VK_FORMAT_UNDEFINED || sd->format == VK_FORMAT_UNDEFINED) {
+        LOG_LIMIT(1, "ao: direct record skipped: a target format is unknown\n");
+        return 0;
+    }
+    if (sc->layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR || sd->layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+        LOG_LIMIT(1, "ao: direct record skipped: a target is in the present layout\n");
+        return 0;
+    }
+    const int use_normal = gn->valid && gn->image && gn->width && gn->height && gn->format != VK_FORMAT_UNDEFINED &&
+                           s->has_gbuffer_normal && s->normal.valid;
+    if (use_normal && gn->layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+        LOG_LIMIT(1, "ao: direct record skipped: the G-buffer normal target is in the present layout\n");
+        return 0;
+    }
+    if (!s->has_projection) {
+        LOG_LIMIT(1, "ao: direct record skipped: the lit draw's projection is not captured\n");
+        return 0;
+    }
+    if (!ao_supported(sc->format)) return 0;
+    const int quality_level = __atomic_load_n(&g_settings.ao_quality, __ATOMIC_RELAXED);
+    const int resolution = __atomic_load_n(&g_settings.ao_resolution, __ATOMIC_RELAXED);
+    float radius;
+    __atomic_load((const float*)&g_settings.ao_radius, &radius, __ATOMIC_RELAXED);
+    const float strength = ao_strength_live();
+    const int half = resolution == 1;
+    int aw = 0, ah = 0;
+    ao_size((int)sc->width, (int)sc->height, half, &aw, &ah);
+    const AoQuality quality = ao_quality(quality_level);
+    if (aw < 1 || ah < 1 || quality.slices < 1 || quality.steps < 1) {
+        LOG_LIMIT(1, "ao: direct record skipped: the AO size or the quality has no rays\n");
+        return 0;
+    }
+    const float jitter[2] = {0.0f, 0.0f};
+    AoConstants constants;
+    const int code = ao_constants(s->projection, s->depth_translate, s->depth_scale, aw, ah, radius, strength, 0,
+                                  jitter, &constants);
+    if (code != TEMPORAL_PROJECTION_OK) {
+        LOG_LIMIT(1, "ao: direct record skipped: the captured projection is refused (code %d)\n", code);
+        return 0;
+    }
+    AsagiriEffectCtx* ctx = asagiri_effects_ctx();
+    AsagiriEffectSlot* slot = asagiri_effects_active_slot(ctx);
+    if (!slot) {
+        LOG_LIMIT(1, "ao: direct record skipped: there is no active submission slot\n");
+        return 0;
+    }
+    struct AoDirectSlot* d = ao_direct_slot_ensure(slot);
+    if (!d) {
+        LOG_LIMIT(1, "ao: direct record skipped: no memory for the submission slot state\n");
+        return 0;
+    }
+    if (!ao_pipe_bank_ensure(&d->pipes, sc->format, d)) {
+        LOG_LIMIT(1, "ao: direct record skipped: the pipelines could not be made\n");
+        return 0;
+    }
+    if (!ao_direct_image_ensure(d, &d->depth_mips, AO_DEPTH_FORMAT, (u32)aw, (u32)ah, AO_DEPTH_MIPS, "depth") ||
+        !ao_direct_image_ensure(d, &d->ao, AO_AO_FORMAT, (u32)aw, (u32)ah, 1, "AO") ||
+        !ao_direct_image_ensure(d, &d->edges, AO_AO_FORMAT, (u32)aw, (u32)ah, 1, "edges") ||
+        !ao_direct_image_ensure(d, &d->denoised, AO_AO_FORMAT, (u32)aw, (u32)ah, 1, "AO")) {
+        LOG_LIMIT(1, "ao: direct record skipped: an AO image could not be made\n");
+        return 0;
+    }
+    if (mode == AO_RUN_PRELIT &&
+        !ao_direct_image_ensure_usage(d, &d->resolved, AO_RESOLVED_FORMAT, sc->width, sc->height, 1,
+                                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "resolved")) {
+        LOG_LIMIT(1, "ao: direct record skipped: the resolved image could not be made\n");
+        return 0;
+    }
+    const VkImageView color_view = asagiri_effects_view(ctx, sc->image, sc->format, VK_IMAGE_ASPECT_COLOR_BIT);
+    const VkImageView depth_view = asagiri_effects_view(ctx, sd->image, sd->format, VK_IMAGE_ASPECT_DEPTH_BIT);
+    const VkImageView normal_view =
+        use_normal ? asagiri_effects_view(ctx, gn->image, gn->format, VK_IMAGE_ASPECT_COLOR_BIT) : VK_NULL_HANDLE;
+    if (!color_view || !depth_view || (use_normal && !normal_view)) {
+        LOG_LIMIT(1, "ao: direct record skipped: an image view could not be made\n");
+        return 0;
+    }
+    AoDirectSets sets;
+    memset(&sets, 0, sizeof sets);
+    if (!ao_direct_sets_prepare(ctx, d, t, s, depth_view, use_normal ? normal_view : depth_view, use_normal, &sets))
+        return 0;
+    AoDirectTarget color = {.image = sc->image, .entry = sc->layout, .cur = sc->layout,
+                            .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .view = color_view, .tracked = 1};
+    const int depth_has_stencil = sd->format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                                  sd->format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    AoDirectTarget depth = {.image = sd->image, .entry = sd->layout, .cur = sd->layout,
+                            .aspect = depth_has_stencil ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                                                        : VK_IMAGE_ASPECT_DEPTH_BIT,
+                            .view = depth_view, .tracked = 1};
+    AoDirectTarget normal = {.image = use_normal ? gn->image : VK_NULL_HANDLE,
+                             .entry = use_normal ? gn->layout : VK_IMAGE_LAYOUT_UNDEFINED,
+                             .cur = use_normal ? gn->layout : VK_IMAGE_LAYOUT_UNDEFINED,
+                             .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                             .view = normal_view,
+                             .tracked = use_normal};
+    ao_direct_target_use(cb, &depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    AoPortPush push = {.consts = constants};
+    push.size[0] = half;
+    push.size[1] = (int)sc->width;
+    push.size[2] = (int)sc->height;
+    push.quality[0] = quality.slices;
+    push.quality[1] = quality.steps;
+    push.quality[2] = 0;
+    push.quality[3] = 0;
+    ao_direct_use_storage(cb, &d->depth_mips);
+    ao_direct_dispatch(cb, d->pipes.prefilter, d->pipes.pl_prefilter, sets.prefilter, &push, sizeof push, aw, ah);
+    ao_direct_use_sampled(cb, &d->depth_mips, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    ao_direct_use_storage(cb, &d->ao);
+    ao_direct_use_storage(cb, &d->edges);
+    if (use_normal) {
+        ao_direct_target_use(cb, &normal, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
+    ao_direct_dispatch(cb, d->pipes.main_pass, d->pipes.pl_main, sets.main, &push, sizeof push, aw, ah);
+    ao_direct_use_sampled(cb, &d->edges, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    for (int pass = 0; pass < AO_DENOISE_PASSES; ++pass) {
+        AoImage* in = pass % 2 == 0 ? &d->ao : &d->denoised;
+        AoImage* dst = pass % 2 == 0 ? &d->denoised : &d->ao;
+        ao_direct_use_sampled(cb, in, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        ao_direct_use_storage(cb, dst);
+        const int final = ao_denoise_final(pass);
+        AoDenoisePush dp = {.consts = constants, .final_pass = final,
+                            .denoise_beta = ao_denoise_beta(constants.DenoiseBlurBeta, final)};
+        ao_direct_dispatch(cb, d->pipes.denoise, d->pipes.pl_denoise, sets.denoise[pass], &dp, sizeof dp, aw, ah);
+    }
+    for (int dir = 0; dir < 2; ++dir) {
+        AoImage* in = dir == 0 ? &d->denoised : &d->ao;
+        AoImage* dst = dir == 0 ? &d->ao : &d->denoised;
+        ao_direct_use_sampled(cb, in, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        ao_direct_use_sampled(cb, &d->depth_mips, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        ao_direct_use_storage(cb, dst);
+        const AoBlurPush bp = {.direction = dir};
+        ao_direct_dispatch(cb, d->pipes.blur, d->pipes.pl_blur, sets.blur[dir], &bp, sizeof bp, aw, ah);
+    }
+    if (mode == AO_RUN_PRELIT) {
+        ao_direct_use_sampled(cb, &d->denoised, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+        ao_direct_barrier(cb, d->depth_mips.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                          VK_ACCESS_2_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        ao_direct_use_color_attachment(cb, &d->resolved);
+        AoApplyPush rp = {0};
+        rp.depth[0] = constants.DepthUnpackConsts[0];
+        rp.depth[1] = constants.DepthUnpackConsts[1];
+        rp.depth[2] = constants.FinalValuePower;
+        rp.depth[3] = (float)half;
+        rp.size[0] = (float)aw;
+        rp.size[1] = (float)ah;
+        rp.size[2] = (float)sc->width;
+        rp.size[3] = (float)sc->height;
+        rp.viewport[0] = 0.0f;
+        rp.viewport[1] = 0.0f;
+        rp.area[0] = 0.0f;
+        rp.area[1] = 0.0f;
+        rp.area[2] = (float)sc->width;
+        rp.area[3] = (float)sc->height;
+        VkRenderingAttachmentInfo rat = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                         .imageView = d->resolved.mips[0],
+                                         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                         .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                         .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+        VkRect2D rsc = {{0, 0}, {sc->width, sc->height}};
+        VkRenderingInfo rri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                               .renderArea = rsc,
+                               .layerCount = 1,
+                               .colorAttachmentCount = 1,
+                               .pColorAttachments = &rat};
+        VkViewport rvp = {0, 0, (float)sc->width, (float)sc->height, 0, 1};
+        vkCmdBeginRendering(cb, &rri);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->pipes.resolve);
+        vkCmdSetViewport(cb, 0, 1, &rvp);
+        vkCmdSetScissor(cb, 0, 1, &rsc);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->pipes.pl_apply, 0, 1, &sets.apply, 0, NULL);
+        vkCmdPushConstants(cb, d->pipes.pl_apply, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof rp, &rp);
+        vkCmdDraw(cb, 3, 1, 0, 0);
+        vkCmdEndRendering(cb);
+        ao_direct_use_sampled(cb, &d->resolved, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+    } else {
+        const int debug_mask = ao_debug_mask(__atomic_load_n(&g_settings.ao_debug_view, __ATOMIC_RELAXED));
+        ao_direct_use_sampled(cb, &d->denoised, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+        ao_direct_barrier(cb, d->depth_mips.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                          VK_ACCESS_2_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        ao_direct_target_use(cb, &color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        AoApplyPush ap = {0};
+        ap.depth[0] = constants.DepthUnpackConsts[0];
+        ap.depth[1] = constants.DepthUnpackConsts[1];
+        ap.depth[2] = constants.FinalValuePower;
+        ap.depth[3] = (float)half;
+        ap.size[0] = (float)aw;
+        ap.size[1] = (float)ah;
+        ap.size[2] = (float)sc->width;
+        ap.size[3] = (float)sc->height;
+        ap.area[2] = (float)aw;
+        ap.area[3] = (float)ah;
+        VkRenderingAttachmentInfo at = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                        .imageView = color_view,
+                                        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                        .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+        VkRect2D scissor = {{0, 0}, {sc->width, sc->height}};
+        VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                              .renderArea = scissor,
+                              .layerCount = 1,
+                              .colorAttachmentCount = 1,
+                              .pColorAttachments = &at};
+        VkViewport vp = {0, 0, (float)sc->width, (float)sc->height, 0, 1};
+        vkCmdBeginRendering(cb, &ri);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, debug_mask ? d->pipes.apply_mask : d->pipes.apply);
+        vkCmdSetViewport(cb, 0, 1, &vp);
+        vkCmdSetScissor(cb, 0, 1, &scissor);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->pipes.pl_apply, 0, 1, &sets.apply, 0, NULL);
+        vkCmdPushConstants(cb, d->pipes.pl_apply, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof ap, &ap);
+        vkCmdDraw(cb, 3, 1, 0, 0);
+        vkCmdEndRendering(cb);
+    }
+    ao_direct_target_restore(cb, &color);
+    ao_direct_target_restore(cb, &depth);
+    ao_direct_target_restore(cb, &normal);
+    return 1;
+}
+/* Frees the white image's sampler after the frames in flight, as ao_objects_drop defers g_ao.pipes.point. A submitted
    command buffer may still use it: vk_ao_free is called without a wait for the GPU idle. */
 static void ao_white_sampler_destroy(void* arg) {
     VkSampler* hold = arg;

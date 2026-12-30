@@ -154,6 +154,7 @@ static int backend_window_shown(void) { return 1; }
 static int vk_trylock(void) { assert(!renderer_locked); return renderer_locked = 1; }
 static void vk_unlock(void) { assert(renderer_locked); renderer_locked = 0; }
 static void vk_render_end(void) { render_ends++; }
+static void asagiri_present_note_read(const void* s) { (void)s; }
 static void show(void* src, u32 w, u32 h, u32 transform, int game) {
     (void)src; (void)w; (void)h; (void)transform;
     assert(renderer_locked && !game);

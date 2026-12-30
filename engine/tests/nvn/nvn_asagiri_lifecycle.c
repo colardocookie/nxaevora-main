@@ -199,6 +199,7 @@ static void test_create_and_shutdown(void) {
     CHECK(mock_info.callbacks.size == sizeof(asagiri_callbacks));
     CHECK(mock_info.callbacks.version == ASAGIRI_INTERFACE_VERSION);
     CHECK(mock_info.callbacks.memory_find != NULL);
+    CHECK(mock_info.callbacks.memory_find_run == asagiri_cb_memory_find_run);
     CHECK(mock_info.callbacks.object_find != NULL);
     CHECK(mock_info.callbacks.shader_get != NULL);
     CHECK(mock_info.callbacks.submission_done != NULL);

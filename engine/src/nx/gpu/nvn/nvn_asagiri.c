@@ -12,6 +12,8 @@
 #include <time.h>
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_native.h"
+#include "nx/gpu/vk/ao.h"
+#include "nx/gpu/vk/asagiri_effects.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/memory/own.h"
@@ -52,7 +54,7 @@ extern int g_nvn_asagiri_native; /* defined in nvn_cmdlist.c, set from SNX_ARCEU
 #define ASAGIRI_BINDING_ENTRY_MAX 128u
 #define ASAGIRI_STAGE_INVALID (-1)
 
-/* Object descriptor and binding layout types are defined in <asagiri/asagiri.h> (interface v3). */
+/* Object descriptor and binding layout types are defined in <asagiri/asagiri.h> (interface v4). */
 
 _Static_assert(sizeof(asagiri_texture_desc) == 120u && _Alignof(asagiri_texture_desc) == 8u,
                "asagiri_texture_desc is 120 bytes, aligned 8");
@@ -113,7 +115,7 @@ enum { ASAGIRI_ASYNC_PRESENT_SLOTS = 2 };
 typedef struct {
     int active;
     asagiri_target target;
-    char name[sizeof "present:0000000000000000:00000000"];
+    const char* name;
     VkSemaphore ready;
 } AsagiriAsyncSlot;
 static AsagiriAsyncSlot g_asagiri_async_slots[ASAGIRI_ASYNC_PRESENT_SLOTS];
@@ -121,7 +123,7 @@ static uint32_t g_asagiri_async_next;
 typedef struct {
     int active;
     uint64_t frame_number;
-    char name[sizeof "present:0000000000000000:00000000"];
+    const char* name;
     VkSemaphore ready;
     i32 crop[4];
 } AsagiriDeferredPresent;
@@ -398,6 +400,24 @@ static void* asagiri_cb_memory_find(void* user_data, uint64_t address, uint64_t 
     (void)user_data;
     if (address == 0 || length == 0 || address > UINT64_MAX - length) return NULL;
     return gmem_host(address, length);
+}
+
+static void* asagiri_cb_memory_find_run(void* user_data, uint64_t address, uint64_t max_length,
+                                        uint64_t* out_length) {
+    (void)user_data;
+    if (!out_length) {
+        WARN("asagiri: memory_find_run refused: out_length is NULL\n");
+        return NULL;
+    }
+    *out_length = 0;
+    if (address == 0 || max_length == 0 || address > UINT64_MAX - max_length) return NULL;
+    u64 cpu = 0;
+    const u64 run = gmmu_run(address, max_length, &cpu);
+    if (!run || run > max_length) return NULL;
+    u8* host = gmem_host(address, run);
+    if (!host) return NULL;
+    *out_length = run;
+    return host;
 }
 
 /* Caller holds the object lock. */
@@ -1366,6 +1386,7 @@ retry_insert:
 
 static void asagiri_cb_submission_done(void* user_data, uint64_t sync_token) {
     (void)user_data;
+    asagiri_effects_retire_submission(sync_token);
     pm_lock(&g_asagiri_in_flight_lock);
     AsagiriInFlightDone done = asagiri_in_flight_take(sync_token);
     if (done.was_current && g_asagiri_current_sync_done) *g_asagiri_current_sync_done = 1;
@@ -1393,10 +1414,26 @@ static void asagiri_cb_frame_done(void* user_data, uint64_t frame_number) {
 static void asagiri_cb_effect_point(void* user_data, const char* point_name, asagiri_vulkan_handle command_buffer,
                                     const asagiri_target* targets, uint32_t target_count) {
     (void)user_data;
-    (void)point_name;
-    (void)command_buffer;
-    (void)targets;
-    (void)target_count;
+    if (!point_name || command_buffer == 0) return;
+    if (target_count && !targets) {
+        WARN("asagiri: effect_point %s refused: target array is NULL (count %u)\n", point_name, target_count);
+        return;
+    }
+    AsagiriEffectTargetDesc stack[ASAGIRI_EFFECT_CALLBACK_TARGET_MAX];
+    if (target_count > ASAGIRI_EFFECT_CALLBACK_TARGET_MAX) {
+        LOG_LIMIT(1, "asagiri: effect_point %s has %u targets, only the first %u are visible\n", point_name,
+                  target_count, ASAGIRI_EFFECT_CALLBACK_TARGET_MAX);
+        target_count = ASAGIRI_EFFECT_CALLBACK_TARGET_MAX;
+    }
+    for (uint32_t i = 0; i < target_count; i++) {
+        stack[i] = (AsagiriEffectTargetDesc){.name = targets[i].name,
+                                             .image = targets[i].image,
+                                             .semaphore = targets[i].semaphore,
+                                             .layout = targets[i].layout,
+                                             .width = targets[i].width,
+                                             .height = targets[i].height};
+    }
+    asagiri_effects_on_effect_point(point_name, (VkCommandBuffer)(uintptr_t)command_buffer, stack, target_count);
 }
 
 static void asagiri_cb_log(void* user_data, asagiri_log_level level, const char* message) {
@@ -1427,6 +1464,7 @@ static void asagiri_cb_command_buffers_ready(void* user_data, uint64_t sync_toke
     if (fence == VK_NULL_HANDLE)
         fatal("vulkan: Asagiri's command_buffers_ready has no fence for sync token %llu",
               (unsigned long long)sync_token);
+    asagiri_effects_mark_recorded(sync_token);
     VkCommandBuffer stack_cbs[ASAGIRI_CB_STACK_MAX];
     VkCommandBuffer* cbs = NULL;
     if (command_buffer_count) {
@@ -1755,6 +1793,7 @@ int nvn_asagiri_start(void) {
                 .size = sizeof(asagiri_callbacks),
                 .version = ASAGIRI_INTERFACE_VERSION,
                 .memory_find = asagiri_cb_memory_find,
+                .memory_find_run = asagiri_cb_memory_find_run,
                 .object_find = asagiri_cb_object_find,
                 .shader_get = asagiri_cb_shader_get,
                 .submission_done = asagiri_cb_submission_done,
@@ -1889,6 +1928,7 @@ void nvn_asagiri_shutdown(void) {
     }
     asagiri_shaders_free(retired);
     asagiri_shader_cache_clear();
+    asagiri_effects_shutdown();
     free(g_asagiri_live_snap);
     g_asagiri_live_snap = NULL;
     g_asagiri_live_snap_cap = 0;
@@ -2076,6 +2116,117 @@ static void asagiri_unpin_lists(NvnListStore* store, PMutex* lock, const uint64_
     pm_unlock(lock);
 }
 
+#ifdef SNX_ASAGIRI_TEST_NO_EFFECTS
+int vk_ao_on(void) { return 0; }
+int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count, AsagiriEffectFrameState* out_state) {
+    (void)buffers;
+    (void)count;
+    if (out_state) memset(out_state, 0, sizeof *out_state);
+    return 1;
+}
+void asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state) {
+    (void)sync_token;
+    (void)frame_number;
+    (void)state;
+}
+void asagiri_effects_mark_recorded(uint64_t sync_token) { (void)sync_token; }
+void asagiri_effects_retire_submission(uint64_t sync_token) { (void)sync_token; }
+void asagiri_effects_on_effect_point(const char* point_name, VkCommandBuffer cb,
+                                     const AsagiriEffectTargetDesc* targets, uint32_t target_count) {
+    (void)point_name;
+    (void)cb;
+    (void)targets;
+    (void)target_count;
+}
+void asagiri_effects_shutdown(void) {}
+#endif
+
+static const asagiri_submission_target g_asagiri_present_target = {
+    .size = (uint32_t)sizeof(asagiri_submission_target),
+    .version = ASAGIRI_INTERFACE_VERSION,
+    .name = ASAGIRI_TARGET_PRESENT,
+    .entry_layout = (uint32_t)VK_IMAGE_LAYOUT_UNDEFINED,
+    .exit_layout = (uint32_t)VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+};
+
+#define ASAGIRI_PRESENT_BIND_BYTES 40u
+_Static_assert(sizeof(ASAGIRI_TARGET_PRESENT) - 1u == 7u, "canonical present target name is 7 bytes");
+
+/* Encodes NVN_ASAGIRI_OP_BIND_TARGET_NAME("present") into a 40-byte stack buffer (zero heap, zero memmove). */
+static void asagiri_encode_present_bind(uint8_t out[ASAGIRI_PRESENT_BIND_BYTES], uint64_t texture,
+                                        uint32_t generation) {
+    const NvnAsagiriEntryHeader h = {NVN_ASAGIRI_OP_BIND_TARGET_NAME, 24u, 24u, 0u};
+    const uint32_t name_bytes = 7u;
+    memset(out, 0, ASAGIRI_PRESENT_BIND_BYTES);
+    memcpy(out + 0, &h, sizeof h);
+    memcpy(out + 16, &texture, sizeof texture);
+    memcpy(out + 24, &generation, sizeof generation);
+    memcpy(out + 28, &name_bytes, sizeof name_bytes);
+    memcpy(out + 32, ASAGIRI_TARGET_PRESENT, name_bytes);
+}
+
+int nvn_asagiri_target_acquire(const char* name, NvnAsagiriTarget* out) {
+    if (!out) {
+        WARN("asagiri: target_acquire refused: output target is NULL\n");
+        return 0;
+    }
+    *out = (NvnAsagiriTarget){0};
+    if (!name || !*name) {
+        WARN("asagiri: target_acquire refused: target name is empty\n");
+        return 0;
+    }
+    asagiri* instance = asagiri_range_admit();
+    if (!instance) return 0;
+    asagiri_target target = {
+        .size = (uint32_t)sizeof target,
+        .version = ASAGIRI_INTERFACE_VERSION,
+        .name = name,
+    };
+    const asagiri_result result = asagiri_target_acquire(instance, &target);
+    asagiri_range_leave();
+    if (result == ASAGIRI_RESULT_OK) {
+        out->name = name;
+        out->image = target.image;
+        out->semaphore = target.semaphore;
+        out->layout = target.layout;
+        out->width = target.width;
+        out->height = target.height;
+        return 1;
+    }
+    if (result == ASAGIRI_RESULT_UNSUPPORTED)
+        LOG_LIMIT(1, "asagiri: target_acquire is unsupported, the legacy path stays\n");
+    else
+        WARN("asagiri: target_acquire failed for target %s (result %d)\n", name, (int)result);
+    return 0;
+}
+
+void nvn_asagiri_target_release(NvnAsagiriTarget* target) {
+    if (!target) {
+        WARN("asagiri: target_release refused: target is NULL\n");
+        return;
+    }
+    if (!target->name || !*target->name) {
+        WARN("asagiri: target_release refused: target name is empty\n");
+        return;
+    }
+    asagiri* instance = asagiri_range_admit();
+    if (!instance) return;
+    const asagiri_target wire = {
+        .size = (uint32_t)sizeof wire,
+        .version = ASAGIRI_INTERFACE_VERSION,
+        .name = target->name,
+        .image = target->image,
+        .semaphore = target->semaphore,
+        .layout = target->layout,
+        .width = target->width,
+        .height = target->height,
+    };
+    const asagiri_result result = asagiri_target_release(instance, &wire);
+    asagiri_range_leave();
+    if (result != ASAGIRI_RESULT_OK)
+        WARN("asagiri: target_release failed for target %s (result %d)\n", target->name, (int)result);
+}
+
 /* The GPU thread owns the semaphore and the window. frame_done or command_buffers_ready publishes the
    display target. Never present from a renderer callback or keep a borrowed image for screenshots. */
 static int asagiri_present(asagiri* instance, uint64_t wait_frame, const char* name, VkSemaphore ready,
@@ -2107,7 +2258,7 @@ static int asagiri_present(asagiri* instance, uint64_t wait_frame, const char* n
             if (shown) {
                 AsagiriAsyncSlot* slot = &g_asagiri_async_slots[slot_idx];
                 slot->active = 1;
-                snprintf(slot->name, sizeof slot->name, "%s", name);
+                slot->name = name;
                 slot->target = target;
                 slot->target.name = slot->name;
                 slot->ready = ready;
@@ -2688,6 +2839,8 @@ static int asagiri_texture_generations_ex(const NvnAsagiriBuffer* meta, NvnAsagi
             scratch->cap = wire->length;
         }
         memcpy(scratch->data, wire->data, wire->length);
+        scratch->used = wire->length;
+        scratch->ops = meta->ops;
         wire->data = scratch->data;
     }
     NvnObjTab* objs = nvn_asagiri_objtab();
@@ -2759,9 +2912,15 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         if (present) asagiri_deferred_present_flush(instance, 1);
         return 0;
     }
+    const uint32_t list_offset = present ? 1u : 0u;
+    if (count > UINT32_MAX - list_offset) {
+        if (present) asagiri_deferred_present_flush(instance, 1);
+        return 0;
+    }
+    const uint32_t wire_count = count + list_offset;
     AsagiriSubmitScratch scratch;
     AsagiriInFlight* entry = calloc(1, sizeof *entry);
-    if (!entry || !asagiri_scratch_take(count, &scratch)) {
+    if (!entry || !asagiri_scratch_take(wire_count, &scratch)) {
         WARN("asagiri: out of memory for %u frame handles\n", count);
         free(entry);
         if (present) asagiri_deferred_present_flush(instance, 1);
@@ -2806,17 +2965,51 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                 break;
             }
             metas[i] = wire;
-            cmd_lists[i] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
-                                                   .version = ASAGIRI_INTERFACE_VERSION,
-                                                   .data = wire->data, .length = wire->used};
+            cmd_lists[list_offset + i] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
+                                                                .version = ASAGIRI_INTERFACE_VERSION,
+                                                                .data = wire->data,
+                                                                .length = wire->used};
         }
         pm_unlock(lists_lock);
     }
     if (i == count) {
         const uint64_t gen_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
         for (i = 0; i < count; i++)
-            if (!asagiri_texture_generations_ex(metas[i], &buffers[i], &cmd_lists[i])) break;
+            if (!asagiri_texture_generations_ex(metas[i], &buffers[i], &cmd_lists[list_offset + i])) break;
         if (gen_t0) __atomic_fetch_add(&g_asagiri_rb_ser_gen_ns, asagiri_mono_ns() - gen_t0, __ATOMIC_RELAXED);
+    }
+    AsagiriEffectFrameState effect_state = {0};
+    if (i == count && count && vk_ao_on()) {
+        int mat_ok = 1;
+        for (uint32_t k = 0; k < count; k++) {
+            if (cmd_lists[list_offset + k].data != buffers[k].data) {
+                const size_t len = cmd_lists[list_offset + k].length;
+                if (len) {
+                    if (buffers[k].cap < len) {
+                        uint8_t* copy = realloc(buffers[k].data, len);
+                        if (!copy) {
+                            mat_ok = 0;
+                            break;
+                        }
+                        buffers[k].data = copy;
+                        buffers[k].cap = len;
+                    }
+                    memcpy(buffers[k].data, cmd_lists[list_offset + k].data, len);
+                }
+                buffers[k].used = len;
+                buffers[k].ops = metas[k] ? metas[k]->ops : 0;
+                cmd_lists[list_offset + k].data = buffers[k].data;
+            }
+        }
+        if (mat_ok) {
+            (void)asagiri_effects_prepare_submission(buffers, count, &effect_state);
+            for (uint32_t k = 0; k < count; k++) {
+                cmd_lists[list_offset + k].data = buffers[k].data;
+                cmd_lists[list_offset + k].length = buffers[k].used;
+            }
+        } else {
+            WARN_LIMIT(1, "asagiri: effect splice skipped: out of memory copying command list\n");
+        }
     }
     if (metas != stack_metas) free(metas);
     if (ser_t0) __atomic_fetch_add(&g_asagiri_rb_ser_ns, asagiri_mono_ns() - ser_t0, __ATOMIC_RELAXED);
@@ -2832,14 +3025,14 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         __atomic_store_n(&g_asagiri_fallen_back, 1, __ATOMIC_RELEASE);
         return 0;
     }
-    char name[sizeof "present:0000000000000000:00000000"];
-    const asagiri_submission_target target = {.size = sizeof target, .version = ASAGIRI_INTERFACE_VERSION,
-                                               .name = name, .entry_layout = VK_IMAGE_LAYOUT_UNDEFINED,
-                                               .exit_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+    uint8_t present_bind_buf[ASAGIRI_PRESENT_BIND_BYTES];
     VkSemaphore ready_sem = VK_NULL_HANDLE;
     if (present) {
-        snprintf(name, sizeof name, "present:%016llx:%08x", (unsigned long long)req->present_texture,
-                 (unsigned)req->present_generation);
+        asagiri_encode_present_bind(present_bind_buf, req->present_texture, req->present_generation);
+        cmd_lists[0] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
+                                              .version = ASAGIRI_INTERFACE_VERSION,
+                                              .data = present_bind_buf,
+                                              .length = sizeof present_bind_buf};
         const VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         const VkResult created = vkCreateSemaphore(g_vk.dev, &info, NULL, &ready_sem);
         if (created != VK_SUCCESS || !ready_sem) {
@@ -2887,17 +3080,18 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     entry->signal_sem = asagiri_sem(signal, present ? 0 : req->signal_value, present ? 0 : req->signal_stage_mask);
     entry->fence = fence;
     const uint64_t sync_token = asagiri_in_flight_add(entry);
+    if (effect_state.valid) asagiri_effects_store_frame(sync_token, frame_number, &effect_state);
     const asagiri_submission submission = {
         .size = sizeof(asagiri_submission),
         .version = ASAGIRI_INTERFACE_VERSION,
-        .command_lists = count ? cmd_lists : NULL,
-        .command_list_count = count,
+        .command_lists = wire_count ? cmd_lists : NULL,
+        .command_list_count = wire_count,
         .sync_token = sync_token,
         .wait_semaphores = wait ? &wait : NULL,
         .wait_semaphore_count = !!wait,
         .signal_semaphores = signal ? &signal : NULL,
         .signal_semaphore_count = !!signal,
-        .targets = present ? &target : NULL,
+        .targets = present ? &g_asagiri_present_target : NULL,
         .target_count = present,
         .frame_number = frame_number,
         .completion_fence = (asagiri_vulkan_handle)(uintptr_t)fence,
@@ -2975,12 +3169,13 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                 asagiri_deferred_present_flush(instance, 1);
                 g_asagiri_deferred_present.active = 1;
                 g_asagiri_deferred_present.frame_number = frame_number;
-                snprintf(g_asagiri_deferred_present.name, sizeof g_asagiri_deferred_present.name, "%s", name);
+                g_asagiri_deferred_present.name = ASAGIRI_TARGET_PRESENT;
                 g_asagiri_deferred_present.ready = ready_sem;
                 memcpy(g_asagiri_deferred_present.crop, req->present_crop, sizeof g_asagiri_deferred_present.crop);
                 if (req->presented) *req->presented = 1;
             } else {
-                const int shown = asagiri_present(instance, frame_number, name, ready_sem, req->present_crop);
+                const int shown =
+                    asagiri_present(instance, frame_number, ASAGIRI_TARGET_PRESENT, ready_sem, req->present_crop);
                 if (req->presented) *req->presented = shown;
             }
         }
@@ -2999,8 +3194,35 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         WARN("asagiri: submission failed (result %d): %s\n", (int)result, reason ? reason : "(no reason)");
     }
     asagiri_shaders_free(ready);
-    asagiri_fence_release(failed.fence, !failed.submitted_to_queue);
-    if (ready_sem) vkDestroySemaphore(g_vk.dev, ready_sem, NULL);
+    if (!failed.submitted_to_queue) {
+        asagiri_effects_retire_submission(sync_token);
+        asagiri_fence_release(failed.fence, 1);
+        if (ready_sem) vkDestroySemaphore(g_vk.dev, ready_sem, NULL);
+    } else if (failed.fence && g_vk.dev) {
+        const VkResult wait_result = vkWaitForFences(g_vk.dev, 1, &failed.fence, VK_TRUE, UINT64_MAX);
+        if (wait_result == VK_SUCCESS || wait_result == VK_ERROR_DEVICE_LOST) {
+            asagiri_effects_retire_submission(sync_token);
+            pm_lock(&g_asagiri_in_flight_lock);
+            int deferred_fence = 0;
+            if (g_asagiri_drain_active) {
+                AsagiriDeferredFence* node = malloc(sizeof *node);
+                if (node) {
+                    *node = (AsagiriDeferredFence){failed.fence, 0, g_asagiri_deferred_fences};
+                    g_asagiri_deferred_fences = node;
+                    deferred_fence = 1;
+                }
+            }
+            pm_unlock(&g_asagiri_in_flight_lock);
+            if (!deferred_fence) vkDestroyFence(g_vk.dev, failed.fence, NULL);
+            if (ready_sem) vkDestroySemaphore(g_vk.dev, ready_sem, NULL);
+        } else {
+            WARN("asagiri: cannot confirm completion of failed submit, retaining fence and effect slot (result %d)\n",
+                 (int)wait_result);
+        }
+    } else {
+        asagiri_effects_retire_submission(sync_token);
+        if (ready_sem) vkDestroySemaphore(g_vk.dev, ready_sem, NULL);
+    }
     return 0;
 }
 
@@ -3281,6 +3503,12 @@ int nvn_asagiri_submit_frame_ex(const NvnAsagiriSubmitReq* req) {
     return 0;
 }
 int nvn_asagiri_fallen_back(void) { return 0; }
+int nvn_asagiri_target_acquire(const char* name, NvnAsagiriTarget* target) {
+    (void)name;
+    if (target) *target = (NvnAsagiriTarget){0};
+    return 0;
+}
+void nvn_asagiri_target_release(NvnAsagiriTarget* target) { (void)target; }
 void nvn_asagiri_shader_cache_remove(uint64_t program_address) { (void)program_address; }
 void nvn_asagiri_range_need_read(uint64_t address, uint64_t length) {
     (void)address;
