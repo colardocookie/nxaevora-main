@@ -333,12 +333,19 @@ u32* vk_translate_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si
     }
     if (probe_brx) {
         u32 value = 0;
+        CHECK(!read(0, 16, &value) && !read(2, 16, &value) && !read(3, 16, &value));
+        CHECK(!read(1, 65533, &value) && !read(1, UINT32_MAX, &value) && !read(1, 16, NULL));
         if (stage == ST_VS) {
-            CHECK(read(0, 16, &value) && value == 0x87654321u);
-            CHECK(!read(1, 16, &value) && !read(0, 65536, &value));
-            CHECK(!read(0, 65533, &value) && !read(0, 16, NULL));
+            CHECK(read(1, 16, &value) && value == 0x87654321u);
+            CHECK(read(1, 65532, &value) && value == 0x12345678u);
+        } else if (stage == ST_FS) {
+            CHECK(read(1, 16, &value) && value == 0x11223344u);
+            CHECK(!read(1, 65532, &value)); /* unmapped past the end of the pool */
+        } else if (stage == ST_CS) {
+            CHECK(read(1, 16, &value) && value == 0x55667788u);
+            CHECK(read(1, 252, &value) && !read(1, 253, &value));
         } else {
-            CHECK(!read(0, 0, &value));
+            CHECK(!read(1, 16, &value));
         }
     }
     (void)reads;
@@ -1485,10 +1492,19 @@ static uint64_t put_all_stages(void) {
     reset_shader_mock();
     ProgramRec program = {.stage_mask = 63, .early_fragment_tests = 1};
     for (unsigned i = 0; i < 6; i++) program.stage[i].code_offset = 0x1000 * (1 + i);
-    program.stage[0].cb_offset = 0x8000;
-    mock_base = NVN_SHADER_REGION_BASE + 0x8000;
+    /* A zero relative offset binds the first byte of the shader region. */
+    program.stage[NVN_PROGRAM_STAGE_VERTEX].cb_offset = 0;
+    program.stage[NVN_PROGRAM_STAGE_FRAGMENT].cb_offset = 0x100;
+    program.stage[NVN_PROGRAM_STAGE_COMPUTE].cb_offset = 0x200;
+    program.word_count = NVN_PROGRAM_COMPUTE_WORDS;
+    program.words[2] = 1; /* compute CB1 spans 256 bytes including QMD padding */
+    for (unsigned i = 2; i < 5; i++) program.stage[i].cb_offset = 0x10000;
+    mock_base = NVN_SHADER_REGION_BASE;
     mock_size = sizeof mock_pool;
     memcpy(mock_pool + 16, (u8[]){0x21, 0x43, 0x65, 0x87}, 4);
+    memcpy(mock_pool + 65532, (u8[]){0x78, 0x56, 0x34, 0x12}, 4);
+    memcpy(mock_pool + 0x110, (u8[]){0x44, 0x33, 0x22, 0x11}, 4);
+    memcpy(mock_pool + 0x210, (u8[]){0x88, 0x77, 0x66, 0x55}, 4);
     return put_record(0x15800, NVN_OBJ_PROGRAM, &program, sizeof program);
 }
 
@@ -1503,13 +1519,15 @@ static void test_all_six_stages(void) {
         CHECK(mock_shader_translate_stage == stages[i]);
         CHECK(mock_shader_translate_in.early_fragment_tests == (i == 1));
         CHECK(shader.binding_layout && test_rd32(shader.binding_layout, 12) == sets[i]);
-        CHECK(!t_asagiri_brx_cb0);
+        u32 value;
+        CHECK(!asagiri_shader_cb_read(1, 16, &value));
     }
     check_shader_refused(0x15800, gen, 6, ASAGIRI_RESULT_INVALID_ARGUMENT);
     nvn_asagiri_shader_cache_remove(0x15800);
     mock_shader_translate_mode = 1;
     check_shader_refused(0x15800, gen, 0, ASAGIRI_RESULT_UNSUPPORTED);
-    CHECK(!t_asagiri_brx_cb0);
+    u32 value;
+    CHECK(!asagiri_shader_cb_read(1, 16, &value));
     probe_brx = 0;
 }
 

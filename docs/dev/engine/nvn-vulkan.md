@@ -92,7 +92,7 @@ At the end of recording the host serializes lists without calls before taking th
 
 A native `BIND_TEXTURE` records the texture's initialization epoch. Once the list lock is released, the bridge validates each such epoch and substitutes the object generation on a private copy of the wire data. This keeps shared list bytes intact for reuse and legacy replay. Finalized records cannot supply Asagiri descriptors.
 
-The bridge translates all six shader stages and reads indirect branch targets from the stage's constant buffer. It reports early fragment tests, full image dimensions and shared texture array bindings. Program removal notifies Asagiri before retiring cached shaders.
+The bridge translates all six shader stages. For indirect branches, the translator passes the constant bank encoded by the shader's load instruction. The bridge reads CB1 at `shader_base + stage_cb_offset[stage]`, including a zero relative offset. Each word must be mapped and fit in 64 KiB. Compute also requires an enabled CB1 and respects its padded launch size. The program alone cannot supply driver data at CB0, texture handles at CB2 or guest uniform bindings at higher banks. The bridge reports early fragment tests, full image dimensions and shared texture array bindings. Program removal notifies Asagiri before retiring cached shaders.
 
 The translator expects an 80-byte shader header. Compute code starts with instructions, so the bridge supplies a zero header and reads up to 64 KiB of code. A valid mapped compute declaration limits the read further. Graphics shaders retain their original header and 128 KiB window. Two reusable buffers hold code between translations and are freed at shutdown.
 

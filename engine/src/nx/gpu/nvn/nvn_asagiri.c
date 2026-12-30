@@ -859,9 +859,26 @@ static int asagiri_binding_layout_build(const ShaderInfo* si, uint32_t nvn_stage
     return 1;
 }
 
-/* Only the stage compiler buffer is available to indirect branches during translation. */
-#define ASAGIRI_SHADER_CB0_BYTES 65536u
-static _Thread_local uint64_t t_asagiri_brx_cb0;
+/* LDC names the actual NVN bank. Only the stage compiler buffer (CB1)
+   belongs to the program. CB0 holds driver data that varies per draw. */
+typedef struct {
+    uint64_t address;
+    uint32_t bytes;
+} AsagiriShaderCb1;
+static _Thread_local AsagiriShaderCb1 t_asagiri_brx_cb1;
+
+static AsagiriShaderCb1 asagiri_shader_cb1(const ProgramRec* program, uint32_t stage) {
+    uint32_t bytes = 65536u;
+    if (stage == NVN_PROGRAM_STAGE_COMPUTE) {
+        /* Match nvn_compute_qmd_build and the 64 KiB cap in vk_dispatch.
+           Word 2 of the compute launch block is the header's h6fc. */
+        if (program->word_count != NVN_PROGRAM_COMPUTE_WORDS || !program->words[2]) return (AsagiriShaderCb1){0};
+        const uint64_t padded = (uint64_t)program->words[2] + 0xffu;
+        if (padded > (UINT32_MAX >> NVN_COMPUTE_CBUF_ADDRESS_HIGH_SHIFT)) return (AsagiriShaderCb1){0};
+        if (padded < bytes) bytes = (uint32_t)padded;
+    }
+    return (AsagiriShaderCb1){NVN_SHADER_REGION_BASE + program->stage[stage].cb_offset, bytes};
+}
 
 static u32 asagiri_read_le32(const u8* p) {
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
@@ -898,14 +915,15 @@ static void asagiri_code_buf_release(u8* buf) {
 }
 
 static int asagiri_shader_cb_read(u32 index, u32 offset, u32* out) {
-    if (index != 0 || !out || !t_asagiri_brx_cb0 || offset > ASAGIRI_SHADER_CB0_BYTES - 4u) return 0;
-    const u8* p = gmem_host(t_asagiri_brx_cb0 + (uint64_t)offset, 4u);
+    const AsagiriShaderCb1 cb = t_asagiri_brx_cb1;
+    if (index != 1 || !out || cb.bytes < 4u || offset > cb.bytes - 4u) return 0;
+    const u8* p = gmem_host(cb.address + offset, 4u);
     if (!p) return 0;
     *out = asagiri_read_le32(p);
     return 1;
 }
 
-static asagiri_result asagiri_shader_translate(uint32_t code_offset, uint32_t cb_offset, int tr_stage,
+static asagiri_result asagiri_shader_translate(uint32_t code_offset, AsagiriShaderCb1 cb1, int tr_stage,
                                                uint8_t early_fragment_tests, const uint32_t compute_block[3],
                                                uint32_t compute_shared, ShaderInfo* si, u32** out_words,
                                                size_t* out_word_count, const char** out_reason) {
@@ -933,10 +951,10 @@ static asagiri_result asagiri_shader_translate(uint32_t code_offset, uint32_t cb
     }
     VkCbReads reads = {0};
     size_t word_count = 0;
-    t_asagiri_brx_cb0 = cb_offset ? NVN_SHADER_REGION_BASE + (uint64_t)cb_offset : 0;
+    t_asagiri_brx_cb1 = cb1;
     u32* spv = vk_translate_spirv(code, max_bytes, tr_stage, si, &word_count, asagiri_shader_cb_read,
                                   &reads);
-    t_asagiri_brx_cb0 = 0;
+    t_asagiri_brx_cb1 = (AsagiriShaderCb1){0};
     free(reads.r);
     asagiri_code_buf_release(code);
     if (!spv || si->unsupported) {
@@ -1148,7 +1166,7 @@ static asagiri_result asagiri_cb_shader_get(void* user_data, uint64_t program_ad
     asagiri_result refused = ASAGIRI_RESULT_UNSUPPORTED;
     const char* reason = NULL;
     uint32_t code_offset = 0;
-    uint32_t cb_offset = 0;
+    AsagiriShaderCb1 cb1 = {0};
     uint8_t early_fragment_tests = 0;
     uint32_t compute_block[ASAGIRI_COMPUTE_BLOCK_AXES] = {0};
     uint32_t compute_shared = 0;
@@ -1166,7 +1184,7 @@ static asagiri_result asagiri_cb_shader_get(void* user_data, uint64_t program_ad
             reason = "the program has no such stage";
         } else {
             code_offset = program->stage[stage].code_offset;
-            cb_offset = program->stage[stage].cb_offset;
+            cb1 = asagiri_shader_cb1(program, stage);
             early_fragment_tests = program->early_fragment_tests;
             for (uint32_t i = 0; i < ASAGIRI_COMPUTE_BLOCK_AXES; i++) compute_block[i] = program->compute_block[i];
             compute_shared = program->compute_shared_bytes;
@@ -1184,7 +1202,7 @@ static asagiri_result asagiri_cb_shader_get(void* user_data, uint64_t program_ad
     u32* words = NULL;
     size_t word_count = 0;
     const char* xlate_reason = NULL;
-    asagiri_result result = asagiri_shader_translate(code_offset, cb_offset, tr_stage, early_fragment_tests,
+    asagiri_result result = asagiri_shader_translate(code_offset, cb1, tr_stage, early_fragment_tests,
                                                      compute_block, compute_shared, &si, &words, &word_count,
                                                      &xlate_reason);
     if (result != ASAGIRI_RESULT_OK) {
