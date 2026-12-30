@@ -747,6 +747,8 @@ void vk_own_publish_gva(u64 gva, u64 size, VkOwnRes* r);
 extern VkOwnRes g_asagiri_own_res;
 /* 1 while this thread lands an Asagiri range: *out is its mirror pointer for [addr, addr + length), or NULL */
 int vk_own_asagiri_mirror(u64 addr, u64 length, u8** out);
+/* bytes from addr to the end of the mirror while this thread lands an Asagiri range; 0 when inactive or out of range */
+u64 vk_own_asagiri_mirror_remaining(u64 addr);
 /* 1 while this thread runs own_land */
 int vk_own_land_active(void);
 /* guest bytes [gva, gva + size) (by GPU address) for the GPU to read, without landing what it holds: the CPU's

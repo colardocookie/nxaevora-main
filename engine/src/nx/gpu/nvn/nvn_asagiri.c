@@ -356,8 +356,18 @@ static void* asagiri_cb_memory_find_run(void* user_data, uint64_t address, uint6
     }
     u8* mirror = NULL;
     if (vk_own_asagiri_mirror(address, max_length, &mirror)) {
-        *out_length = mirror ? max_length : 0;
-        return mirror;
+        if (mirror) {
+            *out_length = max_length;
+            return mirror;
+        }
+        const uint64_t remain = vk_own_asagiri_mirror_remaining(address);
+        if (remain) {
+            if (!vk_own_asagiri_mirror(address, remain, &mirror)) mirror = NULL;
+            *out_length = mirror ? remain : 0;
+            return mirror;
+        }
+        *out_length = 0;
+        return NULL;
     }
     uint64_t cpu = 0;
     const uint64_t run = gmmu_run(address, max_length, &cpu);

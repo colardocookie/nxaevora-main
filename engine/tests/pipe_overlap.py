@@ -1035,12 +1035,19 @@ static _Thread_local AsagiriMirror t_asagiri_mirror;
 static _Thread_local int t_own_land;
 VkOwnRes g_asagiri_own_res;
 int vk_own_land_active(void) { return t_own_land != 0; }
+int vk_own_asagiri_mirror(u64 addr, u64 length, u8** out);
 static int asagiri_need_read_calls;
 static u64 asagiri_need_read_addr, asagiri_need_read_len;
+static u8* asagiri_need_read_expect;
 static void nvn_asagiri_range_need_read(u64 addr, u64 len) {
     asagiri_need_read_calls++;
     asagiri_need_read_addr = addr;
     asagiri_need_read_len = len;
+    assert(vk_own_land_active() != 0);
+    u8* dst = NULL;
+    assert(vk_own_asagiri_mirror(addr, len, &dst) != 0);
+    assert(dst == asagiri_need_read_expect);
+    for (u64 i = 0; i < len && dst; i++) dst[i] = (u8)(0xa0u + i);
 }
 ''' + own_mirror + "\n" + own_land + r'''
 int main(void) {
@@ -1077,14 +1084,17 @@ int main(void) {
     OwnRange ar[1] = {0};
     u8 adst_buffer[0x10];
     u8* adst[1] = {adst_buffer};
-    ar[0].addr = 0x2000u;
+    memset(adst_buffer, 0, sizeof adst_buffer);
+    ar[0].addr = 0x2100u;
     ar[0].size = 0x10u;
     ar[0].res_off = 0x2000u;
     ar[0].res = &g_asagiri_own_res;
     asagiri_need_read_calls = 0;
+    asagiri_need_read_expect = adst_buffer;
     own_land(ar, adst, 1u);
     assert(asagiri_need_read_calls == 1);
     assert(asagiri_need_read_addr == 0x2000u && asagiri_need_read_len == 0x10u);
+    for (u32 i = 0; i < 0x10u; i++) assert(adst_buffer[i] == (u8)(0xa0u + i));
     assert(vk_own_land_active() == 0);
 
     /* Mirror override: inactive returns 0; active maps in-range and rejects out-of-range. */

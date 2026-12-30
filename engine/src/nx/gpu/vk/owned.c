@@ -61,6 +61,11 @@ int vk_own_asagiri_mirror(u64 addr, u64 length, u8** out) {
         *out = t_asagiri_mirror.dst + (addr - t_asagiri_mirror.gva);
     return 1;
 }
+u64 vk_own_asagiri_mirror_remaining(u64 addr) {
+    if (!t_asagiri_mirror.active) return 0;
+    if (addr < t_asagiri_mirror.gva || addr - t_asagiri_mirror.gva >= t_asagiri_mirror.size) return 0;
+    return t_asagiri_mirror.size - (addr - t_asagiri_mirror.gva);
+}
 int vk_own_land_active(void) { return t_own_land != 0; }
 static AsagiriMirror asagiri_mirror_enter(u64 gva, u64 size, u8* dst) {
     const AsagiriMirror prev = t_asagiri_mirror;

@@ -218,6 +218,11 @@ int vk_own_asagiri_mirror(u64 addr, u64 length, u8** out) {
         *out = mock_mirror_dst + (addr - mock_mirror_gva);
     return 1;
 }
+u64 vk_own_asagiri_mirror_remaining(u64 addr) {
+    if (!mock_mirror_active) return 0;
+    if (addr < mock_mirror_gva || addr - mock_mirror_gva >= mock_mirror_size) return 0;
+    return mock_mirror_size - (addr - mock_mirror_gva);
+}
 int vk_own_land_active(void) { return mock_own_land_active; }
 void own_acquire(u64 addr, u64 size) {
     mock_own_acquire_calls++;

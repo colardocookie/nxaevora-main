@@ -442,6 +442,16 @@ static void test_memory_find_run_mirror_override(void) {
     CHECK(find_run(NULL, 0x100000ull, 0x1000ull, &run_len) == (void*)mirror);
     CHECK(run_len == 0x1000ull && mock_gmmu_run_calls == 0 && mock_own_acquire_calls == 0);
 
+    /* A span past the mirror end returns the mirrored prefix with its clamped length. */
+    reset_counts();
+    g_own_any = 1;
+    mock_mirror_active = 1;
+    mock_mirror_gva = 0x100000ull;
+    mock_mirror_size = 0x400ull;
+    mock_mirror_dst = mirror;
+    CHECK(find_run(NULL, 0x100200ull, 0x800ull, &run_len) == (void*)(mirror + 0x200));
+    CHECK(run_len == 0x200ull && mock_gmmu_run_calls == 0 && mock_own_acquire_calls == 0);
+
     /* Outside the active override: NULL with length 0, no gmmu_run or own_acquire fallback. */
     reset_counts();
     g_own_any = 1;
