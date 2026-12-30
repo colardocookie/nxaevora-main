@@ -28,6 +28,12 @@ int nvn_asagiri_fallen_back(void);
 /* The canonical name of the "present" target in the Asagiri v4 interface (a local constant until the lib header
    has it). */
 #define NVN_ASAGIRI_PRESENT_TARGET_NAME "present"
+/* The Asagiri target and effect point names of Unit 6 b1: local constants until the lib header has them. */
+#define NVN_ASAGIRI_TARGET_SCENE_COLOR "scene_color"
+#define NVN_ASAGIRI_TARGET_SCENE_DEPTH "scene_depth"
+#define NVN_ASAGIRI_TARGET_GBUFFER_NORMAL "gbuffer_normal"
+#define NVN_ASAGIRI_EFFECT_POINT_PRE_LIT_AO "pre_lit_ao"
+#define NVN_ASAGIRI_EFFECT_POINT_POST_LIT_AO "post_lit_ao"
 /* One Asagiri target borrowed by the engine from nvn_asagiri_target_acquire until nvn_asagiri_target_release. */
 typedef struct {
     const char* name;

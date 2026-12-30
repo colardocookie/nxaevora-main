@@ -456,6 +456,31 @@ void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
     *buffer = (NvnAsagiriBuffer){0};
 }
 
+#define ASAGIRI_INSERT_MIN_CAPACITY 256u
+/* Inserts insert at offset of dst's data. 1 on success; 0 on bad arguments or out of memory (dst is unchanged). */
+int asagiri_insert_at(NvnAsagiriBuffer* dst, size_t offset, const NvnAsagiriBuffer* insert) {
+    if (!dst || !insert || !insert->data || insert->used == 0 || offset > dst->used) return 0;
+    if (insert->used > (size_t)-1 - dst->used) return 0;
+    const size_t total = dst->used + insert->used;
+    if (total > dst->cap) {
+        size_t cap = dst->cap ? dst->cap : ASAGIRI_INSERT_MIN_CAPACITY;
+        while (cap < total) {
+            if (cap > (size_t)-1 / 2) { cap = total; break; }
+            cap *= 2;
+        }
+        uint8_t* fresh = realloc(dst->data, cap);
+        if (!fresh) return 0;
+        dst->data = fresh;
+        dst->cap = cap;
+    }
+    if (offset < dst->used)
+        memmove(dst->data + offset + insert->used, dst->data + offset, dst->used - offset);
+    memcpy(dst->data + offset, insert->data, insert->used);
+    dst->used = total;
+    dst->ops += insert->ops;
+    return 1;
+}
+
 void nvn_oplist_free(NvnOpList* list) {
     free(list->data);
     free(list->marks); /* the only place marks go (publish moves them with the list) */

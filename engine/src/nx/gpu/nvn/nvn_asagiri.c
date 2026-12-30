@@ -11,6 +11,7 @@
 #include <time.h>
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_native.h"
+#include "nx/gpu/vk/asagiri_effects.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/memory/mem.h"
@@ -1276,6 +1277,7 @@ retry_insert:
 
 static void asagiri_cb_submission_done(void* user_data, uint64_t sync_token) {
     (void)user_data;
+    asagiri_effects_retire_submission(sync_token);
     pm_lock(&g_asagiri_in_flight_lock);
     const VkFence fence = asagiri_in_flight_take(sync_token, NULL);
     AsagiriShaderEntry* ready = asagiri_retired_shaders_take_ready_locked();
@@ -1299,13 +1301,30 @@ static void asagiri_cb_frame_done(void* user_data, uint64_t frame_number) {
     pm_unlock(&g_asagiri_in_flight_lock);
 }
 
+#define ASAGIRI_EFFECT_TARGET_STACK_MAX 32u
 static void asagiri_cb_effect_point(void* user_data, const char* point_name, asagiri_vulkan_handle command_buffer,
                                     const asagiri_target* targets, uint32_t target_count) {
     (void)user_data;
-    (void)point_name;
-    (void)command_buffer;
-    (void)targets;
-    (void)target_count;
+    if (!point_name || command_buffer == 0) return;
+    if (target_count && !targets) {
+        WARN("asagiri: effect_point %s refused: target array is NULL (count %u)\n", point_name, target_count);
+        return;
+    }
+    AsagiriEffectTargetDesc stack[ASAGIRI_EFFECT_TARGET_STACK_MAX];
+    if (target_count > ASAGIRI_EFFECT_TARGET_STACK_MAX) {
+        LOG_LIMIT(1, "asagiri: effect_point %s has %u targets, only the first %u are visible\n", point_name,
+                  target_count, ASAGIRI_EFFECT_TARGET_STACK_MAX);
+        target_count = ASAGIRI_EFFECT_TARGET_STACK_MAX;
+    }
+    for (uint32_t i = 0; i < target_count; i++) {
+        stack[i] = (AsagiriEffectTargetDesc){.name = targets[i].name,
+                                             .image = targets[i].image,
+                                             .semaphore = targets[i].semaphore,
+                                             .layout = targets[i].layout,
+                                             .width = targets[i].width,
+                                             .height = targets[i].height};
+    }
+    asagiri_effects_on_effect_point(point_name, (VkCommandBuffer)(uintptr_t)command_buffer, stack, target_count);
 }
 
 static void asagiri_cb_log(void* user_data, asagiri_log_level level, const char* message) {
@@ -1332,6 +1351,7 @@ static void asagiri_cb_command_buffers_ready(void* user_data, uint64_t sync_toke
     if (fence == VK_NULL_HANDLE)
         fatal("vulkan: Asagiri's command_buffers_ready has no fence for sync token %llu",
               (unsigned long long)sync_token);
+    asagiri_effects_mark_recorded(sync_token);
     VkCommandBuffer stack_cbs[ASAGIRI_CB_STACK_MAX];
     VkCommandBuffer* cbs = NULL;
     if (command_buffer_count) {
@@ -1577,6 +1597,7 @@ void nvn_asagiri_shutdown(void) {
     }
     asagiri_shaders_free(retired);
     asagiri_shader_cache_clear();
+    asagiri_effects_shutdown();
     __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
 }
 
@@ -1650,15 +1671,36 @@ static const asagiri_submission_target g_asagiri_present_target = {
     .exit_layout = (uint32_t)VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 };
 
-#define ASAGIRI_PREPEND_MIN_CAPACITY 256u
-/* Moves lead in front of dst inside dst's buffer. 1 on success; 0 on bad arguments or out of memory (dst is
-   unchanged). */
-static int asagiri_prepend(NvnAsagiriBuffer* dst, const NvnAsagiriBuffer* lead) {
-    if (!dst || !lead || !lead->data || lead->used == 0) return 0;
-    if (lead->used > (size_t)-1 - dst->used) return 0;
-    const size_t total = lead->used + dst->used;
+#ifdef SNX_ASAGIRI_TEST_NO_EFFECTS
+int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count, AsagiriEffectFrameState* out_state) {
+    (void)buffers;
+    (void)count;
+    if (out_state) memset(out_state, 0, sizeof *out_state);
+    return 1;
+}
+void asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state) {
+    (void)sync_token;
+    (void)frame_number;
+    (void)state;
+}
+void asagiri_effects_mark_recorded(uint64_t sync_token) { (void)sync_token; }
+void asagiri_effects_retire_submission(uint64_t sync_token) { (void)sync_token; }
+void asagiri_effects_on_effect_point(const char* point_name, VkCommandBuffer cb,
+                                     const AsagiriEffectTargetDesc* targets, uint32_t target_count) {
+    (void)point_name;
+    (void)cb;
+    (void)targets;
+    (void)target_count;
+}
+void asagiri_effects_shutdown(void) {}
+#endif
+#ifdef SNX_ASAGIRI_TEST_NO_INSERT_AT
+int asagiri_insert_at(NvnAsagiriBuffer* dst, size_t offset, const NvnAsagiriBuffer* insert) {
+    if (!dst || !insert || !insert->data || insert->used == 0 || offset > dst->used) return 0;
+    if (insert->used > (size_t)-1 - dst->used) return 0;
+    const size_t total = dst->used + insert->used;
     if (total > dst->cap) {
-        size_t cap = dst->cap ? dst->cap : ASAGIRI_PREPEND_MIN_CAPACITY;
+        size_t cap = dst->cap ? dst->cap : 256u;
         while (cap < total) {
             if (cap > (size_t)-1 / 2) { cap = total; break; }
             cap *= 2;
@@ -1668,11 +1710,19 @@ static int asagiri_prepend(NvnAsagiriBuffer* dst, const NvnAsagiriBuffer* lead) 
         dst->data = fresh;
         dst->cap = cap;
     }
-    if (dst->used) memmove(dst->data + lead->used, dst->data, dst->used);
-    memcpy(dst->data, lead->data, lead->used);
+    if (offset < dst->used)
+        memmove(dst->data + offset + insert->used, dst->data + offset, dst->used - offset);
+    memcpy(dst->data + offset, insert->data, insert->used);
     dst->used = total;
-    dst->ops += lead->ops;
+    dst->ops += insert->ops;
     return 1;
+}
+#endif
+
+/* Moves lead in front of dst inside dst's buffer. 1 on success; 0 on bad arguments or out of memory (dst is
+   unchanged). */
+static int asagiri_prepend(NvnAsagiriBuffer* dst, const NvnAsagiriBuffer* lead) {
+    return asagiri_insert_at(dst, 0, lead);
 }
 static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_frame_last,
                                 uint64_t present_texture, uint32_t present_generation) {
@@ -1725,6 +1775,8 @@ static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_
             break;
         }
     }
+    AsagiriEffectFrameState effect_state = {0};
+    if (serialized) (void)asagiri_effects_prepare_submission(buffers, count, &effect_state);
     if (serialized) {
         NvnAsagiriBuffer lead = {0};
         const int emitted = nvn_asagiri_emit_bind_target_name(&lead, present_texture, present_generation,
@@ -1771,6 +1823,7 @@ static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_
         g_asagiri_pending_presents = present;
         pm_unlock(&g_asagiri_in_flight_lock);
     }
+    asagiri_effects_store_frame(sync_token, frame_number, &effect_state);
     const asagiri_submission submission = {
         .size = sizeof(asagiri_submission),
         .version = ASAGIRI_INTERFACE_VERSION,
@@ -1808,6 +1861,7 @@ static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_
     } else {
         WARN("asagiri: submission failed (result %d): %s\n", (int)result, reason ? reason : "(no reason)");
     }
+    asagiri_effects_retire_submission(sync_token);
     pm_lock(&g_asagiri_in_flight_lock);
     int queued = 0;
     const VkFence failed_fence = asagiri_in_flight_take(sync_token, &queued);
