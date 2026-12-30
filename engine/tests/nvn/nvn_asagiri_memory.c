@@ -111,6 +111,7 @@ u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
 }
 
 static u8 mock_host_memory[MOCK_HOST_BYTES];
+static u8 mock_guest_memory[0x110000];
 static int mock_gmem_ptr_calls;
 static uint64_t mock_gmem_ptr_address, mock_gmem_ptr_length;
 
@@ -241,12 +242,19 @@ static void reset_counts(void) {
     mock_event_count = 0;
     mock_range_hook = NULL;
     mock_alias_hook = NULL;
+    mock_own_reset();
 }
 
 static void set_alias_pairs(const MockAlias* pairs, int count) {
     CHECK(count >= 0 && count <= MOCK_MAX_ALIASES);
     mock_alias_count = count;
     if (pairs && count > 0) memcpy(mock_aliases, pairs, (size_t)count * sizeof *pairs);
+}
+
+static void set_own_lookup(const OwnRange* items, u32 count) {
+    CHECK(count <= MOCK_OWN_LOOKUP_MAX);
+    mock_own_lookup_count = count;
+    if (items && count > 0) memcpy(mock_own_lookup_items, items, (size_t)count * sizeof *items);
 }
 
 static void check_range(const asagiri_range* range, uint64_t address, uint64_t length) {
@@ -277,11 +285,13 @@ static void start_asagiri(void) {
     CHECK(mock_created != NULL);
     CHECK(mock_info.callbacks.memory_find != NULL);
     CHECK(mock_info.callbacks.memory_find == asagiri_cb_memory_find);
+    CHECK(mock_info.callbacks.memory_find_run != NULL);
+    CHECK(mock_info.callbacks.memory_find_run == asagiri_cb_memory_find_run);
 }
 
 /* ------------------------------------------------------------ tests */
-static void test_interface_v3(void) {
-    CHECK(ASAGIRI_INTERFACE_VERSION == 3u);
+static void test_interface_v4(void) {
+    CHECK(ASAGIRI_INTERFACE_VERSION == 4u);
     CHECK(ASAGIRI_RANGE_ALL_ADDRESS == 0ull);
     CHECK(ASAGIRI_RANGE_ALL_LENGTH == UINT64_MAX);
     CHECK(sizeof(asagiri_range) == 24u);
@@ -332,6 +342,288 @@ static void test_memory_find(void) {
     CHECK(mock_gmem_ptr_calls == 0);
 }
 
+static void test_memory_find_mirror_override(void) {
+    void* (*find)(void*, uint64_t, uint64_t) = mock_info.callbacks.memory_find;
+    u8 mirror[0x1000];
+    reset_counts();
+    mock_mirror_active = 1;
+    mock_mirror_gva = 0x100000ull;
+    mock_mirror_size = (uint64_t)sizeof mirror;
+    mock_mirror_dst = mirror;
+    CHECK(find(NULL, 0x100400ull, 0x100ull) == (void*)(mirror + 0x400));
+    CHECK(find(NULL, 0x100000ull, (uint64_t)sizeof mirror) == (void*)mirror);
+    CHECK(find(NULL, 0x101000ull, 0x100ull) == NULL); /* outside the override: no gmem_ptr_untracked */
+    CHECK(mock_gmem_ptr_calls == 0);
+    mock_mirror_active = 0;
+    CHECK(find(NULL, 0x100000ull, 0x2000ull) == (void*)mock_host_memory);
+    CHECK(mock_gmem_ptr_calls == 1);
+}
+
+static void test_memory_find_run(void) {
+    void* (*find_run)(void*, uint64_t, uint64_t, uint64_t*) = mock_info.callbacks.memory_find_run;
+    uint64_t run_len = 0u;
+
+    /* Invalid input: NULL out_length, zero address, zero length and overflow each warn once and map nothing. */
+    reset_counts();
+    CHECK(find_run(NULL, 0x100000ull, 0x1000ull, NULL) == NULL);
+    CHECK(mock_log_calls == 1 && mock_gmmu_run_calls == 0 && mock_own_acquire_calls == 0);
+    reset_counts();
+    run_len = 0xFFFFu;
+    CHECK(find_run(NULL, 0ull, 0x1000ull, &run_len) == NULL && run_len == 0);
+    CHECK(mock_log_calls == 1 && mock_gmmu_run_calls == 0 && mock_own_acquire_calls == 0);
+    reset_counts();
+    run_len = 0xFFFFu;
+    CHECK(find_run(NULL, 0x100000ull, 0ull, &run_len) == NULL && run_len == 0);
+    CHECK(mock_log_calls == 1 && mock_gmmu_run_calls == 0 && mock_own_acquire_calls == 0);
+    reset_counts();
+    run_len = 0xFFFFu;
+    CHECK(find_run(NULL, UINT64_MAX - 0x1000ull + 1ull, 0x1000ull, &run_len) == NULL && run_len == 0);
+    CHECK(mock_log_calls == 1 && mock_gmmu_run_calls == 0 && mock_own_acquire_calls == 0);
+
+    /* Single run without owned pages: no own_acquire call. */
+    reset_counts();
+    run_len = 0u;
+    CHECK(find_run(NULL, 0x100400ull, 0x200ull, &run_len) == (void*)(g_mem + 0x100400ull));
+    CHECK(run_len == 0x200ull && mock_gmmu_run_calls == 1);
+    CHECK(mock_own_acquire_calls == 0 && mock_log_calls == 0);
+
+    /* Single run with owned pages: own_acquire gets the CPU address and the run length. */
+    reset_counts();
+    g_own_any = 1;
+    run_len = 0u;
+    CHECK(find_run(NULL, 0x100400ull, 0x200ull, &run_len) == (void*)(g_mem + 0x100400ull));
+    CHECK(run_len == 0x200ull && mock_gmmu_run_calls == 1);
+    CHECK(mock_own_acquire_calls == 1);
+    CHECK(mock_own_acquire_addr == 0x100400ull && mock_own_acquire_size == 0x200ull);
+
+    /* Multi-run: one gmmu_run call returns the first run only, shorter than max_length. */
+    reset_counts();
+    mock_gmmu_mode = 1;
+    run_len = 0u;
+    CHECK(find_run(NULL, 0x100000ull, 0x2000ull, &run_len) == (void*)(g_mem + 0x100000ull));
+    CHECK(run_len == 0x1000ull && run_len < 0x2000ull);
+    CHECK(mock_gmmu_run_calls == 1 && mock_own_acquire_calls == 0);
+
+    /* Unmapped: run 0 returns NULL, length 0 and no own_acquire call. */
+    reset_counts();
+    mock_gmmu_mode = 3;
+    g_own_any = 1;
+    run_len = 0xFFFFu;
+    CHECK(find_run(NULL, 0x100000ull, 0x2000ull, &run_len) == NULL);
+    CHECK(run_len == 0u && mock_gmmu_run_calls == 1 && mock_own_acquire_calls == 0);
+    reset_counts();
+    mock_gmmu_mode = 2;
+    g_own_any = 1;
+    run_len = 0xFFFFu;
+    CHECK(find_run(NULL, 0x101000ull, 0x1000ull, &run_len) == NULL);
+    CHECK(run_len == 0u && mock_gmmu_run_calls == 1 && mock_own_acquire_calls == 0);
+}
+
+static void test_memory_find_run_mirror_override(void) {
+    void* (*find_run)(void*, uint64_t, uint64_t, uint64_t*) = mock_info.callbacks.memory_find_run;
+    u8 mirror[0x1000];
+    uint64_t run_len = 0u;
+
+    /* An active override answers without gmmu_run or own_acquire, also with owned pages present. */
+    reset_counts();
+    g_own_any = 1;
+    mock_mirror_active = 1;
+    mock_mirror_gva = 0x100000ull;
+    mock_mirror_size = (uint64_t)sizeof mirror;
+    mock_mirror_dst = mirror;
+    CHECK(find_run(NULL, 0x100400ull, 0x100ull, &run_len) == (void*)(mirror + 0x400));
+    CHECK(run_len == 0x100ull && mock_gmmu_run_calls == 0 && mock_own_acquire_calls == 0);
+    reset_counts();
+    g_own_any = 1;
+    mock_mirror_active = 1;
+    mock_mirror_gva = 0x100000ull;
+    mock_mirror_size = (uint64_t)sizeof mirror;
+    mock_mirror_dst = mirror;
+    CHECK(find_run(NULL, 0x100000ull, 0x1000ull, &run_len) == (void*)mirror);
+    CHECK(run_len == 0x1000ull && mock_gmmu_run_calls == 0 && mock_own_acquire_calls == 0);
+
+    /* Outside the active override: NULL with length 0, no gmmu_run or own_acquire fallback. */
+    reset_counts();
+    g_own_any = 1;
+    mock_mirror_active = 1;
+    mock_mirror_gva = 0x100000ull;
+    mock_mirror_size = (uint64_t)sizeof mirror;
+    mock_mirror_dst = mirror;
+    run_len = 0xFFFFu;
+    CHECK(find_run(NULL, 0x101000ull, 0x100ull, &run_len) == NULL);
+    CHECK(run_len == 0u && mock_gmmu_run_calls == 0 && mock_own_acquire_calls == 0);
+}
+
+static void test_memory_find_run_drops_asagiri_owned(void) {
+    void* (*find_run)(void*, uint64_t, uint64_t, uint64_t*) = mock_info.callbacks.memory_find_run;
+    uint64_t run_len = 0u;
+    static const OwnRange mixed[] = {
+        {.addr = 0x100400ull, .size = 0x100ull, .res = NULL},
+        {.addr = 0x100500ull, .size = 0x100ull, .res = &g_asagiri_own_res},
+    };
+    /* memory_find_run drops only the Asagiri entries, so own_acquire never lands them re-entrantly. */
+    reset_counts();
+    set_own_lookup(mixed, 2);
+    g_own_any = 1;
+    CHECK(find_run(NULL, 0x100400ull, 0x200ull, &run_len) == (void*)(g_mem + 0x100400ull));
+    CHECK(run_len == 0x200ull && mock_own_acquire_calls == 1);
+    CHECK(mock_own_acquire_addr == 0x100400ull && mock_own_acquire_size == 0x200ull);
+    CHECK(mock_own_drop_calls == 1);
+    CHECK(mock_own_drop_addr == 0x100500ull && mock_own_drop_size == 0x100ull);
+    CHECK(mock_own_drop_lock_depth == 1 && mock_vk_lock_depth == 0);
+    CHECK(mock_own_lookup_count == 1);
+    CHECK(mock_own_lookup_items[0].addr == 0x100400ull && mock_own_lookup_items[0].res == NULL);
+
+    /* Dropping only Asagiri entries makes no own_acquire call, so own_land cannot be entered. */
+    static const OwnRange only_asagiri[] = {
+        {.addr = 0x100400ull, .size = 0x200ull, .res = &g_asagiri_own_res},
+    };
+    reset_counts();
+    set_own_lookup(only_asagiri, 1);
+    g_own_any = 1;
+    CHECK(find_run(NULL, 0x100400ull, 0x200ull, &run_len) == (void*)(g_mem + 0x100400ull));
+    CHECK(run_len == 0x200ull && mock_own_acquire_calls == 0);
+    CHECK(mock_own_drop_calls == 1);
+    CHECK(mock_own_drop_addr == 0x100400ull && mock_own_drop_size == 0x200ull);
+    CHECK(mock_own_drop_lock_depth == 1 && mock_vk_lock_depth == 0 && mock_own_lookup_count == 0);
+}
+
+static void test_range_write_drops_owned(void) {
+    /* Overwritten runs drop stale ownership under vk_lock before the write report. */
+    static const OwnRange overwritten[] = {
+        {.addr = 0x100000ull, .size = 0x2000ull, .res = &g_asagiri_own_res},
+    };
+    reset_counts();
+    set_own_lookup(overwritten, 1);
+    mock_gmmu_mode = 1; /* 0x100000..0x102000 splits into two 0x1000 runs at 0x101000 */
+    g_own_any = 1;
+    nvn_asagiri_range_need_write(0x100000ull, 0x2000ull);
+    CHECK(mock_write_calls == 1 && mock_read_calls == 0);
+    check_range(&mock_write_ranges[0], 0x100000ull, 0x2000ull);
+    CHECK(mock_gmmu_run_calls == 2);
+    CHECK(mock_own_drop_calls == 2);
+    CHECK(mock_own_drop_addr == 0x101000ull && mock_own_drop_size == 0x1000ull);
+    CHECK(mock_own_drop_lock_depth == 1 && mock_vk_lock_depth == 0);
+
+    /* No owned bytes: no lock and no drop. */
+    reset_counts();
+    nvn_asagiri_range_need_write(0x100000ull, 0x2000ull);
+    CHECK(mock_write_calls == 1);
+    CHECK(mock_own_drop_calls == 0 && mock_vk_lock_calls == 0);
+
+    /* Inside own_land the write report leaves its own landing alone. */
+    reset_counts();
+    g_own_any = 1;
+    mock_own_land_active = 1;
+    nvn_asagiri_range_need_write(0x100000ull, 0x2000ull);
+    CHECK(mock_write_calls == 1);
+    CHECK(mock_own_drop_calls == 0 && mock_vk_lock_calls == 0);
+
+    /* The all-range write drops the owned ranges that own_lookup reports under vk_lock. */
+    const OwnRange all_owned[] = {
+        {.addr = AS_BASE + 0x1000ull, .size = 0x1000ull, .res = &g_asagiri_own_res},
+    };
+    reset_counts();
+    set_own_lookup(all_owned, 1);
+    g_own_any = 1;
+    nvn_asagiri_range_need_write_all();
+    CHECK(mock_write_calls == 1 && mock_read_calls == 0);
+    check_range(&mock_write_ranges[0], ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
+    CHECK(mock_own_drop_calls == 1);
+    CHECK(mock_own_drop_addr == all_owned[0].addr && mock_own_drop_size == all_owned[0].size);
+    CHECK(mock_own_drop_lock_depth == 1 && mock_vk_lock_depth == 0);
+}
+
+static void test_range_all_bounded_drop(void) {
+    const OwnRange two[] = {
+        {.addr = AS_BASE + 0x1000ull, .size = 0x1000ull, .res = &g_asagiri_own_res},
+        {.addr = AS_BASE + 0x5000ull, .size = 0x800ull, .res = &g_asagiri_own_res},
+    };
+    /* need_write_all drops only the ranges own_lookup reports, never the whole address space. */
+    reset_counts();
+    set_own_lookup(two, 2);
+    g_own_any = 1;
+    nvn_asagiri_range_need_write_all();
+    CHECK(mock_own_drop_calls == 2);
+    for (int i = 0; i < 2; i++) {
+        CHECK(mock_own_drop_addrs[i] == two[i].addr && mock_own_drop_sizes[i] == two[i].size);
+        CHECK(!(mock_own_drop_addrs[i] == 0ull && mock_own_drop_sizes[i] == g_as_size));
+    }
+    CHECK(mock_own_drop_lock_depth == 1 && mock_vk_lock_depth == 0);
+    CHECK(mock_own_lookup_addr == AS_BASE && mock_own_lookup_size == AS_END - AS_BASE &&
+          mock_own_lookup_max == 64);
+
+    /* defer_write_all makes the same bounded drop at defer time. */
+    reset_counts();
+    reset_deferred_state();
+    set_own_lookup(two, 2);
+    g_own_any = 1;
+    nvn_asagiri_range_defer_write_all();
+    CHECK(mock_own_drop_calls == 2);
+    for (int i = 0; i < 2; i++) {
+        CHECK(mock_own_drop_addrs[i] == two[i].addr && mock_own_drop_sizes[i] == two[i].size);
+        CHECK(!(mock_own_drop_addrs[i] == 0ull && mock_own_drop_sizes[i] == g_as_size));
+    }
+    CHECK(mock_own_drop_lock_depth == 1 && mock_vk_lock_depth == 0);
+    reset_deferred_state();
+}
+
+static void test_own_drop_leaves_other_owners(void) {
+    const OwnRange mixed[] = {
+        {.addr = AS_BASE + 0x1000ull, .size = 0x1000ull, .res = NULL},
+        {.addr = AS_BASE + 0x3000ull, .size = 0x1000ull, .res = &g_asagiri_own_res},
+    };
+    const OwnRange legacy[] = {
+        {.addr = AS_BASE + 0x1000ull, .size = 0x1000ull, .res = NULL},
+    };
+    static const OwnRange overwritten[] = {
+        {.addr = 0x100000ull, .size = 0x1000ull, .res = NULL},
+        {.addr = 0x101000ull, .size = 0x1000ull, .res = &g_asagiri_own_res},
+    };
+    static const OwnRange cpu_mixed[] = {
+        {.addr = 0x4000ull, .size = 0x20ull, .res = NULL},
+        {.addr = 0x4020ull, .size = 0x20ull, .res = &g_asagiri_own_res},
+    };
+    /* The all-range drop drops only Asagiri entries and terminates over legacy entries left behind. */
+    reset_counts();
+    set_own_lookup(mixed, 2);
+    g_own_any = 1;
+    nvn_asagiri_range_need_write_all();
+    CHECK(mock_own_drop_calls == 1);
+    CHECK(mock_own_drop_addr == mixed[1].addr && mock_own_drop_size == mixed[1].size);
+    CHECK(mock_own_drop_lock_depth == 1 && mock_vk_lock_depth == 0);
+    CHECK(mock_own_lookup_count == 1);
+    CHECK(mock_own_lookup_items[0].addr == mixed[0].addr && mock_own_lookup_items[0].res == NULL);
+
+    reset_counts();
+    set_own_lookup(legacy, 1);
+    g_own_any = 1;
+    nvn_asagiri_range_need_write_all();
+    CHECK(mock_own_drop_calls == 0);
+    CHECK(mock_own_lookup_count == 1 && mock_own_lookup_items[0].addr == legacy[0].addr);
+
+    /* A range drop leaves legacy entries in the overlaid runs intact. */
+    reset_counts();
+    set_own_lookup(overwritten, 2);
+    mock_gmmu_mode = 1;
+    g_own_any = 1;
+    nvn_asagiri_range_need_write(0x100000ull, 0x2000ull);
+    CHECK(mock_own_drop_calls == 1);
+    CHECK(mock_own_drop_addr == overwritten[1].addr && mock_own_drop_size == overwritten[1].size);
+    CHECK(mock_own_lookup_count == 1);
+    CHECK(mock_own_lookup_items[0].addr == overwritten[0].addr && mock_own_lookup_items[0].res == NULL);
+
+    /* A CPU span drop leaves legacy entries intact too. */
+    reset_counts();
+    set_own_lookup(cpu_mixed, 2);
+    g_own_any = 1;
+    nvn_asagiri_range_need_write_cpu(0x4000ull, 0x40ull);
+    CHECK(mock_own_drop_calls == 1);
+    CHECK(mock_own_drop_addr == cpu_mixed[1].addr && mock_own_drop_size == cpu_mixed[1].size);
+    CHECK(mock_own_lookup_count == 1);
+    CHECK(mock_own_lookup_items[0].addr == cpu_mixed[0].addr && mock_own_lookup_items[0].res == NULL);
+}
+
 static void test_range_forward(void) {
     reset_counts();
     nvn_asagiri_range_need_read(0x1234560ull, 0x780ull);
@@ -360,7 +652,7 @@ static void test_range_forward(void) {
     CHECK(mock_read_calls == 0 && mock_write_calls == 0 && mock_alias_calls == 0);
     CHECK(mock_log_calls == 0);
 
-    /* The all-range helpers send exactly (0, UINT64_MAX) with a v3 header. */
+    /* The all-range helpers send exactly (0, UINT64_MAX) with a v4 header. */
     reset_counts();
     nvn_asagiri_range_need_read_all();
     CHECK(mock_read_calls == 1 && mock_write_calls == 0);
@@ -426,6 +718,33 @@ static void test_range_read_multi_run(void) {
     CHECK(mock_read_calls == 1 && mock_write_calls == 0);
     check_range(&mock_read_ranges[0], 0x102000ull, 0x100ull);
     CHECK(mock_event_count == 1 && mock_log_calls == 0);
+}
+
+static void test_range_read_lands_asagiri_owned(void) {
+    static const OwnRange asagiri[] = {
+        {.addr = 0x100000ull, .size = 0x2000ull, .res = &g_asagiri_own_res},
+    };
+    static const OwnRange legacy[] = {
+        {.addr = 0x100000ull, .size = 0x2000ull, .res = NULL},
+    };
+    /* An explicit read lands Asagiri entries through the mirror path once before the range call. */
+    reset_counts();
+    set_own_lookup(asagiri, 1);
+    g_own_any = 1;
+    nvn_asagiri_range_need_read(0x100000ull, 0x2000ull);
+    CHECK(mock_read_calls == 1 && mock_write_calls == 0);
+    check_range(&mock_read_ranges[0], 0x100000ull, 0x2000ull);
+    CHECK(mock_own_acquire_calls == 1);
+    CHECK(mock_own_acquire_addr == 0x100000ull && mock_own_acquire_size == 0x2000ull);
+    CHECK(mock_own_drop_calls == 0 && mock_vk_lock_calls == 1 && mock_vk_lock_depth == 0);
+
+    /* A legacy entry is not pre-landed by the range read path. */
+    reset_counts();
+    set_own_lookup(legacy, 1);
+    g_own_any = 1;
+    nvn_asagiri_range_need_read(0x100000ull, 0x2000ull);
+    CHECK(mock_read_calls == 1 && mock_own_acquire_calls == 0);
+    CHECK(mock_own_drop_calls == 0 && mock_vk_lock_depth == 0);
 }
 
 static void test_cpu_alias_forward(void) {
@@ -612,6 +931,113 @@ static void test_object_event_gate(void) {
     mock_object_event_hook = NULL;
 }
 
+static void test_defer_time_drops_owned(void) {
+    const OwnRange one[] = {
+        {.addr = AS_BASE + 0x1000ull, .size = 0x1000ull, .res = &g_asagiri_own_res},
+    };
+    static const OwnRange at_2000[] = {
+        {.addr = 0x2000ull, .size = 0x20ull, .res = &g_asagiri_own_res},
+    };
+    static const OwnRange at_3000[] = {
+        {.addr = 0x3000ull, .size = 0x30ull, .res = &g_asagiri_own_res},
+    };
+    static const OwnRange at_4000[] = {
+        {.addr = 0x4000ull, .size = 0x40ull, .res = &g_asagiri_own_res},
+    };
+    /* The deferred-write entry points and need_write_cpu drop stale ownership under vk_lock. */
+    reset_counts();
+    reset_deferred_state();
+    set_own_lookup(at_2000, 1);
+    g_own_any = 1;
+    nvn_asagiri_range_defer_write(0x2000ull, 0x20ull);
+    CHECK(mock_own_drop_calls == 1);
+    CHECK(mock_own_drop_addr == 0x2000ull && mock_own_drop_size == 0x20ull);
+    CHECK(mock_own_drop_lock_depth == 1 && mock_vk_lock_depth == 0);
+    CHECK(t_asagiri_deferred.count == 1);
+
+    reset_counts();
+    reset_deferred_state();
+    set_own_lookup(at_3000, 1);
+    g_own_any = 1;
+    nvn_asagiri_range_defer_write_cpu(0x3000ull, 0x30ull);
+    CHECK(mock_own_drop_calls == 1);
+    CHECK(mock_own_drop_addr == 0x3000ull && mock_own_drop_size == 0x30ull);
+    CHECK(mock_own_drop_lock_depth == 1 && mock_vk_lock_depth == 0);
+
+    reset_counts();
+    reset_deferred_state();
+    set_own_lookup(one, 1);
+    g_own_any = 1;
+    nvn_asagiri_range_defer_write_all();
+    CHECK(mock_own_drop_calls == 1);
+    CHECK(mock_own_drop_addr == one[0].addr && mock_own_drop_size == one[0].size);
+    CHECK(mock_own_drop_lock_depth == 1 && mock_vk_lock_depth == 0);
+
+    reset_counts();
+    set_own_lookup(at_4000, 1);
+    g_own_any = 1;
+    nvn_asagiri_range_need_write_cpu(0x4000ull, 0x40ull);
+    CHECK(mock_own_drop_calls == 1);
+    CHECK(mock_own_drop_addr == 0x4000ull && mock_own_drop_size == 0x40ull);
+    CHECK(mock_own_drop_lock_depth == 1 && mock_vk_lock_depth == 0);
+
+    /* No owned bytes: no lock and no drop. */
+    reset_counts();
+    reset_deferred_state();
+    nvn_asagiri_range_defer_write(0x2000ull, 0x20ull);
+    nvn_asagiri_range_defer_write_cpu(0x3000ull, 0x30ull);
+    set_own_lookup(one, 1);
+    nvn_asagiri_range_defer_write_all();
+    set_own_lookup(one, 1);
+    nvn_asagiri_range_need_write_cpu(0x4000ull, 0x40ull);
+    CHECK(mock_own_drop_calls == 0 && mock_vk_lock_calls == 0);
+
+    /* Inside own_land the drops leave the landing alone. */
+    reset_counts();
+    reset_deferred_state();
+    g_own_any = 1;
+    mock_own_land_active = 1;
+    nvn_asagiri_range_defer_write(0x2000ull, 0x20ull);
+    nvn_asagiri_range_defer_write_cpu(0x3000ull, 0x30ull);
+    set_own_lookup(one, 1);
+    nvn_asagiri_range_defer_write_all();
+    set_own_lookup(one, 1);
+    nvn_asagiri_range_need_write_cpu(0x4000ull, 0x40ull);
+    CHECK(mock_own_drop_calls == 0 && mock_vk_lock_calls == 0);
+
+    /* An inactive or fallen-back bridge still drops: stale traps clear after fallback. */
+    reset_counts();
+    reset_deferred_state();
+    set_own_lookup(at_2000, 1);
+    g_own_any = 1;
+    __atomic_store_n(&g_asagiri_active, 0, __ATOMIC_RELEASE);
+    nvn_asagiri_range_defer_write(0x2000ull, 0x20ull);
+    CHECK(mock_own_drop_calls == 1 && mock_own_drop_lock_depth == 1 && mock_vk_lock_depth == 0);
+    __atomic_store_n(&g_asagiri_active, 1, __ATOMIC_RELEASE);
+    reset_counts();
+    reset_deferred_state();
+    set_own_lookup(at_3000, 1);
+    g_own_any = 1;
+    __atomic_store_n(&g_asagiri_fallen_back, 1, __ATOMIC_RELEASE);
+    nvn_asagiri_range_defer_write_cpu(0x3000ull, 0x30ull);
+    CHECK(mock_own_drop_calls == 1 && mock_own_drop_lock_depth == 1 && mock_vk_lock_depth == 0);
+    __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+
+    /* Flushing the deferred writes makes zero vk_lock and zero own_drop calls. */
+    reset_counts();
+    reset_deferred_state();
+    set_own_lookup(at_2000, 1);
+    g_own_any = 1;
+    nvn_asagiri_range_defer_write(0x2000ull, 0x20ull);
+    CHECK(mock_own_drop_calls == 1);
+    reset_counts();
+    g_own_any = 1;
+    nvn_asagiri_range_flush_deferred();
+    CHECK(mock_write_calls == 1);
+    CHECK(mock_vk_lock_calls == 0 && mock_own_drop_calls == 0);
+    reset_deferred_state();
+}
+
 static void test_deferred_order(void) {
     reset_counts();
     reset_deferred_state();
@@ -735,18 +1161,28 @@ static void test_shutdown_skips(void) {
 }
 
 int main(void) {
-    test_interface_v3();
+    test_interface_v4();
     set_vulkan_handles();
+    g_mem = mock_guest_memory;
     test_inactive();
     start_asagiri();
     test_memory_find();
+    test_memory_find_mirror_override();
+    test_memory_find_run();
+    test_memory_find_run_mirror_override();
+    test_memory_find_run_drops_asagiri_owned();
+    test_range_write_drops_owned();
+    test_range_all_bounded_drop();
+    test_own_drop_leaves_other_owners();
     test_range_forward();
     test_range_read_multi_run();
+    test_range_read_lands_asagiri_owned();
     test_cpu_alias_forward();
     test_fallback_and_shutdown_guards();
     test_unsupported_and_errors();
     test_cpu_alias_single_admission();
     test_object_event_gate();
+    test_defer_time_drops_owned();
     test_deferred_order();
     test_deferred_overflow();
     test_deferred_reentrant_flush();

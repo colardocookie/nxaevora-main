@@ -202,6 +202,8 @@ static void test_create_and_shutdown(void) {
     CHECK(mock_info.callbacks.size == sizeof(asagiri_callbacks));
     CHECK(mock_info.callbacks.version == ASAGIRI_INTERFACE_VERSION);
     CHECK(mock_info.callbacks.memory_find != NULL);
+    CHECK(mock_info.callbacks.memory_find_run != NULL);
+    CHECK(mock_info.callbacks.memory_find_run == asagiri_cb_memory_find_run);
     CHECK(mock_info.callbacks.object_find != NULL);
     CHECK(mock_info.callbacks.shader_get != NULL);
     CHECK(mock_info.callbacks.submission_done != NULL);
@@ -213,6 +215,9 @@ static void test_create_and_shutdown(void) {
     CHECK(mock_info.callbacks.range_gpu_written != NULL);
     CHECK(mock_info.user_data == NULL);
     CHECK(mock_info.callbacks.memory_find(NULL, 0x1000u, 0x10u) == NULL);
+    uint64_t find_run_length = 1u;
+    CHECK(mock_info.callbacks.memory_find_run(NULL, 0u, 0x10u, &find_run_length) == NULL);
+    CHECK(find_run_length == 0u);
     CHECK(!mock_info.callbacks.object_find(NULL, 0x1000u, 1u, NULL));
     CHECK(mock_info.callbacks.shader_get(NULL, 0x1000u, 1u, 0u, NULL) == ASAGIRI_RESULT_INVALID_ARGUMENT);
     mock_info.callbacks.submission_done(NULL, 1u);
@@ -421,15 +426,53 @@ static void test_range_gpu_written(void) {
         nvn_asagiri_shutdown();
         return;
     }
-    const int log_before = mock_log_calls;
+    mock_own_reset();
+
+    /* A valid range invalidates the legacy caches and traps each mapped run under vk_lock. */
+    int log_before = mock_log_calls;
     cb(NULL, 0x1000u, 0x100u);
-    CHECK(mock_log_calls == log_before + 1);
+    CHECK(mock_gpu_mem_written_calls == 1);
+    CHECK(mock_gpu_mem_written_addr[0] == 0x1000u && mock_gpu_mem_written_size[0] == 0x100u);
+    CHECK(mock_own_begin_calls == 1);
+    CHECK(mock_own_begin_addr == 0x1000u && mock_own_begin_size == 0x100u);
+    CHECK(mock_own_begin_res == (void*)&g_asagiri_own_res);
+    CHECK(mock_own_begin_res_off == 0x1000u);
+    CHECK(mock_own_begin_lock_depth == 1 && mock_vk_lock_depth == 0);
+    CHECK(mock_log_calls == log_before);
+
+    /* Zero and overflow inputs are refused with one warning and change nothing. */
+    mock_own_reset();
+    log_before = mock_log_calls;
     cb(NULL, 0u, 0x100u);
-    CHECK(mock_log_calls == log_before + 2);
+    CHECK(mock_log_calls == log_before + 1);
     cb(NULL, 0x1000u, 0u);
+    CHECK(mock_log_calls == log_before + 2);
+    cb(NULL, 0x1000u, UINT64_MAX - 0x1000u + 1u);
     CHECK(mock_log_calls == log_before + 3);
-    cb(NULL, 0u, 0u);
-    CHECK(mock_log_calls == log_before + 4);
+    CHECK(mock_gpu_mem_written_calls == 0 && mock_own_begin_calls == 0);
+
+    /* Without traps the callback logs once and leaves the explicit reads as the fallback. */
+    mock_own_reset();
+    mock_own_traps = 0;
+    log_before = mock_log_calls;
+    cb(NULL, 0x2000u, 0x100u);
+    cb(NULL, 0x3000u, 0x100u);
+    CHECK(mock_log_calls == log_before + 1);
+    CHECK(mock_gpu_mem_written_calls == 2 && mock_own_begin_calls == 0);
+    CHECK(mock_gpu_mem_written_addr[0] == 0x2000u && mock_gpu_mem_written_size[0] == 0x100u);
+    CHECK(mock_gpu_mem_written_addr[1] == 0x3000u && mock_gpu_mem_written_size[1] == 0x100u);
+
+    /* A refused trap (own_begin == -1) logs once and creates no trap entry. */
+    mock_own_reset();
+    mock_own_begin_result = -1;
+    log_before = mock_log_calls;
+    cb(NULL, 0x4000u, 0x100u);
+    cb(NULL, 0x5000u, 0x100u);
+    CHECK(mock_log_calls == log_before + 1);
+    CHECK(mock_gpu_mem_written_calls == 2 && mock_own_begin_calls == 2);
+    CHECK(mock_gpu_mem_written_addr[0] == 0x4000u && mock_gpu_mem_written_size[0] == 0x100u);
+    CHECK(mock_gpu_mem_written_addr[1] == 0x5000u && mock_gpu_mem_written_size[1] == 0x100u);
+    CHECK(mock_own_begin_lock_depth == 1 && mock_vk_lock_depth == 0);
     nvn_asagiri_shutdown();
 }
 

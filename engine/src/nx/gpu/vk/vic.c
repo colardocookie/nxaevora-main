@@ -93,8 +93,12 @@ static void plane_stage(const VicPlane* pl, u8* host, u64 at, Copies* cp) {
     u32 n, i;
     if (!pl->p || !pl->lim) return;
     n = own_stage((u64)(pl->p - g_mem), pl->lim, host, o, sizeof o / sizeof *o);
-    if (n > sizeof o / sizeof *o || cp->n + n > sizeof cp->c / sizeof *cp->c) {
-        /* more owners than noted: what the GPU holds of the plane lands, and it is read as it is then */
+    int asagiri = 0;
+    if (n <= sizeof o / sizeof *o)
+        for (i = 0; i < n; i++)
+            if (o[i].res == &g_asagiri_own_res) asagiri = 1;
+    if (n > sizeof o / sizeof *o || asagiri || cp->n + n > sizeof cp->c / sizeof *cp->c) {
+        /* more owners than noted, an Asagiri range, or no room: what the GPU holds of the plane lands first */
         own_acquire((u64)(pl->p - g_mem), pl->lim);
         memcpy(host, pl->p, pl->lim);
         return;

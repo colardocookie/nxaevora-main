@@ -9,6 +9,8 @@
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/shader/shader.h"
 #include "nx/hle/services/nvdrv.h"
+#include "nx/memory/mem.h"
+#include "nx/memory/own.h"
 #include "nx/runtime/platform/log.h"
 #include <asagiri/asagiri.h>
 #include <stdlib.h>
@@ -90,6 +92,184 @@ int g_nvn_asagiri_native;
 #endif
 int g_perf_dyn_ubo;
 int g_perf_own_arena;
+
+/* ------------------------------------------------------------ Ownership and range mocks */
+int g_own_any;
+u8* g_mem;
+u64 g_as_size = 0x1000000ull;
+/* The address space [AS_BASE, AS_END) that the all-range drop scans. */
+MemLayout g_layout = {.base = 0x8000000ull, .end = AS_MAX};
+VkOwnRes g_asagiri_own_res;
+static int mock_own_traps = 1;
+static int mock_own_begin_result;
+static int mock_own_begin_calls, mock_own_drop_calls, mock_gpu_mem_written_calls;
+static int mock_own_acquire_calls;
+static u64 mock_own_acquire_addr, mock_own_acquire_size;
+enum { MOCK_GPU_MEM_WRITTEN_MAX = 8, MOCK_OWN_DROP_MAX = 8, MOCK_OWN_LOOKUP_MAX = 4 };
+static u64 mock_gpu_mem_written_addr[MOCK_GPU_MEM_WRITTEN_MAX];
+static u64 mock_gpu_mem_written_size[MOCK_GPU_MEM_WRITTEN_MAX];
+static u64 mock_own_begin_addr, mock_own_begin_size, mock_own_begin_res_off;
+static void* mock_own_begin_res;
+static u64 mock_own_drop_addr, mock_own_drop_size;
+static u64 mock_own_drop_addrs[MOCK_OWN_DROP_MAX], mock_own_drop_sizes[MOCK_OWN_DROP_MAX];
+static OwnRange mock_own_lookup_items[MOCK_OWN_LOOKUP_MAX];
+static u32 mock_own_lookup_count, mock_own_lookup_calls, mock_own_lookup_max;
+static u64 mock_own_lookup_addr, mock_own_lookup_size;
+static int mock_vk_lock_depth;
+static int mock_own_begin_lock_depth, mock_own_drop_lock_depth;
+static int mock_own_land_active;
+static int mock_mirror_active;
+static u64 mock_mirror_gva, mock_mirror_size;
+static u8* mock_mirror_dst;
+
+int own_traps(void) { return mock_own_traps; }
+int own_begin(u64 addr, u64 size, void* res, u64 res_off) {
+    mock_own_begin_calls++;
+    mock_own_begin_addr = addr;
+    mock_own_begin_size = size;
+    mock_own_begin_res = res;
+    mock_own_begin_res_off = res_off;
+    mock_own_begin_lock_depth = mock_vk_lock_depth;
+    return mock_own_begin_result;
+}
+void own_drop(u64 addr, u64 size) {
+    const int i = mock_own_drop_calls++;
+    if (i < MOCK_OWN_DROP_MAX) {
+        mock_own_drop_addrs[i] = addr;
+        mock_own_drop_sizes[i] = size;
+    }
+    mock_own_drop_addr = addr;
+    mock_own_drop_size = size;
+    mock_own_drop_lock_depth = mock_vk_lock_depth;
+    if (!size) return;
+    const u64 drop_end = addr + size;
+    for (u32 k = 0; k < mock_own_lookup_count;) {
+        OwnRange* item = &mock_own_lookup_items[k];
+        const u64 item_end = item->addr + item->size;
+        if (drop_end <= item->addr || addr >= item_end) {
+            k++;
+        } else if (addr <= item->addr && drop_end >= item_end) {
+            for (u32 j = k; j + 1 < mock_own_lookup_count; j++) mock_own_lookup_items[j] = mock_own_lookup_items[j + 1];
+            mock_own_lookup_count--;
+        } else if (addr <= item->addr) {
+            const u64 cut = drop_end - item->addr;
+            item->addr = drop_end;
+            item->res_off += cut;
+            item->size -= cut;
+            k++;
+        } else if (drop_end >= item_end) {
+            item->size = addr - item->addr;
+            k++;
+        } else {
+            if (mock_own_lookup_count < MOCK_OWN_LOOKUP_MAX) {
+                OwnRange right = *item;
+                right.addr = drop_end;
+                right.res_off += drop_end - item->addr;
+                right.size = item_end - drop_end;
+                item->size = addr - item->addr;
+                for (u32 j = mock_own_lookup_count; j > k + 1; j--)
+                    mock_own_lookup_items[j] = mock_own_lookup_items[j - 1];
+                mock_own_lookup_items[k + 1] = right;
+                mock_own_lookup_count++;
+            } else {
+                item->size = addr - item->addr;
+            }
+            k++;
+        }
+    }
+}
+u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
+    mock_own_lookup_calls++;
+    mock_own_lookup_addr = addr;
+    mock_own_lookup_size = size;
+    mock_own_lookup_max = max;
+    if (!out || !max || !size) return 0;
+    const u64 req_end = addr + size;
+    u32 total = 0;
+    for (u32 i = 0; i < mock_own_lookup_count; i++) {
+        const OwnRange* item = &mock_own_lookup_items[i];
+        const u64 item_end = item->addr + item->size;
+        const u64 lo = item->addr > addr ? item->addr : addr;
+        const u64 hi = item_end < req_end ? item_end : req_end;
+        if (lo >= hi) continue;
+        if (total < max) {
+            out[total] = *item;
+            out[total].addr = lo;
+            out[total].size = hi - lo;
+            out[total].res_off = item->res_off + (lo - item->addr);
+        }
+        total++;
+    }
+    return total;
+}
+void gpu_mem_written(u64 gva, u64 size) {
+    const int i = mock_gpu_mem_written_calls++;
+    if (i < MOCK_GPU_MEM_WRITTEN_MAX) {
+        mock_gpu_mem_written_addr[i] = gva;
+        mock_gpu_mem_written_size[i] = size;
+    }
+}
+int vk_own_asagiri_mirror(u64 addr, u64 length, u8** out) {
+    if (!out) return 0;
+    *out = NULL;
+    if (!mock_mirror_active) return 0;
+    if (addr >= mock_mirror_gva && length <= mock_mirror_size &&
+        addr - mock_mirror_gva <= mock_mirror_size - length)
+        *out = mock_mirror_dst + (addr - mock_mirror_gva);
+    return 1;
+}
+int vk_own_land_active(void) { return mock_own_land_active; }
+void own_acquire(u64 addr, u64 size) {
+    mock_own_acquire_calls++;
+    mock_own_acquire_addr = addr;
+    mock_own_acquire_size = size;
+}
+#ifndef ASAGIRI_SUBMIT_TEST
+static int mock_vk_lock_calls, mock_vk_unlock_calls;
+void vk_lock(void) {
+    mock_vk_lock_calls++;
+    mock_vk_lock_depth++;
+}
+void vk_unlock(void) {
+    mock_vk_unlock_calls++;
+    if (mock_vk_lock_depth > 0) mock_vk_lock_depth--;
+}
+static void mock_own_reset(void) {
+    mock_own_traps = 1;
+    mock_own_begin_result = 0;
+    mock_own_begin_calls = 0;
+    mock_own_drop_calls = 0;
+    mock_gpu_mem_written_calls = 0;
+    mock_own_acquire_calls = 0;
+    mock_own_acquire_addr = 0;
+    mock_own_acquire_size = 0;
+    mock_own_begin_addr = 0;
+    mock_own_begin_size = 0;
+    mock_own_begin_res = NULL;
+    mock_own_begin_res_off = 0;
+    mock_own_drop_addr = 0;
+    mock_own_drop_size = 0;
+    memset(mock_own_drop_addrs, 0, sizeof mock_own_drop_addrs);
+    memset(mock_own_drop_sizes, 0, sizeof mock_own_drop_sizes);
+    memset(mock_own_lookup_items, 0, sizeof mock_own_lookup_items);
+    mock_own_lookup_count = 0;
+    mock_own_lookup_calls = 0;
+    mock_own_lookup_max = 0;
+    mock_own_lookup_addr = 0;
+    mock_own_lookup_size = 0;
+    mock_vk_lock_depth = 0;
+    mock_vk_lock_calls = 0;
+    mock_vk_unlock_calls = 0;
+    mock_own_begin_lock_depth = 0;
+    mock_own_drop_lock_depth = 0;
+    mock_own_land_active = 0;
+    mock_mirror_active = 0;
+    mock_mirror_gva = 0;
+    mock_mirror_size = 0;
+    mock_mirror_dst = NULL;
+    g_own_any = 0;
+}
+#endif
 
 /* ------------------------------------------------------------ Memory and shader mocks */
 #ifndef ASAGIRI_SUBMIT_TEST

@@ -374,6 +374,51 @@ void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void
 
 static int mock_range_read_calls, mock_range_write_calls;
 
+int g_own_any;
+u8* g_mem;
+u64 g_as_size = 0x1000000ull;
+MemLayout g_layout = {.base = 0x8000000ull, .end = AS_MAX};
+VkOwnRes g_asagiri_own_res;
+static int mock_own_lock_depth;
+void vk_lock(void) { mock_own_lock_depth++; }
+void vk_unlock(void) {
+    if (mock_own_lock_depth > 0) mock_own_lock_depth--;
+}
+int own_traps(void) { return 1; }
+int own_begin(u64 addr, u64 size, void* res, u64 res_off) {
+    (void)addr;
+    (void)size;
+    (void)res;
+    (void)res_off;
+    return 0;
+}
+void own_drop(u64 addr, u64 size) {
+    (void)addr;
+    (void)size;
+}
+u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
+    (void)addr;
+    (void)size;
+    (void)out;
+    (void)max;
+    return 0;
+}
+void gpu_mem_written(u64 gva, u64 size) {
+    (void)gva;
+    (void)size;
+}
+int vk_own_asagiri_mirror(u64 addr, u64 length, u8** out) {
+    (void)addr;
+    (void)length;
+    if (out) *out = NULL;
+    return 0;
+}
+int vk_own_land_active(void) { return 0; }
+void own_acquire(u64 addr, u64 size) {
+    (void)addr;
+    (void)size;
+}
+
 asagiri_result asagiri_range_need_read(asagiri* instance, const asagiri_range* range) {
     (void)instance;
     (void)range;

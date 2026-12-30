@@ -933,6 +933,11 @@ int main(void) {
 '''
 
 own_land = function("vk/owned.c", "static void own_land(")
+own_mirror = "\n".join([
+    function("vk/owned.c", "static AsagiriMirror asagiri_mirror_enter("),
+    "static void asagiri_mirror_leave(AsagiriMirror prev) { t_asagiri_mirror = prev; }",
+    function("vk/owned.c", "int vk_own_asagiri_mirror("),
+])
 e3b_own_land = r'''
 #include <assert.h>
 #include <stdarg.h>
@@ -1025,7 +1030,19 @@ static VkResult vmaInvalidateAllocation(VmaAllocator a, VmaAllocation m, u64 off
     (void)a; (void)m; (void)off; (void)size;
     return VK_SUCCESS;
 }
-''' + own_land + r'''
+typedef struct { u64 gva, size; u8* dst; int active; } AsagiriMirror;
+static _Thread_local AsagiriMirror t_asagiri_mirror;
+static _Thread_local int t_own_land;
+VkOwnRes g_asagiri_own_res;
+int vk_own_land_active(void) { return t_own_land != 0; }
+static int asagiri_need_read_calls;
+static u64 asagiri_need_read_addr, asagiri_need_read_len;
+static void nvn_asagiri_range_need_read(u64 addr, u64 len) {
+    asagiri_need_read_calls++;
+    asagiri_need_read_addr = addr;
+    asagiri_need_read_len = len;
+}
+''' + own_mirror + "\n" + own_land + r'''
 int main(void) {
     VkOwnRes res = {0};
     res.buf = (VkBuffer)(uintptr_t)0x55;
@@ -1054,6 +1071,34 @@ int main(void) {
     assert(submit_calls == 1 && submit_depth == 1 && submit_lock_depth == 1);
     assert(queue_lock_calls == 1 && queue_unlock_calls == 1 && queue_lock_depth == 0);
     assert(lock_calls == 1 && unlock_calls == 1 && lock_depth == 0);
+    assert(vk_own_land_active() == 0);
+
+    /* An Asagiri-owned range sets the mirror override and requests its read while own_land runs. */
+    OwnRange ar[1] = {0};
+    u8 adst_buffer[0x10];
+    u8* adst[1] = {adst_buffer};
+    ar[0].addr = 0x2000u;
+    ar[0].size = 0x10u;
+    ar[0].res_off = 0x2000u;
+    ar[0].res = &g_asagiri_own_res;
+    asagiri_need_read_calls = 0;
+    own_land(ar, adst, 1u);
+    assert(asagiri_need_read_calls == 1);
+    assert(asagiri_need_read_addr == 0x2000u && asagiri_need_read_len == 0x10u);
+    assert(vk_own_land_active() == 0);
+
+    /* Mirror override: inactive returns 0; active maps in-range and rejects out-of-range. */
+    u8* mirror_out = (u8*)(uintptr_t)0x1;
+    assert(vk_own_asagiri_mirror(0x2000u, 0x10u, &mirror_out) == 0 && mirror_out == NULL);
+    const AsagiriMirror saved_mirror = asagiri_mirror_enter(0x2000u, 0x100u, dst_buffer);
+    assert(vk_own_asagiri_mirror(0x2010u, 0x20u, &mirror_out) == 1 && mirror_out == dst_buffer + 0x10);
+    mirror_out = (u8*)(uintptr_t)0x1;
+    assert(vk_own_asagiri_mirror(0x2000u, 0x101u, &mirror_out) == 1 && mirror_out == NULL);
+    mirror_out = (u8*)(uintptr_t)0x1;
+    assert(vk_own_asagiri_mirror(0x3000u, 0x10u, &mirror_out) == 1 && mirror_out == NULL);
+    asagiri_mirror_leave(saved_mirror);
+    mirror_out = (u8*)(uintptr_t)0x1;
+    assert(vk_own_asagiri_mirror(0x2010u, 0x20u, &mirror_out) == 0 && mirror_out == NULL);
     return 0;
 }
 '''
@@ -1268,6 +1313,258 @@ int main(void) {
 }
 '''
 
+e12_cpu_read = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef void* VkBuffer;
+typedef void* VkCommandBuffer;
+typedef struct { u64 srcOffset, dstOffset, size; } VkBufferCopy;
+typedef struct { VkBuffer buf; } VkOwnRes;
+typedef struct { u64 addr, size; const void* res; u64 res_off; } OwnRange;
+static VkOwnRes g_asagiri_own_res;
+static VkOwnRes legacy_res;
+static u8 g_mem[0x4000];
+#define GP(a) (g_mem + (u64)(a))
+static int g_own_any = 1;
+#define __ATOMIC_ACQUIRE 0
+#define __atomic_load_n(ptr, order) (*(ptr))
+static OwnRange stage_items[4];
+static u32 stage_count;
+static int own_stage_calls, own_acquire_calls, copy_calls;
+static u64 own_acquire_addr, own_acquire_size;
+static u32 own_stage(u64 addr, u64 size, u8* dst, OwnRange* out, u32 max) {
+    (void)addr; (void)size;
+    own_stage_calls++;
+    memset(dst, 0xEE, (size_t)size);
+    const u32 n = stage_count < max ? stage_count : max;
+    for (u32 i = 0; i < n; i++) out[i] = stage_items[i];
+    return stage_count;
+}
+static void own_acquire(u64 addr, u64 size) {
+    own_acquire_calls++;
+    own_acquire_addr = addr;
+    own_acquire_size = size;
+    memset(g_mem + addr, 0x5A, (size_t)size);
+}
+static void read_barrier(VkCommandBuffer cb, int before) { (void)cb; (void)before; }
+static VkCommandBuffer vk_cmd(void) { return (VkCommandBuffer)(uintptr_t)0x10; }
+static void rec_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u32 n, const VkBufferCopy* r) {
+    (void)cb; (void)src; (void)dst; (void)n; (void)r;
+    copy_calls++;
+}
+''' + function("vk/owned.c", "static void cpu_read(") + r'''
+int main(void) {
+    u8 host[0x10];
+    VkBuffer out = (VkBuffer)(uintptr_t)0x20;
+    int any = 0;
+    memset(host, 0, sizeof host);
+    memset(g_mem, 0, sizeof g_mem);
+    legacy_res.buf = (VkBuffer)(uintptr_t)0x30;
+
+    /* Sentinel alone: own_acquire lands the bytes and no GPU copy is recorded. */
+    stage_count = 1;
+    stage_items[0] = (OwnRange){.addr = 0x1000u, .size = 0x10u, .res = &g_asagiri_own_res, .res_off = 0x2000u};
+    cpu_read(0x1000u, 0x10u, host, out, 0x40u, &any);
+    assert(own_stage_calls == 1);
+    assert(own_acquire_calls == 1 && own_acquire_addr == 0x1000u && own_acquire_size == 0x10u);
+    for (u32 i = 0; i < 0x10u; i++) assert(host[i] == 0x5Au);
+    assert(copy_calls == 0 && any == 0);
+
+    /* Sentinel paired with a legacy resource: the scan falls back before recording any copy. */
+    own_stage_calls = own_acquire_calls = copy_calls = 0;
+    own_acquire_addr = own_acquire_size = 0;
+    memset(host, 0, sizeof host);
+    memset(g_mem, 0, sizeof g_mem);
+    stage_count = 2;
+    stage_items[0] = (OwnRange){.addr = 0x1000u, .size = 0x8u, .res = &legacy_res, .res_off = 0x10u};
+    stage_items[1] = (OwnRange){.addr = 0x1008u, .size = 0x8u, .res = &g_asagiri_own_res, .res_off = 0x2008u};
+    cpu_read(0x1000u, 0x10u, host, out, 0x40u, &any);
+    assert(own_stage_calls == 1);
+    assert(own_acquire_calls == 1 && own_acquire_addr == 0x1000u && own_acquire_size == 0x10u);
+    for (u32 i = 0; i < 0x10u; i++) assert(host[i] == 0x5Au);
+    assert(copy_calls == 0 && any == 0);
+    return 0;
+}
+'''
+
+e12_plane_stage = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef void* VkBuffer;
+typedef struct { u64 srcOffset, dstOffset, size; } VkBufferCopy;
+typedef struct { VkBuffer buf; } VkOwnRes;
+typedef struct { u64 addr, size; const void* res; u64 res_off; } OwnRange;
+typedef struct { u8* p; u64 lim; } VicPlane;
+typedef struct { VkBufferCopy c[64]; VkBuffer src[64]; u32 n; } Copies;
+static VkOwnRes g_asagiri_own_res;
+static u8 g_mem[0x4000];
+static OwnRange stage_items[4];
+static u32 stage_count;
+static int own_stage_calls, own_acquire_calls;
+static u64 own_acquire_addr, own_acquire_size;
+static u32 own_stage(u64 addr, u64 size, u8* dst, OwnRange* out, u32 max) {
+    (void)addr; (void)size;
+    own_stage_calls++;
+    memset(dst, 0xEE, (size_t)size);
+    const u32 n = stage_count < max ? stage_count : max;
+    for (u32 i = 0; i < n; i++) out[i] = stage_items[i];
+    return stage_count;
+}
+static void own_acquire(u64 addr, u64 size) {
+    own_acquire_calls++;
+    own_acquire_addr = addr;
+    own_acquire_size = size;
+    memset(g_mem + addr, 0x5A, (size_t)size);
+}
+''' + function("vk/vic.c", "static void plane_stage(") + r'''
+int main(void) {
+    u8 host[0x10];
+    Copies cp = {0};
+    VicPlane pl = {.p = g_mem + 0x1000u, .lim = 0x10u};
+    VkOwnRes legacy = {0};
+    legacy.buf = (VkBuffer)(uintptr_t)0x30;
+    memset(host, 0, sizeof host);
+    memset(g_mem, 0, sizeof g_mem);
+
+    stage_count = 1;
+    stage_items[0] = (OwnRange){.addr = 0x1000u, .size = 0x10u, .res = &g_asagiri_own_res, .res_off = 0x2000u};
+    plane_stage(&pl, host, 0x40u, &cp);
+    assert(own_stage_calls == 1);
+    assert(own_acquire_calls == 1 && own_acquire_addr == 0x1000u && own_acquire_size == 0x10u);
+    for (u32 i = 0; i < 0x10u; i++) assert(host[i] == 0x5Au);
+    assert(cp.n == 0);
+
+    memset(host, 0, sizeof host);
+    memset(g_mem, 0, sizeof g_mem);
+    own_acquire_calls = 0;
+    own_acquire_addr = own_acquire_size = 0;
+    stage_count = 2;
+    stage_items[0] = (OwnRange){.addr = 0x1000u, .size = 0x8u, .res = &legacy, .res_off = 0x10u};
+    stage_items[1] = (OwnRange){.addr = 0x1008u, .size = 0x8u, .res = &g_asagiri_own_res, .res_off = 0x2008u};
+    plane_stage(&pl, host, 0x40u, &cp);
+    assert(own_stage_calls == 2);
+    assert(own_acquire_calls == 1 && own_acquire_addr == 0x1000u && own_acquire_size == 0x10u);
+    for (u32 i = 0; i < 0x10u; i++) assert(host[i] == 0x5Au);
+    assert(cp.n == 0);
+    return 0;
+}
+'''
+
+e12_res_bind = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef void* VkBuffer;
+typedef void* VkCommandBuffer;
+typedef struct { u64 srcOffset, dstOffset, size; } VkBufferCopy;
+typedef struct { VkBuffer buf; } VkOwnRes;
+typedef struct { u64 addr, size; const void* res; u64 res_off; } OwnRange;
+static VkOwnRes g_asagiri_own_res;
+static VkOwnRes mock_new_res;
+static OwnRange lookup_item;
+static int lookup_calls, gmmu_calls, strict_calls, guest_read_calls, render_end_calls, copy_calls, upload_calls;
+static u64 guest_read_gva, guest_read_len, strict_gva, strict_len;
+static u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
+    gmmu_calls++;
+    if (cpu) *cpu = gva;
+    return max;
+}
+static u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
+    lookup_calls++;
+    (void)addr; (void)size;
+    if (!out || !max) return 0;
+    out[0] = lookup_item;
+    return 1;
+}
+static u64 vk_stage_align(void) { return 0x100u; }
+static int vk_buf_copy(u64 gva, u64 len, VkBuffer* buf, u64* off) {
+    (void)gva; (void)len; (void)buf; (void)off;
+    return 0;
+}
+static int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off) {
+    strict_calls++;
+    strict_gva = gva;
+    strict_len = len;
+    if (buf) *buf = (VkBuffer)(uintptr_t)0x77;
+    if (off) *off = 0;
+    return 1;
+}
+static void vk_render_end(void) { render_end_calls++; }
+static u8 upload_mem[0x1000];
+static u8* vk_stage_upload(u64 size, u64 align, VkBuffer* buf, u64* off) {
+    (void)size; (void)align;
+    upload_calls++;
+    if (buf) *buf = (VkBuffer)(uintptr_t)0x88;
+    if (off) *off = 0;
+    return upload_mem;
+}
+static void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
+    (void)buf; (void)at;
+    guest_read_calls++;
+    guest_read_gva = gva;
+    guest_read_len = size;
+    if (host) host[0] = 0x5A;
+}
+static VkOwnRes* vk_own_res_new(u64 size) {
+    (void)size;
+    mock_new_res.buf = (VkBuffer)(uintptr_t)0x99;
+    return &mock_new_res;
+}
+static VkCommandBuffer vk_cmd(void) { return (VkCommandBuffer)(uintptr_t)0x10; }
+static void rec_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u32 n, const VkBufferCopy* r) {
+    (void)cb; (void)src; (void)dst; (void)n; (void)r;
+    copy_calls++;
+}
+''' + function("vk/compute.c", "static int res_bind(") + r'''
+int main(void) {
+    VkBuffer buf = (VkBuffer)(uintptr_t)0x1;
+    u64 off = 0x1234u;
+    VkOwnRes* made = &mock_new_res;
+    lookup_item = (OwnRange){.addr = 0x200000u, .size = 0x1000u, .res = &g_asagiri_own_res, .res_off = 0x2000u};
+
+    /* !written: the sentinel falls through to vk_buf_get_strict, not to a VK_NULL_HANDLE buffer. */
+    assert(res_bind(0x200000u, 0x1000u, 0, &buf, &off, &made) == 1);
+    assert(lookup_calls == 1 && gmmu_calls == 1);
+    assert(strict_calls == 1 && strict_gva == 0x200000u && strict_len == 0x1000u);
+    assert(guest_read_calls == 0 && upload_calls == 0);
+    assert(buf == (VkBuffer)(uintptr_t)0x77 && buf != (VkBuffer)0);
+    assert(made == NULL);
+
+    /* written: the sentinel falls through to vk_guest_read, not to a VK_NULL_HANDLE buffer. */
+    buf = (VkBuffer)(uintptr_t)0x1;
+    off = 0x1234u;
+    made = NULL;
+    strict_calls = 0;
+    assert(res_bind(0x200000u, 0x1000u, 1, &buf, &off, &made) == 1);
+    assert(lookup_calls == 2 && gmmu_calls == 2);
+    assert(strict_calls == 0 && render_end_calls == 1 && upload_calls == 1);
+    assert(guest_read_calls == 1 && guest_read_gva == 0x200000u && guest_read_len == 0x1000u);
+    assert(buf == (VkBuffer)(uintptr_t)0x99 && buf != (VkBuffer)0);
+    assert(made == &mock_new_res && off == 0);
+    assert(copy_calls == 1);
+    return 0;
+}
+'''
+
+e12_programs = {
+    "e12_cpu_read": e12_cpu_read,
+    "e12_plane_stage": e12_plane_stage,
+    "e12_res_bind": e12_res_bind,
+}
+
 e3b_programs = {
     "e3b_cmd": e3b_cmd,
     "e3b_let_go": e3b_let_go,
@@ -1291,7 +1588,7 @@ with tempfile.TemporaryDirectory() as temp:
     exe2 = source2.with_suffix(".exe")
     subprocess.run((sys.argv[1:] or ["cc"]) + [str(source2), "-o", str(exe2)], check=True)
     subprocess.run([exe2], check=True)
-    for name, program in e3b_programs.items():
+    for name, program in {**e3b_programs, **e12_programs}.items():
         source3 = Path(temp) / f"{name}.c"
         source3.write_text(program)
         exe3 = source3.with_suffix(".exe")

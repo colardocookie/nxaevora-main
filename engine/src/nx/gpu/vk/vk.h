@@ -743,6 +743,12 @@ void vk_own_res_unref(VkOwnRes* r);
    where the host can't trap them, landed at once (the GPU waited for). Under vk_lock */
 void vk_own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off);
 void vk_own_publish_gva(u64 gva, u64 size, VkOwnRes* r);
+/* The sentinel resource of Asagiri-owned ranges: retain and release do nothing, res_off is the GVA */
+extern VkOwnRes g_asagiri_own_res;
+/* 1 while this thread lands an Asagiri range: *out is its mirror pointer for [addr, addr + length), or NULL */
+int vk_own_asagiri_mirror(u64 addr, u64 length, u8** out);
+/* 1 while this thread runs own_land */
+int vk_own_land_active(void);
 /* guest bytes [gva, gva + size) (by GPU address) for the GPU to read, without landing what it holds: the CPU's
    copied into host (staging memory at `at` in buf), the GPU's copied into buf there by the GPU, recorded in the
    frame's command buffer with the barriers that order them. vk_cpu_read is the same by guest CPU address. Under
