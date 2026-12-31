@@ -9,6 +9,7 @@
    vfog_math.h. */
 #ifndef SNX_VK_VFOG_H
 #define SNX_VK_VFOG_H
+#include "nx/gpu/vk/asagiri_effects.h"
 #include "nx/gpu/vk/vk.h"
 
 /* The pass's fragment program (shaders/vfog_apply.frag) and compute programs (shaders/vfog_inject.comp and
@@ -39,5 +40,12 @@ int vfog_bank_mute_block(u64 address, u32 bound, u32 size, VkBuffer* buffer, u64
 void vk_vfog_present(void);
 /* Drops the pass's objects at a renderer reset. */
 void vk_vfog_free(void);
+/* Records the volumetric fog passes directly into cb for one Asagiri effect point, with the targets and the submission's
+   captured guest state, and restores each borrowed target to its entry layout. 1 when recorded, 0 when skipped. */
+int vk_vfog_record_direct(VkCommandBuffer cb, const AsagiriEffectTargets* t, const AsagiriEffectFrameState* s);
+/* Destroys the direct-path objects of one submission slot with direct Vulkan destroys. */
+void vk_vfog_direct_slot_destroy(struct VfogDirectSlot* slot);
+/* Destroys the device-owned cross-frame history images and state of the direct path. */
+void vk_vfog_direct_shutdown(void);
 
 #endif

@@ -73,7 +73,8 @@ void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemory
     memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
     mock_memory_properties.memoryTypeCount = 1u;
     mock_memory_properties.memoryTypes[0].propertyFlags =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     *out_properties = &mock_memory_properties;
 }
 
@@ -277,7 +278,7 @@ static void test_target_unsupported_fallback(void) {
     mock_info.callbacks.frame_done(NULL, frame_number);
     mock_log_calls = 0;
     mock_target_acquire_result = ASAGIRI_RESULT_UNSUPPORTED;
-    CHECK(nvn_asagiri_present_frame() == 0);
+    CHECK(nvn_asagiri_present_frame(NULL) == 0);
     CHECK(mock_target_acquire_calls == 1);
     CHECK(mock_target_release_calls == 0);
     CHECK(mock_vk_present_external_calls == 0);
@@ -371,7 +372,7 @@ static void test_present_frame_path(void) {
     const uint64_t frame_number = mock_submission.frame_number;
     mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
     mock_info.callbacks.frame_done(NULL, frame_number);
-    CHECK(nvn_asagiri_present_frame() == 1);
+    CHECK(nvn_asagiri_present_frame(NULL) == 1);
     CHECK(mock_target_acquire_calls == 1);
     CHECK(mock_target_acquire_request.name && strcmp(mock_target_acquire_request.name, "present") == 0);
     CHECK(mock_vk_present_external_calls == 1);
@@ -399,7 +400,7 @@ static void test_present_frame_enters_call(void) {
     mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
     wait_saw_active_calls = 0;
     mock_pc_wait_hook = present_wait_hook;
-    CHECK(nvn_asagiri_present_frame() == 1);
+    CHECK(nvn_asagiri_present_frame(NULL) == 1);
     mock_pc_wait_hook = NULL;
     CHECK(wait_saw_active_calls == 1);
     CHECK(g_asagiri_active_calls == 0);
@@ -426,7 +427,7 @@ static void test_present_frame_waits_before_release(void) {
     const uint64_t frame_number = mock_submission.frame_number;
     mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
     mock_info.callbacks.frame_done(NULL, frame_number);
-    CHECK(nvn_asagiri_present_frame() == 1);
+    CHECK(nvn_asagiri_present_frame(NULL) == 1);
     CHECK(mock_vk_present_external_calls == 1);
     CHECK(mock_vk_finish_calls == 1);
     CHECK(mock_vk_finish_lock_depth == 1);
@@ -444,7 +445,7 @@ static void test_present_frame_waits_before_release(void) {
     const uint64_t frame_number2 = mock_submission.frame_number;
     mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
     mock_info.callbacks.frame_done(NULL, frame_number2);
-    CHECK(nvn_asagiri_present_frame() == 0);
+    CHECK(nvn_asagiri_present_frame(NULL) == 0);
     CHECK(mock_vk_present_external_calls == 1);
     CHECK(mock_vk_finish_calls == 0);
     CHECK(mock_target_release_calls == 1);

@@ -17,7 +17,7 @@ static int failures;
     } while (0)
 
 int main(void) {
-    CHECK(ASAGIRI_INTERFACE_VERSION == 4u);
+    CHECK(ASAGIRI_INTERFACE_VERSION == 5u);
     CHECK(asagiri_destroy(NULL) == ASAGIRI_RESULT_INVALID_ARGUMENT);
     CHECK(sizeof(asagiri_settings) > 0u);
     CHECK(sizeof(asagiri_callbacks) > 0u);

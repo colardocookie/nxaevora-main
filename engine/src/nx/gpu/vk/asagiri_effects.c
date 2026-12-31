@@ -35,7 +35,6 @@
 #define ASAGIRI_EFFECT_ALBEDO_SLOT 17u
 #define ASAGIRI_EFFECT_SHADOW_SLOT 2u
 #define ASAGIRI_EFFECT_BIND_STAGE_VERTEX 0u
-#define ASAGIRI_EFFECT_BIND_STAGE_FRAGMENT 1u
 #define ASAGIRI_EFFECT_BANK1_BYTES 36u
 #define ASAGIRI_EFFECT_BANK3_BYTES 1040u
 #define ASAGIRI_EFFECT_BANK4_PROJECTION_BYTES 0xC0u
@@ -63,7 +62,8 @@ enum {
     ASAGIRI_EFFECT_LOG_ZERO_SHADOW_MASK = 1u << 6,
     ASAGIRI_EFFECT_LOG_ZERO_SHADOW_CASCADE_0 = 1u << 7,
     ASAGIRI_EFFECT_LOG_ZERO_SHADOW_CASCADE_1 = 1u << 8,
-    ASAGIRI_EFFECT_LOG_NO_VFOG_DIRECT = 1u << 9
+    ASAGIRI_EFFECT_LOG_NO_VFOG_DIRECT = 1u << 9,
+    ASAGIRI_EFFECT_LOG_VFOG_ALIAS = 1u << 10
 };
 
 PMutex g_asagiri_effect_lock = PMUTEX_INIT;
@@ -360,6 +360,8 @@ void asagiri_effects_retire_submission(uint64_t sync_token) {
         slot->ao_direct = NULL;
         vk_foliage_direct_slot_destroy(slot->foliage_direct);
         slot->foliage_direct = NULL;
+        vk_vfog_direct_slot_destroy(slot->vfog_direct);
+        slot->vfog_direct = NULL;
         if (g_asagiri_effect_ctx.active_slot_valid && g_asagiri_effect_ctx.active_slot == i)
             g_asagiri_effect_ctx.active_slot_valid = 0;
         break;
@@ -378,6 +380,8 @@ void asagiri_effects_shutdown(void) {
         slot->ao_direct = NULL;
         vk_foliage_direct_slot_destroy(slot->foliage_direct);
         slot->foliage_direct = NULL;
+        vk_vfog_direct_slot_destroy(slot->vfog_direct);
+        slot->vfog_direct = NULL;
         if (slot->ubo) vmaDestroyBuffer(g_vk.vma, slot->ubo, slot->ubo_mem);
         slot->ubo = VK_NULL_HANDLE;
         slot->ubo_mem = VK_NULL_HANDLE;
@@ -387,6 +391,7 @@ void asagiri_effects_shutdown(void) {
         slot->used = 0;
         slot->recorded = 0;
     }
+    vk_vfog_direct_shutdown();
     memset(&g_asagiri_effect_ctx, 0, sizeof g_asagiri_effect_ctx);
     pm_unlock(&g_asagiri_effect_lock);
 }
@@ -685,6 +690,11 @@ static void asagiri_effect_capture_vfog_lit(AsagiriEffectFrameState* st, const A
     const AsagiriEffectScannedUniform b3 = sc->uniform[0];
     const AsagiriEffectScannedUniform b4 = sc->uniform[1];
     const AsagiriEffectScannedUniform b5 = sc->uniform[2];
+    if (st->vfog_on && b3.valid && b3.address && vfog_bank3_mute_ok(b3.size)) {
+        lit->bank3_addr = b3.address;
+        lit->bank3_size = b3.size;
+        lit->bank3_valid = 1u;
+    }
     if (!b3.valid || !b3.address || !vfog_bank3_capture_ok(b3.size) || !b4.valid || !b4.address ||
         !vfog_bank4_capture_ok(b4.size) || !b1.valid || !b1.address)
         return;
@@ -922,7 +932,7 @@ static void asagiri_effect_eval_draw(AsagiriEffectScan* sc, uint32_t buffer_inde
     if (fired && emit->have_lit) {
         const int post_ao = vk_ao_on();
         const int post_foliage = vk_foliage_on();
-        const int post_vfog = vk_vfog_on();
+        const int post_vfog = st->vfog_on != 0;
         if (post_ao || post_foliage || post_vfog) {
             emit->have_post = 1;
             emit->post_buffer = buffer_index;
@@ -968,6 +978,8 @@ int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count
     AsagiriEffectEmit emit;
     memset(&emit, 0, sizeof emit);
     AsagiriEffectFrameState state = {0};
+    state.vfog_on = __atomic_load_n(&g_settings.volumetric_fog, __ATOMIC_RELAXED) != 0 ? 1u : 0u;
+    out_state->vfog_on = state.vfog_on; /* keep the setting visible on every exit path, so the mute skip reason is truthful */
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t* base = buffers[i].data;
         const size_t used = buffers[i].used;
@@ -1133,6 +1145,45 @@ int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count
     return 1;
 }
 
+int asagiri_effects_build_vfog_mute(const AsagiriEffectFrameState* state, uint8_t** out_bytes, uint32_t* out_size) {
+    if (!out_bytes || !out_size) return 0;
+    *out_bytes = NULL;
+    *out_size = 0;
+    const char* why = NULL;
+    uint32_t size = 0;
+    if (!state)
+        why = "no effect state";
+    else if (!state->vfog_on)
+        why = "volumetric fog is off";
+    else if (!state->vfog_lit.bank3_valid)
+        why = "no captured bank 3";
+    else if (!state->vfog_lit.bank3_addr)
+        why = "bank 3 address is 0";
+    else if (!vfog_bank3_mute_ok(state->vfog_lit.bank3_size))
+        why = "bank 3 is shorter than the mute needs";
+    else if (state->vfog_lit.bank3_size > ASAGIRI_EFFECT_VFOG_MUTE_MAX)
+        why = "bank 3 is larger than the mute cap";
+    else
+        size = state->vfog_lit.bank3_size;
+    uint8_t* bytes = NULL;
+    if (!why) {
+        bytes = calloc(1u, size);
+        if (!bytes) why = "out of memory for the bank 3 copy";
+    }
+    if (!why) {
+        gmem_read(state->vfog_lit.bank3_addr, bytes, size);
+        if (!vfog_mute_alpha(bytes, size)) why = "the mute of bank 3 failed";
+    }
+    if (why) {
+        free(bytes);
+        WARN_LIMIT(1, "asagiri: vfog mute skipped: %s\n", why);
+        return 0;
+    }
+    *out_bytes = bytes;
+    *out_size = size;
+    return 1;
+}
+
 static const AsagiriEffectTargetDesc* asagiri_effect_find_target(const AsagiriEffectTargetDesc* targets,
                                                                  uint32_t target_count, const char* name) {
     if (!targets || !name) return NULL;
@@ -1236,14 +1287,67 @@ static void asagiri_effect_foliage_point(VkCommandBuffer cb, const AsagiriEffect
     pm_unlock(&g_asagiri_effect_lock);
 }
 
-/* Records one vfog effect point; the direct vfog adapter is not part of Unit 6 b2 yet. */
-static void asagiri_effect_vfog_point(void) {
-    if (!vk_vfog_on()) return;
+/* Records one vfog effect point with the captured state of the oldest unrecorded slot. */
+static void asagiri_effect_vfog_point(VkCommandBuffer cb, const AsagiriEffectTargetDesc* targets,
+                                      uint32_t target_count) {
+    const AsagiriEffectTargetDesc* d_color =
+        asagiri_effect_find_target(targets, target_count, NVN_ASAGIRI_TARGET_SCENE_COLOR);
+    const AsagiriEffectTargetDesc* d_depth =
+        asagiri_effect_find_target(targets, target_count, NVN_ASAGIRI_TARGET_SCENE_DEPTH);
+    const AsagiriEffectTargetDesc* d_cascade0 =
+        asagiri_effect_find_target(targets, target_count, ASAGIRI_EFFECT_TARGET_SHADOW_CASCADE_0);
+    const AsagiriEffectTargetDesc* d_cascade1 =
+        asagiri_effect_find_target(targets, target_count, ASAGIRI_EFFECT_TARGET_SHADOW_CASCADE_1);
     pm_lock(&g_asagiri_effect_lock);
-    const int log = asagiri_effect_log_once_locked(ASAGIRI_EFFECT_LOG_NO_VFOG_DIRECT);
+    AsagiriEffectCtx* ctx = &g_asagiri_effect_ctx;
+    const int best = asagiri_effect_pick_slot_locked(ctx);
+    if (best >= 0 && !ctx->slots[best].state.vfog_on) {
+        pm_unlock(&g_asagiri_effect_lock);
+        return;
+    }
+    if (!asagiri_effect_target_ready(d_color, ASAGIRI_EFFECT_LOG_ZERO_SCENE_COLOR,
+                                     NVN_ASAGIRI_TARGET_SCENE_COLOR) ||
+        !asagiri_effect_target_ready(d_depth, ASAGIRI_EFFECT_LOG_ZERO_SCENE_DEPTH,
+                                     NVN_ASAGIRI_TARGET_SCENE_DEPTH)) {
+        pm_unlock(&g_asagiri_effect_lock);
+        return;
+    }
+    const int c0_ok = d_cascade0 && asagiri_effect_target_ready(d_cascade0, ASAGIRI_EFFECT_LOG_ZERO_SHADOW_CASCADE_0,
+                                                                 ASAGIRI_EFFECT_TARGET_SHADOW_CASCADE_0);
+    const int c1_ok = d_cascade1 && asagiri_effect_target_ready(d_cascade1, ASAGIRI_EFFECT_LOG_ZERO_SHADOW_CASCADE_1,
+                                                                 ASAGIRI_EFFECT_TARGET_SHADOW_CASCADE_1);
+    if (d_color->image == d_depth->image ||
+        (c0_ok && (d_color->image == d_cascade0->image || d_depth->image == d_cascade0->image)) ||
+        (c1_ok && (d_color->image == d_cascade1->image || d_depth->image == d_cascade1->image)) ||
+        (c0_ok && c1_ok && d_cascade0->image == d_cascade1->image)) {
+        const int log = asagiri_effect_log_once_locked(ASAGIRI_EFFECT_LOG_VFOG_ALIAS);
+        pm_unlock(&g_asagiri_effect_lock);
+        if (log)
+            WARN("asagiri: effect point %s: two targets share one image; no commands are recorded\n",
+                 ASAGIRI_EFFECT_POINT_POST_LIT_VFOG);
+        return;
+    }
+    if (best < 0) {
+        const int log = asagiri_effect_log_once_locked(ASAGIRI_EFFECT_LOG_DISPATCH_NO_STATE);
+        pm_unlock(&g_asagiri_effect_lock);
+        if (log)
+            WARN("asagiri: effect point %s has no captured frame state; no commands are recorded\n",
+                 ASAGIRI_EFFECT_POINT_POST_LIT_VFOG);
+        return;
+    }
+    ctx->active_slot = (uint32_t)best;
+    ctx->active_slot_valid = 1;
+    const AsagiriEffectFrameState* st = &ctx->slots[best].state;
+    AsagiriEffectTargets eff = {0};
+    eff.scene_color = asagiri_effect_make_target(d_color, st->scene_color_format);
+    eff.scene_depth = asagiri_effect_make_target(d_depth, st->scene_depth_format);
+    eff.shadow_cascade[0] = asagiri_effect_make_target(
+        c0_ok ? d_cascade0 : NULL, c0_ok && st->vfog_map[0].valid ? st->vfog_map[0].format : VK_FORMAT_UNDEFINED);
+    eff.shadow_cascade[1] = asagiri_effect_make_target(
+        c1_ok ? d_cascade1 : NULL, c1_ok && st->vfog_map[1].valid ? st->vfog_map[1].format : VK_FORMAT_UNDEFINED);
+    (void)vk_vfog_record_direct(cb, &eff, st);
+    ctx->active_slot_valid = 0;
     pm_unlock(&g_asagiri_effect_lock);
-    if (log) WARN("asagiri: effect point %s has no direct adapter yet; no commands are recorded\n",
-                  ASAGIRI_EFFECT_POINT_POST_LIT_VFOG);
 }
 
 void asagiri_effects_on_effect_point(const char* point_name, VkCommandBuffer cb,
@@ -1254,7 +1358,7 @@ void asagiri_effects_on_effect_point(const char* point_name, VkCommandBuffer cb,
         return;
     }
     if (strcmp(point_name, ASAGIRI_EFFECT_POINT_POST_LIT_VFOG) == 0) {
-        asagiri_effect_vfog_point();
+        asagiri_effect_vfog_point(cb, targets, target_count);
         return;
     }
     int mode = AO_RUN_APPLY;

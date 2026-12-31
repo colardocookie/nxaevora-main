@@ -22,7 +22,8 @@ void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemory
     memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
     mock_memory_properties.memoryTypeCount = 1u;
     mock_memory_properties.memoryTypes[0].propertyFlags =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     *out_properties = &mock_memory_properties;
 }
 
@@ -41,6 +42,54 @@ static void* count_calloc(size_t n, size_t size) {
 #define calloc count_calloc
 #include "nx/gpu/nvn/nvn_asagiri.c"
 #undef calloc
+
+/* Effect-state mocks for the vfog host-buffer override test. */
+static int mock_effect_state_ready, mock_mute_ready;
+static uint32_t mock_mute_size = 1040u;
+static uint8_t mock_mute_source[1040u];
+
+int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count, AsagiriEffectFrameState* out_state) {
+    (void)buffers;
+    (void)count;
+    if (!out_state) return 0;
+    memset(out_state, 0, sizeof *out_state);
+    if (!mock_effect_state_ready) return 1;
+    out_state->valid = 1;
+    out_state->vfog_lit.valid = 1;
+    out_state->vfog_lit.bank3_valid = 1;
+    out_state->vfog_lit.bank3_addr = 0x400140ull;
+    out_state->vfog_lit.bank3_size = mock_mute_size;
+    return 1;
+}
+void asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state) {
+    (void)sync_token;
+    (void)frame_number;
+    (void)state;
+}
+int asagiri_effects_build_vfog_mute(const AsagiriEffectFrameState* state, uint8_t** out_bytes, uint32_t* out_size) {
+    if (out_bytes) *out_bytes = NULL;
+    if (out_size) *out_size = 0;
+    if (!mock_mute_ready || !state || !state->vfog_lit.bank3_valid || !out_bytes || !out_size) return 0;
+    const uint32_t size = state->vfog_lit.bank3_size;
+    if (size < 1040u || size > sizeof mock_mute_source) return 0;
+    uint8_t* bytes = malloc(size);
+    if (!bytes) return 0;
+    memcpy(bytes, mock_mute_source, size);
+    memset(bytes + 1020u, 0, 4u);
+    *out_bytes = bytes;
+    *out_size = size;
+    return 1;
+}
+void asagiri_effects_mark_recorded(uint64_t sync_token) { (void)sync_token; }
+void asagiri_effects_retire_submission(uint64_t sync_token) { (void)sync_token; }
+void asagiri_effects_on_effect_point(const char* point_name, VkCommandBuffer cb,
+                                     const AsagiriEffectTargetDesc* targets, uint32_t target_count) {
+    (void)point_name;
+    (void)cb;
+    (void)targets;
+    (void)target_count;
+}
+void asagiri_effects_shutdown(void) {}
 
 enum {
     MOCK_MAX_LISTS = 8,
@@ -69,6 +118,10 @@ static asagiri* mock_submitted_instance;
 static int mock_instance_marker;
 static asagiri_submission mock_submission;
 static asagiri_command_list mock_submission_lists[MOCK_MAX_LISTS];
+static uint32_t mock_host_buffer_count;
+static int mock_host_buffers_null;
+static asagiri_host_buffer_bind mock_host_bind;
+static uint8_t mock_host_data[2048];
 
 static int mock_find_calls, mock_serialize_calls, mock_buffer_free_calls, mock_serialize_budget_exhausted;
 static NvnListStore mock_store;
@@ -110,6 +163,15 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
     CHECK(mock_lists_lock_depth == 0);
     if (submission) {
         mock_submission = *submission;
+        mock_host_buffer_count = submission->host_buffer_count;
+        mock_host_buffers_null = submission->host_buffers == NULL;
+        memset(&mock_host_bind, 0, sizeof mock_host_bind);
+        memset(mock_host_data, 0, sizeof mock_host_data);
+        if (submission->host_buffer_count != 0 && submission->host_buffers != NULL) {
+            mock_host_bind = submission->host_buffers[0];
+            if (submission->host_buffers[0].data && submission->host_buffers[0].size <= sizeof mock_host_data)
+                memcpy(mock_host_data, submission->host_buffers[0].data, (size_t)submission->host_buffers[0].size);
+        }
         uint32_t n = submission->command_list_count < MOCK_MAX_LISTS ? submission->command_list_count : MOCK_MAX_LISTS;
         for (uint32_t i = 0; i < n; i++) mock_submission_lists[i] = submission->command_lists[i];
     }
@@ -682,12 +744,62 @@ static void test_shutdown_drain(void) {
     CHECK(nvn_asagiri_active() == 0);
 }
 
+static void test_submit_vfog_host_override(void) {
+    const uint64_t handles[1] = {0x5201};
+    mock_effect_state_ready = 1;
+    mock_mute_ready = 1;
+    mock_mute_size = 1040u;
+    for (uint32_t i = 0; i < sizeof mock_mute_source; i++) mock_mute_source[i] = 0x11u;
+    memset(mock_mute_source + 1020u, 0x22, 4u);
+    mock_find_calls = mock_serialize_calls = mock_buffer_free_calls = 0;
+    mock_fence_create_calls = mock_fence_destroy_calls = 0;
+    mock_submit_calls = 0;
+    mock_lists_lock_depth = 0;
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    mock_created_fence = (VkFence)(uintptr_t)0x1111;
+    mock_host_buffer_count = 0;
+    mock_host_buffers_null = 0;
+    mock_host_bind = (asagiri_host_buffer_bind){0, 0u, 0u, NULL};
+    CHECK(nvn_asagiri_submit_frame(handles, 1, 0, 0x1000ull, 7u) == 1);
+    CHECK(mock_submit_calls == 1);
+    CHECK(mock_host_buffer_count == 1);
+    CHECK(mock_host_buffers_null == 0);
+    CHECK(mock_submission.host_buffer_count == 1);
+    CHECK(mock_submission.host_buffers != NULL);
+    CHECK(mock_host_bind.stage == 1u);
+    CHECK(mock_host_bind.slot == 0u);
+    CHECK(mock_host_bind.size == 1040u);
+    CHECK(mock_host_bind.data != NULL);
+    for (uint32_t i = 0; i < 4u; i++) CHECK(mock_host_data[1020u + i] == 0u);
+    CHECK(mock_host_data[0] == 0x11u && mock_host_data[1019u] == 0x11u && mock_host_data[1024u] == 0x11u);
+    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
+
+    /* vfog off: the mute helper refuses and the submission carries no override. */
+    mock_mute_ready = 0;
+    mock_submit_calls = 0;
+    mock_host_buffer_count = 0;
+    mock_host_buffers_null = 0;
+    mock_host_bind = (asagiri_host_buffer_bind){0, 0u, 0u, NULL};
+    CHECK(nvn_asagiri_submit_frame(handles, 1, 0, 0x1000ull, 7u) == 1);
+    CHECK(mock_submit_calls == 1);
+    CHECK(mock_host_buffer_count == 0);
+    CHECK(mock_host_buffers_null == 1);
+    CHECK(mock_submission.host_buffer_count == 0);
+    CHECK(mock_submission.host_buffers == NULL);
+    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
+    mock_mute_ready = 0;
+    mock_effect_state_ready = 0;
+}
+
 int main(void) {
     set_vulkan_handles();
     test_inactive();
     start_asagiri();
     test_submit_ok();
     test_scratch_limits();
+    start_asagiri();
+    test_submit_vfog_host_override();
+    nvn_asagiri_shutdown();
     start_asagiri();
     test_submit_readback_fence_ownership();
     test_unsupported_and_fallback();

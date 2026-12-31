@@ -86,7 +86,8 @@ static u32 mock_vk_present_external_transform;
 static int mock_vk_present_external_game;
 
 int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout, u32 w, u32 h, u32 transform,
-                              int game) {
+                              int game, const i32 crop[4]) {
+    (void)crop;
     mock_vk_present_external_calls++;
     mock_vk_present_external_image = image;
     mock_vk_present_external_semaphore = semaphore;
@@ -601,7 +602,8 @@ void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemory
     memset(&mock_effect_memory_properties, 0, sizeof mock_effect_memory_properties);
     mock_effect_memory_properties.memoryTypeCount = 1u;
     mock_effect_memory_properties.memoryTypes[0].propertyFlags =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     *out_properties = &mock_effect_memory_properties;
 }
 

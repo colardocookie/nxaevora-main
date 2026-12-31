@@ -7921,11 +7921,23 @@ static void frame_end(const FrameJob* job) {
     }
     if (g_renderer->stream_run) g_renderer->stream_run(0);
 }
+/* The present crop rectangle from a window crop, or NULL when it does not fit i32 (then the whole image shows). */
+static const int32_t* frame_present_crop(const NvnWindowCrop* crop, int32_t out[4]) {
+    if (!crop || !out) return NULL;
+    if (crop->x > INT32_MAX || crop->y > INT32_MAX || crop->width > INT32_MAX || crop->height > INT32_MAX) return NULL;
+    if (crop->x > (uint32_t)INT32_MAX - crop->width || crop->y > (uint32_t)INT32_MAX - crop->height) return NULL;
+    out[0] = (int32_t)crop->x;
+    out[1] = (int32_t)crop->y;
+    out[2] = (int32_t)(crop->x + crop->width);
+    out[3] = (int32_t)(crop->y + crop->height);
+    return out;
+}
 /* The GPU-thread present path of a frame Asagiri accepted: falls back to the legacy present_buffer when Asagiri
    cannot give its present target, and always advances the frame markers. */
 static int frame_show_asagiri(const FrameParts* parts) {
-    if (!nvn_asagiri_present_frame() && parts->window_valid && parts->texture_valid && parts->pool_valid &&
-        g_renderer->present_buffer) {
+    int32_t crop[4];
+    if (!nvn_asagiri_present_frame(frame_present_crop(&parts->crop, crop)) && parts->window_valid &&
+        parts->texture_valid && parts->pool_valid && g_renderer->present_buffer) {
         NvnPresentArgs args;
         if (nvn_window_present_args(&parts->texture, parts->pool_storage, &parts->crop, &args))
             g_renderer->present_buffer(args.cpu_addr, args.w, args.h, args.pitch, args.layout, args.bhl, args.fmt,

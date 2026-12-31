@@ -195,7 +195,8 @@ void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemory
     memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
     mock_memory_properties.memoryTypeCount = 1u;
     mock_memory_properties.memoryTypes[0].propertyFlags =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     *out_properties = &mock_memory_properties;
 }
 
@@ -293,7 +294,7 @@ static void start_asagiri(void) {
 
 /* ------------------------------------------------------------ tests */
 static void test_interface_v4(void) {
-    CHECK(ASAGIRI_INTERFACE_VERSION == 4u);
+    CHECK(ASAGIRI_INTERFACE_VERSION == 5u);
     CHECK(ASAGIRI_RANGE_ALL_ADDRESS == 0ull);
     CHECK(ASAGIRI_RANGE_ALL_LENGTH == UINT64_MAX);
     CHECK(sizeof(asagiri_range) == 24u);

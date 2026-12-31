@@ -51,9 +51,10 @@ int nvn_asagiri_target_acquire(const char* name, NvnAsagiriTarget* target);
    fallen back. Logs a warning when Asagiri refuses. Holds no engine lock at the Asagiri call. */
 void nvn_asagiri_target_release(NvnAsagiriTarget* target);
 /* The GPU-thread present path for the frame of the last accepted submission: waits for its frame_done, acquires the
-   "present" target, presents it with vk_present_external_image and releases the target. Returns 1 when it presented,
-   0 when the frame did not complete or the target was not acquired (the caller runs the legacy present). */
-int nvn_asagiri_present_frame(void);
+   "present" target, presents it with vk_present_external_image using crop (NULL shows the whole image) and releases
+   the target. Returns 1 when it presented, 0 when the frame did not complete or the target was not acquired (the
+   caller runs the legacy present). */
+int nvn_asagiri_present_frame(const int32_t crop[4]);
 /* The live list store of nvn_native.c and its lock: the Asagiri submission path reads them on the GPU thread. */
 NvnListStore* nvn_asagiri_lists_store(void);
 PMutex* nvn_asagiri_lists_lock(void);

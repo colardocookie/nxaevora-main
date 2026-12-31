@@ -209,7 +209,8 @@ void vk_submit_waits(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemap
 /* Presents a caller-owned image in the window: blits it to the swapchain with the engine UI and menu, waits on
    semaphore when it is not VK_NULL_HANDLE, moves the image from *layout to TRANSFER_SRC_OPTIMAL and writes that layout
    back. Takes vk_lock. Returns 1 when the frame advanced, 0 otherwise. */
-int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout, u32 w, u32 h, u32 transform, int game);
+int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout, u32 w, u32 h, u32 transform, int game,
+                              const i32 crop[4]);
 void vk_submit_for_readback(void);
 /* Submits count command buffers to the graphics queue with fence, under only g_vk_queue_lock: the caller runs
    vk_rec_sync() before submitting so the submit is ordered after the recorder. Any thread. Returns vkQueueSubmit2's

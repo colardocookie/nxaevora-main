@@ -23,6 +23,7 @@
 #include "nx/runtime/platform/stats.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/vk/present_fast.h"
+#include "nx/gpu/vk/present_crop.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/perf_times.h"
@@ -1084,7 +1085,8 @@ static void vkr_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout
 /* Presents a caller-owned image in the window: blits it into the swapchain, then the engine UI and menu. Takes
    vk_lock. If semaphore is not VK_NULL_HANDLE the submission waits on it. Moves the image from *layout to
    TRANSFER_SRC_OPTIMAL and writes that layout back. Returns 1 when the frame advanced, 0 otherwise. */
-int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout, u32 w, u32 h, u32 transform, int game) {
+int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout, u32 w, u32 h, u32 transform, int game,
+                              const i32 crop[4]) {
     if (!image || !layout || !w || !h) {
         WARN_LIMIT(1, "vulkan: external present refused: invalid image, layout or size\n");
         return 0;
@@ -1142,10 +1144,12 @@ int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout,
             signal = g_vk.sc_done[idx];
             int safe[4];
             vk_ui_clear_part(safe);
-            u32 cw = (u32)safe[2], ch = (u32)safe[3], dw = cw, dh = (u32)((u64)cw * h / w);
+            const PresentCropRect src = present_crop_clamp(crop, w, h);
+            const u32 src_w = src.x1 - src.x0, src_h = src.y1 - src.y0;
+            u32 cw = (u32)safe[2], ch = (u32)safe[3], dw = cw, dh = (u32)((u64)cw * src_h / src_w);
             if (dh > ch) {
                 dh = ch;
-                dw = (u32)((u64)ch * w / h);
+                dw = (u32)((u64)ch * src_w / src_h);
             }
             i32 dx = safe[0] + (i32)((cw - dw) / 2), dy = safe[1] + (i32)((ch - dh) / 2);
             VkImage sc = g_vk.sc_images[idx];
@@ -1163,7 +1167,7 @@ int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout,
                            VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                 *layout = (u32)VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                 VkImageBlit blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                    .srcOffsets = {{0, 0, 0}, {(i32)w, (i32)h, 1}},
+                                    .srcOffsets = {{(i32)src.x0, (i32)src.y0, 0}, {(i32)src.x1, (i32)src.y1, 1}},
                                     .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                     .dstOffsets = {{dx, dy, 0}, {dx + (i32)dw, dy + (i32)dh, 1}}};
                 flip_src(&blit, transform);
@@ -1244,7 +1248,7 @@ static void vkr_refresh(void) {
     vk_render_end();
     if (acquired) {
         if (vk_present_external_image((VkImage)(uintptr_t)target.image, (VkSemaphore)(uintptr_t)target.semaphore,
-                                      &target.layout, target.width, target.height, 0, 0))
+                                      &target.layout, target.width, target.height, 0, 0, NULL))
             vk_finish();
     } else
         show(g_last, g_last_w, g_last_h, g_last_transform, 0);
