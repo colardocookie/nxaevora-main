@@ -948,6 +948,172 @@ static void concurrent_landing_slots_and_publish_index(void) {
     assert(!g_own_watch_any);
 }
 
+static int w14_noop_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    (void)ctx;
+    (void)gva;
+    (void)cpu;
+    (void)size;
+    return 1;
+}
+
+static int w14_alias_seq_order[8];
+static int w14_alias_seq_n;
+static int w14_alias_seq_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    (void)ctx;
+    (void)cpu;
+    (void)size;
+    if (w14_alias_seq_n < 8) w14_alias_seq_order[w14_alias_seq_n++] = (int)(gva >> 20);
+    return 1;
+}
+
+static volatile int w14_stress_stop;
+#ifdef _WIN32
+static DWORD WINAPI w14_stress_reader(void* arg) {
+#else
+static void* w14_stress_reader(void* arg) {
+#endif
+    (void)arg;
+    while (!__atomic_load_n(&w14_stress_stop, __ATOMIC_ACQUIRE)) {
+        own_watch_acquire(0x4000000u, 65536u);
+        own_watch_acquire(0x4400000u, 4096u);
+        own_watch_acquire(0x5000000u, 4096u);
+    }
+    return 0;
+}
+
+static int w14_bulk_called;
+static int w14_forbid_bulk(void* ctx, const OwnWatchSpan* spans, size_t count, u64 range_gva, u64 range_len) {
+    (void)ctx;
+    (void)spans;
+    (void)count;
+    (void)range_gva;
+    (void)range_len;
+    w14_bulk_called++;
+    return 1;
+}
+
+static void wave14_bridge_own_watch(void) {
+    own_watch_set_acquire_bulk(NULL);
+
+    /* T1 (W14-B1): multi-threaded publish + drop_exact_batch + lock-free acquire across 64 KiB and 4 MiB spans. */
+    __atomic_store_n(&w14_stress_stop, 0, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    HANDLE rt = CreateThread(NULL, 0, w14_stress_reader, NULL, 0, NULL);
+    assert(rt);
+#else
+    pthread_t rt;
+    assert(!pthread_create(&rt, NULL, w14_stress_reader, NULL));
+#endif
+    OwnWatchSpan* snap = NULL;
+    size_t snap_cap = 0;
+    OwnWatchLiveSpan* live_snap = NULL;
+    size_t live_cap = 0;
+    for (u32 round = 1; round <= 24; round++) {
+        own_watch_begin();
+        own_watch_write(0x4000000u, 65536u, 0x14000000u, w14_noop_land, NULL);
+        own_watch_write(0x4400000u, 4u * 1024u * 1024u, 0x14400000u, w14_noop_land, NULL);
+        assert(own_watch_pending_prepare_merged(&snap, &snap_cap) == 2u);
+        (void)own_watch_publish(round, NULL, NULL);
+        const size_t ln = own_watch_snapshot_live(&live_snap, &live_cap);
+        if (ln) (void)own_watch_drop_exact_batch(live_snap, ln);
+    }
+    __atomic_store_n(&w14_stress_stop, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    assert(WaitForSingleObject(rt, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(rt);
+#else
+    assert(!pthread_join(rt, NULL));
+#endif
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    /* T2 (W14-B1): own_watch_pending_prepare_merged merges unsorted/overlapping same-GVA spans AND restores
+       seq order on cross-GVA A->B->A aliases (kills M1). Also tests pre-merged publish onto aliased live. */
+    own_watch_begin();
+    own_watch_write(0x602000u, 4096u, 0x20602000u, w14_noop_land, NULL);
+    own_watch_write(0x600000u, 4096u, 0x20600000u, w14_noop_land, NULL);
+    own_watch_write(0x601000u, 4096u, 0x20601000u, w14_noop_land, NULL); /* bridges into 1 contiguous 12 KiB span */
+    own_watch_write(0x600800u, 2048u, 0x20600800u, w14_noop_land, NULL); /* overlaps inside */
+    assert(own_watch_pending_prepare_merged(&snap, &snap_cap) == 1u);
+    assert(snap[0].cpu == 0x600000u && snap[0].size == 12288u && snap[0].gva == 0x20600000u);
+    assert(own_watch_publish(10u, NULL, NULL) == 1u);
+    assert(own_watch_snapshot_live(&live_snap, &live_cap) == 1u);
+    assert(live_snap[0].cpu == 0x600000u && live_snap[0].size == 12288u);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    /* Cross-GVA overlapping aliases with distinct cpu starts: cpu sort puts B before A, so prepare_merged MUST
+       restore seq order so A lands before B on [0x700020, 0x700040) (kills M1)! */
+    w14_alias_seq_n = 0;
+    own_watch_begin();
+    own_watch_write(0x700020u, 64u, 0x10700020u, w14_alias_seq_land, NULL); /* A (0x107): [0x20, 0x60) */
+    own_watch_write(0x700000u, 64u, 0x20700000u, w14_alias_seq_land, NULL); /* B (0x207): [0x00, 0x40), smaller cpu! */
+    assert(own_watch_pending_prepare_merged(&snap, &snap_cap) == 2u);
+    assert(snap[0].cpu == 0x700020u && snap[1].cpu == 0x700000u);
+    assert(own_watch_publish(20u, NULL, NULL) == 2u);
+    own_watch_acquire(0x700020u, 32u);
+    assert(w14_alias_seq_n == 2 && w14_alias_seq_order[0] == 0x107 && w14_alias_seq_order[1] == 0x207);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    /* Pre-merged non-aliased pending published onto already-aliased live preserves landing order. */
+    w14_alias_seq_n = 0;
+    own_watch_write(0x710000u, 64u, 0x10710000u, w14_alias_seq_land, NULL);
+    own_watch_write(0x710000u, 64u, 0x20710000u, w14_alias_seq_land, NULL); /* sets live_has_alias = 1 */
+    own_watch_begin();
+    own_watch_write(0x710020u, 32u, 0x30710020u, w14_alias_seq_land, NULL);
+    own_watch_write(0x710000u, 32u, 0x30710000u, w14_alias_seq_land, NULL);
+    assert(own_watch_pending_prepare_merged(&snap, &snap_cap) == 1u);
+    assert(own_watch_publish(25u, NULL, NULL) == 1u);
+    own_watch_acquire(0x710000u, 64u);
+    assert(w14_alias_seq_n == 3 && w14_alias_seq_order[0] == 0x107 && w14_alias_seq_order[1] == 0x207 &&
+           w14_alias_seq_order[2] == 0x307);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    /* T3 (W14-B1): bounded <=16-page index scan covers both single-page live_page_head and live_multi_vec (kills M2). */
+    w14_alias_seq_n = 0;
+    /* Insert a 3-page span into live_multi_vec: [0x800000, 0x803000) under GVA 0x10800000. */
+    own_watch_begin();
+    own_watch_write(0x800000u, 12288u, 0x10800000u, w14_alias_seq_land, NULL);
+    /* And a single-page span on page 0x805: [0x805000, 0x805100) under GVA 0x10805000. */
+    own_watch_write(0x805000u, 256u, 0x10805000u, w14_alias_seq_land, NULL);
+    assert(own_watch_publish(30u, NULL, NULL) == 2u);
+    /* Now insert a 3-page (<=16 pages) cross-GVA span overlapping live_multi_vec ONLY.
+       With acquire_bulk registered, live_overlaps_diff_gva MUST set live_has_alias=1 via live_multi_vec
+       so acquire falls back to per-span land (w14_bulk_called == 0) in exact alias order (kills M2)! */
+    own_watch_begin();
+    own_watch_write(0x801000u, 12288u, 0x20801000u, w14_alias_seq_land, NULL);
+    assert(own_watch_publish(31u, NULL, NULL) == 1u);
+    w14_bulk_called = 0;
+    own_watch_set_acquire_bulk(w14_forbid_bulk);
+    own_watch_acquire(0x801000u, 8192u);
+    own_watch_set_acquire_bulk(NULL);
+    assert(w14_bulk_called == 0 && w14_alias_seq_n == 2 && w14_alias_seq_order[0] == 0x108 &&
+           w14_alias_seq_order[1] == 0x208);
+    /* Acquire 4 pages [0x804000, 0x808000): MUST land single-page span on 0x805 via watch_is_small_multi! */
+    w14_alias_seq_n = 0;
+    own_watch_acquire(0x804000u, 16384u);
+    assert(w14_alias_seq_n == 1 && w14_alias_seq_order[0] == 0x108);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    /* Same-GVA dedup/split across <=16-page live_multi_vec span via watch_take(). */
+    own_watch_begin();
+    own_watch_write(0x900000u, 16384u, 0x10900000u, w14_noop_land, NULL); /* 4 pages in live_multi_vec */
+    assert(own_watch_publish(40u, NULL, NULL) == 1u);
+    own_watch_begin();
+    own_watch_write(0x901000u, 8192u, 0x10901000u, w14_noop_land, NULL); /* 2-page middle replace, same GVA */
+    assert(own_watch_publish(41u, NULL, NULL) == 1u);
+    /* Original 16 KiB span split into left [0x900000, 0x901000), right [0x903000, 0x904000), plus new middle [0x901000, 0x903000). */
+    assert(own_watch_snapshot_live(&live_snap, &live_cap) == 3u);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    free(snap);
+    free(live_snap);
+}
+
 int main(void) {
     partial_access();
     submission();
@@ -964,5 +1130,6 @@ int main(void) {
     drop_exact_batch_and_freelist();
     single_page_bucket_and_multi_transitions();
     concurrent_landing_slots_and_publish_index();
+    wave14_bridge_own_watch();
     return 0;
 }

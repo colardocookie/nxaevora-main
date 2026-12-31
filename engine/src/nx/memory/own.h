@@ -93,6 +93,7 @@ void own_watch_flush_bulk(OwnWatchBulkFn bulk_land, void* ctx);
 void own_watch_set_acquire_bulk(OwnWatchAcquireBulkFn bulk_fn);
 size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap);
 size_t own_watch_pending_snapshot(OwnWatchSpan** out_spans, size_t* out_cap);
+size_t own_watch_pending_prepare_merged(OwnWatchSpan** out_spans, size_t* out_cap);
 size_t own_watch_snapshot_live(OwnWatchLiveSpan** out_buf, size_t* out_cap);
 void own_watch_refresh_wseen(const OwnWatchSpan* spans, size_t count, u32 expected_wseen, u32 new_wseen);
 int own_watch_drop_exact(u64 cpu, u64 size, u64 gva, u32 wseen);

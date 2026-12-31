@@ -6,6 +6,8 @@
 #include "nx/gpu/nvn/nvn_side.h"
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* The host's command lists (nvn-design.md, "3c Host design decisions", decisions 3 to 5). A command buffer records
    ops into an NvnOpList. EndRecording publishes the list in an NvnListStore and gives the game a handle. The list is
@@ -459,16 +461,36 @@ typedef struct {
 _Static_assert(sizeof(NvnOpHeader) == 8u, "the op header is 8 bytes");
 typedef enum { NVN_SIDE_UNCHECKED, NVN_SIDE_VALID, NVN_SIDE_INVALID } NvnSideState;
 typedef struct {
+    uint64_t texture;
+    uint32_t epoch;
+} NvnAsagiriTexCheck;
+typedef struct {
     uint8_t* data;
     size_t used, cap;
     uint32_t ops; /* emitted non-CALL ops */
     uint32_t* tex_bind_offsets; /* byte offsets of resolved NVN_OP_BIND_TEXTURE side blocks in data */
     uint32_t tex_bind_count, tex_bind_cap;
+    uint32_t* tex_bind_epochs; /* parallel original native_epoch per offset when tex_gens_baked != 0 */
+    NvnAsagiriTexCheck* tex_checks; /* deduplicated unique (texture, native_epoch) pairs when baked */
+    uint32_t tex_check_count, tex_check_cap;
+    uint64_t tex_valid_obj_epoch; /* atomic logical nvn_objtab_tex_epoch at last verification, 0 unbaked */
     uint8_t has_bind_side; /* texture or buffer side data, including unresolved records */
     uint8_t has_texture_binds; /* native epochs need validation before handing the list to Asagiri */
     uint8_t tex_bind_overflow; /* offsets could not be kept; fall back to full wire scan */
+    uint8_t tex_gens_baked; /* 1 when data already holds object generations and tex_checks[] is complete */
 } NvnAsagiriBuffer;
-typedef enum { NVN_FLAT_NONE, NVN_FLAT_READY, NVN_FLAT_BUDGET, NVN_FLAT_FAILED } NvnAsagiriFlatState;
+typedef enum {
+    NVN_FLAT_NONE,
+    NVN_FLAT_READY,
+    NVN_FLAT_CHUNKS,
+    NVN_FLAT_BUDGET,
+    NVN_FLAT_FAILED
+} NvnAsagiriFlatState;
+typedef struct {
+    uint64_t call_handle; /* 0 = inline slice in asagiri_flat.data[off..off+len), non-zero = NVN_OP_CALL */
+    size_t off, len;
+    uint32_t ops; /* emitted non-CALL ops in this inline slice */
+} NvnAsagiriFlatChunk;
 
 typedef struct {
     uint8_t* data;
@@ -483,7 +505,9 @@ typedef struct {
     NvnNativeSide* side; /* native side records by raw-op ordinal; NULL when off or empty */
     uint8_t has_call, has_texture_pool, call_depth, asagiri_flat_state;
     NvnOpPool last_texture_pool;
-    NvnAsagiriBuffer asagiri_flat; /* immutable wire bytes for a published leaf */
+    NvnAsagiriBuffer asagiri_flat; /* immutable wire bytes for a published leaf or chunked list */
+    NvnAsagiriFlatChunk* asagiri_chunks;
+    uint32_t asagiri_chunk_count;
 } NvnOpList;
 /* the marks are taken, set once at start before any list is recorded (main.c), and read by the submit's scan */
 extern int g_nvn_oplist_marks;
@@ -617,8 +641,12 @@ void nvn_oplist_pool_track_free(NvnPoolTracker* track);
    1 on success, 0 when track, track->store or list is NULL or from_byte is not a valid op offset in list. */
 int nvn_oplist_pool_track_list(NvnPoolTracker* track, const NvnOpList* list, size_t from_byte);
 
-/* Prepare a finished leaf on the recording thread before taking the list store lock. */
+/* Prepare a finished leaf or CALL-bearing list on the recording thread before taking the list store lock. */
 void nvn_oplist_preserialize(NvnOpList* list);
+void nvn_oplist_preserialize_calls(NvnOpList* list);
+/* Lookup callback for EndRecording texture-generation baking (returns 1 with object generation when valid). */
+typedef int (*NvnTexGenLookupFn)(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen);
+void nvn_oplist_bake_tex_gens(NvnOpList* list, NvnTexGenLookupFn lookup, const void* ctx, uint64_t tex_epoch);
 /* Takes the memory of *list (it is empty after) and makes the handle, with one reference. 0 when memory is out of; *list
    is unchanged then. A handle is never 0, has bit 0 clear, and names the slot and a generation. */
 uint64_t nvn_list_publish(NvnListStore* store, NvnOpList* list);
@@ -678,23 +706,70 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
    4 KiB avoids per-list decode overhead on small leaves (Probe #45a: 512 B saved 75 us ser but added 172 us decode). */
 #define NVN_ASAGIRI_ZERO_COPY_MIN_BYTES 4096u
 typedef struct {
-    const NvnAsagiriBuffer* pinned; /* non-NULL: zero-copy flat leaf (data=pinned->data, length=pinned->used) */
+    const NvnAsagiriBuffer* pinned; /* non-NULL: zero-copy flat slice (data=pinned->data+offset, length=length) */
     uint64_t handle;                /* pinned handle (nvn_list_ref owned) when pinned != NULL */
     uint32_t scratch_idx;           /* root scratch buffer index when pinned == NULL (or root pinned index) */
-    size_t offset, length;          /* byte slice inside scratch buffer when pinned == NULL */
+    size_t offset, length;          /* byte slice inside pinned->data or scratch buffer */
 } NvnAsagiriWireSeg;
+typedef struct {
+    const NvnAsagiriBuffer* flat;
+    uint64_t handle;
+    uint8_t owned_ref; /* 1 when sink acquired a list ref solely for validation */
+} NvnAsagiriValidateItem;
 typedef struct {
     NvnAsagiriWireSeg* items;
     NvnAsagiriWireSeg* stack_items; /* caller-owned inline backing array; never freed by sink */
     uint32_t count, cap;
-    NvnListStore* pin_store;        /* non-NULL when CALL leaf pinning is allowed */
+    NvnListStore* pin_store;        /* non-NULL when CALL leaf/chunk pinning is allowed */
     uint32_t scratch_idx;           /* active root handle index for inline segments */
     int allow_split;                /* 1 only when !effects && !typed_binds */
     int oom;
+    uint64_t root_handle;           /* active root handle for NVN_FLAT_CHUNKS pinning (0 if unpublished) */
+    uint64_t snap_tex_epoch;        /* logical nvn_objtab_tex_epoch snapshot (0 disables validate tracking) */
+    NvnAsagiriValidateItem* validate_items;
+    NvnAsagiriValidateItem* stack_validate_items; /* caller-owned inline backing array; never freed by sink */
+    uint32_t validate_count, validate_cap;
 } NvnAsagiriSegSink;
 int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                     const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink);
 void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer);
+/* Notes a baked flat buffer in sink->validate_items when its tex_valid_obj_epoch != sink->snap_tex_epoch. */
+static inline int nvn_asagiri_sink_note_baked(NvnAsagiriSegSink* sink, const NvnAsagiriBuffer* flat, uint64_t handle,
+                                              int already_pinned) {
+    if (!sink || !flat || !flat->tex_gens_baked || !sink->snap_tex_epoch) return 1;
+    if (__atomic_load_n(&flat->tex_valid_obj_epoch, __ATOMIC_ACQUIRE) == sink->snap_tex_epoch) return 1;
+    for (uint32_t i = 0; i < sink->validate_count; i++)
+        if (sink->validate_items[i].flat == flat) return 1;
+    if (sink->validate_count == sink->validate_cap) {
+        const size_t cur_cap = sink->validate_cap;
+        if (cur_cap > UINT32_MAX / 2u || cur_cap > SIZE_MAX / 2u / sizeof *sink->validate_items) {
+            sink->oom = 1;
+            return 0;
+        }
+        const uint32_t next_cap = sink->validate_cap ? sink->validate_cap * 2u : 64u;
+        NvnAsagiriValidateItem* next;
+        if (sink->validate_items == sink->stack_validate_items) {
+            next = malloc((size_t)next_cap * sizeof *next);
+            if (next && sink->validate_count)
+                memcpy(next, sink->stack_validate_items, (size_t)sink->validate_count * sizeof *next);
+        } else {
+            next = realloc(sink->validate_items, (size_t)next_cap * sizeof *next);
+        }
+        if (!next) {
+            sink->oom = 1;
+            return 0;
+        }
+        sink->validate_items = next;
+        sink->validate_cap = next_cap;
+    }
+    uint8_t owned = 0;
+    if (!already_pinned && sink->pin_store && handle) {
+        if (!nvn_list_ref(sink->pin_store, handle)) return 0;
+        owned = 1;
+    }
+    sink->validate_items[sink->validate_count++] = (NvnAsagiriValidateItem){flat, handle, owned};
+    return 1;
+}
 
 /* Appends a synthetic Asagiri op with an 8-byte-aligned raw payload and native_bytes 0 (designer-asagiri-unit6-3,
    section 4). EFFECT_POINT carries {name_bytes, flags = 0} then the NUL-padded UTF-8 point_name. BIND_TARGET_NAME

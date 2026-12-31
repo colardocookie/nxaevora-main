@@ -1947,10 +1947,10 @@ static void asagiri_async_slot_retire(asagiri* instance, uint32_t slot_idx) {
     *slot = (AsagiriAsyncSlot){0};
 }
 
-static void asagiri_deferred_present_flush(asagiri* instance, int show_on_screen);
+static void asagiri_deferred_present_flush(asagiri* instance, int show_on_screen, int sync_rec);
 
 static void asagiri_async_present_drain(asagiri* instance) {
-    asagiri_deferred_present_flush(instance, 0);
+    asagiri_deferred_present_flush(instance, 0, 1);
     for (uint32_t i = 0; i < ASAGIRI_ASYNC_PRESENT_SLOTS; i++) asagiri_async_slot_retire(instance, i);
     g_asagiri_async_next = 0;
     asagiri_sem_pool_drain();
@@ -2142,7 +2142,7 @@ static void asagiri_drain(int wait_recording) {
         asagiri_drain_admitted(wait_recording);
         if (wait_recording && g_asagiri_deferred_present.active) {
             asagiri* instance = asagiri_instance_load();
-            if (instance) asagiri_deferred_present_flush(instance, 1);
+            if (instance) asagiri_deferred_present_flush(instance, 1, 1);
         }
         if (wait_recording) asagiri_flush_skipped_gmem();
     }
@@ -2212,19 +2212,26 @@ static VkSemaphoreSubmitInfo asagiri_sem(uint64_t handle, uint64_t value, uint64
                                     .stageMask = stage ? stage : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
 }
 #define ASAGIRI_PIN_STACK_MAX 64u
-static void asagiri_unpin_segs(NvnListStore* store, PMutex* lock, const NvnAsagiriWireSeg* segs, uint32_t count) {
+static void asagiri_unpin_all(NvnListStore* store, PMutex* lock, NvnAsagiriSegSink* sink) {
     int any = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        if (segs[i].handle) {
-            any = 1;
-            break;
-        }
+    for (uint32_t i = 0; i < sink->count && !any; i++)
+        if (sink->items[i].handle) any = 1;
+    for (uint32_t i = 0; i < sink->validate_count && !any; i++)
+        if (sink->validate_items[i].owned_ref && sink->validate_items[i].handle) any = 1;
+    if (any) {
+        pm_lock(lock);
+        for (uint32_t i = 0; i < sink->count; i++)
+            if (sink->items[i].handle) nvn_list_unref(store, sink->items[i].handle);
+        for (uint32_t i = 0; i < sink->validate_count; i++)
+            if (sink->validate_items[i].owned_ref && sink->validate_items[i].handle)
+                nvn_list_unref(store, sink->validate_items[i].handle);
+        pm_unlock(lock);
     }
-    if (!any) return;
-    pm_lock(lock);
-    for (uint32_t i = 0; i < count; i++)
-        if (segs[i].handle) nvn_list_unref(store, segs[i].handle);
-    pm_unlock(lock);
+    if (sink->items && sink->items != sink->stack_items) free(sink->items);
+    if (sink->validate_items && sink->validate_items != sink->stack_validate_items) free(sink->validate_items);
+    sink->items = sink->stack_items;
+    sink->validate_items = sink->stack_validate_items;
+    sink->count = sink->validate_count = 0;
 }
 
 static int asagiri_submit_seg_push(NvnAsagiriSegSink* sink, const NvnAsagiriBuffer* pinned, uint64_t handle,
@@ -2368,7 +2375,7 @@ void nvn_asagiri_target_release(NvnAsagiriTarget* target) {
 /* The GPU thread owns the semaphore and the window. frame_done or command_buffers_ready publishes the
    display target. Never present from a renderer callback or keep a borrowed image for screenshots. */
 static int asagiri_present(asagiri* instance, uint64_t wait_frame, const char* name, VkSemaphore ready,
-                           const i32 crop[4]) {
+                           const i32 crop[4], int sync_rec) {
     const uint64_t pw_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     pm_lock(&g_asagiri_in_flight_lock);
     while (g_asagiri_present_ready_frame < wait_frame)
@@ -2394,8 +2401,9 @@ static int asagiri_present(asagiri* instance, uint64_t wait_frame, const char* n
             if (pc_t0) __atomic_fetch_add(&g_asagiri_rb_pc_ns, asagiri_mono_ns() - pc_t0, __ATOMIC_RELAXED);
             target.layout = (uint32_t)layout;
             if (shown) {
-                /* Drain show + vkQueuePresentKHR out of vk_rec before the worker submits the next CB. */
-                vk_rec_sync();
+                /* Drain show + vkQueuePresentKHR on boot warm-up, ASYNC_PRESENT=1, and fallback/teardown.
+                   Steady-state ASYNC_PRESENT>=2 overlaps vk_rec with guest/ser; Frame N+1 drains before submit. */
+                if (sync_rec) vk_rec_sync();
                 AsagiriAsyncSlot* slot = &g_asagiri_async_slots[slot_idx];
                 slot->active = 1;
                 slot->name = name;
@@ -2427,12 +2435,12 @@ static int asagiri_present(asagiri* instance, uint64_t wait_frame, const char* n
     return shown;
 }
 
-static void asagiri_deferred_present_flush(asagiri* instance, int show_on_screen) {
+static void asagiri_deferred_present_flush(asagiri* instance, int show_on_screen, int sync_rec) {
     if (!g_asagiri_deferred_present.active) return;
     AsagiriDeferredPresent dp = g_asagiri_deferred_present;
     g_asagiri_deferred_present = (AsagiriDeferredPresent){0};
     if (show_on_screen) {
-        (void)asagiri_present(instance, dp.frame_number, dp.name, dp.ready, dp.crop);
+        (void)asagiri_present(instance, dp.frame_number, dp.name, dp.ready, dp.crop, sync_rec);
         return;
     }
     pm_lock(&g_asagiri_in_flight_lock);
@@ -2986,7 +2994,8 @@ static inline int asagiri_lookup_tex_gen(NvnObjTab* objs, AsagiriTexGenSlot cach
     return 1;
 }
 
-/* A pinned list belongs to the store. Only edit submission-owned storage. */
+/* A pinned list belongs to the store. Only edit submission-owned storage.
+   When restoring baked lists for effects or typed-binds, restore native epochs in the private copy. */
 static int asagiri_private_list(const NvnAsagiriBuffer* meta, NvnAsagiriBuffer* scratch, asagiri_command_list* wire) {
     if (wire->data == scratch->data) return 1;
     if (scratch->cap < wire->length) {
@@ -2996,6 +3005,14 @@ static int asagiri_private_list(const NvnAsagiriBuffer* meta, NvnAsagiriBuffer* 
         scratch->cap = wire->length;
     }
     if (wire->length) memcpy(scratch->data, wire->data, wire->length);
+    if (meta && meta->tex_gens_baked && meta->tex_bind_offsets && meta->tex_bind_epochs) {
+        for (uint32_t k = 0; k < meta->tex_bind_count; k++) {
+            const size_t off = meta->tex_bind_offsets[k];
+            if (off <= wire->length && wire->length - off >= sizeof(NvnNativeBindTexture))
+                memcpy(scratch->data + off + offsetof(NvnNativeBindTexture, generation), &meta->tex_bind_epochs[k],
+                       sizeof(uint32_t));
+        }
+    }
     scratch->used = wire->length;
     scratch->ops = meta->ops;
     wire->data = scratch->data;
@@ -3140,18 +3157,18 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (!instance || !nvn_asagiri_active() || nvn_asagiri_fallen_back()) return 0;
     const int present = req->present_texture != 0;
     if (present && (!req->is_frame_last || !req->present_generation || req->signal_semaphore)) {
-        asagiri_deferred_present_flush(instance, 1);
+        asagiri_deferred_present_flush(instance, 1, 1);
         return 0;
     }
     if (!count && !present) return 0;
     if (count && !handles) {
         WARN("asagiri: submit frame refused: no handles\n");
-        if (present) asagiri_deferred_present_flush(instance, 1);
+        if (present) asagiri_deferred_present_flush(instance, 1, 1);
         return 0;
     }
     const uint32_t list_offset = present ? 1u : 0u;
     if (count > UINT32_MAX - list_offset) {
-        if (present) asagiri_deferred_present_flush(instance, 1);
+        if (present) asagiri_deferred_present_flush(instance, 1, 1);
         return 0;
     }
     const uint32_t wire_count = count + list_offset;
@@ -3160,7 +3177,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (!entry || !asagiri_scratch_take(wire_count, &scratch)) {
         WARN("asagiri: out of memory for %u frame handles\n", count);
         free(entry);
-        if (present) asagiri_deferred_present_flush(instance, 1);
+        if (present) asagiri_deferred_present_flush(instance, 1, 1);
         return 0;
     }
     NvnAsagiriBuffer* buffers = scratch.buffers;
@@ -3171,15 +3188,17 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         WARN("asagiri: cannot acquire submission fence (result %d)\n", (int)fence_result);
         free(entry);
         asagiri_scratch_put(&scratch);
-        if (present) asagiri_deferred_present_flush(instance, 1);
+        if (present) asagiri_deferred_present_flush(instance, 1, 1);
         return 0;
     }
     NvnListStore* store = nvn_asagiri_lists_store();
     PMutex* lists_lock = nvn_asagiri_lists_lock();
+    NvnObjTab* objs = nvn_asagiri_objtab();
     NvnAsagiriStats stats = {0};
     const NvnAsagiriSerializer serializer = {.store = store, .stats = &stats};
     const int allow_split = !asagiri_effects_enabled() && !SNX_ASAGIRI_TYPED_BINDS;
     NvnAsagiriWireSeg stack_segs[ASAGIRI_PIN_STACK_MAX];
+    NvnAsagiriValidateItem stack_validate[ASAGIRI_PIN_STACK_MAX];
     NvnAsagiriSegSink sink = {.items = stack_segs,
                               .stack_items = stack_segs,
                               .count = 0,
@@ -3187,7 +3206,13 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                               .pin_store = allow_split ? store : NULL,
                               .scratch_idx = 0,
                               .allow_split = allow_split,
-                              .oom = 0};
+                              .oom = 0,
+                              .root_handle = 0,
+                              .snap_tex_epoch = allow_split ? nvn_objtab_tex_epoch(objs) : 0u,
+                              .validate_items = stack_validate,
+                              .stack_validate_items = stack_validate,
+                              .validate_count = 0,
+                              .validate_cap = ASAGIRI_PIN_STACK_MAX};
     const NvnAsagiriBuffer* stack_metas[ASAGIRI_PIN_STACK_MAX];
     const NvnAsagiriBuffer** metas = NULL;
     if (!allow_split && count)
@@ -3214,6 +3239,9 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                     break;
                 }
                 if (allow_split) {
+                    if (list->asagiri_flat.tex_gens_baked &&
+                        !nvn_asagiri_sink_note_baked(&sink, &list->asagiri_flat, handles[i], 1))
+                        break;
                     root_pinned[i] = 1;
                 } else {
                     metas[i] = &list->asagiri_flat;
@@ -3224,6 +3252,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                 }
             } else if (allow_split) {
                 sink.scratch_idx = i;
+                sink.root_handle = handles[i];
                 if (!nvn_asagiri_serialize_list_segs(&buffers[i], list, list->side, &serializer, &sink) ||
                     stats.budget_exhausted)
                     break;
@@ -3249,7 +3278,31 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         } else {
             const uint64_t gen_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
             uint32_t fail_root = count;
-            for (uint32_t r = 0; r < count; r++) {
+            if (sink.validate_count) {
+                PMutex* objs_lock = nvn_asagiri_objs_lock();
+                AsagiriTexGenSlot cache[64] = {0};
+                pm_lock_shared(objs_lock);
+                const uint64_t check_epoch = nvn_objtab_tex_epoch(objs);
+                for (uint32_t v = 0; v < sink.validate_count; v++) {
+                    const NvnAsagiriBuffer* flat = sink.validate_items[v].flat;
+                    int ok = 1;
+                    for (uint32_t k = 0; k < flat->tex_check_count; k++) {
+                        uint32_t gen = 0;
+                        if (!asagiri_lookup_tex_gen(objs, cache, flat->tex_checks[k].texture,
+                                                    flat->tex_checks[k].epoch, &gen)) {
+                            ok = 0;
+                            break;
+                        }
+                    }
+                    if (!ok) {
+                        fail_root = 0;
+                        break;
+                    }
+                    __atomic_store_n(&((NvnAsagiriBuffer*)flat)->tex_valid_obj_epoch, check_epoch, __ATOMIC_RELEASE);
+                }
+                pm_unlock_shared(objs_lock);
+            }
+            for (uint32_t r = 0; fail_root == count && r < count; r++) {
                 if (root_pinned[r] || !buffers[r].has_texture_binds) continue;
                 asagiri_command_list tmp = {.data = buffers[r].data, .length = buffers[r].used};
                 if (!asagiri_texture_generations_ex(&buffers[r], &buffers[r], &tmp)) {
@@ -3259,7 +3312,9 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
             }
             for (uint32_t s = 0; fail_root == count && s < sink.count; s++) {
                 NvnAsagiriWireSeg* seg = &sink.items[s];
-                if (!seg->pinned || seg->scratch_idx == UINT32_MAX || !seg->pinned->has_texture_binds) continue;
+                if (!seg->pinned || seg->scratch_idx == UINT32_MAX || !seg->pinned->has_texture_binds ||
+                    seg->pinned->tex_gens_baked)
+                    continue;
                 const uint32_t r = seg->scratch_idx;
                 asagiri_command_list tmp = {.data = seg->pinned->data, .length = seg->pinned->used};
                 if (!asagiri_texture_generations_ex(seg->pinned, &buffers[r], &tmp)) {
@@ -3281,9 +3336,9 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                 final_wire_count = list_offset + sink.count;
                 for (uint32_t s = 0; s < sink.count; s++) {
                     const NvnAsagiriWireSeg* seg = &sink.items[s];
-                    const void* data = seg->pinned ? seg->pinned->data
+                    const void* data = seg->pinned ? (seg->length ? seg->pinned->data + seg->offset : NULL)
                                                    : (seg->length ? buffers[seg->scratch_idx].data + seg->offset : NULL);
-                    const size_t len = seg->pinned ? seg->pinned->used : seg->length;
+                    const size_t len = seg->length;
                     cmd_lists[list_offset + s] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
                                                                         .version = ASAGIRI_INTERFACE_VERSION,
                                                                         .data = data,
@@ -3297,19 +3352,17 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (ser_t0) __atomic_fetch_add(&g_asagiri_rb_ser_ns, asagiri_mono_ns() - ser_t0, __ATOMIC_RELAXED);
     if (lists_oom) {
         WARN("asagiri: out of memory for %u command list segments\n", sink.count);
-        asagiri_unpin_segs(store, lists_lock, sink.items, sink.count);
-        if (sink.items != stack_segs) free(sink.items);
+        asagiri_unpin_all(store, lists_lock, &sink);
         asagiri_scratch_put(&scratch);
         asagiri_fence_release(fence, 1);
         free(entry);
-        if (present) asagiri_deferred_present_flush(instance, 1);
+        if (present) asagiri_deferred_present_flush(instance, 1, 1);
         return 0;
     }
     if (i != count) {
         WARN("asagiri: serialize failed for frame handle %llx%s\n", (unsigned long long)handles[i],
              stats.budget_exhausted ? ": op budget exhausted" : "");
-        asagiri_unpin_segs(store, lists_lock, sink.items, sink.count);
-        if (sink.items != stack_segs) free(sink.items);
+        asagiri_unpin_all(store, lists_lock, &sink);
         asagiri_scratch_put(&scratch);
         asagiri_fence_release(fence, 1);
         free(entry);
@@ -3328,12 +3381,11 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         const VkResult created = asagiri_sem_acquire(&ready_sem);
         if (created != VK_SUCCESS || !ready_sem) {
             WARN("asagiri: cannot create display semaphore (result %d)\n", (int)created);
-            asagiri_unpin_segs(store, lists_lock, sink.items, sink.count);
-            if (sink.items != stack_segs) free(sink.items);
+            asagiri_unpin_all(store, lists_lock, &sink);
             asagiri_scratch_put(&scratch);
             asagiri_fence_release(fence, 1);
             free(entry);
-            asagiri_deferred_present_flush(instance, 1);
+            asagiri_deferred_present_flush(instance, 1, 1);
             return 0;
         }
     }
@@ -3344,13 +3396,12 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     const int lazy_ww_ok = asagiri_lazy_watch_prepare(instance, &submit_wseen, &prepare_ran_epoch, &ww_buf_failed);
     if (ww_buf_failed) {
         WARN("asagiri: write-watch buffer sweep failed, falling back to legacy Vulkan\n");
-        asagiri_unpin_segs(store, lists_lock, sink.items, sink.count);
-        if (sink.items != stack_segs) free(sink.items);
+        asagiri_unpin_all(store, lists_lock, &sink);
         asagiri_scratch_put(&scratch);
         asagiri_fence_release(fence, 1);
         free(entry);
         asagiri_sem_release(ready_sem, 1);
-        if (present) asagiri_deferred_present_flush(instance, 1);
+        if (present) asagiri_deferred_present_flush(instance, 1, 1);
         asagiri_drain_pending_writes(instance);
         const asagiri_range all = {.size = (uint32_t)sizeof all,
                                    .version = ASAGIRI_INTERFACE_VERSION,
@@ -3403,7 +3454,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (result == ASAGIRI_RESULT_OK) {
         if (lazy_ww_ok) {
             const uint64_t pub_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
-            const size_t pend_n = own_watch_pending_snapshot(&g_asagiri_new_spans, &g_asagiri_new_spans_cap);
+            const size_t pend_n = own_watch_pending_prepare_merged(&g_asagiri_new_spans, &g_asagiri_new_spans_cap);
             uint64_t pub_ww_ns = 0;
             int swept = 1;
             u32 clean_wseen = submit_wseen;
@@ -3466,15 +3517,14 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     g_asagiri_current_submission = NULL;
     g_asagiri_current_sync_done = NULL;
     pm_unlock(&g_asagiri_in_flight_lock);
-    asagiri_unpin_segs(store, lists_lock, sink.items, sink.count);
-    if (sink.items != stack_segs) free(sink.items);
+    asagiri_unpin_all(store, lists_lock, &sink);
     asagiri_scratch_put(&scratch);
     if (result == ASAGIRI_RESULT_OK) {
         if (sync_done_seen && req->has_syncpoint) syncpt_incr(req->syncpoint_id);
         if (present) {
             if (g_nvn_asagiri_async_present >= 2 && g_asagiri_frame_number >= ASAGIRI_DEFER_WARMUP_FRAMES) {
                 /* Flush Frame N-1 after Frame N submits so Frame N-1's worker overlaps Frame N's prepare. */
-                asagiri_deferred_present_flush(instance, 1);
+                asagiri_deferred_present_flush(instance, 1, 0);
                 g_asagiri_deferred_present.active = 1;
                 g_asagiri_deferred_present.frame_number = frame_number;
                 g_asagiri_deferred_present.name = ASAGIRI_TARGET_PRESENT;
@@ -3482,9 +3532,9 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                 memcpy(g_asagiri_deferred_present.crop, req->present_crop, sizeof g_asagiri_deferred_present.crop);
                 if (req->presented) *req->presented = 1;
             } else {
-                if (g_asagiri_deferred_present.active) asagiri_deferred_present_flush(instance, 1);
+                if (g_asagiri_deferred_present.active) asagiri_deferred_present_flush(instance, 1, 1);
                 const int shown =
-                    asagiri_present(instance, frame_number, ASAGIRI_TARGET_PRESENT, ready_sem, req->present_crop);
+                    asagiri_present(instance, frame_number, ASAGIRI_TARGET_PRESENT, ready_sem, req->present_crop, 1);
                 if (req->presented) *req->presented = shown;
             }
         }
@@ -3494,7 +3544,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         }
         return 1;
     }
-    if (present) asagiri_deferred_present_flush(instance, 1);
+    if (present) asagiri_deferred_present_flush(instance, 1, 1);
     if (result == ASAGIRI_RESULT_UNSUPPORTED) {
         WARN("asagiri: submission unsupported: %s\n", reason ? reason : "(no reason)");
         asagiri_drain_pending_writes(instance);

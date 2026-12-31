@@ -3741,6 +3741,15 @@ static int command_buffer_own(CommandBufferRec* cb, uint64_t handle) {
     cb->owned[cb->owned_count++] = (OwnedList){handle, cb->control_begin, cb->control_end};
     return 1;
 }
+static int native_tex_gen_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen) {
+    if (!epoch) return 0;
+    const NvnObj* o = nvn_objtab_find((const NvnObjTab*)ctx, texture);
+    if (!o || o->kind != NVN_OBJ_TEXTURE || !o->data || o->native_finalized || o->native_epoch != epoch ||
+        !o->generation)
+        return 0;
+    *out_gen = o->generation;
+    return 1;
+}
 static void h_command_buffer_end_recording(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
@@ -3748,7 +3757,11 @@ static void h_command_buffer_end_recording(CPU* c, u64 entry) {
     uint64_t handle = 0;
     if (cb && cb->recording) {
         cb->recording = 0;
-        if (g_nvn_asagiri_native && !cb->open.has_call) nvn_oplist_preserialize(&cb->open);
+        if (g_nvn_asagiri_native) {
+            if (!cb->open.has_call) nvn_oplist_preserialize(&cb->open);
+            else nvn_oplist_preserialize_calls(&cb->open);
+            nvn_oplist_bake_tex_gens(&cb->open, native_tex_gen_lookup, &objs, nvn_objtab_tex_epoch(&objs));
+        }
         pm_lock(&lists_lock);
         handle = nvn_list_publish(&lists, &cb->open);
         if (!handle) fatal("nvn-native: out of memory for a command list\n");

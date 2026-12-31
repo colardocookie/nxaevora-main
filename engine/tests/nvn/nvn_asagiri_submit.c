@@ -284,7 +284,10 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
     return mock_submit_result;
 }
 
-void pm_lock_shared(PMutex* m) { (void)m; }
+static int mock_objs_shared_locks;
+void pm_lock_shared(PMutex* m) {
+    if (m == nvn_asagiri_objs_lock()) mock_objs_shared_locks++;
+}
 void pm_unlock_shared(PMutex* m) { (void)m; }
 void pm_lock(PMutex* m) {
     if (m == &mock_lists_lock) mock_lists_lock_depth++, lock_calls++;
@@ -303,8 +306,8 @@ void pm_unlock(PMutex* m) {
 NvnListStore* nvn_asagiri_lists_store(void) { return &mock_store; }
 PMutex* nvn_asagiri_lists_lock(void) { return &mock_lists_lock; }
 
-static int mock_split_test;
-static NvnAsagiriBuffer mock_split_leaf;
+static int mock_split_test, mock_baked_pin_test, mock_baked_note_test;
+static NvnAsagiriBuffer mock_split_leaf, mock_baked_copy_flat;
 static uint8_t mock_split_leaf_data[NVN_ASAGIRI_ZERO_COPY_MIN_BYTES];
 
 int nvn_list_ref(NvnListStore* store, uint64_t handle) {
@@ -323,7 +326,7 @@ const NvnOpList* nvn_list_find(const NvnListStore* store, uint64_t handle) {
     (void)handle;
     mock_find_calls++;
     CHECK(mock_lists_lock_depth > 0);
-    if (pin_test) return handle && handle <= 3 ? &flat[handle - 1] : NULL;
+    if (pin_test || mock_baked_pin_test) return handle && handle <= 3 ? &flat[handle - 1] : NULL;
     return &mock_oplist;
 }
 
@@ -351,6 +354,9 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
 int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                     const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink) {
     if (!sink || !nvn_asagiri_serialize_list(out, list, side, ser)) return 0;
+    if (mock_baked_note_test && sink->allow_split && sink->pin_store) {
+        if (!nvn_asagiri_sink_note_baked(sink, &mock_baked_copy_flat, 77, 0)) return 0;
+    }
     if (mock_split_test && sink->allow_split && sink->pin_store) {
         if (!nvn_list_ref(sink->pin_store, 77)) return 0;
         if (!asagiri_submit_seg_push(sink, NULL, 0, sink->scratch_idx, 0, 8u) ||
@@ -1537,7 +1543,7 @@ static void test_deferred_async_present(void) {
     asagiri_cb_submission_done(NULL, flush_tok);
 
     /* Worker finishes Frame 17 while Guest prepares Frame 18 -> Frame 18 submits BEFORE flushing Frame 17 (0 waits)
-       and calls vk_rec_sync() immediately after vk_present_asagiri_async(). */
+       and skips post-present vk_rec_sync() on steady-state ASYNC_PRESENT>=2 (only pre-submit vk_rec_sync runs). */
     asagiri_cb_command_buffers_ready(NULL, tok1, NULL, 0);
     asagiri_cb_submission_done(NULL, tok1);
     CHECK(g_asagiri_present_ready_frame == frame1);
@@ -1549,15 +1555,17 @@ static void test_deferred_async_present(void) {
     const uint64_t frame2 = mock_submission.frame_number;
     CHECK(async_copies_at_submit == 0);
     CHECK(target_waits == 0 && async_copy_calls == 1 && target_acquires == 1 && async_slot_sems[0] == sem1);
-    CHECK(mock_vk_rec_sync_calls == syncs_before_f18 + 2 && mock_vk_rec_sync_calls == async_rec_sync_at_copy + 1);
+    CHECK(mock_vk_rec_sync_calls == syncs_before_f18 + 1 && mock_vk_rec_sync_calls == async_rec_sync_at_copy);
     CHECK(g_asagiri_deferred_present.active == 1 && g_asagiri_present_ready_frame == frame1 && frame2 == frame1 + 1);
 
-    /* nvn_asagiri_drain_queue() flushes deferred Frame 18 to screen. */
+    /* nvn_asagiri_drain_queue() flushes deferred Frame 18 to screen WITH post-present vk_rec_sync(). */
     asagiri_cb_command_buffers_ready(NULL, tok2, NULL, 0);
     asagiri_cb_submission_done(NULL, tok2);
     CHECK(g_asagiri_present_ready_frame == frame2);
+    const int syncs_before_drain = mock_vk_rec_sync_calls;
     nvn_asagiri_drain_queue();
     CHECK(async_copy_calls == 2 && target_acquires == 2 && g_asagiri_deferred_present.active == 0);
+    CHECK(mock_vk_rec_sync_calls == syncs_before_drain + 1 && mock_vk_rec_sync_calls == async_rec_sync_at_copy + 1);
 
     /* Frame 19 stays deferred; shutdown must flush Frame 19 (acquire+release+destroy), retire slots 0..1
        BEFORE asagiri_destroy, and reset both g_asagiri_frame_number and g_asagiri_present_ready_frame to 0. */
@@ -1586,6 +1594,14 @@ static void test_deferred_async_present(void) {
     shown = -1;
     CHECK(nvn_asagiri_submit_frame_ex(&req) && shown == 1);
     CHECK(g_asagiri_deferred_present.active == 0 && async_copy_calls == 1 && g_asagiri_frame_number == 1);
+    /* ASYNC_PRESENT=1 on steady-state frame >= 17 MUST still call post-present vk_rec_sync(). */
+    g_asagiri_frame_number = ASAGIRI_DEFER_WARMUP_FRAMES;
+    g_nvn_asagiri_async_present = 1;
+    shown = -1;
+    const int syncs_before_ap1 = mock_vk_rec_sync_calls;
+    CHECK(nvn_asagiri_submit_frame_ex(&req) && shown == 1);
+    CHECK(mock_vk_rec_sync_calls == syncs_before_ap1 + 2 && mock_vk_rec_sync_calls == async_rec_sync_at_copy + 1);
+    g_nvn_asagiri_async_present = 2;
     nvn_asagiri_shutdown();
 
     /* Early present==1 refusal (vkCreateSemaphore OOM, bad generation, or non-UNSUPPORTED submit failure)
@@ -1605,9 +1621,11 @@ static void test_deferred_async_present(void) {
     asagiri_cb_command_buffers_ready(NULL, tok4, NULL, 0);
     asagiri_cb_submission_done(NULL, tok4);
     target_no_memory = 1;
+    const int syncs_before_oom = mock_vk_rec_sync_calls;
     CHECK(nvn_asagiri_submit_frame_ex(&req) == 0);
     target_no_memory = 0;
     CHECK(async_copy_calls == 1 && g_asagiri_deferred_present.active == 0);
+    CHECK(mock_vk_rec_sync_calls == syncs_before_oom + 1 && mock_vk_rec_sync_calls == async_rec_sync_at_copy + 1);
 
     shown = -1;
     CHECK(nvn_asagiri_submit_frame_ex(&req) && shown == 1);
@@ -2324,6 +2342,113 @@ static void test_wave12_bridge(void) {
     target_ready = VK_NULL_HANDLE;
 }
 
+static void test_wave14_bridge(void) {
+    /* T5c (W14-B3): baked NVN_FLAT_READY root zero-copy submit with O(1) tex_epoch fast path,
+       re-validation on unrelated texture epoch bump, finalized-texture rejection, and G2 owned_ref unref! */
+    start_asagiri();
+    NvnObjTab* objs = nvn_asagiri_objtab();
+    NvnObj* t1 = nvn_objtab_put(objs, 0x50000u, NVN_OBJ_TEXTURE, 16);
+    NvnObj* t2 = nvn_objtab_put(objs, 0x50100u, NVN_OBJ_TEXTURE, 16);
+    CHECK(t1 && t2);
+    const uint32_t t1_epoch = t1->native_epoch;
+    const uint32_t t1_gen = t1->generation;
+    const uint64_t e0 = nvn_objtab_tex_epoch(objs);
+
+    uint8_t wire[sizeof(NvnAsagiriEntryHeader) + sizeof(NvnOpBindTexture) + sizeof(NvnNativeBindTexture)] = {0};
+    const NvnAsagiriEntryHeader hdr = {NVN_OP_BIND_TEXTURE,
+                                       sizeof(NvnOpBindTexture) + sizeof(NvnNativeBindTexture),
+                                       sizeof(NvnOpBindTexture), sizeof(NvnNativeBindTexture)};
+    const NvnNativeBindTexture nb = {.header = {NVN_NATIVE_VERSION, sizeof nb},
+                                     .texture = 0x50000u,
+                                     .generation = t1_gen,
+                                     .resolved = 1};
+    memcpy(wire, &hdr, sizeof hdr);
+    memcpy(wire + sizeof hdr + sizeof(NvnOpBindTexture), &nb, sizeof nb);
+    uint32_t off0 = sizeof(NvnAsagiriEntryHeader) + sizeof(NvnOpBindTexture);
+    uint32_t ep0 = t1_epoch;
+    NvnAsagiriTexCheck chk0 = {.texture = 0x50000u, .epoch = t1_epoch};
+
+    memset(flat, 0, sizeof flat);
+    flat[0].asagiri_flat_state = NVN_FLAT_READY;
+    flat[0].asagiri_flat = (NvnAsagiriBuffer){.data = wire,
+                                              .used = sizeof wire,
+                                              .cap = sizeof wire,
+                                              .ops = 1,
+                                              .tex_bind_offsets = &off0,
+                                              .tex_bind_count = 1,
+                                              .tex_bind_cap = 1,
+                                              .tex_bind_epochs = &ep0,
+                                              .tex_checks = &chk0,
+                                              .tex_check_count = 1,
+                                              .tex_check_cap = 1,
+                                              .tex_valid_obj_epoch = e0,
+                                              .has_bind_side = 1,
+                                              .has_texture_binds = 1,
+                                              .tex_gens_baked = 1};
+    mock_baked_pin_test = 1;
+    saturated = 0;
+    const uint64_t h1 = 1;
+    /* Frame 1: tex_epoch unchanged -> zero-copy pinned AND 0 objs_lock acquisitions! */
+    refs = unrefs = lock_calls = mock_objs_shared_locks = 0;
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    CHECK(nvn_asagiri_submit_frame(&h1, 1, 1) == 1);
+    CHECK(refs == 1 && unrefs == 1 && mock_objs_shared_locks == 0);
+    CHECK(mock_submission.command_list_count == 1u && mock_submission_lists[0].data == wire);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    /* Frame 2: unrelated texture t2 finalized -> tex_epoch advances, triggers 1 shared objs_lock validation,
+       updates tex_valid_obj_epoch to e1, and stays zero-copy pinned! */
+    CHECK(nvn_objtab_native_finalize(objs, 0x50100u, NVN_OBJ_TEXTURE) == 1);
+    const uint64_t e1 = nvn_objtab_tex_epoch(objs);
+    CHECK(e1 > e0);
+    refs = unrefs = lock_calls = mock_objs_shared_locks = 0;
+    CHECK(nvn_asagiri_submit_frame(&h1, 1, 1) == 1);
+    CHECK(refs == 1 && unrefs == 1 && mock_objs_shared_locks == 1);
+    CHECK(flat[0].asagiri_flat.tex_valid_obj_epoch == e1);
+    CHECK(mock_submission_lists[0].data == wire);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    /* Frame 3: back to O(1) fast path (0 objs_lock acquisitions)! */
+    refs = unrefs = lock_calls = mock_objs_shared_locks = 0;
+    CHECK(nvn_asagiri_submit_frame(&h1, 1, 1) == 1);
+    CHECK(refs == 1 && unrefs == 1 && mock_objs_shared_locks == 0);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    /* Frame 4: bound texture t1 finalized -> tex_epoch advances, validation rejects submit cleanly (kills M4)! */
+    CHECK(nvn_objtab_native_finalize(objs, 0x50000u, NVN_OBJ_TEXTURE) == 1);
+    refs = unrefs = lock_calls = mock_objs_shared_locks = 0;
+    CHECK(nvn_asagiri_submit_frame(&h1, 1, 1) == 0 && nvn_asagiri_fallen_back() == 1);
+    CHECK(refs == 1 && unrefs == 1 && mock_objs_shared_locks == 1);
+    mock_baked_pin_test = 0;
+    nvn_asagiri_shutdown();
+    __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+
+    /* G2: validate_items with owned_ref == 1 MUST be unreffed on BOTH success and validation failure! */
+    start_asagiri();
+    NvnObj* t3 = nvn_objtab_put(objs, 0x50200u, NVN_OBJ_TEXTURE, 16);
+    CHECK(t3);
+    NvnAsagiriTexCheck chk3 = {.texture = 0x50200u, .epoch = t3->native_epoch};
+    mock_baked_copy_flat = (NvnAsagiriBuffer){.tex_checks = &chk3,
+                                              .tex_check_count = 1,
+                                              .tex_check_cap = 1,
+                                              .tex_valid_obj_epoch = 1u, /* stale vs current tex_epoch */
+                                              .has_texture_binds = 1,
+                                              .tex_gens_baked = 1};
+    mock_baked_note_test = 1;
+    refs = unrefs = mock_serialize_calls = 0;
+    CHECK(nvn_asagiri_submit_frame(&h1, 1, 1) == 1);
+    CHECK(refs == 1 && unrefs == 1);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    CHECK(nvn_objtab_native_finalize(objs, 0x50200u, NVN_OBJ_TEXTURE) == 1);
+    refs = unrefs = mock_serialize_calls = 0;
+    CHECK(nvn_asagiri_submit_frame(&h1, 1, 1) == 0 && nvn_asagiri_fallen_back() == 1);
+    CHECK(refs == 1 && unrefs == 1); /* owned_ref == 1 unreffed on validation failure! */
+    mock_baked_note_test = 0;
+    nvn_asagiri_shutdown();
+    __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+}
+
 int main(void) {
     set_vulkan_handles();
     test_inactive();
@@ -2352,6 +2477,7 @@ int main(void) {
     start_asagiri();
     test_ww_buffers();
     test_wave12_bridge();
+    test_wave14_bridge();
     start_asagiri();
     test_present();
     if (failures) {

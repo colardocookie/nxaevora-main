@@ -1475,7 +1475,8 @@ static void test_asagiri_serialize_list_segs(void) {
     CHECK(nvn_asagiri_serialize_list(&ref, &root, root.side, &ref_ser) == 1);
 
     NvnAsagiriWireSeg stack_segs[16];
-    NvnAsagiriSegSink sink = {stack_segs, stack_segs, 0, 16, &s, 0, 1, 0};
+    NvnAsagiriSegSink sink = {.items = stack_segs, .stack_items = stack_segs, .cap = 16, .pin_store = &s,
+                              .allow_split = 1};
     CHECK(nvn_asagiri_serialize_list_segs(&scratch, &root, root.side, &seg_ser, &sink) == 1);
     /* Expect 5 segments: inline(prefix), pinned(ha), inline(htiny+htex+mid_pre), pinned(hb), inline(mid_post+suffix). */
     CHECK(sink.count == 5u);
@@ -1507,7 +1508,7 @@ static void test_asagiri_serialize_list_segs(void) {
     if (sink.items != stack_segs) free(sink.items);
 
     /* allow_split == 0 keeps everything in 1 inline segment with zero pinned handles. */
-    sink = (NvnAsagiriSegSink){stack_segs, stack_segs, 0, 16, &s, 0, 0, 0};
+    sink = (NvnAsagiriSegSink){.items = stack_segs, .stack_items = stack_segs, .cap = 16, .pin_store = &s};
     CHECK(nvn_asagiri_serialize_list_segs(&scratch, &root, root.side, &seg_ser, &sink) == 1);
     CHECK(sink.count == 1u && sink.items[0].pinned == NULL && sink.items[0].handle == 0 &&
           sink.items[0].length == ref.used && memcmp(scratch.data, ref.data, ref.used) == 0);
@@ -1516,6 +1517,179 @@ static void test_asagiri_serialize_list_segs(void) {
     nvn_asagiri_buffer_free(&ref);
     nvn_asagiri_buffer_free(&scratch);
     nvn_oplist_free(&root);
+    nvn_list_store_free(&s);
+}
+
+typedef struct {
+    uint64_t fail_tex;
+} MockTexLookupCtx;
+
+static int mock_tex_gen_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen) {
+    const MockTexLookupCtx* m = ctx;
+    if (!epoch || (m && m->fail_tex == texture)) return 0;
+    *out_gen = epoch + 1000u;
+    return 1;
+}
+
+static void test_wave14_bake_and_chunks(void) {
+    const int saved = g_nvn_asagiri_native;
+    g_nvn_asagiri_native = 1;
+    NvnListStore s = {0};
+
+    /* 1. Large leaf (>=4 KiB) with resolved BIND_TEXTURE: baking allows zero-copy pinning under allow_split=1
+       and records deduplicated tex_checks[] + original tex_bind_epochs[]. */
+    NvnOpList leaf_tex = {0};
+    NvnOpBindTexture bt = {.stage = 4, .slot = 0, .handle = 0x100};
+    NvnNativeBindTexture nb = {.header = {NVN_NATIVE_VERSION, sizeof nb}, .texture = 0x9000, .generation = 7, .resolved = 1};
+    for (int i = 0; i < 120; i++) {
+        nb.texture = (i & 1) ? 0x9000u : 0x9040u;
+        nb.generation = (i & 1) ? 7u : 9u;
+        CHECK(nvn_oplist_append(&leaf_tex, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+        CHECK(nvn_oplist_side_append(&leaf_tex, NVN_OP_BIND_TEXTURE, leaf_tex.ops - 1u, &nb, sizeof nb));
+    }
+    nvn_oplist_preserialize(&leaf_tex);
+    CHECK(leaf_tex.asagiri_flat_state == NVN_FLAT_READY && leaf_tex.asagiri_flat.used >= NVN_ASAGIRI_ZERO_COPY_MIN_BYTES);
+    /* Fail-closed rollback when a texture fails lookup at EndRecording: leaves original epochs untouched. */
+    MockTexLookupCtx bad_ctx = {.fail_tex = 0x9040u};
+    nvn_oplist_bake_tex_gens(&leaf_tex, mock_tex_gen_lookup, &bad_ctx, 5u);
+    CHECK(leaf_tex.asagiri_flat.tex_gens_baked == 0 && leaf_tex.asagiri_flat.tex_bind_epochs == NULL &&
+          leaf_tex.asagiri_flat.tex_checks == NULL && leaf_tex.asagiri_flat.tex_valid_obj_epoch == 0);
+    {
+        NvnNativeBindTexture chk;
+        memcpy(&chk, leaf_tex.asagiri_flat.data + leaf_tex.asagiri_flat.tex_bind_offsets[1], sizeof chk);
+        CHECK(chk.generation == 7u);
+    }
+    /* Now bake cleanly with valid lookup. */
+    MockTexLookupCtx ok_ctx = {.fail_tex = 0};
+    nvn_oplist_bake_tex_gens(&leaf_tex, mock_tex_gen_lookup, &ok_ctx, 5u);
+    CHECK(leaf_tex.asagiri_flat.tex_gens_baked == 1 && leaf_tex.asagiri_flat.tex_check_count == 2u &&
+          leaf_tex.asagiri_flat.tex_valid_obj_epoch == 5u);
+    {
+        NvnNativeBindTexture chk0, chk1;
+        memcpy(&chk0, leaf_tex.asagiri_flat.data + leaf_tex.asagiri_flat.tex_bind_offsets[0], sizeof chk0);
+        memcpy(&chk1, leaf_tex.asagiri_flat.data + leaf_tex.asagiri_flat.tex_bind_offsets[1], sizeof chk1);
+        CHECK(chk0.generation == 1009u && chk1.generation == 1007u);
+    }
+    const uint64_t h_leaf = nvn_list_publish(&s, &leaf_tex);
+    CHECK(h_leaf);
+
+    /* 2. CALL-bearing root with two inline chunks (first >=4 KiB with texture binds, second <4 KiB with a bind)
+       plus CALL(h_leaf): build an identical un-preserialized reference first, then chunk-preserialize & bake! */
+    NvnOpList root_raw = {0}, root_ch = {0};
+    NvnOpBarrier bar = {.bits = 0x11u};
+    for (int i = 0; i < 120; i++) {
+        nb.texture = 0xA000u;
+        nb.generation = 11u;
+        CHECK(nvn_oplist_append(&root_raw, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+        CHECK(nvn_oplist_side_append(&root_raw, NVN_OP_BIND_TEXTURE, root_raw.ops - 1u, &nb, sizeof nb));
+        CHECK(nvn_oplist_append(&root_ch, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+        CHECK(nvn_oplist_side_append(&root_ch, NVN_OP_BIND_TEXTURE, root_ch.ops - 1u, &nb, sizeof nb));
+    }
+    NvnOpCall call_leaf = {h_leaf};
+    CHECK(nvn_list_ref(&s, h_leaf) && nvn_oplist_append(&root_raw, NVN_OP_CALL, &call_leaf, sizeof call_leaf));
+    CHECK(nvn_list_ref(&s, h_leaf) && nvn_oplist_append(&root_ch, NVN_OP_CALL, &call_leaf, sizeof call_leaf));
+    /* Small trailing inline chunk (<4 KiB) with its own texture bind (exercises G1 offset filtering + rebasing!). */
+    nb.texture = 0xB000u;
+    nb.generation = 13u;
+    CHECK(nvn_oplist_append(&root_raw, NVN_OP_BARRIER, &bar, sizeof bar));
+    CHECK(nvn_oplist_append(&root_raw, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+    CHECK(nvn_oplist_side_append(&root_raw, NVN_OP_BIND_TEXTURE, root_raw.ops - 1u, &nb, sizeof nb));
+    CHECK(nvn_oplist_append(&root_ch, NVN_OP_BARRIER, &bar, sizeof bar));
+    CHECK(nvn_oplist_append(&root_ch, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+    CHECK(nvn_oplist_side_append(&root_ch, NVN_OP_BIND_TEXTURE, root_ch.ops - 1u, &nb, sizeof nb));
+
+    nvn_oplist_preserialize_calls(&root_ch);
+    CHECK(root_ch.asagiri_flat_state == NVN_FLAT_CHUNKS && root_ch.asagiri_chunk_count == 3u);
+    nvn_oplist_bake_tex_gens(&root_ch, mock_tex_gen_lookup, &ok_ctx, 5u);
+    CHECK(root_ch.asagiri_flat.tex_gens_baked == 1 && root_ch.asagiri_flat.tex_check_count == 2u);
+    const uint64_t h_root = nvn_list_publish(&s, &root_ch);
+    CHECK(h_root);
+    const NvnOpList* pub_root = nvn_list_find(&s, h_root);
+
+    /* allow_split == 0 (effects/typed_binds): MUST restore original native_epochs (11, 7/9, 13) and match raw! (kills M5) */
+    NvnAsagiriBuffer ref_out = {0}, ch_out = {0};
+    NvnAsagiriStats st1 = {0}, st2 = {0};
+    const NvnAsagiriSerializer ser1 = {&s, &st1, NULL, NULL};
+    const NvnAsagiriSerializer ser2 = {&s, &st2, NULL, NULL};
+    CHECK(nvn_asagiri_serialize_list(&ref_out, &root_raw, root_raw.side, &ser1) == 1);
+    CHECK(nvn_asagiri_serialize_list(&ch_out, pub_root, pub_root->side, &ser2) == 1);
+    CHECK(ch_out.used == ref_out.used && ch_out.ops == ref_out.ops &&
+          memcmp(ch_out.data, ref_out.data, ref_out.used) == 0);
+    CHECK(ch_out.has_texture_binds == 1 && ch_out.tex_bind_count == ref_out.tex_bind_count);
+    /* Verify the trailing bind in ch_out was restored to native_epoch 13 (not baked 1013) and rebased accurately (G1)! */
+    {
+        const uint32_t last_off = ch_out.tex_bind_offsets[ch_out.tex_bind_count - 1u];
+        CHECK(last_off == ref_out.tex_bind_offsets[ref_out.tex_bind_count - 1u]);
+        NvnNativeBindTexture last_nb;
+        memcpy(&last_nb, ch_out.data + last_off, sizeof last_nb);
+        CHECK(last_nb.texture == 0xB000u && last_nb.generation == 13u);
+    }
+
+    /* allow_split == 1 with snap_tex_epoch == 5 (unchanged): BOTH chunk 0 (>=4 KiB) AND h_leaf (>=4 KiB) are
+       zero-copy pinned, trailing small chunk is copied with baked gen 1013, and validate_count == 0! */
+    NvnAsagiriBuffer seg_scratch = {0};
+    NvnAsagiriWireSeg stack_segs[16];
+    NvnAsagiriValidateItem stack_val[16];
+    NvnAsagiriSegSink sink = {.items = stack_segs, .stack_items = stack_segs, .count = 0, .cap = 16,
+                              .pin_store = &s, .scratch_idx = 0, .allow_split = 1, .oom = 0,
+                              .root_handle = h_root, .snap_tex_epoch = 5u,
+                              .validate_items = stack_val, .stack_validate_items = stack_val,
+                              .validate_count = 0, .validate_cap = 16};
+    CHECK(nvn_asagiri_serialize_list_segs(&seg_scratch, pub_root, pub_root->side, &ser2, &sink) == 1);
+    CHECK(sink.count == 3u);
+    CHECK(sink.items[0].pinned == &pub_root->asagiri_flat && sink.items[0].handle == h_root &&
+          sink.items[0].offset == 0 && sink.items[0].length == pub_root->asagiri_chunks[0].len);
+    CHECK(sink.items[1].pinned == &nvn_list_find(&s, h_leaf)->asagiri_flat && sink.items[1].handle == h_leaf);
+    CHECK(sink.items[2].pinned == NULL && sink.items[2].handle == 0 && sink.items[2].length == pub_root->asagiri_chunks[2].len);
+    CHECK(sink.validate_count == 0u && seg_scratch.has_texture_binds == 0);
+    for (uint32_t k = 0; k < sink.count; k++)
+        if (sink.items[k].handle) nvn_list_unref(&s, sink.items[k].handle);
+
+    /* With snap_tex_epoch == 6 (changed): validate_items notes both unique baked flats (pub_root + leaf) ONCE! */
+    sink = (NvnAsagiriSegSink){.items = stack_segs, .stack_items = stack_segs, .count = 0, .cap = 16,
+                               .pin_store = &s, .scratch_idx = 0, .allow_split = 1, .oom = 0,
+                               .root_handle = h_root, .snap_tex_epoch = 6u,
+                               .validate_items = stack_val, .stack_validate_items = stack_val,
+                               .validate_count = 0, .validate_cap = 16};
+    CHECK(nvn_asagiri_serialize_list_segs(&seg_scratch, pub_root, pub_root->side, &ser2, &sink) == 1);
+    CHECK(sink.validate_count == 2u);
+    for (uint32_t k = 0; k < sink.count; k++)
+        if (sink.items[k].handle) nvn_list_unref(&s, sink.items[k].handle);
+    for (uint32_t k = 0; k < sink.validate_count; k++)
+        if (sink.validate_items[k].owned_ref && sink.validate_items[k].handle)
+            nvn_list_unref(&s, sink.validate_items[k].handle);
+
+    /* 3. Mid-chunk NVN_ASAGIRI_OPS_BUDGET truncation on NVN_FLAT_CHUNKS matches un-preserialized op count! */
+    NvnOpList big_ch = {0};
+    enum { BIG_CALLS = 1000, BIG_LEAF_OPS = 1000 };
+    NvnOpList big_leaf = {0};
+    for (int i = 0; i < BIG_LEAF_OPS; i++) CHECK(nvn_oplist_append(&big_leaf, NVN_OP_BARRIER, &bar, sizeof bar));
+    const uint64_t h_big_leaf = nvn_list_publish(&s, &big_leaf);
+    CHECK(h_big_leaf);
+    NvnOpCall cbig = {h_big_leaf};
+    for (int i = 0; i < BIG_CALLS; i++) {
+        CHECK(nvn_list_ref(&s, h_big_leaf) && nvn_oplist_append(&big_ch, NVN_OP_CALL, &cbig, sizeof cbig));
+    }
+    /* Append 5 inline ops after the CALLs so budget exhausts mid-chunk or at CALL cleanly. */
+    for (int i = 0; i < 5; i++) CHECK(nvn_oplist_append(&big_ch, NVN_OP_BARRIER, &bar, sizeof bar));
+    NvnAsagiriBuffer b_ref = {0}, b_ch = {0};
+    NvnAsagiriStats bs1 = {0}, bs2 = {0};
+    const NvnAsagiriSerializer bser1 = {&s, &bs1, NULL, NULL};
+    const NvnAsagiriSerializer bser2 = {&s, &bs2, NULL, NULL};
+    CHECK(nvn_asagiri_serialize_list(&b_ref, &big_ch, big_ch.side, &bser1) == 1 && bs1.budget_exhausted == 1);
+    nvn_oplist_preserialize_calls(&big_ch);
+    CHECK(big_ch.asagiri_flat_state == NVN_FLAT_CHUNKS);
+    CHECK(nvn_asagiri_serialize_list(&b_ch, &big_ch, big_ch.side, &bser2) == 1 && bs2.budget_exhausted == 1);
+    CHECK(b_ch.ops == b_ref.ops && b_ch.used == b_ref.used && memcmp(b_ch.data, b_ref.data, b_ref.used) == 0);
+
+    g_nvn_asagiri_native = saved;
+    nvn_asagiri_buffer_free(&ref_out);
+    nvn_asagiri_buffer_free(&ch_out);
+    nvn_asagiri_buffer_free(&seg_scratch);
+    nvn_asagiri_buffer_free(&b_ref);
+    nvn_asagiri_buffer_free(&b_ch);
+    nvn_oplist_free(&root_raw);
+    nvn_oplist_free(&big_ch);
     nvn_list_store_free(&s);
 }
 
@@ -1567,6 +1741,7 @@ int main(void) {
     test_flat_lists();
     test_asagiri_serialize_op_budget();
     test_asagiri_serialize_list_segs();
+    test_wave14_bake_and_chunks();
     test_owner_claim();
     if (failures) {
         printf("%d failures\n", failures);

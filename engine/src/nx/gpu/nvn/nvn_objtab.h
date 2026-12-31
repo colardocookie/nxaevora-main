@@ -69,8 +69,13 @@ typedef struct {
     uint32_t next_generation;
     uint32_t next_native_epoch; /* native epochs start at 1; 0 never names one */
     uint32_t epoch; /* bumped when record liveness, a generation or indexed data changes */
+    uint64_t tex_epoch; /* atomic counter bumped on every NVN_OBJ_TEXTURE put/remove/reinit/finalize */
     NvnObjTabHooks hooks;
 } NvnObjTab;
+
+static inline uint64_t nvn_objtab_tex_epoch(const NvnObjTab* t) {
+    return t ? __atomic_load_n(&t->tex_epoch, __ATOMIC_ACQUIRE) + 1u : 1u;
+}
 
 void nvn_objtab_free(NvnObjTab* t); /* frees every record's data */
 /* the live record at addr, or NULL (never for a removed one) */

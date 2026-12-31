@@ -108,9 +108,12 @@ static PMutex ranges = PMUTEX_INIT;
 /* Keep unaccepted ranges private. A submission that gets rejected will
    never signal its fence. Neither the producer nor a reader may wait on it. */
 static _Thread_local PendingBuf pending;
-static _Thread_local int submitting, reading;
+static _Thread_local int submitting, reading, pending_merged;
 
-void own_watch_begin(void) { submitting = 1; }
+void own_watch_begin(void) {
+    submitting = 1;
+    pending_merged = 0;
+}
 
 static Watch* watch_new(void) {
     Watch* w = malloc(sizeof *w);
@@ -219,11 +222,19 @@ static void live_region_add(u64 lo, u64 hi, u32 delta) {
     if (lo >= hi) return;
     const u64 r0 = lo >> LIVE_REGION_SHIFT;
     const u64 r1 = (hi - 1) >> LIVE_REGION_SHIFT;
+    /* All writers hold ranges exclusively; release stores pair with live_region_any's acquire loads. */
     if (r1 - r0 >= LIVE_REGION_SLOTS) {
-        for (size_t r = 0; r < LIVE_REGION_SLOTS; r++) __atomic_fetch_add(&live_region[r], delta, __ATOMIC_RELEASE);
+        for (size_t r = 0; r < LIVE_REGION_SLOTS; r++) {
+            const u32 cur = __atomic_load_n(&live_region[r], __ATOMIC_RELAXED);
+            __atomic_store_n(&live_region[r], cur + delta, __ATOMIC_RELEASE);
+        }
         return;
     }
-    for (u64 r = r0; r <= r1; r++) __atomic_fetch_add(&live_region[r & LIVE_REGION_MASK], delta, __ATOMIC_RELEASE);
+    for (u64 r = r0; r <= r1; r++) {
+        const size_t idx = (size_t)(r & LIVE_REGION_MASK);
+        const u32 cur = __atomic_load_n(&live_region[idx], __ATOMIC_RELAXED);
+        __atomic_store_n(&live_region[idx], cur + delta, __ATOMIC_RELEASE);
+    }
 }
 
 static int live_region_any(u64 lo, u64 hi) {
@@ -298,6 +309,10 @@ static void live_bounds_remove(Watch* w) {
 
 static inline int watch_is_single_page(u64 lo, u64 hi) {
     return hi > lo && (lo >> 12) == ((hi - 1u) >> 12);
+}
+
+static inline int watch_is_small_multi(u64 lo, u64 hi) {
+    return hi > lo && ((hi - 1u) >> 12) - (lo >> 12) < 16u;
 }
 
 static inline size_t live_page_bucket(u64 page) {
@@ -395,11 +410,16 @@ static void live_unlink_node(Watch* w) {
 
 static int live_overlaps_diff_gva(u64 cpu, u64 end, u64 delta) {
     if (!live_region_any(cpu, end)) return 0;
-    if (watch_is_single_page(cpu, end)) {
-        const u64 page = cpu >> 12;
-        for (const Watch* w = live_page_head[live_page_bucket(page)]; w; w = w->pg_next)
-            if (w->end > cpu && w->cpu < end && w->gva - w->cpu != delta) return 1;
-        if (live_multi_region[page & LIVE_MULTI_MASK]) {
+    if (watch_is_small_multi(cpu, end)) {
+        const u64 p0 = cpu >> 12;
+        const u64 p1 = (end - 1u) >> 12;
+        int check_multi = 0;
+        for (u64 p = p0; p <= p1; p++) {
+            for (const Watch* w = live_page_head[live_page_bucket(p)]; w; w = w->pg_next)
+                if (w->end > cpu && w->cpu < end && w->gva - w->cpu != delta) return 1;
+            if (live_multi_region[p & LIVE_MULTI_MASK]) check_multi = 1;
+        }
+        if (check_multi) {
             for (size_t i = 0; i < live_multi_count; i++) {
                 if (live_multi_bounds[i].end <= cpu || live_multi_bounds[i].cpu >= end) continue;
                 const Watch* w = live_multi_vec[i];
@@ -464,6 +484,7 @@ static void pending_reserve(size_t need) {
    frames avoid malloc/free and worker threads never leak TLS buffers. */
 static void pending_release_locked(void) {
     pending.count = 0;
+    pending_merged = 0;
     if (!pending.items) return;
     if (pending.items != pending.inline_items) {
         WatchSpan* buf = pending.items;
@@ -483,6 +504,7 @@ static void pending_release_locked(void) {
 
 static void pending_release(void) {
     pending.count = 0;
+    pending_merged = 0;
     if (!pending.items) return;
     if (pending.items != pending.inline_items) {
         pm_lock(&ranges);
@@ -557,14 +579,19 @@ static int watch_take_node(WatchQueue* queue, Watch* w, int is_live, u64 lo, u64
 static int watch_take(WatchQueue* queue, u64 lo, u64 hi, const Watch* replacement, Watch* out) {
     const int is_live = queue == &live;
     if (is_live && !live_has_alias) {
-        if (watch_is_single_page(lo, hi)) {
-            const u64 page = lo >> 12;
-            for (Watch* w = live_page_head[live_page_bucket(page)]; w;) {
-                Watch* next = w->pg_next;
-                if (w->end > lo && w->cpu < hi && watch_take_node(queue, w, 1, lo, hi, replacement, out)) return 1;
-                w = next;
+        if (watch_is_small_multi(lo, hi)) {
+            const u64 p0 = lo >> 12;
+            const u64 p1 = (hi - 1u) >> 12;
+            int check_multi = 0;
+            for (u64 p = p0; p <= p1; p++) {
+                for (Watch* w = live_page_head[live_page_bucket(p)]; w;) {
+                    Watch* next = w->pg_next;
+                    if (w->end > lo && w->cpu < hi && watch_take_node(queue, w, 1, lo, hi, replacement, out)) return 1;
+                    w = next;
+                }
+                if (live_multi_region[p & LIVE_MULTI_MASK]) check_multi = 1;
             }
-            if (live_multi_region[page & LIVE_MULTI_MASK]) {
+            if (check_multi) {
                 for (size_t i = 0; i < live_multi_count; i++) {
                     if (live_multi_bounds[i].end <= lo || live_multi_bounds[i].cpu >= hi) continue;
                     if (watch_take_node(queue, live_multi_vec[i], 1, lo, hi, replacement, out)) return 1;
@@ -585,12 +612,13 @@ static int watch_take(WatchQueue* queue, u64 lo, u64 hi, const Watch* replacemen
     return 0;
 }
 
-static void watch_append_dedup(WatchQueue* queue, u64 cpu, u64 end, u64 gva, OwnWatchLand land, void* ctx, u32 wseen) {
+static void watch_append_dedup_ex(WatchQueue* queue, u64 cpu, u64 end, u64 gva, OwnWatchLand land, void* ctx, u32 wseen,
+                                  int skip_overlap) {
     const int is_live = queue == &live;
     const Watch added = {cpu, end, gva, land, ctx, wseen, SIZE_MAX, SIZE_MAX, NULL, NULL, NULL, NULL};
     /* Reading a GVA consumes its latest result. For alias writes A, B, A,
        reading A early would leave the final A clean and B in guest RAM. */
-    if (!is_live || live_region_any(cpu, end)) {
+    if (!skip_overlap && (!is_live || live_region_any(cpu, end))) {
         while (watch_take(queue, cpu, end, &added, NULL)) {}
     }
     Watch* tail = queue->tail;
@@ -624,9 +652,14 @@ static void watch_append_dedup(WatchQueue* queue, u64 cpu, u64 end, u64 gva, Own
     }
 }
 
+static void watch_append_dedup(WatchQueue* queue, u64 cpu, u64 end, u64 gva, OwnWatchLand land, void* ctx, u32 wseen) {
+    watch_append_dedup_ex(queue, cpu, end, gva, land, ctx, wseen, 0);
+}
+
 void own_watch_write(u64 cpu, u64 size, u64 gva, OwnWatchLand land, void* ctx) {
     if (!size || !cpu || !gva || size > UINT64_MAX - cpu || size > UINT64_MAX - gva || !land) return;
     if (submitting) {
+        pending_merged = 0;
         if (pending.count) {
             WatchSpan* last = &pending.items[pending.count - 1];
             if (last->end == cpu && last->gva + (cpu - last->cpu) == gva && last->land == land && last->ctx == ctx) {
@@ -719,11 +752,16 @@ static void landing_slot_release_locked(int idx) {
 static int live_overlaps_locked(u64 lo, u64 hi) {
     if (!live.head) return 0;
     if (lo == 0 && hi == UINT64_MAX) return 1;
-    if (watch_is_single_page(lo, hi)) {
-        const u64 page = lo >> 12;
-        for (const Watch* w = live_page_head[live_page_bucket(page)]; w; w = w->pg_next)
-            if (lo < w->end && hi > w->cpu) return 1;
-        if (live_multi_region[page & LIVE_MULTI_MASK]) {
+    if (watch_is_small_multi(lo, hi)) {
+        const u64 p0 = lo >> 12;
+        const u64 p1 = (hi - 1u) >> 12;
+        int check_multi = 0;
+        for (u64 p = p0; p <= p1; p++) {
+            for (const Watch* w = live_page_head[live_page_bucket(p)]; w; w = w->pg_next)
+                if (lo < w->end && hi > w->cpu) return 1;
+            if (live_multi_region[p & LIVE_MULTI_MASK]) check_multi = 1;
+        }
+        if (check_multi) {
             for (size_t i = 0; i < live_multi_count; i++)
                 if (lo < live_multi_bounds[i].end && hi > live_multi_bounds[i].cpu) return 1;
         }
@@ -792,28 +830,33 @@ static int watch_finish_locked(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, vo
                     }
                     cur = next;
                 }
-            } else if (watch_is_single_page(lo, hi)) {
-                const u64 page = lo >> 12;
-                for (Watch* cur = live_page_head[live_page_bucket(page)]; cur;) {
-                    Watch* next = cur->pg_next;
-                    if (cur->end > lo && cur->cpu < hi) {
-                        Watch w;
-                        if (watch_take_node(&live, cur, 1, lo, hi, NULL, &w)) {
-                            if (n == taken_cap) {
-                                const size_t next_cap = taken_cap * 2u;
-                                Watch* nw = taken == stack_w ? malloc(next_cap * sizeof *nw) :
-                                                               realloc(taken, next_cap * sizeof *nw);
-                                if (!nw) fatal("Out of memory landing Asagiri GPU writes");
-                                if (taken == stack_w) memcpy(nw, stack_w, n * sizeof *nw);
-                                taken = nw;
-                                taken_cap = next_cap;
+            } else if (watch_is_small_multi(lo, hi)) {
+                const u64 p0 = lo >> 12;
+                const u64 p1 = (hi - 1u) >> 12;
+                int check_multi = 0;
+                for (u64 p = p0; p <= p1; p++) {
+                    for (Watch* cur = live_page_head[live_page_bucket(p)]; cur;) {
+                        Watch* next = cur->pg_next;
+                        if (cur->end > lo && cur->cpu < hi) {
+                            Watch w;
+                            if (watch_take_node(&live, cur, 1, lo, hi, NULL, &w)) {
+                                if (n == taken_cap) {
+                                    const size_t next_cap = taken_cap * 2u;
+                                    Watch* nw = taken == stack_w ? malloc(next_cap * sizeof *nw) :
+                                                                   realloc(taken, next_cap * sizeof *nw);
+                                    if (!nw) fatal("Out of memory landing Asagiri GPU writes");
+                                    if (taken == stack_w) memcpy(nw, stack_w, n * sizeof *nw);
+                                    taken = nw;
+                                    taken_cap = next_cap;
+                                }
+                                taken[n++] = w;
                             }
-                            taken[n++] = w;
                         }
+                        cur = next;
                     }
-                    cur = next;
+                    if (live_multi_region[p & LIVE_MULTI_MASK]) check_multi = 1;
                 }
-                if (live_multi_region[page & LIVE_MULTI_MASK]) {
+                if (check_multi) {
                     for (size_t i = live_multi_count; i-- > 0;) {
                         if (live_multi_bounds[i].end <= lo || live_multi_bounds[i].cpu >= hi) continue;
                         Watch w;
@@ -1193,6 +1236,36 @@ size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap)
     }
     const OwnWatchLand first_land = pending.items[0].land;
     void* first_ctx = pending.items[0].ctx;
+    size_t new_count = 0;
+    if (pending_merged) {
+        pm_lock(&ranges);
+        if (!live_has_alias) {
+            for (size_t i = 0; i < pending.count; i++) {
+                const WatchSpan* s = &pending.items[i];
+                Watch* existing =
+                    !live_has_alias ? live_exact_find(s->cpu, s->end, s->gva, first_land, first_ctx) : NULL;
+                if (existing) {
+                    existing->wseen = wseen;
+                    continue;
+                }
+                const int reg_any = live_region_any(s->cpu, s->end);
+                if (reg_any && !live_has_alias && live_overlaps_diff_gva(s->cpu, s->end, s->gva - s->cpu))
+                    live_has_alias = 1;
+                watch_append_dedup_ex(&live, s->cpu, s->end, s->gva, first_land, first_ctx, wseen, !reg_any);
+                span_list_push(out_new, out_new_cap, &new_count, s->cpu, s->end - s->cpu, s->gva);
+            }
+        } else {
+            for (size_t i = 0; i < pending.count; i++) {
+                const WatchSpan* s = &pending.items[i];
+                watch_append_dedup(&live, s->cpu, s->end, s->gva, s->land, s->ctx, wseen);
+                span_list_push(out_new, out_new_cap, &new_count, s->cpu, s->end - s->cpu, s->gva);
+            }
+        }
+        if (live.head) __atomic_store_n(&g_own_watch_any, 1, __ATOMIC_RELEASE);
+        pending_release_locked();
+        pm_unlock(&ranges);
+        return new_count;
+    }
     int uniform = 1, sorted = 1;
     for (size_t i = 0; i < pending.count; i++) {
         if (pending.items[i].land != first_land || pending.items[i].ctx != first_ctx) uniform = 0;
@@ -1206,7 +1279,6 @@ size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap)
         pend_alias = pending_check_alias_and_bounds(pending.items, pending.count, &merged, &min_cpu, &max_end);
         if (pend_alias && !sorted) qsort(pending.items, pending.count, sizeof *pending.items, watch_span_cmp_seq);
     }
-    size_t new_count = 0;
     pm_lock(&ranges);
     if (!live_has_alias && !pend_alias) {
         u64 run_cpu = pending.items[0].cpu;
@@ -1229,8 +1301,10 @@ size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap)
                 if (existing) {
                     existing->wseen = wseen;
                 } else {
-                    if (!live_has_alias && live_overlaps_diff_gva(run_cpu, run_end, run_delta)) live_has_alias = 1;
-                    watch_append_dedup(&live, run_cpu, run_end, run_gva, first_land, first_ctx, wseen);
+                    const int reg_any = live_region_any(run_cpu, run_end);
+                    if (reg_any && !live_has_alias && live_overlaps_diff_gva(run_cpu, run_end, run_delta))
+                        live_has_alias = 1;
+                    watch_append_dedup_ex(&live, run_cpu, run_end, run_gva, first_land, first_ctx, wseen, !reg_any);
                     span_list_push(out_new, out_new_cap, &new_count, run_cpu, run_end - run_cpu, run_gva);
                 }
                 if (i < pending.count) {
@@ -1282,6 +1356,53 @@ size_t own_watch_pending_snapshot(OwnWatchSpan** out_spans, size_t* out_cap) {
         (*out_spans)[i] = (OwnWatchSpan){s->cpu, s->end - s->cpu, s->gva};
     }
     return n;
+}
+
+/* Sort and merge uniform non-aliased pending spans in place before write-watch sweep so
+   both the sweep and own_watch_publish() avoid duplicate work. Aliased lists preserve seq order. */
+size_t own_watch_pending_prepare_merged(OwnWatchSpan** out_spans, size_t* out_cap) {
+    if (!out_spans || !out_cap || !pending.count) return 0;
+    if (!pending_merged) {
+        const OwnWatchLand first_land = pending.items[0].land;
+        void* first_ctx = pending.items[0].ctx;
+        int uniform = 1, sorted = 1;
+        for (size_t i = 0; i < pending.count; i++) {
+            if (pending.items[i].land != first_land || pending.items[i].ctx != first_ctx) uniform = 0;
+            if (i && pending.items[i].cpu < pending.items[i - 1].cpu) sorted = 0;
+        }
+        if (uniform) {
+            if (!sorted) qsort(pending.items, pending.count, sizeof *pending.items, watch_span_cmp_cpu);
+            size_t merged = 0;
+            u64 min_cpu = 0, max_end = 0;
+            if (!pending_check_alias_and_bounds(pending.items, pending.count, &merged, &min_cpu, &max_end)) {
+                u64 run_cpu = pending.items[0].cpu;
+                u64 run_end = pending.items[0].end;
+                u64 run_gva = pending.items[0].gva;
+                u64 run_delta = run_gva - run_cpu;
+                size_t out_n = 0;
+                for (size_t i = 1; i < pending.count; i++) {
+                    const WatchSpan* s = &pending.items[i];
+                    const u64 s_delta = s->gva - s->cpu;
+                    if (s->cpu < run_end || (s->cpu == run_end && s_delta == run_delta)) {
+                        if (s->end > run_end) run_end = s->end;
+                    } else {
+                        pending.items[out_n] = (WatchSpan){run_cpu, run_end, run_gva, first_land, first_ctx, (u64)out_n};
+                        out_n++;
+                        run_cpu = s->cpu;
+                        run_end = s->end;
+                        run_gva = s->gva;
+                        run_delta = s_delta;
+                    }
+                }
+                pending.items[out_n] = (WatchSpan){run_cpu, run_end, run_gva, first_land, first_ctx, (u64)out_n};
+                pending.count = out_n + 1u;
+                pending_merged = 1;
+            } else if (!sorted) {
+                qsort(pending.items, pending.count, sizeof *pending.items, watch_span_cmp_seq);
+            }
+        }
+    }
+    return own_watch_pending_snapshot(out_spans, out_cap);
 }
 
 size_t own_watch_snapshot_live(OwnWatchLiveSpan** out_buf, size_t* out_cap) {
