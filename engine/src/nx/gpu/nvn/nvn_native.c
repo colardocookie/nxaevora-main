@@ -311,18 +311,21 @@ static void* state_stripe_rec_get(StateStripe* st, u64 addr, NvnObjKind kind, si
     record_defaults(kind, o->data);
     return o->data;
 }
+#define STATE_RECORD_WORDS_MAX 6u /* largest record_words across state_kinds (NVN_OBJ_MULTISAMPLE_STATE = 6) */
 #define STATE_VAL_TLS_SLOTS 256u
 typedef struct {
     u64 addr;
     uint64_t val_gen;
     uint32_t kind;
     uint32_t count;
-    uint32_t words[NVN_STATE_WORDS_MAX];
+    uint32_t words[STATE_RECORD_WORDS_MAX];
 } StateValTlsEntry;
 static _Thread_local StateValTlsEntry t_state_val_tls[STATE_VAL_TLS_SLOTS];
 
 static void state_stripe_read_words(u64 addr, NvnObjKind kind, uint32_t* out, uint32_t count) {
-    if (!count || count > NVN_STATE_WORDS_MAX) return;
+    if (!count) return;
+    if (count > STATE_RECORD_WORDS_MAX)
+        fatal("nvn-native: state_stripe_read_words count=%u exceeds %u\n", count, STATE_RECORD_WORDS_MAX);
     StateStripe* st = &state_stripes[state_stripe_idx(addr)];
     const uint64_t g = __atomic_load_n(&st->val_gen, __ATOMIC_ACQUIRE);
     const uint32_t slot = ((uint32_t)(addr >> 2) ^ ((uint32_t)kind * 37u)) & (STATE_VAL_TLS_SLOTS - 1u);
@@ -4742,7 +4745,7 @@ static uint32_t* state_words(StateStripe* st, u64 addr, NvnStateKind kind) {
 }
 /* The bind copies the words that the replay stores. A state object without a record reads the defaults, as a new
    record would hold them. The advanced blend path of the library is not decoded. */
-#define COMMAND_STATE_RECORD_WORDS 6u /* the largest record_words of state_kinds (the multisample state) */
+#define COMMAND_STATE_RECORD_WORDS STATE_RECORD_WORDS_MAX /* largest record_words of state_kinds (multisample = 6) */
 static void command_bind_state(CommandBufferRec* cb, u64 addr, u64 state_addr, const char* operation,
                                NvnStateKind kind) {
     const StateKindInfo* info = &state_kinds[kind];

@@ -1652,6 +1652,36 @@ static void test_wave20_lists_state_and_gt_cat(void) {
     const NvnNativeBindStateColor* cs4 = side_block(nvn_list_find(&lists, h_st4), 0u, sizeof *cs4);
     assert(cs4->blend_enable[0] == 0u);
 
+    /* Multisample state has record_words=6 (> NVN_STATE_WORDS_MAX=5): verify cold, TLS hit, mutation, and default. */
+    const u64 st_ms = 0x3B50u, st_ms_uninit = 0x3B68u;
+    invoke("nvnMultisampleStateSetDefaults", st_ms, 0, 0, 0, 0);
+    invoke("nvnMultisampleStateSetMultisampleEnable", st_ms, 1u, 0, 0, 0);
+    invoke("nvnMultisampleStateSetSamples", st_ms, 4u, 0, 0, 0);
+    invoke("nvnMultisampleStateSetAlphaToCoverageEnable", st_ms, 1u, 0, 0, 0);
+    invoke("nvnCommandBufferBeginRecording", cb_dst, 0, 0, 0, 0);
+    invoke("nvnCommandBufferBindMultisampleState", cb_dst, st_ms, 0, 0, 0);
+    invoke("nvnCommandBufferBindMultisampleState", cb_dst, st_ms, 0, 0, 0);
+    invoke("nvnCommandBufferBindMultisampleState", cb_dst, st_ms_uninit, 0, 0, 0);
+    const u64 h_ms1 = invoke("nvnCommandBufferEndRecording", cb_dst, 0, 0, 0, 0);
+    const NvnOpList* l_ms1 = nvn_list_find(&lists, h_ms1);
+    const NvnNativeBindStateMultisample* ms_cold = side_block(l_ms1, 0u, sizeof *ms_cold);
+    const NvnNativeBindStateMultisample* ms_tls = side_block(l_ms1, 1u, sizeof *ms_tls);
+    const NvnNativeBindStateMultisample* ms_def = side_block(l_ms1, 2u, sizeof *ms_def);
+    assert(ms_cold->enable == 1u && ms_cold->samples == 4u && ms_cold->alpha_to_coverage_enable == 1u);
+    assert(ms_tls->enable == 1u && ms_tls->samples == 4u && ms_tls->alpha_to_coverage_enable == 1u);
+    assert(ms_def->enable == 1u && ms_def->dither == 1u && ms_def->samples == 0u &&
+           ms_def->alpha_to_coverage_enable == 0u && ms_def->sample_locations[0] == 0x88888888u);
+    invoke("nvnMultisampleStateSetMultisampleEnable", st_ms, 0u, 0, 0, 0);
+    invoke("nvnMultisampleStateSetSamples", st_ms, 1u, 0, 0, 0);
+    invoke("nvnMultisampleStateSetAlphaToCoverageEnable", st_ms, 0u, 0, 0, 0);
+    invoke("nvnCommandBufferBeginRecording", cb_dst, 0, 0, 0, 0);
+    invoke("nvnCommandBufferBindMultisampleState", cb_dst, st_ms, 0, 0, 0);
+    const u64 h_ms2 = invoke("nvnCommandBufferEndRecording", cb_dst, 0, 0, 0, 0);
+    const NvnNativeBindStateMultisample* ms_mut = side_block(nvn_list_find(&lists, h_ms2), 0u, sizeof *ms_mut);
+    assert(ms_mut->enable == 0u && ms_mut->samples == 1u && ms_mut->alpha_to_coverage_enable == 0u);
+    nvn_list_unref(&lists, h_ms1);
+    nvn_list_unref(&lists, h_ms2);
+
     /* T1(b) + T2(b): 3 workers (shared lists_lock + TLS state cache) + 1 state mutator + 1 shared serializer (TSan). */
     const u64 w_cb[3] = {0x3BC0u, 0x3C00u, 0x3C40u};
     for (int i = 0; i < 3; i++) assert(invoke("nvnCommandBufferInitialize", w_cb[i], 0, 0, 0, 0));
