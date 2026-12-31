@@ -12,7 +12,10 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/vk/asagiri_effects.h"
+#include "nx/gpu/vk/vfog.h"
+#include "nx/gpu/vk/vfog_math.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/nvn/asagiri_memory.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
@@ -1490,6 +1493,11 @@ int nvn_asagiri_start(void) {
         WARN("asagiri: no HOST_VISIBLE Vulkan memory type, the legacy Vulkan path stays\n");
         return 1;
     }
+    uint32_t device_memory_type_index = 0u;
+    if (!asagiri_select_device_memory(memory_properties, &device_memory_type_index)) {
+        WARN("asagiri: no DEVICE_LOCAL Vulkan memory type, the legacy Vulkan path stays\n");
+        return 1;
+    }
     const asagiri_create_info info = {
         .size = sizeof(asagiri_create_info),
         .version = ASAGIRI_INTERFACE_VERSION,
@@ -1516,6 +1524,7 @@ int nvn_asagiri_start(void) {
                 .range_gpu_written = asagiri_cb_range_gpu_written,
             },
         .user_data = NULL,
+        .device_memory_type_index = device_memory_type_index,
     };
     asagiri* instance = NULL;
     const asagiri_result result = asagiri_create(&info, &instance);
@@ -1689,10 +1698,19 @@ int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count
     if (out_state) memset(out_state, 0, sizeof *out_state);
     return 1;
 }
-void asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state) {
+int asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state) {
     (void)sync_token;
     (void)frame_number;
     (void)state;
+    return 0;
+}
+void asagiri_effects_clear_vfog_on(uint64_t sync_token) { (void)sync_token; }
+int vk_vfog_direct_disabled(void) { return 0; }
+int asagiri_effects_build_vfog_mute(const AsagiriEffectFrameState* state, uint8_t** out_bytes, uint32_t* out_size) {
+    (void)state;
+    if (out_bytes) *out_bytes = NULL;
+    if (out_size) *out_size = 0;
+    return 0;
 }
 void asagiri_effects_mark_recorded(uint64_t sync_token) { (void)sync_token; }
 void asagiri_effects_retire_submission(uint64_t sync_token) { (void)sync_token; }
@@ -1834,7 +1852,29 @@ static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_
         g_asagiri_pending_presents = present;
         pm_unlock(&g_asagiri_in_flight_lock);
     }
-    asagiri_effects_store_frame(sync_token, frame_number, &effect_state);
+    const int stored = asagiri_effects_store_frame(sync_token, frame_number, &effect_state);
+    uint8_t* mute_bytes = NULL;
+    uint32_t mute_size = 0;
+    asagiri_host_buffer_bind mute_bind = {0};
+    /* The mute needs a stored state and an enabled direct path; vk_vfog_direct_disabled takes no lock. A mute build
+       failure clears the stored vfog_on through asagiri_effects_clear_vfog_on, which takes only
+       g_asagiri_effect_lock. Lock order: never hold g_asagiri_effect_lock while taking vk_lock, and never the reverse.
+       The engine owns mute_bytes and frees it after asagiri_submission_submit returns; the lib copies it during the
+       call. */
+    const int mute_wanted = stored && !vk_vfog_direct_disabled();
+    if (mute_wanted && asagiri_effects_build_vfog_mute(&effect_state, &mute_bytes, &mute_size) && mute_bytes &&
+        mute_size >= VFOG_BANK3_MUTE_MIN) {
+        mute_bind = (asagiri_host_buffer_bind){.stage = ASAGIRI_EFFECT_BIND_STAGE_FRAGMENT,
+                                               .slot = 0u,
+                                               .size = mute_size,
+                                               .data = mute_bytes};
+    } else {
+        free(mute_bytes);
+        mute_bytes = NULL;
+        mute_size = 0;
+        if (mute_wanted) asagiri_effects_clear_vfog_on(sync_token);
+    }
+    const int have_mute = mute_bind.data != NULL;
     const asagiri_submission submission = {
         .size = sizeof(asagiri_submission),
         .version = ASAGIRI_INTERFACE_VERSION,
@@ -1850,6 +1890,8 @@ static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_
         .frame_number = frame_number,
         .completion_fence = (asagiri_vulkan_handle)(uintptr_t)fence,
         .is_frame_last = is_frame_last ? 1u : 0u,
+        .host_buffer_count = have_mute ? 1u : 0u,
+        .host_buffers = have_mute ? &mute_bind : NULL,
     };
     const char* reason = NULL;
     pm_lock(&g_asagiri_in_flight_lock);
@@ -1857,6 +1899,7 @@ static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_
     pm_unlock(&g_asagiri_in_flight_lock);
     vk_rec_sync();
     const asagiri_result result = asagiri_submission_submit(instance, &submission, &reason);
+    free(mute_bytes);
     pm_lock(&g_asagiri_in_flight_lock);
     g_asagiri_current_submission = NULL;
     pm_unlock(&g_asagiri_in_flight_lock);
@@ -2052,7 +2095,7 @@ void nvn_asagiri_target_release(NvnAsagiriTarget* target) {
         WARN("asagiri: target_release failed for target %s (result %d)\n", target->name, (int)result);
 }
 
-int nvn_asagiri_present_frame(void) {
+int nvn_asagiri_present_frame(const int32_t crop[4]) {
     if (!asagiri_call_enter()) return 0;
     int presented = 0;
     const uint64_t frame_number = g_asagiri_last_present_frame;
@@ -2062,7 +2105,7 @@ int nvn_asagiri_present_frame(void) {
             presented = target.image && target.width && target.height
                             ? vk_present_external_image((VkImage)(uintptr_t)target.image,
                                                         (VkSemaphore)(uintptr_t)target.semaphore, &target.layout,
-                                                        target.width, target.height, 0, 1)
+                                                        target.width, target.height, 0, 1, crop)
                             : 0;
             if (presented) {
                 vk_lock();
@@ -2296,7 +2339,10 @@ int nvn_asagiri_target_acquire(const char* name, NvnAsagiriTarget* target) {
     return 0;
 }
 void nvn_asagiri_target_release(NvnAsagiriTarget* target) { (void)target; }
-int nvn_asagiri_present_frame(void) { return 0; }
+int nvn_asagiri_present_frame(const int32_t crop[4]) {
+    (void)crop;
+    return 0;
+}
 void nvn_asagiri_shader_cache_remove(uint64_t program_address) { (void)program_address; }
 void nvn_asagiri_range_need_read(uint64_t address, uint64_t length) {
     (void)address;

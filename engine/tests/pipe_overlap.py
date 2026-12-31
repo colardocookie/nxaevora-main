@@ -201,10 +201,11 @@ static int mock_gpu_lock_mine_value;
 static int mock_gpu_lock_mine(void) { return mock_gpu_lock_mine_value; }
 static int (*gpu_lock_mine)(void) = mock_gpu_lock_mine;
 #define LOG_LIMIT(n, ...) ((void)0)
-typedef struct { int window_valid, texture_valid, pool_valid, texture, pool_storage, crop; } FrameParts;
+typedef struct { uint32_t x, y, width, height; } NvnWindowCrop;
+typedef struct { int window_valid, texture_valid, pool_valid, texture, pool_storage; NvnWindowCrop crop; } FrameParts;
 typedef struct { u64 cpu_addr; u32 w, h, pitch, layout, bhl, fmt; int crop; } NvnPresentArgs;
-static int nvn_asagiri_present_frame(void) { return 0; }
-static int nvn_window_present_args(const int* t, int p, const int* c, NvnPresentArgs* a) {
+static int nvn_asagiri_present_frame(const int32_t crop[4]) { (void)crop; return 0; }
+static int nvn_window_present_args(const int* t, int p, const NvnWindowCrop* c, NvnPresentArgs* a) {
     (void)t; (void)p; (void)c; (void)a; return 0;
 }
 static int g_frames;

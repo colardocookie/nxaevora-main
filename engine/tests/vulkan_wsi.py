@@ -46,6 +46,7 @@ HEAD = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "nx/gpu/vk/present_crop.h"
 #define FRAMES 1200
 
 typedef int VkSemaphore, VkSwapchainKHR, VkResult;
@@ -160,14 +161,16 @@ static int nvn_asagiri_target_acquire(const char* name, NvnAsagiriTarget* target
 }
 static void nvn_asagiri_target_release(NvnAsagiriTarget* target) { (void)target; }
 static int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout, u32 w, u32 h, u32 transform,
-                                     int game) {
-    (void)image; (void)semaphore; (void)layout; (void)w; (void)h; (void)transform; (void)game;
+                                     int game, const int32_t crop[4]) {
+    (void)image; (void)semaphore; (void)layout; (void)w; (void)h; (void)transform; (void)game; (void)crop;
     return 0;
 }
 static VkResult vk_rec_present_result(void);
 '''
 
 REFRESH = r'''
+typedef int32_t i32;
+static PresentCropLast g_present_crop_last;
 static u64 g_shown_ns;
 static u32 g_last_w, g_last_h, g_last_transform;
 static void* g_last;
