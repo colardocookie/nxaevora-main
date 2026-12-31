@@ -112,6 +112,7 @@ typedef struct AsagiriInFlight {
 } AsagiriInFlight;
 
 enum { ASAGIRI_ASYNC_PRESENT_SLOTS = 2 };
+#define ASAGIRI_DEFER_WARMUP_FRAMES 16u
 typedef struct {
     int active;
     asagiri_target target;
@@ -1896,6 +1897,7 @@ void nvn_asagiri_shutdown(void) {
     /* Destroy has joined the renderer. Release any submissions it did not complete. */
     pm_lock(&g_asagiri_in_flight_lock);
     g_asagiri_current_submission = NULL;
+    g_asagiri_frame_number = 0;
     g_asagiri_present_ready_frame = 0;
     AsagiriDeferredFence* deferred = g_asagiri_deferred_fences;
     g_asagiri_deferred_fences = NULL;
@@ -2254,6 +2256,8 @@ static int asagiri_present(asagiri* instance, uint64_t wait_frame, const char* n
             if (pc_t0) __atomic_fetch_add(&g_asagiri_rb_pc_ns, asagiri_mono_ns() - pc_t0, __ATOMIC_RELAXED);
             target.layout = (uint32_t)layout;
             if (shown) {
+                /* Drain show + vkQueuePresentKHR out of vk_rec before the worker submits the next CB. */
+                vk_rec_sync();
                 AsagiriAsyncSlot* slot = &g_asagiri_async_slots[slot_idx];
                 slot->active = 1;
                 slot->name = name;
@@ -3155,7 +3159,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (result == ASAGIRI_RESULT_OK) {
         if (sync_done_seen && req->has_syncpoint) syncpt_incr(req->syncpoint_id);
         if (present) {
-            if (g_nvn_asagiri_async_present >= 2) {
+            if (g_nvn_asagiri_async_present >= 2 && g_asagiri_frame_number >= ASAGIRI_DEFER_WARMUP_FRAMES) {
                 /* Flush Frame N-1 after Frame N submits so Frame N-1's worker overlaps Frame N's prepare. */
                 asagiri_deferred_present_flush(instance, 1);
                 g_asagiri_deferred_present.active = 1;
@@ -3165,6 +3169,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                 memcpy(g_asagiri_deferred_present.crop, req->present_crop, sizeof g_asagiri_deferred_present.crop);
                 if (req->presented) *req->presented = 1;
             } else {
+                if (g_asagiri_deferred_present.active) asagiri_deferred_present_flush(instance, 1);
                 const int shown =
                     asagiri_present(instance, frame_number, ASAGIRI_TARGET_PRESENT, ready_sem, req->present_crop);
                 if (req->presented) *req->presented = shown;
