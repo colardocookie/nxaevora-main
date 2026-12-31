@@ -5,7 +5,7 @@
    rec_Cmd* functions copy a command's arguments into a ring, and the recording thread makes the Vulkan call. A
    command buffer is begun, ended and submitted from the ring too, in order with its commands.
 
-   Only the frame's command buffer (vk_cmd) goes through the ring. A command for any other one (compute's, VIC's)
+   The frame's main and upload command buffers go through the ring. A command for any other one (compute's, VIC's)
    is made at once, as are commands while vk_record=0. Whoever adds to the ring holds vk_lock, so there is one
    producer at a time. A present goes through the ring too, after the submission whose semaphore it waits on. What
    else has to happen after the queued commands are recorded and submitted waits for the ring to drain
@@ -251,8 +251,13 @@ void vk_rec_begin(VkCommandBuffer cb) {
     *(VkCommandBuffer*)rec_push(begin_run, sizeof cb) = cb;
 }
 
+/* The two buffers share the frame's pool. Begin the upload on the same thread, once all main commands are queued. */
+void vk_rec_upload_begin(VkCommandBuffer ucb) {
+    if (!vk_rec_unknown()) vk_rec_begin(ucb);
+}
+
 typedef struct {
-    VkCommandBuffer cb;
+    VkCommandBuffer cb, ucb;
     VkSemaphoreSubmitInfo w[3], s[2];
     u32 nw, ns;
     VkSemaphore timeline;
@@ -262,14 +267,22 @@ static void submit_run(const void* p) {
     const Submit* x = p;
     if (vk_rec_unknown()) return; /* queued before the latch and run after it: not submitted either */
     const u64 e0 = g_perf_probes ? plat_ns() : 0; /* PERF-32 */
+    VkCommandBufferSubmitInfo cbs[2];
+    u32 ncbs = 0;
+    if (x->ucb) {
+        if (!VK_OK(vkEndCommandBuffer(x->ucb))) vk_rec_mark_failed();
+        cbs[ncbs++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                                                   .commandBuffer = x->ucb};
+    }
     if (!VK_OK(vkEndCommandBuffer(x->cb))) vk_rec_mark_failed();
+    cbs[ncbs++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                                               .commandBuffer = x->cb};
     if (e0) perf_wait_note(PW_ENDCB, NULL, plat_ns() - e0);
-    VkCommandBufferSubmitInfo c = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = x->cb};
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
                         .waitSemaphoreInfoCount = x->nw,
                         .pWaitSemaphoreInfos = x->w,
-                        .commandBufferInfoCount = 1,
-                        .pCommandBufferInfos = &c,
+                        .commandBufferInfoCount = ncbs,
+                        .pCommandBufferInfos = cbs,
                         .signalSemaphoreInfoCount = x->ns,
                         .pSignalSemaphoreInfos = x->s};
     vk_wait_foreground();
@@ -295,12 +308,12 @@ static void submit_run(const void* p) {
         VK_OK(vkSignalSemaphore(g_vk.dev, &ss));
     }
 }
-void vk_rec_submit(VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw, const VkSemaphoreSubmitInfo* s,
-                   u32 ns) {
+void vk_rec_submit_ex(VkCommandBuffer ucb, VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw,
+                      const VkSemaphoreSubmitInfo* s, u32 ns) {
     /* a library left the frame's buffer in a state not known: it is never submitted, nor any after it */
     if (vk_rec_unknown()) return;
-    Submit x = {.cb = cb, .nw = nw, .ns = ns, .timeline = s[0].semaphore, .value = s[0].value};
-    memcpy(x.w, w, nw * sizeof *w);
+    Submit x = {.cb = cb, .ucb = ucb, .nw = nw, .ns = ns, .timeline = s[0].semaphore, .value = s[0].value};
+    if (nw) memcpy(x.w, w, nw * sizeof *w);
     memcpy(x.s, s, ns * sizeof *s);
     g_rec_cb = VK_NULL_HANDLE;
     if (!rec_enabled()) {
@@ -309,6 +322,10 @@ void vk_rec_submit(VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw, c
     }
     *(Submit*)rec_push(submit_run, sizeof x) = x;
     publish(); /* the timeline value is waited for by whoever needs the work done */
+}
+void vk_rec_submit(VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw, const VkSemaphoreSubmitInfo* s,
+                   u32 ns) {
+    vk_rec_submit_ex(VK_NULL_HANDLE, cb, w, nw, s, ns);
 }
 
 int g_vk_wsi_lock;

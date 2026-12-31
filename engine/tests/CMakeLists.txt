@@ -804,6 +804,11 @@ add_dependencies(snx-test-temporal-upscaler-boundary snx-test-upscaler-standin-0
                  snx-test-upscaler-standin-2 snx-test-upscaler-standin-3 snx-test-upscaler-standin-4)
 add_test(NAME upscaler_boundary COMMAND snx-test-temporal-upscaler-boundary ${snx_upscaler_standins})
 # NGX's lifetimes in DLSS's module (msvc/upscaler_dlss/dlss_core.h) against a stand-in NGX, with no SDK
+add_executable(snx-test-vcache-unit vcache_unit.c)
+snx_test_target(snx-test-vcache-unit 11)
+target_link_libraries(snx-test-vcache-unit PRIVATE Vulkan::Headers)
+add_test(NAME vcache_unit COMMAND snx-test-vcache-unit)
+
 add_executable(snx-test-upscaler-depth upscaler_depth.c)
 snx_test_target(snx-test-upscaler-depth 11)
 target_link_libraries(snx-test-upscaler-depth PRIVATE Vulkan::Headers)

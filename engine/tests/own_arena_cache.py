@@ -42,7 +42,11 @@ enum {
 };
 static struct { int vma; } g_vk;
 #include "nx/gpu/vk/perf_small.h"
+#include "nx/gpu/vk/vcache.h"
 int g_perf_small;
+static int g_perf_vcache;
+static u64 vk_vcache_reclaim(u32 before, u64 want) { (void)before; (void)want; return 0; }
+static void vk_vcache_shutdown(void) {}
 static void* g_held_exact[2048];
 static int g_perf_own_arena, g_perf_times, g_perf_probes, g_patch_hash, fail;
 static u32 g_vk_present = 2, g_nvb = 9;
