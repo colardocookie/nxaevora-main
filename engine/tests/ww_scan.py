@@ -27,6 +27,7 @@ host = r"""
 typedef uint64_t u64;
 typedef uint32_t u32;
 typedef int32_t i32;
+typedef uint16_t u16;
 typedef uint8_t u8;
 #define AS_MAX (66u << 22)
 #define AS_SIZE AS_MAX
@@ -59,8 +60,7 @@ static void* ww_test_realloc(void* ptr, size_t size) {
 static int plat_ww_scan(u8* base, u64 len, void (*note)(u8*, u64)) {
     assert(calls < 80 && base + len <= g_mem + AS_SIZE);
     sizes[calls++] = len;
-    if (write_at) {
-        assert(write_at >= base && write_at + 4096 <= base + len);
+    if (write_at && write_at >= base && write_at + 4096 <= base + len) {
         note(write_at, 4096);
         write_at = NULL;
     }
@@ -194,6 +194,7 @@ static void written_runs_test(void) {
     }
 }
 static void sweep_tracked_test(void) {
+    enum { SUB = 1u << WW_TRACK_SUB_SHIFT };
     for (int sub = 0; sub < 2; sub++) {
         reset(sub ? VK_WW_FAST_SUBLEAF : 0);
         vk_ww_track_reset();
@@ -206,39 +207,66 @@ static void sweep_tracked_test(void) {
         /* Empty track set + 0 extras makes 0 plat_ww_scan calls. */
         wr_count = 0;
         assert(vk_ww_sweep_tracked(200u, 1, 1, NULL, NULL, 0, wr_cb, NULL) == 1 && calls == 0 && wr_count == 0);
-        /* Track leaf 0 and leaf 1; pass leaf 5 via extra_hosts. Leave leaves 2..4 and 6..N untracked. */
+        /* Track page 1 of leaf 0 (sub 0) and page 0 of leaf 1 (sub 0); pass untracked leaf 5 sub 0 via extra_hosts. */
         vk_ww_track_host(g_mem + 4096u, 4096u);
         vk_ww_track_host(g_mem + LEAF, 4096u);
-        const u8* extra_h[1] = {g_mem + 5u * LEAF};
+        const u8* extra_h[1] = {g_mem + 5u * LEAF + 8192u};
         const u64 extra_l[1] = {4096u};
-        /* Combine all 3 dirty sources: vk_mem_changed (leaf 0 pg 1), plat_ww_scan (leaf 1 pg 0, inside
-           first scanned run [0..1]), and g_wres scanner (leaf 5 pg 2). Untracked leaf 10 must NOT emit. */
-        vk_mem_changed(4096u, 4096u);
+        /* Dirty: tracked leaf 0 pg 1, UNSEEN leaf 0 pg 2 in the SAME 64 KiB sub-leaf, tracked leaf 1 pg 0 via
+           plat_ww_scan, untracked extra_hosts leaf 5 pg 2 via g_wres, and untracked leaf 10. */
+        vk_mem_changed(4096u, 8192u);
         write_at = g_mem + LEAF;
         g_wres[0] = (WwRange){5u * LEAF + 8192u, 5u * LEAF + 12288u};
         g_wres_n = 1;
         g_wleaf_max[10] = 205;
         wr_count = 0;
         assert(vk_ww_sweep_tracked(200u, 1, 1, extra_h, extra_l, 1, wr_cb, NULL) == 1);
-        /* Must sweep ONLY [0..1] (2 leaves) and [5] (1 leaf), NEVER full AS_SIZE (kills Mutant M10). */
-        assert(calls == 2 && sizes[0] == 2u * LEAF && sizes[1] == 1u * LEAF && sizes[0] < AS_SIZE);
-        assert(wr_count == 3);
+        assert(!write_at);
+        /* Must sweep ONLY the three 64 KiB sub-leaves (NOT 4 MiB leaves). */
+        assert(calls == 3 && sizes[0] == SUB && sizes[1] == SUB && sizes[2] == SUB);
+        /* Must emit ONLY tracked 4 KiB pages (filtering out unseen pg 2 in leaf 0 sub 0 and untracked extra_hosts). */
+        assert(wr_count == 2);
         assert(wr_runs[0].at == 4096u && wr_runs[0].n == 4096u);
         assert(wr_runs[1].at == LEAF && wr_runs[1].n == 4096u);
-        assert(wr_runs[2].at == 5u * LEAF + 8192u && wr_runs[2].n == 4096u);
-        /* Subsequent vk_written_since on swept leaves makes 0 extra plat_ww_scan calls. */
-        assert(vk_written_since(g_mem + 4096u, 4096u, 200u) == 1 && calls == 2);
-        assert(vk_written_since(g_mem + 5u * LEAF + 8192u, 4096u, 200u) == 1 && calls == 2);
-        /* Adjacent whole-leaf marked (!g_wleaf[l]) merges across tracked leaves 0 and 1, flushes before gap to leaf 5. */
+        /* In-memory vk_ww_page_written_since checks all swept pages (including extra_hosts) with 0 extra scans. */
+        assert(vk_ww_page_written_since(g_mem + 4096u, 4096u, 200u) == 1 && calls == 3);
+        assert(vk_ww_page_written_since(g_mem + 8192u, 4096u, 200u) == 1 && calls == 3);
+        assert(vk_ww_page_written_since(g_mem + 5u * LEAF + 8192u, 4096u, 200u) == 1 && calls == 3);
+        assert(vk_ww_page_written_since(g_mem + 5u * LEAF, 4096u, 200u) == 0 && calls == 3);
+        /* Legacy isolation (kills Mutant M5): partial sub-leaf sweep must NOT advance g_wleaf_seen[0] or done[0],
+           so a subsequent legacy vk_written_since on an unswept sub-leaf of leaf 0 still scans and detects writes. */
+        assert(g_wleaf_seen[0] == 0 && g_wleaf_done[0] == 0);
+        write_at = g_mem + 2u * SUB;
+        assert(vk_written_since(g_mem + 2u * SUB, 4096u, 200u) == 1 && calls == 4);
+        /* Sub-leaf gap <= 1 coalescing (sub 0 and sub 2 of leaf 2 -> one 3*SUB = 192 KiB scan). */
+        calls = 0;
+        vk_ww_track_reset();
+        vk_ww_track_host(g_mem + 2u * LEAF, 4096u);
+        vk_ww_track_host(g_mem + 2u * LEAF + 2u * SUB, 4096u);
+        assert(vk_ww_sweep_tracked(g_wclock, 0, 1, NULL, NULL, 0, NULL, NULL) == 1);
+        assert(calls == 1 && sizes[0] == 3u * SUB);
+        /* Targeted vk_ww_sweep_hosts_sub scans ONLY the 64 KiB sub-leaf without bumping g_ww_epoch or g_wleaf_seen. */
+        const u32 ep_before = g_ww_epoch;
+        const u32 ck_before = g_wclock;
+        calls = 0;
+        const u8* sub_h[1] = {g_mem + 6u * LEAF + SUB + 128u};
+        const u64 sub_l[1] = {256u};
+        write_at = g_mem + 6u * LEAF + SUB;
+        assert(vk_ww_sweep_hosts_sub(sub_h, sub_l, 1) == 1);
+        assert(calls == 1 && sizes[0] == SUB && g_ww_epoch == ep_before && g_wleaf_seen[6] == 0);
+        assert(vk_ww_page_written_since(sub_h[0], sub_l[0], ck_before) == 1 && calls == 1);
+        /* Whole-leaf fallback (!g_wleaf[l]) emits only tracked 4 KiB pages and coalesces contiguous tracked ranges. */
+        vk_ww_track_reset();
+        vk_ww_track_host(g_mem + 0u, 2u * SUB);
+        vk_ww_track_host(g_mem + 5u * LEAF + 4096u, 8192u);
         const u32 c_before = g_wclock;
         free(g_wleaf[0]); g_wleaf[0] = NULL; g_wleaf_max[0] = c_before + 1u;
-        free(g_wleaf[1]); g_wleaf[1] = NULL; g_wleaf_max[1] = c_before + 1u;
         free(g_wleaf[5]); g_wleaf[5] = NULL; g_wleaf_max[5] = c_before + 1u;
         wr_count = 0;
-        assert(vk_ww_sweep_tracked(c_before, 1, 1, extra_h, extra_l, 1, wr_cb, NULL) == 1);
+        assert(vk_ww_sweep_tracked(c_before, 1, 1, NULL, NULL, 0, wr_cb, NULL) == 1);
         assert(wr_count == 2);
-        assert(wr_runs[0].at == 0u && wr_runs[0].n == 2u * LEAF);
-        assert(wr_runs[1].at == 5u * LEAF && wr_runs[1].n == LEAF);
+        assert(wr_runs[0].at == 0u && wr_runs[0].n == 2u * SUB);
+        assert(wr_runs[1].at == 5u * LEAF + 4096u && wr_runs[1].n == 8192u);
         for (unsigned l = 0; l < N; l++) assert(!g_wleaf_busy[l]);
     }
     /* OOM during plat_ww_scan callback after reset disables g_ww cleanly (kills Mutant M4). */

@@ -130,6 +130,18 @@ int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int
     (void)bump_epoch;
     return 0;
 }
+int vk_ww_sweep_hosts_sub(const u8* const* hosts, const u64* lens, size_t count) {
+    (void)hosts;
+    (void)lens;
+    (void)count;
+    return 0;
+}
+int vk_ww_page_written_since(const u8* host, u64 len, u32 since) {
+    (void)host;
+    (void)len;
+    (void)since;
+    return -1;
+}
 void vk_ww_track_host(const u8* host, u64 len) {
     (void)host;
     (void)len;

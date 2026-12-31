@@ -467,8 +467,35 @@ int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int
 }
 static int mock_ww_track_calls, mock_ww_track_reset_calls;
 static u8 mock_ww_tracked_pages[3];
-static int mock_ww_sweep_tracked_calls;
+static int mock_ww_sweep_tracked_calls, mock_ww_sweep_hosts_sub_calls;
+static int mock_ww_page_written_calls, mock_ww_written_since_calls;
 static size_t mock_ww_sweep_tracked_last_extra;
+int vk_ww_sweep_hosts_sub(const u8* const* hosts, const u64* lens, size_t count) {
+    CHECK(mock_vk_lock_depth > 0);
+    if (!mock_ww_enabled) return 0;
+    mock_ww_sweep_hosts_sub_calls++;
+    for (size_t i = 0; i < count; i++) {
+        size_t lo = 0, hi = 0;
+        if (!hosts || !lens || !mock_ww_slot_range(hosts[i], lens[i], &lo, &hi)) continue;
+        for (size_t idx = lo; idx <= hi && idx < 192u; idx++) {
+            if (mock_ww_os_dirty[idx]) {
+                mock_ww_os_dirty[idx] = 0;
+                mock_ww_slot_clock[idx] = ++mock_ww_clock;
+            }
+        }
+    }
+    return 1;
+}
+int vk_ww_page_written_since(const u8* host, u64 len, u32 since) {
+    CHECK(mock_vk_lock_depth > 0);
+    mock_ww_page_written_calls++;
+    if (!mock_ww_enabled || !host || !len) return -1;
+    size_t lo = 0, hi = 0;
+    if (!mock_ww_slot_range(host, len, &lo, &hi)) return 0;
+    for (size_t idx = lo; idx <= hi && idx < 192u; idx++)
+        if (mock_ww_slot_clock[idx] > since) return 1;
+    return 0;
+}
 void vk_ww_track_host(const u8* host, u64 len) {
     mock_ww_track_calls++;
     if (!host || !len) return;
@@ -518,7 +545,7 @@ int vk_ww_sweep_tracked(u32 since, int emit_runs, int bump_epoch, const u8* cons
         size_t run_pg = 0;
         for (size_t p = 0; p <= 3u; p++) {
             int dirty = 0;
-            if (p < 3u && active[p]) {
+            if (p < 3u && mock_ww_tracked_pages[p]) {
                 for (size_t s = p * 64u; s < (p + 1u) * 64u; s++) {
                     if (mock_ww_slot_clock[s] > since) {
                         dirty = 1;
@@ -539,6 +566,7 @@ int vk_ww_sweep_tracked(u32 since, int emit_runs, int bump_epoch, const u8* cons
 }
 int vk_written_since(const u8* host, u64 len, u32 since) {
     CHECK(mock_vk_lock_depth > 0);
+    mock_ww_written_since_calls++;
     if (!mock_ww_enabled || !host || !len) return -1;
     if (host >= mock_gmem_wide_buf && host < mock_gmem_wide_buf + sizeof mock_gmem_wide_buf) {
         const size_t off = (size_t)(host - mock_gmem_wide_buf);
@@ -1907,32 +1935,42 @@ static void test_ww_buffers(void) {
     mock_gmmu_aliases_batch_calls = 0;
     mock_range_write_calls = 0;
     mock_bulk_write_count = 0;
-    /* Track pages 0x100000..0x102000 and 0x104000 (slot 2) via asagiri_cb_memory_find (as BufferCache::stage does). */
-    CHECK(asagiri_cb_memory_find(NULL, 0x100000u, 0x2000u) != NULL);
-    CHECK(asagiri_cb_memory_find(NULL, 0x104000u, 0x1000u) != NULL);
+    /* Track pages 0x100000..0x102000 via memory_find and verify memory_find_run also tracks when WW_BUFFERS=1.
+       Leave page 0x104000 (slot 2) UNTRACKED to verify unseen GPU-written spans still invalidate via dirty_lazy! */
+    uint64_t found_run = 0;
+    CHECK(asagiri_cb_memory_find(NULL, 0x100000u, 0x1000u) != NULL);
+    CHECK(asagiri_cb_memory_find_run(NULL, 0x101000u, 0x1000u, &found_run) != NULL && found_run == 0x1000u);
     CHECK(mock_ww_track_calls == 2);
     /* Frame 1 establishes g_asagiri_ww_buf_clock = 300 with 1 vk_ww_sweep_tracked call and 0 invalidations. */
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     CHECK(mock_ww_sweep_tracked_calls == 1 && mock_gmmu_aliases_batch_calls == 0 && mock_range_write_calls == 0);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
-    /* Publish clean lazy spans S and S2 with wseen=305, then mark all 3 CPU pages dirty at clock=302 (>300, <=305). */
+    /* Publish clean lazy spans S and S2 (wseen=305) plus an UNTRACKED dirty lazy span S3 on page 0x104000 (wseen=300),
+       then mark all 3 CPU pages dirty at clock=302 (>300). */
     own_watch_begin();
     own_watch_write(0x100000u, 8u, 0x100000u, asagiri_land, mock_created);
     own_watch_write(0x101000u, 0x1000u, 0x101000u, asagiri_land, mock_created);
     CHECK(own_watch_publish(305u, NULL, NULL) == 0);
-    mock_ww_slot_clock[0] = 302;   /* cpu 0x100000: mapped at 0x100000 (has S) and alias 0x200000 */
+    own_watch_begin();
+    own_watch_write(0x104000u, 64u, 0x104000u, asagiri_land, mock_created);
+    CHECK(own_watch_publish(300u, NULL, NULL) == 0);
+    mock_ww_slot_clock[0] = 302;   /* cpu 0x100000: mapped at 0x100000 (has clean S) and alias 0x200000 */
     mock_ww_slot_clock[64] = 302;  /* cpu 0x101000: fully covered by clean S2 */
-    mock_ww_slot_clock[128] = 302; /* cpu 0x102000: unmapped in GMMU -> 0 invalidations */
+    mock_ww_slot_clock[128] = 302; /* cpu 0x104000: untracked by memory_find, dirty lazy S3 MUST still invalidate */
     mock_ww_clock = 305;
     mock_serialize_calls = 0;
     mock_range_write_calls = 0;
     mock_bulk_write_count = 0;
+    mock_ww_written_since_calls = 0;
+    mock_ww_page_written_calls = 0;
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
-    CHECK(mock_ww_sweep_tracked_last_extra == 2u);
+    CHECK(mock_ww_sweep_tracked_last_extra == 3u);
+    CHECK(mock_ww_written_since_calls == 0 && mock_ww_page_written_calls == 3);
     CHECK(mock_gmmu_aliases_batch_calls == 1);
-    CHECK(mock_range_write_calls == 2);
+    CHECK(mock_range_write_calls == 3);
     CHECK(mock_range_write_log[0].address == 0x100008u && mock_range_write_log[0].length == 0xff8u);
-    CHECK(mock_range_write_log[1].address == 0x200000u && mock_range_write_log[1].length == 0x1000u);
+    CHECK(mock_range_write_log[1].address == 0x104000u && mock_range_write_log[1].length == 64u);
+    CHECK(mock_range_write_log[2].address == 0x200000u && mock_range_write_log[2].length == 0x1000u);
     OwnWatchLiveSpan* rem = NULL;
     size_t rem_cap = 0;
     const size_t rem_n = own_watch_snapshot_live(&rem, &rem_cap);
@@ -1946,10 +1984,10 @@ static void test_ww_buffers(void) {
     free(rem);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
 
-    /* Case 2b (T7b / kills Mutant M11): concurrent T1 guest CPU write to neighbor B on shared page 0x100000
-       during asagiri_submission_submit() is absorbed by lazy_pub's targeted vk_ww_sweep_hosts(new_spans, bump=1),
+    /* Case 2b (T7 / kills Mutant M6): concurrent T1 guest CPU write to neighbor B on shared page 0x100000
+       during asagiri_submission_submit() is absorbed by lazy_pub's targeted vk_ww_sweep_hosts_sub(new_spans),
        so on Frame N+1 newly-published GPU span S=[0x100000,0x100020) stays live in clean_lazy while
-       neighbor B=[0x100020,0x101000) AND alias 0x200000 ARE invalidated! */
+       neighbor B=[0x100020,0x101000) AND alias 0x200000 ARE invalidated, with 0 extra epoch bumps! */
     const int reset_before = mock_ww_track_reset_calls;
     nvn_asagiri_shutdown();
     CHECK(mock_ww_track_reset_calls == reset_before + 1);
@@ -1967,6 +2005,7 @@ static void test_ww_buffers(void) {
     CHECK(asagiri_cb_memory_find(NULL, 0x100000u, 0x1000u) != NULL);
     mock_ww_sweep_tracked_calls = 0;
     mock_ww_sweep_calls = 0;
+    mock_ww_sweep_hosts_sub_calls = 0;
     mock_ww_sweep_hosts_last_bump = 0;
     mock_range_write_calls = 0;
     mock_bulk_write_count = 1; /* emits new span S=[0x100000,0x100020) during submit */
@@ -1976,10 +2015,9 @@ static void test_ww_buffers(void) {
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     mock_submit_hook = NULL;
     mock_bulk_write_count = 0;
-    CHECK(mock_ww_sweep_tracked_calls == 1 && mock_ww_sweep_calls == 1);
-    CHECK(mock_ww_sweep_hosts_last_bump == 1);
-    CHECK(mock_ww_epoch == epoch_before + 2u);
-    CHECK(mock_ww_os_dirty[0] == 0); /* T1 dirty bit absorbed by targeted lazy_pub sweep */
+    CHECK(mock_ww_sweep_tracked_calls == 1 && mock_ww_sweep_hosts_sub_calls == 1 && mock_ww_sweep_calls == 0);
+    CHECK(mock_ww_epoch == epoch_before + 1u);
+    CHECK(mock_ww_os_dirty[0] == 0); /* T1 dirty bit absorbed by targeted 64 KiB lazy_pub sub-leaf sweep */
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
     /* Frame N+1: S=[0x100000,0x100020) must remain live while neighbor [0x100020,0x101000) + alias 0x200000 invalidate. */
     mock_range_write_calls = 0;
