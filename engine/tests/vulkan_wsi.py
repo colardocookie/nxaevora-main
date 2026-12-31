@@ -46,6 +46,7 @@ HEAD = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "nx/gpu/vk/present_crop.h"
 #define FRAMES 1200
 
 typedef int VkSemaphore, VkSwapchainKHR, VkResult;
@@ -168,6 +169,8 @@ static VkResult vk_rec_present_result(void);
 '''
 
 REFRESH = r'''
+typedef int32_t i32;
+static PresentCropLast g_present_crop_last;
 static u64 g_shown_ns;
 static u32 g_last_w, g_last_h, g_last_transform;
 static void* g_last;
