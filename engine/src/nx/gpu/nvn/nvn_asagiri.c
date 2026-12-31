@@ -422,6 +422,7 @@ static void* asagiri_cb_memory_find_run(void* user_data, uint64_t address, uint6
     if (!run || run > max_length) return NULL;
     u8* host = gmem_host(address, run);
     if (!host) return NULL;
+    if (g_nvn_asagiri_ww_buffers) vk_ww_track_host(host, run);
     *out_length = run;
     return host;
 }
@@ -2500,9 +2501,9 @@ static void asagiri_ww_alias_cb(void* user, u64 gva, u64 n) {
     if (!asagiri_interval_push(ctx->out, ctx->count, ctx->cap, gva, end)) ctx->oom = 1;
 }
 
-/* Unified write-watch preparation for SNX_ARCEUS_ASAGIRI_WW_BUFFERS=1: sweeps the whole guest
-   address space in one vk_ww_sweep_all() call, translates only dirty CPU runs via gmmu_aliases_batch,
-   and subtracts clean GPU-written spans before emitting exact asagiri_range_need_write() calls. */
+/* Unified write-watch preparation for SNX_ARCEUS_ASAGIRI_WW_BUFFERS=1: sweeps tracked 64 KiB
+   sub-leaves plus live lazy spans via vk_ww_sweep_tracked(), translates dirty tracked 4 KiB
+   CPU runs via gmmu_aliases_batch, and subtracts clean GPU-written spans before emitting writes. */
 static int asagiri_ww_buf_prepare(asagiri* instance, u32* out_wseen, int* out_ran_epoch, int* out_ww_buf_failed) {
     const uint64_t t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     const int lazy_on = g_nvn_asagiri_lazy_watch != 0;
@@ -2550,7 +2551,7 @@ static int asagiri_ww_buf_prepare(asagiri* instance, u32* out_wseen, int* out_ra
     for (size_t i = 0; !alloc_oom && i < live_n; i++) {
         const OwnWatchLiveSpan* s = &g_asagiri_live_snap[i];
         const u8* host = g_asagiri_sweep_hosts[i];
-        if (!host || vk_written_since(host, s->size, s->wseen) != 0) {
+        if (!host || vk_ww_page_written_since(host, s->size, s->wseen) != 0) {
             if (dirty_lazy_n == dirty_lazy_cap) {
                 const size_t next_cap = dirty_lazy_cap * 2u;
                 OwnWatchLiveSpan* next = dirty_lazy == stack_dirty ? malloc(next_cap * sizeof *next)
@@ -3221,8 +3222,10 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                         g_asagiri_sweep_lens[k] = g_asagiri_new_spans[k].size;
                     }
                     vk_lock();
-                    swept = vk_ww_sweep_hosts(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, new_n,
-                                              !prepare_ran_epoch || g_nvn_asagiri_ww_buffers);
+                    swept = g_nvn_asagiri_ww_buffers
+                                ? vk_ww_sweep_hosts_sub(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, new_n)
+                                : vk_ww_sweep_hosts(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, new_n,
+                                                    !prepare_ran_epoch);
                     if (swept) clean_wseen = vk_ww_now();
                     vk_unlock();
                 }
