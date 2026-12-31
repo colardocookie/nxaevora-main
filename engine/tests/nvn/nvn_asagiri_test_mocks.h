@@ -408,9 +408,16 @@ static inline void mock_own_reset(void) {
 
 /* ------------------------------------------------------------ Memory and shader mocks */
 #ifndef ASAGIRI_SUBMIT_TEST
+#ifdef ASAGIRI_EFFECTS_TEST
+/* The effect scanner reads a program's code window and hashes it; the test hook fills the words of a known program. */
+static void (*mock_effect_code_hook)(u64 gva, void* dst, u64 size);
+#endif
 void gmem_read_code_raw(u64 gva, void* dst, u64 size) {
     (void)gva;
     if (dst && size) memset(dst, 0, (size_t)size);
+#ifdef ASAGIRI_EFFECTS_TEST
+    if (mock_effect_code_hook) mock_effect_code_hook(gva, dst, size);
+#endif
 }
 
 #ifndef ASAGIRI_EFFECTS_TEST
@@ -603,9 +610,16 @@ void vk_finish(void) {}
 /* Guest memory mapped at [0x400000, 0x401000) for the scanner's bank reads. */
 #define MOCK_EFFECT_GUEST_BASE 0x400000ull
 #define MOCK_EFFECT_GUEST_WORDS 1024u
+/* NVN_SHADER_REGION_BASE of nvn_native.h: the shader pool and the program constant buffers live here. */
+#define MOCK_EFFECT_SHADER_BASE 0x400000000ull
 static u32 mock_effect_guest[MOCK_EFFECT_GUEST_WORDS];
 
 u32 gmem_r32(u64 gva) {
+    if (gva >= MOCK_EFFECT_SHADER_BASE) {
+        const u64 off = gva - MOCK_EFFECT_SHADER_BASE;
+        if (off + 4u > (u64)MOCK_EFFECT_GUEST_WORDS * 4u || (off & 3u)) return 0;
+        return mock_effect_guest[off / 4u];
+    }
     if (gva < MOCK_EFFECT_GUEST_BASE) return 0;
     const u64 off = gva - MOCK_EFFECT_GUEST_BASE;
     if (off + 4u > (u64)MOCK_EFFECT_GUEST_WORDS * 4u || (off & 3u)) return 0;
@@ -1131,6 +1145,23 @@ const u32 ao_apply_spv[4] = {0};
 const u64 ao_apply_spv_size = sizeof ao_apply_spv;
 const u32 ao_resolve_spv[4] = {0};
 const u64 ao_resolve_spv_size = sizeof ao_resolve_spv;
+/* The scanner's shader hash: the code hook wrote the wanted hash into the first eight bytes. */
+u64 vk_shader_hash(const u8* code, u32 max_bytes, u32* out_len, VkCbReader read) {
+    (void)read;
+    u64 h = 0;
+    if (code && max_bytes >= 8u) memcpy(&h, code, 8);
+    if (out_len) *out_len = 8u;
+    return h;
+}
+#include "nx/gpu/vk/post_spv.h"
+#include "nx/gpu/vk/foliage.h"
+#include "nx/gpu/vk/vfog.h"
+const u32 post_vs_spv[4] = {0};
+const u64 post_vs_spv_size = sizeof post_vs_spv;
+const u32 foliage_apply_spv[4] = {0};
+const u64 foliage_apply_spv_size = sizeof foliage_apply_spv;
+int vk_vfog_on(void) { return __atomic_load_n(&g_settings.volumetric_fog, __ATOMIC_RELAXED) != 0; }
+VkViewport vk_render_viewport(const u32* r) { (void)r; return (VkViewport){0, 0, 64, 64, 0, 1}; }
 #endif /* ASAGIRI_EFFECTS_TEST */
 
 #endif
