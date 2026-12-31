@@ -3556,7 +3556,7 @@ static _Thread_local WwDynBuf* t_wsweep_buf;
 /* 3-level write-watch tracking: 4 MiB leaf summary -> 64 KiB sub-leaf -> exact 4 KiB page. */
 static u64 g_wtrack_mask[WW_MASK_WORDS];
 static u64 g_wtrack_sub[WW_MAX_LEAVES];
-static u16 g_wtrack_page[WW_MAX_LEAVES][WW_SUB_COUNT];
+static uint16_t g_wtrack_page[WW_MAX_LEAVES][WW_SUB_COUNT];
 static u32 g_wtrack_any;
 static void ww_sweep_all_note(u8* p, u64 n) {
     WwDynBuf* buf = t_wsweep_buf;
@@ -3604,7 +3604,7 @@ void vk_ww_track_host(const u8* host, u64 len) {
         const unsigned si = (unsigned)(s & 63u);
         const unsigned p0 = (s == s_lo) ? (unsigned)(pg_lo & 15u) : 0u;
         const unsigned p1 = (s == s_hi) ? (unsigned)(pg_hi & 15u) : 15u;
-        const u16 pmask = (u16)(((1u << (p1 - p0 + 1u)) - 1u) << p0);
+        const uint16_t pmask = (uint16_t)(((1u << (p1 - p0 + 1u)) - 1u) << p0);
         if ((__atomic_load_n(&g_wtrack_page[l][si], __ATOMIC_RELAXED) & pmask) != pmask)
             __atomic_fetch_or(&g_wtrack_page[l][si], pmask, __ATOMIC_RELEASE);
     }
@@ -3958,7 +3958,7 @@ int vk_ww_sweep_tracked(u32 since, int emit_runs, int bump_epoch, const u8* cons
                         }
                         continue;
                     }
-                    const u16 pmask = __atomic_load_n(&g_wtrack_page[leaf_idx][si], __ATOMIC_ACQUIRE);
+                    const uint16_t pmask = __atomic_load_n(&g_wtrack_page[leaf_idx][si], __ATOMIC_ACQUIRE);
                     if (!pmask) continue;
                     for (unsigned p = 0; p < 16u; p++) {
                         const u64 pg = sub_pg + p;
