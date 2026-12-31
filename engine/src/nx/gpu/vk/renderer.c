@@ -1094,6 +1094,11 @@ int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout,
         return 0;
     }
     vk_lock();
+    /* Remember the crop of every accepted game frame before the acquisition branches, so dropped or hidden
+       presents still update it; vkr_refresh reads it under vk_lock. Lock order: vk_lock only. */
+    const PresentCropRect src = present_crop_clamp(crop, w, h);
+    if (game)
+        present_crop_remember(&g_present_crop_last, (uintptr_t)image, w, h, src);
     SNX_ZONE(z_present, "present");
     if (g_perf_probes) perf_handoff_frame_draws(&g_perf_handoff, g_vk_drawn);
     vk_buf_writable_abort();
@@ -1146,9 +1151,6 @@ int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout,
             signal = g_vk.sc_done[idx];
             int safe[4];
             vk_ui_clear_part(safe);
-            const PresentCropRect src = present_crop_clamp(crop, w, h);
-            /* Lock order: vk_lock only. This store holds vk_lock; vkr_refresh reads it under vk_lock. */
-            present_crop_remember(&g_present_crop_last, (uintptr_t)image, w, h, src);
             const u32 src_w = src.x1 - src.x0, src_h = src.y1 - src.y0;
             u32 cw = (u32)safe[2], ch = (u32)safe[3], dw = cw, dh = (u32)((u64)cw * src_h / src_w);
             if (dh > ch) {
