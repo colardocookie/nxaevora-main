@@ -5,6 +5,7 @@
 #ifndef SNX_MEMORY_OWN_H
 #define SNX_MEMORY_OWN_H
 #include "common/cpu/aarch64/cpu.h"
+#include <stddef.h>
 
 /* guest bytes [addr, addr + size) whose contents are in the producer's resource res, from res_off on */
 typedef struct {
@@ -59,6 +60,9 @@ int own_hash(u64 addr, u64 size, u64* h);
    CPU's again. The runtime's own code calls it before it hands guest memory to the kernel (a system call fails on
    trapped pages) and on any thread that holds the producer's lock */
 void own_acquire(u64 addr, u64 size);
+/* mem.c under its block lock must only land trapped pages. Asagiri
+   readback itself queries the block map, so it runs before that lock. */
+void own_acquire_pages(u64 addr, u64 size);
 /* [addr, addr + size)'s GPU contents don't matter any more (unmapped, or about to be overwritten whole): let go of
    without landing */
 void own_drop(u64 addr, u64 size);
@@ -67,5 +71,48 @@ u64 own_landings(void);
 int own_traps(void);
 /* whether anything is owned: the common case's test, without a lock */
 extern int g_own_any;
+
+/* Asagiri supplies GPU addresses instead of a VkOwnRes. Keep each CPU run
+   paired with its writer's GPU address, including when several GVAs alias it.
+   The sole submitter brackets one submission with begin and flush (accepted)
+   or cancel (rejected). The context must survive the end of that bracket. */
+typedef int (*OwnWatchLand)(void* ctx, u64 gva, u64 cpu, u64 size);
+typedef struct {
+    u64 cpu, size, gva;
+} OwnWatchSpan;
+typedef struct {
+    u64 cpu, size, gva;
+    u32 wseen;
+} OwnWatchLiveSpan;
+typedef int (*OwnWatchBulkFn)(void* ctx, const OwnWatchSpan* spans, size_t count);
+typedef int (*OwnWatchAcquireBulkFn)(void* ctx, const OwnWatchSpan* spans, size_t count, u64 range_gva, u64 range_len);
+void own_watch_begin(void);
+void own_watch_write(u64 cpu, u64 size, u64 gva, OwnWatchLand land, void* ctx);
+void own_watch_flush(void);
+void own_watch_flush_bulk(OwnWatchBulkFn bulk_land, void* ctx);
+void own_watch_set_acquire_bulk(OwnWatchAcquireBulkFn bulk_fn);
+size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap);
+size_t own_watch_snapshot_live(OwnWatchLiveSpan** out_buf, size_t* out_cap);
+void own_watch_refresh_wseen(const OwnWatchSpan* spans, size_t count, u32 expected_wseen, u32 new_wseen);
+int own_watch_drop_exact(u64 cpu, u64 size, u64 gva, u32 wseen);
+size_t own_watch_drop_exact_batch(OwnWatchLiveSpan* spans, size_t count);
+void own_watch_cancel(void);
+/* Acquire before reading or partially overwriting a span. Raw AOT loads
+   bypass this hook, so flush also lands the remainder before the syncpoint. */
+typedef struct {
+    u64 acq_ns, acq_lock_ns, acq_wait_ns, acq_land_ns;
+    u64 acq_calls, acq_fp, acq_hits;
+} OwnWatchProfile;
+void own_watch_profile_set(int on);
+void own_watch_profile_take(OwnWatchProfile* out);
+extern int g_own_watch_any;
+void own_watch_acquire(u64 cpu, u64 size);
+int own_watch_acquire_bulk(u64 cpu, u64 size, OwnWatchAcquireBulkFn bulk_fn, void* bulk_ctx, u64 req_gva, u64 req_len);
+static inline int own_cpu_pending(void) {
+#if SNX_ASAGIRI_WATCH
+    if (__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return 1;
+#endif
+    return __atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE);
+}
 
 #endif

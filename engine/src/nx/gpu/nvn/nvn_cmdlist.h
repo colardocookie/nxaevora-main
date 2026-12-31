@@ -458,6 +458,17 @@ typedef struct {
 } NvnOpHeader;
 _Static_assert(sizeof(NvnOpHeader) == 8u, "the op header is 8 bytes");
 typedef enum { NVN_SIDE_UNCHECKED, NVN_SIDE_VALID, NVN_SIDE_INVALID } NvnSideState;
+typedef struct {
+    uint8_t* data;
+    size_t used, cap;
+    uint32_t ops; /* emitted non-CALL ops */
+    uint32_t* tex_bind_offsets; /* byte offsets of resolved NVN_OP_BIND_TEXTURE side blocks in data */
+    uint32_t tex_bind_count, tex_bind_cap;
+    uint8_t has_bind_side; /* texture or buffer side data, including unresolved records */
+    uint8_t has_texture_binds; /* native epochs need validation before handing the list to Asagiri */
+    uint8_t tex_bind_overflow; /* offsets could not be kept; fall back to full wire scan */
+} NvnAsagiriBuffer;
+typedef enum { NVN_FLAT_NONE, NVN_FLAT_READY, NVN_FLAT_BUDGET, NVN_FLAT_FAILED } NvnAsagiriFlatState;
 
 typedef struct {
     uint8_t* data;
@@ -470,6 +481,9 @@ typedef struct {
     int marks_lost;
     uint8_t side_state; /* validation is final once the list is published */
     NvnNativeSide* side; /* native side records by raw-op ordinal; NULL when off or empty */
+    uint8_t has_call, has_texture_pool, call_depth, asagiri_flat_state;
+    NvnOpPool last_texture_pool;
+    NvnAsagiriBuffer asagiri_flat; /* immutable wire bytes for a published leaf */
 } NvnOpList;
 /* the marks are taken, set once at start before any list is recorded (main.c), and read by the submit's scan */
 extern int g_nvn_oplist_marks;
@@ -477,6 +491,8 @@ extern int g_nvn_oplist_marks;
 extern int g_perf_nvn_unref;
 /* SNX_ARCEUS_ASAGIRI_NATIVE: records the native side buffer (off by default, read once before any list exists). */
 extern int g_nvn_asagiri_native;
+/* Opt-in Unit P8 / W7-A2 switches (off by default, defined in nvn_asagiri.c). */
+extern int g_nvn_asagiri_async_present, g_nvn_asagiri_lazy_watch, g_nvn_asagiri_ww_buffers;
 /* Strict fail-closed parser for SNX_ARCEUS_PERF_NVN_UNREF: ""/"0" -> 0, NULL/"1" -> 1, invalid -> 0 (*bad = 1). */
 static inline int nvn_perf_unref_parse(const char* text, int* bad) {
     if (bad) *bad = 0;
@@ -492,6 +508,35 @@ static inline int nvn_asagiri_native_parse(const char* text, int* bad) {
     if (bad) *bad = 0;
     if (!text) return 0;
     if (!*text) return 0;
+    if (text[0] == '0' && text[1] == '\0') return 0;
+    if (text[0] == '1' && text[1] == '\0') return 1;
+    if (bad) *bad = 1;
+    return 0;
+}
+/* Strict fail-closed parser for SNX_ARCEUS_ASAGIRI_ASYNC_PRESENT: NULL, "", "0" -> 0, "1" -> 1, "2" -> 2, else *bad = 1. */
+static inline int nvn_asagiri_async_present_parse(const char* text, int* bad) {
+    if (bad) *bad = 0;
+    if (!text || !*text) return 0;
+    if (text[0] == '0' && text[1] == '\0') return 0;
+    if (text[0] == '1' && text[1] == '\0') return 1;
+    if (text[0] == '2' && text[1] == '\0') return 2;
+    if (bad) *bad = 1;
+    return 0;
+}
+/* Strict fail-closed parser for SNX_ARCEUS_ASAGIRI_LAZY_WATCH: NULL, "", "0" -> 0, "1" -> 1, "2" -> 2, else *bad = 1. */
+static inline int nvn_asagiri_lazy_watch_parse(const char* text, int* bad) {
+    if (bad) *bad = 0;
+    if (!text || !*text) return 0;
+    if (text[0] == '0' && text[1] == '\0') return 0;
+    if (text[0] == '1' && text[1] == '\0') return 1;
+    if (text[0] == '2' && text[1] == '\0') return 2;
+    if (bad) *bad = 1;
+    return 0;
+}
+/* Strict fail-closed parser for SNX_ARCEUS_ASAGIRI_WW_BUFFERS: NULL, "", "0" -> 0, "1" -> 1, else *bad = 1. */
+static inline int nvn_asagiri_ww_buffers_parse(const char* text, int* bad) {
+    if (bad) *bad = 0;
+    if (!text || !*text) return 0;
     if (text[0] == '0' && text[1] == '\0') return 0;
     if (text[0] == '1' && text[1] == '\0') return 1;
     if (bad) *bad = 1;
@@ -572,6 +617,8 @@ void nvn_oplist_pool_track_free(NvnPoolTracker* track);
    1 on success, 0 when track, track->store or list is NULL or from_byte is not a valid op offset in list. */
 int nvn_oplist_pool_track_list(NvnPoolTracker* track, const NvnOpList* list, size_t from_byte);
 
+/* Prepare a finished leaf on the recording thread before taking the list store lock. */
+void nvn_oplist_preserialize(NvnOpList* list);
 /* Takes the memory of *list (it is empty after) and makes the handle, with one reference. 0 when memory is out of; *list
    is unchanged then. A handle is never 0, has bit 0 clear, and names the slot and a generation. */
 uint64_t nvn_list_publish(NvnListStore* store, NvnOpList* list);
@@ -582,10 +629,8 @@ int nvn_list_ref(NvnListStore* store, uint64_t handle);
 /* One reference less. The last one frees the list and gives up the references of its CALL ops. A handle that is not
    live is ignored. */
 void nvn_list_unref(NvnListStore* store, uint64_t handle);
-/* Copies the ops of src into dst with their raw payloads. With the native switch on, also copies each side record to
-   its rebased ordinal base + src_k; a failed side record keeps its raw op and is left out. A CALL takes a new
-   reference in store before the copy, so dst does not depend on src. 1 when copied whole. 0 when dst cannot take an op
-   or a CALL target is gone (the ops before it stay, and *failed is the target or 0). */
+/* Copy raw ops and take a reference for each CALL. Native copies also rebase side records and roll back
+   the entire copy on failure. Legacy copies keep the prefix. A missing handle is returned in *failed. */
 int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, uint64_t* failed);
 uint32_t nvn_list_live(const NvnListStore* store);
 void nvn_list_store_free(NvnListStore* store);
@@ -603,11 +648,6 @@ typedef struct {
     uint32_t code, bytes, raw_bytes, native_bytes;
 } NvnAsagiriEntryHeader;
 _Static_assert(sizeof(NvnAsagiriEntryHeader) == NVN_ASAGIRI_ENTRY_HEADER_BYTES, "the Asagiri entry header is 16 bytes");
-typedef struct {
-    uint8_t* data;
-    size_t used, cap;
-    uint32_t ops; /* emitted non-CALL ops */
-} NvnAsagiriBuffer;
 typedef struct {
     uint32_t dead_calls;      /* CALL ops skipped: the handle is not a live list */
     uint32_t depth_skips;     /* CALL ops skipped: the current depth is NVN_CALL_DEPTH_MAX */

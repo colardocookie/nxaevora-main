@@ -907,7 +907,7 @@ add_executable(snx-test-nvn-asagiri-lifecycle nvn/nvn_asagiri_lifecycle.c)
 snx_test_target(snx-test-nvn-asagiri-lifecycle 11)
 add_test(NAME nvn_asagiri_lifecycle COMMAND snx-test-nvn-asagiri-lifecycle)
 if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
-    target_compile_definitions(snx-test-nvn-asagiri-lifecycle PRIVATE SNX_HAVE_ASAGIRI=1 SNX_ASAGIRI_TEST_NO_EFFECTS=1 SNX_ASAGIRI_TEST_NO_INSERT_AT=1)
+    target_compile_definitions(snx-test-nvn-asagiri-lifecycle PRIVATE SNX_HAVE_ASAGIRI=1 SNX_ASAGIRI_TEST_NO_EFFECTS=1)
     target_include_directories(snx-test-nvn-asagiri-lifecycle PRIVATE
         "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
     target_link_libraries(snx-test-nvn-asagiri-lifecycle PRIVATE snx_nx_flags)
@@ -920,7 +920,7 @@ add_executable(snx-test-nvn-asagiri-submit nvn/nvn_asagiri_submit.c)
 snx_test_target(snx-test-nvn-asagiri-submit 11)
 add_test(NAME nvn_asagiri_submit COMMAND snx-test-nvn-asagiri-submit)
 if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
-    target_compile_definitions(snx-test-nvn-asagiri-submit PRIVATE SNX_HAVE_ASAGIRI=1 SNX_ASAGIRI_TEST_NO_INSERT_AT=1)
+    target_compile_definitions(snx-test-nvn-asagiri-submit PRIVATE SNX_HAVE_ASAGIRI=1)
     target_include_directories(snx-test-nvn-asagiri-submit PRIVATE
         "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
     target_link_libraries(snx-test-nvn-asagiri-submit PRIVATE snx_nx_flags)
@@ -933,11 +933,11 @@ add_executable(snx-test-nvn-asagiri-objects nvn/nvn_asagiri_objects.c
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_objtab.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c")
 snx_test_target(snx-test-nvn-asagiri-objects 11)
 if(NOT WIN32)
-    target_link_libraries(snx-test-nvn-asagiri-objects PRIVATE m)
+    target_link_libraries(snx-test-nvn-asagiri-objects PRIVATE m Threads::Threads)
 endif()
 add_test(NAME nvn_asagiri_objects COMMAND snx-test-nvn-asagiri-objects)
 if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
-    target_compile_definitions(snx-test-nvn-asagiri-objects PRIVATE SNX_HAVE_ASAGIRI=1 SNX_ASAGIRI_TEST_NO_EFFECTS=1 SNX_ASAGIRI_TEST_NO_INSERT_AT=1)
+    target_compile_definitions(snx-test-nvn-asagiri-objects PRIVATE SNX_HAVE_ASAGIRI=1 SNX_ASAGIRI_TEST_NO_EFFECTS=1)
     target_include_directories(snx-test-nvn-asagiri-objects PRIVATE
         "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
     target_link_libraries(snx-test-nvn-asagiri-objects PRIVATE snx_nx_flags)
@@ -948,12 +948,21 @@ add_executable(snx-test-nvn-asagiri-memory nvn/nvn_asagiri_memory.c)
 snx_test_target(snx-test-nvn-asagiri-memory 11)
 add_test(NAME nvn_asagiri_memory COMMAND snx-test-nvn-asagiri-memory)
 if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
-    target_compile_definitions(snx-test-nvn-asagiri-memory PRIVATE SNX_HAVE_ASAGIRI=1 SNX_ASAGIRI_TEST_NO_EFFECTS=1 SNX_ASAGIRI_TEST_NO_INSERT_AT=1)
+    target_compile_definitions(snx-test-nvn-asagiri-memory PRIVATE SNX_HAVE_ASAGIRI=1 SNX_ASAGIRI_TEST_NO_EFFECTS=1)
     target_include_directories(snx-test-nvn-asagiri-memory PRIVATE
         "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
     target_link_libraries(snx-test-nvn-asagiri-memory PRIVATE snx_nx_flags)
     target_sources(snx-test-nvn-asagiri-memory PRIVATE
         "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_objtab.c")
+    foreach(test IN ITEMS lifecycle submit objects memory)
+        target_sources(snx-test-nvn-asagiri-${test} PRIVATE "${PROJECT_SOURCE_DIR}/src/nx/memory/own_watch.c")
+    endforeach()
+    add_executable(snx-test-asagiri-watch asagiri_watch.c "${PROJECT_SOURCE_DIR}/src/nx/memory/own_watch.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/readwatch.c" "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
+    snx_test_target(snx-test-asagiri-watch 11)
+    target_compile_definitions(snx-test-asagiri-watch PRIVATE SNX_READWATCH_TEST SNX_ASAGIRI_WATCH=1)
+    add_test(NAME asagiri_watch COMMAND snx-test-asagiri-watch)
+    set_tests_properties(asagiri_watch PROPERTIES TIMEOUT 30)
 endif()
 
 # The Asagiri target wrappers, present handoff and fallback (gpu/nvn/nvn_asagiri.c) with mocks, always built
@@ -966,7 +975,8 @@ if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
         "${PROJECT_BINARY_DIR}/generated" "$<TARGET_PROPERTY:asagiri,INTERFACE_INCLUDE_DIRECTORIES>")
     target_link_libraries(snx-test-nvn-asagiri-targets PRIVATE snx_nx_flags)
     target_sources(snx-test-nvn-asagiri-targets PRIVATE
-        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_objtab.c")
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_objtab.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/memory/own_watch.c")
 endif()
 
 # The Asagiri effect-point scanner, frame state and direct AO adapter (nvn_asagiri.c, asagiri_effects.c, ao.c) with
@@ -984,7 +994,8 @@ if(SNX_ASAGIRI AND TARGET asagiri AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
     target_link_libraries(snx-test-nvn-asagiri-effects PRIVATE snx_nx_flags)
     target_sources(snx-test-nvn-asagiri-effects PRIVATE
         "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_objtab.c"
-        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c")
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/memory/own_watch.c")
 endif()
 
 add_executable(snx-test-nvn-frame nvn/nvn_frame.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_frame.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmdlist.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_side.c")
@@ -1205,7 +1216,7 @@ if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     endif()
     add_test(NAME ww_fast_buffer COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ww_fast.py"
              "${CMAKE_C_COMPILER}")
-    foreach(t capture_batch_draw stage_memo_draw bls_shadow_scale perf_slice_begin perf_frames vfog_setting barrier_record compute_submit dyn_ubo_bind own_arena_cache defer_clear copyable_cache image_pages rt_sample_hash rt_blit_src async_pipeline_lookup dual_src_key pipe_overlap apple_perf_defaults)
+    foreach(t asagiri_queue capture_batch_draw stage_memo_draw bls_shadow_scale perf_slice_begin perf_frames vfog_setting barrier_record compute_submit dyn_ubo_bind own_arena_cache defer_clear copyable_cache image_pages rt_sample_hash rt_blit_src async_pipeline_lookup dual_src_key pipe_overlap apple_perf_defaults)
         add_test(NAME ${t} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/${t}.py"
                  "${CMAKE_C_COMPILER}")
     endforeach()
@@ -2296,6 +2307,10 @@ add_executable(snx-test-memory-map-spans memory_map_spans.c
     "${PROJECT_SOURCE_DIR}/src/nx/memory/mem.c" "${PROJECT_SOURCE_DIR}/src/nx/hle/svc/svc_mem.c"
     "${PROJECT_SOURCE_DIR}/src/nx/hle/hle.c")
 snx_test_target(snx-test-memory-map-spans 11)
+if(TARGET snx-test-asagiri-watch)
+    target_sources(snx-test-memory-map-spans PRIVATE "${PROJECT_SOURCE_DIR}/src/nx/memory/own_watch.c")
+    target_compile_definitions(snx-test-memory-map-spans PRIVATE SNX_ASAGIRI_WATCH=1)
+endif()
 add_test(NAME memory_map_spans COMMAND snx-test-memory-map-spans)
 
 # EAC worked examples and edenprobe's blocks from rEden's decode_eac test (eac_blocks.c)

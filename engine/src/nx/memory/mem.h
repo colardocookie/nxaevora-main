@@ -6,6 +6,9 @@
 #define SNX_MEM_H
 #include "common/cpu/aarch64/cpu.h"
 #include "common/utilities/endian.h"
+#if SNX_ASAGIRI_WATCH
+#include "nx/memory/own.h"
+#endif
 #include <string.h>
 
 /* The most host address space the guest gets (128 GiB), which tables indexed by guest address are sized for */
@@ -194,10 +197,18 @@ extern u64 g_code_memory, g_main_stack_size;
 /* Guest memory is byte-addressed and little-endian whatever the host's order (common/utilities/endian.h), so these
    go through memcpy and convert: a value read from or written to guest memory as a number goes through them or
    endian.h's snx_ld_le32 and kin, never a plain load or a cast pointer (docs/PPC64.md#big-endian-hosts) */
-static inline u16 gr16(u64 a) { return snx_ld_le16(GP(a)); }
-static inline u32 gr32(u64 a) { return snx_ld_le32(GP(a)); }
-static inline u64 gr64(u64 a) { return snx_ld_le64(GP(a)); }
-static inline void gw16(u64 a, u16 v) { snx_st_le16(GP(a), v); }
-static inline void gw32(u64 a, u32 v) { snx_st_le32(GP(a), v); }
-static inline void gw64(u64 a, u64 v) { snx_st_le64(GP(a), v); }
+static inline u8* mem_cpu_access(u64 a, u64 size) {
+#if SNX_ASAGIRI_WATCH
+    if (__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) own_watch_acquire(a, size);
+#else
+    (void)size;
+#endif
+    return GP(a);
+}
+static inline u16 gr16(u64 a) { return snx_ld_le16(mem_cpu_access(a, 2)); }
+static inline u32 gr32(u64 a) { return snx_ld_le32(mem_cpu_access(a, 4)); }
+static inline u64 gr64(u64 a) { return snx_ld_le64(mem_cpu_access(a, 8)); }
+static inline void gw16(u64 a, u16 v) { snx_st_le16(mem_cpu_access(a, 2), v); }
+static inline void gw32(u64 a, u32 v) { snx_st_le32(mem_cpu_access(a, 4), v); }
+static inline void gw64(u64 a, u64 v) { snx_st_le64(mem_cpu_access(a, 8), v); }
 #endif

@@ -952,12 +952,12 @@ static int pool_record_put(u64 pool, const MemoryPoolRec* rec) {
     }
     objs_epoch_bump();
     pm_unlock(&objs_lock);
+    if (old_kind != NVN_OBJ_NONE) nvn_asagiri_object_removed(old_kind, pool, old_gen);
     if (has_replaced) {
         pool_unmap_ranges(&replaced);
         nvn_gpu_va_free(replaced.gpu_address, memory_pool_va_size(replaced.flags, replaced.size));
     }
     pm_unlock(&virtual_map_lock);
-    if (old_kind != NVN_OBJ_NONE) nvn_asagiri_object_removed(old_kind, pool, old_gen);
     nvn_asagiri_object_changed(NVN_OBJ_MEMORY_POOL, pool, generation);
     if (removed) nvn_asagiri_object_removed(NVN_OBJ_MEMORY_POOL, pool, generation);
     return ok;
@@ -1056,10 +1056,10 @@ static void h_memory_pool_finalize(CPU* c, u64 entry) {
     const uint32_t generation = o->generation;
     const int removed = nvn_objtab_remove(&objs, pool);
     pm_unlock(&objs_lock);
+    if (removed) nvn_asagiri_object_removed(NVN_OBJ_MEMORY_POOL, pool, generation);
     pool_unmap_ranges(&p);
     nvn_gpu_va_free(p.gpu_address, memory_pool_va_size(p.flags, p.size));
     pm_unlock(&virtual_map_lock);
-    if (removed) nvn_asagiri_object_removed(NVN_OBJ_MEMORY_POOL, pool, generation);
 }
 /* Record the identity before rec_obj can replace a different kind at the same guest address. */
 typedef struct {
@@ -1103,7 +1103,7 @@ MEMORY_POOL_GETTER(get_size, p->size)
    releasing objs_lock around each GPU map or unmap and checking the pool generation again on relock. If the pool was
    replaced or finalized, it unmaps any newly mapped page after the unlock and returns 0. */
 static int apply_virtual_range(MemoryPoolRec* pool, u64 pool_addr, uint32_t generation,
-                               const NvnMapVirtualRange* range) {
+                               const NvnMapVirtualRange* range, int* changed) {
     static const char* const name = "nvnMemoryPoolMapVirtual";
     for (uint32_t i = 0; i < range->pages; i++) {
         const uint64_t offset = (uint64_t)i * NVN_POOL_VIRTUAL_PAGE_SIZE;
@@ -1118,6 +1118,7 @@ static int apply_virtual_range(MemoryPoolRec* pool, u64 pool_addr, uint32_t gene
             const NvnObj* o = nvn_objtab_find(&objs, pool_addr);
             if (!o || o->kind != NVN_OBJ_MEMORY_POOL || !o->data || o->generation != generation) return 0;
             pool = o->data;
+            *changed = 1;
         }
         if (range->physical_base) {
             const uint64_t cpu = range->physical_base + offset;
@@ -1139,6 +1140,7 @@ static int apply_virtual_range(MemoryPoolRec* pool, u64 pool_addr, uint32_t gene
             }
             pool = o->data;
             pool->page_cpu[slot_index] = cpu;
+            *changed = 1;
         }
     }
     return 1;
@@ -1147,7 +1149,7 @@ static int apply_virtual_range(MemoryPoolRec* pool, u64 pool_addr, uint32_t gene
 /* Caller holds virtual_map_lock and objs_lock and confirmed that requests[0, batch) is readable. Checks the whole
    batch before it changes a page, so a bad request leaves the batch unapplied; batches before it stay. */
 static int map_virtual_batch(MemoryPoolRec* pool, u64 pool_addr, uint32_t generation, u64 requests, u32 batch,
-                             u32 first_index) {
+                             u32 first_index, int* changed) {
     static const char* const name = "nvnMemoryPoolMapVirtual";
     NvnMapVirtualRange ranges[NVN_POOL_MAP_VIRTUAL_BATCH];
     for (u32 i = 0; i < batch; i++) {
@@ -1187,7 +1189,7 @@ static int map_virtual_batch(MemoryPoolRec* pool, u64 pool_addr, uint32_t genera
         ranges[i].physical_base = physical->storage + ranges[i].physical_offset;
     }
     for (u32 i = 0; i < batch; i++)
-        if (ranges[i].pages && !apply_virtual_range(pool, pool_addr, generation, &ranges[i])) return 0;
+        if (ranges[i].pages && !apply_virtual_range(pool, pool_addr, generation, &ranges[i], changed)) return 0;
     return 1;
 }
 
@@ -1202,7 +1204,7 @@ static void h_memory_pool_map_virtual(CPU* c, u64 entry) {
     const uint32_t generation = pool ? o->generation : 0u;
     const u32 count = (u32)c->x[1];
     const u64 requests = c->x[2];
-    int ok = 1;
+    int ok = 1, changed = 0;
     /* A count of 0 gives true for a virtual pool, as the library's loop does. A normal pool returns false. */
     if (!pool || !(pool->flags & NVN_POOL_VIRTUAL)) {
         LOG_LIMIT(POOL_MAP_VIRTUAL_LOG_LIMIT, "nvn-native: %s pool=%llx is not a virtual pool\n",
@@ -1219,12 +1221,19 @@ static void h_memory_pool_map_virtual(CPU* c, u64 entry) {
             ok = 0;
             break;
         }
-        ok = map_virtual_batch(pool, pool_addr, generation, at, batch, done);
+        ok = map_virtual_batch(pool, pool_addr, generation, at, batch, done, &changed);
         done += batch;
+    }
+    /* A failed remap can still have unmapped pages. Report those changes only if
+       the pool survived the unlocked GPU calls. */
+    if (!ok && changed) {
+        o = nvn_objtab_find(&objs, pool_addr);
+        changed = o && o->kind == NVN_OBJ_MEMORY_POOL && o->generation == generation;
     }
     c->x[0] = (u64)ok;
     pm_unlock(&objs_lock);
     pm_unlock(&virtual_map_lock);
+    if (changed && generation) nvn_asagiri_object_changed(NVN_OBJ_MEMORY_POOL, pool_addr, generation);
 }
 
 /* The event builder (pool, offset). A builder that the game never gave to SetDefaults starts zero, as calloc gives. */
@@ -1415,6 +1424,10 @@ static void h_memory_pool_invalidate_mapped_range(CPU* c, u64 entry) {
         host_cache_range_noop("nvnMemoryPoolInvalidateMappedRange");
         return;
     }
+    if (g_nvn_asagiri_lazy_watch >= 2) {
+        nvn_asagiri_profile_note_inv_skip(0);
+        return;
+    }
     const u64 handle = c->x[0], offset = c->x[1], size = c->x[2];
     if (!size) return;
     u64 gpu_addr = 0, bl_addr = 0;
@@ -1427,8 +1440,8 @@ static void h_memory_pool_invalidate_mapped_range(CPU* c, u64 entry) {
             bl_addr = pool->block_linear_address + offset;
     }
     pm_unlock(&objs_lock);
-    if (gpu_addr) nvn_asagiri_range_need_read(gpu_addr, size);
-    if (bl_addr) nvn_asagiri_range_need_read(bl_addr, size);
+    if (gpu_addr) nvn_asagiri_range_need_read_tagged(gpu_addr, size, NVN_ASAGIRI_RB_MEMPOOL_INV);
+    if (bl_addr) nvn_asagiri_range_need_read_tagged(bl_addr, size, NVN_ASAGIRI_RB_MEMPOOL_INV);
 }
 
 /* Store the memory pool generation and give the descriptor pool a fresh native epoch. */
@@ -1679,6 +1692,10 @@ static void h_buffer_invalidate_mapped_range(CPU* c, u64 entry) {
         host_cache_range_noop("nvnBufferInvalidateMappedRange");
         return;
     }
+    if (g_nvn_asagiri_lazy_watch >= 2) {
+        nvn_asagiri_profile_note_inv_skip(1);
+        return;
+    }
     const u64 offset = c->x[1], size = c->x[2];
     if (!size) return;
     u64 gpu_addr = 0, bl_addr = 0;
@@ -1693,8 +1710,8 @@ static void h_buffer_invalidate_mapped_range(CPU* c, u64 entry) {
             bl_addr = pool->block_linear_address + pool_offset;
     }
     pm_unlock(&objs_lock);
-    if (gpu_addr) nvn_asagiri_range_need_read(gpu_addr, size);
-    if (bl_addr) nvn_asagiri_range_need_read(bl_addr, size);
+    if (gpu_addr) nvn_asagiri_range_need_read_tagged(gpu_addr, size, NVN_ASAGIRI_RB_BUF_INV);
+    if (bl_addr) nvn_asagiri_range_need_read_tagged(bl_addr, size, NVN_ASAGIRI_RB_BUF_INV);
 }
 static void h_buffer_flush_mapped_range(CPU* c, u64 entry) {
     (void)entry;
@@ -2449,6 +2466,8 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
     const uint32_t generation = nvn_objtab_find(&objs, addr)->generation;
     ProgramRec next = *r;
     next.stage_mask = 0;
+    next.early_fragment_tests = 0;
+    next.xfb_word_count = 0;
     memset(next.stage, 0, sizeof next.stage);
     memset(next.compute_block, 0, sizeof next.compute_block);
     next.compute_shared_bytes = 0;
@@ -2535,6 +2554,7 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
                 next.stage[NVN_PROGRAM_STAGE_FRAGMENT].cb_offset = fragment_in.cb_offset;
                 frag.present = 1;
                 program_read_fragment_in(next.stage[NVN_PROGRAM_STAGE_FRAGMENT].header, &frag);
+                next.early_fragment_tests = program_device_words.d1a3c != 0 || frag.g148 != 0;
             }
         }
         if (ok && (next.stage_mask & (1u << NVN_PROGRAM_STAGE_COMPUTE))) {
@@ -2587,6 +2607,8 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
                           reason);
                 ok = 0;
             } else {
+                _Static_assert(NVN_PROGRAM_XFB_WORDS_MAX <= UINT8_MAX, "XFB word count must fit ProgramRec");
+                next.xfb_word_count = (uint8_t)xfb_count;
                 next.word_count += xfb_count;
             }
         }
@@ -2653,8 +2675,10 @@ static void h_program_finalize(CPU* c, u64 entry) {
     if (removed) nvn_asagiri_object_removed(NVN_OBJ_PROGRAM, addr, generation);
 }
 /* Caller holds objs_lock. Both descriptor types use signed indices and 32-byte entries. */
-static int descriptor_destination(CPU* c, NvnObjKind kind, const char* operation, uint32_t entry_bytes, uint64_t* at) {
-    DescriptorPoolRec* pool = known_record(c->x[0], kind);
+static uint32_t descriptor_destination(CPU* c, NvnObjKind kind, const char* operation, uint32_t entry_bytes,
+                                       uint64_t* at) {
+    const NvnObj* obj = nvn_objtab_find(&objs, c->x[0]);
+    DescriptorPoolRec* pool = obj && obj->kind == (uint32_t)kind ? obj->data : NULL;
     if (!pool) {
         LOG("nvn-native: %s unknown descriptor pool=%llx\n", operation, (unsigned long long)c->x[0]);
         return 0;
@@ -2679,35 +2703,40 @@ static int descriptor_destination(CPU* c, NvnObjKind kind, const char* operation
         return 0;
     }
     *at = base + offset;
-    return 1;
+    return obj->generation;
 }
-static void sampler_pool_register(CPU* c, NvnObjKind source_kind, const char* source_name) {
+static uint32_t sampler_pool_register(CPU* c, NvnObjKind source_kind, const char* source_name) {
     uint64_t at;
-    if (!descriptor_destination(c, NVN_OBJ_SAMPLER_POOL, "sampler registration", NVN_SAMPLER_DESCRIPTOR_BYTES, &at)) return;
+    const uint32_t generation = descriptor_destination(c, NVN_OBJ_SAMPLER_POOL, "sampler registration",
+                                                       NVN_SAMPLER_DESCRIPTOR_BYTES, &at);
+    if (!generation) return 0;
     NvnSampler* sampler = known_record(c->x[2], source_kind);
     if (!sampler) {
         LOG("nvn-native: sampler registration unknown %s=%llx\n", source_name, (unsigned long long)c->x[2]);
-        return;
+        return 0;
     }
     uint32_t words[NVN_SAMPLER_DESCRIPTOR_WORDS];
     if (!nvn_sampler_descriptor(sampler, &nvn_sampler_device_words, words)) {
         LOG("nvn-native: sampler registration unsupported wrap modes %u,%u,%u %s=%llx\n", sampler->wrap[0],
             sampler->wrap[1], sampler->wrap[2], source_name, (unsigned long long)c->x[2]);
-        return;
+        return 0;
     }
     for (unsigned i = 0; i < NVN_SAMPLER_DESCRIPTOR_WORDS; i++) gw32(at + i * sizeof(uint32_t), words[i]);
+    return generation;
 }
 static void h_sampler_pool_register_sampler(CPU* c, u64 entry) {
     (void)entry;
     objs_lock_take();
-    sampler_pool_register(c, NVN_OBJ_SAMPLER, "sampler");
+    const uint32_t generation = sampler_pool_register(c, NVN_OBJ_SAMPLER, "sampler");
     pm_unlock(&objs_lock);
+    if (generation && nvn_asagiri_active()) nvn_asagiri_object_changed(NVN_OBJ_SAMPLER_POOL, c->x[0], generation);
 }
 static void h_sampler_pool_register_sampler_builder(CPU* c, u64 entry) {
     (void)entry;
     objs_lock_take();
-    sampler_pool_register(c, NVN_OBJ_SAMPLER_BUILDER, "sampler builder");
+    const uint32_t generation = sampler_pool_register(c, NVN_OBJ_SAMPLER_BUILDER, "sampler builder");
     pm_unlock(&objs_lock);
+    if (generation && nvn_asagiri_active()) nvn_asagiri_object_changed(NVN_OBJ_SAMPLER_POOL, c->x[0], generation);
 }
 #define TEXTURE_FORMAT_TABLE_POINTER 0xe03fd40ull
 #define TEXTURE_FORMAT_RECORD_BYTES 0x30u
@@ -2823,29 +2852,31 @@ static int texture_index_remember_cb(void* ctx) {
     return texture_index_remember(remember->pool, pool->native_epoch, remember->mode, remember->index,
                                   remember->texture, texture->native_epoch);
 }
-static void texture_pool_register(CPU* c, NvnTextureDescriptorMode mode) {
+static uint32_t texture_pool_register(CPU* c, NvnTextureDescriptorMode mode) {
     uint64_t at;
-    if (!descriptor_destination(c, NVN_OBJ_TEXTURE_POOL, "texture registration", NVN_TEXTURE_DESCRIPTOR_BYTES, &at)) return;
+    const uint32_t generation = descriptor_destination(c, NVN_OBJ_TEXTURE_POOL, "texture registration",
+                                                       NVN_TEXTURE_DESCRIPTOR_BYTES, &at);
+    if (!generation) return 0;
     TextureRec* texture = known_record(c->x[2], NVN_OBJ_TEXTURE);
     if (!texture) {
         LOG("nvn-native: texture registration unknown texture=%llx\n", (unsigned long long)c->x[2]);
-        return;
+        return 0;
     }
     NvnTextureView* view = c->x[3] ? known_record(c->x[3], NVN_OBJ_TEXTURE_VIEW) : NULL;
     if (c->x[3] && !view) {
         LOG("nvn-native: texture registration unknown view=%llx\n", (unsigned long long)c->x[3]);
-        return;
+        return 0;
     }
     uint32_t format = view && (view->flags & NVN_VIEW_FORMAT) ? view->format : texture->builder.format;
     NvnTextureFormatRecord record;
-    if (!texture_format_record(format, &record)) return;
+    if (!texture_format_record(format, &record)) return 0;
     uint32_t words[NVN_TEXTURE_DESCRIPTOR_WORDS];
     NvnTextureDescriptorResult result =
         nvn_texture_descriptor(texture, view, &nvn_texture_device_words, &record, mode, words);
     if (result != NVN_TEXTURE_DESCRIPTOR_OK) {
         LOG("nvn-native: texture registration invalid descriptor result=%u texture=%llx\n",
             (unsigned)result, (unsigned long long)c->x[2]);
-        return;
+        return 0;
     }
     TextureDescriptorWriteCtx write = {at};
     TextureIndexRememberCtx remember = {c->x[0], c->x[2], (uint32_t)mode, (uint32_t)c->x[1]};
@@ -2855,18 +2886,21 @@ static void texture_pool_register(CPU* c, NvnTextureDescriptorMode mode) {
                   "nvn-native: texture registration index=%u texture=%llx: cannot keep the index map\n",
                   (uint32_t)c->x[1], (unsigned long long)c->x[2]);
     }
+    return generation;
 }
 static void h_texture_pool_register_texture(CPU* c, u64 entry) {
     (void)entry;
     objs_lock_take();
-    texture_pool_register(c, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE);
+    const uint32_t generation = texture_pool_register(c, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE);
     pm_unlock(&objs_lock);
+    if (generation && nvn_asagiri_active()) nvn_asagiri_object_changed(NVN_OBJ_TEXTURE_POOL, c->x[0], generation);
 }
 static void h_texture_pool_register_image(CPU* c, u64 entry) {
     (void)entry;
     objs_lock_take();
-    texture_pool_register(c, NVN_TEXTURE_DESCRIPTOR_MODE_IMAGE);
+    const uint32_t generation = texture_pool_register(c, NVN_TEXTURE_DESCRIPTOR_MODE_IMAGE);
     pm_unlock(&objs_lock);
+    if (generation && nvn_asagiri_active()) nvn_asagiri_object_changed(NVN_OBJ_TEXTURE_POOL, c->x[0], generation);
 }
 #define TEXTURE_GETTER(name, value) \
     static void h_texture_get_##name(CPU* c, u64 entry) { \
@@ -3714,6 +3748,7 @@ static void h_command_buffer_end_recording(CPU* c, u64 entry) {
     uint64_t handle = 0;
     if (cb && cb->recording) {
         cb->recording = 0;
+        if (g_nvn_asagiri_native && !cb->open.has_call) nvn_oplist_preserialize(&cb->open);
         pm_lock(&lists_lock);
         handle = nvn_list_publish(&lists, &cb->open);
         if (!handle) fatal("nvn-native: out of memory for a command list\n");
@@ -5233,8 +5268,19 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
                         pm_unlock(&lists_lock);
                         command_dropped(cb, name, "handle is not a live list", op.handle);
                     } else {
-                        if (command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op))
-                            command_pool_track(cb, target, 0, 1u);
+                        if (command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op)) {
+                            if (g_nvn_asagiri_native && target->call_depth < NVN_CALL_DEPTH_MAX) {
+                                if (target->has_texture_pool) {
+                                    cb->texture_pool = target->last_texture_pool.pool;
+                                    cb->texture_pool_generation = target->last_texture_pool.generation;
+                                    cb->texture_pool_native_epoch = target->last_texture_pool.native_epoch;
+                                }
+                            } else {
+                                command_pool_track(cb, target, 0, 1u);
+                            }
+                        } else {
+                            nvn_list_unref(&lists, op.handle);
+                        }
                         pm_unlock(&lists_lock);
                     }
                 }
@@ -7741,7 +7787,7 @@ typedef struct {
     NvnPendingFrame frame;
     NvnFrameKind kind;
     uint64_t queue, window, texture;
-    uint32_t window_generation, texture_generation, index;
+    uint32_t window_generation, texture_generation, texture_native_epoch, index;
     int window_origin_flip;
     GpuChannel* channel; /* the private channel of the queue, used on the GPU thread only */
     uint32_t* init_words; /* the queue's macro code, copied so that it outlives the record */
@@ -7752,7 +7798,7 @@ typedef struct {
 typedef struct {
     NvnFrameKind kind;
     uint64_t window, texture;
-    uint32_t window_generation, texture_generation, index;
+    uint32_t window_generation, texture_generation, texture_native_epoch, index;
     int window_origin_flip;
 } FrameTarget;
 #define FRAME_LOG_LIMIT 4u           /* log lines for the faults of the frame job */
@@ -7776,7 +7822,7 @@ static void frame_begin(void) {
     if (g_renderer->stream_run) g_renderer->stream_run(1);
     if (g_renderer->mem_may_have_changed) g_renderer->mem_may_have_changed();
 }
-static void frame_read_parts(const FrameJob* job, FrameParts* parts) {
+static void frame_read_parts(const FrameJob* job, FrameParts* parts, int native) {
     *parts = (FrameParts){0};
     objs_lock_take();
     NvnObj* wo = nvn_objtab_valid(&objs, job->window, job->window_generation) ? nvn_objtab_find(&objs, job->window) : NULL;
@@ -7788,11 +7834,14 @@ static void frame_read_parts(const FrameJob* job, FrameParts* parts) {
     NvnObj* to = nvn_objtab_valid(&objs, job->texture, job->texture_generation)
                      ? nvn_objtab_find(&objs, job->texture) : NULL;
     TextureRec* texture = to && to->kind == NVN_OBJ_TEXTURE ? to->data : NULL;
+    /* Finalize keeps the legacy record readable. Reinitializing it in place changes only the native epoch. */
+    if (texture && native && (to->native_finalized || to->native_epoch != job->texture_native_epoch)) texture = NULL;
     if (texture) {
         parts->texture = *texture;
         parts->texture_valid = 1;
-        MemoryPoolRec* pool = known_record(texture->builder.pool, NVN_OBJ_MEMORY_POOL);
-        if (pool) {
+        NvnObj* po = nvn_objtab_find(&objs, texture->builder.pool);
+        MemoryPoolRec* pool = po && po->kind == NVN_OBJ_MEMORY_POOL ? po->data : NULL;
+        if (pool && (!native || po->generation == texture->pool_generation)) {
             parts->pool_valid = 1;
             parts->pool_storage = pool->storage;
         }
@@ -7850,36 +7899,25 @@ static void blend_targets_line(const FrameJob* job, const NvnBlendSlots* blend) 
     memset(binds, 0, sizeof binds);
     replaced = 0;
 }
-static int frame_replay_lists(const FrameJob* job, NvnReplayStats* stats, uint64_t* dispatches,
-                              uint32_t* dispatch_refusals) {
+static void frame_replay_lists_legacy(const FrameJob* job, NvnReplayStats* stats, uint64_t* dispatches,
+                                      uint32_t* dispatch_refusals) {
     NvnNativeReplayHost host = {job->channel, NVN_REPLAY_CLIP_LIMIT};
     NvnReplayEnv env;
     nvn_native_replay_env(&host, job->window_origin_flip, &env);
-    const int submitted =
-        job->kind == NVN_FRAME_PRESENT
-            ? nvn_asagiri_submit_frame(job->frame.handles, job->frame.handle_count, 1, job->texture,
-                                       job->texture_generation)
-            : 0;
-    if (submitted) {
-        host.dispatches = 0;
-        host.dispatch_refusals = 0;
-    } else {
-        for (uint32_t i = 0; i < job->frame.handle_count; i++) {
-            const NvnOpList* list = replay_host_find_list(&host, job->frame.handles[i]);
-            if (!list) {
-                stats->faults++;
-                LOG_LIMIT(FRAME_LOG_LIMIT, "nvn-native: frame handle=%llx is not a live list\n",
-                          (unsigned long long)job->frame.handles[i]);
-                continue;
-            }
-            nvn_replay_list(&env, list, stats);
+    for (uint32_t i = 0; i < job->frame.handle_count; i++) {
+        const NvnOpList* list = replay_host_find_list(&host, job->frame.handles[i]);
+        if (!list) {
+            stats->faults++;
+            LOG_LIMIT(FRAME_LOG_LIMIT, "nvn-native: frame handle=%llx is not a live list\n",
+                      (unsigned long long)job->frame.handles[i]);
+            continue;
         }
+        nvn_replay_list(&env, list, stats);
     }
     replay_vk_leave(&host);
     if (g_nvn_blend_targets) blend_targets_line(job, &host.blend);
     if (dispatches) *dispatches = host.dispatches;
     if (dispatch_refusals) *dispatch_refusals = host.dispatch_refusals;
-    return submitted;
 }
 /* The selftest replays one command list on its private channel. The host state is large, so it lives on the heap for
    this one call. GPU thread only. */
@@ -7921,35 +7959,7 @@ static void frame_end(const FrameJob* job) {
     }
     if (g_renderer->stream_run) g_renderer->stream_run(0);
 }
-/* The present crop rectangle from a window crop, or NULL when it does not fit i32 (then the whole image shows). */
-static const int32_t* frame_present_crop(const NvnWindowCrop* crop, int32_t out[4]) {
-    if (!crop || !out) return NULL;
-    if (crop->x > INT32_MAX || crop->y > INT32_MAX || crop->width > INT32_MAX || crop->height > INT32_MAX) return NULL;
-    if (crop->x > (uint32_t)INT32_MAX - crop->width || crop->y > (uint32_t)INT32_MAX - crop->height) return NULL;
-    out[0] = (int32_t)crop->x;
-    out[1] = (int32_t)crop->y;
-    out[2] = (int32_t)(crop->x + crop->width);
-    out[3] = (int32_t)(crop->y + crop->height);
-    return out;
-}
-/* The GPU-thread present path of a frame Asagiri accepted: falls back to the legacy present_buffer when Asagiri
-   cannot give its present target, and always advances the frame markers. */
-static int frame_show_asagiri(const FrameParts* parts) {
-    int32_t crop[4];
-    if (!nvn_asagiri_present_frame(frame_present_crop(&parts->crop, crop)) && parts->window_valid &&
-        parts->texture_valid && parts->pool_valid && g_renderer->present_buffer) {
-        NvnPresentArgs args;
-        if (nvn_window_present_args(&parts->texture, parts->pool_storage, &parts->crop, &args))
-            g_renderer->present_buffer(args.cpu_addr, args.w, args.h, args.pitch, args.layout, args.bhl, args.fmt,
-                                       args.crop, 0);
-    }
-    __atomic_add_fetch(&g_frames, 1, __ATOMIC_RELAXED);
-    cheats_frame();
-    SNX_FRAME_MARK();
-    return 1;
-}
-static int frame_show(const FrameJob* job, const FrameParts* parts, int submitted) {
-    if (submitted) return frame_show_asagiri(parts);
+static int frame_show(const FrameJob* job, const FrameParts* parts) {
     if (!parts->window_valid || !parts->texture_valid || !parts->pool_valid) return 0;
     NvnPresentArgs args;
     if (!nvn_window_present_args(&parts->texture, parts->pool_storage, &parts->crop, &args)) {
@@ -7964,9 +7974,6 @@ static int frame_show(const FrameJob* job, const FrameParts* parts, int submitte
         return 0;
     }
     g_renderer->present_buffer(args.cpu_addr, args.w, args.h, args.pitch, args.layout, args.bhl, args.fmt, args.crop, 0);
-    __atomic_add_fetch(&g_frames, 1, __ATOMIC_RELAXED);
-    cheats_frame();
-    SNX_FRAME_MARK();
     return 1;
 }
 static void frame_finish(FrameJob* job) {
@@ -8222,6 +8229,74 @@ static void perf_line(void) {
     LOG("%s\n", line);
 }
 
+/* Only the first job carries the queue macro stream. Save it on the GPU
+   thread until this channel first needs Maxwell replay. */
+typedef struct {
+    uint32_t* words;
+    uint32_t count;
+} DeferredInit;
+static DeferredInit asagiri_deferred_init[GPU_CHANNELS];
+
+void nvn_native_clear_deferred_init(void) {
+    for (unsigned i = 0; i < GPU_CHANNELS; ++i) free(asagiri_deferred_init[i].words);
+    memset(asagiri_deferred_init, 0, sizeof asagiri_deferred_init);
+}
+
+static int frame_asagiri(FrameJob* job, FrameParts* parts, int* shown) {
+    if (!nvn_asagiri_active() || nvn_asagiri_fallen_back()) return 0;
+    const u32 id = job->channel->id;
+    if (id >= GPU_CHANNELS) return 0;
+    const int present = job->kind == NVN_FRAME_PRESENT;
+    if (present) frame_read_parts(job, parts, 1);
+    const int target = present && parts->window_valid && parts->texture_valid && parts->pool_valid;
+    if (job->frame.handle_count || target) {
+        NvnAsagiriSubmitReq req = {.handles = job->frame.handles, .count = job->frame.handle_count,
+                                   .is_frame_last = present, .has_syncpoint = 1, .syncpoint_id = id};
+        if (target) {
+            /* A present can close a frame whose lists all went out in earlier flushes. */
+            req.present_texture = job->texture;
+            req.present_generation = job->texture_generation;
+            req.presented = shown;
+            const NvnWindowCrop* crop = &parts->crop;
+            const u64 right = (u64)crop->x + crop->width, bottom = (u64)crop->y + crop->height;
+            if (right <= INT32_MAX && bottom <= INT32_MAX) {
+                req.present_crop[0] = (int32_t)crop->x;
+                req.present_crop[1] = (int32_t)crop->y;
+                req.present_crop[2] = (int32_t)right;
+                req.present_crop[3] = (int32_t)bottom;
+            }
+        }
+        if (!nvn_asagiri_submit_frame_ex(&req)) {
+            nvn_asagiri_drain_queue();
+            return 0;
+        }
+        /* The guest could have replaced the window, texture or backing pool during the frame_done wait. */
+        if (target && !*shown) frame_read_parts(job, parts, 1);
+    } else {
+        nvn_asagiri_drain_queue();
+        syncpt_incr(id);
+    }
+    if (job->init_word_count) {
+        free(asagiri_deferred_init[id].words);
+        asagiri_deferred_init[id] = (DeferredInit){job->init_words, job->init_word_count};
+        job->init_words = NULL;
+        job->init_word_count = 0;
+    }
+    return 1;
+}
+
+static void frame_legacy_init(const FrameJob* job) {
+    const u32 id = job->channel->id;
+    if (id < GPU_CHANNELS && asagiri_deferred_init[id].count) {
+        DeferredInit* init = &asagiri_deferred_init[id];
+        const FrameJob saved = {.channel = job->channel, .init_words = init->words, .init_word_count = init->count};
+        frame_replay_init(&saved);
+        free(init->words);
+        *init = (DeferredInit){0};
+    }
+    frame_replay_init(job);
+}
+
 static void frame_run(void* arg) {
     FrameJob* job = arg;
     static uint32_t frame_jobs, flush_jobs; /* only the GPU thread runs the frame jobs */
@@ -8231,19 +8306,25 @@ static void frame_run(void* arg) {
     const u64 perf_start = g_perf_times ? plat_ns() : 0;
     if (g_perf_probes) perf_who_set(PTH_GPU); /* PERF-32's label for the GPU thread */
     if (perf_start) perf_time_add(&g_perf, PT_POST_START, (uint32_t)((uint32_t)perf_start - job->post_ns));
-    frame_begin();
     FrameParts parts = {0};
+    int shown = 0;
+    /* The native handoff can show the image inside frame_asagiri. Dequeue its sample exactly once. */
+    if (g_latency_probe && !flush && !latency_take(&g_latency, &g_lat_next)) g_lat_next.no = 0;
+    const int submitted = frame_asagiri(job, &parts, &shown);
+    if (!submitted) frame_begin();
     if (!flush) {
-        frame_read_parts(job, &parts);
+        if (!submitted) frame_read_parts(job, &parts, 0);
         frame_first_log(job, &parts);
     }
-    frame_replay_init(job);
-    if (!flush) frame_set_target(job, &parts);
     NvnReplayStats stats = {0};
     uint64_t dispatches = 0;
     uint32_t dispatch_refusals = 0;
-    const int submitted = frame_replay_lists(job, &stats, &dispatches, &dispatch_refusals);
-    frame_end(job);
+    if (!submitted) {
+        frame_legacy_init(job);
+        if (!flush) frame_set_target(job, &parts);
+        frame_replay_lists_legacy(job, &stats, &dispatches, &dispatch_refusals);
+        frame_end(job);
+    }
     if (perf_start) {
         const u64 end = plat_ns();
         perf_time_add(&g_perf, PT_START_END, end - perf_start);
@@ -8251,8 +8332,16 @@ static void frame_run(void* arg) {
     }
     if (measure) nvn_measure_native_gpu(plat_ns() - measure_t0);
     const u64 perf_show = perf_start && !flush ? plat_ns() : 0;
-    if (g_latency_probe && !flush && !latency_take(&g_latency, &g_lat_next)) g_lat_next.no = 0;
-    int shown = flush ? 0 : frame_show(job, &parts, submitted);
+    if (!flush) {
+        /* An accepted submission owns the syncpoint even when the renderer
+           cannot supply a display image. Only the display step falls back. */
+        if (!submitted || !shown) shown = frame_show(job, &parts);
+        if (submitted || shown) {
+            __atomic_add_fetch(&g_frames, 1, __ATOMIC_RELAXED);
+            cheats_frame();
+            SNX_FRAME_MARK();
+        }
+    }
     if (perf_show) perf_time_add(&g_perf, PT_SHOW, plat_ns() - perf_show);
     uint32_t list_count = job->frame.handle_count;
     uint32_t fences = job->frame.token_count;
@@ -8277,11 +8366,57 @@ static int queue_origin_flip(const QueueRec* q) {
     const DeviceRec* device = known_record(q->builder.device, NVN_OBJ_DEVICE);
     return device && device->window_origin == 1;
 }
+#define SYNC_NOTIFY_STACK_MAX 16u
+typedef struct {
+    uint64_t addr;
+    uint32_t generation;
+} SyncNotifyItem;
+typedef struct {
+    SyncNotifyItem stack[SYNC_NOTIFY_STACK_MAX];
+    SyncNotifyItem* heap;
+    uint32_t count, cap;
+    int active;
+} SyncNotifyBatch;
+
+/* The GPU worker can take the frame as soon as it is posted. Keep only the
+   object identities needed for callbacks after both locks are released. */
+static void sync_notify_init(SyncNotifyBatch* b) {
+    b->active = nvn_asagiri_active();
+    b->count = 0;
+    b->cap = SYNC_NOTIFY_STACK_MAX;
+    b->heap = NULL;
+}
+
+static void sync_notify_add(SyncNotifyBatch* b, uint64_t addr, uint32_t generation) {
+    if (!b->active || !addr || !generation) return;
+    if (b->count == b->cap) {
+        const uint32_t cap = b->cap * 2u;
+        SyncNotifyItem* items = cap ? realloc(b->heap, cap * sizeof *items) : NULL;
+        if (!items) {
+            LOG_LIMIT(1, "nvn-native: cannot store a sync notification\n");
+            return;
+        }
+        if (!b->heap) memcpy(items, b->stack, sizeof b->stack);
+        b->heap = items;
+        b->cap = cap;
+    }
+    (b->heap ? b->heap : b->stack)[b->count++] = (SyncNotifyItem){addr, generation};
+}
+
+static void sync_notify_flush(SyncNotifyBatch* b) {
+    if (!b->active) return;
+    const SyncNotifyItem* items = b->heap ? b->heap : b->stack;
+    for (uint32_t i = 0; i < b->count; i++)
+        nvn_asagiri_object_changed(NVN_OBJ_SYNC, items[i].addr, items[i].generation);
+    free(b->heap);
+}
+
 /* Posts the pending frame of a queue as a job: one syncpoint increment, the value to the newest fence of each token,
    the init words once. Caller holds objs_lock and calls gpu_call with the result before the unlock, so the fence and
    its job enter the GPU queue in that order. Lock order: objs_lock, then lists_lock, then g_qlk; never take objs_lock
    with lists_lock or g_qlk held. */
-static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget* target) {
+static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget* target,
+                                  SyncNotifyBatch* notify) {
     FrameJob* job = malloc(sizeof *job);
     if (!job) fatal("nvn-native: out of memory for the frame job of a queue\n");
     *job = (FrameJob){0};
@@ -8292,6 +8427,7 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
     job->window_generation = target->window_generation;
     job->texture = target->texture;
     job->texture_generation = target->texture_generation;
+    job->texture_native_epoch = target->texture_native_epoch;
     job->index = target->index;
     job->window_origin_flip = target->kind == NVN_FRAME_PRESENT ? target->window_origin_flip : queue_origin_flip(q);
     job->channel = q->channel;
@@ -8328,6 +8464,7 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
         sync->value = value;
         sync->state = NVN_SYNC_FENCED;
         if (g_perf_overlap) nvn_overlap_sync_set(&overlap_table, token->sync, sync->serial, has_early, early);
+        sync_notify_add(notify, token->sync, token->generation);
     }
     frames_in_flight++;
     if (g_perf_overlap && frames_in_flight > overlap_in_flight) overlap_in_flight = frames_in_flight;
@@ -8341,11 +8478,11 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
    to 1 when a fence token has FLUSH_FOR_CPU. Caller holds objs_lock and lists_lock, after the lists were added. */
 static uint64_t scan_ops, scan_marked; /* PERF-33: the ops walked whole and read by mark, under lists_lock */
 static void queue_scan_list(u64 queue_addr, QueueRec* q, const char* name, const NvnOpList* list, uint64_t list_handle,
-                            uint32_t depth, int* flush);
+                            uint32_t depth, int* flush, SyncNotifyBatch* notify);
 /* one op of a list as the submit's scan handles it, from the walk or from a mark: a fence's token, a wait's check, a
    call's target scanned in place */
 static void queue_scan_op(u64 queue_addr, QueueRec* q, const char* name, uint64_t list_handle, uint32_t depth,
-                          int* flush, const NvnOpHeader header, const void* payload) {
+                          int* flush, const NvnOpHeader header, const void* payload, SyncNotifyBatch* notify) {
     if (header.code == NVN_OP_FENCE_SYNC) {
         const NvnOpFenceSync* op = payload;
         NvnObj* so = nvn_objtab_valid(&objs, op->sync, op->generation) ? nvn_objtab_find(&objs, op->sync) : NULL;
@@ -8365,6 +8502,7 @@ static void queue_scan_op(u64 queue_addr, QueueRec* q, const char* name, uint64_
                 sync->serial = serial;
                 sync->syncpoint = q->channel_id;
                 sync->state = NVN_SYNC_PENDING;
+                sync_notify_add(notify, op->sync, op->generation);
                 if (op->flags & NVN_QUEUE_FENCE_FLUSH_FOR_CPU) *flush = 1;
             }
         }
@@ -8399,13 +8537,13 @@ static void queue_scan_op(u64 queue_addr, QueueRec* q, const char* name, uint64_
                       (unsigned long long)op->handle);
             return; /* the next op, as the walk's continue */
         }
-        queue_scan_list(queue_addr, q, name, target, op->handle, depth + 1, flush);
+        queue_scan_list(queue_addr, q, name, target, op->handle, depth + 1, flush, notify);
     }
 }
 /* SNX_ARCEUS_PERF_SCAN=1 (PERF-33 part 2): a list with all its marks is read at them, in list order, as the walk would
    reach them. Any other list, and a call's target without its marks, is walked whole as before */
 static void queue_scan_list(u64 queue_addr, QueueRec* q, const char* name, const NvnOpList* list, uint64_t list_handle,
-                            uint32_t depth, int* flush) {
+                            uint32_t depth, int* flush, SyncNotifyBatch* notify) {
     size_t pos = 0;
     NvnOpHeader header;
     const void* payload;
@@ -8414,13 +8552,13 @@ static void queue_scan_list(u64 queue_addr, QueueRec* q, const char* name, const
             pos = list->marks[i];
             if (!nvn_oplist_next(list, &pos, &header, &payload)) break;
             if (g_perf_probes) scan_marked++;
-            queue_scan_op(queue_addr, q, name, list_handle, depth, flush, header, payload);
+            queue_scan_op(queue_addr, q, name, list_handle, depth, flush, header, payload, notify);
         }
         return;
     }
     while (nvn_oplist_next(list, &pos, &header, &payload)) {
         if (g_perf_probes) scan_ops++;
-        queue_scan_op(queue_addr, q, name, list_handle, depth, flush, header, payload);
+        queue_scan_op(queue_addr, q, name, list_handle, depth, flush, header, payload, notify);
     }
 }
 
@@ -8433,6 +8571,8 @@ static void queue_submit_commands(CPU* c, u64 entry) {
     static const char* const name = "nvnQueueSubmitCommands";
     const uint64_t t0 = g_perf_probes ? plat_ns() : 0; /* PERF-33: the lock's wait, the add and the scan apart */
     FrameJob* job = NULL;
+    SyncNotifyBatch notify;
+    sync_notify_init(&notify);
     objs_lock_take();
     const uint64_t t1 = t0 ? plat_ns() : 0;
     if (t0) perf_handoff_time(&g_perf_handoff, PH_SUBMIT_LOCK, t1 - t0, 0, 0);
@@ -8482,7 +8622,7 @@ static void queue_submit_commands(CPU* c, u64 entry) {
         const uint64_t ops0 = scan_ops, marked0 = scan_marked;
         for (uint32_t i = 0; i < handle_count; i++) {
             const NvnOpList* list = nvn_list_find(&lists, handles[i]);
-            if (list) queue_scan_list(c->x[0], q, name, list, handles[i], 0, &flush);
+            if (list) queue_scan_list(c->x[0], q, name, list, handles[i], 0, &flush, &notify);
         }
         if (t0)
             perf_handoff_time(&g_perf_handoff, PH_SUBMIT_SCAN, plat_ns() - t3, scan_ops - ops0, scan_marked - marked0);
@@ -8492,11 +8632,12 @@ static void queue_submit_commands(CPU* c, u64 entry) {
     pm_unlock(&lists_lock);
     if (flush && !nvn_frame_is_empty(&q->pending)) {
         const FrameTarget target = {.kind = NVN_FRAME_FLUSH};
-        job = queue_post_frame(c->x[0], q, &target);
+        job = queue_post_frame(c->x[0], q, &target, &notify);
     }
     if (handles != stack_handles) free(handles);
     if (job) gpu_call(frame_run, job, NULL, 0);
     pm_unlock(&objs_lock);
+    sync_notify_flush(&notify);
 }
 
 /* nvnQueueFenceSync(queue, sync, condition, flags): a token in the pending frame, or the syncpoint value of the
@@ -8506,6 +8647,8 @@ static void queue_fence_sync(CPU* c, u64 entry) {
     static const char* const name = "nvnQueueFenceSync";
     const uint32_t flags = (uint32_t)c->x[3];
     FrameJob* job = NULL;
+    SyncNotifyBatch notify;
+    sync_notify_init(&notify);
     objs_lock_take();
     QueueRec* q = queue_rec(c->x[0], name);
     if (!q) {
@@ -8538,9 +8681,10 @@ static void queue_fence_sync(CPU* c, u64 entry) {
         sync->serial = serial;
         sync->syncpoint = q->channel_id;
         sync->state = NVN_SYNC_PENDING;
+        sync_notify_add(&notify, c->x[1], so->generation);
         if (flags & NVN_QUEUE_FENCE_FLUSH_FOR_CPU) {
             const FrameTarget target = {.kind = NVN_FRAME_FLUSH};
-            job = queue_post_frame(c->x[0], q, &target);
+            job = queue_post_frame(c->x[0], q, &target, &notify);
         }
     } else {
         sync->serial = fence_serial_next(sync); /* a newer fence replaces a token that another frame still holds */
@@ -8553,10 +8697,12 @@ static void queue_fence_sync(CPU* c, u64 entry) {
             nvn_overlap_sync_set(&overlap_table, c->x[1], sync->serial, has, early);
         }
         sync->state = NVN_SYNC_FENCED;
+        sync_notify_add(&notify, c->x[1], so->generation);
         pc_broadcast(&frame_done_cv); /* a PENDING waiter of an older token now sees the fence */
     }
     if (job) gpu_call(frame_run, job, NULL, 0);
     pm_unlock(&objs_lock);
+    sync_notify_flush(&notify);
 }
 
 /* nvnQueueWaitSync(queue, sync): the host has one GPU worker (gpu.c, gpu_call), and the frame jobs and calls run on it
@@ -8595,14 +8741,17 @@ static void h_queue_flush(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnQueueFlush";
     FrameJob* job = NULL;
+    SyncNotifyBatch notify;
+    sync_notify_init(&notify);
     objs_lock_take();
     QueueRec* q = queue_rec(c->x[0], name);
     if (q && !nvn_frame_is_empty(&q->pending)) {
         const FrameTarget target = {.kind = NVN_FRAME_FLUSH};
-        job = queue_post_frame(c->x[0], q, &target);
+        job = queue_post_frame(c->x[0], q, &target, &notify);
     }
     if (job) gpu_call(frame_run, job, NULL, 0);
     pm_unlock(&objs_lock);
+    sync_notify_flush(&notify);
 }
 /* nvnQueueFinish: posts the pending frame and waits for the last posted syncpoint value, so the GPU work and its
    releases are done. The wait runs without objs_lock. */
@@ -8612,11 +8761,13 @@ static void h_queue_finish(CPU* c, u64 entry) {
     FrameJob* job = NULL;
     uint32_t id = 0, value = 0;
     int wait = 0;
+    SyncNotifyBatch notify;
+    sync_notify_init(&notify);
     objs_lock_take();
     QueueRec* q = queue_rec(c->x[0], name);
     if (q && !nvn_frame_is_empty(&q->pending)) {
         const FrameTarget target = {.kind = NVN_FRAME_FLUSH};
-        job = queue_post_frame(c->x[0], q, &target);
+        job = queue_post_frame(c->x[0], q, &target, &notify);
     }
     if (q && q->has_posted) {
         id = q->channel_id;
@@ -8625,6 +8776,7 @@ static void h_queue_finish(CPU* c, u64 entry) {
     }
     if (job) gpu_call(frame_run, job, NULL, 0);
     pm_unlock(&objs_lock);
+    sync_notify_flush(&notify);
     if (wait) {
         const u64 wait_start = handler_wait_start();
         syncpt_wait(id, value, -1);
@@ -8674,6 +8826,8 @@ static void queue_present_texture(CPU* c, u64 entry) {
     static const char* const name = "nvnQueuePresentTexture";
     const u64 queue_addr = c->x[0], window_addr = c->x[1];
     int32_t index = (int32_t)c->x[2];
+    SyncNotifyBatch notify;
+    sync_notify_init(&notify);
     objs_lock_take();
     QueueRec* q = known_record(queue_addr, NVN_OBJ_QUEUE);
     NvnObj* wo = nvn_objtab_find(&objs, window_addr);
@@ -8694,12 +8848,14 @@ static void queue_present_texture(CPU* c, u64 entry) {
     target.texture = window->textures[index];
     NvnObj* to = nvn_objtab_find(&objs, target.texture);
     target.texture_generation = to ? to->generation : 0;
+    target.texture_native_epoch = to ? to->native_epoch : 0;
     target.index = (uint32_t)index;
     const DeviceRec* device = known_record(window->device, NVN_OBJ_DEVICE);
     target.window_origin_flip = device && device->window_origin == 1;
-    FrameJob* job = queue_post_frame(queue_addr, q, &target);
+    FrameJob* job = queue_post_frame(queue_addr, q, &target, &notify);
     gpu_call(frame_run, job, NULL, 0);
     pm_unlock(&objs_lock);
+    sync_notify_flush(&notify);
 }
 
 /* SNX_ARCEUS_PERF_PROBES (PERF-33): the three handlers of the frame hand-off, each timed whole */
@@ -9532,6 +9688,11 @@ static void bootstrap_native(CPU* c, u64 entry) {
 }
 
 void nvn_native_init(void) {
+#if !defined(SNX_HAVE_ASAGIRI) || !SNX_HAVE_ASAGIRI
+    /* Only a build with the renderer can consume native command lists. */
+    g_nvn_asagiri_native = 0;
+#endif
+    nvn_native_clear_deferred_init();
     const char* perf_ops = getenv("SNX_ARCEUS_PERF_OPS");
     g_perf_ops = perf_ops && !strcmp(perf_ops, "1");
     if (g_settings.nvn_legacy) return;

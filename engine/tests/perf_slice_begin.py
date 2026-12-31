@@ -46,9 +46,9 @@ static int vk_render_is_open(void) { return open; }
 static void vk_frame_next(void) { advances++; }
 enum { SW_SLICE = 7 };
 static void perf_submit_why(int why) { assert(why == SW_SLICE); reasons++; }
-static void submit(void* wait, void* wait2, void* signal, int land) {
+static void submit(void* wait, void* signal, int land) {
     Frame* f = &g_fr[g_cur];
-    assert(!wait && !wait2 && !signal && land && f->recording && reasons == submits + 1);
+    assert(!wait && !signal && land && f->recording && reasons == submits + 1);
     submits++;
 ''' + tail + "}\n" + begin + check + r'''
 static void reset(int mode) {

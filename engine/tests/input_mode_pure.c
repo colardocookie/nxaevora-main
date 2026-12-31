@@ -305,6 +305,74 @@ static void test_merge_player1(void) {
     }
 }
 
+static void test_pad_hotplug(void) {
+    int release = -1;
+
+    /* T1: Non-Apple Auto, launch unplugged (KEYBOARD_MOUSE) then hot-plug DualSense -> CONTROLLER + release */
+    int mode = input_mode_resolve_for_platform(INPUT_MODE_AUTO, 0, 0);
+    check(mode == INPUT_MODE_KEYBOARD_MOUSE, "T1: start unplugged in keyboard and mouse");
+    mode = input_mode_pad_change_for_platform(INPUT_MODE_AUTO, mode, 1, 0, &release);
+    check(mode == INPUT_MODE_CONTROLLER && release == 1, "T1: hot-plug switches Auto to controller and releases");
+    check(input_mode_accept(mode, INPUT_CLASS_GAMEPAD) == 1, "T1: hot-plugged gamepad accepted");
+    check(input_mode_want_mouse_capture(mode, 1, 0, 0, 0, 0, 0, 1) == 1, "T1: controller hides pointer in gameplay");
+
+    /* T2: Non-Apple Auto, second pad or duplicate GAMEPAD_ADDED event -> stays CONTROLLER, no release */
+    release = -1;
+    mode = input_mode_pad_change_for_platform(INPUT_MODE_AUTO, mode, 1, 0, &release);
+    check(mode == INPUT_MODE_CONTROLLER && release == 0, "T2: already connected keeps controller without release");
+
+    /* T3: Non-Apple Auto, unplug last pad -> KEYBOARD_MOUSE + release, cursor reappears */
+    release = -1;
+    mode = input_mode_pad_change_for_platform(INPUT_MODE_AUTO, mode, 0, 0, &release);
+    check(mode == INPUT_MODE_KEYBOARD_MOUSE && release == 1, "T3: unplug switches Auto back to keyboard and mouse");
+    check(input_mode_accept(mode, INPUT_CLASS_KEY) == 1 && input_mode_accept(mode, INPUT_CLASS_MOUSE) == 1,
+          "T3: keyboard and mouse accepted after unplug");
+    check(input_mode_want_mouse_capture(mode, 0, 1, 0, 0, 0, 0, 1) == 0, "T3: pointer reappears after unplug");
+
+    /* T4: Apple Auto (BOTH) stays BOTH across hot-plug and unplug with zero release */
+    mode = input_mode_resolve_for_platform(INPUT_MODE_AUTO, 0, 1);
+    release = -1;
+    mode = input_mode_pad_change_for_platform(INPUT_MODE_AUTO, mode, 1, 1, &release);
+    check(mode == INPUT_MODE_BOTH && release == 0, "T4: Apple Auto hot-plug stays BOTH without release");
+    release = -1;
+    mode = input_mode_pad_change_for_platform(INPUT_MODE_AUTO, mode, 0, 1, &release);
+    check(mode == INPUT_MODE_BOTH && release == 0, "T4: Apple Auto unplug stays BOTH without release");
+
+    /* T5: Explicit Keyboard and mouse ignores hot-plug and unplug */
+    release = -1;
+    mode = input_mode_pad_change_for_platform(INPUT_MODE_KEYBOARD_MOUSE, INPUT_MODE_KEYBOARD_MOUSE, 1, 0, &release);
+    check(mode == INPUT_MODE_KEYBOARD_MOUSE && release == 0, "T5: explicit keyboard ignores hot-plug");
+    release = -1;
+    mode = input_mode_pad_change_for_platform(INPUT_MODE_KEYBOARD_MOUSE, INPUT_MODE_KEYBOARD_MOUSE, 0, 0, &release);
+    check(mode == INPUT_MODE_KEYBOARD_MOUSE && release == 0, "T5: explicit keyboard ignores unplug");
+
+    /* T6: Explicit Controller stays Controller across unplug and replug, preserving menu fallback */
+    release = -1;
+    mode = input_mode_pad_change_for_platform(INPUT_MODE_CONTROLLER, INPUT_MODE_CONTROLLER, 0, 0, &release);
+    check(mode == INPUT_MODE_CONTROLLER && release == 0, "T6: explicit controller ignores unplug");
+    check(input_mode_menu_accept(mode, INPUT_CLASS_KEY, 0) == 1, "T6: explicit controller menu fallback intact");
+    release = -1;
+    mode = input_mode_pad_change_for_platform(INPUT_MODE_CONTROLLER, INPUT_MODE_CONTROLLER, 1, 0, &release);
+    check(mode == INPUT_MODE_CONTROLLER && release == 0, "T6: explicit controller ignores replug");
+
+    /* T7: Host wrapper matches platform policy and handles NULL release_out */
+    release = -1;
+#ifdef __APPLE__
+    mode = input_mode_pad_change(INPUT_MODE_AUTO, INPUT_MODE_BOTH, 1, &release);
+    check(mode == INPUT_MODE_BOTH && release == 0, "T7: host Apple Auto hot-plug stays BOTH");
+    check(input_mode_pad_change(INPUT_MODE_AUTO, INPUT_MODE_BOTH, 0, NULL) == INPUT_MODE_BOTH,
+          "T7: host Apple NULL release_out safe");
+#else
+    mode = input_mode_pad_change(INPUT_MODE_AUTO, INPUT_MODE_KEYBOARD_MOUSE, 1, &release);
+    check(mode == INPUT_MODE_CONTROLLER && release == 1, "T7: host non-Apple Auto hot-plug switches to controller");
+    release = -1;
+    mode = input_mode_pad_change(INPUT_MODE_AUTO, mode, 0, &release);
+    check(mode == INPUT_MODE_KEYBOARD_MOUSE && release == 1, "T7: host non-Apple Auto unplug switches to keyboard");
+    check(input_mode_pad_change(INPUT_MODE_AUTO, INPUT_MODE_KEYBOARD_MOUSE, 1, NULL) == INPUT_MODE_CONTROLLER,
+          "T7: host non-Apple NULL release_out safe");
+#endif
+}
+
 int main(void) {
     check(input_mac_taps_enabled_for(NULL, 1), "macOS default short taps on when unset");
     check(input_mac_taps_enabled_for("1", 1), "macOS default short taps enabled");
@@ -328,5 +396,6 @@ int main(void) {
     test_accept_and_menu();
     test_mouse_capture();
     test_merge_player1();
+    test_pad_hotplug();
     return 0;
 }

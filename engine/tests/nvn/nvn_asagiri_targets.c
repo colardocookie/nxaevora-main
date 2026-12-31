@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
-/* The Asagiri target wrappers, present handoff and fallback (gpu/nvn/nvn_asagiri.c): target acquire/release, the
-   submission's present target, the pending-present queue and the frame_done wakeup, with mocks for Asagiri and
-   Vulkan. */
+/* The Asagiri target wrappers, synthetic emitters, and canonical V4 present handoff (gpu/nvn/nvn_asagiri.c)
+   with mocks for Asagiri and Vulkan. */
 #include "nx/gpu/nvn/nvn_asagiri.h"
 #include <stddef.h>
 #include <stdio.h>
@@ -28,8 +27,11 @@ static asagiri* mock_created;
 static int mock_instance_marker;
 static asagiri_submission mock_submission;
 #define MOCK_STREAM_MAX 256u
-static uint8_t mock_stream[MOCK_STREAM_MAX];
-static uint32_t mock_stream_length;
+static uint8_t mock_stream0[MOCK_STREAM_MAX];
+static uint32_t mock_stream0_length;
+static uint8_t mock_stream1[MOCK_STREAM_MAX];
+static uint32_t mock_stream1_length;
+static int mock_submit_deliver_frame_done;
 
 asagiri_result asagiri_create(const asagiri_create_info* info, asagiri** out_instance) {
     mock_create_calls++;
@@ -51,12 +53,23 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
     (void)instance;
     mock_submit_calls++;
     if (submission) mock_submission = *submission;
-    mock_stream_length = 0;
+    mock_stream0_length = 0;
+    mock_stream1_length = 0;
     if (submission && submission->command_lists && submission->command_list_count > 0) {
-        const asagiri_command_list* list = &submission->command_lists[0];
-        const size_t length = list->length < sizeof mock_stream ? (size_t)list->length : sizeof mock_stream;
-        if (list->data && length) memcpy(mock_stream, list->data, length);
-        mock_stream_length = (uint32_t)length;
+        const asagiri_command_list* list0 = &submission->command_lists[0];
+        const size_t len0 = list0->length < sizeof mock_stream0 ? (size_t)list0->length : sizeof mock_stream0;
+        if (list0->data && len0) memcpy(mock_stream0, list0->data, len0);
+        mock_stream0_length = (uint32_t)len0;
+        if (submission->command_list_count > 1) {
+            const asagiri_command_list* list1 = &submission->command_lists[1];
+            const size_t len1 = list1->length < sizeof mock_stream1 ? (size_t)list1->length : sizeof mock_stream1;
+            if (list1->data && len1) memcpy(mock_stream1, list1->data, len1);
+            mock_stream1_length = (uint32_t)len1;
+        }
+    }
+    if (mock_submit_result == ASAGIRI_RESULT_OK && submission && mock_submit_deliver_frame_done) {
+        mock_info.callbacks.submission_done(NULL, submission->sync_token);
+        mock_info.callbacks.frame_done(NULL, submission->frame_number);
     }
     if (out_reason && mock_submit_result == ASAGIRI_RESULT_UNSUPPORTED) *out_reason = "unsupported";
     return mock_submit_result;
@@ -76,12 +89,6 @@ void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemory
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     *out_properties = &mock_memory_properties;
-}
-
-static int mock_vk_finish_calls, mock_vk_finish_lock_depth;
-void vk_finish(void) {
-    mock_vk_finish_calls++;
-    mock_vk_finish_lock_depth = mock_vk_lock_depth;
 }
 
 #include "nx/gpu/nvn/nvn_asagiri.c"
@@ -127,21 +134,20 @@ static void reset_test_state(void) {
     mock_pc_wait_calls = 0;
     mock_pc_last_cond = NULL;
     mock_pc_wait_hook = NULL;
-    mock_vk_present_external_calls = 0;
-    mock_vk_present_external_result = 1;
-    mock_vk_present_external_image = VK_NULL_HANDLE;
-    mock_vk_present_external_semaphore = VK_NULL_HANDLE;
-    mock_vk_present_external_layout = 0;
-    mock_vk_present_external_width = mock_vk_present_external_height = 0;
-    mock_vk_present_external_transform = 0;
-    mock_vk_present_external_game = 0;
-    mock_vk_finish_calls = 0;
-    mock_vk_finish_lock_depth = -1;
+    mock_present_asagiri_calls = 0;
+    mock_present_asagiri_result = 1;
+    mock_present_asagiri_image = VK_NULL_HANDLE;
+    mock_present_asagiri_semaphore = VK_NULL_HANDLE;
+    mock_present_asagiri_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    mock_present_asagiri_width = mock_present_asagiri_height = 0;
     mock_submit_calls = 0;
     mock_submit_result = ASAGIRI_RESULT_OK;
+    mock_submit_deliver_frame_done = 1;
     memset(&mock_submission, 0, sizeof mock_submission);
-    mock_stream_length = 0;
-    memset(mock_stream, 0, sizeof mock_stream);
+    mock_stream0_length = 0;
+    mock_stream1_length = 0;
+    memset(mock_stream0, 0, sizeof mock_stream0);
+    memset(mock_stream1, 0, sizeof mock_stream1);
     mock_log_calls = 0;
 }
 
@@ -164,14 +170,11 @@ static void start_asagiri(void) {
     CHECK(mock_created != NULL);
     CHECK(mock_info.callbacks.submission_done == asagiri_cb_submission_done);
     CHECK(mock_info.callbacks.frame_done == asagiri_cb_frame_done);
+    CHECK(mock_info.callbacks.memory_find_run == asagiri_cb_memory_find_run);
 }
 
 #define TEST_PRESENT_TEXTURE 0x1000ull
 #define TEST_PRESENT_GENERATION 7u
-static int submit_one_frame(int is_frame_last) {
-    const uint64_t handles[1] = {0x1234ull};
-    return nvn_asagiri_submit_frame(handles, 1, is_frame_last, TEST_PRESENT_TEXTURE, TEST_PRESENT_GENERATION);
-}
 
 static uint32_t read_le32(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -272,82 +275,51 @@ static void test_emit_bind_target_name(void) {
 
 static void test_target_unsupported_fallback(void) {
     reset_test_state();
-    CHECK(submit_one_frame(1) == 1);
-    const uint64_t frame_number = mock_submission.frame_number;
-    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
-    mock_info.callbacks.frame_done(NULL, frame_number);
-    mock_log_calls = 0;
     mock_target_acquire_result = ASAGIRI_RESULT_UNSUPPORTED;
-    CHECK(nvn_asagiri_present_frame(NULL) == 0);
-    CHECK(mock_target_acquire_calls == 1);
-    CHECK(mock_target_release_calls == 0);
-    CHECK(mock_vk_present_external_calls == 0);
-    CHECK(nvn_asagiri_fallen_back() == 0);
-    CHECK(mock_log_calls == 1);
-
     NvnAsagiriTarget target;
     memset(&target, 0x5A, sizeof target);
     CHECK(nvn_asagiri_target_acquire(NVN_ASAGIRI_PRESENT_TARGET_NAME, &target) == 0);
-    CHECK(mock_target_acquire_calls == 2);
+    CHECK(mock_target_acquire_calls == 1);
     CHECK(mock_target_release_calls == 0);
     CHECK(nvn_asagiri_fallen_back() == 0);
     CHECK(mock_log_calls == 1);
     CHECK(target.image == 0 && target.semaphore == 0 && target.layout == 0 && target.width == 0 && target.height == 0);
+
+    /* Second UNSUPPORTED is rate-limited (no extra log). */
+    CHECK(nvn_asagiri_target_acquire(NVN_ASAGIRI_PRESENT_TARGET_NAME, &target) == 0);
+    CHECK(mock_target_acquire_calls == 2);
+    CHECK(mock_log_calls == 1);
 }
 
-static uint64_t wake_frame_number;
-static void wake_on_pc_wait(void) { mock_info.callbacks.frame_done(NULL, wake_frame_number); }
-
-static void test_frame_done_handoff(void) {
+static void test_submit_present_bind_and_handoff(void) {
     reset_test_state();
-    CHECK(submit_one_frame(1) == 1);
+    const uint64_t handles[1] = {0x1234ull};
+    int shown = -1;
+    const NvnAsagiriSubmitReq req = {
+        .handles = handles,
+        .count = 1u,
+        .is_frame_last = 1,
+        .present_texture = TEST_PRESENT_TEXTURE,
+        .present_generation = TEST_PRESENT_GENERATION,
+        .presented = &shown,
+    };
+    CHECK(nvn_asagiri_submit_frame_ex(&req) == 1);
+    CHECK(shown == 1);
     CHECK(mock_submit_calls == 1);
-    CHECK(mock_submission.is_frame_last == 1);
-    CHECK(mock_submission.targets != NULL && mock_submission.target_count == 1);
-    const asagiri_submission_target* present_target = mock_submission.targets;
-    if (present_target) {
-        CHECK(present_target->size == (uint32_t)sizeof(asagiri_submission_target));
-        CHECK(present_target->version == ASAGIRI_INTERFACE_VERSION);
-        CHECK(present_target->name && strcmp(present_target->name, "present") == 0);
-        CHECK(present_target->entry_layout == (uint32_t)VK_IMAGE_LAYOUT_UNDEFINED);
-        CHECK(present_target->exit_layout == (uint32_t)VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    CHECK(mock_submission.is_frame_last == 1u);
+    CHECK(mock_submission.targets != NULL && mock_submission.target_count == 1u);
+    if (mock_submission.targets) {
+        CHECK(mock_submission.targets->size == (uint32_t)sizeof(asagiri_submission_target));
+        CHECK(mock_submission.targets->version == ASAGIRI_INTERFACE_VERSION);
+        CHECK(mock_submission.targets->name && strcmp(mock_submission.targets->name, "present") == 0);
+        CHECK(mock_submission.targets->entry_layout == (uint32_t)VK_IMAGE_LAYOUT_UNDEFINED);
+        CHECK(mock_submission.targets->exit_layout == (uint32_t)VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     }
-    const uint64_t frame_number = mock_submission.frame_number;
-    CHECK(frame_number != 0ull);
-
-    /* submission_done removes the in-flight entry; the pending present must survive it. */
-    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
-    CHECK(g_asagiri_in_flight == NULL);
-    mock_info.callbacks.frame_done(NULL, frame_number + 100u);
-    CHECK(mock_pc_signal_calls == 0 && mock_pc_broadcast_calls == 0);
-    mock_info.callbacks.frame_done(NULL, frame_number);
-    CHECK(mock_pc_signal_calls == 1);
-    CHECK(mock_pc_last_cond == &g_asagiri_present_cv);
-    CHECK(asagiri_present_wait(frame_number) == 1);
-    CHECK(mock_pc_wait_calls == 0);
-    CHECK(asagiri_present_wait(frame_number) == 0);
-
-    reset_test_state();
-    CHECK(submit_one_frame(1) == 1);
-    const uint64_t frame2 = mock_submission.frame_number;
-    CHECK(frame2 == frame_number + 1ull);
-    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
-    wake_frame_number = frame2;
-    mock_pc_wait_hook = wake_on_pc_wait;
-    CHECK(asagiri_present_wait(frame2) == 1);
-    mock_pc_wait_hook = NULL;
-    CHECK(mock_pc_wait_calls == 1);
-    CHECK(mock_pc_signal_calls == 1);
-}
-
-static void test_submit_present_bind(void) {
-    reset_test_state();
-    CHECK(submit_one_frame(1) == 1);
-    CHECK(mock_submit_calls == 1);
-    CHECK(mock_submission.command_list_count == 1);
-    CHECK(mock_stream_length == 48u);
-    if (mock_stream_length == 48u) {
-        const uint8_t* p = mock_stream;
+    /* cmd_lists[0] carries the 40-byte stack BIND_TARGET_NAME("present"); cmd_lists[1] carries the guest list. */
+    CHECK(mock_submission.command_list_count == 2u);
+    CHECK(mock_stream0_length == 40u);
+    if (mock_stream0_length == 40u) {
+        const uint8_t* p = mock_stream0;
         CHECK(read_le32(p + 0) == NVN_ASAGIRI_OP_BIND_TARGET_NAME);
         CHECK(read_le32(p + 4) == 24u);
         CHECK(read_le32(p + 8) == 24u);
@@ -357,122 +329,36 @@ static void test_submit_present_bind(void) {
         CHECK(read_le32(p + 28) == 7u);
         CHECK(memcmp(p + 32, "present", 7) == 0);
         CHECK(p[39] == 0u);
-        for (uint32_t i = 40u; i < 48u; i++) CHECK(p[i] == 0x5au);
     }
-    const uint64_t frame_number = mock_submission.frame_number;
-    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
-    mock_info.callbacks.frame_done(NULL, frame_number);
-    CHECK(asagiri_present_wait(frame_number) == 1);
-    CHECK(nvn_asagiri_fallen_back() == 0);
-}
-
-static void test_present_frame_path(void) {
-    reset_test_state();
-    CHECK(submit_one_frame(1) == 1);
-    const uint64_t frame_number = mock_submission.frame_number;
-    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
-    mock_info.callbacks.frame_done(NULL, frame_number);
-    CHECK(nvn_asagiri_present_frame(NULL) == 1);
+    CHECK(mock_stream1_length == 8u);
+    for (uint32_t i = 0; i < mock_stream1_length; i++) CHECK(mock_stream1[i] == 0x5au);
     CHECK(mock_target_acquire_calls == 1);
     CHECK(mock_target_acquire_request.name && strcmp(mock_target_acquire_request.name, "present") == 0);
-    CHECK(mock_vk_present_external_calls == 1);
-    CHECK(mock_vk_present_external_image == (VkImage)0x7101ull);
-    CHECK(mock_vk_present_external_semaphore == (VkSemaphore)0x7102ull);
-    CHECK(mock_vk_present_external_layout == 7u);
-    CHECK(mock_vk_present_external_width == 1920u && mock_vk_present_external_height == 1080u);
-    CHECK(mock_vk_present_external_transform == 0u && mock_vk_present_external_game == 1);
+    CHECK(mock_present_asagiri_calls == 1);
+    CHECK(mock_present_asagiri_image == (VkImage)(uintptr_t)0x7101ull);
+    CHECK(mock_present_asagiri_width == 1920u && mock_present_asagiri_height == 1080u);
     CHECK(mock_target_release_calls == 1);
     CHECK(mock_target_release_request.layout == (uint32_t)VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     CHECK(mock_pm_lock_depth == 0 && mock_vk_lock_depth == 0);
-}
+    CHECK(nvn_asagiri_fallen_back() == 0);
 
-static int wait_saw_active_calls;
-static uint64_t present_wait_frame_number;
-static void present_wait_hook(void) {
-    wait_saw_active_calls = g_asagiri_active_calls;
-    mock_info.callbacks.frame_done(NULL, present_wait_frame_number);
-}
-
-static void test_present_frame_enters_call(void) {
+    /* Present-only submission (count == 0) still sends command_list_count == 1 with BIND_TARGET_NAME("present"). */
     reset_test_state();
-    CHECK(submit_one_frame(1) == 1);
-    present_wait_frame_number = mock_submission.frame_number;
-    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
-    wait_saw_active_calls = 0;
-    mock_pc_wait_hook = present_wait_hook;
-    CHECK(nvn_asagiri_present_frame(NULL) == 1);
-    mock_pc_wait_hook = NULL;
-    CHECK(wait_saw_active_calls == 1);
-    CHECK(g_asagiri_active_calls == 0);
-    CHECK(mock_target_release_calls == 1);
-    CHECK(mock_vk_finish_calls == 1);
-    CHECK(mock_vk_finish_lock_depth == 1);
-    CHECK(mock_pm_lock_depth == 0 && mock_vk_lock_depth == 0);
-}
-
-static int release_saw_present_calls, release_saw_finish_calls, release_saw_finish_lock_depth;
-static void release_order_hook(int release) {
-    if (!release) return;
-    release_saw_present_calls = mock_vk_present_external_calls;
-    release_saw_finish_calls = mock_vk_finish_calls;
-    release_saw_finish_lock_depth = mock_vk_finish_lock_depth;
-}
-
-static void test_present_frame_waits_before_release(void) {
-    reset_test_state();
-    mock_target_hook = release_order_hook;
-    release_saw_present_calls = release_saw_finish_calls = 0;
-    release_saw_finish_lock_depth = -1;
-    CHECK(submit_one_frame(1) == 1);
-    const uint64_t frame_number = mock_submission.frame_number;
-    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
-    mock_info.callbacks.frame_done(NULL, frame_number);
-    CHECK(nvn_asagiri_present_frame(NULL) == 1);
-    CHECK(mock_vk_present_external_calls == 1);
-    CHECK(mock_vk_finish_calls == 1);
-    CHECK(mock_vk_finish_lock_depth == 1);
-    CHECK(mock_target_release_calls == 1);
-    CHECK(release_saw_present_calls == 1);
-    CHECK(release_saw_finish_calls == 1);
-    CHECK(release_saw_finish_lock_depth == 1);
-
-    reset_test_state();
-    mock_target_hook = release_order_hook;
-    mock_vk_present_external_result = 0;
-    release_saw_present_calls = release_saw_finish_calls = 0;
-    release_saw_finish_lock_depth = -1;
-    CHECK(submit_one_frame(1) == 1);
-    const uint64_t frame_number2 = mock_submission.frame_number;
-    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
-    mock_info.callbacks.frame_done(NULL, frame_number2);
-    CHECK(nvn_asagiri_present_frame(NULL) == 0);
-    CHECK(mock_vk_present_external_calls == 1);
-    CHECK(mock_vk_finish_calls == 0);
-    CHECK(mock_target_release_calls == 1);
-    CHECK(release_saw_present_calls == 1);
-    CHECK(release_saw_finish_calls == 0);
-}
-
-static int shutdown_during_wait_calls;
-static void shutdown_on_pc_wait(void) {
-    if (shutdown_during_wait_calls++ == 0) nvn_asagiri_shutdown();
-}
-
-static void test_present_wait_shutdown(void) {
-    reset_test_state();
-    CHECK(submit_one_frame(1) == 1);
-    const uint64_t frame_number = mock_submission.frame_number;
-    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
-    CHECK(g_asagiri_pending_presents != NULL);
-    shutdown_during_wait_calls = 0;
-    mock_pc_wait_hook = shutdown_on_pc_wait;
-    CHECK(asagiri_present_wait(frame_number) == 0);
-    mock_pc_wait_hook = NULL;
-    CHECK(shutdown_during_wait_calls == 1);
-    CHECK(mock_pc_wait_calls == 1);
-    CHECK(g_asagiri_pending_presents == NULL);
-    CHECK(nvn_asagiri_active() == 0);
-    CHECK(mock_pm_lock_depth == 0 && mock_vk_lock_depth == 0);
+    shown = -1;
+    const NvnAsagiriSubmitReq empty_req = {
+        .handles = NULL,
+        .count = 0u,
+        .is_frame_last = 1,
+        .present_texture = TEST_PRESENT_TEXTURE,
+        .present_generation = TEST_PRESENT_GENERATION,
+        .presented = &shown,
+    };
+    CHECK(nvn_asagiri_submit_frame_ex(&empty_req) == 1);
+    CHECK(shown == 1);
+    CHECK(mock_submission.command_list_count == 1u);
+    CHECK(mock_stream0_length == 40u);
+    CHECK(read_le32(mock_stream0 + 0) == NVN_ASAGIRI_OP_BIND_TARGET_NAME);
+    CHECK(mock_target_acquire_calls == 1 && mock_target_release_calls == 1);
 }
 
 int main(void) {
@@ -482,12 +368,7 @@ int main(void) {
     test_emit_effect_point();
     test_emit_bind_target_name();
     test_target_unsupported_fallback();
-    test_frame_done_handoff();
-    test_submit_present_bind();
-    test_present_frame_path();
-    test_present_frame_enters_call();
-    test_present_frame_waits_before_release();
-    test_present_wait_shutdown();
+    test_submit_present_bind_and_handoff();
     nvn_asagiri_shutdown();
     CHECK(nvn_asagiri_active() == 0);
     if (failures) {

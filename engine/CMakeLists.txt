@@ -108,6 +108,7 @@ if(SNX_TRACY AND SNX_DEPLOY)
                    "it beside its game)")
 endif()
 option(SNX_ASAGIRI "Build the runtime with the Asagiri renderer library" OFF)
+option(SNX_ASAGIRI_TYPED_BINDS "Send texture and buffer binds without native side records for the public V4 decoder" OFF)
 set(SNX_ASAGIRI_DIR "D:/.Developments/nxaevora/asagiri-renderer/asagiri-renderer" CACHE PATH
     "Path to the Asagiri renderer library")
 # A project that adds ScarletNX (CPM, add_subdirectory) builds none of its tests unless it asks: a plain variable here

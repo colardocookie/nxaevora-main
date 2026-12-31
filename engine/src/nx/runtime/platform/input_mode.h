@@ -65,6 +65,12 @@ typedef struct {
 int input_mode_resolve_for_platform(int setting, int pad_connected, int auto_both);
 /* the host's resolver: Apple passes auto_both = 1, other platforms 0 */
 int input_mode_resolve(int setting, int pad_connected);
+/* resolved mode after a gamepad connects or disconnects: Auto re-resolves for the new pad presence, while explicit
+   modes and Apple Auto (BOTH) stay unchanged. Writes 1 to *release_out when the resolved mode changed */
+int input_mode_pad_change_for_platform(int setting, int current_mode, int pad_connected, int auto_both,
+                                       int* release_out);
+/* host wrapper for input_mode_pad_change_for_platform */
+int input_mode_pad_change(int setting, int current_mode, int pad_connected, int* release_out);
 /* 1 when the mode takes the input class: keys and mouse in Keyboard and mouse, gamepad in Controller, all in BOTH, and
    fingers and hotkeys in every mode */
 int input_mode_accept(int mode, int input_class);
@@ -83,8 +89,8 @@ int input_mode_pad_releases_mouse(int mode);
 /* merges player 1's nonpad and pad0 buttons and sticks, updating per-source menu-held suppression masks */
 void input_mode_merge_player1(const InputPlayer1MergeIn* in, uint64_t* menu_held_nonpad, uint64_t* menu_held_pad0,
                               InputPlayer1MergeOut* out);
-/* the mode of this moment, resolved by the frontend after gamepad_scan and on a change of the setting; the frontend
-   writes it and the frontend and the renderer read it, atomically */
+/* the mode of this moment, resolved by the frontend after gamepad_scan, on hot-plug/unplug, and on a change of the
+   setting; the frontend writes it and the frontend and the renderer read it, atomically */
 int input_mode_current(void);
 /* 1 when a gamepad has a player slot: the frontend updates it on a pad's add or remove and on a resolve, atomically */
 int input_mode_pad_connected(void);

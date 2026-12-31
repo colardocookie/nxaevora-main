@@ -11,7 +11,6 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/renderer.h"
-#include "nx/gpu/nvn/nvn_asagiri.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/sample_peek.h"
 #include "nx/gpu/vk/own_publish_batch.h"
@@ -43,37 +42,6 @@ static struct {
     u64 cap;
 } g_owned;
 
-/* Asagiri-owned ranges carry this sentinel (nvn_asagiri.c); res_off is the GVA, never a buffer offset */
-VkOwnRes g_asagiri_own_res;
-typedef struct {
-    u64 gva, size;
-    u8* dst;
-    int active;
-} AsagiriMirror;
-static _Thread_local AsagiriMirror t_asagiri_mirror;
-static _Thread_local int t_own_land;
-int vk_own_asagiri_mirror(u64 addr, u64 length, u8** out) {
-    if (!out) return 0;
-    *out = NULL;
-    if (!t_asagiri_mirror.active) return 0;
-    if (addr >= t_asagiri_mirror.gva && length <= t_asagiri_mirror.size &&
-        addr - t_asagiri_mirror.gva <= t_asagiri_mirror.size - length)
-        *out = t_asagiri_mirror.dst + (addr - t_asagiri_mirror.gva);
-    return 1;
-}
-u64 vk_own_asagiri_mirror_remaining(u64 addr) {
-    if (!t_asagiri_mirror.active) return 0;
-    if (addr < t_asagiri_mirror.gva || addr - t_asagiri_mirror.gva >= t_asagiri_mirror.size) return 0;
-    return t_asagiri_mirror.size - (addr - t_asagiri_mirror.gva);
-}
-int vk_own_land_active(void) { return t_own_land != 0; }
-static AsagiriMirror asagiri_mirror_enter(u64 gva, u64 size, u8* dst) {
-    const AsagiriMirror prev = t_asagiri_mirror;
-    t_asagiri_mirror = (AsagiriMirror){.gva = gva, .size = size, .dst = dst, .active = 1};
-    return prev;
-}
-static void asagiri_mirror_leave(AsagiriMirror prev) { t_asagiri_mirror = prev; }
-
 VkOwnRes* vk_own_res_new(u64 size) {
     VkOwnRes* r = (VkOwnRes*)calloc(1, sizeof *r);
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -93,13 +61,8 @@ VkOwnRes* vk_own_res_new(u64 size) {
     r->refs = 1;
     return r;
 }
-static int res_is_asagiri(const void* res) { return res == &g_asagiri_own_res; }
-static void res_retain(void* res) {
-    if (res_is_asagiri(res)) return;
-    __atomic_add_fetch(&((VkOwnRes*)res)->refs, 1, __ATOMIC_RELAXED);
-}
+static void res_retain(void* res) { __atomic_add_fetch(&((VkOwnRes*)res)->refs, 1, __ATOMIC_RELAXED); }
 static void res_release(void* res) {
-    if (res_is_asagiri(res)) return;
     VkOwnRes* r = (VkOwnRes*)res;
     if (__atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL)) return;
     vk_lock();
@@ -195,26 +158,14 @@ static void own_land(const OwnRange* r, u8* const* dst, u32 n) {
     u32 i = 0;
     SNX_ZONE_V(z, "vk own land", n);
     vk_lock();
-    t_own_land++;
     for (u32 k = 0; k < n; k++) cpu_read_note(r[k].addr, r[k].size);
     perf_submit_why(SW_READBACK);
     vk_submit_for_readback();
-    for (u32 k = 0; k < n; k++) {
-        if (r[k].res != &g_asagiri_own_res) continue;
-        const AsagiriMirror prev = asagiri_mirror_enter(r[k].res_off, r[k].size, dst[k]);
-        nvn_asagiri_range_need_read(r[k].res_off, r[k].size);
-        asagiri_mirror_leave(prev);
-    }
     while (i < n) {
         Piece pc[64];
         u32 np = 0, j;
         u64 total = 0;
         while (i < n && np < sizeof pc / sizeof *pc && total < cap) {
-            if (r[i].res == &g_asagiri_own_res) {
-                i++;
-                done = 0;
-                continue;
-            }
             u64 len = r[i].size - done < cap - total ? r[i].size - done : cap - total;
             pc[np].res = (const VkOwnRes*)r[i].res;
             pc[np].src = r[i].res_off + done;
@@ -229,7 +180,6 @@ static void own_land(const OwnRange* r, u8* const* dst, u32 n) {
                 done = 0;
             }
         }
-        if (!np) break;
         land_prepare(total);
         VkCommandBuffer cb = g_owned.cb;
         VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -258,7 +208,6 @@ static void own_land(const OwnRange* r, u8* const* dst, u32 n) {
             fatal("vulkan: could not complete ownership readback");
         for (j = 0; j < np; j++) memcpy(pc[j].dst, g_owned.ptr + pc[j].at, pc[j].size);
     }
-    t_own_land--;
     vk_unlock();
 }
 
@@ -389,16 +338,12 @@ static void read_barrier(VkCommandBuffer cb, int before) {
 static void cpu_read(u64 cpu, u64 size, u8* host, VkBuffer buf, u64 at, int* any) {
     OwnRange o[16];
     u32 n, i;
-    if (!__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) {
+    if (!own_cpu_pending()) {
         memcpy(host, GP(cpu), (size_t)size);
         return;
     }
     n = own_stage(cpu, size, host, o, sizeof o / sizeof *o);
-    int asagiri = 0;
-    if (n <= sizeof o / sizeof *o)
-        for (i = 0; i < n; i++)
-            if (o[i].res == &g_asagiri_own_res) asagiri = 1;
-    if (n > sizeof o / sizeof *o || asagiri) { /* more owners than noted, or an Asagiri range: they land first */
+    if (n > sizeof o / sizeof *o) { /* more owners than noted: they land, and the bytes are read as they are then */
         own_acquire(cpu, size);
         memcpy(host, GP(cpu), (size_t)size);
         return;
@@ -458,6 +403,9 @@ int vk_guest_peek_sample(u64 gva, u64 len, u8 tmp[VK_SAMPLE_TMP_SIZE], u32* out_
         return 1;
     }
     if (gva + len < gva || g_readwatch_on) return 0;
+#if SNX_ASAGIRI_WATCH
+    if (__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return 0;
+#endif
     vk_lock();
     const int pending =
         (__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_held_any ||

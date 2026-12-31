@@ -430,6 +430,9 @@ int own_pages_trapped(u64 addr, u64 size) {
 }
 
 u32 own_stage(u64 addr, u64 size, u8* dst, OwnRange* out, u32 max) {
+#if SNX_ASAGIRI_WATCH
+    own_watch_acquire(addr, size);
+#endif
     u64 lo = addr & ~(g_page - 1), hi = (addr + size + g_page - 1) & ~(g_page - 1), a;
     u8* mirror;
     u32 n = own_lookup(addr, size, out, max);
@@ -488,6 +491,13 @@ int own_hash(u64 addr, u64 size, u64* h) {
 }
 
 void own_acquire(u64 addr, u64 size) {
+#if SNX_ASAGIRI_WATCH
+    own_watch_acquire(addr, size);
+#endif
+    own_acquire_pages(addr, size);
+}
+
+void own_acquire_pages(u64 addr, u64 size) {
     if (!size || !__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) return;
     land_pages(addr & ~(g_page - 1), (addr + size + g_page - 1) & ~(g_page - 1));
 }

@@ -215,6 +215,8 @@ typedef struct {
 extern PMutex g_asagiri_effect_lock;
 /* The engine's single context; callers hold g_asagiri_effect_lock at the helper calls below. */
 AsagiriEffectCtx* asagiri_effects_ctx(void);
+/* Avoid copying pinned lists when none of the effects needs a marker. */
+int asagiri_effects_enabled(void);
 /* Scans buffers[0..count-1] and splices the scene binds and the effect-point markers before the draws that own them.
    Fills out_state for the later asagiri_effects_store_frame call. 1 when the scan finished (also when it emitted
    nothing), 0 when an allocation failed (buffers stay unchanged and one warning is logged). */

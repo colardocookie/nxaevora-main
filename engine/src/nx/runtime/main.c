@@ -1215,7 +1215,38 @@ int snx_main(int argc, char** argv) {
             if (bad)
                 WARN("asagiri-native: '%s' is not 0 or 1, off\n", asagiri ? asagiri : "");
             else if (g_nvn_asagiri_native)
-                LOG("asagiri-native: on, temporary host-test state (unit 2 resolution and epoch rules are absent)\n");
+                LOG("asagiri-native: requested native recording and presentation\n");
+            const char* async_present = getenv("SNX_ARCEUS_ASAGIRI_ASYNC_PRESENT");
+            bad = 0;
+            g_nvn_asagiri_async_present = nvn_asagiri_async_present_parse(async_present, &bad);
+            if (bad)
+                WARN("asagiri-async-present: '%s' is not 0, 1 or 2, off\n", async_present ? async_present : "");
+            else if (g_nvn_asagiri_async_present == 1)
+                LOG("asagiri-async-present: 1 (2-slot async display copy ring)\n");
+            else if (g_nvn_asagiri_async_present == 2)
+                LOG("asagiri-async-present: 2 (2-slot deferred async display copy ring)\n");
+            const char* lazy_watch = getenv("SNX_ARCEUS_ASAGIRI_LAZY_WATCH");
+            bad = 0;
+            g_nvn_asagiri_lazy_watch = nvn_asagiri_lazy_watch_parse(lazy_watch, &bad);
+            if (bad)
+                WARN("asagiri-lazy-watch: '%s' is not 0, 1 or 2, off\n", lazy_watch ? lazy_watch : "");
+            else if (g_nvn_asagiri_lazy_watch == 1)
+                LOG("asagiri-lazy-watch: 1 (lazy GPU-written range hold with write-watch sync)\n");
+            else if (g_nvn_asagiri_lazy_watch == 2)
+                LOG("asagiri-lazy-watch: 2 (lazy hold + skip InvalidateMappedRange eager readback)\n");
+            const char* ww_bufs = getenv("SNX_ARCEUS_ASAGIRI_WW_BUFFERS");
+            bad = 0;
+            const int ww_req = nvn_asagiri_ww_buffers_parse(ww_bufs, &bad);
+            if (bad)
+                WARN("asagiri-ww-buffers: '%s' is not 0 or 1, off\n", ww_bufs ? ww_bufs : "");
+            else if (ww_req) {
+#if defined(_WIN32)
+                g_nvn_asagiri_ww_buffers = 1;
+                LOG("asagiri-ww-buffers: 1 (unified write-watch buffer dirty tracking)\n");
+#else
+                WARN("asagiri-ww-buffers: write-watch buffer tracking requires Windows, off\n");
+#endif
+            }
         }
         const char* patch_hash = getenv("SNX_ARCEUS_PATCH_HASH"); /* a fix, off by default (gpu/vk/buffer.c) */
         g_patch_hash = patch_hash && !strcmp(patch_hash, "1");

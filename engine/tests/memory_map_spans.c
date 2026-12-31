@@ -119,6 +119,7 @@ u8* plat_alias_host(u64 off, u64 size) {
 void plat_alias_host_free(u8* p, u64 size) { (void)p, (void)size; }
 /* memory/own.c's calls: nothing is GPU-owned here */
 void own_acquire(u64 addr, u64 size) { (void)addr, (void)size; }
+void own_acquire_pages(u64 addr, u64 size) { own_acquire(addr, size); }
 void own_drop(u64 addr, u64 size) { (void)addr, (void)size; }
 u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
     (void)addr, (void)size, (void)out, (void)max;
@@ -214,6 +215,15 @@ static void map_action_write(const GpuMapChange* ch) {
     (void)ch;
     gw32(act_addr, (u32)act_value);
 }
+#if SNX_ASAGIRI_WATCH
+static int land_gpu_write(void* ctx, u64 gpu, u64 cpu, u64 size) {
+    CHECK(map_rec.begins == 0 && mapping_depth == 0);
+    CHECK(ctx == GP(cpu) && gpu == 0x1234 && size == 4);
+    CHECK(mem_mapped_run(cpu, size) == size);
+    gw32(cpu, 0xAAAABBCC);
+    return 1;
+}
+#endif
 static void test_copy_landing(void) {
     const u64 src = HEAP_BASE + 0x10000, dst = STACK_BASE + 0x40000, back = HEAP_BASE + 0x20000;
     const u64 size = 0x2000;
@@ -223,12 +233,20 @@ static void test_copy_landing(void) {
     map_rec_clear();
     act_addr = src, act_value = 0x5A5A5A5A;
     map_action = map_action_write;
+#if SNX_ASAGIRI_WATCH
+    /* A GPU-written word in the source has to reach even a copy-backed
+       alias. The new address itself has no watch. */
+    own_watch_write(src + 12, 4, 0x1234, land_gpu_write, GP(src + 12));
+#endif
     CHECK(mem_alias_map(dst, src, size, MS_STACK, PERM_RW) == 0);
     map_action = NULL;
     map_rec_expect(1, 2, MAP_SITE_ALIAS_MAP);
     map_rec_span(0, dst, size);
     map_rec_span(1, src, size);
     CHECK(gr32(src) == 0x5A5A5A5A && gr32(dst) == 0x5A5A5A5A);
+#if SNX_ASAGIRI_WATCH
+    CHECK(!g_own_watch_any && gr32(dst + 12) == 0xAAAABBCC);
+#endif
     /* T4: a held result on dst lands before dst is copied over back */
     CHECK(mem_map(back, size, MS_NORMAL, PERM_RW) == 0);
     map_rec_clear();

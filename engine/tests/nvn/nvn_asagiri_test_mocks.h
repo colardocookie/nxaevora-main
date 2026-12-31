@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
 /* Shared infrastructure mocks for the Asagiri host tests that include nvn_asagiri.c directly.
-   The submission test provides its own list, logging and Vulkan mocks. */
+   All four tests share the fence mocks. The object test provides the rest itself. */
 #ifndef SNX_NVN_ASAGIRI_TEST_MOCKS_H
 #define SNX_NVN_ASAGIRI_TEST_MOCKS_H
 
@@ -9,23 +9,29 @@
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/shader/shader.h"
 #include "nx/hle/services/nvdrv.h"
-#include "nx/memory/mem.h"
-#include "nx/memory/own.h"
 #include "nx/runtime/platform/log.h"
 #include <asagiri/asagiri.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "nx/runtime/platform/plat.h"
+#include "nx/memory/own.h"
 
-/* ------------------------------------------------------------ Condition variable mocks */
+static int mock_written;
+static u64 mock_written_cpu, mock_written_size;
+void gpu_mem_written_cpu(u64 cpu, u64 size) {
+    mock_written++;
+    mock_written_cpu = cpu;
+    mock_written_size = size;
+}
 static int mock_pc_init_calls, mock_pc_signal_calls, mock_pc_broadcast_calls, mock_pc_wait_calls;
 static const PCond* mock_pc_last_cond;
 static void (*mock_pc_wait_hook)(void);
-
 void pc_init(PCond* c) {
     (void)c;
     mock_pc_init_calls++;
 }
+#ifndef ASAGIRI_SUBMIT_TEST
 void pc_signal(PCond* c) {
     mock_pc_signal_calls++;
     mock_pc_last_cond = c;
@@ -42,15 +48,27 @@ int pc_wait(PCond* c, PMutex* m, i64 timeout_ns) {
     if (mock_pc_wait_hook) mock_pc_wait_hook();
     return 0;
 }
-
-/* ------------------------------------------------------------ Target mocks */
+static VkResult mock_vkCreateSemaphore(VkDevice dev, const VkSemaphoreCreateInfo* info,
+                                       const VkAllocationCallbacks* alloc, VkSemaphore* out) {
+    (void)dev;
+    (void)info;
+    (void)alloc;
+    if (out) *out = (VkSemaphore)(uintptr_t)0x7102ull;
+    return VK_SUCCESS;
+}
+static void mock_vkDestroySemaphore(VkDevice dev, VkSemaphore sem, const VkAllocationCallbacks* alloc) {
+    (void)dev;
+    (void)sem;
+    (void)alloc;
+}
+PFN_vkCreateSemaphore vkCreateSemaphore = mock_vkCreateSemaphore;
+PFN_vkDestroySemaphore vkDestroySemaphore = mock_vkDestroySemaphore;
 static int mock_target_acquire_calls, mock_target_release_calls;
 static asagiri_result mock_target_acquire_result = ASAGIRI_RESULT_OK;
 static asagiri_result mock_target_release_result = ASAGIRI_RESULT_OK;
 static asagiri_target mock_target_acquire_request;
 static asagiri_target mock_target_release_request;
 static void (*mock_target_hook)(int release);
-
 asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target) {
     (void)instance;
     mock_target_acquire_calls++;
@@ -65,42 +83,126 @@ asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target)
     target->height = 1080u;
     return ASAGIRI_RESULT_OK;
 }
-
 asagiri_result asagiri_target_release(asagiri* instance, const asagiri_target* target) {
     (void)instance;
     mock_target_release_calls++;
     if (target) mock_target_release_request = *target;
     if (mock_target_hook) mock_target_hook(1);
-    if (!target) return ASAGIRI_RESULT_INVALID_ARGUMENT;
     return mock_target_release_result;
 }
-
-/* ------------------------------------------------------------ External present mock */
-static int mock_vk_present_external_calls;
-static int mock_vk_present_external_result = 1;
-static VkImage mock_vk_present_external_image;
-static VkSemaphore mock_vk_present_external_semaphore;
-static u32 mock_vk_present_external_layout;
-static u32 mock_vk_present_external_width, mock_vk_present_external_height;
-static u32 mock_vk_present_external_transform;
-static int mock_vk_present_external_game;
-
-int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout, u32 w, u32 h, u32 transform,
-                              int game, const i32 crop[4]) {
+static int mock_present_asagiri_calls, mock_present_asagiri_result = 1;
+static VkImage mock_present_asagiri_image;
+static VkSemaphore mock_present_asagiri_semaphore;
+static VkImageLayout mock_present_asagiri_layout;
+static u32 mock_present_asagiri_width, mock_present_asagiri_height;
+int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, VkImageLayout* layout,
+                       const i32 crop[4]) {
     (void)crop;
-    mock_vk_present_external_calls++;
-    mock_vk_present_external_image = image;
-    mock_vk_present_external_semaphore = semaphore;
-    if (layout) {
-        mock_vk_present_external_layout = *layout;
-        *layout = (u32)VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    }
-    mock_vk_present_external_width = w;
-    mock_vk_present_external_height = h;
-    mock_vk_present_external_transform = transform;
-    mock_vk_present_external_game = game;
-    return mock_vk_present_external_result;
+    mock_present_asagiri_calls++;
+    mock_present_asagiri_image = image;
+    mock_present_asagiri_semaphore = ready;
+    mock_present_asagiri_layout = layout ? *layout : VK_IMAGE_LAYOUT_UNDEFINED;
+    mock_present_asagiri_width = width;
+    mock_present_asagiri_height = height;
+    if (layout) *layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    return mock_present_asagiri_result;
 }
+void vk_present_asagiri_wait_slot(u32 slot_idx) { (void)slot_idx; }
+int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32 width, u32 height,
+                             VkImageLayout* layout, const i32 crop[4]) {
+    (void)slot_idx;
+    return vk_present_asagiri(image, ready, width, height, layout, crop);
+}
+static int mock_vk_lock_depth, mock_vk_lock_calls, mock_vk_unlock_calls;
+void vk_lock(void) {
+    mock_vk_lock_calls++;
+    mock_vk_lock_depth++;
+}
+void vk_unlock(void) {
+    mock_vk_unlock_calls++;
+    if (mock_vk_lock_depth > 0) mock_vk_lock_depth--;
+}
+int vk_ww_ensure_active(void) { return 0; }
+int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int bump_epoch) {
+    (void)hosts;
+    (void)lens;
+    (void)count;
+    (void)bump_epoch;
+    return 0;
+}
+int vk_ww_sweep_hosts_sub(const u8* const* hosts, const u64* lens, size_t count) {
+    (void)hosts;
+    (void)lens;
+    (void)count;
+    return 0;
+}
+int vk_ww_page_written_since(const u8* host, u64 len, u32 since) {
+    (void)host;
+    (void)len;
+    (void)since;
+    return -1;
+}
+void vk_ww_track_host(const u8* host, u64 len) {
+    (void)host;
+    (void)len;
+}
+void vk_ww_track_reset(void) {}
+int vk_ww_sweep_tracked(u32 since, int emit_runs, int bump_epoch, const u8* const* extra_hosts, const u64* extra_lens,
+                        size_t extra_count, void (*fn)(void*, u64, u64), void* user) {
+    (void)since;
+    (void)emit_runs;
+    (void)bump_epoch;
+    (void)extra_hosts;
+    (void)extra_lens;
+    (void)extra_count;
+    (void)fn;
+    (void)user;
+    return 0;
+}
+void vk_ww_new_epoch(void) {}
+u32 vk_ww_now(void) { return 0; }
+int vk_written_since(const u8* host, u64 len, u32 since) {
+    (void)host;
+    (void)len;
+    (void)since;
+    return -1;
+}
+void vk_ww_written_runs(const u8* host, u64 len, u32 since, void (*fn)(void*, u64, u64), void* user) {
+    (void)host;
+    (void)len;
+    (void)since;
+    (void)fn;
+    (void)user;
+}
+size_t gmmu_snapshot_runs(GmmuRunSpan* out, size_t cap) {
+    (void)out;
+    (void)cap;
+    return 0;
+}
+#endif
+
+/* ------------------------------------------------------------ Fence mocks */
+static int mock_fences_reset, mock_fences_waited;
+static VkResult mock_reset_result;
+static VkResult mock_vkResetFences(VkDevice dev, uint32_t count, const VkFence* fences) {
+    if (!dev || count != 1 || !fences || !*fences) return VK_ERROR_UNKNOWN;
+    mock_fences_reset++;
+    return mock_reset_result;
+}
+
+static void (*mock_wait_hook)(uint32_t count, const VkFence* fences);
+static VkResult mock_vkWaitForFences(VkDevice dev, uint32_t count, const VkFence* fences, VkBool32 all,
+                                     uint64_t timeout) {
+    if (!dev || !count || !fences || !*fences || !all || timeout != UINT64_MAX) return VK_ERROR_UNKNOWN;
+    if (mock_wait_hook) mock_wait_hook(count, fences);
+    mock_fences_waited++;
+    return VK_SUCCESS;
+}
+
+PFN_vkResetFences vkResetFences = mock_vkResetFences;
+PFN_vkWaitForFences vkWaitForFences = mock_vkWaitForFences;
+
+#ifndef ASAGIRI_OBJECTS_TEST
 
 /* ------------------------------------------------------------ Asagiri event mocks (called from nvn_asagiri.c) */
 /* The memory tests use the original name for the shared shutdown counter. */
@@ -143,7 +245,6 @@ void pm_lock_shared(PMutex* m) {
     (void)m;
 #ifdef ASAGIRI_EFFECTS_TEST
     mock_pm_shared_calls++;
-    (void)m;
 #endif
     mock_pm_shared_depth++;
 }
@@ -171,6 +272,18 @@ static NvnOpList mock_oplist;
 
 NvnListStore* nvn_asagiri_lists_store(void) { return &mock_store; }
 PMutex* nvn_asagiri_lists_lock(void) { return &mock_lists_lock; }
+
+#ifndef ASAGIRI_TARGETS_TEST
+int nvn_list_ref(NvnListStore* store, uint64_t handle) {
+    (void)store;
+    (void)handle;
+    return 0;
+}
+void nvn_list_unref(NvnListStore* store, uint64_t handle) {
+    (void)store;
+    (void)handle;
+}
+#endif
 
 const NvnOpList* nvn_list_find(const NvnListStore* store, uint64_t handle) {
     (void)store;
@@ -200,23 +313,6 @@ void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
     *buffer = (NvnAsagiriBuffer){0};
 }
 
-#ifndef ASAGIRI_TARGETS_TEST
-int nvn_asagiri_emit_bind_target_name(NvnAsagiriBuffer* out, uint64_t texture_address, uint32_t texture_generation,
-                                      const char* target_name) {
-    (void)texture_address;
-    (void)texture_generation;
-    (void)target_name;
-    if (!out) return 0;
-    out->data = malloc(40);
-    if (!out->data) return 0;
-    memset(out->data, 0, 40);
-    out->used = 40;
-    out->cap = 40;
-    out->ops = 1;
-    return 1;
-}
-#endif
-
 /* ------------------------------------------------------------ Global state */
 VkState g_vk;
 int g_nvn_asagiri_native;
@@ -224,190 +320,28 @@ int g_nvn_asagiri_native;
 int g_perf_dyn_ubo;
 int g_perf_own_arena;
 
-/* ------------------------------------------------------------ Ownership and range mocks */
-int g_own_any;
-u8* g_mem;
-u64 g_as_size = 0x1000000ull;
-/* The address space [AS_BASE, AS_END) that the all-range drop scans. */
-MemLayout g_layout = {.base = 0x8000000ull, .end = AS_MAX};
-VkOwnRes g_asagiri_own_res;
-static int mock_own_traps = 1;
-static int mock_own_begin_result;
-static int mock_own_begin_calls, mock_own_drop_calls, mock_gpu_mem_written_calls;
-static int mock_own_acquire_calls;
-static u64 mock_own_acquire_addr, mock_own_acquire_size;
-enum { MOCK_GPU_MEM_WRITTEN_MAX = 8, MOCK_OWN_DROP_MAX = 8, MOCK_OWN_LOOKUP_MAX = 4 };
-static u64 mock_gpu_mem_written_addr[MOCK_GPU_MEM_WRITTEN_MAX];
-static u64 mock_gpu_mem_written_size[MOCK_GPU_MEM_WRITTEN_MAX];
-static u64 mock_own_begin_addr, mock_own_begin_size, mock_own_begin_res_off;
-static void* mock_own_begin_res;
-static u64 mock_own_drop_addr, mock_own_drop_size;
-static u64 mock_own_drop_addrs[MOCK_OWN_DROP_MAX], mock_own_drop_sizes[MOCK_OWN_DROP_MAX];
-static OwnRange mock_own_lookup_items[MOCK_OWN_LOOKUP_MAX];
-static u32 mock_own_lookup_count, mock_own_lookup_calls, mock_own_lookup_max;
-static u64 mock_own_lookup_addr, mock_own_lookup_size;
-static int mock_vk_lock_depth;
-static int mock_own_begin_lock_depth, mock_own_drop_lock_depth;
-static int mock_own_land_active;
-static int mock_mirror_active;
-static u64 mock_mirror_gva, mock_mirror_size;
-static u8* mock_mirror_dst;
+/* ------------------------------------------------------------ Memory and shader mocks */
+#ifndef ASAGIRI_MEMORY_TEST
+/* The two mapped ranges of the memory tests: [0x100000, 0x102000) and [0x104000, 0x105000). */
+static u8 mock_gmem_ptr_buffer[0x3000];
+#ifdef ASAGIRI_SUBMIT_TEST
+static u8 mock_gmem_wide_buf[0x24000];
+#endif
 
-int own_traps(void) { return mock_own_traps; }
-int own_begin(u64 addr, u64 size, void* res, u64 res_off) {
-    mock_own_begin_calls++;
-    mock_own_begin_addr = addr;
-    mock_own_begin_size = size;
-    mock_own_begin_res = res;
-    mock_own_begin_res_off = res_off;
-    mock_own_begin_lock_depth = mock_vk_lock_depth;
-    return mock_own_begin_result;
-}
-void own_drop(u64 addr, u64 size) {
-    const int i = mock_own_drop_calls++;
-    if (i < MOCK_OWN_DROP_MAX) {
-        mock_own_drop_addrs[i] = addr;
-        mock_own_drop_sizes[i] = size;
-    }
-    mock_own_drop_addr = addr;
-    mock_own_drop_size = size;
-    mock_own_drop_lock_depth = mock_vk_lock_depth;
-    if (!size) return;
-    const u64 drop_end = addr + size;
-    for (u32 k = 0; k < mock_own_lookup_count;) {
-        OwnRange* item = &mock_own_lookup_items[k];
-        const u64 item_end = item->addr + item->size;
-        if (drop_end <= item->addr || addr >= item_end) {
-            k++;
-        } else if (addr <= item->addr && drop_end >= item_end) {
-            for (u32 j = k; j + 1 < mock_own_lookup_count; j++) mock_own_lookup_items[j] = mock_own_lookup_items[j + 1];
-            mock_own_lookup_count--;
-        } else if (addr <= item->addr) {
-            const u64 cut = drop_end - item->addr;
-            item->addr = drop_end;
-            item->res_off += cut;
-            item->size -= cut;
-            k++;
-        } else if (drop_end >= item_end) {
-            item->size = addr - item->addr;
-            k++;
-        } else {
-            if (mock_own_lookup_count < MOCK_OWN_LOOKUP_MAX) {
-                OwnRange right = *item;
-                right.addr = drop_end;
-                right.res_off += drop_end - item->addr;
-                right.size = item_end - drop_end;
-                item->size = addr - item->addr;
-                for (u32 j = mock_own_lookup_count; j > k + 1; j--)
-                    mock_own_lookup_items[j] = mock_own_lookup_items[j - 1];
-                mock_own_lookup_items[k + 1] = right;
-                mock_own_lookup_count++;
-            } else {
-                item->size = addr - item->addr;
-            }
-            k++;
-        }
-    }
-}
-u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
-    mock_own_lookup_calls++;
-    mock_own_lookup_addr = addr;
-    mock_own_lookup_size = size;
-    mock_own_lookup_max = max;
-    if (!out || !max || !size) return 0;
-    const u64 req_end = addr + size;
-    u32 total = 0;
-    for (u32 i = 0; i < mock_own_lookup_count; i++) {
-        const OwnRange* item = &mock_own_lookup_items[i];
-        const u64 item_end = item->addr + item->size;
-        const u64 lo = item->addr > addr ? item->addr : addr;
-        const u64 hi = item_end < req_end ? item_end : req_end;
-        if (lo >= hi) continue;
-        if (total < max) {
-            out[total] = *item;
-            out[total].addr = lo;
-            out[total].size = hi - lo;
-            out[total].res_off = item->res_off + (lo - item->addr);
-        }
-        total++;
-    }
-    return total;
-}
-void gpu_mem_written(u64 gva, u64 size) {
-    const int i = mock_gpu_mem_written_calls++;
-    if (i < MOCK_GPU_MEM_WRITTEN_MAX) {
-        mock_gpu_mem_written_addr[i] = gva;
-        mock_gpu_mem_written_size[i] = size;
-    }
-}
-int vk_own_asagiri_mirror(u64 addr, u64 length, u8** out) {
-    if (!out) return 0;
-    *out = NULL;
-    if (!mock_mirror_active) return 0;
-    if (addr >= mock_mirror_gva && length <= mock_mirror_size &&
-        addr - mock_mirror_gva <= mock_mirror_size - length)
-        *out = mock_mirror_dst + (addr - mock_mirror_gva);
-    return 1;
-}
-u64 vk_own_asagiri_mirror_remaining(u64 addr) {
-    if (!mock_mirror_active) return 0;
-    if (addr < mock_mirror_gva || addr - mock_mirror_gva >= mock_mirror_size) return 0;
-    return mock_mirror_size - (addr - mock_mirror_gva);
-}
-int vk_own_land_active(void) { return mock_own_land_active; }
-void own_acquire(u64 addr, u64 size) {
-    mock_own_acquire_calls++;
-    mock_own_acquire_addr = addr;
-    mock_own_acquire_size = size;
-}
-#ifndef ASAGIRI_SUBMIT_TEST
-static int mock_vk_lock_calls, mock_vk_unlock_calls;
-void vk_lock(void) {
-    mock_vk_lock_calls++;
-    mock_vk_lock_depth++;
-}
-void vk_unlock(void) {
-    mock_vk_unlock_calls++;
-    if (mock_vk_lock_depth > 0) mock_vk_lock_depth--;
-}
-static inline void mock_own_reset(void) {
-    mock_own_traps = 1;
-    mock_own_begin_result = 0;
-    mock_own_begin_calls = 0;
-    mock_own_drop_calls = 0;
-    mock_gpu_mem_written_calls = 0;
-    mock_own_acquire_calls = 0;
-    mock_own_acquire_addr = 0;
-    mock_own_acquire_size = 0;
-    mock_own_begin_addr = 0;
-    mock_own_begin_size = 0;
-    mock_own_begin_res = NULL;
-    mock_own_begin_res_off = 0;
-    mock_own_drop_addr = 0;
-    mock_own_drop_size = 0;
-    memset(mock_own_drop_addrs, 0, sizeof mock_own_drop_addrs);
-    memset(mock_own_drop_sizes, 0, sizeof mock_own_drop_sizes);
-    memset(mock_own_lookup_items, 0, sizeof mock_own_lookup_items);
-    mock_own_lookup_count = 0;
-    mock_own_lookup_calls = 0;
-    mock_own_lookup_max = 0;
-    mock_own_lookup_addr = 0;
-    mock_own_lookup_size = 0;
-    mock_vk_lock_depth = 0;
-    mock_vk_lock_calls = 0;
-    mock_vk_unlock_calls = 0;
-    mock_own_begin_lock_depth = 0;
-    mock_own_drop_lock_depth = 0;
-    mock_own_land_active = 0;
-    mock_mirror_active = 0;
-    mock_mirror_gva = 0;
-    mock_mirror_size = 0;
-    mock_mirror_dst = NULL;
-    g_own_any = 0;
+u8* gmem_host(u64 gva, u64 size) {
+    if (gva >= 0x100000ull && gva - 0x100000ull < 0x2000ull && size <= 0x2000ull - (gva - 0x100000ull))
+        return mock_gmem_ptr_buffer + (gva - 0x100000ull);
+    if (gva >= 0x104000ull && gva - 0x104000ull < 0x1000ull && size <= 0x1000ull - (gva - 0x104000ull))
+        return mock_gmem_ptr_buffer + 0x2000ull + (gva - 0x104000ull);
+#ifdef ASAGIRI_SUBMIT_TEST
+    if (gva >= 0x200000ull && gva - 0x200000ull < sizeof mock_gmem_wide_buf &&
+        size <= sizeof mock_gmem_wide_buf - (gva - 0x200000ull))
+        return mock_gmem_wide_buf + (gva - 0x200000ull);
+#endif
+    return NULL;
 }
 #endif
 
-/* ------------------------------------------------------------ Memory and shader mocks */
 #ifndef ASAGIRI_SUBMIT_TEST
 #ifdef ASAGIRI_EFFECTS_TEST
 /* The effect scanner reads a program's code window and hashes it; the test hook fills the words of a known program. */
@@ -504,42 +438,51 @@ static void mock_vkDestroyFence(VkDevice device, VkFence fence, const VkAllocati
 }
 
 PFN_vkCreateFence vkCreateFence = mock_vkCreateFence;
-#include "nvn_asagiri_fence_mocks.h"
 PFN_vkDestroyFence vkDestroyFence = mock_vkDestroyFence;
 
+void syncpt_incr(u32 id) { (void)id; }
+VkResult vk_submit_external_cbs_ex(const VkCommandBuffer* cbs, u32 count,
+                                   const VkSemaphoreSubmitInfo* waits, u32 wait_count,
+                                   const VkSemaphoreSubmitInfo* signals, u32 signal_count,
+                                   VkFence fence) {
+    (void)waits;
+    (void)wait_count;
+    (void)signals;
+    (void)signal_count;
+    return vk_submit_external_cbs(cbs, count, fence);
+}
+#ifndef ASAGIRI_LIFECYCLE_TEST
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
     (void)cbs;
     (void)count;
     (void)fence;
     return VK_SUCCESS;
 }
+#endif
 
 /* ------------------------------------------------------------ Range and alias mocks
-   Tests that supply their own mocks for these symbols define SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM
+   Tests that supply their own mocks for these symbols define ASAGIRI_MEMORY_TEST
    before this header. */
 static int mock_vk_rec_sync_calls;
 void vk_rec_sync(void) { mock_vk_rec_sync_calls++; }
 
-#ifndef SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM
-/* The two mapped ranges of the memory tests: [0x100000, 0x102000) and [0x104000, 0x105000). */
-static u8 mock_gmem_ptr_buffer[0x3000];
-
+#ifndef ASAGIRI_MEMORY_TEST
 u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
     if (cpu) *cpu = gva;
     return max;
 }
 
-u8* gmem_ptr_untracked(u64 gva, u64 size) {
-    if (gva >= 0x100000ull && gva - 0x100000ull < 0x2000ull && size <= 0x2000ull - (gva - 0x100000ull))
-        return mock_gmem_ptr_buffer + (gva - 0x100000ull);
-    if (gva >= 0x104000ull && gva - 0x104000ull < 0x1000ull && size <= 0x1000ull - (gva - 0x104000ull))
-        return mock_gmem_ptr_buffer + 0x2000ull + (gva - 0x104000ull);
-    return NULL;
-}
-
 void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
     (void)cpu;
     (void)size;
+    (void)fn;
+    (void)ctx;
+}
+void gmmu_aliases_batch(const u64* cpu, const u64* size, u32 count,
+                        void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
+    (void)cpu;
+    (void)size;
+    (void)count;
     (void)fn;
     (void)ctx;
 }
@@ -559,7 +502,7 @@ asagiri_result asagiri_range_need_write(asagiri* instance, const asagiri_range* 
     mock_range_write_calls++;
     return ASAGIRI_RESULT_OK;
 }
-#endif /* SNX_NVN_ASAGIRI_TEST_MOCKS_CUSTOM */
+#endif /* ASAGIRI_MEMORY_TEST */
 
 #ifdef ASAGIRI_EFFECTS_TEST
 /* ------------------------------------------------------------ Effect-point and direct AO mocks */
@@ -1167,4 +1110,5 @@ VkViewport vk_render_viewport(const u32* r) { (void)r; return (VkViewport){0, 0,
 #endif /* ASAGIRI_EFFECTS_TEST */
 
 #endif
+#endif /* ASAGIRI_OBJECTS_TEST */
 #endif /* SNX_NVN_ASAGIRI_TEST_MOCKS_H */

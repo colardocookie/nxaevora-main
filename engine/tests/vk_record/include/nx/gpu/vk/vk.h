@@ -264,6 +264,7 @@ void vk_render_forget_state(void);
 
 /* record.c's own declarations, word for word from the real vk.h */
 int vk_rec_submit_failed(void);
+int vk_rec_wait_queued(u64 value);
 void vk_rec_mark_failed(void);
 int vk_rec_unknown(void); /* 1 once a library left the frame's command buffer in a state not known */
 void vk_rec_end_run(int code) __attribute__((noreturn));

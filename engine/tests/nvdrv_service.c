@@ -1011,6 +1011,13 @@ static void test_gmmu_aliases(void) {
         memset(&alias_seen, 0, sizeof alias_seen);
         alias_query(ALIAS_C + 0xF000, 0x3000);
         CHECK(alias_seen.count[0x100] == 1 && alias_seen.lo[0x100] == 0 && alias_seen.count[0x101] == 1);
+        {
+            const u64 b_cpu[2] = {ALIAS_C + 0xF000, ALIAS_C + 0x11000};
+            const u64 b_sz[2] = {0x2000, 0x1000};
+            memset(&alias_seen, 0, sizeof alias_seen);
+            gmmu_aliases_batch(b_cpu, b_sz, 2, alias_note, NULL);
+            CHECK(alias_seen.count[0x100] == 1 && alias_seen.count[0x101] == 1);
+        }
         alias_check();
         memset(request, 0, sizeof request);
         memcpy(request, &gva, 8);

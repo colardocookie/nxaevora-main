@@ -68,6 +68,7 @@ enum {
 
 PMutex g_asagiri_effect_lock = PMUTEX_INIT;
 static AsagiriEffectCtx g_asagiri_effect_ctx;
+static uint32_t g_asagiri_effects_active_slots;
 
 #ifdef SNX_ASAGIRI_EFFECTS_TEST
 int g_asagiri_effects_prelit_override = -1;
@@ -328,6 +329,7 @@ int asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, cons
     slot->frame_number = frame_number;
     slot->state = *state;
     slot->ubo_used = 0;
+    __atomic_fetch_add(&g_asagiri_effects_active_slots, 1u, __ATOMIC_RELEASE);
     pm_unlock(&g_asagiri_effect_lock);
     return 1;
 }
@@ -346,7 +348,7 @@ void asagiri_effects_clear_vfog_on(uint64_t sync_token) {
 }
 
 void asagiri_effects_mark_recorded(uint64_t sync_token) {
-    if (!sync_token) return;
+    if (!sync_token || !__atomic_load_n(&g_asagiri_effects_active_slots, __ATOMIC_ACQUIRE)) return;
     pm_lock(&g_asagiri_effect_lock);
     for (uint32_t i = 0; i < ASAGIRI_EFFECT_RING_SLOTS; i++) {
         AsagiriEffectSlot* slot = &g_asagiri_effect_ctx.slots[i];
@@ -358,7 +360,7 @@ void asagiri_effects_mark_recorded(uint64_t sync_token) {
 }
 
 void asagiri_effects_retire_submission(uint64_t sync_token) {
-    if (!sync_token) return;
+    if (!sync_token || !__atomic_load_n(&g_asagiri_effects_active_slots, __ATOMIC_ACQUIRE)) return;
     pm_lock(&g_asagiri_effect_lock);
     for (uint32_t i = 0; i < ASAGIRI_EFFECT_RING_SLOTS; i++) {
         AsagiriEffectSlot* slot = &g_asagiri_effect_ctx.slots[i];
@@ -378,6 +380,8 @@ void asagiri_effects_retire_submission(uint64_t sync_token) {
         slot->vfog_direct = NULL;
         if (g_asagiri_effect_ctx.active_slot_valid && g_asagiri_effect_ctx.active_slot == i)
             g_asagiri_effect_ctx.active_slot_valid = 0;
+        const uint32_t cur = __atomic_load_n(&g_asagiri_effects_active_slots, __ATOMIC_RELAXED);
+        if (cur) __atomic_store_n(&g_asagiri_effects_active_slots, cur - 1u, __ATOMIC_RELEASE);
         break;
     }
     pm_unlock(&g_asagiri_effect_lock);
@@ -407,6 +411,7 @@ void asagiri_effects_shutdown(void) {
     }
     vk_vfog_direct_shutdown();
     memset(&g_asagiri_effect_ctx, 0, sizeof g_asagiri_effect_ctx);
+    __atomic_store_n(&g_asagiri_effects_active_slots, 0u, __ATOMIC_RELEASE);
     pm_unlock(&g_asagiri_effect_lock);
 }
 
@@ -979,9 +984,16 @@ static int asagiri_effect_reserve(NvnAsagiriBuffer* dst, size_t extra) {
     return 1;
 }
 
+int asagiri_effects_enabled(void) {
+    /* The legacy renderer latches vk_vfog_on until its own frame ends. Native submissions need the live setting. */
+    return vk_ao_on() || vk_foliage_on() || __atomic_load_n(&g_settings.volumetric_fog, __ATOMIC_RELAXED) != 0;
+}
+
 int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count, AsagiriEffectFrameState* out_state) {
     if (!buffers || !count || !out_state) return 0;
     *out_state = (AsagiriEffectFrameState){0};
+    const uint32_t vfog_on = __atomic_load_n(&g_settings.volumetric_fog, __ATOMIC_RELAXED) != 0;
+    if (!vfog_on && !vk_ao_on() && !vk_foliage_on()) return 1;
     AsagiriEffectScan sc;
     memset(&sc, 0, sizeof sc);
     pm_lock(&g_asagiri_effect_lock);
@@ -992,7 +1004,7 @@ int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count
     AsagiriEffectEmit emit;
     memset(&emit, 0, sizeof emit);
     AsagiriEffectFrameState state = {0};
-    state.vfog_on = __atomic_load_n(&g_settings.volumetric_fog, __ATOMIC_RELAXED) != 0 ? 1u : 0u;
+    state.vfog_on = vfog_on;
     out_state->vfog_on = state.vfog_on; /* keep the setting visible on every exit path, so the mute skip reason is truthful */
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t* base = buffers[i].data;

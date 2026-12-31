@@ -120,7 +120,7 @@ const u64 vfog_shaft_apply_spv_size = sizeof vfog_shaft_apply_spv;
 
 /* The real synthetic-op emitters of nvn_cmdlist.c; the list store stays mocked above. */
 #define nvn_asagiri_serialize_list test_cmdlist_serialize_list_unused
-#define nvn_asagiri_buffer_free test_cmdlist_buffer_free_unused
+#define nvn_asagiri_buffer_free test_cmdlist_buffer_free
 #define nvn_list_find test_cmdlist_list_find_unused
 #define g_nvn_asagiri_native test_cmdlist_asagiri_native_unused
 extern int g_nvn_asagiri_native;
@@ -141,30 +141,14 @@ void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer);
 
 static int buffer_append(NvnAsagiriBuffer* out, uint32_t code, const void* raw, uint32_t raw_bytes,
                          const void* native, uint32_t native_bytes) {
-    if (!out || !raw || raw_bytes > UINT32_MAX - native_bytes) return 0;
-    const uint32_t bytes = raw_bytes + native_bytes;
-    const size_t need = sizeof(NvnAsagiriEntryHeader) + bytes;
-    if (out->used + need > out->cap) {
-        size_t cap = out->cap ? out->cap : 256u;
-        while (cap < out->used + need) cap *= 2u;
-        uint8_t* fresh = realloc(out->data, cap);
-        if (!fresh) return 0;
-        out->data = fresh;
-        out->cap = cap;
-    }
-    const NvnAsagiriEntryHeader header = {code, bytes, raw_bytes, native_bytes};
-    memcpy(out->data + out->used, &header, sizeof header);
-    memcpy(out->data + out->used + sizeof header, raw, raw_bytes);
-    if (native_bytes) memcpy(out->data + out->used + sizeof header + raw_bytes, native, native_bytes);
-    out->used += need;
-    out->ops++;
-    return 1;
+    uint8_t payload[NVN_OP_MAX_PAYLOAD] = {0};
+    if (raw_bytes > sizeof payload) return 0;
+    memcpy(payload, raw, raw_bytes);
+    return asagiri_append(out, code, payload, padded(raw_bytes), native, native_bytes);
 }
 
 static void buffer_free(NvnAsagiriBuffer* b) {
-    if (!b) return;
-    free(b->data);
-    *b = (NvnAsagiriBuffer){0};
+    test_cmdlist_buffer_free(b);
 }
 
 static void guest_store_u32(uint64_t addr, uint32_t value) {
@@ -397,7 +381,8 @@ static void append_bind_texture(NvnAsagiriBuffer* b, uint32_t slot, uint64_t obj
 static void append_bind_uniform_stage(NvnAsagiriBuffer* b, uint32_t stage, uint32_t slot, uint64_t address,
                                       uint32_t size) {
     const NvnOpBindBuffer op = {NVN_BIND_UNIFORM, stage, slot, 0u, address, size};
-    CHECK(buffer_append(b, NVN_OP_BIND_BUFFER, &op, sizeof op, NULL, 0));
+    const NvnNativeBindBuffer native = {.header = {NVN_NATIVE_VERSION, sizeof native}};
+    CHECK(buffer_append(b, NVN_OP_BIND_BUFFER, &op, sizeof op, &native, sizeof native));
 }
 
 static void append_bind_uniform(NvnAsagiriBuffer* b, uint32_t slot, uint64_t address, uint32_t size) {
@@ -410,7 +395,11 @@ static void append_bind_program(NvnAsagiriBuffer* b, uint64_t program) {
     op.program = program;
     op.stage_mask = 1u << NVN_PROGRAM_STAGE_FRAGMENT;
     op.program_mask = op.stage_mask;
-    CHECK(buffer_append(b, NVN_OP_BIND_PROGRAM, &op, sizeof op, NULL, 0));
+    const uint32_t bytes = NVN_NATIVE_PROGRAM_HEADER_BYTES + NVN_NATIVE_PROGRAM_STAGE_BYTES;
+    const NvnNativeBindProgram native = {.header = {NVN_NATIVE_VERSION, bytes}, .program = program,
+                                         .stage_mask = op.stage_mask, .program_mask = op.program_mask,
+                                         .stage_count = 1, .stages = {{.stage = NVN_PROGRAM_STAGE_FRAGMENT}}};
+    CHECK(buffer_append(b, NVN_OP_BIND_PROGRAM, &op, sizeof op, &native, bytes));
 }
 
 static void append_depth_range_default(NvnAsagiriBuffer* b) {
@@ -1149,7 +1138,7 @@ static void test_failed_submit_retire_after_wait(void) {
     mock_failed_wait_result = VK_SUCCESS;
     mock_failed_wait_calls = 0;
     mock_failed_wait_before_destroy = 0;
-    CHECK(nvn_asagiri_submit_frame(handles, 1u, 0, 0x1000ull, 7u) == 0);
+    CHECK(nvn_asagiri_submit_frame(handles, 1u, 0) == 0);
     CHECK(mock_failed_wait_calls == 1 && mock_failed_wait_before_destroy == 1);
     CHECK(mock_effect_view_destroy_calls > 0);
     CHECK(mock_effect_pool_reset_calls == 1);
@@ -1168,7 +1157,7 @@ static void test_failed_submit_retire_after_wait(void) {
     mock_failed_wait_result = VK_TIMEOUT;
     mock_failed_wait_calls = 0;
     mock_failed_wait_before_destroy = 0;
-    CHECK(nvn_asagiri_submit_frame(handles, 1u, 0, 0x1000ull, 7u) == 0);
+    CHECK(nvn_asagiri_submit_frame(handles, 1u, 0) == 0);
     CHECK(mock_failed_wait_calls == 1 && mock_failed_wait_before_destroy == 1);
     CHECK(mock_effect_view_destroy_calls == 0 && mock_effect_image_destroy_calls == 0);
     CHECK(mock_effect_pipeline_destroy_calls == 0 && mock_effect_pool_reset_calls == 0);
@@ -1192,7 +1181,7 @@ static void test_failed_submit_retire_after_wait(void) {
     mock_failed_submit_queue = 0;
     mock_failed_wait_result = VK_SUCCESS;
     mock_failed_wait_calls = 0;
-    CHECK(nvn_asagiri_submit_frame(handles, 1u, 0, 0x1000ull, 7u) == 0);
+    CHECK(nvn_asagiri_submit_frame(handles, 1u, 0) == 0);
     CHECK(mock_failed_wait_calls == 0 && mock_fences_destroyed == 0);
     CHECK(g_asagiri_fence_pool_count == 1);
     CHECK(mock_effect_view_destroy_calls > 0 && ctx->slots[0].used == 0);
@@ -2578,8 +2567,134 @@ static void test_submission_done_retires_slot(void) {
     CHECK(mock_effect_warn_calls == 1);
 }
 
+/* Run the same pinned frame through both wire formats. The last bind moves when markers are
+   inserted, and its native epoch deliberately differs from its object generation. */
+static void test_prepare_effect_lists(void) {
+    for (int mode = 0; mode < 4; mode++) {
+        reset_all_effects();
+        g_settings.ambient_occlusion = mode == 3 ? AO_MODE_XEGTAO : 0;
+        g_settings.foliage_light = mode == 1;
+        /* A stale legacy fog latch must not suppress a native fog-only submission. */
+        g_vfog.setting_valid = 1;
+        g_vfog.setting_on = 0;
+        g_settings.volumetric_fog = mode == 2;
+        g_asagiri_effects_prelit_override = 0;
+        setup_objects();
+        setup_foliage_programs();
+        setup_guest_foliage_banks();
+        NvnAsagiriBuffer source[5], scratch[5] = {0};
+        build_foliage_frame(source, 2);
+        const NvnObj* normal = obj_at(TEST_NORMAL);
+        append_bind_texture(&source[2], 18u, TEST_NORMAL, normal->native_epoch, 1u);
+        const NvnAsagiriBuffer* metas[5];
+        asagiri_command_list lists[5];
+        for (int typed = 0; typed <= 1; typed++) {
+            for (int i = 0; i < 5; i++) {
+                metas[i] = &source[i];
+                lists[i] = (asagiri_command_list){.data = source[i].data, .length = source[i].used};
+            }
+            AsagiriEffectFrameState state = {0};
+            CHECK(asagiri_prepare_lists(metas, scratch, lists, 5, &state, typed) == 5);
+            CHECK(state.valid == (mode != 0));
+            if (mode) {
+                uint32_t gen = 0;
+                CHECK(count_name(&scratch[2], "gbuffer_normal", NULL, &gen) == 1);
+                CHECK(gen == normal->generation);
+                CHECK(count_name(&scratch[3], "post_lit_foliage", NULL, NULL) == (mode == 1));
+                CHECK(count_name(&scratch[3], "post_lit_vfog", NULL, NULL) == (mode == 2));
+                CHECK(count_name(&scratch[3], "post_lit_ao", NULL, NULL) == (mode == 3));
+            }
+            CHECK(lists[2].data != source[2].data);
+            NvnNativeBindTexture last;
+            memcpy(&last, source[2].data + source[2].used - sizeof last, sizeof last);
+            CHECK(last.generation == normal->native_epoch);
+            if (!typed) {
+                memcpy(&last, scratch[2].data + scratch[2].used - sizeof last, sizeof last);
+                CHECK(last.generation == normal->generation);
+            }
+            for (int i = 0; i < 5; i++) {
+                size_t pos = 0;
+                const uint8_t* data = lists[i].data;
+                while (lists[i].length - pos >= sizeof(NvnAsagiriEntryHeader)) {
+                    NvnAsagiriEntryHeader h;
+                    memcpy(&h, data + pos, sizeof h);
+                    pos += sizeof h;
+                    CHECK(h.bytes == h.raw_bytes + h.native_bytes);
+                    if (h.bytes > lists[i].length - pos) { CHECK(0); break; }
+                    if (h.code == NVN_OP_BIND_TEXTURE || h.code == NVN_OP_BIND_BUFFER)
+                        CHECK(h.native_bytes == (typed ? 0u : sizeof(NvnNativeBindTexture)));
+                    if (h.code == NVN_OP_BIND_PROGRAM)
+                        CHECK(h.native_bytes == NVN_NATIVE_PROGRAM_HEADER_BYTES + NVN_NATIVE_PROGRAM_STAGE_BYTES);
+                    pos += h.bytes;
+                }
+                CHECK(pos == lists[i].length);
+            }
+        }
+        free_buffers(scratch, 5);
+        free_buffers(source, 5);
+    }
+    g_vfog.setting_valid = 0;
+}
+
+static void test_typed_bind_validation(void) {
+    NvnAsagiriBuffer buffer = {0};
+    append_bind_uniform(&buffer, 0, TEST_BANK3, TEST_BANK3_SIZE);
+    CHECK(buffer.has_bind_side && !buffer.has_texture_binds);
+    const size_t length = buffer.used;
+    buffer.used--;
+    CHECK(!asagiri_typed_binds(&buffer));
+    buffer.used = length;
+    const size_t offset = length - sizeof(NvnNativeBindBuffer);
+    buffer.data[offset] ^= 1u;
+    CHECK(!asagiri_typed_binds(&buffer));
+    buffer.data[offset] ^= 1u;
+    CHECK(asagiri_typed_binds(&buffer));
+    CHECK(buffer.used == offset && !buffer.has_bind_side);
+    NvnOpBindBuffer op;
+    memcpy(&op, buffer.data + sizeof(NvnAsagiriEntryHeader), sizeof op);
+    CHECK(op.addr == TEST_BANK3 && op.size == TEST_BANK3_SIZE);
+    buffer_free(&buffer);
+}
+
+static void test_ao_off_zero_overhead(void) {
+    setup_objects();
+    setup_guest_banks();
+    reset_all_effects();
+    g_settings.ambient_occlusion = 0;
+    NvnAsagiriBuffer buffers[4];
+    build_full_frame(buffers, 1, 1, TEST_DEPTH);
+    size_t len_before[4];
+    uint8_t* snap[4];
+    for (int i = 0; i < 4; i++) {
+        len_before[i] = buffers[i].used;
+        snap[i] = malloc(len_before[i] ? len_before[i] : 1u);
+        if (len_before[i]) memcpy(snap[i], buffers[i].data, len_before[i]);
+    }
+    reset_effect_counters();
+    AsagiriEffectFrameState state;
+    memset(&state, 0xA5, sizeof state);
+    CHECK(asagiri_effects_prepare_submission(buffers, 4u, &state) == 1);
+    CHECK(state.valid == 0);
+    CHECK(mock_pm_exclusive_calls == 0 && mock_pm_shared_calls == 0);
+    for (int i = 0; i < 4; i++) {
+        CHECK(buffers[i].used == len_before[i]);
+        if (len_before[i]) CHECK(memcmp(buffers[i].data, snap[i], len_before[i]) == 0);
+        CHECK(count_code(&buffers[i], NVN_ASAGIRI_OP_BIND_TARGET_NAME) == 0);
+        CHECK(count_code(&buffers[i], NVN_ASAGIRI_OP_EFFECT_POINT) == 0);
+        free(snap[i]);
+    }
+    /* Atomic active-slot fast-skip: mark_recorded and retire_submission take zero locks when no slot is active. */
+    asagiri_effects_mark_recorded(9999u);
+    asagiri_effects_retire_submission(9999u);
+    CHECK(mock_pm_exclusive_calls == 0 && mock_pm_shared_calls == 0);
+    free_buffers(buffers, 4u);
+}
+
 int main(void) {
     set_vulkan_handles();
+    test_typed_bind_validation();
+    test_prepare_effect_lists();
+    test_ao_off_zero_overhead();
     test_ao_direct_and_guards();
     test_ao_direct_barriers();
     test_splice_positions_and_capture();

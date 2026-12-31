@@ -1,0 +1,750 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright 2026 the NXAevora contributors */
+/* GPU-written bytes are tracked independently of the optional page probe. */
+#include "common/filesystem/host.h"
+#include "nx/memory/mem.h"
+#include "nx/memory/own.h"
+#include "nx/gpu/vk/readwatch.h"
+#include "nx/runtime/platform/log.h"
+#include <assert.h>
+#include <stdlib.h>
+
+static u8 guest[256];
+u8* g_mem = guest;
+static unsigned calls;
+static u64 last_gpu, last_cpu, last_size;
+static u8 clean[8];
+static int paused, entered, second_done;
+static unsigned bulk_calls;
+static size_t bulk_span_count;
+static OwnWatchSpan bulk_spans_seen[1024];
+static int bulk_paused, bulk_entered, bulk_second_done;
+
+void logf_(int level, const char* fmt, ...) {
+    (void)level;
+    (void)fmt;
+}
+
+void fatal(const char* fmt, ...) {
+    (void)fmt;
+    abort();
+}
+
+static int land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    assert(ctx == guest && cpu < sizeof guest && size <= sizeof guest - cpu);
+    calls++;
+    last_gpu = gva;
+    last_cpu = cpu;
+    last_size = size;
+    if ((gva >> 12) == 4) {
+        /* Once read back, a GPU range stays clean for this submission. */
+        for (u64 i = 0; i < size; ++i) assert(!clean[gva - 0x4000 + i]++);
+    }
+    /* A readback can bracket its own copy. This cannot start a second landing. */
+    readwatch_runtime_begin(cpu, size);
+    if (__atomic_load_n(&paused, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&entered, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&paused, __ATOMIC_ACQUIRE)) {}
+    }
+    memset(guest + cpu, (int)(gva >> 12), size);
+    readwatch_runtime_end(cpu, size);
+    return 1;
+}
+
+static void partial_access(void) {
+    assert(!g_readwatch_on);
+    own_watch_write(64, 16, 0x1000, land, guest);
+    own_watch_write(80, 16, 0x1010, land, guest);
+    own_watch_write(4, 0, 0x1000, land, guest);
+    own_watch_write(UINT64_MAX - 1, 4, 0x1000, land, guest);
+    own_watch_write(32, 4, UINT64_MAX - 1, land, guest);
+    own_watch_acquire(UINT64_MAX - 1, 4);
+    assert(!gr32(60) && !gr64(96) && !calls);
+    assert(gr32(72) == 0x01010101 && calls == 1);
+    assert(last_gpu == 0x1008 && last_cpu == 72 && last_size == 4);
+    assert(gr32(72) == 0x01010101 && calls == 1);
+    /* A short host write must preserve GPU data in the unwritten suffix. */
+    const int token = readwatch_host_begin(76, 8, 1, "test");
+    assert(calls == 2 && last_gpu == 0x100c && last_size == 8);
+    guest[76] = 99;
+    readwatch_host_end(token);
+    gw16(70, 0x0302);
+    assert(calls == 3 && last_gpu == 0x1006 && last_size == 2);
+    readwatch_copy_begin(84, 12, 0, "test");
+    assert(calls == 4 && last_gpu == 0x1014 && last_size == 12);
+    readwatch_runtime_end(84, 12);
+    own_watch_flush();
+    assert(calls == 5 && last_gpu == 0x1000 && last_size == 6);
+    assert(guest[70] == 2 && guest[71] == 3 && guest[76] == 99 && guest[77] == 1);
+    assert(!g_own_watch_any);
+}
+
+static void submission(void) {
+    own_watch_begin();
+    own_watch_write(16, 8, 0x3000, land, guest);
+    assert(!gr32(16));
+    own_watch_cancel();
+    own_watch_flush();
+    assert(!gr32(16) && !g_own_watch_any);
+    own_watch_begin();
+    own_watch_write(16, 8, 0x4000, land, guest);
+    own_watch_write(20, 8, 0x5000, land, guest);
+    own_watch_write(20, 2, 0x4004, land, guest);
+    own_watch_flush();
+    /* Raw guest loads now see the last writer through each alias. */
+    assert(guest[16] == 4 && guest[19] == 4 && guest[20] == 4 && guest[21] == 4);
+    assert(guest[22] == 5 && guest[27] == 5 && !g_own_watch_any);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI worker(void* submit)
+#else
+static void* worker(void* submit)
+#endif
+{
+    if (submit) {
+        own_watch_begin();
+        own_watch_write(128, 8, 0x6000, land, guest);
+        own_watch_flush();
+    } else {
+        assert(gr64(128) == UINT64_C(0x0606060606060606));
+        __atomic_store_n(&second_done, 1, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+static void concurrent_access(void) {
+    const unsigned before = calls;
+    pm_wait_hook_set(NULL); /* enable contention records for pm_waits */
+    __atomic_store_n(&paused, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    HANDLE submitter = CreateThread(NULL, 0, worker, guest, 0, NULL);
+    assert(submitter);
+#else
+    pthread_t submitter, reader;
+    assert(!pthread_create(&submitter, NULL, worker, guest));
+#endif
+    while (!__atomic_load_n(&entered, __ATOMIC_ACQUIRE)) {}
+#ifdef _WIN32
+    HANDLE reader = CreateThread(NULL, 0, worker, NULL, 0, NULL);
+    assert(reader);
+#else
+    assert(!pthread_create(&reader, NULL, worker, NULL));
+#endif
+    PmWait waiter;
+    while (!pm_waits(&waiter, 1)) assert(!__atomic_load_n(&second_done, __ATOMIC_ACQUIRE));
+    assert(!gr64(136)); /* An unrelated access can proceed during the copy. */
+    assert(!__atomic_load_n(&second_done, __ATOMIC_ACQUIRE));
+    __atomic_store_n(&paused, 0, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    assert(WaitForSingleObject(submitter, INFINITE) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(reader, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(submitter);
+    CloseHandle(reader);
+#else
+    assert(!pthread_join(submitter, NULL) && !pthread_join(reader, NULL));
+#endif
+    assert(calls == before + 1 && !g_own_watch_any);
+}
+
+static int bulk_land(void* ctx, const OwnWatchSpan* spans, size_t count) {
+    assert(ctx == guest && spans && count > 0);
+    bulk_calls++;
+    bulk_span_count = count;
+    if (count <= sizeof bulk_spans_seen / sizeof *bulk_spans_seen)
+        memcpy(bulk_spans_seen, spans, count * sizeof *spans);
+    /* Re-entrant acquire while reading=1 must not deadlock. */
+    readwatch_runtime_begin(spans[0].cpu, spans[0].size);
+    if (__atomic_load_n(&bulk_paused, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&bulk_entered, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&bulk_paused, __ATOMIC_ACQUIRE)) {}
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (spans[i].cpu < sizeof guest && spans[i].size <= sizeof guest - spans[i].cpu)
+            memset(guest + spans[i].cpu, (int)(spans[i].gva >> 12), spans[i].size);
+    }
+    readwatch_runtime_end(spans[0].cpu, spans[0].size);
+    return 1;
+}
+
+static void bulk_disjoint_and_coalesce(void) {
+    /* 1,000 disjoint spans pushed in reverse order, run twice to exercise stash reuse. */
+    for (int round = 0; round < 2; round++) {
+        const unsigned calls_before = calls;
+        bulk_calls = 0;
+        bulk_span_count = 0;
+        own_watch_begin();
+        for (int i = 999; i >= 0; i--)
+            own_watch_write(4096u + (u64)i * 8u, 4u, 0x100000u + (u64)i * 8u, land, guest);
+        own_watch_flush_bulk(bulk_land, guest);
+        assert(bulk_calls == 1 && calls == calls_before && bulk_span_count == 1000 && !g_own_watch_any);
+        for (size_t i = 0; i < 1000; i++) {
+            assert(bulk_spans_seen[i].cpu == 4096u + (u64)i * 8u);
+            assert(bulk_spans_seen[i].size == 4u);
+            assert(bulk_spans_seen[i].gva == 0x100000u + (u64)i * 8u);
+        }
+    }
+
+    /* Same-GVA overlapping and adjacent spans merge into one span. Different-GVA adjacent spans stay separate. */
+    bulk_calls = 0;
+    bulk_span_count = 0;
+    own_watch_begin();
+    own_watch_write(32, 16, 0x2000, land, guest);
+    own_watch_write(40, 16, 0x2008, land, guest);
+    own_watch_write(56, 8, 0x2018, land, guest);
+    own_watch_write(24, 8, 0x1ff8, land, guest);
+    own_watch_write(64, 8, 0x9000, land, guest);
+    own_watch_flush_bulk(bulk_land, guest);
+    assert(bulk_calls == 1 && bulk_span_count == 2 && !g_own_watch_any);
+    assert(bulk_spans_seen[0].cpu == 24 && bulk_spans_seen[0].size == 40 && bulk_spans_seen[0].gva == 0x1ff8);
+    assert(bulk_spans_seen[1].cpu == 64 && bulk_spans_seen[1].size == 8 && bulk_spans_seen[1].gva == 0x9000);
+}
+
+static void bulk_cross_gva_alias_fallback(void) {
+    /* Direct A -> B -> A alias must fall back to exact publication order. */
+    memset(guest, 0, sizeof guest);
+    memset(clean, 0, sizeof clean);
+    bulk_calls = 0;
+    own_watch_begin();
+    own_watch_write(16, 8, 0x4000, land, guest);
+    own_watch_write(20, 8, 0x5000, land, guest);
+    own_watch_write(20, 2, 0x4004, land, guest);
+    own_watch_flush_bulk(bulk_land, guest);
+    assert(bulk_calls == 0);
+    assert(guest[16] == 4 && guest[19] == 4 && guest[20] == 4 && guest[21] == 4);
+    assert(guest[22] == 5 && guest[27] == 5 && !g_own_watch_any);
+
+    /* Transitive out-of-order overlap: S2 overlaps S0 across same-GVA S1.
+       S2 written first, then S0, then S1: fallback must restore seq order so S0 wins over S2. */
+    memset(guest, 0, sizeof guest);
+    bulk_calls = 0;
+    own_watch_begin();
+    own_watch_write(70, 10, 0x8000, land, guest);
+    own_watch_write(40, 60, 0x7000, land, guest);
+    own_watch_write(50, 10, 0x700a, land, guest);
+    own_watch_flush_bulk(bulk_land, guest);
+    assert(bulk_calls == 0 && !g_own_watch_any);
+    assert(guest[40] == 7 && guest[55] == 7 && guest[70] == 7 && guest[79] == 7 && guest[99] == 7);
+
+    /* Reverse seq order (S0, S1, S2): S2 written last must win at [70, 80). */
+    memset(guest, 0, sizeof guest);
+    bulk_calls = 0;
+    own_watch_begin();
+    own_watch_write(40, 60, 0x7000, land, guest);
+    own_watch_write(50, 10, 0x700a, land, guest);
+    own_watch_write(70, 10, 0x8000, land, guest);
+    own_watch_flush_bulk(bulk_land, guest);
+    assert(bulk_calls == 0 && !g_own_watch_any);
+    assert(guest[40] == 7 && guest[69] == 7 && guest[70] == 8 && guest[79] == 8 && guest[80] == 7);
+}
+
+static void bulk_live_and_empty_paths(void) {
+    /* Empty pending flush does not call bulk_land. */
+    bulk_calls = 0;
+    own_watch_begin();
+    own_watch_flush_bulk(bulk_land, guest);
+    assert(bulk_calls == 0 && !g_own_watch_any);
+
+    /* Pre-existing live watch forces fallback to per-item ordering. */
+    memset(guest, 0, sizeof guest);
+    bulk_calls = 0;
+    own_watch_write(8, 4, 0x1000, land, guest);
+    own_watch_begin();
+    own_watch_write(32, 4, 0x2000, land, guest);
+    own_watch_flush_bulk(bulk_land, guest);
+    assert(bulk_calls == 0 && guest[8] == 1 && guest[32] == 2 && !g_own_watch_any);
+
+    /* Context mismatch forces fallback. */
+    memset(guest, 0, sizeof guest);
+    bulk_calls = 0;
+    own_watch_begin();
+    own_watch_write(32, 4, 0x2000, land, guest);
+    own_watch_flush_bulk(bulk_land, guest + 1);
+    assert(bulk_calls == 0 && guest[32] == 2 && !g_own_watch_any);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI bulk_worker(void* submit)
+#else
+static void* bulk_worker(void* submit)
+#endif
+{
+    if (submit) {
+        own_watch_begin();
+        /* 80 non-coalescing spans cross PENDING_INLINE_CAP=64 so worker heap stash is exercised. */
+        for (int i = 79; i >= 0; i--) own_watch_write(128u + (u64)i, 1u, 0x6000u + (u64)i * 4u, land, guest);
+        own_watch_flush_bulk(bulk_land, guest);
+    } else {
+        assert(gr64(128) == UINT64_C(0x0606060606060606));
+        __atomic_store_n(&bulk_second_done, 1, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+static void bulk_concurrent_access(void) {
+    memset(guest, 0, sizeof guest);
+    bulk_calls = 0;
+    __atomic_store_n(&bulk_entered, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&bulk_second_done, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&bulk_paused, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    HANDLE submitter = CreateThread(NULL, 0, bulk_worker, guest, 0, NULL);
+    assert(submitter);
+#else
+    pthread_t submitter, reader;
+    assert(!pthread_create(&submitter, NULL, bulk_worker, guest));
+#endif
+    while (!__atomic_load_n(&bulk_entered, __ATOMIC_ACQUIRE)) {}
+#ifdef _WIN32
+    HANDLE reader = CreateThread(NULL, 0, bulk_worker, NULL, 0, NULL);
+    assert(reader);
+#else
+    assert(!pthread_create(&reader, NULL, bulk_worker, NULL));
+#endif
+    PmWait waiter;
+    while (!pm_waits(&waiter, 1)) assert(!__atomic_load_n(&bulk_second_done, __ATOMIC_ACQUIRE));
+    assert(!gr64(216)); /* An unrelated access outside [128, 208) proceeds during bulk readback. */
+    assert(!__atomic_load_n(&bulk_second_done, __ATOMIC_ACQUIRE));
+    __atomic_store_n(&bulk_paused, 0, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    assert(WaitForSingleObject(submitter, INFINITE) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(reader, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(submitter);
+    CloseHandle(reader);
+#else
+    assert(!pthread_join(submitter, NULL) && !pthread_join(reader, NULL));
+#endif
+    assert(bulk_calls == 1 && !g_own_watch_any);
+}
+
+static void lazy_publish_exact_supersede(void) {
+    memset(guest, 0, sizeof guest);
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+    OwnWatchLiveSpan* snap = NULL;
+    size_t snap_cap = 0;
+
+    /* Frame 1 publishes 1,000 disjoint spans lazily (0 landings, all 1,000 reported as new). */
+    const unsigned calls_before = calls;
+    own_watch_begin();
+    for (int i = 999; i >= 0; i--)
+        own_watch_write(4096u + (u64)i * 8u, 4u, 0x100000u + (u64)i * 8u, land, guest);
+    size_t new_n = own_watch_publish(10u, &newly, &newly_cap);
+    assert(new_n == 1000 && calls == calls_before && g_own_watch_any);
+    assert(own_watch_snapshot_live(&snap, &snap_cap) == 1000);
+    own_watch_refresh_wseen(newly, new_n, 10u, 11u);
+    assert(own_watch_snapshot_live(&snap, &snap_cap) == 1000 && snap[0].wseen == 11u);
+
+    /* Frames 2..5 republish the exact same 1,000 spans: 0 new spans, bounded at 1,000 nodes. */
+    for (u32 f = 2; f <= 5; f++) {
+        own_watch_begin();
+        for (int i = 0; i < 1000; i++)
+            own_watch_write(4096u + (u64)i * 8u, 4u, 0x100000u + (u64)i * 8u, land, guest);
+        new_n = own_watch_publish(10u + f, &newly, &newly_cap);
+        assert(new_n == 0 && calls == calls_before);
+        assert(own_watch_snapshot_live(&snap, &snap_cap) == 1000 && snap[0].wseen == 10u + f);
+    }
+
+    /* Unrelated acquire hits region filter without landing; exact drop checks wseen. */
+    own_watch_acquire(0x4000000u, 64u);
+    assert(calls == calls_before);
+    assert(!own_watch_drop_exact(4096u, 4u, 0x100000u, 999u));
+    assert(own_watch_drop_exact(4096u, 4u, 0x100000u, 15u));
+    assert(own_watch_snapshot_live(&snap, &snap_cap) == 999);
+
+    /* Drop remaining 999 spans cleanly via exact drop so guest[256] is not touched. */
+    for (size_t i = 1; i < 1000; i++)
+        assert(own_watch_drop_exact(4096u + (u64)i * 8u, 4u, 0x100000u + (u64)i * 8u, 15u));
+    assert(!g_own_watch_any && own_watch_snapshot_live(&snap, &snap_cap) == 0);
+    free(newly);
+    free(snap);
+}
+
+static void lazy_publish_cross_gva_alias(void) {
+    /* Publish A=[16,24) gva=0x4000 and B=[20,28) gva=0x5000, then overwrite A in a second
+       lazy publish. live_has_alias must move A to live.tail instead of refreshing in place. */
+    memset(guest, 0, sizeof guest);
+    memset(clean, 0, sizeof clean);
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+
+    own_watch_begin();
+    own_watch_write(16, 8, 0x4000, land, guest);
+    own_watch_write(20, 8, 0x5000, land, guest);
+    assert(own_watch_publish(20u, &newly, &newly_cap) == 2 && g_own_watch_any);
+
+    own_watch_begin();
+    own_watch_write(16, 8, 0x4000, land, guest);
+    assert(own_watch_publish(21u, &newly, &newly_cap) == 1 && g_own_watch_any);
+
+    /* Partial acquire on [20, 24) must land B first and second A last so A wins at [20..23]. */
+    own_watch_flush();
+    assert(!g_own_watch_any);
+    assert(guest[16] == 4 && guest[19] == 4 && guest[20] == 4 && guest[23] == 4);
+    assert(guest[24] == 5 && guest[27] == 5);
+    free(newly);
+}
+
+static unsigned acq_bulk_calls;
+static size_t acq_bulk_spans;
+static u64 acq_bulk_last_gva, acq_bulk_last_len;
+
+static int acq_bulk_land(void* ctx, const OwnWatchSpan* spans, size_t count, u64 range_gva, u64 range_len) {
+    u8* base = ctx;
+    acq_bulk_calls++;
+    acq_bulk_spans += count;
+    acq_bulk_last_gva = range_gva;
+    acq_bulk_last_len = range_len;
+    for (size_t i = 0; i < count; i++) memset(base + spans[i].cpu, (u8)(spans[i].gva >> 12), (size_t)spans[i].size);
+    return 2;
+}
+
+static void acquire_bulk_and_alias_fallback(void) {
+    memset(guest, 0, sizeof guest);
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+    acq_bulk_calls = 0;
+    acq_bulk_spans = 0;
+    acq_bulk_last_gva = acq_bulk_last_len = 0;
+
+    /* Publish 16 disjoint spans in pool 1 ([16, 144) -> GVA [0x3010, 0x3090)) and 1 span in pool 2 ([200, 208)). */
+    own_watch_begin();
+    for (u64 i = 0; i < 16; i++) own_watch_write(16u + i * 8u, 4u, 0x3010u + i * 8u, land, guest);
+    own_watch_write(200u, 8u, 0x9000u, land, guest);
+    assert(own_watch_publish(1u, &newly, &newly_cap) == 17 && g_own_watch_any);
+
+    /* Bulk acquire of pool 1 must land all 16 spans in ONE bulk callback without touching pool 2. */
+    const unsigned calls_before = calls;
+    assert(own_watch_acquire_bulk(16u, 128u, acq_bulk_land, guest, 0x3010u, 128u) == 1);
+    assert(acq_bulk_calls == 1 && acq_bulk_spans == 16 && calls == calls_before);
+    assert(acq_bulk_last_gva == 0x3010u && acq_bulk_last_len == 128u);
+    assert(guest[16] == 3 && guest[136] == 3 && guest[200] == 0 && g_own_watch_any);
+
+    /* Pool 2 remains live until explicitly acquired or flushed. */
+    own_watch_flush();
+    assert(!g_own_watch_any && guest[200] == 9);
+
+    /* Cross-GVA alias forces fallback to exact per-span land() ordering (A->B->A -> A wins). */
+    memset(guest, 0, sizeof guest);
+    memset(clean, 0, sizeof clean);
+    acq_bulk_calls = 0;
+    own_watch_set_acquire_bulk(acq_bulk_land);
+    own_watch_begin();
+    own_watch_write(16u, 8u, 0x4000u, land, guest);
+    own_watch_write(20u, 8u, 0x5000u, land, guest);
+    assert(own_watch_publish(2u, &newly, &newly_cap) == 2);
+    own_watch_begin();
+    own_watch_write(16u, 8u, 0x4000u, land, guest);
+    assert(own_watch_publish(3u, &newly, &newly_cap) == 1);
+    assert(own_watch_acquire_bulk(16u, 12u, acq_bulk_land, guest, 0x4000u, 12u) == 0);
+    assert(acq_bulk_calls == 0 && !g_own_watch_any);
+    assert(guest[16] == 4 && guest[20] == 4 && guest[24] == 5);
+    own_watch_set_acquire_bulk(NULL);
+    free(newly);
+}
+
+static void page_granular_region_filter_and_bounds(void) {
+    /* Publish a live span on page 0x10000; an access on the adjacent 4 KiB page 0x11000
+       (same 4 MiB region!) MUST be rejected lock-free with 0 false positives (acq_fp == 0). */
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+    OwnWatchProfile wp = {0};
+    own_watch_profile_take(&wp);
+    own_watch_profile_set(1);
+
+    own_watch_begin();
+    own_watch_write(0x10000u, 32u, 0x200000u, land, guest);
+    assert(own_watch_publish(1u, &newly, &newly_cap) == 1 && g_own_watch_any);
+
+    /* Adjacent 4 KiB page inside same 4 MiB region: must NOT trigger lock/scan (acq_fp == 0). */
+    for (int i = 0; i < 16; i++) own_watch_acquire(0x11000u + (u64)i * 4u, 4u);
+    own_watch_profile_take(&wp);
+    assert(wp.acq_calls == 16 && wp.acq_fp == 0 && wp.acq_hits == 0);
+
+    /* Same 4 KiB page outside [0x10000, 0x10020): triggers contiguous live_bounds check, 0 hits. */
+    own_watch_acquire(0x10080u, 4u);
+    own_watch_profile_take(&wp);
+    assert(wp.acq_calls == 1 && wp.acq_fp == 1 && wp.acq_hits == 0);
+    assert(wp.acq_wait_ns == 0 && wp.acq_land_ns == 0 && wp.acq_lock_ns == wp.acq_ns);
+    assert(own_watch_drop_exact(0x10000u, 32u, 0x200000u, 1u) == 1 && !g_own_watch_any);
+
+    /* Actual hit on guest[8..24) records acq_hits == 1 and accounts lock/wait/land timers cleanly. */
+    own_watch_begin();
+    own_watch_write(8u, 16u, 0x300000u, land, guest);
+    assert(own_watch_publish(2u, &newly, &newly_cap) == 1 && g_own_watch_any);
+    own_watch_acquire(8u, 16u);
+    own_watch_profile_take(&wp);
+    assert(wp.acq_calls == 1 && wp.acq_fp == 0 && wp.acq_hits == 1 && !g_own_watch_any);
+    assert(wp.acq_lock_ns + wp.acq_wait_ns + wp.acq_land_ns <= wp.acq_ns + 1000000u);
+    own_watch_profile_set(0);
+    free(newly);
+}
+
+static int reinsert_once;
+
+static int acq_bulk_land_reinsert(void* ctx, const OwnWatchSpan* spans, size_t count, u64 range_gva, u64 range_len) {
+    u8* base = ctx;
+    acq_bulk_calls++;
+    acq_bulk_spans += count;
+    acq_bulk_last_gva = range_gva;
+    acq_bulk_last_len = range_len;
+    for (size_t i = 0; i < count; i++) memset(base + spans[i].cpu, (u8)(spans[i].gva >> 12), (size_t)spans[i].size);
+    if (reinsert_once) {
+        reinsert_once = 0;
+        /* Simulate a concurrent producer publishing a fresh overlapping span while landing. */
+        own_watch_write(80u, 8u, 0x3050u, land, guest);
+    }
+    return 2;
+}
+
+static void reverse_scan_split_and_reinsert(void) {
+    memset(guest, 0, sizeof guest);
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+    OwnWatchLiveSpan* snap = NULL;
+    size_t snap_cap = 0;
+    acq_bulk_calls = 0;
+    acq_bulk_spans = 0;
+
+    /* 4 adjacent removable spans + 1 partial-trim span + 1 untouched tail span.
+       A buggy forward scan with swap-remove skips the swapped-in span and leaves it unlanded. */
+    own_watch_begin();
+    own_watch_write(16u, 8u, 0x3010u, land, guest);
+    own_watch_write(32u, 8u, 0x3020u, land, guest);
+    own_watch_write(48u, 8u, 0x3030u, land, guest);
+    own_watch_write(64u, 8u, 0x3040u, land, guest);
+    own_watch_write(72u, 56u, 0x3048u, land, guest);
+    own_watch_write(140u, 8u, 0x308cu, land, guest);
+    assert(own_watch_publish(10u, &newly, &newly_cap) == 5 && g_own_watch_any);
+
+    reinsert_once = 1;
+    assert(own_watch_acquire_bulk(16u, 96u, acq_bulk_land_reinsert, guest, 0x3010u, 96u) == 1);
+    /* Pass 1 drains all 4 overlapping spans; concurrent write bumps live_insert_gen -> Pass 2 drains [80, 88). */
+    assert(acq_bulk_calls == 2 && acq_bulk_spans == 5);
+    assert(guest[16] == 3 && guest[32] == 3 && guest[48] == 3 && guest[64] == 3 && guest[72] == 3);
+    assert(guest[80] == 3 && guest[87] == 3 && guest[111] == 3);
+    assert(guest[112] == 0 && guest[140] == 0);
+    /* Only trimmed [112, 128) and untouched [140, 148) remain live. */
+    assert(own_watch_snapshot_live(&snap, &snap_cap) == 2);
+    own_watch_flush();
+    assert(!g_own_watch_any && guest[112] == 3 && guest[140] == 3);
+
+    /* Mid-span right-split during reverse scan must keep both left [160, 176) and right [192, 224) intact. */
+    memset(guest, 0, sizeof guest);
+    acq_bulk_calls = 0;
+    acq_bulk_spans = 0;
+    own_watch_begin();
+    own_watch_write(160u, 64u, 0x6000u, land, guest);
+    own_watch_write(176u, 8u, 0x6010u, land, guest);
+    assert(own_watch_publish(11u, &newly, &newly_cap) == 1);
+    assert(own_watch_acquire_bulk(176u, 16u, acq_bulk_land, guest, 0x6010u, 16u) == 1);
+    assert(acq_bulk_calls == 1 && acq_bulk_spans == 1);
+    assert(guest[175] == 0 && guest[176] == 6 && guest[191] == 6 && guest[192] == 0);
+    assert(own_watch_snapshot_live(&snap, &snap_cap) == 2);
+    own_watch_flush();
+    assert(!g_own_watch_any && guest[160] == 6 && guest[192] == 6 && guest[223] == 6);
+
+    free(newly);
+    free(snap);
+}
+
+static void drop_exact_batch_and_freelist(void) {
+    memset(guest, 0, sizeof guest);
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+    OwnWatchLiveSpan* snap = NULL;
+    size_t snap_cap = 0;
+
+    /* Mixed batch: 2 matching, 1 stale wseen (kills M3), 1 non-existent -> compacts only the 2 matching. */
+    own_watch_begin();
+    own_watch_write(16u, 8u, 0x7010u, land, guest);
+    own_watch_write(32u, 8u, 0x7020u, land, guest);
+    assert(own_watch_publish(50u, &newly, &newly_cap) == 2 && g_own_watch_any);
+    own_watch_begin();
+    own_watch_write(48u, 8u, 0x7030u, land, guest);
+    assert(own_watch_publish(55u, &newly, &newly_cap) == 1);
+
+    OwnWatchLiveSpan batch[4] = {
+        {16u, 8u, 0x7010u, 50u},  /* matches */
+        {48u, 8u, 0x7030u, 50u},  /* stale wseen (live is 55) -> MUST NOT drop */
+        {96u, 8u, 0x7060u, 50u},  /* non-existent */
+        {32u, 8u, 0x7020u, 50u},  /* matches */
+    };
+    assert(own_watch_drop_exact_batch(batch, 4) == 2);
+    assert(batch[0].cpu == 16u && batch[1].cpu == 32u);
+    assert(g_own_watch_any && own_watch_snapshot_live(&snap, &snap_cap) == 1);
+    assert(snap[0].cpu == 48u && snap[0].wseen == 55u);
+
+    /* Dropping the final remaining span clears g_own_watch_any. */
+    OwnWatchLiveSpan last = {48u, 8u, 0x7030u, 55u};
+    assert(own_watch_drop_exact_batch(&last, 1) == 1 && !g_own_watch_any);
+
+    /* Repeated publish/drop cycles exercise Watch intrusive free list recycling under ASan/TSan. */
+    for (u32 cycle = 1; cycle <= 64; cycle++) {
+        own_watch_begin();
+        for (u64 k = 0; k < 16; k++) own_watch_write(16u + k * 8u, 4u, 0x8010u + k * 8u, land, guest);
+        assert(own_watch_publish(100u + cycle, &newly, &newly_cap) == 16);
+        const size_t n = own_watch_snapshot_live(&snap, &snap_cap);
+        assert(n == 16);
+        assert(own_watch_drop_exact_batch(snap, n) == 16 && !g_own_watch_any);
+    }
+    free(newly);
+    free(snap);
+}
+
+static unsigned wide_land_calls;
+static u64 wide_last_cpu, wide_last_size, wide_last_gva;
+
+static int wide_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    assert(ctx == guest && size > 0);
+    __atomic_fetch_add(&wide_land_calls, 1, __ATOMIC_RELAXED);
+    wide_last_cpu = cpu;
+    wide_last_size = size;
+    wide_last_gva = gva;
+    return 1;
+}
+
+static int wide_bulk_land(void* ctx, const OwnWatchSpan* spans, size_t count, u64 range_gva, u64 range_len) {
+    (void)range_gva;
+    (void)range_len;
+    assert(ctx == guest && spans && count > 0);
+    __atomic_fetch_add(&wide_land_calls, (unsigned)count, __ATOMIC_RELAXED);
+    wide_last_cpu = spans[count - 1].cpu;
+    wide_last_size = spans[count - 1].size;
+    wide_last_gva = spans[count - 1].gva;
+    return 2;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI page_index_reader_thread(void* arg)
+#else
+static void* page_index_reader_thread(void* arg)
+#endif
+{
+    const u64 tid = (u64)(uintptr_t)arg;
+    for (u64 round = 0; round < 64; round++) {
+        const u64 base = 0x400000u + ((round * 17u + tid * 31u) & 255u) * 4096u;
+        own_watch_acquire(base + 16u, 8u);
+        own_watch_acquire(base + 24u, 8u);
+        own_watch_acquire(base + 512u, 8u);
+    }
+    return 0;
+}
+
+static void single_page_bucket_and_multi_transitions(void) {
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+    OwnWatchLiveSpan* snap = NULL;
+    size_t snap_cap = 0;
+    own_watch_set_acquire_bulk(wide_bulk_land);
+
+    /* 2,000 single-page spans + 50 multi-page spans: hit, miss (same bucket and empty), partial split. */
+    own_watch_begin();
+    for (u64 i = 0; i < 2000u; i++) {
+        const u64 cpu = 0x100000u + i * 4096u + 32u;
+        own_watch_write(cpu, 16u, cpu + 0x10000000u, wide_land, guest);
+    }
+    for (u64 i = 0; i < 50u; i++) {
+        const u64 cpu = 0x2000000u + i * 16384u + 2048u;
+        own_watch_write(cpu, 6144u, cpu + 0x10000000u, wide_land, guest);
+    }
+    assert(own_watch_publish(1u, &newly, &newly_cap) == 2050u && g_own_watch_any);
+
+    /* Misses on empty page and populated page offset must not land. */
+    wide_land_calls = 0;
+    own_watch_acquire(0x50000u, 8u);
+    own_watch_acquire(0x100000u + 123u * 4096u + 64u, 8u);
+    assert(wide_land_calls == 0);
+
+    /* Partial split of single-page span [a, a+16) into [a, a+8) then [a+8, a+16). */
+    const u64 s_cpu = 0x100000u + 777u * 4096u + 32u;
+    own_watch_acquire(s_cpu, 8u);
+    assert(wide_land_calls == 1 && wide_last_cpu == s_cpu && wide_last_size == 8u);
+    own_watch_acquire(s_cpu, 8u);
+    assert(wide_land_calls == 1);
+    own_watch_acquire(s_cpu + 8u, 8u);
+    assert(wide_land_calls == 2 && wide_last_cpu == s_cpu + 8u && wide_last_size == 8u);
+
+    /* Multi-page span hit on second page. */
+    const u64 m_cpu = 0x2000000u + 10u * 16384u + 2048u;
+    own_watch_acquire(m_cpu + 4096u, 8u);
+    assert(wide_land_calls == 3 && wide_last_cpu == m_cpu + 4096u && wide_last_size == 8u);
+
+    /* Drop all remaining 2,050 spans via drop_exact_batch (mixed single-page + multi-page). */
+    const size_t rem = own_watch_snapshot_live(&snap, &snap_cap);
+    assert(rem == 2050u);
+    assert(own_watch_drop_exact_batch(snap, rem) == rem && !g_own_watch_any);
+
+    /* Multi-page span trimmed down to single-page via watch_take_node (kills Mutant M6). */
+    wide_land_calls = 0;
+    own_watch_write(0x10800u, 0x1800u, 0x10010800u, wide_land, guest); /* [0x10800, 0x12000) spans pages 0x10 & 0x11 */
+    own_watch_acquire(0x10800u, 0x800u); /* trims to single-page [0x11000, 0x12000) */
+    assert(wide_land_calls == 1 && wide_last_cpu == 0x10800u && wide_last_size == 0x800u);
+    own_watch_acquire(0x10900u, 16u); /* trimmed prefix must miss */
+    assert(wide_land_calls == 1);
+    own_watch_acquire(0x11100u, 16u); /* surviving single-page tail must hit */
+    assert(wide_land_calls == 2 && wide_last_cpu == 0x11100u && wide_last_size == 16u);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    /* Single-page span grown across 4 KiB boundary via watch_append_dedup tail coalesce (kills Mutant M7). */
+    wide_land_calls = 0;
+    own_watch_write(0x20f00u, 0x100u, 0x10020f00u, wide_land, guest); /* single-page [0x20f00, 0x21000) */
+    own_watch_write(0x21000u, 0x200u, 0x10021000u, wide_land, guest); /* coalesces to multi-page [0x20f00, 0x21200) */
+    own_watch_acquire(0x21080u, 16u); /* second page MUST hit via multi-page index */
+    assert(wide_land_calls == 1 && wide_last_cpu == 0x21080u && wide_last_size == 16u);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    /* Concurrent TSan stress: publisher publishing single-page + multi-page spans while 2 readers acquire. */
+    own_watch_set_acquire_bulk(NULL);
+#ifdef _WIN32
+    HANDLE r1 = CreateThread(NULL, 0, page_index_reader_thread, (void*)(uintptr_t)1, 0, NULL);
+    HANDLE r2 = CreateThread(NULL, 0, page_index_reader_thread, (void*)(uintptr_t)2, 0, NULL);
+    assert(r1 && r2);
+#else
+    pthread_t r1, r2;
+    assert(!pthread_create(&r1, NULL, page_index_reader_thread, (void*)(uintptr_t)1));
+    assert(!pthread_create(&r2, NULL, page_index_reader_thread, (void*)(uintptr_t)2));
+#endif
+    for (u64 round = 0; round < 32; round++) {
+        own_watch_begin();
+        for (u64 k = 0; k < 16; k++) {
+            const u64 base = 0x400000u + ((round * 16u + k) & 255u) * 4096u;
+            own_watch_write(base + 16u, 16u, base + 0x20000010u, wide_land, guest);
+        }
+        own_watch_write(0x400000u + (round & 15u) * 8192u + 500u, 4200u, 0x20400000u + (round & 15u) * 8192u + 500u,
+                        wide_land, guest);
+        (void)own_watch_publish(100u + (u32)round, &newly, &newly_cap);
+    }
+#ifdef _WIN32
+    assert(WaitForSingleObject(r1, INFINITE) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(r2, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(r1);
+    CloseHandle(r2);
+#else
+    assert(!pthread_join(r1, NULL) && !pthread_join(r2, NULL));
+#endif
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    free(newly);
+    free(snap);
+}
+
+int main(void) {
+    partial_access();
+    submission();
+    concurrent_access();
+    bulk_disjoint_and_coalesce();
+    bulk_cross_gva_alias_fallback();
+    bulk_live_and_empty_paths();
+    bulk_concurrent_access();
+    lazy_publish_exact_supersede();
+    lazy_publish_cross_gva_alias();
+    acquire_bulk_and_alias_fallback();
+    page_granular_region_filter_and_bounds();
+    reverse_scan_split_and_reinsert();
+    drop_exact_batch_and_freelist();
+    single_page_bucket_and_multi_transitions();
+    return 0;
+}

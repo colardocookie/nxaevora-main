@@ -56,6 +56,9 @@ void nvn_gpu_va_free(u64 gva, u64 size);
    index's lock: it takes no lock and doesn't call back into nvdrv. The index compares addresses only, as the page
    table holds them: guest memory freed under a mapping still counts here, where gmmu_translate reads it as unmapped */
 void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx);
+/* Batched gmmu_aliases: takes alias_lock once for all count (cpu[i], size[i]) spans. */
+void gmmu_aliases_batch(const u64* cpu, const u64* size, u32 count,
+                        void (*fn)(void* ctx, u64 gva, u64 n), void* ctx);
 /* Other GPU mappings of the bytes in a GPU range, excluding the originating run for each piece. As above,
    uses mapping addresses even if the guest freed the backing. Ignores empty or out-of-range entries. The batch
    takes the same lock once for all entries. Callbacks must obey the same locking rules as gmmu_aliases. */
@@ -66,6 +69,13 @@ void gmmu_other_aliases_batch(const u64* gva, const u64* size, u32 count,
    fn(ctx, gva, cpu, n) for n bytes at gva showing guest memory from cpu on, whole pages. Addresses only, and under the
    same lock, as gmmu_aliases */
 void gmmu_pieces(u64 gva, u64 size, void (*fn)(void* ctx, u64 gva, u64 cpu, u64 n), void* ctx);
+typedef struct {
+    u64 gva;
+    u64 cpu;
+    u64 size;
+} GmmuRunSpan;
+/* Copies active GPU->CPU page-table runs under alias_lock. Returns total run count (may exceed cap). */
+size_t gmmu_snapshot_runs(GmmuRunSpan* out, size_t cap);
 
 /* Every syncpoint user allocates its ids here, so they stay below the 128 the stream library sizes its tables at.
    Running out is fatal. A freed id can be handed out again */

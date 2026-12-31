@@ -392,6 +392,15 @@ void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void
     aliases_locked(cpu, size, ~0u, fn, ctx);
     pm_unlock(&g_host.nvdrv.alias_lock);
 }
+void gmmu_aliases_batch(const u64* cpu, const u64* size, u32 count,
+                        void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
+    if (!count || !cpu || !size || !fn) return;
+    pm_lock(&g_host.nvdrv.alias_lock);
+    if (g_hle.nvdrv.alias.stale) alias_build();
+    for (u32 i = 0; i < count; i++)
+        if (size[i]) aliases_locked(cpu[i], size[i], ~0u, fn, ctx);
+    pm_unlock(&g_host.nvdrv.alias_lock);
+}
 /* Each piece already has a direct stamp. Skip only its own run, including when the write spans two aliases. */
 static void other_aliases_one_locked(const AliasFlags* flags, u64 gva, u64 size,
                                      void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
@@ -444,6 +453,19 @@ void gmmu_pieces(u64 gva, u64 size, void (*fn)(void* ctx, u64 gva, u64 cpu, u64 
         fn(ctx, a << GMMU_PAGE_BITS, (r->cpage + (a - r->gpage)) << GMMU_PAGE_BITS, (b - a) << GMMU_PAGE_BITS);
     }
     pm_unlock(&g_host.nvdrv.alias_lock);
+}
+size_t gmmu_snapshot_runs(GmmuRunSpan* out, size_t cap) {
+    pm_lock(&g_host.nvdrv.alias_lock);
+    const size_t n = (size_t)g_hle.nvdrv.ngruns;
+    const size_t copy = out && cap < n ? cap : (out ? n : 0u);
+    for (size_t i = 0; i < copy; i++) {
+        const GRun* r = &g_hle.nvdrv.gruns[i];
+        out[i].gva = r->gpage << GMMU_PAGE_BITS;
+        out[i].cpu = r->cpage << GMMU_PAGE_BITS;
+        out[i].size = r->pages << GMMU_PAGE_BITS;
+    }
+    pm_unlock(&g_host.nvdrv.alias_lock);
+    return n;
 }
 void gmmu_map(u64 gva, u64 cpu, u64 size) {
     u64 first, last, p;

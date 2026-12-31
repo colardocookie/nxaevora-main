@@ -19,6 +19,7 @@ extern int g_perf_replay_fast;
 extern int g_perf_overlap;
 void nvn_native_overlap_reset(void);
 void nvn_native_init(void);
+void nvn_native_clear_deferred_init(void);
 /* at a clean exit: the functions that the game called and the host does not have */
 void nvn_native_report(void);
 /* SNX_ARCEUS_NVN_BLEND_TARGETS: a blend slot per colour target in the replay (nvn_blend_slots.h), read once at
@@ -61,6 +62,8 @@ typedef struct {
     uint32_t device_generation;
     uint32_t stage_mask;
     uint32_t shader_revision; /* incremented on each successful program_set_shaders; shader_get snapshots it */
+    uint8_t early_fragment_tests; /* fragment method 0x084 */
+    uint8_t xfb_word_count; /* validated vertex header layout at the end of words, zero when disabled */
     ProgramStageRec stage[NVN_PROGRAM_STAGES];
     uint32_t compute_block[3];     /* block_x, block_y and block_z of the compute stage, else 0 */
     uint32_t compute_shared_bytes; /* shared_bytes of the compute stage, else 0 */

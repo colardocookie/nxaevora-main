@@ -526,6 +526,46 @@ static void test_oplist_copy(void) {
     nvn_list_store_free(&s);
 }
 
+static void test_oplist_copy_atomic_rollback(void) {
+    NvnListStore store = {0};
+    NvnOpList child = {0}, src = {0};
+    const int saved = g_nvn_asagiri_native, marks = g_nvn_oplist_marks;
+    g_nvn_asagiri_native = g_nvn_oplist_marks = 1;
+    NvnOpCall live = {nvn_list_publish(&store, &child)}, dead = {0x1234};
+    NvnOpBindTexture bind = {0};
+    NvnNativeBindTexture side = {{NVN_NATIVE_VERSION, sizeof side}, 42, 1, 1};
+    for (unsigned i = 0; i < 2; ++i) {
+        CHECK(nvn_oplist_append(&src, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+        CHECK(nvn_oplist_side_append(&src, NVN_OP_BIND_TEXTURE, src.ops - 1, &side, sizeof side));
+        CHECK(nvn_oplist_append(&src, NVN_OP_SET_TEXTURE_POOL, &(NvnOpPool){.pool = 42}, sizeof(NvnOpPool)));
+        CHECK(nvn_oplist_append(&src, NVN_OP_CALL, i ? &dead : &live, sizeof live));
+    }
+    src.side_state = NVN_SIDE_VALID;
+    for (int had_side = 0; had_side <= 1; ++had_side) {
+        NvnOpList dst = {0};
+        CHECK(nvn_oplist_append(&dst, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+        if (had_side) CHECK(nvn_oplist_side_append(&dst, NVN_OP_BIND_TEXTURE, 0, &side, sizeof side));
+        const size_t used = dst.used;
+        const uint32_t bytes = had_side ? dst.side->bytes : 0;
+        uint64_t failed = 0;
+        CHECK(!nvn_oplist_copy(&dst, &src, &store, &failed) && failed == dead.handle);
+        CHECK(dst.used == used && dst.ops == 1 && !dst.nmarks && !dst.marks_lost);
+        CHECK(!dst.has_call && !dst.has_texture_pool);
+        CHECK(!dst.last_texture_pool.pool);
+        CHECK(store.slot[0]->refs == 1);
+        if (had_side) {
+            CHECK(nvn_side_valid(dst.side) && dst.side->bytes == bytes && dst.side->records == 1);
+            CHECK(dst.side->last_ordinal == 0);
+        } else CHECK(!dst.side);
+        nvn_oplist_free(&dst);
+    }
+    nvn_oplist_free(&src);
+    nvn_list_unref(&store, live.handle);
+    nvn_list_store_free(&store);
+    g_nvn_asagiri_native = saved;
+    g_nvn_oplist_marks = marks;
+}
+
 static void test_oplist_copy_side_ordinals(void) {
     NvnOpList src = {0}, dst = {0};
     NvnListStore store = {0};
@@ -1248,7 +1288,84 @@ static void test_asagiri_serialize_side_blocks(void) {
     g_nvn_asagiri_native = saved_native;
 }
 
+static void test_flat_lists(void) {
+    const int saved = g_nvn_asagiri_native;
+    g_nvn_asagiri_native = 1;
+    NvnListStore store = {0};
+    NvnOpList leaf = {0}, parent = {0}, empty = {0};
+    NvnNativeBindTexture side = {{NVN_NATIVE_VERSION, sizeof side}, 42, 7, 1};
+    NvnOpBindTexture bind = {0};
+    CHECK(nvn_oplist_append(&leaf, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+    CHECK(nvn_oplist_side_append(&leaf, NVN_OP_BIND_TEXTURE, 0, &side, sizeof side));
+    CHECK(nvn_oplist_append(&leaf, NVN_OP_BARRIER, NULL, 0));
+    NvnAsagiriStats stats = {0};
+    NvnAsagiriSerializer ser = {.store = &store, .stats = &stats};
+    NvnAsagiriBuffer out = {0};
+    CHECK(nvn_asagiri_serialize_list(&out, &leaf, leaf.side, &ser));
+    NvnOpCall call = {nvn_list_publish(&store, &leaf)};
+    const NvnOpList* published = nvn_list_find(&store, call.handle);
+    CHECK(published && published->asagiri_flat_state == NVN_FLAT_READY);
+    const NvnAsagiriBuffer* flat = &published->asagiri_flat;
+    CHECK(flat->has_bind_side && out.has_bind_side);
+    CHECK(flat->has_texture_binds && out.has_texture_binds);
+    CHECK(flat->tex_bind_count == 1 && !flat->tex_bind_overflow);
+    CHECK(out.tex_bind_count == 1 && !out.tex_bind_overflow && flat->tex_bind_offsets[0] == out.tex_bind_offsets[0]);
+    CHECK(flat->used == out.used && flat->ops == 2 && !memcmp(flat->data, out.data, out.used));
+    /* Prepend a non-CALL op before NVN_OP_CALL so spliced tex_bind_offsets must shift by base (kills M1). */
+    CHECK(nvn_oplist_append(&parent, NVN_OP_BARRIER, NULL, 0));
+    CHECK(nvn_oplist_append(&parent, NVN_OP_CALL, &call, sizeof call));
+    CHECK(nvn_asagiri_serialize_list(&out, &parent, NULL, &ser));
+    CHECK(out.has_bind_side && out.has_texture_binds && !out.tex_bind_overflow && out.tex_bind_count == 1);
+    const size_t base_off = sizeof(NvnAsagiriEntryHeader);
+    CHECK(out.tex_bind_offsets[0] == base_off + flat->tex_bind_offsets[0]);
+    NvnNativeBindTexture spliced = {0};
+    memcpy(&spliced, out.data + out.tex_bind_offsets[0], sizeof spliced);
+    CHECK(spliced.texture == 42 && spliced.generation == 7 && spliced.resolved == 1);
+    CHECK(out.ops == 3 && out.used == base_off + flat->used);
+    /* Unresolved NVN_OP_BIND_TEXTURE (resolved == 0) must NOT set has_texture_binds or record offsets. */
+    NvnOpList unres = {0};
+    NvnNativeBindTexture side_unres = {{NVN_NATIVE_VERSION, sizeof side_unres}, 0, 0, 0};
+    CHECK(nvn_oplist_append(&unres, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+    CHECK(nvn_oplist_side_append(&unres, NVN_OP_BIND_TEXTURE, 0, &side_unres, sizeof side_unres));
+    CHECK(nvn_asagiri_serialize_list(&out, &unres, unres.side, &ser));
+    CHECK(out.has_bind_side && !out.has_texture_binds && out.tex_bind_count == 0 && !out.tex_bind_overflow);
+    nvn_oplist_free(&unres);
+    /* Malformed BIND_TEXTURE side size must flag has_texture_binds + tex_bind_overflow for full-scan rejection. */
+    NvnOpList bad_side = {0};
+    NvnNativeHeader short_side = {NVN_NATIVE_VERSION, sizeof short_side};
+    CHECK(nvn_oplist_append(&bad_side, NVN_OP_BIND_TEXTURE, &bind, sizeof bind));
+    CHECK(nvn_oplist_side_append(&bad_side, NVN_OP_BIND_TEXTURE, 0, &short_side, sizeof short_side));
+    CHECK(nvn_asagiri_serialize_list(&out, &bad_side, bad_side.side, &ser));
+    CHECK(out.has_texture_binds && out.tex_bind_overflow);
+    nvn_oplist_free(&bad_side);
+    uint64_t failed;
+    parent.has_call = 0; /* inconsistent metadata must never cause an unlocked lookup */
+    nvn_oplist_preserialize(&parent);
+    CHECK(parent.asagiri_flat_state == NVN_FLAT_FAILED && !parent.asagiri_flat.data);
+    CHECK(nvn_oplist_copy(&leaf, published, &store, &failed));
+    ((NvnNativeSideHeader*)leaf.side->data)->native_version++;
+    nvn_oplist_preserialize(&leaf);
+    CHECK(leaf.asagiri_flat_state == NVN_FLAT_FAILED);
+    CHECK(nvn_asagiri_serialize_list(&out, &leaf, leaf.side, &ser) && stats.malformed_sides == 1);
+    CHECK(!out.has_bind_side && !out.has_texture_binds);
+    nvn_oplist_preserialize(&empty);
+    CHECK(empty.asagiri_flat_state == NVN_FLAT_READY && !empty.asagiri_flat.used);
+    NvnOpList huge = {.ops = NVN_ASAGIRI_OPS_BUDGET + 1};
+    nvn_oplist_preserialize(&huge);
+    CHECK(huge.asagiri_flat_state == NVN_FLAT_BUDGET && !huge.asagiri_flat.data);
+    NvnOpList overflow = {.used = SIZE_MAX - 4, .ops = 1};
+    nvn_oplist_preserialize(&overflow);
+    CHECK(overflow.asagiri_flat_state == NVN_FLAT_FAILED && !overflow.asagiri_flat.data);
+    nvn_asagiri_buffer_free(&out);
+    nvn_oplist_free(&leaf);
+    nvn_oplist_free(&parent);
+    nvn_list_store_free(&store);
+    g_nvn_asagiri_native = saved;
+}
+
 static void test_asagiri_serialize_op_budget(void) {
+    const int saved = g_nvn_asagiri_native;
+    g_nvn_asagiri_native = 1;
     /* A root with many CALLs to one target with many ops exceeds NVN_ASAGIRI_OPS_BUDGET.
        Target: 1100 ops. Root: 1000 CALLs. Total walk: 1000 + 1000*1100 = 1,101,000 > 1M. */
     enum { TARGET_OPS = 1100, ROOT_CALLS = 1000 };
@@ -1275,6 +1392,8 @@ static void test_asagiri_serialize_op_budget(void) {
     CHECK(log.count >= 1 && log.what[0] && !strcmp(log.what[0], "op budget"));
     /* The output is partial: fewer ops than the full expansion would produce. */
     CHECK(out.ops < (uint32_t)(ROOT_CALLS * TARGET_OPS));
+    CHECK(out.ops == NVN_ASAGIRI_OPS_BUDGET - (NVN_ASAGIRI_OPS_BUDGET + TARGET_OPS) / (TARGET_OPS + 1));
+    g_nvn_asagiri_native = saved;
     nvn_asagiri_buffer_free(&out);
     nvn_oplist_free(&root);
     nvn_list_store_free(&s);
@@ -1311,6 +1430,7 @@ int main(void) {
     test_find_pointer_stable();
     test_call_release();
     test_oplist_copy();
+    test_oplist_copy_atomic_rollback();
     test_oplist_copy_side_ordinals();
     test_walk_pool_calls();
     test_walk_pool_calls_bytes();
@@ -1324,6 +1444,7 @@ int main(void) {
     test_asagiri_serialize_dead_call();
     test_asagiri_serialize_depth_limit();
     test_asagiri_serialize_side_blocks();
+    test_flat_lists();
     test_asagiri_serialize_op_budget();
     test_owner_claim();
     if (failures) {

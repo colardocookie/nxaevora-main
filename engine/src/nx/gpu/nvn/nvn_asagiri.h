@@ -17,18 +17,42 @@ int nvn_asagiri_start(void);
 void nvn_asagiri_shutdown(void);
 /* 1 when the Asagiri instance was created successfully, else 0. */
 int nvn_asagiri_active(void);
-/* Submits the frame's listed handles to Asagiri when the instance is active and not fallen back. present_texture and
-   present_generation are the present target's texture address and generation, emitted as the first serialized op.
-   Returns 1 when Asagiri accepted the submission (the caller skips the legacy replay), 0 when the caller runs the
-   legacy replay. */
-int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_frame_last, uint64_t present_texture,
-                             uint32_t present_generation);
+/* Wait for queued GPU work before changing mappings. Recording can still need the object lock. */
+void nvn_asagiri_drain_submitted(void);
+/* GPU thread only, outside renderer and object locks. Include work still being recorded. */
+void nvn_asagiri_drain_queue(void);
+/* Retire all deferred async present slots (GPU thread only, outside renderer lock). */
+void nvn_asagiri_drain_async_present(void);
+
+typedef struct {
+    const uint64_t* handles;
+    uint32_t count;
+    int is_frame_last;
+    int has_syncpoint;
+    uint32_t syncpoint_id;
+    uint64_t wait_semaphore;      /* VkSemaphore cast to uint64_t, or 0 */
+    uint64_t wait_stage_mask;     /* VkPipelineStageFlags2 when wait_semaphore != 0; 0 -> ALL_COMMANDS */
+    uint64_t wait_value;          /* timeline value, or 0 for binary semaphore */
+    uint64_t signal_semaphore;    /* VkSemaphore cast to uint64_t, or 0 */
+    uint64_t signal_stage_mask;   /* VkPipelineStageFlags2 when signal_semaphore != 0; 0 -> ALL_COMMANDS */
+    uint64_t signal_value;        /* timeline value, or 0 for binary semaphore */
+    /* A present names the NVN window texture, even after a flush left no lists. The GPU thread waits for
+       frame_done and copies the acquired image before returning. A flush leaves these fields zero. */
+    uint64_t present_texture;
+    uint32_t present_generation;
+    int32_t present_crop[4];
+    int* presented;               /* optional output, 1 after the display copy, 0 for display fallback */
+} NvnAsagiriSubmitReq;
+
+int nvn_asagiri_submit_frame_ex(const NvnAsagiriSubmitReq* req);
+
+/* Submits the frame's listed handles to Asagiri when the instance is active and not fallen back. Returns 1 when
+   Asagiri accepted the submission (the caller skips the legacy replay), 0 when the caller runs the legacy replay. */
+int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_frame_last);
 /* 1 when an Asagiri submission was refused or its serialization failed and the legacy path stays on, else 0. */
 int nvn_asagiri_fallen_back(void);
-/* The canonical name of the "present" target in the Asagiri v4 interface (a local constant until the lib header
-   has it). */
+/* The canonical target and effect point names of the Asagiri v4 interface. */
 #define NVN_ASAGIRI_PRESENT_TARGET_NAME "present"
-/* The Asagiri target and effect point names of Unit 6 b1: local constants until the lib header has them. */
 #define NVN_ASAGIRI_TARGET_SCENE_COLOR "scene_color"
 #define NVN_ASAGIRI_TARGET_SCENE_DEPTH "scene_depth"
 #define NVN_ASAGIRI_TARGET_GBUFFER_NORMAL "gbuffer_normal"
@@ -50,11 +74,6 @@ int nvn_asagiri_target_acquire(const char* name, NvnAsagiriTarget* target);
 /* Returns target to Asagiri with target->layout as its final layout. Does nothing when the bridge is inactive or
    fallen back. Logs a warning when Asagiri refuses. Holds no engine lock at the Asagiri call. */
 void nvn_asagiri_target_release(NvnAsagiriTarget* target);
-/* The GPU-thread present path for the frame of the last accepted submission: waits for its frame_done, acquires the
-   "present" target, presents it with vk_present_external_image using crop (NULL shows the whole image) and releases
-   the target. Returns 1 when it presented, 0 when the frame did not complete or the target was not acquired (the
-   caller runs the legacy present). */
-int nvn_asagiri_present_frame(const int32_t crop[4]);
 /* The live list store of nvn_native.c and its lock: the Asagiri submission path reads them on the GPU thread. */
 NvnListStore* nvn_asagiri_lists_store(void);
 PMutex* nvn_asagiri_lists_lock(void);
@@ -66,12 +85,24 @@ void nvn_asagiri_shader_cache_remove(uint64_t program_address);
 /* Reports a new generation of one NVN object to Asagiri when it is active. Internal NVN kinds are ignored; a refusal
    logs one warning and changes nothing. */
 void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation);
-/* Reports the removal of one NVN object to Asagiri when it is active. A removed program drops its cached shaders
-   after the report; internal NVN kinds are ignored; a refusal logs one warning and changes nothing. */
+/* Reports the removal of one NVN object to Asagiri when it is active. Retire cached shaders after reporting a
+   program removal. Internal NVN kinds are ignored and a refusal logs one warning. */
 void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation);
+/* Caller tags for SNX_ARCEUS_ASAGIRI_PROFILE=1 range_need_read attribution. */
+typedef enum {
+    NVN_ASAGIRI_RB_OTHER = 0,
+    NVN_ASAGIRI_RB_FLUSH_BULK = 1,
+    NVN_ASAGIRI_RB_MEMPOOL_INV = 2,
+    NVN_ASAGIRI_RB_BUF_INV = 3,
+    NVN_ASAGIRI_RB_OWN_WATCH_ACQ = 4,
+    NVN_ASAGIRI_RB_GMEM_READ = 5,
+    NVN_ASAGIRI_RB_COUNT = 6
+} NvnAsagiriReadCaller;
 /* Reports that the guest CPU is about to read or write [address, address + length) to Asagiri when the bridge is
    active and not fallen back. A zero address or length is ignored; a refusal logs and changes nothing. */
 void nvn_asagiri_range_need_read(uint64_t address, uint64_t length);
+void nvn_asagiri_range_need_read_tagged(uint64_t address, uint64_t length, NvnAsagiriReadCaller caller);
+void nvn_asagiri_profile_note_inv_skip(int is_buf);
 void nvn_asagiri_range_need_write(uint64_t address, uint64_t length);
 /* Reports a guest CPU span to Asagiri once for each GPU alias of the span, after gmmu_aliases returns. */
 void nvn_asagiri_range_need_read_cpu(uint64_t cpu_address, uint64_t length);

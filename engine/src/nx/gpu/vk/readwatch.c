@@ -3,6 +3,9 @@
 /* The watch table of held and stale results, its lock, the line and the Windows page guard handler. The guard flag
    of a page record is the truth; the backend only changes the host protection under the table lock. */
 #include "nx/gpu/vk/readwatch.h"
+#if SNX_ASAGIRI_WATCH
+#include "nx/memory/own.h"
+#endif
 #include "nx/runtime/platform/log.h"
 #include <errno.h>
 #include <stdarg.h>
@@ -631,6 +634,10 @@ static void blind_site_add(unsigned cause, int is_write, uint64_t rip, const cha
 }
 
 int readwatch_host_begin(uint64_t addr, uint64_t size, int is_write, const char* site) {
+#if SNX_ASAGIRI_WATCH
+    /* A host write (for example recv) may fill only a prefix. */
+    own_watch_acquire(addr, size);
+#endif
     if (!g_readwatch_on || !size) return 0;
     const uint64_t end = addr + size;
     if (end < addr) return 0;
@@ -767,6 +774,9 @@ static int rw_copy_overlaps(uint64_t addr, uint64_t end, uint64_t first, uint64_
 }
 
 void readwatch_copy_begin(uint64_t addr, uint64_t size, int is_write, const char* site) {
+#if SNX_ASAGIRI_WATCH
+    own_watch_acquire(addr, size);
+#endif
     if (!g_readwatch_on || !size) return;
     const uint64_t end = addr + size;
     if (end < addr) return;
@@ -785,6 +795,9 @@ void readwatch_copy_begin(uint64_t addr, uint64_t size, int is_write, const char
 }
 
 void readwatch_runtime_begin(uint64_t addr, uint64_t size) {
+#if SNX_ASAGIRI_WATCH
+    own_watch_acquire(addr, size);
+#endif
     if (!g_readwatch_on || !size) return;
     const uint64_t end = addr + size;
     if (end < addr) return;

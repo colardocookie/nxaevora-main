@@ -184,6 +184,14 @@ int vk_mem_heap(void); /* that heap's index */
 void vk_mem_present(void);
 u32 vk_present_before(u64 ago_ns, u32 presents);
 
+/* GPU thread, after frame_done. Borrow a single-sample RGBA8_UNORM image in TRANSFER_SRC_OPTIMAL.
+   Success waits ready once and completes the copy. Failure before submission leaves ready untouched. */
+int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, VkImageLayout* layout,
+                       const i32 crop[4]);
+void vk_present_asagiri_wait_slot(u32 slot_idx);
+int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32 width, u32 height,
+                             VkImageLayout* layout, const i32 crop[4]);
+
 /* cmd.c */
 void vk_cmd_init(void);
 void vk_cmd_free_buffers(void); /* free the frame slots' handle arrays on shutdown under vk_lock */
@@ -204,17 +212,13 @@ u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem);
    The frame goes on: its staging, pools and deferred resources live until vk_frame_next and its slot's next use.
    Either semaphore may be VK_NULL_HANDLE */
 void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore signal);
-/* vk_submit with a second external wait semaphore, waited at all commands; either wait may be VK_NULL_HANDLE */
-void vk_submit_waits(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore wait2, VkSemaphore signal);
-/* Presents a caller-owned image in the window: blits it to the swapchain with the engine UI and menu, waits on
-   semaphore when it is not VK_NULL_HANDLE, moves the image from *layout to TRANSFER_SRC_OPTIMAL and writes that layout
-   back. Takes vk_lock. Returns 1 when the frame advanced, 0 otherwise. */
-int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout, u32 w, u32 h, u32 transform, int game,
-                              const i32 crop[4]);
 void vk_submit_for_readback(void);
-/* Submits count command buffers to the graphics queue with fence, under only g_vk_queue_lock: the caller runs
-   vk_rec_sync() before submitting so the submit is ordered after the recorder. Any thread. Returns vkQueueSubmit2's
-   result. */
+/* Any thread. Only the graphics queue lock is taken. Wait on the graphics timeline without advancing it.
+   The extended form also accepts semaphore-only or fence-only submissions. */
+VkResult vk_submit_external_cbs_ex(const VkCommandBuffer* cbs, u32 count,
+                                   const VkSemaphoreSubmitInfo* waits, u32 wait_count,
+                                   const VkSemaphoreSubmitInfo* signals, u32 signal_count,
+                                   VkFence fence);
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence);
 /* the next submission waits for a timeline semaphore of someone else's (FFmpeg's picture's) at one value and signals
    it at another: whichever submit comes next takes them, so commands recorded from now on never run before the wait */
@@ -333,6 +337,7 @@ void vk_rec_submit_ex(VkCommandBuffer ucb, VkCommandBuffer cb, const VkSemaphore
 void vk_rec_submit(VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw, const VkSemaphoreSubmitInfo* s,
                    u32 ns);
 void vk_rec_sync(void);        /* until everything queued is recorded and submitted */
+int vk_rec_wait_queued(u64 value); /* until the graphics signal is submitted, 0 if it cannot be issued */
 void vk_rec_queue(VkQueue q);  /* before submitting to or presenting on q outside the ring (vk_lock) */
 /* Under vk_lock. A queued present may still need the window thread to dispatch a message. */
 int vk_wsi_present_pending(void);
@@ -762,14 +767,6 @@ void vk_own_res_unref(VkOwnRes* r);
    where the host can't trap them, landed at once (the GPU waited for). Under vk_lock */
 void vk_own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off);
 void vk_own_publish_gva(u64 gva, u64 size, VkOwnRes* r);
-/* The sentinel resource of Asagiri-owned ranges: retain and release do nothing, res_off is the GVA */
-extern VkOwnRes g_asagiri_own_res;
-/* 1 while this thread lands an Asagiri range: *out is its mirror pointer for [addr, addr + length), or NULL */
-int vk_own_asagiri_mirror(u64 addr, u64 length, u8** out);
-/* bytes from addr to the end of the mirror while this thread lands an Asagiri range; 0 when inactive or out of range */
-u64 vk_own_asagiri_mirror_remaining(u64 addr);
-/* 1 while this thread runs own_land */
-int vk_own_land_active(void);
 /* guest bytes [gva, gva + size) (by GPU address) for the GPU to read, without landing what it holds: the CPU's
    copied into host (staging memory at `at` in buf), the GPU's copied into buf there by the GPU, recorded in the
    frame's command buffer with the barriers that order them. vk_cpu_read is the same by guest CPU address. Under
@@ -929,6 +926,15 @@ int vk_buf_get_window(u64 gva, u64 len, VkBuffer* buf, u64* off);
 void vk_buf_prefetch(u64 gva, u64 len, int step);
 u32 vk_buf_map_gen(void);
 int vk_ww_active(void);
+int vk_ww_ensure_active(void); /* initialize write tracking once if pending; 1 when active */
+int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int bump_epoch);
+int vk_ww_sweep_hosts_sub(const u8* const* hosts, const u64* lens, size_t count);
+int vk_ww_page_written_since(const u8* host, u64 len, u32 since);
+void vk_ww_track_host(const u8* host, u64 len);
+void vk_ww_track_reset(void);
+int vk_ww_sweep_tracked(u32 since, int emit_runs, int bump_epoch, const u8* const* extra_hosts, const u64* extra_lens,
+                        size_t extra_count, void (*fn)(void* user, u64 cpu_off, u64 len), void* user);
+void vk_ww_written_runs(const u8* host, u64 len, u32 since, void (*fn)(void* user, u64 at, u64 n), void* user);
 int vk_ww_current(void); /* tracking is active and has no unconsumed writes */
 void vk_buf_mapping_changed(void); /* the GPU mappings or the guest memory under them changed: translations go */
 int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off); /* no delayed content checks */

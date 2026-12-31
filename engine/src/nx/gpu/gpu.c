@@ -77,7 +77,7 @@ static int copy_runs_checked(u64 gva, u8* in, const u8* out, u64 size, int* chan
             all = 0;
             goto next;
         }
-        if (__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) own_acquire(cpu, n);
+        if (own_cpu_pending()) own_acquire(cpu, n);
         if (g_readwatch_on) {
             if (in) {
                 readwatch_copy_begin(cpu, n, 0, "gmem-read");
@@ -114,7 +114,7 @@ void gmem_write_raw(u64 gva, const void* src, u64 size) { copy_runs(gva, NULL, (
 static int mem_pending(u64 gva, u64 size) { return !g_renderer->mem_pending || g_renderer->mem_pending(gva, size); }
 static void gmem_asagiri_read(u64 gva, u64 size) {
     if (!size || !nvn_asagiri_active()) return;
-    nvn_asagiri_range_need_read(gva, size);
+    nvn_asagiri_range_need_read_tagged(gva, size, NVN_ASAGIRI_RB_GMEM_READ);
 }
 static void gmem_need_legacy(u64 gva, u64 size) {
     if ((__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_held_any ||
@@ -183,7 +183,7 @@ u8* gmem_ptr_untracked(u64 gva, u64 size) {
     u64 cpu = 0;
     if (!size) size = 1;
     if (gmmu_run(gva, size, &cpu) != size) return NULL;
-    if (__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) own_acquire(cpu, size);
+    if (own_cpu_pending()) own_acquire(cpu, size);
     return GP(cpu);
 }
 u8* gmem_host(u64 gva, u64 size) {

@@ -315,7 +315,7 @@ static void decommit_nl(u64 a, u64 size) {
         if (range_is_nl(edge[i], g_host_page, MS_FREE, ANY, ANY))
             plat_vm_decommit(GP(edge[i]), g_host_page);
         else {
-            own_acquire(edge[i], g_host_page); /* a neighbour's bytes the GPU holds land before the page is written */
+            own_acquire_pages(edge[i], g_host_page); /* land the neighbour before the page is written */
             memset(GP(lo), 0, (size_t)(hi - lo));
         }
     }
@@ -370,6 +370,15 @@ static u32 g_nrun, g_caprun;
 static int g_pool_on; /* plat_alias_init worked; set by mem_init, before other threads */
 /* Pool pages show one host page at more than one CPU address, and index knows CPU pages only: all land when on */
 static void mapping_begin(MapSite site, const GuestSpan* cpu, int ncpu) {
+#if SNX_ASAGIRI_WATCH
+    /* memory_find may call mem_mapped_run. Never wait for a readback
+       under g_mem_lk, even during a promotion or a copy of an alias. */
+    if (g_pool_on || !ncpu) {
+        own_watch_acquire(0, UINT64_MAX);
+    } else {
+        for (int i = 0; i < ncpu; ++i) own_watch_acquire(cpu[i].addr, cpu[i].size);
+    }
+#endif
     if (!g_gpu_mapping_begin) return;
     GpuMapChange ch = {.gva = 0, .size = 0, .full = 1, .cpu = cpu, .ncpu = g_pool_on ? 0 : ncpu, .site = site};
     g_gpu_mapping_begin(&ch);
@@ -517,7 +526,7 @@ static int promote_nl(u64 a, u64 size) {
     }
     /* the copy goes through the kernel, which can't wait on trapped pages: what the GPU holds there lands first (the
        caller holds the renderer's lock, which landing takes on this thread) */
-    own_acquire(a, size);
+    own_acquire_pages(a, size);
     if (pool_alloc_nl(size, &off)) return MEM_NOMEM;
     if (plat_alias_write(off, GP(a), size)) {
         pool_free_nl(off, size);
@@ -544,7 +553,7 @@ static void demote_nl(u64 a, u64 size) {
     u64 p = pool_run_nl(a, size), lo, hi;
     u32 i;
     if (!p) return;
-    own_acquire(a, size); /* the pool's contents are read below, past any trap */
+    own_acquire_pages(a, size); /* the pool's contents are read below, past any trap */
     lo = p - 1;
     hi = lo + size;
     for (i = 0; i < g_nblk; i++) {
@@ -565,7 +574,7 @@ static int alias_map_nl(u64 dst, u64 src, u64 size, u32 state, u32 perm) {
     u64 p;
     Change c;
     if (!range_is_nl(dst, size, MS_FREE, ANY, ANY)) return MEM_BADSTATE;
-    own_acquire(src, size); /* owned memory has one mapping: what the GPU holds of src lands before it has two */
+    own_acquire_pages(src, size); /* land trapped pages before they have two mappings */
     p = pool_run_nl(src, size);
     if (p && plat_alias_map(GP(dst), p - 1, size)) {
         unpool_nl(dst, size, NULL);
@@ -985,6 +994,9 @@ int mem_own_prepare(u64 a, u64 size, MemPoolRun* runs, u32 max, u32* n) {
     int r = -1;
     *n = 0;
     if (!g_pool_on || (a | size) & (PAGE - 1) || !size || a < AS_BASE || end > AS_END) return -1;
+#if SNX_ASAGIRI_WATCH
+    own_watch_acquire(a, size);
+#endif
     mem_lock();
     for (i = blk_index_nl(a); i < g_nblk && g_blk[i].addr < end; i++) {
         const MemBlock* b = &g_blk[i];

@@ -1202,6 +1202,9 @@ int state_save(const char* path, char* why, size_t whysize) {
     }
     /* what the GPU holds of guest memory lands, and stays landed while the state is written: the GPU is held */
     if (g_renderer->flush_targets) g_renderer->flush_targets();
+#if SNX_ASAGIRI_WATCH
+    own_watch_acquire(0, UINT64_MAX);
+#endif
     if (g_gpu_mapping_begin) {
         GpuMapChange ch = {.gva = 0, .size = 0, .full = 1, .cpu = NULL, .ncpu = 0, .site = MAP_SITE_SAVE};
         g_gpu_mapping_begin(&ch);

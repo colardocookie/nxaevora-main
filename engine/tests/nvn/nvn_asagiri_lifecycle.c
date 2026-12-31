@@ -57,13 +57,9 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
     return ASAGIRI_RESULT_OK;
 }
 
-/* The shared header defines a fixed VK_SUCCESS submit mock. Rename it so this test can drive the result. */
-#define vk_submit_external_cbs asagiri_lifecycle_unused_submit
-#define NVN_ASAGIRI_SHUTDOWN_WAIT_LIMIT 1
+/* This test drives the readback submit result. */
+#define ASAGIRI_LIFECYCLE_TEST
 #include "nvn_asagiri_test_mocks.h"
-#undef vk_submit_external_cbs
-
-void vk_finish(void) {}
 
 static VkPhysicalDeviceMemoryProperties mock_memory_properties;
 static int mock_memory_properties_calls;
@@ -80,7 +76,6 @@ static uint32_t mock_submit_count;
 static VkCommandBuffer mock_submit_cb;
 static VkFence mock_submit_fence;
 
-VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence);
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
     mock_submit_calls++;
     mock_submit_count = count;
@@ -205,7 +200,6 @@ static void test_create_and_shutdown(void) {
     CHECK(mock_info.callbacks.size == sizeof(asagiri_callbacks));
     CHECK(mock_info.callbacks.version == ASAGIRI_INTERFACE_VERSION);
     CHECK(mock_info.callbacks.memory_find != NULL);
-    CHECK(mock_info.callbacks.memory_find_run != NULL);
     CHECK(mock_info.callbacks.memory_find_run == asagiri_cb_memory_find_run);
     CHECK(mock_info.callbacks.object_find != NULL);
     CHECK(mock_info.callbacks.shader_get != NULL);
@@ -218,9 +212,6 @@ static void test_create_and_shutdown(void) {
     CHECK(mock_info.callbacks.range_gpu_written != NULL);
     CHECK(mock_info.user_data == NULL);
     CHECK(mock_info.callbacks.memory_find(NULL, 0x1000u, 0x10u) == NULL);
-    uint64_t find_run_length = 1u;
-    CHECK(mock_info.callbacks.memory_find_run(NULL, 0u, 0x10u, &find_run_length) == NULL);
-    CHECK(find_run_length == 0u);
     CHECK(!mock_info.callbacks.object_find(NULL, 0x1000u, 1u, NULL));
     CHECK(mock_info.callbacks.shader_get(NULL, 0x1000u, 1u, 0u, NULL) == ASAGIRI_RESULT_INVALID_ARGUMENT);
     mock_info.callbacks.submission_done(NULL, 1u);
@@ -326,6 +317,9 @@ static void test_host_memory_selection(void) {
     CHECK(nvn_asagiri_start() == 1);
     CHECK(mock_create_calls == 1);
     CHECK(mock_info.host_memory_type_index == 2u);
+#if ASAGIRI_INTERFACE_VERSION == 5u
+    CHECK(mock_info.device_memory_type_index == 3u);
+#endif
     CHECK(mock_info.host_memory_coherent == 0u);
     CHECK(nvn_asagiri_active() == 1);
     nvn_asagiri_shutdown();
@@ -366,6 +360,15 @@ static void test_host_memory_selection(void) {
     CHECK(mock_create_calls == 0);
     CHECK(nvn_asagiri_active() == 0);
     CHECK(mock_log_calls > log_before);
+#if ASAGIRI_INTERFACE_VERSION == 5u
+    /* A host-visible heap alone cannot back V5 images. */
+    setup_start_mocks();
+    mock_memory_properties.memoryTypeCount = 1u;
+    mock_memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_create_calls == 0);
+    CHECK(nvn_asagiri_active() == 0);
+#endif
     set_host_memory_default();
 }
 
@@ -430,54 +433,16 @@ static void test_range_gpu_written(void) {
         nvn_asagiri_shutdown();
         return;
     }
-    mock_own_reset();
-
-    /* A valid range invalidates the legacy caches and traps each mapped run under vk_lock. */
-    int log_before = mock_log_calls;
-    cb(NULL, 0x1000u, 0x100u);
-    CHECK(mock_gpu_mem_written_calls == 1);
-    CHECK(mock_gpu_mem_written_addr[0] == 0x1000u && mock_gpu_mem_written_size[0] == 0x100u);
-    CHECK(mock_own_begin_calls == 1);
-    CHECK(mock_own_begin_addr == 0x1000u && mock_own_begin_size == 0x100u);
-    CHECK(mock_own_begin_res == (void*)&g_asagiri_own_res);
-    CHECK(mock_own_begin_res_off == 0x1000u);
-    CHECK(mock_own_begin_lock_depth == 1 && mock_vk_lock_depth == 0);
-    CHECK(mock_log_calls == log_before);
-
-    /* Zero and overflow inputs are refused with one warning and change nothing. */
-    mock_own_reset();
-    log_before = mock_log_calls;
+    const int before = mock_range_read_calls;
+    cb(NULL, 0x100000u, 0x100u);
+    CHECK(g_own_watch_any && mock_range_read_calls == before);
     cb(NULL, 0u, 0x100u);
-    CHECK(mock_log_calls == log_before + 1);
     cb(NULL, 0x1000u, 0u);
-    CHECK(mock_log_calls == log_before + 2);
-    cb(NULL, 0x1000u, UINT64_MAX - 0x1000u + 1u);
-    CHECK(mock_log_calls == log_before + 3);
-    CHECK(mock_gpu_mem_written_calls == 0 && mock_own_begin_calls == 0);
-
-    /* Without traps the callback logs once and leaves the explicit reads as the fallback. */
-    mock_own_reset();
-    mock_own_traps = 0;
-    log_before = mock_log_calls;
-    cb(NULL, 0x2000u, 0x100u);
-    cb(NULL, 0x3000u, 0x100u);
-    CHECK(mock_log_calls == log_before + 1);
-    CHECK(mock_gpu_mem_written_calls == 2 && mock_own_begin_calls == 0);
-    CHECK(mock_gpu_mem_written_addr[0] == 0x2000u && mock_gpu_mem_written_size[0] == 0x100u);
-    CHECK(mock_gpu_mem_written_addr[1] == 0x3000u && mock_gpu_mem_written_size[1] == 0x100u);
-
-    /* A refused trap (own_begin == -1) logs once and creates no trap entry. */
-    mock_own_reset();
-    mock_own_begin_result = -1;
-    log_before = mock_log_calls;
-    cb(NULL, 0x4000u, 0x100u);
-    cb(NULL, 0x5000u, 0x100u);
-    CHECK(mock_log_calls == log_before + 1);
-    CHECK(mock_gpu_mem_written_calls == 2 && mock_own_begin_calls == 2);
-    CHECK(mock_gpu_mem_written_addr[0] == 0x4000u && mock_gpu_mem_written_size[0] == 0x100u);
-    CHECK(mock_gpu_mem_written_addr[1] == 0x5000u && mock_gpu_mem_written_size[1] == 0x100u);
-    CHECK(mock_own_begin_lock_depth == 1 && mock_vk_lock_depth == 0);
+    cb(NULL, 0u, 0u);
+    cb(NULL, UINT64_MAX - 8u, 16u);
     nvn_asagiri_shutdown();
+    CHECK(!g_own_watch_any && mock_range_read_calls == before + 2); /* pending bytes and all-range drain */
+    CHECK(mock_written == 1 && mock_written_cpu == 0x100000u && mock_written_size == 0x100u);
 }
 
 static void test_shutdown_timeout(void) {
