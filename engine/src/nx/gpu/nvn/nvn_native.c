@@ -56,6 +56,46 @@ static void buffer_index_release(void* ctx);
 static NvnObjTab objs = {
     .hooks = {.ctx = &buffer_index_map, .forget = buffer_index_forget, .release = buffer_index_release}};
 SNX_CACHELINE_ALIGN static PMutex objs_lock = PMUTEX_INIT;
+/* Monotonic reset generations so thread-local caches never alias across objs or slots resets. */
+static uint64_t g_objs_reset_gen = 1;
+static uint64_t g_native_slots_gen = 1;
+static void nvn_native_reset_caches(void) {
+    __atomic_fetch_add(&g_objs_reset_gen, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_native_slots_gen, 1u, __ATOMIC_RELEASE);
+}
+/* 64-stripe lock-striped table for the 8 NVN value state kinds, decoupled from global objs_lock.
+   Lock order when both are taken: objs_lock (shared) -> state_stripes[idx].lock. */
+#define STATE_STRIPES 64u
+typedef struct {
+    SNX_CACHELINE_ALIGN PMutex lock;
+    NvnObjTab tab;
+} StateStripe;
+#define STATE_STRIPE_INIT_1 { .lock = PMUTEX_INIT }
+#define STATE_STRIPE_INIT_4 STATE_STRIPE_INIT_1, STATE_STRIPE_INIT_1, STATE_STRIPE_INIT_1, STATE_STRIPE_INIT_1
+#define STATE_STRIPE_INIT_16 STATE_STRIPE_INIT_4, STATE_STRIPE_INIT_4, STATE_STRIPE_INIT_4, STATE_STRIPE_INIT_4
+static StateStripe state_stripes[STATE_STRIPES] = {
+    STATE_STRIPE_INIT_16, STATE_STRIPE_INIT_16, STATE_STRIPE_INIT_16, STATE_STRIPE_INIT_16
+};
+static inline uint32_t state_stripe_idx(u64 addr) {
+    return (uint32_t)(((addr >> 2) * 2654435761u) >> 26) & (STATE_STRIPES - 1u);
+}
+static inline StateStripe* state_stripe_lock(u64 addr, u64* prof_t0) {
+    if (prof_t0) *prof_t0 = __atomic_load_n(&g_nvn_gt_profile_on, __ATOMIC_RELAXED) ? plat_ns() : 0;
+    StateStripe* st = &state_stripes[state_stripe_idx(addr)];
+    pm_lock(&st->lock);
+    return st;
+}
+static inline void state_stripe_unlock(StateStripe* st, u64 prof_t0) {
+    pm_unlock(&st->lock);
+    if (prof_t0) nvn_gt_profile_add_state_ns(plat_ns() - prof_t0);
+}
+static void state_stripes_free(void) {
+    for (uint32_t i = 0; i < STATE_STRIPES; i++) {
+        pm_lock(&state_stripes[i].lock);
+        nvn_objtab_free(&state_stripes[i].tab);
+        pm_unlock(&state_stripes[i].lock);
+    }
+}
 /* Lock order: virtual_map_lock -> objs_lock. virtual_map_lock keeps a virtual pool's page table alive while
    apply_virtual_range releases objs_lock around GPU map and unmap calls. */
 static PMutex virtual_map_lock = PMUTEX_INIT;
@@ -220,6 +260,28 @@ static NvnObj* rec_obj(u64 addr, NvnObjKind kind, size_t size, int* out_created,
     return o;
 }
 static void* rec_get(u64 addr, NvnObjKind kind, size_t size) { return rec_obj(addr, kind, size, NULL, NULL, NULL)->data; }
+static void* state_stripe_rec_get(StateStripe* st, u64 addr, NvnObjKind kind, size_t size) {
+    NvnObj* o = nvn_objtab_find(&st->tab, addr);
+    if (o && o->kind == (uint32_t)kind) return o->data;
+    o = nvn_objtab_put(&st->tab, addr, kind, size);
+    if (!o) fatal("nvn-native: out of memory for the record of an NVN state object (%llx)\n",
+                  (unsigned long long)addr);
+    record_defaults(kind, o->data);
+    return o->data;
+}
+static void state_stripe_read_words(u64 addr, NvnObjKind kind, uint32_t* out, uint32_t count) {
+    StateStripe* st = &state_stripes[state_stripe_idx(addr)];
+    pm_lock(&st->lock);
+    const NvnObj* o = nvn_objtab_find(&st->tab, addr);
+    if (o && o->kind == (uint32_t)kind && o->data) {
+        memcpy(out, o->data, (size_t)count * sizeof(uint32_t));
+        pm_unlock(&st->lock);
+        return;
+    }
+    pm_unlock(&st->lock);
+    memset(out, 0, (size_t)count * sizeof(uint32_t));
+    record_defaults(kind, out);
+}
 /* Caller holds objs_lock. Removes the live record at addr when it has kind, or any kind for NVN_OBJ_NONE. Copies its
    kind and generation before the removal. 1 when a record was removed. */
 static int rec_remove(u64 addr, NvnObjKind kind, NvnObjKind* out_kind, uint32_t* out_generation) {
@@ -3543,10 +3605,18 @@ static CommandBufferRec* command_buffer(u64 addr, const char* operation) {
 
 /* The command buffer of a shared handler and its claim of the owner. The record changes only under its owner. */
 #define COMMAND_CONFLICT_LOG_LIMIT 8u /* log lines for two threads that use one command buffer at the same time */
-typedef struct { CommandBufferRec* cb; int shared; } CommandHold;
+typedef struct { CommandBufferRec* cb; int shared; u64 prof_t0; } CommandHold;
 static uint32_t command_conflicts;
 static _Thread_local uint32_t t_owner_id;
 static uint32_t command_owner_ids = 1; /* the next thread id that a command handler takes; it starts at 1, never 0 */
+#define CMD_HOLD_TLS_SLOTS 4u
+typedef struct {
+    u64 addr;
+    CommandBufferRec* cb;
+    uint32_t epoch;
+    uint64_t reset_gen;
+} CmdHoldTlsEntry;
+static _Thread_local CmdHoldTlsEntry t_cmd_hold_tls[CMD_HOLD_TLS_SLOTS];
 
 static uint32_t command_owner_id(void) {
     if (!t_owner_id) {
@@ -3558,9 +3628,34 @@ static uint32_t command_owner_id(void) {
 /* Takes the record under the shared objs_lock and claims it. A record that another thread owns falls back to the
    exclusive lock, which waits for all shared holders. NULL for an unknown command buffer. */
 static CommandBufferRec* command_hold(CommandHold* h, u64 addr, const char* operation) {
+    h->prof_t0 = __atomic_load_n(&g_nvn_gt_profile_on, __ATOMIC_RELAXED) ? plat_ns() : 0;
     h->shared = 1;
     objs_lock_take_shared();
-    h->cb = command_buffer(addr, operation);
+    const uint32_t ep = __atomic_load_n(&objs.epoch, __ATOMIC_RELAXED);
+    const uint64_t rgen = __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE);
+    CommandBufferRec* cb = NULL;
+    if (ep != 0) {
+        for (uint32_t i = 0; i < CMD_HOLD_TLS_SLOTS; i++) {
+            if (t_cmd_hold_tls[i].addr == addr && t_cmd_hold_tls[i].epoch == ep &&
+                t_cmd_hold_tls[i].reset_gen == rgen) {
+                cb = t_cmd_hold_tls[i].cb;
+                if (i != 0) {
+                    const CmdHoldTlsEntry hit = t_cmd_hold_tls[i];
+                    for (uint32_t j = i; j > 0; j--) t_cmd_hold_tls[j] = t_cmd_hold_tls[j - 1];
+                    t_cmd_hold_tls[0] = hit;
+                }
+                break;
+            }
+        }
+    }
+    if (!cb) {
+        cb = command_buffer(addr, operation);
+        if (cb && ep != 0) {
+            for (uint32_t j = CMD_HOLD_TLS_SLOTS - 1; j > 0; j--) t_cmd_hold_tls[j] = t_cmd_hold_tls[j - 1];
+            t_cmd_hold_tls[0] = (CmdHoldTlsEntry){addr, cb, ep, rgen};
+        }
+    }
+    h->cb = cb;
     if (!h->cb || nvn_owner_claim(&h->cb->owner, command_owner_id())) return h->cb;
     const uint32_t other = __atomic_load_n(&h->cb->owner, __ATOMIC_RELAXED);
     const uint32_t count = __atomic_fetch_add(&command_conflicts, 1, __ATOMIC_RELAXED) + 1;
@@ -3576,10 +3671,11 @@ static CommandBufferRec* command_hold(CommandHold* h, u64 addr, const char* oper
 static void command_unhold(CommandHold* h) {
     if (!h->shared) {
         pm_unlock(&objs_lock);
-        return;
+    } else {
+        if (h->cb) nvn_owner_release(&h->cb->owner);
+        pm_unlock_shared(&objs_lock);
     }
-    if (h->cb) nvn_owner_release(&h->cb->owner);
-    pm_unlock_shared(&objs_lock);
+    if (h->prof_t0) nvn_gt_profile_add_cmd_ns(plat_ns() - h->prof_t0);
 }
 static void command_buffer_drop_owned(CommandBufferRec* cb, int (*test)(const OwnedList*, uint64_t, uint64_t),
                                       uint64_t begin, uint64_t end) {
@@ -3752,6 +3848,7 @@ static int native_tex_gen_lookup(const void* ctx, uint64_t texture, uint32_t epo
 }
 static void h_command_buffer_end_recording(CPU* c, u64 entry) {
     (void)entry;
+    const u64 end_t0 = __atomic_load_n(&g_nvn_gt_profile_on, __ATOMIC_RELAXED) ? plat_ns() : 0;
     CommandHold hold;
     CommandBufferRec* cb = command_hold(&hold, c->x[0], "nvnCommandBufferEndRecording");
     uint64_t handle = 0;
@@ -3765,11 +3862,14 @@ static void h_command_buffer_end_recording(CPU* c, u64 entry) {
         pm_lock(&lists_lock);
         handle = nvn_list_publish(&lists, &cb->open);
         if (!handle) fatal("nvn-native: out of memory for a command list\n");
+        nvn_list_borrow_open(&lists, &cb->open);
+        if (g_nvn_asagiri_native) nvn_list_borrow_flat(&lists, &cb->open.asagiri_flat);
         pm_unlock(&lists_lock);
         if (!command_buffer_own(cb, handle)) fatal("nvn-native: out of memory for the lists of a command buffer\n");
     }
     c->x[0] = handle; /* 0 outside a recording, as in the library */
     command_unhold(&hold);
+    if (end_t0) nvn_gt_profile_add_end_ns(plat_ns() - end_t0);
 }
 static int command_record_append(CommandBufferRec* cb, u64 addr, const char* operation, NvnOpCode code,
                                  const void* payload, uint32_t payload_bytes) {
@@ -4297,9 +4397,14 @@ static uint32_t bind_buffer_native_produce(void* ctx, void* block, uint32_t cap)
     }
     return (uint32_t)sizeof *native;
 }
-/* Resolves the guest address to a live buffer and records the bind with its native object reference. */
+/* Resolves the guest address to a live buffer and records the bind with its native object reference.
+   When Asagiri is live, skip the dead NvnNativeBindBuffer side block (Asagiri ignores it, replay falls back cleanly). */
 static void command_bind_buffer_record(CommandBufferRec* cb, u64 addr, const char* operation,
                                        const NvnOpBindBuffer* op) {
+    if (g_nvn_asagiri_native && __atomic_load_n(&g_nvn_asagiri_live, __ATOMIC_ACQUIRE)) {
+        command_record(cb, addr, operation, NVN_OP_BIND_BUFFER, op, sizeof *op);
+        return;
+    }
     NvnNativeBindBuffer native;
     BindBufferNativeCtx produce = {op, operation};
     command_record_native(cb, addr, operation, NVN_OP_BIND_BUFFER, op, sizeof *op, bind_buffer_native_produce,
@@ -4431,9 +4536,9 @@ static const StateKindInfo state_kinds[NVN_STATE_OBJECT_COUNT] = {
     {NVN_OBJ_MULTISAMPLE_STATE, 6, 5},
     {NVN_OBJ_CHANNEL_MASK_STATE, 1, 1},
 };
-static uint32_t* state_words(u64 addr, NvnStateKind kind) {
+static uint32_t* state_words(StateStripe* st, u64 addr, NvnStateKind kind) {
     const StateKindInfo* info = &state_kinds[kind];
-    return rec_get(addr, info->obj, (size_t)info->record_words * sizeof(uint32_t));
+    return state_stripe_rec_get(st, addr, info->obj, (size_t)info->record_words * sizeof(uint32_t));
 }
 /* The bind copies the words that the replay stores. A state object without a record reads the defaults, as a new
    record would hold them. The advanced blend path of the library is not decoded. */
@@ -4441,15 +4546,10 @@ static uint32_t* state_words(u64 addr, NvnStateKind kind) {
 static void command_bind_state(CommandBufferRec* cb, u64 addr, u64 state_addr, const char* operation,
                                NvnStateKind kind) {
     const StateKindInfo* info = &state_kinds[kind];
-    uint32_t defaults[COMMAND_STATE_RECORD_WORDS];
-    const uint32_t* state = known_record(state_addr, info->obj);
-    if (!state) {
-        if (info->record_words > COMMAND_STATE_RECORD_WORDS)
-            fatal("nvn-native: the state record of kind %d needs %u words\n", (int)kind, info->record_words);
-        memset(defaults, 0, sizeof defaults);
-        record_defaults(info->obj, defaults);
-        state = defaults;
-    }
+    if (info->record_words > COMMAND_STATE_RECORD_WORDS)
+        fatal("nvn-native: the state record of kind %d needs %u words\n", (int)kind, info->record_words);
+    uint32_t state[COMMAND_STATE_RECORD_WORDS];
+    state_stripe_read_words(state_addr, info->obj, state, info->record_words);
     NvnOpBindState op = {(uint32_t)kind, info->bind_words, {0}};
     for (uint32_t i = 0; i < info->bind_words; i++) op.w[i] = state[i];
     if (kind == NVN_STATE_BLEND && ((op.w[0] >> 8) & 0x3Fu) != 0) {
@@ -4477,13 +4577,14 @@ BIND_STATE_HANDLER(multisample_state, "nvnCommandBufferBindMultisampleState", NV
 BIND_STATE_HANDLER(channel_mask_state, "nvnCommandBufferBindChannelMaskState", NVN_STATE_CHANNEL_MASK)
 #undef BIND_STATE_HANDLER
 
-#define STATE_INSERT_HANDLER(name, kind, mask, shift)          \
-    static void h_##name(CPU* c, u64 entry) {                  \
-        (void)entry;                                           \
-        objs_lock_take();                                   \
-        uint32_t* w = state_words(c->x[0], kind);              \
+#define STATE_INSERT_HANDLER(name, kind, mask, shift)             \
+    static void h_##name(CPU* c, u64 entry) {                     \
+        (void)entry;                                              \
+        u64 t0;                                                   \
+        StateStripe* st = state_stripe_lock(c->x[0], &t0);        \
+        uint32_t* w = state_words(st, c->x[0], kind);             \
         w[0] = nvn_state_insert(w[0], mask, shift, (u32)c->x[1]); \
-        pm_unlock(&objs_lock);                                 \
+        state_stripe_unlock(st, t0);                              \
     }
 STATE_INSERT_HANDLER(blend_state_set_blend_target, NVN_STATE_BLEND, 0x7u, 0)
 STATE_INSERT_HANDLER(color_state_set_logic_op, NVN_STATE_COLOR, 0x00FF0000u, 16)
@@ -4502,10 +4603,11 @@ STATE_INSERT_HANDLER(multisample_state_set_coverage_to_color_output, NVN_STATE_M
 #define STATE_FLAG_HANDLER(name, kind, bit)                    \
     static void h_##name(CPU* c, u64 entry) {                  \
         (void)entry;                                           \
-        objs_lock_take();                                   \
-        uint32_t* w = state_words(c->x[0], kind);              \
+        u64 t0;                                                \
+        StateStripe* st = state_stripe_lock(c->x[0], &t0);     \
+        uint32_t* w = state_words(st, c->x[0], kind);          \
         w[0] = nvn_state_set_flag(w[0], bit, (u32)c->x[1]);    \
-        pm_unlock(&objs_lock);                                 \
+        state_stripe_unlock(st, t0);                           \
     }
 STATE_FLAG_HANDLER(depth_stencil_state_set_depth_test_enable, NVN_STATE_DEPTH_STENCIL, 0)
 STATE_FLAG_HANDLER(depth_stencil_state_set_depth_write_enable, NVN_STATE_DEPTH_STENCIL, 1)
@@ -4520,110 +4622,125 @@ STATE_FLAG_HANDLER(multisample_state_set_coverage_to_color_enable, NVN_STATE_MUL
 
 static void h_blend_state_set_blend_func(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     w[1] = nvn_blend_state_set_blend_func(w[1], (u32)c->x[1], (u32)c->x[2], (u32)c->x[3], (u32)c->x[4]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_set_blend_equation(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     w[0] = nvn_blend_state_set_blend_equation(w[0], (u32)c->x[1], (u32)c->x[2]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_get_advanced_mode(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     c->x[0] = nvn_blend_state_get_advanced_mode(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_get_advanced_overlap(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     c->x[0] = nvn_blend_state_get_advanced_overlap(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_get_advanced_premultiplied_src(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     c->x[0] = nvn_blend_state_get_advanced_premultiplied_src(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_get_advanced_normalized_dst(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     c->x[0] = nvn_blend_state_get_advanced_normalized_dst(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_set_advanced_mode(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     w[0] = nvn_blend_state_set_advanced_mode(w[0], (u32)c->x[1]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_set_advanced_overlap(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     w[0] = nvn_blend_state_set_advanced_overlap(w[0], (u32)c->x[1]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_set_advanced_premultiplied_src(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     w[0] = nvn_blend_state_set_advanced_premultiplied_src(w[0], (u32)c->x[1]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_set_advanced_normalized_dst(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     w[0] = nvn_blend_state_set_advanced_normalized_dst(w[0], (u32)c->x[1]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_channel_mask_state_set_channel_mask(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_CHANNEL_MASK);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_CHANNEL_MASK);
     w[0] = nvn_channel_mask_state_set_channel_mask(w[0], (u32)c->x[1], (u32)c->x[2], (u32)c->x[3],
                                                    (u32)c->x[4], (u32)c->x[5]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_color_state_set_blend_enable(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_COLOR);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_COLOR);
     w[0] = nvn_color_state_set_blend_enable(w[0], (u32)c->x[1], (u32)c->x[2]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_depth_stencil_state_set_stencil_func(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_DEPTH_STENCIL);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_DEPTH_STENCIL);
     w[1] = nvn_depth_stencil_state_set_stencil_func(w[1], (u32)c->x[1], (u32)c->x[2]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_depth_stencil_state_set_stencil_op(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_DEPTH_STENCIL);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_DEPTH_STENCIL);
     w[1] = nvn_depth_stencil_state_set_stencil_op(w[1], (u32)c->x[1], (u32)c->x[2], (u32)c->x[3], (u32)c->x[4]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 
-#define STATE_DEFAULTS_HANDLER(name, kind, defaults) \
-    static void h_##name(CPU* c, u64 entry) {         \
-        (void)entry;                                  \
-        objs_lock_take();                          \
-        defaults(state_words(c->x[0], kind));         \
-        pm_unlock(&objs_lock);                        \
+#define STATE_DEFAULTS_HANDLER(name, kind, defaults)       \
+    static void h_##name(CPU* c, u64 entry) {              \
+        (void)entry;                                       \
+        u64 t0;                                            \
+        StateStripe* st = state_stripe_lock(c->x[0], &t0); \
+        defaults(state_words(st, c->x[0], kind));          \
+        state_stripe_unlock(st, t0);                       \
     }
 STATE_DEFAULTS_HANDLER(blend_state_set_defaults, NVN_STATE_BLEND, nvn_blend_state_defaults)
 STATE_DEFAULTS_HANDLER(channel_mask_state_set_defaults, NVN_STATE_CHANNEL_MASK, nvn_channel_mask_state_defaults)
@@ -4633,13 +4750,14 @@ STATE_DEFAULTS_HANDLER(multisample_state_set_defaults, NVN_STATE_MULTISAMPLE, nv
 STATE_DEFAULTS_HANDLER(polygon_state_set_defaults, NVN_STATE_POLYGON, nvn_polygon_state_defaults)
 #undef STATE_DEFAULTS_HANDLER
 
-#define STATE_GET_HANDLER(name, kind, value)      \
-    static void h_##name(CPU* c, u64 entry) {     \
-        (void)entry;                              \
-        objs_lock_take();                      \
-        const uint32_t* w = state_words(c->x[0], kind); \
-        c->x[0] = (value);                        \
-        pm_unlock(&objs_lock);                    \
+#define STATE_GET_HANDLER(name, kind, value)                    \
+    static void h_##name(CPU* c, u64 entry) {                   \
+        (void)entry;                                            \
+        u64 t0;                                                 \
+        StateStripe* st = state_stripe_lock(c->x[0], &t0);      \
+        const uint32_t* w = state_words(st, c->x[0], kind);     \
+        c->x[0] = (value);                                      \
+        state_stripe_unlock(st, t0);                            \
     }
 STATE_GET_HANDLER(blend_state_get_blend_target, NVN_STATE_BLEND, nvn_blend_state_get_blend_target(w[0]))
 STATE_GET_HANDLER(color_state_get_alpha_test, NVN_STATE_COLOR, nvn_color_state_get_alpha_test(w[0]))
@@ -4672,224 +4790,237 @@ STATE_GET_HANDLER(polygon_state_get_front_face, NVN_STATE_POLYGON, nvn_polygon_s
 
 static void h_multisample_state_get_sample_locations_enable(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_MULTISAMPLE);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_MULTISAMPLE);
     c->x[0] = nvn_multisample_state_get_sample_locations_enable(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_multisample_state_get_sample_locations_grid_enable(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_MULTISAMPLE);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_MULTISAMPLE);
     c->x[0] = nvn_multisample_state_get_sample_locations_grid_enable(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_multisample_state_get_sample_locations_grid(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnMultisampleStateGetSampleLocationsGrid";
-    objs_lock_take();
-    if (guest_outputs_writable(c, name, 2)) {
-        const uint32_t* w = state_words(c->x[0], NVN_STATE_MULTISAMPLE);
-        uint32_t x = 0, y = 0;
-        if (nvn_multisample_state_sample_grid(nvn_multisample_state_get_samples(w[0]),
-                                              nvn_multisample_state_get_raster_samples(w[0]), &x, &y)) {
-            gw32(c->x[1], x);
-            gw32(c->x[2], y);
-        }
+    if (!guest_outputs_writable(c, name, 2)) return;
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t w0 = state_words(st, c->x[0], NVN_STATE_MULTISAMPLE)[0];
+    state_stripe_unlock(st, t0);
+    uint32_t x = 0, y = 0;
+    if (nvn_multisample_state_sample_grid(nvn_multisample_state_get_samples(w0),
+                                          nvn_multisample_state_get_raster_samples(w0), &x, &y)) {
+        gw32(c->x[1], x);
+        gw32(c->x[2], y);
     }
-    pm_unlock(&objs_lock);
 }
 static void h_multisample_state_set_sample_locations(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnMultisampleStateSetSampleLocations";
     const uint32_t count = (u32)c->x[2];
-    objs_lock_take();
     const uint32_t index = (u32)c->x[1];
-    if (!count) {
-        pm_unlock(&objs_lock);
-        return;
-    }
+    if (!count) return;
     /* The library writes past its record when index + count leaves 16. The host refuses that write. */
     if (!native_guest_readable(c->x[3], (u64)count * 2u * sizeof(uint32_t)) ||
         !nvn_multisample_locations_fit(index, count)) {
         LOG("nvn-native: %s skipped index=%u count=%u\n", name, index, count);
-        pm_unlock(&objs_lock);
         return;
     }
-    uint32_t* w = state_words(c->x[0], NVN_STATE_MULTISAMPLE);
-    uint8_t* bytes = (uint8_t*)w + 4;
+    uint8_t packed[16];
     for (uint32_t i = 0; i < count; i++) {
         uint32_t xb = gr32(c->x[3] + (u64)i * 2u * sizeof(uint32_t));
         uint32_t yb = gr32(c->x[3] + (u64)i * 2u * sizeof(uint32_t) + sizeof(uint32_t));
         float x, y;
         memcpy(&x, &xb, sizeof x);
         memcpy(&y, &yb, sizeof y);
-        bytes[index + i] = nvn_multisample_sample_location(x, y);
+        packed[i] = nvn_multisample_sample_location(x, y);
     }
-    pm_unlock(&objs_lock);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_MULTISAMPLE);
+    memcpy((uint8_t*)w + 4 + index, packed, count);
+    state_stripe_unlock(st, t0);
 }
 
 /* The Get functions with output pointers check every destination before the first store. */
 static void h_blend_state_get_blend_func(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnBlendStateGetBlendFunc";
-    objs_lock_take();
     if (!native_guest_writable(c->x[1], sizeof(uint32_t)) || !native_guest_writable(c->x[2], sizeof(uint32_t)) ||
         !native_guest_writable(c->x[3], sizeof(uint32_t)) || !native_guest_writable(c->x[4], sizeof(uint32_t))) {
         LOG("nvn-native: %s unwritable output\n", name);
-        pm_unlock(&objs_lock);
         return;
     }
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t w1 = state_words(st, c->x[0], NVN_STATE_BLEND)[1];
+    state_stripe_unlock(st, t0);
     uint32_t out[4];
-    nvn_blend_state_get_blend_func(w[1], out);
+    nvn_blend_state_get_blend_func(w1, out);
     for (uint32_t i = 0; i < 4; i++) gw32(c->x[1 + i], out[i]);
-    pm_unlock(&objs_lock);
 }
 static void h_channel_mask_state_get_channel_mask(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnChannelMaskStateGetChannelMask";
-    objs_lock_take();
     if (!native_guest_writable(c->x[2], 1) || !native_guest_writable(c->x[3], 1) ||
         !native_guest_writable(c->x[4], 1) || !native_guest_writable(c->x[5], 1)) {
         LOG("nvn-native: %s unwritable output\n", name);
-        pm_unlock(&objs_lock);
         return;
     }
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_CHANNEL_MASK);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t w0 = state_words(st, c->x[0], NVN_STATE_CHANNEL_MASK)[0];
+    state_stripe_unlock(st, t0);
     uint8_t out[4];
-    nvn_channel_mask_state_get_channel_mask(w[0], (u32)c->x[1], out);
+    nvn_channel_mask_state_get_channel_mask(w0, (u32)c->x[1], out);
     for (uint32_t i = 0; i < 4; i++) *GP(c->x[2 + i]) = out[i];
-    pm_unlock(&objs_lock);
 }
 static void h_color_state_get_logic_op(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_COLOR);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_COLOR);
     c->x[0] = nvn_color_state_get_logic_op(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_depth_stencil_state_get_stencil_test_enable(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_DEPTH_STENCIL);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_DEPTH_STENCIL);
     c->x[0] = nvn_depth_stencil_state_get_stencil_test_enable(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_depth_stencil_state_get_stencil_func(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_DEPTH_STENCIL);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_DEPTH_STENCIL);
     c->x[0] = nvn_depth_stencil_state_get_stencil_func(w[1], (u32)c->x[1]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_polygon_state_get_polygon_mode(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_POLYGON);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_POLYGON);
     c->x[0] = nvn_polygon_state_get_polygon_mode(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_get_blend_equation(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnBlendStateGetBlendEquation";
-    objs_lock_take();
     if (!native_guest_writable(c->x[1], sizeof(uint32_t)) || !native_guest_writable(c->x[2], sizeof(uint32_t))) {
         LOG("nvn-native: %s unwritable output\n", name);
-        pm_unlock(&objs_lock);
         return;
     }
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t w0 = state_words(st, c->x[0], NVN_STATE_BLEND)[0];
+    state_stripe_unlock(st, t0);
     uint32_t rgb = 0, alpha = 0;
-    nvn_blend_state_get_blend_equation(w[0], &rgb, &alpha);
+    nvn_blend_state_get_blend_equation(w0, &rgb, &alpha);
     gw32(c->x[1], rgb);
     gw32(c->x[2], alpha);
-    pm_unlock(&objs_lock);
 }
 static void h_depth_stencil_state_get_stencil_op(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnDepthStencilStateGetStencilOp";
-    objs_lock_take();
     if (!native_guest_writable(c->x[2], sizeof(uint32_t)) || !native_guest_writable(c->x[3], sizeof(uint32_t)) ||
         !native_guest_writable(c->x[4], sizeof(uint32_t))) {
         LOG("nvn-native: %s unwritable output\n", name);
-        pm_unlock(&objs_lock);
         return;
     }
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_DEPTH_STENCIL);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t w1 = state_words(st, c->x[0], NVN_STATE_DEPTH_STENCIL)[1];
+    state_stripe_unlock(st, t0);
     uint32_t out[3];
-    nvn_depth_stencil_state_get_stencil_op(w[1], (u32)c->x[1], out);
+    nvn_depth_stencil_state_get_stencil_op(w1, (u32)c->x[1], out);
     for (uint32_t i = 0; i < 3; i++) gw32(c->x[2 + i], out[i]);
-    pm_unlock(&objs_lock);
 }
 static void h_polygon_state_get_polygon_offset_enables(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_POLYGON);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_POLYGON);
     c->x[0] = nvn_polygon_state_get_polygon_offset_enables(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 
 /* G5: the vertex state objects. Their records start zeroed, which is the default of both kinds. */
-static uint32_t* vertex_attrib_words(u64 addr) {
-    return rec_get(addr, NVN_OBJ_VERTEX_ATTRIB_STATE, sizeof(uint32_t));
+static uint32_t* vertex_attrib_words(StateStripe* st, u64 addr) {
+    return state_stripe_rec_get(st, addr, NVN_OBJ_VERTEX_ATTRIB_STATE, sizeof(uint32_t));
 }
-static uint32_t* vertex_stream_words(u64 addr) {
-    return rec_get(addr, NVN_OBJ_VERTEX_STREAM_STATE, 2 * sizeof(uint32_t));
+static uint32_t* vertex_stream_words(StateStripe* st, u64 addr) {
+    return state_stripe_rec_get(st, addr, NVN_OBJ_VERTEX_STREAM_STATE, 2 * sizeof(uint32_t));
 }
 static void h_vertex_attrib_state_set_defaults(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    vertex_attrib_words(c->x[0])[0] = 0;
-    pm_unlock(&objs_lock);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    vertex_attrib_words(st, c->x[0])[0] = 0;
+    state_stripe_unlock(st, t0);
 }
 static void h_vertex_attrib_state_set_format(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = vertex_attrib_words(c->x[0]);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = vertex_attrib_words(st, c->x[0]);
     w[0] = nvn_vertex_attrib_state_set_format(w[0], (u32)c->x[1], (u32)c->x[2]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_vertex_attrib_state_set_stream_index(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = vertex_attrib_words(c->x[0]);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = vertex_attrib_words(st, c->x[0]);
     w[0] = nvn_vertex_attrib_state_set_stream_index(w[0], (u32)c->x[1]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_vertex_stream_state_set_defaults(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = vertex_stream_words(c->x[0]);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = vertex_stream_words(st, c->x[0]);
     w[0] = 0;
     w[1] = 0;
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_vertex_stream_state_set_stride(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    vertex_stream_words(c->x[0])[0] = (u32)c->x[1];
-    pm_unlock(&objs_lock);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    vertex_stream_words(st, c->x[0])[0] = (u32)c->x[1];
+    state_stripe_unlock(st, t0);
 }
 static void h_vertex_stream_state_set_divisor(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    vertex_stream_words(c->x[0])[1] = (u32)c->x[1];
-    pm_unlock(&objs_lock);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    vertex_stream_words(st, c->x[0])[1] = (u32)c->x[1];
+    state_stripe_unlock(st, t0);
 }
 static void h_vertex_stream_state_get_stride(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = vertex_stream_words(c->x[0]);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = vertex_stream_words(st, c->x[0]);
     c->x[0] = w[0];
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_vertex_stream_state_get_divisor(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = vertex_stream_words(c->x[0]);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = vertex_stream_words(st, c->x[0]);
     c->x[0] = w[1];
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 /* The library stores the format as 32 bits and the relative offset as 64 bits (a ptrdiff_t). */
 static void h_vertex_attrib_state_get_format(CPU* c, u64 entry) {
@@ -4898,19 +5029,21 @@ static void h_vertex_attrib_state_get_format(CPU* c, u64 entry) {
         LOG_LIMIT(8, "nvn-native: nvnVertexAttribStateGetFormat unwritable output\n");
         return;
     }
-    objs_lock_take();
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
     uint32_t format;
     uint64_t offset;
-    nvn_vertex_attrib_state_get_format(vertex_attrib_words(c->x[0])[0], &format, &offset);
-    pm_unlock(&objs_lock);
+    nvn_vertex_attrib_state_get_format(vertex_attrib_words(st, c->x[0])[0], &format, &offset);
+    state_stripe_unlock(st, t0);
     gw32(c->x[1], format);
     gw64(c->x[2], offset);
 }
 static void h_vertex_attrib_state_get_stream_index(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    c->x[0] = nvn_vertex_attrib_state_get_stream_index(vertex_attrib_words(c->x[0])[0]);
-    pm_unlock(&objs_lock);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    c->x[0] = nvn_vertex_attrib_state_get_stream_index(vertex_attrib_words(st, c->x[0])[0]);
+    state_stripe_unlock(st, t0);
 }
 
 /* G4: draw, dispatch, program bind and the rest of the raster setters. A draw and a dispatch are recorded, not
@@ -5088,10 +5221,10 @@ static void command_bind_vertex_attrib(CommandBufferRec* cb, u64 addr, const cha
                                        u64 states) {
     if (!command_bind_vertex_count(cb, operation, states, &count, NVN_VERTEX_ATTRIB_MAX)) return;
     NvnOpBindVertexAttrib op = {.count = count};
-    uint32_t zero[1] = {0}; /* a new record is zeroed */
     for (uint32_t i = 0; i < count; i++) {
-        const uint32_t* w = known_record(states + (u64)i * NVN_VERTEX_ATTRIB_BYTES, NVN_OBJ_VERTEX_ATTRIB_STATE);
-        op.w[i] = w ? w[0] : zero[0];
+        uint32_t w[1];
+        state_stripe_read_words(states + (u64)i * NVN_VERTEX_ATTRIB_BYTES, NVN_OBJ_VERTEX_ATTRIB_STATE, w, 1);
+        op.w[i] = w[0];
     }
     NvnNativeBindVertexAttrib native;
     VertexAttribNativeCtx produce = {&op};
@@ -5102,10 +5235,9 @@ static void command_bind_vertex_stream(CommandBufferRec* cb, u64 addr, const cha
                                        u64 states) {
     if (!command_bind_vertex_count(cb, operation, states, &count, NVN_VERTEX_STREAM_MAX)) return;
     NvnOpBindVertexStream op = {.count = count};
-    uint32_t zero[2] = {0, 0}; /* a new record is zeroed */
     for (uint32_t i = 0; i < count; i++) {
-        const uint32_t* w = known_record(states + (u64)i * NVN_VERTEX_STREAM_BYTES, NVN_OBJ_VERTEX_STREAM_STATE);
-        if (!w) w = zero;
+        uint32_t w[2];
+        state_stripe_read_words(states + (u64)i * NVN_VERTEX_STREAM_BYTES, NVN_OBJ_VERTEX_STREAM_STATE, w, 2);
         op.stride[i] = w[0];
         op.divisor[i] = w[1];
     }
@@ -9558,12 +9690,31 @@ static NativeSlot* slot_find(u64 addr) {
     return NULL;
 }
 
+#define NATIVE_SLOT_TLS_SLOTS 16u
+typedef struct {
+    u64 entry;
+    NativeSlot* slot;
+    uint64_t gen;
+} NativeSlotTlsEntry;
+static _Thread_local NativeSlotTlsEntry t_native_slot_tls[NATIVE_SLOT_TLS_SLOTS];
+
 /* The function that g_disp holds for every host handler. A guest function ends with RET, which sets c->pc to x30, and
    the caller's check_return compares c->pc with its return address. A handler leaves c->pc at the caller's last block
    entry, so without this step the caller runs that block again. The handlers do not change x30. */
 static void native_call(CPU* c, u64 entry) {
-    NativeSlot* s = slot_find(entry);
-    if (!s) fatal("nvn-native: a host handler runs for an address it never registered (%llx)\n", (unsigned long long)entry);
+    const uint64_t gen = __atomic_load_n(&g_native_slots_gen, __ATOMIC_ACQUIRE);
+    NativeSlotTlsEntry* tc = &t_native_slot_tls[(entry >> 2) & (NATIVE_SLOT_TLS_SLOTS - 1u)];
+    NativeSlot* s = (tc->entry == entry && tc->gen == gen) ? tc->slot : NULL;
+    if (!s) {
+        s = slot_find(entry);
+        if (!s)
+            fatal("nvn-native: a host handler runs for an address it never registered (%llx)\n",
+                  (unsigned long long)entry);
+        tc->entry = entry;
+        tc->slot = s;
+        tc->gen = gen;
+    }
+    if (__atomic_load_n(&g_nvn_gt_profile_on, __ATOMIC_RELAXED)) nvn_gt_profile_add_call();
     u64 lr = c->x[30];
     const int measure = g_settings.nvn_measure;
     u64 measure_t0 = measure ? plat_ns() : 0;
@@ -9705,6 +9856,8 @@ void nvn_native_init(void) {
     /* Only a build with the renderer can consume native command lists. */
     g_nvn_asagiri_native = 0;
 #endif
+    state_stripes_free();
+    nvn_native_reset_caches();
     nvn_native_clear_deferred_init();
     const char* perf_ops = getenv("SNX_ARCEUS_PERF_OPS");
     g_perf_ops = perf_ops && !strcmp(perf_ops, "1");

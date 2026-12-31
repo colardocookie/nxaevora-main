@@ -470,8 +470,13 @@ static void page_granular_region_filter_and_bounds(void) {
     own_watch_profile_take(&wp);
     assert(wp.acq_calls == 16 && wp.acq_fp == 0 && wp.acq_hits == 0);
 
-    /* Same 4 KiB page outside [0x10000, 0x10020): triggers contiguous live_bounds check, 0 hits. */
+    /* Different 64 B cache line on same 4 KiB page: rejected lock-free by W16-B3 line filter (acq_fp == 0). */
     own_watch_acquire(0x10080u, 4u);
+    own_watch_profile_take(&wp);
+    assert(wp.acq_calls == 1 && wp.acq_fp == 0 && wp.acq_hits == 0);
+
+    /* Same 64 B cache line outside [0x10000, 0x10020): triggers contiguous live_bounds check, 0 hits. */
+    own_watch_acquire(0x10020u, 4u);
     own_watch_profile_take(&wp);
     assert(wp.acq_calls == 1 && wp.acq_fp == 1 && wp.acq_hits == 0);
     assert(wp.acq_wait_ns == 0 && wp.acq_land_ns == 0 && wp.acq_lock_ns == wp.acq_ns);
@@ -1114,6 +1119,145 @@ static void wave14_bridge_own_watch(void) {
     free(live_snap);
 }
 
+/* W16-B3 T6: 64-byte line filter kills same-page false positives (acq_fp == 0), preserves
+   wide >256 B watches via live_large_region (M5), preserves large size >256 B reads via
+   live_region, preserves coalesce/trim transitions across 256 B, and preserves in-flight
+   landing slot overlap under TSan (M6). */
+static int w16_land_calls;
+static u64 w16_last_cpu, w16_last_size;
+static int w16_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    (void)ctx;
+    (void)gva;
+    w16_land_calls++;
+    w16_last_cpu = cpu;
+    w16_last_size = size;
+    return 1;
+}
+
+static int w16_gate, w16_reader_entered, w16_reader_saw_landed;
+static u8 w16_ram[64];
+static int w16_gated_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    (void)ctx;
+    (void)gva;
+    (void)cpu;
+    (void)size;
+    __atomic_store_n(&w16_gate, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&w16_gate, __ATOMIC_ACQUIRE) == 1) watch_yield();
+    w16_ram[4] = 0xCDu;
+    return 1;
+}
+#ifdef _WIN32
+static DWORD WINAPI w16_landing_holder_thread(LPVOID arg) {
+#else
+static void* w16_landing_holder_thread(void* arg) {
+#endif
+    (void)arg;
+    own_watch_acquire(0xA05000u, 16u);
+    return 0;
+}
+#ifdef _WIN32
+static DWORD WINAPI w16_landing_reader_thread(LPVOID arg) {
+#else
+static void* w16_landing_reader_thread(void* arg) {
+#endif
+    (void)arg;
+    while (__atomic_load_n(&w16_gate, __ATOMIC_ACQUIRE) == 0) watch_yield();
+    __atomic_store_n(&w16_reader_entered, 1, __ATOMIC_RELEASE);
+    /* Watch at 0xA05000..0xA05010 is removed from live_line and held ONLY by a landing slot.
+       If M6 skips live_large_region in landing_slot_claim_locked, this 4 B read returns
+       lock-free before w16_gated_land writes 0xCD! */
+    own_watch_acquire(0xA05004u, 4u);
+    __atomic_store_n(&w16_reader_saw_landed, w16_ram[4] == 0xCDu ? 1 : 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void wave16_line_filter_and_landing(void) {
+    own_watch_flush();
+    assert(!g_own_watch_any);
+    own_watch_profile_set(1);
+    OwnWatchProfile wp = {0};
+    own_watch_profile_take(&wp);
+
+    /* 1. 16 B watch at page+0: 32 reads at page+64 (same 4 KiB page, different 64 B line) -> acq_fp == 0! */
+    w16_land_calls = 0;
+    own_watch_write(0xA00000u, 16u, 0x10A00000u, w16_land, NULL);
+    for (int i = 0; i < 32; i++) own_watch_acquire(0xA00040u, 8u);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_fp == 0);
+    /* Reading page+8 MUST hit and land. */
+    own_watch_acquire(0xA00008u, 4u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xA00008u && w16_last_size == 4u);
+    own_watch_flush();
+
+    /* 2. 512 B watch (> 256 B) at page+0: reading page+300 MUST hit via live_large_region (kills M5). */
+    w16_land_calls = 0;
+    own_watch_write(0xA02000u, 512u, 0x10A02000u, w16_land, NULL);
+    own_watch_acquire(0xA02000u + 300u, 8u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xA02000u + 300u && w16_last_size == 8u);
+    own_watch_flush();
+
+    /* 3. 16 B watch at page+0: wide 4096 B read covering page MUST hit via live_region. */
+    w16_land_calls = 0;
+    own_watch_write(0xA03000u, 16u, 0x10A03000u, w16_land, NULL);
+    own_watch_acquire(0xA03000u, 4096u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xA03000u && w16_last_size == 16u);
+    own_watch_flush();
+
+    /* 4. Tail-coalesce crossing 256 B boundary (192 B + 192 B = 384 B > 256 B): read at +320 MUST hit. */
+    w16_land_calls = 0;
+    own_watch_write(0xA04000u, 192u, 0x10A04000u, w16_land, NULL);
+    own_watch_write(0xA040C0u, 192u, 0x10A040C0u, w16_land, NULL);
+    own_watch_acquire(0xA04140u, 8u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xA04140u && w16_last_size == 8u);
+    own_watch_flush();
+
+    /* 5. Wide 512 B watch trimmed to 128 B tail (<= 256 B): tail+8 hits, unrelated line on same page has acq_fp == 0. */
+    w16_land_calls = 0;
+    own_watch_write(0xA04800u, 512u, 0x10A04800u, w16_land, NULL);
+    own_watch_acquire(0xA04800u, 384u); /* trims to [0xA04980, 0xA04A00) = 128 B */
+    assert(w16_land_calls == 1);
+    own_watch_profile_take(&wp);
+    own_watch_acquire(0xA04800u, 8u); /* unrelated 64 B line on same page */
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 1 && wp.acq_fp == 0);
+    own_watch_acquire(0xA04988u, 4u); /* surviving 128 B tail */
+    assert(w16_land_calls == 2 && w16_last_cpu == 0xA04988u);
+    own_watch_flush();
+
+    /* 6. Concurrent landing-slot overlap under TSan (kills M6). */
+    for (int iter = 0; iter < 8; iter++) {
+        w16_gate = 0;
+        w16_reader_entered = 0;
+        w16_reader_saw_landed = 0;
+        memset(w16_ram, 0, sizeof w16_ram);
+        own_watch_write(0xA05000u, 16u, 0x10A05000u, w16_gated_land, NULL);
+#ifdef _WIN32
+        HANDLE ht = CreateThread(NULL, 0, w16_landing_holder_thread, NULL, 0, NULL);
+        HANDLE rt = CreateThread(NULL, 0, w16_landing_reader_thread, NULL, 0, NULL);
+        assert(ht != NULL && rt != NULL);
+#else
+        pthread_t ht, rt;
+        assert(!pthread_create(&ht, NULL, w16_landing_holder_thread, NULL));
+        assert(!pthread_create(&rt, NULL, w16_landing_reader_thread, NULL));
+#endif
+        while (__atomic_load_n(&w16_reader_entered, __ATOMIC_ACQUIRE) == 0) watch_yield();
+        for (int spin = 0; spin < 2000; spin++) watch_yield();
+        __atomic_store_n(&w16_gate, 2, __ATOMIC_RELEASE);
+#ifdef _WIN32
+        assert(WaitForSingleObject(ht, INFINITE) == WAIT_OBJECT_0);
+        assert(WaitForSingleObject(rt, INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(ht);
+        CloseHandle(rt);
+#else
+        assert(!pthread_join(ht, NULL) && !pthread_join(rt, NULL));
+#endif
+        assert(__atomic_load_n(&w16_reader_saw_landed, __ATOMIC_ACQUIRE) == 1);
+    }
+    own_watch_profile_set(0);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+}
+
 int main(void) {
     partial_access();
     submission();
@@ -1131,5 +1275,6 @@ int main(void) {
     single_page_bucket_and_multi_transitions();
     concurrent_landing_slots_and_publish_index();
     wave14_bridge_own_watch();
+    wave16_line_filter_and_landing();
     return 0;
 }

@@ -159,7 +159,10 @@ static void asagiri_instance_store(asagiri* instance) {
     __atomic_store_n(&g_asagiri_instance, instance, __ATOMIC_RELEASE);
 }
 static int asagiri_active_load(void) { return __atomic_load_n(&g_asagiri_active, __ATOMIC_ACQUIRE); }
-static void asagiri_active_store(int active) { __atomic_store_n(&g_asagiri_active, active, __ATOMIC_RELEASE); }
+static void asagiri_active_store(int active) {
+    __atomic_store_n(&g_asagiri_active, active, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_nvn_asagiri_live, active, __ATOMIC_RELEASE);
+}
 static int g_asagiri_fallen_back; /* atomic: 1 after an unsupported submission or serialization failure */
 static int g_asagiri_shutting_down; /* atomic: 1 from shutdown until the instance is destroyed */
 static int g_asagiri_active_calls; /* atomic: calls between admission and return */
@@ -1699,13 +1702,15 @@ static void asagiri_rb_profile_frame_tick(void) {
     const uint64_t ww_buf_inv_calls = __atomic_exchange_n(&g_asagiri_rb_ww_buf_inv_calls, 0, __ATOMIC_RELAXED);
     OwnWatchProfile wp = {0};
     own_watch_profile_take(&wp);
+    NvnGtProfile gt = {0};
+    nvn_gt_profile_take(&gt);
     const double inv_f = frames ? 1.0 / (double)frames : 1.0;
     LOG("asagiri-rb-profile: frames=%llu rb_calls=%llu all=%llu flush_bulk=%llu mempool_inv=%llu "
         "buf_inv=%llu own_watch_acq=%llu gmem_read=%llu other=%llu total_entries=%llu inv_skip=%llu/%llu "
         "lazy_sync_us=%.1f(ww=%.1f inv=%.1f sub=%.1f dirty=%.1f inv_c=%.1f) lazy_pub_us=%.1f(ow=%.1f ww=%.1f) "
         "lazy_new_n=%.1f lazy_live_n=%llu ww_buf_us=%.1f ww_buf_inv_c=%.1f acq_us=%.1f(lock=%.1f wait=%.1f "
         "land=%.1f gmem=%.1f hits=%.1f) acq_calls=%.1f acq_fp=%.1f frame_us(ser=%.1f(gen=%.1f) sub=%.1f pw=%.1f "
-        "pr=%.1f pc=%.1f)\n",
+        "pr=%.1f pc=%.1f) nvn_gt_us(cmd=%.1f end=%.1f state=%.1f calls=%.1f)\n",
         (unsigned long long)frames, (unsigned long long)total, (unsigned long long)all, (unsigned long long)c_flush,
         (unsigned long long)c_mp, (unsigned long long)c_buf, (unsigned long long)c_acq, (unsigned long long)c_gmem,
         (unsigned long long)c_other, (unsigned long long)entries, (unsigned long long)skip_mp,
@@ -1719,7 +1724,8 @@ static void asagiri_rb_profile_frame_tick(void) {
         (double)land_gmem_ns * inv_f / 1000.0, (double)wp.acq_hits * inv_f, (double)wp.acq_calls * inv_f,
         (double)wp.acq_fp * inv_f, (double)ser_ns * inv_f / 1000.0, (double)ser_gen_ns * inv_f / 1000.0,
         (double)sub_ns * inv_f / 1000.0, (double)pw_ns * inv_f / 1000.0, (double)pr_ns * inv_f / 1000.0,
-        (double)pc_ns * inv_f / 1000.0);
+        (double)pc_ns * inv_f / 1000.0, (double)gt.cmd_ns * inv_f / 1000.0, (double)gt.end_ns * inv_f / 1000.0,
+        (double)gt.state_ns * inv_f / 1000.0, (double)gt.calls * inv_f);
 }
 
 /* Legacy Vulkan dirty-page tables are unused while Asagiri owns GPU replay; defer to one
@@ -1922,6 +1928,7 @@ int nvn_asagiri_start(void) {
     }
     g_asagiri_profile_on = asagiri_profile_env_on();
     own_watch_profile_set(g_asagiri_profile_on);
+    nvn_gt_profile_set(g_asagiri_profile_on);
     g_asagiri_rb_last_ms = 0;
     g_asagiri_rb_frames = 0;
     g_asagiri_ww_buf_clock = 0;
@@ -1989,6 +1996,7 @@ void nvn_asagiri_shutdown(void) {
     if (instance) {
         asagiri_drain_pending_writes(instance);
         own_watch_profile_set(0);
+        nvn_gt_profile_set(0);
         const asagiri_result result = asagiri_destroy(instance);
         if (result != ASAGIRI_RESULT_OK)
             WARN("asagiri: asagiri_destroy failed (result %d)\n", (int)result);
@@ -3368,6 +3376,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         free(entry);
         asagiri_drain_pending_writes(instance);
         __atomic_store_n(&g_asagiri_fallen_back, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_nvn_asagiri_live, 0, __ATOMIC_RELEASE);
         return 0;
     }
     uint8_t present_bind_buf[ASAGIRI_PRESENT_BIND_BYTES];
@@ -3409,6 +3418,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                                    .length = ASAGIRI_RANGE_ALL_LENGTH};
         (void)asagiri_range_need_write(instance, &all);
         __atomic_store_n(&g_asagiri_fallen_back, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_nvn_asagiri_live, 0, __ATOMIC_RELEASE);
         return 0;
     }
     const uint64_t frame_number = g_asagiri_frame_number + 1;
@@ -3549,6 +3559,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         WARN("asagiri: submission unsupported: %s\n", reason ? reason : "(no reason)");
         asagiri_drain_pending_writes(instance);
         __atomic_store_n(&g_asagiri_fallen_back, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_nvn_asagiri_live, 0, __ATOMIC_RELEASE);
     } else {
         WARN("asagiri: submission failed (result %d): %s\n", (int)result, reason ? reason : "(no reason)");
     }

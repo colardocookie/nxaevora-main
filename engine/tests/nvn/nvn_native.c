@@ -3,6 +3,11 @@
 /* Exercise the actual guest handlers and replay host without starting a device or a guest thread. */
 #include "nx/gpu/gpu.h"
 #include "nx/memory/mem.h"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -792,6 +797,196 @@ static void submit_sizes(u64 handle) {
     assert(nvn_objtab_remove(&objs, queue));
 }
 
+static int w16_mock_handler_a_calls, w16_mock_handler_b_calls;
+static void w16_mock_handler_a(CPU* c, u64 entry) { (void)entry; c->x[0] = 0xAAu; w16_mock_handler_a_calls++; }
+static void w16_mock_handler_b(CPU* c, u64 entry) { (void)entry; c->x[0] = 0xBBu; w16_mock_handler_b_calls++; }
+
+typedef struct {
+    u32 id;
+    u64 cb_addr;
+} W16StateThreadCtx;
+
+#ifdef _WIN32
+static DWORD WINAPI w16_state_worker(LPVOID arg) {
+#else
+static void* w16_state_worker(void* arg) {
+#endif
+    const W16StateThreadCtx* ctx = arg;
+    const u64 base = 0x2000u + (u64)ctx->id * 0x100u;
+    const u64 s_color = base + 0x00u, s_ds = base + 0x10u, s_blend = base + 0x20u, s_poly = base + 0x30u;
+    const u64 s_ms = base + 0x40u, s_cmask = base + 0x50u, s_va = base + 0x60u, s_vs = base + 0x70u;
+    for (u32 iter = 0; iter < 64u; iter++) {
+        invoke("nvnColorStateSetDefaults", s_color, 0, 0, 0, 0);
+        invoke("nvnColorStateSetBlendEnable", s_color, 0, iter & 1u, 0, 0);
+        assert(invoke("nvnColorStateGetBlendEnable", s_color, 0, 0, 0, 0) == (iter & 1u));
+        invoke("nvnDepthStencilStateSetDefaults", s_ds, 0, 0, 0, 0);
+        invoke("nvnDepthStencilStateSetDepthTestEnable", s_ds, iter & 1u, 0, 0, 0);
+        assert(invoke("nvnDepthStencilStateGetDepthTestEnable", s_ds, 0, 0, 0, 0) == (iter & 1u));
+        invoke("nvnBlendStateSetDefaults", s_blend, 0, 0, 0, 0);
+        invoke("nvnBlendStateSetBlendTarget", s_blend, iter & 7u, 0, 0, 0);
+        assert(invoke("nvnBlendStateGetBlendTarget", s_blend, 0, 0, 0, 0) == (iter & 7u));
+        invoke("nvnPolygonStateSetDefaults", s_poly, 0, 0, 0, 0);
+        invoke("nvnPolygonStateSetCullFace", s_poly, iter & 3u, 0, 0, 0);
+        assert(invoke("nvnPolygonStateGetCullFace", s_poly, 0, 0, 0, 0) == (iter & 3u));
+        invoke("nvnMultisampleStateSetDefaults", s_ms, 0, 0, 0, 0);
+        invoke("nvnMultisampleStateSetSamples", s_ms, 4u, 0, 0, 0);
+        assert(invoke("nvnMultisampleStateGetSamples", s_ms, 0, 0, 0, 0) == 4u);
+        invoke("nvnChannelMaskStateSetDefaults", s_cmask, 0, 0, 0, 0);
+        CPU cm = {.x = {s_cmask, 0, 1, 0, 1, 0}};
+        nvn_native_handler("nvnChannelMaskStateSetChannelMask")(&cm, 0);
+        invoke("nvnVertexAttribStateSetDefaults", s_va, 0, 0, 0, 0);
+        invoke("nvnVertexAttribStateSetStreamIndex", s_va, iter & 15u, 0, 0, 0);
+        assert(invoke("nvnVertexAttribStateGetStreamIndex", s_va, 0, 0, 0, 0) == (iter & 15u));
+        invoke("nvnVertexStreamStateSetDefaults", s_vs, 0, 0, 0, 0);
+        invoke("nvnVertexStreamStateSetStride", s_vs, 16u + iter, 0, 0, 0);
+        invoke("nvnVertexStreamStateSetDivisor", s_vs, iter & 3u, 0, 0, 0);
+        assert(invoke("nvnVertexStreamStateGetStride", s_vs, 0, 0, 0, 0) == 16u + iter);
+        assert(invoke("nvnVertexStreamStateGetDivisor", s_vs, 0, 0, 0, 0) == (iter & 3u));
+        /* Simultaneously bind all 8 state kinds onto this worker's command buffer (tests objs_lock -> state_stripe order). */
+        invoke("nvnCommandBufferBeginRecording", ctx->cb_addr, 0, 0, 0, 0);
+        invoke("nvnCommandBufferBindColorState", ctx->cb_addr, s_color, 0, 0, 0);
+        invoke("nvnCommandBufferBindDepthStencilState", ctx->cb_addr, s_ds, 0, 0, 0);
+        invoke("nvnCommandBufferBindBlendState", ctx->cb_addr, s_blend, 0, 0, 0);
+        invoke("nvnCommandBufferBindPolygonState", ctx->cb_addr, s_poly, 0, 0, 0);
+        invoke("nvnCommandBufferBindMultisampleState", ctx->cb_addr, s_ms, 0, 0, 0);
+        invoke("nvnCommandBufferBindChannelMaskState", ctx->cb_addr, s_cmask, 0, 0, 0);
+        invoke("nvnCommandBufferBindVertexAttribState", ctx->cb_addr, 1u, s_va, 0, 0);
+        invoke("nvnCommandBufferBindVertexStreamState", ctx->cb_addr, 1u, s_vs, 0, 0);
+        const u64 h = invoke("nvnCommandBufferEndRecording", ctx->cb_addr, 0, 0, 0, 0);
+        assert(h != 0);
+        pm_lock(&lists_lock);
+        nvn_list_unref(&lists, h);
+        pm_unlock(&lists_lock);
+    }
+    return 0;
+}
+
+static void test_wave16_state_stripes(void) {
+    /* T2: verify unset defaults, guest-memory getters/setters outside stripe lock, and 4-thread TSan stress. */
+    const u64 unset_state = 0x2600u;
+    uint32_t words[6] = {0};
+    state_stripe_read_words(unset_state, NVN_OBJ_DEPTH_STENCIL_STATE, words, 2);
+    uint32_t expected_ds[2] = {0};
+    nvn_depth_stencil_state_defaults(expected_ds);
+    assert(words[0] == expected_ds[0] && words[1] == expected_ds[1]);
+
+    /* Guest-memory getter/setter check for BlendFunc, ChannelMask, BlendEquation, StencilOp, VertexAttribFormat. */
+    const u64 st = 0x2700u, out_guest = 0x2800u;
+    invoke("nvnBlendStateSetDefaults", st, 0, 0, 0, 0);
+    invoke("nvnBlendStateSetBlendFunc", st, 1, 2, 3, 4);
+    invoke("nvnBlendStateGetBlendFunc", st, out_guest, out_guest + 4, out_guest + 8, out_guest + 12);
+    assert(gr32(out_guest) == 1 && gr32(out_guest + 4) == 2 && gr32(out_guest + 8) == 3 && gr32(out_guest + 12) == 4);
+    invoke("nvnBlendStateSetBlendEquation", st, 2, 3, 0, 0);
+    invoke("nvnBlendStateGetBlendEquation", st, out_guest, out_guest + 4, 0, 0);
+    assert(gr32(out_guest) == 2 && gr32(out_guest + 4) == 3);
+
+    const u64 va = 0x2740u;
+    invoke("nvnVertexAttribStateSetDefaults", va, 0, 0, 0, 0);
+    invoke("nvnVertexAttribStateSetFormat", va, 0x15u, 12u, 0, 0);
+    invoke("nvnVertexAttribStateGetFormat", va, out_guest, out_guest + 8, 0, 0);
+    assert(gr32(out_guest) == 0x15u && gr64(out_guest + 8) == 12u);
+
+    /* 4-thread concurrent stress over all 8 state kinds + command_hold bindings. */
+    W16StateThreadCtx ctx[4];
+    for (u32 i = 0; i < 4u; i++) {
+        ctx[i] = (W16StateThreadCtx){i, 0x2900u + (u64)i * 0x40u};
+        assert(invoke("nvnCommandBufferInitialize", ctx[i].cb_addr, 0, 0, 0, 0));
+    }
+#ifdef _WIN32
+    HANDLE threads[4];
+    for (u32 i = 0; i < 4u; i++) {
+        threads[i] = CreateThread(NULL, 0, w16_state_worker, &ctx[i], 0, NULL);
+        assert(threads[i] != NULL);
+    }
+    for (u32 i = 0; i < 4u; i++) {
+        assert(WaitForSingleObject(threads[i], INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(threads[i]);
+    }
+#else
+    pthread_t threads[4];
+    for (u32 i = 0; i < 4u; i++) assert(!pthread_create(&threads[i], NULL, w16_state_worker, &ctx[i]));
+    for (u32 i = 0; i < 4u; i++) assert(!pthread_join(threads[i], NULL));
+#endif
+    for (u32 i = 0; i < 4u; i++) invoke("nvnCommandBufferFinalize", ctx[i].cb_addr, 0, 0, 0, 0);
+}
+
+static void test_wave16_tls_caches(void) {
+    /* T3: command_hold TLS cache hit + objs.epoch invalidation (kills M3) + GB1 reset_gen + native_call TLS. */
+    const u64 cb_addr = 0x2B00u;
+    nvn_gt_profile_set(1);
+    NvnGtProfile gt = {0};
+    nvn_gt_profile_take(&gt);
+    assert(invoke("nvnCommandBufferInitialize", cb_addr, 0, 0, 0, 0));
+    CommandBufferRec* cb1 = known_record(cb_addr, NVN_OBJ_COMMAND_BUFFER);
+    assert(cb1 != NULL);
+    invoke("nvnCommandBufferSetCopyRowStride", cb_addr, 128u, 0, 0, 0);
+    assert(t_cmd_hold_tls[0].addr == cb_addr && t_cmd_hold_tls[0].cb == cb1);
+    assert(invoke("nvnCommandBufferGetCopyRowStride", cb_addr, 0, 0, 0, 0) == 128u);
+
+    /* Finalize + re-initialize bumps objs.epoch and allocates a fresh CommandBufferRec (kills M3!). */
+    invoke("nvnCommandBufferFinalize", cb_addr, 0, 0, 0, 0);
+    assert(invoke("nvnCommandBufferGetCopyRowStride", cb_addr, 0, 0, 0, 0) == 0);
+    assert(invoke("nvnCommandBufferInitialize", cb_addr, 0, 0, 0, 0));
+    assert(invoke("nvnCommandBufferGetCopyRowStride", cb_addr, 0, 0, 0, 0) == 0);
+    invoke("nvnCommandBufferSetCopyRowStride", cb_addr, 256u, 0, 0, 0);
+    assert(invoke("nvnCommandBufferGetCopyRowStride", cb_addr, 0, 0, 0, 0) == 256u);
+
+    /* GB1: even if an external reset bumps g_objs_reset_gen, stale TLS entry is never trusted. */
+    const uint64_t rgen_before = __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE);
+    nvn_native_reset_caches();
+    assert(__atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE) == rgen_before + 1u);
+    assert(invoke("nvnCommandBufferGetCopyRowStride", cb_addr, 0, 0, 0, 0) == 256u);
+    assert(t_cmd_hold_tls[0].reset_gen == rgen_before + 1u);
+    invoke("nvnCommandBufferFinalize", cb_addr, 0, 0, 0, 0);
+
+    /* native_call 16-entry TLS cache hit + invalidation via g_native_slots_gen. */
+    const u64 mock_entry = 0x10040u;
+    const u32 slot_i = slot_hash(mock_entry);
+    const NativeSlot saved_slot = slots[slot_i];
+    slots[slot_i] = (NativeSlot){.addr = mock_entry, .handler = w16_mock_handler_a};
+    w16_mock_handler_a_calls = w16_mock_handler_b_calls = 0;
+    CPU cpu = {.x = {[30] = 0x5555u}};
+    native_call(&cpu, mock_entry);
+    native_call(&cpu, mock_entry);
+    assert(cpu.x[0] == 0xAAu && cpu.pc == 0x5555u && w16_mock_handler_a_calls == 2);
+    /* Replacing slot + bumping g_native_slots_gen must invalidate TLS entry and dispatch handler B. */
+    slots[slot_i].handler = w16_mock_handler_b;
+    nvn_native_reset_caches();
+    native_call(&cpu, mock_entry);
+    assert(cpu.x[0] == 0xBBu && w16_mock_handler_b_calls == 1);
+    slots[slot_i] = saved_slot;
+    nvn_native_reset_caches();
+
+    nvn_gt_profile_take(&gt);
+    assert(gt.calls >= 3u);
+    nvn_gt_profile_set(0);
+}
+
+static void test_wave16_skip_bind_buffer_side(CommandBufferRec* cb) {
+    /* T4: g_nvn_asagiri_live == 1 skips NvnNativeBindBuffer side block, preserves BindTexture (kills M4),
+       and legacy nvn_replay still replays BindBuffer cleanly without a side block. */
+    const int saved_native = g_nvn_asagiri_native;
+    const int saved_live = __atomic_load_n(&g_nvn_asagiri_live, __ATOMIC_ACQUIRE);
+    g_nvn_asagiri_native = 1;
+    __atomic_store_n(&g_nvn_asagiri_live, 1, __ATOMIC_RELEASE);
+    const u64 h = record_commands(cb);
+    const NvnOpList* list = nvn_list_find(&lists, h);
+    assert(list && list->ops == 9u && list->side != NULL);
+    /* Ordinals 2 & 5 (NVN_OP_BIND_TEXTURE) MUST still have NvnNativeBindTexture side blocks (kills M4!). */
+    for (u32 i = 2; i <= 5; i += 3) {
+        const NvnNativeBindTexture* t = side_block(list, i, sizeof *t);
+        assert(t->resolved && t->texture == TEXTURE && t->generation == nvn_objtab_find(&objs, TEXTURE)->native_epoch);
+    }
+    /* Ordinal 6 (NVN_OP_BIND_BUFFER) MUST have NO side block when g_nvn_asagiri_live == 1. */
+    const void* b_block = NULL;
+    u32 b_bytes = 0;
+    assert(!nvn_side_find(list->side, 6u, &b_block, &b_bytes));
+    /* Legacy replay still executes NVN_OP_BIND_BUFFER via raw path (2 native textures used, 0 fallbacks). */
+    replay(list, 2u, 0u);
+    __atomic_store_n(&g_nvn_asagiri_live, saved_live, __ATOMIC_RELEASE);
+    g_nvn_asagiri_native = saved_native;
+}
+
 int main(void) {
     g_mem = guest;
     g_as_size = 1ull << 32;
@@ -822,8 +1017,15 @@ int main(void) {
             replay(list, 0, 3);
         }
     }
+    assert(nvn_objtab_native_reinit(&objs, BUFFER, NVN_OBJ_BUFFER));
+    invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, TEXTURE, 0, 0);
+    test_wave16_skip_bind_buffer_side(cb);
+    test_wave16_state_stripes();
+    test_wave16_tls_caches();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);
     nvn_list_store_free(&lists);
     nvn_objtab_free(&objs);
+    state_stripes_free();
+    nvn_native_reset_caches();
     return 0;
 }

@@ -41,6 +41,10 @@ enum {
     LIVE_REGION_SHIFT = 12,
     LIVE_REGION_SLOTS = 262144,
     LIVE_REGION_MASK = LIVE_REGION_SLOTS - 1,
+    LIVE_LINE_SHIFT = 6,
+    LIVE_LINE_SLOTS = 262144,
+    LIVE_LINE_MASK = LIVE_LINE_SLOTS - 1,
+    LIVE_LINE_MAX_SPAN = 256,
     LIVE_PAGE_BUCKETS = 4096,
     LIVE_PAGE_MASK = LIVE_PAGE_BUCKETS - 1,
     LIVE_MULTI_SLOTS = 16384,
@@ -69,6 +73,8 @@ typedef struct {
 int g_own_watch_any;
 static int g_own_watch_landing_full;
 static u32 live_region[LIVE_REGION_SLOTS];
+static u32 live_large_region[LIVE_REGION_SLOTS];
+static u32 live_line[LIVE_LINE_SLOTS];
 typedef struct {
     Watch *head, *tail;
     size_t count;
@@ -218,32 +224,71 @@ static void live_exact_remove(Watch* target) {
     live_exact.slots[hole] = NULL;
 }
 
-static void live_region_add(u64 lo, u64 hi, u32 delta) {
+static inline size_t live_line_slot(u64 line) {
+    return (size_t)(((line * UINT64_C(0x9e3779b97f4a7c15)) >> 46) & LIVE_LINE_MASK);
+}
+
+static void live_region_table_add(u32* table, u64 lo, u64 hi, u32 delta) {
     if (lo >= hi) return;
     const u64 r0 = lo >> LIVE_REGION_SHIFT;
-    const u64 r1 = (hi - 1) >> LIVE_REGION_SHIFT;
-    /* All writers hold ranges exclusively; release stores pair with live_region_any's acquire loads. */
+    const u64 r1 = (hi - 1u) >> LIVE_REGION_SHIFT;
+    /* All writers hold ranges exclusively; release stores pair with acquire loads. */
     if (r1 - r0 >= LIVE_REGION_SLOTS) {
         for (size_t r = 0; r < LIVE_REGION_SLOTS; r++) {
-            const u32 cur = __atomic_load_n(&live_region[r], __ATOMIC_RELAXED);
-            __atomic_store_n(&live_region[r], cur + delta, __ATOMIC_RELEASE);
+            const u32 cur = __atomic_load_n(&table[r], __ATOMIC_RELAXED);
+            __atomic_store_n(&table[r], cur + delta, __ATOMIC_RELEASE);
         }
         return;
     }
     for (u64 r = r0; r <= r1; r++) {
         const size_t idx = (size_t)(r & LIVE_REGION_MASK);
-        const u32 cur = __atomic_load_n(&live_region[idx], __ATOMIC_RELAXED);
-        __atomic_store_n(&live_region[idx], cur + delta, __ATOMIC_RELEASE);
+        const u32 cur = __atomic_load_n(&table[idx], __ATOMIC_RELAXED);
+        __atomic_store_n(&table[idx], cur + delta, __ATOMIC_RELEASE);
     }
 }
 
-static int live_region_any(u64 lo, u64 hi) {
+static void live_line_add(u64 lo, u64 hi, u32 delta) {
+    if (lo >= hi) return;
+    const u64 l0 = lo >> LIVE_LINE_SHIFT;
+    const u64 l1 = (hi - 1u) >> LIVE_LINE_SHIFT;
+    for (u64 l = l0; l <= l1; l++) {
+        const size_t idx = live_line_slot(l);
+        const u32 cur = __atomic_load_n(&live_line[idx], __ATOMIC_RELAXED);
+        __atomic_store_n(&live_line[idx], cur + delta, __ATOMIC_RELEASE);
+    }
+}
+
+/* Unified filter update across all link, unlink, trim, extend and landing transitions.
+   Small non-landing watches populate live_line; wide watches and landing slots populate live_large_region. */
+static void live_filter_add(u64 lo, u64 hi, u32 delta, int is_landing) {
+    if (lo >= hi) return;
+    live_region_table_add(live_region, lo, hi, delta);
+    if (is_landing || (hi - lo) > LIVE_LINE_MAX_SPAN)
+        live_region_table_add(live_large_region, lo, hi, delta);
+    else
+        live_line_add(lo, hi, delta);
+}
+
+static int live_region_table_any(const u32* table, u64 lo, u64 hi) {
     if (lo >= hi) return 0;
     const u64 r0 = lo >> LIVE_REGION_SHIFT;
-    const u64 r1 = (hi - 1) >> LIVE_REGION_SHIFT;
+    const u64 r1 = (hi - 1u) >> LIVE_REGION_SHIFT;
     if (r1 - r0 >= LIVE_REGION_SLOTS) return 1;
     for (u64 r = r0; r <= r1; r++)
-        if (__atomic_load_n(&live_region[r & LIVE_REGION_MASK], __ATOMIC_ACQUIRE)) return 1;
+        if (__atomic_load_n(&table[r & LIVE_REGION_MASK], __ATOMIC_ACQUIRE)) return 1;
+    return 0;
+}
+
+static int live_region_any(u64 lo, u64 hi) { return live_region_table_any(live_region, lo, hi); }
+
+static int live_large_region_any(u64 lo, u64 hi) { return live_region_table_any(live_large_region, lo, hi); }
+
+static int live_line_any(u64 lo, u64 hi) {
+    if (lo >= hi) return 0;
+    const u64 l0 = lo >> LIVE_LINE_SHIFT;
+    const u64 l1 = (hi - 1u) >> LIVE_LINE_SHIFT;
+    for (u64 l = l0; l <= l1; l++)
+        if (__atomic_load_n(&live_line[live_line_slot(l)], __ATOMIC_ACQUIRE)) return 1;
     return 0;
 }
 
@@ -392,14 +437,14 @@ static void live_link_node(Watch* w) {
     live_exact_insert(w);
     live_bounds_push(w);
     live_page_index_add(w);
-    live_region_add(w->cpu, w->end, 1u);
+    live_filter_add(w->cpu, w->end, 1u, 0);
 }
 
 static void live_unlink_node(Watch* w) {
     live_exact_remove(w);
     live_page_index_remove(w);
     live_bounds_remove(w);
-    live_region_add(w->cpu, w->end, (u32)-1);
+    live_filter_add(w->cpu, w->end, (u32)-1, 0);
     if (w->prev) w->prev->next = w->next;
     else live.head = w->next;
     if (w->next) w->next->prev = w->prev;
@@ -527,7 +572,7 @@ static int watch_take_node(WatchQueue* queue, Watch* w, int is_live, u64 lo, u64
     if (is_live) {
         live_exact_remove(w);
         live_page_index_remove(w);
-        live_region_add(w->cpu, w->end, (u32)-1);
+        live_filter_add(w->cpu, w->end, (u32)-1, 0);
     }
     if (a > w->cpu) {
         if (b < w->end) {
@@ -542,7 +587,7 @@ static int watch_take_node(WatchQueue* queue, Watch* w, int is_live, u64 lo, u64
                 live_exact_insert(right);
                 live_bounds_push(right);
                 live_page_index_add(right);
-                live_region_add(right->cpu, right->end, 1u);
+                live_filter_add(right->cpu, right->end, 1u, 0);
             }
         }
         w->end = a;
@@ -550,7 +595,7 @@ static int watch_take_node(WatchQueue* queue, Watch* w, int is_live, u64 lo, u64
             live_exact_insert(w);
             live_bounds[w->bound_idx] = (LiveBound){w->cpu, w->end};
             live_page_index_add(w);
-            live_region_add(w->cpu, w->end, 1u);
+            live_filter_add(w->cpu, w->end, 1u, 0);
         }
     } else if (b < w->end) {
         w->gva += b - w->cpu;
@@ -559,7 +604,7 @@ static int watch_take_node(WatchQueue* queue, Watch* w, int is_live, u64 lo, u64
             live_exact_insert(w);
             live_bounds[w->bound_idx] = (LiveBound){w->cpu, w->end};
             live_page_index_add(w);
-            live_region_add(w->cpu, w->end, 1u);
+            live_filter_add(w->cpu, w->end, 1u, 0);
         }
     } else {
         if (is_live) live_bounds_remove(w);
@@ -627,7 +672,7 @@ static void watch_append_dedup_ex(WatchQueue* queue, u64 cpu, u64 end, u64 gva, 
         if (is_live) {
             live_exact_remove(tail);
             live_page_index_remove(tail);
-            live_region_add(tail->cpu, tail->end, (u32)-1);
+            live_filter_add(tail->cpu, tail->end, (u32)-1, 0);
         }
         tail->end = end;
         if (is_live) {
@@ -635,7 +680,7 @@ static void watch_append_dedup_ex(WatchQueue* queue, u64 cpu, u64 end, u64 gva, 
             live_exact_insert(tail);
             live_bounds[tail->bound_idx].end = end;
             live_page_index_add(tail);
-            live_region_add(tail->cpu, tail->end, 1u);
+            live_filter_add(tail->cpu, tail->end, 1u, 0);
         }
     } else {
         Watch* w = is_live ? watch_alloc_locked() : watch_new();
@@ -717,7 +762,7 @@ static int landing_slot_claim_locked(u64 lo, u64 hi) {
             landing_slots[i] = (LandingSlot){lo, hi, 1, is_wide};
             landing_active_count++;
             if (is_wide) __atomic_add_fetch(&g_own_watch_landing_full, 1, __ATOMIC_RELEASE);
-            else live_region_add(lo, hi, 1u);
+            else live_filter_add(lo, hi, 1u, 1);
             return i;
         }
     }
@@ -728,12 +773,12 @@ static void landing_slot_tighten_locked(int idx, u64 new_lo, u64 new_hi) {
     const LandingSlot old = landing_slots[idx];
     if (old.lo == new_lo && old.hi == new_hi) return;
     const int new_wide = (new_hi - new_lo) >= (UINT64_C(1) << 30);
-    /* Publish the tighter range BEFORE removing the broader range so live_region never drops to 0. */
+    /* Publish the tighter range BEFORE removing the broader range so filters never drop to 0. */
     if (new_wide) __atomic_add_fetch(&g_own_watch_landing_full, 1, __ATOMIC_RELEASE);
-    else live_region_add(new_lo, new_hi, 1u);
+    else live_filter_add(new_lo, new_hi, 1u, 1);
     landing_slots[idx] = (LandingSlot){new_lo, new_hi, 1, new_wide};
     if (old.is_wide) __atomic_sub_fetch(&g_own_watch_landing_full, 1, __ATOMIC_RELEASE);
-    else live_region_add(old.lo, old.hi, (u32)-1);
+    else live_filter_add(old.lo, old.hi, (u32)-1, 1);
 }
 
 static void landing_slot_release_locked(int idx) {
@@ -741,7 +786,7 @@ static void landing_slot_release_locked(int idx) {
     landing_slots[idx] = (LandingSlot){0};
     landing_active_count--;
     if (s.is_wide) __atomic_sub_fetch(&g_own_watch_landing_full, 1, __ATOMIC_RELEASE);
-    else live_region_add(s.lo, s.hi, (u32)-1);
+    else live_filter_add(s.lo, s.hi, (u32)-1, 1);
     if (!live.head && !landing_active_count) {
         live_has_alias = 0;
         __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
@@ -1011,9 +1056,13 @@ int own_watch_acquire_bulk(u64 cpu, u64 size, OwnWatchAcquireBulkFn bulk_fn, voi
     /* An unrelated CPU access stays lock-free even while other ranges land. Check live_region
        before g_own_watch_landing_full to pair with landing_slot_claim_locked's release ordering. */
     const u64 end = cpu + size;
-    if (size < (UINT64_C(1) << 30) && !live_region_any(cpu, end) &&
-        !__atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE))
-        return 0;
+    if (size < (UINT64_C(1) << 30)) {
+        if (!live_region_any(cpu, end) && !__atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE))
+            return 0;
+        if (size <= LIVE_LINE_MAX_SPAN && !live_line_any(cpu, end) && !live_large_region_any(cpu, end) &&
+            !__atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE))
+            return 0;
+    }
     const u64 t0 = prof ? watch_mono_ns() : 0;
     pm_lock(&ranges);
     const u64 tl_end = prof ? watch_mono_ns() : 0;

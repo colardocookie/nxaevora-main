@@ -3,6 +3,11 @@
 /* The host's NVN command lists (gpu/nvn/nvn_cmdlist.c): the op list, the handles of published lists, the references that
    keep a list alive, the release of the lists that CALL ops name, and the owner of a command buffer record. */
 #include "nx/gpu/nvn/nvn_cmdlist.h"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1693,6 +1698,137 @@ static void test_wave14_bake_and_chunks(void) {
     nvn_list_store_free(&s);
 }
 
+typedef struct {
+    NvnListStore* store;
+#ifdef _WIN32
+    CRITICAL_SECTION* lock;
+#else
+    pthread_mutex_t* lock;
+#endif
+    int worker_id;
+} PoolStressCtx;
+
+static void pool_lock(PoolStressCtx* ctx) {
+#ifdef _WIN32
+    EnterCriticalSection(ctx->lock);
+#else
+    pthread_mutex_lock(ctx->lock);
+#endif
+}
+static void pool_unlock(PoolStressCtx* ctx) {
+#ifdef _WIN32
+    LeaveCriticalSection(ctx->lock);
+#else
+    pthread_mutex_unlock(ctx->lock);
+#endif
+}
+
+#ifdef _WIN32
+static DWORD WINAPI pool_stress_worker(LPVOID arg) {
+#else
+static void* pool_stress_worker(void* arg) {
+#endif
+    PoolStressCtx* ctx = arg;
+    NvnOpList open = {0};
+    const NvnOpBarrier bar = {0x55AAu, 0u};
+    for (int iter = 0; iter < 40; iter++) {
+        for (int k = 0; k < 300; k++) CHECK(nvn_oplist_append(&open, NVN_OP_BARRIER, &bar, sizeof bar));
+        nvn_oplist_preserialize(&open);
+        pool_lock(ctx);
+        const uint64_t h = nvn_list_publish(ctx->store, &open);
+        CHECK(h != 0);
+        nvn_list_borrow_open(ctx->store, &open);
+        nvn_list_borrow_flat(ctx->store, &open.asagiri_flat);
+        pool_unlock(ctx);
+        CHECK(open.used == 0 && open.ops == 0 && open.asagiri_flat_state == NVN_FLAT_NONE);
+        CHECK(open.asagiri_flat.used == 0 && open.asagiri_flat.ops == 0 && !open.asagiri_flat.tex_gens_baked);
+        pool_lock(ctx);
+        nvn_list_unref(ctx->store, h);
+        pool_unlock(ctx);
+    }
+    nvn_oplist_free(&open);
+    return 0;
+}
+
+static void test_wave16_list_pool(void) {
+    const int saved = g_nvn_asagiri_native;
+    g_nvn_asagiri_native = 1;
+    NvnListStore s = {0};
+    NvnOpList open = {0};
+    const NvnOpBarrier bar = {0x1234u, 0u};
+    uint8_t* seen_op_ptrs[32] = {0};
+    uint8_t* seen_flat_ptrs[32] = {0};
+    uint32_t seen_op_n = 0, seen_flat_n = 0;
+    uint32_t reused_op = 0, reused_flat = 0;
+    for (int i = 0; i < 100; i++) {
+        /* 300 barrier ops = 4800 B (> NVN_LIST_POOL_MIN_BYTES 4096 B, <= 256 KiB). */
+        for (int k = 0; k < 300; k++) CHECK(nvn_oplist_append(&open, NVN_OP_BARRIER, &bar, sizeof bar));
+        nvn_oplist_preserialize(&open);
+        CHECK(open.asagiri_flat_state == NVN_FLAT_READY && open.asagiri_flat.cap >= NVN_LIST_POOL_MIN_BYTES);
+        const uint64_t h = nvn_list_publish(&s, &open);
+        CHECK(h != 0 && open.data == NULL && open.asagiri_flat.data == NULL);
+        nvn_list_unref(&s, h);
+        CHECK(s.op_pool_count >= 1u && s.flat_pool_count >= 1u);
+        nvn_list_borrow_open(&s, &open);
+        nvn_list_borrow_flat(&s, &open.asagiri_flat);
+        /* GB2: borrowed list and flat buffer must have zeroed metadata and warm capacities. */
+        CHECK(open.data != NULL && open.cap >= NVN_LIST_POOL_MIN_BYTES && open.used == 0 && open.ops == 0 &&
+              !open.has_call && !open.has_texture_pool && open.nmarks == 0 &&
+              open.asagiri_flat_state == NVN_FLAT_NONE);
+        CHECK(open.asagiri_flat.data != NULL && open.asagiri_flat.cap >= NVN_LIST_POOL_MIN_BYTES &&
+              open.asagiri_flat.used == 0 && open.asagiri_flat.ops == 0 && !open.asagiri_flat.tex_gens_baked);
+        int found_op = 0, found_flat = 0;
+        for (uint32_t j = 0; j < seen_op_n; j++)
+            if (seen_op_ptrs[j] == open.data) found_op = 1;
+        if (found_op) reused_op++;
+        else if (seen_op_n < 32u) seen_op_ptrs[seen_op_n++] = open.data;
+        for (uint32_t j = 0; j < seen_flat_n; j++)
+            if (seen_flat_ptrs[j] == open.asagiri_flat.data) found_flat = 1;
+        if (found_flat) reused_flat++;
+        else if (seen_flat_n < 32u) seen_flat_ptrs[seen_flat_n++] = open.asagiri_flat.data;
+    }
+    CHECK(reused_op >= 90u && reused_flat >= 90u);
+    nvn_oplist_free(&open);
+
+    /* Oversized (> 256 KiB) list must NOT be pooled on unref. */
+    NvnOpList big = {0};
+    for (int k = 0; k < 20000; k++) CHECK(nvn_oplist_append(&big, NVN_OP_BARRIER, &bar, sizeof bar));
+    CHECK(big.cap > NVN_LIST_POOL_MAX_BYTES);
+    nvn_oplist_preserialize(&big);
+    CHECK(big.asagiri_flat.cap > NVN_LIST_POOL_MAX_BYTES);
+    const uint32_t op_before = s.op_pool_count, flat_before = s.flat_pool_count;
+    const uint64_t hb = nvn_list_publish(&s, &big);
+    CHECK(hb != 0);
+    nvn_list_unref(&s, hb);
+    CHECK(s.op_pool_count == op_before && s.flat_pool_count == flat_before);
+
+    /* Concurrent publish/borrow/unref stress under TSan. */
+#ifdef _WIN32
+    CRITICAL_SECTION lock;
+    InitializeCriticalSection(&lock);
+    PoolStressCtx c0 = {&s, &lock, 0}, c1 = {&s, &lock, 1};
+    HANDLE t0 = CreateThread(NULL, 0, pool_stress_worker, &c0, 0, NULL);
+    HANDLE t1 = CreateThread(NULL, 0, pool_stress_worker, &c1, 0, NULL);
+    CHECK(t0 != NULL && t1 != NULL);
+    WaitForSingleObject(t0, INFINITE);
+    WaitForSingleObject(t1, INFINITE);
+    CloseHandle(t0);
+    CloseHandle(t1);
+    DeleteCriticalSection(&lock);
+#else
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    PoolStressCtx c0 = {&s, &lock, 0}, c1 = {&s, &lock, 1};
+    pthread_t t0, t1;
+    CHECK(!pthread_create(&t0, NULL, pool_stress_worker, &c0));
+    CHECK(!pthread_create(&t1, NULL, pool_stress_worker, &c1));
+    CHECK(!pthread_join(t0, NULL) && !pthread_join(t1, NULL));
+    pthread_mutex_destroy(&lock);
+#endif
+    nvn_list_store_free(&s);
+    CHECK(s.op_pool_count == 0 && s.flat_pool_count == 0 && s.count == 0);
+    g_nvn_asagiri_native = saved;
+}
+
 static void test_owner_claim(void) {
     uint32_t owner = 0;
     const uint32_t a = 11, b = 22;
@@ -1742,6 +1878,7 @@ int main(void) {
     test_asagiri_serialize_op_budget();
     test_asagiri_serialize_list_segs();
     test_wave14_bake_and_chunks();
+    test_wave16_list_pool();
     test_owner_claim();
     if (failures) {
         printf("%d failures\n", failures);

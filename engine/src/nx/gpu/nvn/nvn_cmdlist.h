@@ -600,6 +600,14 @@ extern const char* const nvn_op_code_names[NVN_OP_COUNT];
 /* The name of code, or "?" for a value that is not an op code */
 const char* nvn_op_code_name(NvnOpCode code);
 
+#define NVN_LIST_POOL_MAX       32u
+#define NVN_LIST_POOL_MIN_BYTES 4096u
+#define NVN_LIST_POOL_MAX_BYTES 262144u
+typedef struct {
+    uint8_t* data;
+    size_t cap;
+} NvnRecycledBuf;
+
 typedef struct {
     NvnOpList list;
     uint32_t generation, refs; /* refs 0: the slot is free */
@@ -611,6 +619,10 @@ typedef struct {
     uint32_t free_count, free_cap;
     uint32_t next_generation;
     uint32_t leaked; /* references that an out of memory stopped from going (the lists stay) */
+    NvnRecycledBuf op_pool[NVN_LIST_POOL_MAX];
+    uint32_t op_pool_count;
+    NvnRecycledBuf flat_pool[NVN_LIST_POOL_MAX];
+    uint32_t flat_pool_count;
 } NvnListStore;
 
 #define NVN_POOL_TRACK_CACHE_MIN_CAPACITY 64u /* open-addressing last-pool summaries; grows at 3/4 load, no eviction */
@@ -650,6 +662,9 @@ void nvn_oplist_bake_tex_gens(NvnOpList* list, NvnTexGenLookupFn lookup, const v
 /* Takes the memory of *list (it is empty after) and makes the handle, with one reference. 0 when memory is out of; *list
    is unchanged then. A handle is never 0, has bit 0 clear, and names the slot and a generation. */
 uint64_t nvn_list_publish(NvnListStore* store, NvnOpList* list);
+/* Borrows a warm recycled op or flat buffer from store (caller holds lists_lock). Zeros metadata first. */
+void nvn_list_borrow_open(NvnListStore* store, NvnOpList* list);
+void nvn_list_borrow_flat(NvnListStore* store, NvnAsagiriBuffer* flat);
 /* The list of a live handle, NULL for any other value. */
 const NvnOpList* nvn_list_find(const NvnListStore* store, uint64_t handle);
 /* 1 and one more reference for a live handle, else 0. */

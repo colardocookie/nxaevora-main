@@ -106,4 +106,18 @@ int nvn_objtab_native_reinit(NvnObjTab* t, uint64_t addr, NvnObjKind kind);
 int nvn_objtab_native_finalize(NvnObjTab* t, uint64_t addr, NvnObjKind kind);
 uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind);
 
+/* Atomic 1 while an Asagiri instance is live and has not fallen back; 0 otherwise (including standalone tests). */
+extern int g_nvn_asagiri_live;
+/* Opt-in game-thread NVN timing counters, gated on SNX_ARCEUS_ASAGIRI_PROFILE=1. */
+extern int g_nvn_gt_profile_on;
+typedef struct {
+    uint64_t cmd_ns, end_ns, state_ns, calls;
+} NvnGtProfile;
+void nvn_gt_profile_set(int on);
+void nvn_gt_profile_take(NvnGtProfile* out);
+void nvn_gt_profile_add_cmd_ns(uint64_t ns);
+void nvn_gt_profile_add_end_ns(uint64_t ns);
+void nvn_gt_profile_add_state_ns(uint64_t ns);
+void nvn_gt_profile_add_call(void);
+
 #endif

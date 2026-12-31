@@ -778,11 +778,21 @@ static void validate_side(NvnOpList* list) {
         list->side_state = !list->side || nvn_side_valid(list->side) ? NVN_SIDE_VALID : NVN_SIDE_INVALID;
 }
 
+static void asagiri_buffer_reset_keep_data(NvnAsagiriBuffer* flat) {
+    uint8_t* data = flat->data;
+    const size_t cap = flat->cap;
+    flat->data = NULL;
+    flat->cap = 0;
+    nvn_asagiri_buffer_free(flat);
+    flat->data = data;
+    flat->cap = cap;
+}
+
 void nvn_oplist_preserialize(NvnOpList* list) {
     if (!list || !g_nvn_asagiri_native || list->has_call || list->asagiri_flat_state != NVN_FLAT_NONE) return;
     validate_side(list);
     NvnAsagiriBuffer* flat = &list->asagiri_flat;
-    nvn_asagiri_buffer_free(flat);
+    asagiri_buffer_reset_keep_data(flat);
     free(list->asagiri_chunks);
     list->asagiri_chunks = NULL;
     list->asagiri_chunk_count = 0;
@@ -829,7 +839,7 @@ void nvn_oplist_preserialize_calls(NvnOpList* list) {
     if (!list || !g_nvn_asagiri_native || !list->has_call || list->asagiri_flat_state != NVN_FLAT_NONE) return;
     validate_side(list);
     NvnAsagiriBuffer* flat = &list->asagiri_flat;
-    nvn_asagiri_buffer_free(flat);
+    asagiri_buffer_reset_keep_data(flat);
     free(list->asagiri_chunks);
     list->asagiri_chunks = NULL;
     list->asagiri_chunk_count = 0;
@@ -1093,6 +1103,26 @@ uint64_t nvn_list_publish(NvnListStore* s, NvnOpList* list) {
     return make_handle(index, slot->generation);
 }
 
+void nvn_list_borrow_open(NvnListStore* s, NvnOpList* list) {
+    if (!list) return;
+    nvn_oplist_free(list);
+    if (s && s->op_pool_count) {
+        const NvnRecycledBuf b = s->op_pool[--s->op_pool_count];
+        list->data = b.data;
+        list->cap = b.cap;
+    }
+}
+
+void nvn_list_borrow_flat(NvnListStore* s, NvnAsagiriBuffer* flat) {
+    if (!flat) return;
+    nvn_asagiri_buffer_free(flat);
+    if (s && s->flat_pool_count) {
+        const NvnRecycledBuf b = s->flat_pool[--s->flat_pool_count];
+        flat->data = b.data;
+        flat->cap = b.cap;
+    }
+}
+
 const NvnOpList* nvn_list_find(const NvnListStore* s, uint64_t handle) {
     const NvnListSlot* slot = slot_of(s, handle);
     return slot ? &slot->list : NULL;
@@ -1156,6 +1186,19 @@ void nvn_list_unref(NvnListStore* s, uint64_t handle) {
                 }
                 memcpy(&stack[depth++], payload, sizeof(uint64_t));
             }
+            if (slot->list.data && slot->list.cap >= NVN_LIST_POOL_MIN_BYTES &&
+                slot->list.cap <= NVN_LIST_POOL_MAX_BYTES && s->op_pool_count < NVN_LIST_POOL_MAX) {
+                s->op_pool[s->op_pool_count++] = (NvnRecycledBuf){slot->list.data, slot->list.cap};
+                slot->list.data = NULL;
+                slot->list.cap = 0;
+            }
+            if (slot->list.asagiri_flat.data && slot->list.asagiri_flat.cap >= NVN_LIST_POOL_MIN_BYTES &&
+                slot->list.asagiri_flat.cap <= NVN_LIST_POOL_MAX_BYTES && s->flat_pool_count < NVN_LIST_POOL_MAX) {
+                s->flat_pool[s->flat_pool_count++] =
+                    (NvnRecycledBuf){slot->list.asagiri_flat.data, slot->list.asagiri_flat.cap};
+                slot->list.asagiri_flat.data = NULL;
+                slot->list.asagiri_flat.cap = 0;
+            }
             nvn_oplist_free(&slot->list);
             if (!free_slot_remember(s, ((uint32_t)handle >> 1) - 1)) {
                 slot->refs = 1; /* the slot cannot be reused: it stays out of use and counts as leaked */
@@ -1179,6 +1222,8 @@ void nvn_list_store_free(NvnListStore* s) {
         nvn_oplist_free(&s->slot[i]->list);
         free(s->slot[i]);
     }
+    for (uint32_t i = 0; i < s->op_pool_count; i++) free(s->op_pool[i].data);
+    for (uint32_t i = 0; i < s->flat_pool_count; i++) free(s->flat_pool[i].data);
     free(s->slot);
     free(s->free_index);
     *s = (NvnListStore){0};

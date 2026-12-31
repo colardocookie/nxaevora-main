@@ -173,3 +173,27 @@ uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind) {
     for (uint32_t i = 0; i < t->capacity; i++) n += t->slot[i].addr && t->slot[i].kind == (uint32_t)kind;
     return n;
 }
+
+int g_nvn_asagiri_live, g_nvn_gt_profile_on;
+static uint64_t g_nvn_gt_cmd_ns, g_nvn_gt_end_ns, g_nvn_gt_state_ns, g_nvn_gt_calls;
+
+void nvn_gt_profile_set(int on) {
+    __atomic_store_n(&g_nvn_gt_profile_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    if (!on) {
+        __atomic_store_n(&g_nvn_gt_cmd_ns, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_nvn_gt_end_ns, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_nvn_gt_state_ns, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_nvn_gt_calls, 0, __ATOMIC_RELAXED);
+    }
+}
+void nvn_gt_profile_take(NvnGtProfile* out) {
+    if (!out) return;
+    out->cmd_ns = __atomic_exchange_n(&g_nvn_gt_cmd_ns, 0, __ATOMIC_RELAXED);
+    out->end_ns = __atomic_exchange_n(&g_nvn_gt_end_ns, 0, __ATOMIC_RELAXED);
+    out->state_ns = __atomic_exchange_n(&g_nvn_gt_state_ns, 0, __ATOMIC_RELAXED);
+    out->calls = __atomic_exchange_n(&g_nvn_gt_calls, 0, __ATOMIC_RELAXED);
+}
+void nvn_gt_profile_add_cmd_ns(uint64_t ns) { __atomic_fetch_add(&g_nvn_gt_cmd_ns, ns, __ATOMIC_RELAXED); }
+void nvn_gt_profile_add_end_ns(uint64_t ns) { __atomic_fetch_add(&g_nvn_gt_end_ns, ns, __ATOMIC_RELAXED); }
+void nvn_gt_profile_add_state_ns(uint64_t ns) { __atomic_fetch_add(&g_nvn_gt_state_ns, ns, __ATOMIC_RELAXED); }
+void nvn_gt_profile_add_call(void) { __atomic_fetch_add(&g_nvn_gt_calls, 1u, __ATOMIC_RELAXED); }
