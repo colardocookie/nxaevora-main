@@ -267,6 +267,35 @@ static void sweep_tracked_test(void) {
         assert(vk_ww_sweep_hosts_sub(sub_h, sub_l, 1) == 1);
         assert(calls == 1 && sizes[0] == SUB && g_ww_epoch == ep_before && g_wleaf_seen[6] == 0);
         assert(vk_ww_page_written_since(sub_h[0], sub_l[0], ck_before) == 1 && calls == 1);
+        /* W12-B2 T5: vk_ww_sweep_hosts_pages sweeps exact 4 KiB page runs, preserves neighbor dirty stamps,
+           and delegates >256 intervals to 64 KiB sub-leaf sweep without advancing g_wleaf_seen. */
+        const u32 pg_ep = g_ww_epoch;
+        const u32 pg_ck = g_wclock;
+        calls = 0;
+        const u8* pg_h[3] = {
+            g_mem + 7u * LEAF + 10u * 4096u + 16u, /* page 10 */
+            g_mem + 7u * LEAF + 12u * 4096u + 32u, /* page 12 (gap=1 <= 4 -> merges with page 10 into 3 pages!) */
+            g_mem + 7u * LEAF + 40u * 4096u + 8u,  /* page 40 (gap=27 > 4 -> separate 1-page scan!) */
+        };
+        const u64 pg_l[3] = {8u, 8u, 8u};
+        write_at = g_mem + 7u * LEAF + 10u * 4096u;
+        assert(vk_ww_sweep_hosts_pages(pg_h, pg_l, 3) == 1);
+        assert(!write_at && calls == 2 && sizes[0] == 3u * 4096u && sizes[1] == 4096u);
+        assert(g_ww_epoch == pg_ep && g_wleaf_seen[7] == 0);
+        assert(vk_ww_page_written_since(pg_h[0], 8u, pg_ck) == 1);
+        assert(vk_ww_page_written_since(g_mem + 7u * LEAF + 10u * 4096u + 512u, 16u, pg_ck) == 1);
+        assert(vk_ww_page_written_since(pg_h[2], 8u, pg_ck) == 0);
+        /* >256 disjoint intervals falls back cleanly to 64 KiB sub-leaf sweep. */
+        const u8* many_h[260];
+        u64 many_l[260];
+        for (int k = 0; k < 260; k++) {
+            many_h[k] = g_mem + 8u * LEAF + (u64)k * 4096u;
+            many_l[k] = 8u;
+        }
+        calls = 0;
+        write_at = g_mem + 8u * LEAF + 200u * 4096u;
+        assert(vk_ww_sweep_hosts_pages(many_h, many_l, 260) == 1);
+        assert(!write_at && calls == 1 && sizes[0] == 17u * SUB && g_wleaf_seen[8] == 0);
         /* Whole-leaf fallback (!g_wleaf[l]) emits only tracked 4 KiB pages and coalesces contiguous tracked ranges. */
         vk_ww_track_reset();
         vk_ww_track_host(g_mem + 0u, 2u * SUB);

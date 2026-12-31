@@ -252,6 +252,27 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
     return 1;
 }
 
+int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
+                                    const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink) {
+    if (!sink || !nvn_asagiri_serialize_list(out, list, side, ser)) return 0;
+    if (sink->count == sink->cap) {
+        const uint32_t next_cap = sink->cap ? sink->cap * 2u : 64u;
+        NvnAsagiriWireSeg* next = sink->items == sink->stack_items
+                                      ? malloc((size_t)next_cap * sizeof *next)
+                                      : realloc(sink->items, (size_t)next_cap * sizeof *next);
+        if (!next) {
+            sink->oom = 1;
+            return 0;
+        }
+        if (sink->items == sink->stack_items && sink->count)
+            memcpy(next, sink->stack_items, (size_t)sink->count * sizeof *next);
+        sink->items = next;
+        sink->cap = next_cap;
+    }
+    sink->items[sink->count++] = (NvnAsagiriWireSeg){NULL, 0, sink->scratch_idx, 0, out->used};
+    return 1;
+}
+
 void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
     if (!buffer) return;
     free(buffer->data);

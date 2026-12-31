@@ -430,6 +430,7 @@ static void test_written_guest_reads(void) {
     reset_counts();
     mock_gmmu_mode = 4;
     mock_written = 0;
+    mock_written_all = 0;
     mock_info.callbacks.range_gpu_written(NULL, 0x100f80, 0x3100);
     CHECK(g_own_watch_any && !mock_read_calls && !mock_written);
     own_watch_acquire(0x501000, 0x3000); /* CPU hole */
@@ -437,14 +438,15 @@ static void test_written_guest_reads(void) {
     own_watch_acquire(0x500fa0, 0x20);
     CHECK(mock_read_calls == 1 && mock_read_instance == mock_created);
     check_range(&mock_read_ranges[0], 0x100fa0, 0x20);
-    CHECK(mock_written == 1 && mock_written_cpu == 0x500fa0 && mock_written_size == 0x20);
+    CHECK(mock_written == 0 && __atomic_load_n(&g_asagiri_gmem_skipped, __ATOMIC_ACQUIRE) == 1);
     own_watch_acquire(0x500fa0, 0x20);
-    CHECK(mock_read_calls == 1 && mock_written == 1);
+    CHECK(mock_read_calls == 1 && mock_written == 0);
     /* Bulk-land drains all 3 remaining non-aliased spans in one ASAGIRI_RANGE_ALL readback. */
     own_watch_flush();
-    CHECK(mock_read_calls == 2 && !mock_write_calls && mock_written == 4 && !g_own_watch_any);
+    CHECK(mock_read_calls == 2 && !mock_write_calls && mock_written == 0 && !g_own_watch_any);
     check_range(&mock_read_ranges[1], ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
-    CHECK(mock_written_cpu == 0x504000 && mock_written_size == 0x80);
+    nvn_asagiri_drain_queue();
+    CHECK(mock_written_all == 1);
 }
 
 static void test_range_read_multi_run(void) {

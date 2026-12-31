@@ -37,6 +37,7 @@ enum {
     PENDING_INLINE_CAP = 64,
     PENDING_STASH_MAX = 65536,
     BULK_STACK_CAP = 64,
+    LANDING_SLOTS_MAX = 16,
     LIVE_REGION_SHIFT = 12,
     LIVE_REGION_SLOTS = 262144,
     LIVE_REGION_MASK = LIVE_REGION_SLOTS - 1,
@@ -47,6 +48,12 @@ enum {
     LIVE_EXACT_MIN_CAP = 256,
     WATCH_FREE_MAX = 4096,
 };
+
+typedef struct {
+    u64 lo, hi;
+    int active;
+    int is_wide;
+} LandingSlot;
 
 typedef struct {
     WatchSpan* items;
@@ -60,7 +67,7 @@ typedef struct {
 } LiveExactTab;
 
 int g_own_watch_any;
-static int g_own_watch_landing;
+static int g_own_watch_landing_full;
 static u32 live_region[LIVE_REGION_SLOTS];
 typedef struct {
     Watch *head, *tail;
@@ -81,7 +88,13 @@ static u64 live_insert_gen;
 static int g_watch_profile_on;
 static u64 g_watch_prof_ns, g_watch_prof_lock_ns, g_watch_prof_wait_ns, g_watch_prof_land_ns;
 static u64 g_watch_prof_calls, g_watch_prof_fp, g_watch_prof_hits;
-static u64 landing_lo, landing_hi;
+static LandingSlot landing_slots[LANDING_SLOTS_MAX];
+static u32 landing_active_count;
+#if defined(_WIN32)
+static CONDITION_VARIABLE landing_cv = CONDITION_VARIABLE_INIT;
+#else
+static pthread_cond_t landing_cv = PTHREAD_COND_INITIALIZER;
+#endif
 static WatchSpan* pending_stash;
 static size_t pending_stash_cap;
 static int pending_stash_avail;
@@ -90,7 +103,7 @@ static size_t bulk_spans_cap;
 static OwnWatchAcquireBulkFn g_acquire_bulk_fn;
 static Watch* watch_free_head;
 static size_t watch_free_count;
-static PMutex ranges = PMUTEX_INIT, readers = PMUTEX_INIT;
+static PMutex ranges = PMUTEX_INIT;
 /* Keep unaccepted ranges private. A submission that gets rejected will
    never signal its fence. Neither the producer nor a reader may wait on it. */
 static _Thread_local PendingBuf pending;
@@ -381,6 +394,19 @@ static void live_unlink_node(Watch* w) {
 
 static int live_overlaps_diff_gva(u64 cpu, u64 end, u64 delta) {
     if (!live_region_any(cpu, end)) return 0;
+    if (watch_is_single_page(cpu, end)) {
+        const u64 page = cpu >> 12;
+        for (const Watch* w = live_page_head[live_page_bucket(page)]; w; w = w->pg_next)
+            if (w->end > cpu && w->cpu < end && w->gva - w->cpu != delta) return 1;
+        if (live_multi_region[page & LIVE_MULTI_MASK]) {
+            for (size_t i = 0; i < live_multi_count; i++) {
+                if (live_multi_bounds[i].end <= cpu || live_multi_bounds[i].cpu >= end) continue;
+                const Watch* w = live_multi_vec[i];
+                if (w->gva - w->cpu != delta) return 1;
+            }
+        }
+        return 0;
+    }
     for (size_t i = 0; i < live_bounds_count; i++) {
         if (live_bounds[i].end <= cpu || live_bounds[i].cpu >= end) continue;
         const Watch* w = live_vec[i];
@@ -530,6 +556,21 @@ static int watch_take_node(WatchQueue* queue, Watch* w, int is_live, u64 lo, u64
 static int watch_take(WatchQueue* queue, u64 lo, u64 hi, const Watch* replacement, Watch* out) {
     const int is_live = queue == &live;
     if (is_live && !live_has_alias) {
+        if (watch_is_single_page(lo, hi)) {
+            const u64 page = lo >> 12;
+            for (Watch* w = live_page_head[live_page_bucket(page)]; w;) {
+                Watch* next = w->pg_next;
+                if (w->end > lo && w->cpu < hi && watch_take_node(queue, w, 1, lo, hi, replacement, out)) return 1;
+                w = next;
+            }
+            if (live_multi_region[page & LIVE_MULTI_MASK]) {
+                for (size_t i = 0; i < live_multi_count; i++) {
+                    if (live_multi_bounds[i].end <= lo || live_multi_bounds[i].cpu >= hi) continue;
+                    if (watch_take_node(queue, live_multi_vec[i], 1, lo, hi, replacement, out)) return 1;
+                }
+            }
+            return 0;
+        }
         for (size_t i = 0; i < live_bounds_count; i++) {
             if (live_bounds[i].end <= lo || live_bounds[i].cpu >= hi) continue;
             if (watch_take_node(queue, live_vec[i], 1, lo, hi, replacement, out)) return 1;
@@ -608,29 +649,127 @@ void own_watch_set_acquire_bulk(OwnWatchAcquireBulkFn bulk_fn) {
     __atomic_store_n(&g_acquire_bulk_fn, bulk_fn, __ATOMIC_RELEASE);
 }
 
-static int watch_finish_ex(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* bulk_ctx, u64 req_gva, u64 req_len,
-                           int prof) {
-    if (reading || !__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return 0;
-    /* Only readers serialize. Keep the fast-path flag set until the last
-       callback has returned so two readers of a span both see its result.
-       Publish g_own_watch_landing before decrementing live_region counters. */
-    const u64 tw0 = prof ? watch_mono_ns() : 0;
-    pm_lock(&readers);
-    reading = 1;
-    pm_lock(&ranges);
-    if (prof) __atomic_fetch_add(&g_watch_prof_wait_ns, watch_mono_ns() - tw0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_own_watch_landing, 1, __ATOMIC_RELEASE);
+static void landing_cv_wait_locked(void) {
+    pm_wait_note(&ranges, __builtin_return_address(0), 1);
+#if defined(_WIN32)
+    (void)SleepConditionVariableSRW(&landing_cv, &ranges.l, INFINITE, 0);
+#else
+    (void)pthread_cond_wait(&landing_cv, &ranges.l);
+#endif
+    pm_wait_note(NULL, NULL, 0);
+}
+
+static void landing_cv_broadcast_locked(void) {
+#if defined(_WIN32)
+    WakeAllConditionVariable(&landing_cv);
+#else
+    (void)pthread_cond_broadcast(&landing_cv);
+#endif
+}
+
+static int landing_overlaps_locked(u64 lo, u64 hi) {
+    if (!landing_active_count) return 0;
+    for (int i = 0; i < LANDING_SLOTS_MAX; i++)
+        if (landing_slots[i].active && lo < landing_slots[i].hi && hi > landing_slots[i].lo) return 1;
+    return 0;
+}
+
+static int landing_slot_claim_locked(u64 lo, u64 hi) {
+    const int is_wide = (hi - lo) >= (UINT64_C(1) << 30);
+    for (int i = 0; i < LANDING_SLOTS_MAX; i++) {
+        if (!landing_slots[i].active) {
+            landing_slots[i] = (LandingSlot){lo, hi, 1, is_wide};
+            landing_active_count++;
+            if (is_wide) __atomic_add_fetch(&g_own_watch_landing_full, 1, __ATOMIC_RELEASE);
+            else live_region_add(lo, hi, 1u);
+            return i;
+        }
+    }
+    fatal("Out of own_watch landing slots");
+}
+
+static void landing_slot_tighten_locked(int idx, u64 new_lo, u64 new_hi) {
+    const LandingSlot old = landing_slots[idx];
+    if (old.lo == new_lo && old.hi == new_hi) return;
+    const int new_wide = (new_hi - new_lo) >= (UINT64_C(1) << 30);
+    /* Publish the tighter range BEFORE removing the broader range so live_region never drops to 0. */
+    if (new_wide) __atomic_add_fetch(&g_own_watch_landing_full, 1, __ATOMIC_RELEASE);
+    else live_region_add(new_lo, new_hi, 1u);
+    landing_slots[idx] = (LandingSlot){new_lo, new_hi, 1, new_wide};
+    if (old.is_wide) __atomic_sub_fetch(&g_own_watch_landing_full, 1, __ATOMIC_RELEASE);
+    else live_region_add(old.lo, old.hi, (u32)-1);
+}
+
+static void landing_slot_release_locked(int idx) {
+    const LandingSlot s = landing_slots[idx];
+    landing_slots[idx] = (LandingSlot){0};
+    landing_active_count--;
+    if (s.is_wide) __atomic_sub_fetch(&g_own_watch_landing_full, 1, __ATOMIC_RELEASE);
+    else live_region_add(s.lo, s.hi, (u32)-1);
+    if (!live.head && !landing_active_count) {
+        live_has_alias = 0;
+        __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
+    }
+    landing_cv_broadcast_locked();
+}
+
+static int live_overlaps_locked(u64 lo, u64 hi) {
+    if (!live.head) return 0;
+    if (lo == 0 && hi == UINT64_MAX) return 1;
+    if (watch_is_single_page(lo, hi)) {
+        const u64 page = lo >> 12;
+        for (const Watch* w = live_page_head[live_page_bucket(page)]; w; w = w->pg_next)
+            if (lo < w->end && hi > w->cpu) return 1;
+        if (live_multi_region[page & LIVE_MULTI_MASK]) {
+            for (size_t i = 0; i < live_multi_count; i++)
+                if (lo < live_multi_bounds[i].end && hi > live_multi_bounds[i].cpu) return 1;
+        }
+        return 0;
+    }
+    for (size_t i = 0; i < live_bounds_count; i++)
+        if (lo < live_bounds[i].end && hi > live_bounds[i].cpu) return 1;
+    return 0;
+}
+
+/* Caller holds ranges on entry; ranges is unlocked on return. Disjoint ranges
+   land concurrently via landing_slots, while overlapping ranges and alias writes
+   serialize on landing_cv. */
+static int watch_finish_locked(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* bulk_ctx, u64 req_gva, u64 req_len,
+                               int prof, int* out_hit) {
     OwnWatchAcquireBulkFn fn = bulk_fn ? bulk_fn : __atomic_load_n(&g_acquire_bulk_fn, __ATOMIC_ACQUIRE);
-    int covered_req = 0;
+    int covered_req = 0, did_hit = 0, waited = 0;
     Watch stack_w[BULK_STACK_CAP];
     Watch* taken = stack_w;
     size_t taken_cap = BULK_STACK_CAP;
     OwnWatchSpan stack_s[BULK_STACK_CAP];
     OwnWatchSpan* spans = stack_s;
     size_t spans_cap = BULK_STACK_CAP;
-    int drained_clean = 0;
-    if (fn && !live_has_alias) {
+
+    for (;;) {
         for (;;) {
+            if (landing_overlaps_locked(lo, hi)) {
+                waited = 1;
+                const u64 tw0 = prof ? watch_mono_ns() : 0;
+                landing_cv_wait_locked();
+                if (prof) __atomic_fetch_add(&g_watch_prof_wait_ns, watch_mono_ns() - tw0, __ATOMIC_RELAXED);
+                continue;
+            }
+            if (!live_overlaps_locked(lo, hi)) goto done;
+            if ((live_has_alias && landing_active_count > 0) || landing_active_count >= LANDING_SLOTS_MAX) {
+                waited = 1;
+                const u64 tw0 = prof ? watch_mono_ns() : 0;
+                landing_cv_wait_locked();
+                if (prof) __atomic_fetch_add(&g_watch_prof_wait_ns, watch_mono_ns() - tw0, __ATOMIC_RELAXED);
+                continue;
+            }
+            break;
+        }
+        did_hit = 1;
+        /* Claim the landing slot (incrementing live_region / g_own_watch_landing_full) BEFORE
+           watch_take_node decrements live_region so concurrent readers never observe 0. */
+        const int slot_idx = landing_slot_claim_locked(lo, hi);
+
+        if (fn && !live_has_alias) {
             size_t n = 0;
             if (lo == 0 && hi == UINT64_MAX) {
                 for (Watch* cur = live.head; cur;) {
@@ -714,7 +853,7 @@ static int watch_finish_ex(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* 
                 }
             }
             if (!n) {
-                drained_clean = 1;
+                landing_slot_release_locked(slot_idx);
                 break;
             }
             const u64 gen_before = live_insert_gen;
@@ -726,23 +865,25 @@ static int watch_finish_ex(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* 
             u64 max_end = has_req ? hi : taken[0].end;
             u64 min_gva = has_req ? req_gva : taken[0].gva;
             u64 max_gva_end = has_req ? req_gva + req_len : taken[0].gva + (taken[0].end - taken[0].cpu);
-            for (size_t i = 0; i < n && uniform; i++) {
+            for (size_t i = 0; i < n; i++) {
+                if (taken[i].cpu < min_cpu) min_cpu = taken[i].cpu;
+                if (taken[i].end > max_end) max_end = taken[i].end;
+                if (!uniform) continue;
                 if (taken[i].land != taken[0].land || taken[i].ctx != taken[0].ctx) {
                     uniform = 0;
-                    break;
+                    continue;
                 }
                 if (!full_drain) {
                     const u64 sz = taken[i].end - taken[i].cpu;
                     if (taken[i].gva - taken[i].cpu != ref_delta || taken[i].gva > UINT64_MAX - sz) {
                         uniform = 0;
-                        break;
+                        continue;
                     }
-                    if (taken[i].cpu < min_cpu) min_cpu = taken[i].cpu;
-                    if (taken[i].end > max_end) max_end = taken[i].end;
                     if (taken[i].gva < min_gva) min_gva = taken[i].gva;
                     if (taken[i].gva + sz > max_gva_end) max_gva_end = taken[i].gva + sz;
                 }
             }
+            landing_slot_tighten_locked(slot_idx, min_cpu, max_end);
             if (uniform) {
                 if (n > spans_cap) {
                     OwnWatchSpan* ns =
@@ -755,120 +896,93 @@ static int watch_finish_ex(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* 
                     spans[i] = (OwnWatchSpan){taken[i].cpu, taken[i].end - taken[i].cpu, taken[i].gva};
                 const u64 r_gva = full_drain ? 0 : min_gva;
                 const u64 r_len = full_drain ? UINT64_MAX : (max_gva_end - min_gva);
-                landing_lo = full_drain ? 0 : min_cpu;
-                landing_hi = full_drain ? UINT64_MAX : max_end;
+                reading = 1;
                 pm_unlock(&ranges);
                 const u64 tl0 = prof ? watch_mono_ns() : 0;
                 const int ok = fn(bulk_fn ? bulk_ctx : taken[0].ctx, spans, n, r_gva, r_len);
                 if (prof) __atomic_fetch_add(&g_watch_prof_land_ns, watch_mono_ns() - tl0, __ATOMIC_RELAXED);
                 if (!ok) fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)r_gva);
                 covered_req = ok == 2 && has_req;
+                reading = 0;
                 pm_lock(&ranges);
-                landing_lo = landing_hi = 0;
             } else {
                 covered_req = 0;
+                reading = 1;
+                pm_unlock(&ranges);
                 for (size_t i = 0; i < n; i++) {
-                    landing_lo = taken[i].cpu;
-                    landing_hi = taken[i].end;
-                    pm_unlock(&ranges);
                     const u64 tl0 = prof ? watch_mono_ns() : 0;
                     const int ok = taken[i].land(taken[i].ctx, taken[i].gva, taken[i].cpu, taken[i].end - taken[i].cpu);
                     if (prof) __atomic_fetch_add(&g_watch_prof_land_ns, watch_mono_ns() - tl0, __ATOMIC_RELAXED);
                     if (!ok) fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)taken[i].gva);
-                    pm_lock(&ranges);
-                    landing_lo = landing_hi = 0;
                 }
+                reading = 0;
+                pm_lock(&ranges);
             }
-            if (live_has_alias) break;
-            if (live_insert_gen == gen_before) {
-                drained_clean = 1;
+            landing_slot_release_locked(slot_idx);
+            if (!live_has_alias && live_insert_gen == gen_before) break;
+        } else {
+            covered_req = 0;
+            Watch w;
+            if (!watch_take(&live, lo, hi, NULL, &w)) {
+                landing_slot_release_locked(slot_idx);
                 break;
             }
-        }
-    }
-    if (taken != stack_w) free(taken);
-    if (spans != stack_s) free(spans);
-    if (!drained_clean) {
-        Watch w;
-        while (watch_take(&live, lo, hi, NULL, &w)) {
-            landing_lo = w.cpu;
-            landing_hi = w.end;
+            landing_slot_tighten_locked(slot_idx, w.cpu, w.end);
+            reading = 1;
             pm_unlock(&ranges);
             const u64 tl0 = prof ? watch_mono_ns() : 0;
             const int ok = w.land(w.ctx, w.gva, w.cpu, w.end - w.cpu);
             if (prof) __atomic_fetch_add(&g_watch_prof_land_ns, watch_mono_ns() - tl0, __ATOMIC_RELAXED);
             if (!ok) fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)w.gva);
+            reading = 0;
             pm_lock(&ranges);
-            landing_lo = landing_hi = 0;
+            landing_slot_release_locked(slot_idx);
         }
     }
-    __atomic_store_n(&g_own_watch_landing, 0, __ATOMIC_RELEASE);
-    if (!live.head) {
+
+done:
+    if (taken != stack_w) free(taken);
+    if (spans != stack_s) free(spans);
+    if (!live.head && !landing_active_count) {
         live_has_alias = 0;
         __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
     }
     pm_unlock(&ranges);
-    reading = 0;
-    pm_unlock(&readers);
+    if (out_hit) *out_hit = did_hit || waited;
     return covered_req;
 }
 
-static void watch_finish(u64 lo, u64 hi) { (void)watch_finish_ex(lo, hi, NULL, NULL, 0, 0, 0); }
+static void watch_finish(u64 lo, u64 hi) {
+    if (reading || !__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return;
+    pm_lock(&ranges);
+    (void)watch_finish_locked(lo, hi, NULL, NULL, 0, 0, 0, NULL);
+}
 
 int own_watch_acquire_bulk(u64 cpu, u64 size, OwnWatchAcquireBulkFn bulk_fn, void* bulk_ctx, u64 req_gva, u64 req_len) {
     if (reading || !size || size > UINT64_MAX - cpu || !__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return 0;
     const int prof = __atomic_load_n(&g_watch_profile_on, __ATOMIC_RELAXED);
     if (prof) __atomic_fetch_add(&g_watch_prof_calls, 1, __ATOMIC_RELAXED);
-    /* An unrelated CPU access need never wait on a GPU fence. Check live_region
-       before g_own_watch_landing to pair with watch_finish's release ordering. */
+    /* An unrelated CPU access stays lock-free even while other ranges land. Check live_region
+       before g_own_watch_landing_full to pair with landing_slot_claim_locked's release ordering. */
     const u64 end = cpu + size;
     if (size < (UINT64_C(1) << 30) && !live_region_any(cpu, end) &&
-        !__atomic_load_n(&g_own_watch_landing, __ATOMIC_ACQUIRE))
+        !__atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE))
         return 0;
     const u64 t0 = prof ? watch_mono_ns() : 0;
     pm_lock(&ranges);
-    int hit = cpu < landing_hi && end > landing_lo;
-    if (!hit) {
-        if (watch_is_single_page(cpu, end)) {
-            const u64 page = cpu >> 12;
-            for (const Watch* w = live_page_head[live_page_bucket(page)]; w; w = w->pg_next) {
-                if (cpu < w->end && end > w->cpu) {
-                    hit = 1;
-                    break;
-                }
-            }
-            if (!hit && live_multi_region[page & LIVE_MULTI_MASK]) {
-                for (size_t i = 0; i < live_multi_count; i++) {
-                    if (cpu < live_multi_bounds[i].end && end > live_multi_bounds[i].cpu) {
-                        hit = 1;
-                        break;
-                    }
-                }
-            }
-        } else {
-            const size_t n = live_bounds_count;
-            for (size_t i = 0; i < n; i++) {
-                if (cpu < live_bounds[i].end && end > live_bounds[i].cpu) {
-                    hit = 1;
-                    break;
-                }
-            }
-        }
-    }
-    pm_unlock(&ranges);
-    const u64 t1 = prof ? watch_mono_ns() : 0;
-    if (prof) __atomic_fetch_add(&g_watch_prof_lock_ns, t1 - t0, __ATOMIC_RELAXED);
-    if (!hit) {
-        if (prof) {
-            __atomic_fetch_add(&g_watch_prof_fp, 1, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&g_watch_prof_ns, t1 - t0, __ATOMIC_RELAXED);
-        }
-        return 0;
-    }
-    const int res = watch_finish_ex(cpu, end, bulk_fn, bulk_ctx, req_gva, req_len, prof);
+    const u64 tl_end = prof ? watch_mono_ns() : 0;
+    int hit = 0;
+    const int res = watch_finish_locked(cpu, end, bulk_fn, bulk_ctx, req_gva, req_len, prof, &hit);
     if (prof) {
-        __atomic_fetch_add(&g_watch_prof_hits, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_watch_prof_ns, watch_mono_ns() - t0, __ATOMIC_RELAXED);
+        const u64 t1 = watch_mono_ns();
+        if (hit) {
+            __atomic_fetch_add(&g_watch_prof_lock_ns, tl_end - t0, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_watch_prof_hits, 1, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&g_watch_prof_lock_ns, t1 - t0, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_watch_prof_fp, 1, __ATOMIC_RELAXED);
+        }
+        __atomic_fetch_add(&g_watch_prof_ns, t1 - t0, __ATOMIC_RELAXED);
     }
     return res;
 }
@@ -1039,19 +1153,15 @@ void own_watch_flush_bulk(OwnWatchBulkFn bulk_land, void* ctx) {
         watch_finish(0, UINT64_MAX);
         return;
     }
-    pm_lock(&readers);
     pm_lock(&ranges);
-    if (live.head || landing_hi) {
+    if (live.head || landing_active_count) {
         pm_unlock(&ranges);
-        pm_unlock(&readers);
         if (!sorted) qsort(pending.items, pending.count, sizeof *pending.items, watch_span_cmp_seq);
         pending_publish_to_live();
         watch_finish(0, UINT64_MAX);
         return;
     }
-    landing_lo = min_cpu;
-    landing_hi = max_end;
-    __atomic_store_n(&g_own_watch_landing, 1, __ATOMIC_RELEASE);
+    const int slot_idx = landing_slot_claim_locked(min_cpu, max_end);
     __atomic_store_n(&g_own_watch_any, 1, __ATOMIC_RELEASE);
     pm_unlock(&ranges);
 
@@ -1060,17 +1170,11 @@ void own_watch_flush_bulk(OwnWatchBulkFn bulk_land, void* ctx) {
     const size_t n = pending_merge_spans(pending.items, pending.count, out);
     reading = 1;
     if (!bulk_land(ctx, out, n)) fatal("Could not read back Asagiri GPU bytes");
+    reading = 0;
     pm_lock(&ranges);
-    landing_lo = landing_hi = 0;
-    __atomic_store_n(&g_own_watch_landing, 0, __ATOMIC_RELEASE);
-    if (!live.head) {
-        live_has_alias = 0;
-        __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
-    }
+    landing_slot_release_locked(slot_idx);
     pending_release_locked();
     pm_unlock(&ranges);
-    reading = 0;
-    pm_unlock(&readers);
 }
 
 /* Publish pending spans into live lazily without landing them. Returns the
@@ -1192,7 +1296,7 @@ int own_watch_drop_exact(u64 cpu, u64 size, u64 gva, u32 wseen) {
         watch_free_locked(w);
         if (!live.head) {
             live_has_alias = 0;
-            if (!landing_hi) __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
+            if (!landing_active_count) __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
         }
         dropped = 1;
     }
@@ -1215,7 +1319,7 @@ size_t own_watch_drop_exact_batch(OwnWatchLiveSpan* spans, size_t count) {
     }
     if (dropped_n && !live.head) {
         live_has_alias = 0;
-        if (!landing_hi) __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
+        if (!landing_active_count) __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
     }
     pm_unlock(&ranges);
     return dropped_n;

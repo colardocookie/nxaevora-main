@@ -929,6 +929,7 @@ int vk_ww_active(void);
 int vk_ww_ensure_active(void); /* initialize write tracking once if pending; 1 when active */
 int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int bump_epoch);
 int vk_ww_sweep_hosts_sub(const u8* const* hosts, const u64* lens, size_t count);
+int vk_ww_sweep_hosts_pages(const u8* const* hosts, const u64* lens, size_t count);
 int vk_ww_page_written_since(const u8* host, u64 len, u32 since);
 void vk_ww_track_host(const u8* host, u64 len);
 void vk_ww_track_reset(void);

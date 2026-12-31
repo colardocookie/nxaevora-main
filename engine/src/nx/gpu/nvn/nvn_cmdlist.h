@@ -674,6 +674,25 @@ typedef struct {
    1 on success, 0 on bad arguments or out of memory (out then holds a partial list and must be freed). */
 int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                const NvnAsagiriSerializer* ser);
+/* Minimum flat leaf byte length eligible for zero-copy CALL segment emission. */
+#define NVN_ASAGIRI_ZERO_COPY_MIN_BYTES 256u
+typedef struct {
+    const NvnAsagiriBuffer* pinned; /* non-NULL: zero-copy flat leaf (data=pinned->data, length=pinned->used) */
+    uint64_t handle;                /* pinned handle (nvn_list_ref owned) when pinned != NULL */
+    uint32_t scratch_idx;           /* root scratch buffer index when pinned == NULL (or root pinned index) */
+    size_t offset, length;          /* byte slice inside scratch buffer when pinned == NULL */
+} NvnAsagiriWireSeg;
+typedef struct {
+    NvnAsagiriWireSeg* items;
+    NvnAsagiriWireSeg* stack_items; /* caller-owned inline backing array; never freed by sink */
+    uint32_t count, cap;
+    NvnListStore* pin_store;        /* non-NULL when CALL leaf pinning is allowed */
+    uint32_t scratch_idx;           /* active root handle index for inline segments */
+    int allow_split;                /* 1 only when !effects && !typed_binds */
+    int oom;
+} NvnAsagiriSegSink;
+int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
+                                    const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink);
 void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer);
 
 /* Appends a synthetic Asagiri op with an 8-byte-aligned raw payload and native_bytes 0 (designer-asagiri-unit6-3,
