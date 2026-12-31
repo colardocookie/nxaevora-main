@@ -1370,6 +1370,93 @@ static void test_wave16_skip_bind_buffer_side(CommandBufferRec* cb) {
     g_nvn_asagiri_native = saved_native;
 }
 
+static void test_wave19_tex_cache_and_gt_cat(void) {
+    /* T2 (kills M4 & M5): 64-entry TLS texture resolve cache hit, re-register gen bump, and finalize epoch bump. */
+    const int saved_native = g_nvn_asagiri_native;
+    g_nvn_asagiri_native = 1;
+    const u64 mem_gen = nvn_objtab_find(&objs, MEMORY)->generation;
+    const u64 tex_b = 0x3940u, cb_addr = 0x3980u, state_addr = 0x39C0u, prog_addr = 0x3A00u;
+    TextureRec* tb = rec_get(tex_b, NVN_OBJ_TEXTURE, sizeof *tb);
+    nvn_texture_builder_defaults(&tb->builder);
+    tb->builder.pool = MEMORY;
+    tb->pool_generation = (u32)mem_gen;
+    tb->builder.format = 0x25;
+    tb->layout = (NvnTextureLayout){.width = 16, .height = 8, .depth = 1, .levels = 1,
+                                    .tile_x = 3, .tile_y = 1, .tile_z = 2, .layer_stride = 0x1000};
+    tb->address = 0x0412349000ull;
+
+    assert(invoke("nvnCommandBufferInitialize", cb_addr, 0, 0, 0, 0));
+    /* First bind populates t_tex_resolve_cache for (POOL_B, INDEX) -> TEXTURE. */
+    invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, TEXTURE, 0, 0);
+    invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
+    invoke("nvnCommandBufferBindTexture", cb_addr, 0, 0, INDEX, 0);
+    invoke("nvnCommandBufferBindTexture", cb_addr, 0, 1, INDEX, 0);
+    u64 h1 = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
+    const NvnOpList* l1 = nvn_list_find(&lists, h1);
+    assert(l1 && l1->ops == 3u);
+    const NvnNativeBindTexture* bt1 = side_block(l1, 1u, sizeof *bt1);
+    const NvnNativeBindTexture* bt2 = side_block(l1, 2u, sizeof *bt2);
+    assert(bt1->resolved && bt1->texture == TEXTURE);
+    assert(bt2->resolved && bt2->texture == TEXTURE);
+
+    /* Re-register tex_b at the SAME INDEX in POOL_B: MUST bump g_tex_resolve_gen and resolve tex_b (kills M4). */
+    invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, tex_b, 0, 0);
+    invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
+    invoke("nvnCommandBufferBindTexture", cb_addr, 0, 0, INDEX, 0);
+    u64 h2 = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
+    const NvnOpList* l2 = nvn_list_find(&lists, h2);
+    assert(l2 && l2->ops == 2u);
+    const NvnNativeBindTexture* bt3 = side_block(l2, 1u, sizeof *bt3);
+    assert(bt3->resolved && bt3->texture == tex_b);
+
+    /* Finalize tex_b: MUST bump objs.epoch and invalidate TLS cache so BindTexture is unresolved (kills M5). */
+    invoke("nvnTextureFinalize", tex_b, 0, 0, 0, 0);
+    invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
+    invoke("nvnCommandBufferBindTexture", cb_addr, 0, 0, INDEX, 0);
+    u64 h3 = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
+    const NvnOpList* l3 = nvn_list_find(&lists, h3);
+    assert(l3 && l3->ops == 2u);
+    const NvnNativeBindTexture* bt4 = side_block(l3, 1u, sizeof *bt4);
+    assert(!bt4->resolved && bt4->texture == 0u);
+
+    /* Restore TEXTURE at INDEX for T3. */
+    invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, TEXTURE, 0, 0);
+
+    /* T3: opt-in nvn_gt_us category split (buf, tex, prog, state, draw all > 0 and sum <= cmd_ns + 5). */
+    invoke("nvnColorStateSetDefaults", state_addr, 0, 0, 0, 0);
+    assert(invoke("nvnProgramInitialize", prog_addr, DEVICE, 0, 0, 0));
+    nvn_gt_profile_set(1, plat_ns());
+    NvnGtProfile gt = {0};
+    nvn_gt_profile_take(&gt, plat_ns());
+    invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferBindUniformBuffer", cb_addr, 0, 0, GPU_BASE + BUFFER_OFFSET, 64);
+    invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
+    invoke("nvnCommandBufferBindTexture", cb_addr, 0, 0, INDEX, 0);
+    invoke("nvnCommandBufferBindProgram", cb_addr, prog_addr, 0x11u, 0, 0);
+    invoke("nvnCommandBufferBindColorState", cb_addr, state_addr, 0, 0, 0);
+    invoke("nvnCommandBufferDrawElements", cb_addr, 4u, 1u, 3u, GPU_BASE + BUFFER_OFFSET);
+    u64 h4 = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
+    assert(h4 != 0);
+    nvn_gt_profile_take(&gt, plat_ns());
+    assert(gt.cmd_buf_ns > 0u && gt.cmd_tex_ns > 0u && gt.cmd_prog_ns > 0u &&
+           gt.cmd_state_ns > 0u && gt.cmd_draw_ns > 0u);
+    assert(gt.cmd_buf_ns + gt.cmd_tex_ns + gt.cmd_prog_ns + gt.cmd_state_ns + gt.cmd_draw_ns <= gt.cmd_ns + 5u);
+    nvn_gt_profile_set(0, plat_ns());
+
+    pm_lock(&lists_lock);
+    nvn_list_unref(&lists, h1);
+    nvn_list_unref(&lists, h2);
+    nvn_list_unref(&lists, h3);
+    nvn_list_unref(&lists, h4);
+    pm_unlock(&lists_lock);
+    invoke("nvnProgramFinalize", prog_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferFinalize", cb_addr, 0, 0, 0, 0);
+    g_nvn_asagiri_native = saved_native;
+}
+
 int main(void) {
     g_mem = guest;
     g_as_size = 1ull << 32;
@@ -1407,6 +1494,7 @@ int main(void) {
     test_wave16_tls_caches();
     test_wave17_cb_stripes_and_profile();
     test_wave18_depth_mode_and_program_cache();
+    test_wave19_tex_cache_and_gt_cat();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);
     nvn_list_store_free(&lists);
     nvn_objtab_free(&objs);

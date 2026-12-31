@@ -90,7 +90,7 @@ int sleep_nl(KThread* t, i64 timeout) {
         const u32 saved_owner = (core >= 0 && core < NCORES)
                                     ? __atomic_exchange_n(&g_host.thread.core_owner_handle[core], 0u, __ATOMIC_ACQ_REL)
                                     : 0u;
-        while (!t->woken) {
+        while (!__atomic_load_n(&t->woken, __ATOMIC_ACQUIRE)) {
 #ifdef _WIN32
             SleepConditionVariableCS(&g_test_kcv, &g_test_klock, INFINITE);
 #else
@@ -111,8 +111,8 @@ int sleep_nl(KThread* t, i64 timeout) {
 static u64 g_watch;
 static u32 g_watched = ~0u;
 void wake(KThread* t, int result) {
-    t->woken = 1;
     t->wait_result = result;
+    __atomic_store_n(&t->woken, 1, __ATOMIC_RELEASE);
     if (g_real_klock) {
 #ifdef _WIN32
         WakeAllConditionVariable(&g_test_kcv);
@@ -192,10 +192,10 @@ static void* w17_spin_owner_thread(void* arg) {
     for (int r = 1; r <= c->rounds; r++) {
         word_store(uword(c->addr), c->owner_handle | HANDLE_WAIT);
         __atomic_store_n(c->phase, r * 3 - 2, __ATOMIC_RELEASE);
-        while (__atomic_load_n(c->phase, __ATOMIC_ACQUIRE) < r * 3 - 1) sync_cpu_pause();
-        for (int p = 0; p < (r & 7); p++) sync_cpu_pause();
+        while (__atomic_load_n(c->phase, __ATOMIC_ACQUIRE) < r * 3 - 1) kernel_cpu_pause();
+        for (int p = 0; p < (r & 7); p++) kernel_cpu_pause();
         CHECK(svc_arbitrate_unlock(c->addr) == 0, "w17 spin unlock round %d", r);
-        while (__atomic_load_n(c->phase, __ATOMIC_ACQUIRE) < r * 3) sync_cpu_pause();
+        while (__atomic_load_n(c->phase, __ATOMIC_ACQUIRE) < r * 3) kernel_cpu_pause();
     }
     return 0;
 }
@@ -245,7 +245,7 @@ static void test_wave17_kernel_spin(void) {
     __atomic_store_n(&g_host.thread.core_owner_handle[0], handle(a), __ATOMIC_RELEASE);
     __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);
     kernel_sync_profile_set(1);
-    u64 prof[8] = {0};
+    u64 prof[12] = {0};
     kernel_sync_profile_take(prof);
     snx_st_le32(g_mem + SNX_KMT_SPIN_M, handle(a)); /* unlocked/no waiters bit */
     CHECK(svc_arbitrate_lock(b, handle(a), SNX_KMT_SPIN_M, handle(b)) == 0, "T1(c) lock");
@@ -312,7 +312,7 @@ static void test_wave17_kernel_spin(void) {
     CHECK(!pthread_create(&oth, NULL, w17_spin_owner_thread, &owner_ctx), "spawn T1(a) owner");
 #endif
     for (int r = 1; r <= owner_ctx.rounds; r++) {
-        while (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) < r * 3 - 2) sync_cpu_pause();
+        while (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) < r * 3 - 2) kernel_cpu_pause();
         __atomic_store_n(&phase, r * 3 - 1, __ATOMIC_RELEASE);
         CHECK(svc_arbitrate_lock(b, handle(a), SNX_KMT_SPIN_M, handle(b)) == 0, "T1(a) lock round %d", r);
         __atomic_store_n(&phase, r * 3, __ATOMIC_RELEASE);

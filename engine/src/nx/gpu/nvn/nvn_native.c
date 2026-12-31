@@ -60,6 +60,7 @@ SNX_CACHELINE_ALIGN static PMutex objs_lock = PMUTEX_INIT;
 static uint64_t g_objs_reset_gen = 1;
 static uint64_t g_cb_reset_gen = 1;
 static uint64_t g_native_slots_gen = 1;
+static uint64_t g_tex_resolve_gen = 1;
 /* Single-device depth_mode fast cache: 0=unset, device addr=single, UINT64_MAX=multi-device fallback. */
 static uint64_t g_depth_mode_device;
 static uint32_t g_depth_mode_val;
@@ -67,6 +68,7 @@ static void nvn_native_reset_caches(void) {
     __atomic_fetch_add(&g_objs_reset_gen, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_cb_reset_gen, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_native_slots_gen, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_tex_resolve_gen, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_depth_mode_device, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_depth_mode_val, 0u, __ATOMIC_RELEASE);
 }
@@ -1566,6 +1568,7 @@ static void descriptor_pool_initialize(CPU* c, NvnObjKind kind) {
     if (kind == NVN_OBJ_TEXTURE_POOL) {
         LOG("nvn-native: texture pool initialize pool=%llx\n", (unsigned long long)c->x[0]);
         nvn_texture_index_pool_remove(&texture_index_map, c->x[0]);
+        __atomic_fetch_add(&g_tex_resolve_gen, 1u, __ATOMIC_RELEASE);
     }
     c->x[0] = 1;
     pm_unlock(&objs_lock);
@@ -1583,6 +1586,7 @@ static void descriptor_finalize(u64 addr, NvnObjKind kind) {
         if (finalized) {
             LOG("nvn-native: texture pool finalize pool=%llx\n", (unsigned long long)addr);
             nvn_texture_index_pool_remove(&texture_index_map, addr);
+            __atomic_fetch_add(&g_tex_resolve_gen, 1u, __ATOMIC_RELEASE);
         } else {
             LOG("nvn-native: texture pool finalize refused pool=%llx: unknown, wrong kind or already finalized\n",
                 (unsigned long long)addr);
@@ -1652,11 +1656,13 @@ static void buffer_index_forget(void* ctx, uint64_t addr, uint32_t kind, void* d
         nvn_buffer_index_pool_remove(map, addr);
     } else if (kind == (uint32_t)NVN_OBJ_TEXTURE_POOL) {
         nvn_texture_index_pool_remove(&texture_index_map, addr);
+        __atomic_fetch_add(&g_tex_resolve_gen, 1u, __ATOMIC_RELEASE);
     }
 }
 static void buffer_index_release(void* ctx) {
     nvn_buffer_index_free((NvnBufferIndexMap*)ctx);
     nvn_texture_index_free(&texture_index_map);
+    __atomic_fetch_add(&g_tex_resolve_gen, 1u, __ATOMIC_RELEASE);
 }
 #define BUFFER_LOSS_LOG_LIMIT 8u /* a buffer used after its pool or itself ended is a game fault: log the first calls */
 static uint32_t buffer_losses;
@@ -2943,8 +2949,10 @@ static uint32_t copy_format_word_cb(void* ctx, uint32_t format) {
 /* Caller holds objs_lock. */
 static int texture_index_remember(u64 pool, uint32_t pool_generation, uint32_t mode, uint32_t index, u64 texture,
                                   uint32_t texture_generation) {
-    return nvn_texture_index_remember(&texture_index_map, pool, pool_generation, mode, index, texture,
-                                      texture_generation);
+    const int ok = nvn_texture_index_remember(&texture_index_map, pool, pool_generation, mode, index, texture,
+                                              texture_generation);
+    if (ok) __atomic_fetch_add(&g_tex_resolve_gen, 1u, __ATOMIC_RELEASE);
+    return ok;
 }
 static int texture_index_live(void* ctx, u64 pool, uint32_t pool_generation) {
     return nvn_objtab_native_valid(ctx, pool, NVN_OBJ_TEXTURE_POOL, pool_generation);
@@ -3670,6 +3678,7 @@ typedef struct {
     CbStripe* stripe;
     CommandBufferRec* cb;
     int has_objs, is_end;
+    uint8_t cat;
     u64 prof_t0;
 } CommandHold;
 static uint32_t command_conflicts;
@@ -3683,10 +3692,12 @@ typedef struct {
 static _Thread_local CmdHoldTlsEntry t_cmd_hold_tls[CMD_HOLD_TLS_SLOTS];
 
 /* Holds the command buffer's stripe lock exclusively, taking shared objs_lock only when need_objs != 0. */
-static CommandBufferRec* command_hold_ex(CommandHold* h, u64 addr, const char* operation, int need_objs, int is_end) {
+static CommandBufferRec* command_hold_ex(CommandHold* h, u64 addr, const char* operation, int need_objs, int is_end,
+                                         uint8_t cat) {
     h->prof_t0 = __atomic_load_n(&g_nvn_gt_profile_on, __ATOMIC_RELAXED) ? gt_now_ticks() : 0;
     h->has_objs = need_objs;
     h->is_end = is_end;
+    h->cat = cat;
     h->stripe = &cb_stripes[cb_stripe_idx(addr)];
     pm_lock(&h->stripe->lock);
     const uint32_t ep = __atomic_load_n(&h->stripe->tab.epoch, __ATOMIC_RELAXED);
@@ -3718,13 +3729,19 @@ static CommandBufferRec* command_hold_ex(CommandHold* h, u64 addr, const char* o
     return h->cb;
 }
 static inline CommandBufferRec* command_hold(CommandHold* h, u64 addr, const char* operation) {
-    return command_hold_ex(h, addr, operation, 0, 0);
+    return command_hold_ex(h, addr, operation, 0, 0, NVN_GT_CAT_OTHER);
+}
+static inline CommandBufferRec* command_hold_cat(CommandHold* h, u64 addr, const char* operation, uint8_t cat) {
+    return command_hold_ex(h, addr, operation, 0, 0, cat);
 }
 static inline CommandBufferRec* command_hold_objs(CommandHold* h, u64 addr, const char* operation) {
-    return command_hold_ex(h, addr, operation, 1, 0);
+    return command_hold_ex(h, addr, operation, 1, 0, NVN_GT_CAT_OTHER);
+}
+static inline CommandBufferRec* command_hold_objs_cat(CommandHold* h, u64 addr, const char* operation, uint8_t cat) {
+    return command_hold_ex(h, addr, operation, 1, 0, cat);
 }
 static inline CommandBufferRec* command_hold_end(CommandHold* h, u64 addr, const char* operation) {
-    return command_hold_ex(h, addr, operation, 0, 1);
+    return command_hold_ex(h, addr, operation, 0, 1, NVN_GT_CAT_OTHER);
 }
 static void command_unhold(CommandHold* h) {
     if (h->has_objs) pm_unlock_shared(&objs_lock);
@@ -3732,7 +3749,7 @@ static void command_unhold(CommandHold* h) {
     if (h->prof_t0) {
         const u64 dt = gt_now_ticks() - h->prof_t0;
         if (h->is_end) nvn_gt_profile_add_end_ticks(dt);
-        else nvn_gt_profile_add_cmd_ticks(dt);
+        else nvn_gt_profile_add_cmd_cat_ticks(h->cat, dt);
     }
 }
 static void command_buffer_drop_owned(CommandBufferRec* cb, int (*test)(const OwnedList*, uint64_t, uint64_t),
@@ -4001,17 +4018,42 @@ static void native_header_set(NvnNativeHeader* header, uint32_t bytes) {
 /* The texture handle holds the texture index in the 20 bits below the sampler field. */
 #define COMMAND_TEXTURE_INDEX_MASK ((1u << NVN_HANDLE_SAMPLER_SHIFT) - 1u)
 #define COMMAND_BUFFER_RESOLVE_LOG_LIMIT 8u
+/* 64-entry TLS cache of texture handle resolves, invalidated on objs.epoch or g_tex_resolve_gen change. */
+#define TEX_RESOLVE_TLS_SLOTS 64u
+typedef struct {
+    u64 pool;
+    uint32_t pool_epoch;
+    uint32_t index;
+    uint32_t objs_epoch;
+    uint64_t tex_gen;
+    u64 texture;
+    uint32_t texture_gen;
+} TexResolveTlsEntry;
+static _Thread_local TexResolveTlsEntry t_tex_resolve_cache[TEX_RESOLVE_TLS_SLOTS];
+
 /* Resolves the texture object named by a bind handle. Caller holds objs_lock. 1 with address and native epoch. */
 static int command_resolve_texture(const CommandBufferRec* cb, u64 handle, u64* texture, uint32_t* generation) {
     if (!texture || !generation) return 0;
     const uint32_t index = (uint32_t)handle & COMMAND_TEXTURE_INDEX_MASK;
+    const u64 cur_pool = cb ? cb->texture_pool : 0;
+    const uint32_t cur_pool_epoch = cb ? cb->texture_pool_native_epoch : 0;
+    const uint32_t cur_objs_epoch = __atomic_load_n(&objs.epoch, __ATOMIC_RELAXED);
+    const uint64_t cur_tex_gen = __atomic_load_n(&g_tex_resolve_gen, __ATOMIC_ACQUIRE);
+    const uint32_t slot = (index ^ (uint32_t)(cur_pool >> 6)) & (TEX_RESOLVE_TLS_SLOTS - 1u);
+    TexResolveTlsEntry* e = &t_tex_resolve_cache[slot];
+    if (e->tex_gen != 0 && e->tex_gen == cur_tex_gen && e->objs_epoch == cur_objs_epoch &&
+        e->pool == cur_pool && e->pool_epoch == cur_pool_epoch && e->index == index) {
+        *texture = e->texture;
+        *generation = e->texture_gen;
+        return 1;
+    }
     u64 found = 0;
     uint32_t texture_generation = 0;
     int ok = 0;
-    if (cb && cb->texture_pool) {
-        if (!nvn_objtab_native_valid(&objs, cb->texture_pool, NVN_OBJ_TEXTURE_POOL, cb->texture_pool_native_epoch))
+    if (cur_pool) {
+        if (!nvn_objtab_native_valid(&objs, cur_pool, NVN_OBJ_TEXTURE_POOL, cur_pool_epoch))
             return 0;
-        ok = texture_index_find(cb->texture_pool, cb->texture_pool_native_epoch, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE,
+        ok = texture_index_find(cur_pool, cur_pool_epoch, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE,
                                 index, &found, &texture_generation);
     } else {
         ok = texture_index_find(0, 0, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE, index, &found, &texture_generation);
@@ -4023,6 +4065,7 @@ static int command_resolve_texture(const CommandBufferRec* cb, u64 handle, u64* 
         return 0;
     *texture = found;
     *generation = texture_generation;
+    *e = (TexResolveTlsEntry){cur_pool, cur_pool_epoch, index, cur_objs_epoch, cur_tex_gen, found, texture_generation};
     return 1;
 }
 /* The per-thread cache of buffer resolves. The command handlers record under the shared objs_lock on several
@@ -4191,7 +4234,7 @@ static void h_command_buffer_set_texture_pool(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetTexturePool";
-    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
     NvnOpPool op = {c->x[1], 0, 0};
     if (!cb) {
     } else if (!command_object(op.pool, NVN_OBJ_TEXTURE_POOL, &op.generation)) {
@@ -4210,7 +4253,7 @@ static void h_command_buffer_set_sampler_pool(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetSamplerPool";
-    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
     NvnOpPool op = {c->x[1], 0, 0};
     if (!cb) {
     } else if (!command_object(op.pool, NVN_OBJ_SAMPLER_POOL, &op.generation)) {
@@ -4246,7 +4289,7 @@ static void h_command_buffer_set_render_targets(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetRenderTargets";
-    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     u64 textures = c->x[2], views = c->x[3];
     u32 count = (u32)c->x[1];
     NvnOpRenderTargets op;
@@ -4288,7 +4331,7 @@ static void h_command_buffer_set_viewports(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetViewports";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     u32 first = (u32)c->x[1], count = (u32)c->x[2];
     if (cb && (int32_t)count > 0) {
         if (first >= NVN_VIEWPORTS_MAX || count > NVN_VIEWPORTS_MAX - first)
@@ -4311,7 +4354,7 @@ static void h_command_buffer_set_scissors(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetScissors";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     u32 first = (u32)c->x[1], count = (u32)c->x[2];
     if (cb && (int32_t)count > 0) {
         if (first >= NVN_VIEWPORTS_MAX || count > NVN_VIEWPORTS_MAX - first)
@@ -4333,7 +4376,7 @@ static void h_command_buffer_set_viewport(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetViewport";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     if (cb)
         command_viewport(cb, c->x[0], name, 0, (float)(int32_t)c->x[1], (float)(int32_t)c->x[2],
                          (float)(int32_t)c->x[3], (float)(int32_t)c->x[4]);
@@ -4344,7 +4387,7 @@ static void h_command_buffer_set_scissor(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetScissor";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     if (cb)
         command_scissor(cb, c->x[0], name, 0, (int32_t)c->x[1], (int32_t)c->x[2], (int32_t)c->x[3],
                         (int32_t)c->x[4]);
@@ -4409,7 +4452,7 @@ static void h_command_buffer_bind_texture(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindTexture";
-    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
     NvnOpBindTexture op = {.stage = (u32)c->x[1], .slot = (u32)c->x[2], .handle = c->x[3], .plural = 0};
     if (!cb) {
     } else if (op.stage > NVN_BIND_STAGE_MAX)
@@ -4426,7 +4469,7 @@ static void h_command_buffer_bind_textures(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindTextures";
-    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
     uint32_t stage = (u32)c->x[1], first = (u32)c->x[2];
     int32_t count = (int32_t)c->x[3];
     u64 array = c->x[4];
@@ -4517,7 +4560,7 @@ static void h_command_buffer_bind_uniform_buffer(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindUniformBuffer";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     if (cb) command_bind_buffer(cb, c->x[0], name, NVN_BIND_UNIFORM, (u32)c->x[1], (u32)c->x[2],
                                 NVN_UNIFORM_SLOT_MAX, c->x[3], (uint32_t)c->x[4], 0);
     command_unhold(&hold);
@@ -4526,7 +4569,7 @@ static void h_command_buffer_bind_storage_buffer(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindStorageBuffer";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     if (cb) command_bind_buffer(cb, c->x[0], name, NVN_BIND_STORAGE, (u32)c->x[1], (u32)c->x[2],
                                 NVN_STORAGE_SLOT_MAX, c->x[3], (uint32_t)c->x[4], 0);
     command_unhold(&hold);
@@ -4535,7 +4578,7 @@ static void h_command_buffer_bind_vertex_buffer(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindVertexBuffer";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     if (cb) command_bind_buffer(cb, c->x[0], name, NVN_BIND_VERTEX, 0, (u32)c->x[1], NVN_VERTEX_SLOT_MAX,
                                 c->x[2], c->x[3], 0);
     command_unhold(&hold);
@@ -4544,7 +4587,7 @@ static void h_command_buffer_bind_transform_feedback_buffer(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindTransformFeedbackBuffer";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     if (cb) command_bind_buffer(cb, c->x[0], name, NVN_BIND_TRANSFORM_FEEDBACK, 0, (u32)c->x[1], NVN_XFB_SLOT_MAX,
                                 c->x[2], c->x[3], 0);
     command_unhold(&hold);
@@ -4553,7 +4596,7 @@ static void h_command_buffer_bind_uniform_buffers(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindUniformBuffers";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     int32_t count = (int32_t)c->x[3];
     if (cb && count > 0)
         command_bind_buffers_sized(cb, c->x[0], name, NVN_BIND_UNIFORM, (u32)c->x[1], (u32)c->x[2], count,
@@ -4564,7 +4607,7 @@ static void h_command_buffer_bind_storage_buffers(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindStorageBuffers";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     int32_t count = (int32_t)c->x[3];
     if (cb && count > 0)
         command_bind_buffers_sized(cb, c->x[0], name, NVN_BIND_STORAGE, (u32)c->x[1], (u32)c->x[2], count,
@@ -4575,7 +4618,7 @@ static void h_command_buffer_bind_vertex_buffers(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindVertexBuffers";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     int32_t count = (int32_t)c->x[2];
     if (cb && count > 0)
         command_bind_buffers_full(cb, c->x[0], name, NVN_BIND_VERTEX, (u32)c->x[1], count, c->x[3],
@@ -4586,7 +4629,7 @@ static void h_command_buffer_bind_transform_feedback_buffers(CPU* c, u64 entry) 
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindTransformFeedbackBuffers";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     int32_t count = (int32_t)c->x[2];
     if (cb && count > 0)
         command_bind_buffers_full(cb, c->x[0], name, NVN_BIND_TRANSFORM_FEEDBACK, (u32)c->x[1], count, c->x[3],
@@ -4631,13 +4674,13 @@ static void command_bind_state(CommandBufferRec* cb, u64 addr, u64 state_addr, c
                               &produce, &native, (uint32_t)sizeof native);
     }
 }
-#define BIND_STATE_HANDLER(name, operation, kind)                        \
-    static void h_command_buffer_bind_##name(CPU* c, u64 entry) {        \
-        (void)entry;                                                     \
-        CommandHold hold;                                                \
-        CommandBufferRec* cb = command_hold(&hold, c->x[0], operation);  \
-        if (cb) command_bind_state(cb, c->x[0], c->x[1], operation, kind); \
-        command_unhold(&hold);                                           \
+#define BIND_STATE_HANDLER(name, operation, kind)                                    \
+    static void h_command_buffer_bind_##name(CPU* c, u64 entry) {                    \
+        (void)entry;                                                                 \
+        CommandHold hold;                                                            \
+        CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], operation, NVN_GT_CAT_STATE); \
+        if (cb) command_bind_state(cb, c->x[0], c->x[1], operation, kind);           \
+        command_unhold(&hold);                                                       \
     }
 BIND_STATE_HANDLER(color_state, "nvnCommandBufferBindColorState", NVN_STATE_COLOR)
 BIND_STATE_HANDLER(depth_stencil_state, "nvnCommandBufferBindDepthStencilState", NVN_STATE_DEPTH_STENCIL)
@@ -5125,7 +5168,7 @@ static void h_command_buffer_draw_arrays(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferDrawArrays";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     NvnOpDraw op = {.kind = NVN_DRAW_ARRAYS, .mode = (u32)c->x[1], .first = (u32)c->x[2],
                     .count = (u32)c->x[3], .instances = 1};
     if (cb) command_draw(cb, c->x[0], name, &op);
@@ -5135,7 +5178,7 @@ static void h_command_buffer_draw_arrays_instanced(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferDrawArraysInstanced";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     NvnOpDraw op = {.kind = NVN_DRAW_ARRAYS_INSTANCED, .mode = (u32)c->x[1], .first = (u32)c->x[2],
                     .count = (u32)c->x[3], .base_instance = (u32)c->x[4], .instances = (u32)c->x[5]};
     if (cb) command_draw(cb, c->x[0], name, &op);
@@ -5145,7 +5188,7 @@ static void h_command_buffer_draw_elements(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferDrawElements";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     NvnOpDraw op = {.kind = NVN_DRAW_ELEMENTS, .mode = (u32)c->x[1], .type = (u32)c->x[2],
                     .count = (u32)c->x[3], .address = c->x[4], .instances = 1};
     if (cb) command_draw(cb, c->x[0], name, &op);
@@ -5155,7 +5198,7 @@ static void h_command_buffer_draw_elements_base_vertex(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferDrawElementsBaseVertex";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     NvnOpDraw op = {.kind = NVN_DRAW_ELEMENTS_BASE_VERTEX, .mode = (u32)c->x[1], .type = (u32)c->x[2],
                     .count = (u32)c->x[3], .address = c->x[4], .base_vertex = (u32)c->x[5], .instances = 1};
     if (cb) command_draw(cb, c->x[0], name, &op);
@@ -5165,7 +5208,7 @@ static void h_command_buffer_draw_elements_instanced(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferDrawElementsInstanced";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     NvnOpDraw op = {.kind = NVN_DRAW_ELEMENTS_INSTANCED, .mode = (u32)c->x[1], .type = (u32)c->x[2],
                     .count = (u32)c->x[3], .address = c->x[4], .base_vertex = (u32)c->x[5],
                     .base_instance = (u32)c->x[6], .instances = (u32)c->x[7]};
@@ -5176,7 +5219,7 @@ static void h_command_buffer_dispatch_compute(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferDispatchCompute";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     NvnOpDispatch op = {(u32)c->x[1], (u32)c->x[2], (u32)c->x[3], 0};
     if (cb) command_record(cb, c->x[0], name, NVN_OP_DISPATCH, &op, sizeof op);
     command_unhold(&hold);
@@ -5207,7 +5250,7 @@ static void h_command_buffer_bind_program(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindProgram";
-    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_PROG);
     NvnOpBindProgram op = {.program = c->x[1], .stage_mask = (u32)c->x[2]};
     if (cb && op.program && op.stage_mask) {
         if (op.stage_mask > NVN_PROGRAM_STAGE_MASK_ALL)
@@ -5259,7 +5302,7 @@ static void command_raster(CommandBufferRec* cb, u64 addr, const char* operation
     static void h_command_buffer_##name(CPU* c, u64 entry) {                           \
         (void)entry;                                                                   \
         CommandHold hold;                                                              \
-        CommandBufferRec* cb = command_hold(&hold, c->x[0], operation);                \
+        CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], operation, NVN_GT_CAT_STATE); \
         if (cb) command_raster(cb, c->x[0], operation, which, (w0), (w1), (w2));       \
         command_unhold(&hold);                                                         \
     }
@@ -5333,7 +5376,7 @@ static void h_command_buffer_bind_vertex_attrib_state(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindVertexAttribState";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     if (cb) command_bind_vertex_attrib(cb, c->x[0], name, (u32)c->x[1], c->x[2]);
     command_unhold(&hold);
 }
@@ -5341,7 +5384,7 @@ static void h_command_buffer_bind_vertex_stream_state(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindVertexStreamState";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     if (cb) command_bind_vertex_stream(cb, c->x[0], name, (u32)c->x[1], c->x[2]);
     command_unhold(&hold);
 }
@@ -5365,7 +5408,7 @@ static void h_command_buffer_set_depth_ranges(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetDepthRanges";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     u32 first = (u32)c->x[1], count = (u32)c->x[2];
     if (cb && (int32_t)count > 0) {
         if (first >= NVN_VIEWPORTS_MAX || count > NVN_VIEWPORTS_MAX - first)
@@ -5385,7 +5428,7 @@ static void h_command_buffer_set_depth_range(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetDepthRange";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     if (cb) {
         const u32 depth_mode = command_depth_mode_read(cb);
         command_depth_range(cb, c->x[0], name, 0, depth_mode, SNX_VS(c->v[0], 0), SNX_VS(c->v[1], 0));
@@ -5396,7 +5439,7 @@ static void h_command_buffer_set_depth_range(CPU* c, u64 entry) {
 /* ClearColor, ClearColori and ClearColorui are one library body: the float, int and uint words go out unchanged. */
 static void command_clear_color(CPU* c, const char* name) {
     CommandHold hold;
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     if (cb) {
         NvnOpClearColor op = {(u32)c->x[1], (u32)c->x[3], {0}};
         if (!native_guest_readable(c->x[2], sizeof op.color))
@@ -5433,7 +5476,7 @@ static void h_command_buffer_barrier(CPU* c, u64 entry) {
     static void h_command_buffer_##name(CPU* c, u64 entry) {                                        \
         (void)entry;                                                                                \
         CommandHold hold;                                                                           \
-        CommandBufferRec* cb = command_hold(&hold, c->x[0], operation);                             \
+        CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], operation, NVN_GT_CAT_STATE);       \
         NvnOpStencil op = {(u32)(kind), (u32)c->x[1], (u32)c->x[2], 0};                             \
         if (cb) command_record(cb, c->x[0], operation, NVN_OP_SET_STENCIL, &op, sizeof op);         \
         command_unhold(&hold);                                                                      \
@@ -5445,7 +5488,7 @@ static void h_command_buffer_set_blend_color(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetBlendColor";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     if (cb) {
         NvnOpBlendColor op;
         if (!native_guest_readable(c->x[1], sizeof op.color))
@@ -5461,7 +5504,7 @@ static void h_command_buffer_set_alpha_ref(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetAlphaRef";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     NvnOpAlphaRef op = {SNX_VS(c->v[0], 0), 0};
     if (cb) command_record(cb, c->x[0], name, NVN_OP_SET_ALPHA_REF, &op, sizeof op);
     command_unhold(&hold);
@@ -5576,7 +5619,7 @@ static void h_command_buffer_copy_buffer_to_buffer(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferCopyBufferToBuffer";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     NvnOpCopyBuffer op = {c->x[1], c->x[2], c->x[3]};
     if (cb) command_record(cb, c->x[0], name, NVN_OP_COPY_BUFFER, &op, sizeof op);
     command_unhold(&hold);
@@ -5585,7 +5628,7 @@ static void h_command_buffer_clear_buffer(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferClearBuffer";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     NvnOpClearBuffer op = {c->x[1], c->x[2], (u32)c->x[3], 0};
     if (cb) command_record(cb, c->x[0], name, NVN_OP_CLEAR_BUFFER, &op, sizeof op);
     command_unhold(&hold);
@@ -5595,7 +5638,7 @@ static void h_command_buffer_clear_depth_stencil(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferClearDepthStencil";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     NvnOpClearDepthStencil op = {SNX_VS(c->v[0], 0), (u32)c->x[1], (u32)c->x[2], (u32)c->x[3]};
     if (cb) command_record(cb, c->x[0], name, NVN_OP_CLEAR_DEPTH_STENCIL, &op, sizeof op);
     command_unhold(&hold);
@@ -5603,7 +5646,7 @@ static void h_command_buffer_clear_depth_stencil(CPU* c, u64 entry) {
 /* The three ClearTexture calls share these steps; kind says how the color words are read. */
 static void command_clear_texture(CPU* c, const char* operation, uint32_t kind) {
     CommandHold hold;
-    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], operation);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], operation, NVN_GT_CAT_DRAW);
     NvnOpClearTexture op = {.kind = kind, .mask = (uint32_t)c->x[5]};
     if (!cb) {
     } else if (!c->x[1]) {
@@ -5913,7 +5956,7 @@ static void h_command_buffer_update_uniform_buffer(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferUpdateUniformBuffer";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     if (!cb) {
         command_unhold(&hold);
         return;
@@ -6168,7 +6211,7 @@ static void h_command_buffer_bind_image(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindImage";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
     if (cb) command_bind_image(cb, c->x[0], name, (uint32_t)c->x[1], (uint32_t)c->x[2], 1, 0, &c->x[3], 0);
     command_unhold(&hold);
 }
@@ -6176,7 +6219,7 @@ static void h_command_buffer_bind_images(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindImages";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
     if (cb)
         command_bind_image(cb, c->x[0], name, (uint32_t)c->x[1], (uint32_t)c->x[2], (int32_t)c->x[3], c->x[4], NULL,
                            1);

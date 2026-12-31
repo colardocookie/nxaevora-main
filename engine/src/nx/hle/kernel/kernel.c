@@ -195,7 +195,7 @@ static void wake_waiters_nl(KObj* o, int kind) {
             continue;
         for (k = 0; k < w->nwaits && w->waits[k] != id; k++) {}
         if (k == w->nwaits) continue;
-        if (w->wait_kind == 1 && !w->woken) w->wait_key = id;
+        if (w->wait_kind == 1 && !__atomic_load_n(&w->woken, __ATOMIC_RELAXED)) w->wait_key = id;
         wake(w, 0);
     }
 }
@@ -203,10 +203,12 @@ void kobj_wake_nl(KObj* o, int kind) { wake_waiters_nl(o, kind); }
 /* ends t's wait with result. Only the first wake of a wait counts: a thread signaled by an object and then cancelled
    before it runs again returns the signal, as the console's NotifyAvailable makes the thread no longer cancellable */
 void wake(KThread* t, int result) {
-    if (t->woken) return;
-    t->woken = 1;
+    if (__atomic_load_n(&t->woken, __ATOMIC_RELAXED)) return;
     t->wait_result = result;
-    pc_broadcast(kt_cv(t));
+    __atomic_store_n(&t->woken, 1, __ATOMIC_RELEASE);
+    const u32 ix = kt_ix(t);
+    if (!ix || ix > KTHREAD_MAX || __atomic_load_n(&g_host.thread.sleeping[ix - 1u], __ATOMIC_ACQUIRE))
+        pc_broadcast(kt_cv(t));
 }
 /* wakes the threads waiting on o, if it is signaled. A WaitSynchronization waiter is told which object it was (in
    wait_key, which its wait doesn't use otherwise): by the time it runs, another thread may have cleared the event */
@@ -226,14 +228,39 @@ int sleep_nl(KThread* t, i64 timeout) {
     t->wait_timeout = timeout;
     if (timeout > 0) end = guest_ns() + (u64)timeout;
     t->wait_end = end;
-    if (t->woken || !timeout) return t->woken;
+    const int already_woken = __atomic_load_n(&t->woken, __ATOMIC_ACQUIRE);
+    if (already_woken || !timeout) return already_woken;
     core_leave(t);
     t->park = PARK_WAIT;
+    if (__atomic_load_n(&g_kernel_spin, __ATOMIC_RELAXED) &&
+        (t->wait_svc == WAIT_SVC_LOCK || t->wait_svc == WAIT_SVC_CV || t->wait_svc == WAIT_SVC_ADDR) &&
+        !__atomic_load_n(&g_hle.thread.hold, __ATOMIC_SEQ_CST) &&
+        !__atomic_load_n(&g_host.thread.retire, __ATOMIC_ACQUIRE)) {
+        const u64 now_spin = timeout > 0 ? guest_ns() : 0;
+        if (timeout < 0 || (end > now_spin && end - now_spin > 50000u)) {
+            pm_unlock(&g_host.kernel.klock);
+            for (int iter = 0; iter < 2048; iter++) {
+                if (__atomic_load_n(&t->woken, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&g_hle.thread.hold, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&g_host.thread.retire, __ATOMIC_ACQUIRE))
+                    break;
+                kernel_cpu_pause();
+            }
+            pm_lock(&g_host.kernel.klock);
+            kthread_retire_check(&g_host.kernel.klock);
+            if (__atomic_load_n(&t->woken, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&g_hle.thread.hold, __ATOMIC_SEQ_CST)) {
+                kernel_sync_note_sleep_spin();
+                return 1;
+            }
+        }
+    }
+    const u32 ix = kt_ix(t);
     __atomic_store_n(&t->stopped, 1, __ATOMIC_SEQ_CST);
-    while (!t->woken) {
+    while (!__atomic_load_n(&t->woken, __ATOMIC_ACQUIRE)) {
         i64 left = -1;
         kthread_retire_check(&g_host.kernel.klock);
-        if (timeout > 0 && !g_hle.thread.hold) {
+        if (timeout > 0 && !__atomic_load_n(&g_hle.thread.hold, __ATOMIC_ACQUIRE)) {
             u64 now = guest_ns();
             if (now >= end) {
                 r = 0;
@@ -241,11 +268,19 @@ int sleep_nl(KThread* t, i64 timeout) {
             }
             left = (i64)(end - now);
         }
+        if (ix >= 1u && ix <= KTHREAD_MAX)
+            __atomic_store_n(&g_host.thread.sleeping[ix - 1u], 1u, __ATOMIC_RELEASE);
         pc_wait(kt_cv(t), &g_host.kernel.klock, left);
+        if (ix >= 1u && ix <= KTHREAD_MAX)
+            __atomic_store_n(&g_host.thread.sleeping[ix - 1u], 0u, __ATOMIC_RELEASE);
     }
-    while (g_hle.thread.hold) {
+    while (__atomic_load_n(&g_hle.thread.hold, __ATOMIC_ACQUIRE)) {
         kthread_retire_check(&g_host.kernel.klock);
+        if (ix >= 1u && ix <= KTHREAD_MAX)
+            __atomic_store_n(&g_host.thread.sleeping[ix - 1u], 1u, __ATOMIC_RELEASE);
         pc_wait(kt_cv(t), &g_host.kernel.klock, -1);
+        if (ix >= 1u && ix <= KTHREAD_MAX)
+            __atomic_store_n(&g_host.thread.sleeping[ix - 1u], 0u, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&t->stopped, 0, __ATOMIC_SEQ_CST);
     return r;

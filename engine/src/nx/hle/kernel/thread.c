@@ -272,7 +272,10 @@ int kthread_live_count(void) {
 void kthread_destroy(KObj* o) {
     KThread* t = (KThread*)o;
     const u32 ix = kt_ix(t);
-    if (ix >= 1u && ix <= KTHREAD_MAX) __atomic_store_n(&g_host.thread.self_handle[ix - 1u], 0u, __ATOMIC_RELEASE);
+    if (ix >= 1u && ix <= KTHREAD_MAX) {
+        __atomic_store_n(&g_host.thread.self_handle[ix - 1u], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_host.thread.sleeping[ix - 1u], 0u, __ATOMIC_RELEASE);
+    }
     pm_lock(&g_host.kernel.pool_lk);
     POOL_PUT(t);
     pm_unlock(&g_host.kernel.pool_lk);
@@ -287,7 +290,10 @@ void kthread_set_self_handle(KThread* t, u32 handle) {
 /* Rebuild host-only self_handle map from g_hle.kernel.htab after save-state load (GB1). */
 void kthread_rebuild_self_handles(void) {
     for (int k = 0; k < NCORES; k++) __atomic_store_n(&g_host.thread.core_owner_handle[k], 0u, __ATOMIC_RELEASE);
-    for (int i = 0; i < KTHREAD_MAX; i++) __atomic_store_n(&g_host.thread.self_handle[i], 0u, __ATOMIC_RELEASE);
+    for (int i = 0; i < KTHREAD_MAX; i++) {
+        __atomic_store_n(&g_host.thread.self_handle[i], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_host.thread.sleeping[i], 0u, __ATOMIC_RELEASE);
+    }
     for (int i = 0; i < g_hle.kernel.htop && i < H_MAX; i++) {
         const u32 id = g_hle.kernel.htab[i].obj;
         const u16 lin = g_hle.kernel.htab[i].linear;
@@ -431,7 +437,7 @@ int kthread_hold_point(KThread* t, int park) {
     pm_lock(&g_host.kernel.klock);
     t->park = park;
     __atomic_store_n(&t->stopped, 2, __ATOMIC_SEQ_CST);
-    while (g_hle.thread.hold) {
+    while (__atomic_load_n(&g_hle.thread.hold, __ATOMIC_ACQUIRE)) {
         kthread_retire_check(&g_host.kernel.klock);
         pc_wait(kt_cv(t), &g_host.kernel.klock, -1);
     }

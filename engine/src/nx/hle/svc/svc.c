@@ -66,7 +66,7 @@ static int pause_point(KThread* t, int where) {
    point, has exited, or was resumed meanwhile. pause_point and svc_exit_thread wake it */
 static void pause_settle_nl(KThread* cur, KThread* t) {
     while (t->suspended && t->state == 1 && !t->pause_at && !__atomic_load_n(&t->in_svc, __ATOMIC_SEQ_CST)) {
-        cur->woken = 0;
+        __atomic_store_n(&cur->woken, 0, __ATOMIC_RELEASE);
         cur->wait_kind = 5;
         cur->wait_svc = WAIT_SVC_SETTLE;
         waiter_add(&t->o, cur);
@@ -179,7 +179,7 @@ static void sleep_thread(KThread* t, i64 ns) {
     }
     if (ns > 0) {
         pm_lock(&g_host.kernel.klock);
-        t->woken = 0;
+        __atomic_store_n(&t->woken, 0, __ATOMIC_RELEASE);
         t->wait_svc = WAIT_SVC_SLEEP;
         sleep_nl(t, ns);
         pm_unlock(&g_host.kernel.klock);
@@ -354,7 +354,7 @@ static u32 cancel_sync(u32 h) {
     KThread* t = thread_of(h);
     R_UNLESS(t, R_BADHANDLE);
     pm_lock(&g_host.kernel.klock);
-    if (t->wait_kind == 1 && !t->woken)
+    if (t->wait_kind == 1 && !__atomic_load_n(&t->woken, __ATOMIC_RELAXED))
         wake(t, R_CANCELLED);
     else
         t->cancel = 1;

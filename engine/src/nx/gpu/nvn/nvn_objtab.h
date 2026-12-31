@@ -110,10 +110,20 @@ uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind);
 extern int g_nvn_asagiri_live;
 /* Opt-in game-thread NVN timing counters, gated on SNX_ARCEUS_ASAGIRI_PROFILE=1 (zero-QPC TSC on x86_64). */
 extern int g_nvn_gt_profile_on;
+enum {
+    NVN_GT_CAT_OTHER = 0,
+    NVN_GT_CAT_BUF = 1,
+    NVN_GT_CAT_TEX = 2,
+    NVN_GT_CAT_PROG = 3,
+    NVN_GT_CAT_STATE = 4,
+    NVN_GT_CAT_DRAW = 5,
+};
 typedef struct {
     uint64_t cmd_ns, end_ns, state_ns, calls;
+    uint64_t cmd_buf_ns, cmd_tex_ns, cmd_prog_ns, cmd_state_ns, cmd_draw_ns;
     uint64_t svc_calls, svc_spin_hits, svc_sleeps, svc_unlocks, svc_lock_ns;
     uint64_t svc_cv_waits, svc_cv_signals, svc_cv_wait_ns;
+    uint64_t svc_sleep_spin_hits, svc_main_cv_waits, svc_main_cv_wait_ns, svc_main_lk_ns;
 } NvnGtProfile;
 static inline uint64_t nvn_gt_ticks_now(void) {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -122,10 +132,11 @@ static inline uint64_t nvn_gt_ticks_now(void) {
     return 0;
 #endif
 }
-void nvn_gt_profile_register_svc(void (*set_fn)(int), void (*take_fn)(uint64_t out[8]));
+void nvn_gt_profile_register_svc(void (*set_fn)(int), void (*take_fn)(uint64_t out[12]));
 void nvn_gt_profile_set(int on, uint64_t now_ns);
 void nvn_gt_profile_take(NvnGtProfile* out, uint64_t now_ns);
 void nvn_gt_profile_add_cmd_ticks(uint64_t ticks);
+void nvn_gt_profile_add_cmd_cat_ticks(uint8_t cat, uint64_t ticks);
 void nvn_gt_profile_add_end_ticks(uint64_t ticks);
 void nvn_gt_profile_add_state_ticks(uint64_t ticks);
 void nvn_gt_profile_add_call(void);

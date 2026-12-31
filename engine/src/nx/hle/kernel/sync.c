@@ -151,6 +151,12 @@ int g_kernel_spin;
 static int g_svc_lock_profile_on;
 static u64 g_svc_lock_calls, g_svc_lock_spin_hits, g_svc_lock_sleeps, g_svc_unlock_calls, g_svc_lock_ns;
 static u64 g_svc_cv_waits, g_svc_cv_signals, g_svc_cv_wait_ns;
+static u64 g_svc_sleep_spin_hits, g_svc_main_cv_waits, g_svc_main_cv_wait_ns, g_svc_main_lk_ns;
+
+void kernel_sync_note_sleep_spin(void) {
+    if (__atomic_load_n(&g_svc_lock_profile_on, __ATOMIC_RELAXED))
+        __atomic_fetch_add(&g_svc_sleep_spin_hits, 1u, __ATOMIC_RELAXED);
+}
 
 void kernel_sync_profile_set(int on) {
     __atomic_store_n(&g_svc_lock_profile_on, on ? 1 : 0, __ATOMIC_RELEASE);
@@ -163,9 +169,13 @@ void kernel_sync_profile_set(int on) {
         __atomic_store_n(&g_svc_cv_waits, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_svc_cv_signals, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_svc_cv_wait_ns, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_svc_sleep_spin_hits, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_svc_main_cv_waits, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_svc_main_cv_wait_ns, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_svc_main_lk_ns, 0, __ATOMIC_RELAXED);
     }
 }
-void kernel_sync_profile_take(u64 out[8]) {
+void kernel_sync_profile_take(u64 out[12]) {
     if (!out) return;
     out[0] = __atomic_exchange_n(&g_svc_lock_calls, 0, __ATOMIC_RELAXED);
     out[1] = __atomic_exchange_n(&g_svc_lock_spin_hits, 0, __ATOMIC_RELAXED);
@@ -175,14 +185,24 @@ void kernel_sync_profile_take(u64 out[8]) {
     out[5] = __atomic_exchange_n(&g_svc_cv_waits, 0, __ATOMIC_RELAXED);
     out[6] = __atomic_exchange_n(&g_svc_cv_signals, 0, __ATOMIC_RELAXED);
     out[7] = __atomic_exchange_n(&g_svc_cv_wait_ns, 0, __ATOMIC_RELAXED);
+    out[8] = __atomic_exchange_n(&g_svc_sleep_spin_hits, 0, __ATOMIC_RELAXED);
+    out[9] = __atomic_exchange_n(&g_svc_main_cv_waits, 0, __ATOMIC_RELAXED);
+    out[10] = __atomic_exchange_n(&g_svc_main_cv_wait_ns, 0, __ATOMIC_RELAXED);
+    out[11] = __atomic_exchange_n(&g_svc_main_lk_ns, 0, __ATOMIC_RELAXED);
 }
 
-static inline void sync_cpu_pause(void) {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    __asm__ __volatile__("pause" ::: "memory");
-#elif defined(__aarch64__)
-    __asm__ __volatile__("yield" ::: "memory");
-#endif
+static inline void sync_note_lock_ns(const KThread* t, int prof, u64 t0) {
+    if (!prof) return;
+    const u64 dt = plat_ns() - t0;
+    __atomic_fetch_add(&g_svc_lock_ns, dt, __ATOMIC_RELAXED);
+    if (kt_ix(t) == 1u) __atomic_fetch_add(&g_svc_main_lk_ns, dt, __ATOMIC_RELAXED);
+}
+
+static inline void sync_note_cv_ns(const KThread* t, int prof, u64 t0) {
+    if (!prof) return;
+    const u64 dt = plat_ns() - t0;
+    __atomic_fetch_add(&g_svc_cv_wait_ns, dt, __ATOMIC_RELAXED);
+    if (kt_ix(t) == 1u) __atomic_fetch_add(&g_svc_main_cv_wait_ns, dt, __ATOMIC_RELAXED);
 }
 
 /* Returns virtual core k != self_core if owner is currently executing on k, else -1. */
@@ -208,10 +228,8 @@ u32 svc_arbitrate_lock(KThread* t, u32 owner, u64 addr, u32 tag) {
         const u32 expected = owner | HANDLE_WAIT;
         const u32* wp = uword(addr);
         if (word_load(wp) != expected) {
-            if (prof) {
-                __atomic_fetch_add(&g_svc_lock_spin_hits, 1u, __ATOMIC_RELAXED);
-                __atomic_fetch_add(&g_svc_lock_ns, plat_ns() - t0, __ATOMIC_RELAXED);
-            }
+            if (prof) __atomic_fetch_add(&g_svc_lock_spin_hits, 1u, __ATOMIC_RELAXED);
+            sync_note_lock_ns(t, prof, t0);
             R_SUCCEED();
         }
         const int self_core = __atomic_load_n(&t->on_core, __ATOMIC_ACQUIRE);
@@ -219,32 +237,30 @@ u32 svc_arbitrate_lock(KThread* t, u32 owner, u64 addr, u32 tag) {
         if (owner_core >= 0) {
             for (int iter = 0; iter < 512; iter++) {
                 if (word_load(wp) != expected) {
-                    if (prof) {
-                        __atomic_fetch_add(&g_svc_lock_spin_hits, 1u, __ATOMIC_RELAXED);
-                        __atomic_fetch_add(&g_svc_lock_ns, plat_ns() - t0, __ATOMIC_RELAXED);
-                    }
+                    if (prof) __atomic_fetch_add(&g_svc_lock_spin_hits, 1u, __ATOMIC_RELAXED);
+                    sync_note_lock_ns(t, prof, t0);
                     R_SUCCEED();
                 }
                 if (__atomic_load_n(&g_host.thread.core_owner_handle[owner_core], __ATOMIC_ACQUIRE) != owner) break;
                 if (__atomic_load_n(&t->cpu.poll, __ATOMIC_RELAXED)) break;
-                sync_cpu_pause();
+                kernel_cpu_pause();
             }
         }
     }
     pm_lock(&g_host.kernel.klock);
     if (word_load(uword(addr)) != (owner | HANDLE_WAIT)) {
         pm_unlock(&g_host.kernel.klock);
-        if (prof) __atomic_fetch_add(&g_svc_lock_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+        sync_note_lock_ns(t, prof, t0);
         R_SUCCEED();
     }
     o = h_get_nl(owner);
     if (!o || o->type != KO_THREAD) {
         pm_unlock(&g_host.kernel.klock);
-        if (prof) __atomic_fetch_add(&g_svc_lock_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+        sync_note_lock_ns(t, prof, t0);
         R_THROW(R_BADHANDLE);
     }
     if (prof) __atomic_fetch_add(&g_svc_lock_sleeps, 1u, __ATOMIC_RELAXED);
-    t->woken = 0;
+    __atomic_store_n(&t->woken, 0, __ATOMIC_RELEASE);
     t->wait_addr = addr;
     t->wait_tag = tag;
     t->wait_svc = WAIT_SVC_LOCK;
@@ -252,7 +268,7 @@ u32 svc_arbitrate_lock(KThread* t, u32 owner, u64 addr, u32 tag) {
     sleep_nl(t, -1); /* until it is handed the mutex: nothing cancels this wait */
     r = (u32)t->wait_result;
     pm_unlock(&g_host.kernel.klock);
-    if (prof) __atomic_fetch_add(&g_svc_lock_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+    sync_note_lock_ns(t, prof, t0);
     return r;
 }
 /* svcArbitrateUnlock (Eden's KConditionVariable::SignalToAddress): the owner unlocks a mutex with waiters, the best of
@@ -313,7 +329,10 @@ u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout) {
     R_UNLESS(key <= AS_SIZE - 4, R_BADMEMSTATE);
     const int prof = __atomic_load_n(&g_svc_lock_profile_on, __ATOMIC_RELAXED);
     const u64 t0 = prof ? plat_ns() : 0;
-    if (prof) __atomic_fetch_add(&g_svc_cv_waits, 1u, __ATOMIC_RELAXED);
+    if (prof) {
+        __atomic_fetch_add(&g_svc_cv_waits, 1u, __ATOMIC_RELAXED);
+        if (kt_ix(t) == 1u) __atomic_fetch_add(&g_svc_main_cv_waits, 1u, __ATOMIC_RELAXED);
+    }
     pm_lock(&g_host.kernel.klock);
     n = mutex_next_nl(maddr, &more);
     word_store(uword(key), 1u);
@@ -321,10 +340,10 @@ u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout) {
     if (n) wake(n, 0);
     if (!timeout) {
         pm_unlock(&g_host.kernel.klock);
-        if (prof) __atomic_fetch_add(&g_svc_cv_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+        sync_note_cv_ns(t, prof, t0);
         R_THROW(R_TIMEOUT);
     }
-    t->woken = 0;
+    __atomic_store_n(&t->woken, 0, __ATOMIC_RELEASE);
     t->wait_kind = 3;
     t->wait_addr = maddr;
     t->wait_key = key;
@@ -333,7 +352,7 @@ u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout) {
     list_add(wait_list(t), t);
     r = cv_finish_nl(t, sleep_nl(t, timeout));
     pm_unlock(&g_host.kernel.klock);
-    if (prof) __atomic_fetch_add(&g_svc_cv_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+    sync_note_cv_ns(t, prof, t0);
     return r;
 }
 /* svcSignalProcessWideKey (Eden's KConditionVariable::Signal): wakes count waiters (all of them when count <= 0), and
@@ -388,7 +407,7 @@ u32 svc_wait_addr(KThread* t, u64 addr, u32 type, i32 value, i64 timeout) {
         pm_unlock(&g_host.kernel.klock);
         R_THROW(R_TIMEOUT);
     }
-    t->woken = 0;
+    __atomic_store_n(&t->woken, 0, __ATOMIC_RELEASE);
     t->wait_kind = 4;
     t->wait_addr = addr;
     t->wait_svc = WAIT_SVC_ADDR;
@@ -506,7 +525,7 @@ u32 svc_wait_sync(KThread* t, u64 hptr, u32 n, i64 timeout, u32* out_idx) {
         t->cancel = 0;
         r = R_CANCELLED;
     } else {
-        t->woken = 0;
+        __atomic_store_n(&t->woken, 0, __ATOMIC_RELEASE);
         t->wait_kind = 1;
         t->wait_svc = WAIT_SVC_SYNC;
         t->wait_key = 0; /* kobj_signal_nl names the object here */
