@@ -888,6 +888,17 @@ int vk_foliage_record_direct(VkCommandBuffer cb, const AsagiriEffectTargets* t, 
         LOG_LIMIT(1, "foliage: direct record skipped: the albedo target is not the scene size\n");
         return 0;
     }
+    if (nn->width != sc->width || nn->height != sc->height) {
+        LOG_LIMIT(1, "foliage: direct record skipped: the normal target is not the scene size\n");
+        return 0;
+    }
+    if (sc->image == sd->image || sc->image == na->image || sc->image == nn->image ||
+        sc->image == sh->image || sd->image == na->image || sd->image == nn->image ||
+        sd->image == sh->image || na->image == nn->image || na->image == sh->image ||
+        nn->image == sh->image) {
+        LOG_LIMIT(1, "foliage: direct record skipped: two targets share one image\n");
+        return 0;
+    }
     if (!foliage_viewport_ok(lit->viewport)) {
         LOG_LIMIT(1, "foliage: direct record skipped: the captured viewport has no area\n");
         return 0;

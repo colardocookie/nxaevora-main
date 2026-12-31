@@ -1695,6 +1695,34 @@ static void test_foliage_errors(void) {
     CHECK(mock_effect_view_create_calls == 0 && mock_effect_alloc_set_calls == 0);
     CHECK(nvn_asagiri_fallen_back() == 0);
 
+    /* Normal target smaller than the scene: refused before any object or command. */
+    reset_all_effects();
+    g_settings.foliage_light = 1;
+    asagiri_effects_store_frame(8206u, 6u, &st);
+    asagiri_target bad_normal[5];
+    fill_foliage_targets(bad_normal, 64u, 64u);
+    bad_normal[2].width = 32u;
+    bad_normal[2].height = 32u;
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_foliage", cb, bad_normal, 5u);
+    CHECK(mock_cmd_calls == 0 && mock_effect_log_calls == 1);
+    CHECK(strstr(mock_effect_last_log, "normal") != NULL);
+    CHECK(mock_effect_view_create_calls == 0 && mock_effect_alloc_set_calls == 0);
+    CHECK(nvn_asagiri_fallen_back() == 0);
+
+    /* Two named targets share one image: refused before any barrier or command. */
+    reset_all_effects();
+    g_settings.foliage_light = 1;
+    asagiri_effects_store_frame(8207u, 7u, &st);
+    asagiri_target shared[5];
+    fill_foliage_targets(shared, 64u, 64u);
+    shared[4].image = shared[2].image;
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_foliage", cb, shared, 5u);
+    CHECK(mock_cmd_calls == 0 && mock_effect_log_calls == 1);
+    CHECK(mock_cmd_barrier_calls == 0);
+    CHECK(nvn_asagiri_fallen_back() == 0);
+
     /* Absent frame state: one log, no command. */
     reset_all_effects();
     g_settings.foliage_light = 1;
