@@ -3683,7 +3683,7 @@ static int ww_sweep_sub_mask(const u64* leaf_mask, const u64* sub_mask, u64 min_
     g_wsweep_all_buf.n = 0;
     g_wsweep_all_buf.oom = 0;
     const u64 max_sub = ((max_leaf + 1u) << 6) - 1u;
-    enum { SUB_RUN_MAX = 64, SUB_GAP_MAX = 1 };
+    enum { SUB_RUN_MAX = 256, SUB_GAP_MAX = 24 };
     u64 s = min_leaf << 6;
     while (s <= max_sub) {
         const u64 l = s >> 6;
