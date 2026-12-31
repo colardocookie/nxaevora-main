@@ -23,6 +23,7 @@
 #include "nx/runtime/platform/stats.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/vk/present_fast.h"
+#include "nx/gpu/vk/present_crop.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/perf_times.h"
@@ -1155,14 +1156,9 @@ static int asagiri_present_copy_slot(AsagiriPresentSlot* slot, VkImage image, Vk
 }
 
 static void present_surface(Surf* src, u32 w, u32 h, const i32 crop[4], u32 transform) {
-    /* the part of the buffer shown: vi's crop, or all of it */
-    u32 x0 = 0, y0 = 0, x1 = w, y1 = h;
-    if (crop && crop[2] > crop[0] && crop[3] > crop[1] && crop[0] >= 0 && crop[1] >= 0) {
-        x0 = (u32)crop[0] < w ? (u32)crop[0] : 0;
-        y0 = (u32)crop[1] < h ? (u32)crop[1] : 0;
-        x1 = (u32)crop[2] < w ? (u32)crop[2] : w;
-        y1 = (u32)crop[3] < h ? (u32)crop[3] : h;
-    }
+    /* Save the scaled crop with the copied surface before show can drop a frame. Refresh reuses g_last. */
+    const PresentCropRect rect = present_crop_clamp(crop, w, h);
+    u32 x0 = rect.x0, y0 = rect.y0, x1 = rect.x1, y1 = rect.y1;
     if (src) { /* the render target found for the buffer can be smaller than it: a crop outside it shows all of it */
         if (x1 > src->w) x1 = src->w;
         if (y1 > src->h) y1 = src->h;

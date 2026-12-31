@@ -1994,3 +1994,1139 @@ void vk_vfog_before(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n, Sur
         }
     }
 }
+
+/* ---- Direct-CB adapter: the post_lit_vfog effect point records the fog passes into the Asagiri command buffer. ---- */
+
+#define VFOG_DIRECT_SRC_ACCESS (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT)
+
+/* Why a direct-path line is written, once for each cause until shutdown. */
+enum {
+    VFOG_DIRECT_SAY_NO_ARGS,
+    VFOG_DIRECT_SAY_LIT,
+    VFOG_DIRECT_SAY_MISSING,
+    VFOG_DIRECT_SAY_FORMAT,
+    VFOG_DIRECT_SAY_PRESENT,
+    VFOG_DIRECT_SAY_SIZE,
+    VFOG_DIRECT_SAY_ALIAS,
+    VFOG_DIRECT_SAY_NO_SLOT,
+    VFOG_DIRECT_SAY_SLOT_MEM,
+    VFOG_DIRECT_SAY_VOLUME,
+    VFOG_DIRECT_SAY_VIEW,
+    VFOG_DIRECT_SAY_SET,
+    VFOG_DIRECT_SAY_INVERSE,
+    VFOG_DIRECT_SAY_SHAFT,
+    VFOG_DIRECT_SAY_RETIRE,
+    VFOG_DIRECT_SAY_COUNT
+};
+
+/* One submission slot's direct-path vfog objects, owned by AsagiriEffectSlot and destroyed directly at slot retire
+   or shutdown. Replaced pipelines stay alive on the retire list until the slot is destroyed. */
+struct VfogDirectSlot {
+    VkSampler sampler;
+    VkSampler volume_sampler;
+    VkSampler shaft_sampler;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout pl;
+    VkPipeline pipe;
+    VkFormat format;
+    VkDescriptorSetLayout dsl_inject;
+    VkPipelineLayout pl_inject;
+    VkPipeline pipe_inject;
+    VkDescriptorSetLayout dsl_integrate;
+    VkPipelineLayout pl_integrate;
+    VkPipeline pipe_integrate;
+    VkDescriptorSetLayout dsl_shaft;
+    VkPipelineLayout pl_shaft;
+    VkPipeline pipe_shaft;
+    VkDescriptorSetLayout dsl_shaft_apply;
+    VkPipelineLayout pl_shaft_apply;
+    VkPipeline pipe_shaft_apply;
+    VkFormat shaft_apply_format;
+    VkPipeline* retired_pipes;
+    uint32_t retired_pipe_count, retired_pipe_cap;
+};
+
+/* Device-owned cross-frame history of the direct path: guarded by g_asagiri_effect_lock, destroyed at shutdown. */
+typedef struct {
+    uint32_t said;
+    int disabled;
+    int shaft_disabled;
+    uint32_t inject_frames;
+    uint32_t cur;
+    int have_history;
+    int new_images;
+    int clock_started;
+    u64 clock_start;
+    float prev_m[16];
+    float prev_e19[3];
+    float prev_far;
+    float prev_dir[3];
+    int light_on;
+    int light_debug;
+    float haze_sigma;
+    float shaft_sigma;
+    int cut_valid;
+    uint32_t cut_frame;
+    VfogImage density[2];
+    VfogImage integrated;
+    VfogImage shaft;
+    VfogImage fallback; /* the 1x1 depth image of the missing cascade slots, cleared on first use */
+    VkImageLayout shaft_layout;
+    uint32_t shaft_scene_w, shaft_scene_h, shaft_w, shaft_h;
+    VfogImage* retired_images;
+    uint32_t retired_image_count, retired_image_cap;
+} VfogDirectContext;
+
+static VfogDirectContext g_vfog_direct;
+
+static void vfog_direct_warn(int cause, const char* text) {
+    if (cause < 0 || cause >= VFOG_DIRECT_SAY_COUNT) return;
+    const uint32_t bit = 1u << (uint32_t)cause;
+    if (g_vfog_direct.said & bit) return;
+    g_vfog_direct.said |= bit;
+    WARN("vfog: %s\n", text);
+}
+
+/* Drops one direct-path history image with direct destroys. */
+static void vfog_direct_image_destroy(VfogImage* image) {
+    if (!image) return;
+    if (image->view && g_vk.dev) vkDestroyImageView(g_vk.dev, image->view, NULL);
+    if (image->img) vk_image_destroy(image->img, image->mem);
+    *image = (VfogImage){0};
+}
+
+/* Makes one 160 x 90 x 64 RGBA16F volume and its 3D view. 0 on failure with one warning line. */
+static int vfog_direct_volume_make(VfogImage* image) {
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .imageType = VK_IMAGE_TYPE_3D,
+                            .format = VFOG_VOLUME_FORMAT,
+                            .extent = {VFOG_GRID_X, VFOG_GRID_Y, VFOG_SLICES},
+                            .mipLevels = 1,
+                            .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    if (!vk_image_create(&ii, &image->img, &image->mem)) {
+        *image = (VfogImage){0};
+        vfog_direct_warn(VFOG_DIRECT_SAY_VOLUME, "a density volume image could not be made");
+        return 0;
+    }
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                .image = image->img,
+                                .viewType = VK_IMAGE_VIEW_TYPE_3D,
+                                .format = VFOG_VOLUME_FORMAT,
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (!VK_OK(vkCreateImageView(g_vk.dev, &vi, NULL, &image->view))) {
+        vfog_direct_image_destroy(image);
+        vfog_direct_warn(VFOG_DIRECT_SAY_VOLUME, "a density volume view could not be made");
+        return 0;
+    }
+    return 1;
+}
+
+/* The two density volumes and the integrated volume, made on demand and kept until shutdown. 0 on failure. */
+static int vfog_direct_images_ensure(void) {
+    if (__atomic_load_n(&g_vfog_direct.disabled, __ATOMIC_RELAXED)) return 0;
+    if (g_vfog_direct.density[0].img && g_vfog_direct.density[1].img && g_vfog_direct.integrated.img) return 1;
+    VkFormatProperties props;
+    vkGetPhysicalDeviceFormatProperties(g_vk.phys, VFOG_VOLUME_FORMAT, &props);
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if ((props.optimalTilingFeatures & need) != need) {
+        __atomic_store_n(&g_vfog_direct.disabled, 1, __ATOMIC_RELAXED);
+        vfog_direct_warn(VFOG_DIRECT_SAY_VOLUME, "the 3D RGBA16F format has no storage and sampled support");
+        return 0;
+    }
+    const int had_density = g_vfog_direct.density[0].img && g_vfog_direct.density[1].img;
+    if (!g_vfog_direct.density[0].img && !vfog_direct_volume_make(&g_vfog_direct.density[0])) {
+        __atomic_store_n(&g_vfog_direct.disabled, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (!g_vfog_direct.density[1].img && !vfog_direct_volume_make(&g_vfog_direct.density[1])) {
+        __atomic_store_n(&g_vfog_direct.disabled, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (!had_density) g_vfog_direct.new_images = 1;
+    if (!g_vfog_direct.integrated.img && !vfog_direct_volume_make(&g_vfog_direct.integrated)) {
+        __atomic_store_n(&g_vfog_direct.disabled, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    return 1;
+}
+
+/* Keeps a replaced shaft image alive until shutdown, so no recorded command can lose its image. 0 on failure. */
+static int vfog_direct_shaft_retire_old(void) {
+    if (!g_vfog_direct.shaft.img) return 1;
+    if (g_vfog_direct.retired_image_count == g_vfog_direct.retired_image_cap) {
+        const uint32_t cap = g_vfog_direct.retired_image_cap ? g_vfog_direct.retired_image_cap * 2u : 4u;
+        VfogImage* grown = realloc(g_vfog_direct.retired_images, cap * sizeof *grown);
+        if (!grown) {
+            vfog_direct_warn(VFOG_DIRECT_SAY_RETIRE, "no memory to keep the old shaft image; the shafts are skipped");
+            return 0;
+        }
+        g_vfog_direct.retired_images = grown;
+        g_vfog_direct.retired_image_cap = cap;
+    }
+    g_vfog_direct.retired_images[g_vfog_direct.retired_image_count++] = g_vfog_direct.shaft;
+    g_vfog_direct.shaft = (VfogImage){0};
+    g_vfog_direct.shaft_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return 1;
+}
+
+/* Makes the half-res shaft image and its 2D view. 0 on failure with one warning line. */
+static int vfog_direct_shaft_image_make(uint32_t w, uint32_t h) {
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .imageType = VK_IMAGE_TYPE_2D,
+                            .format = VFOG_SHAFT_FORMAT,
+                            .extent = {w, h, 1},
+                            .mipLevels = 1,
+                            .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    if (!vk_image_create(&ii, &g_vfog_direct.shaft.img, &g_vfog_direct.shaft.mem)) {
+        g_vfog_direct.shaft = (VfogImage){0};
+        vfog_direct_warn(VFOG_DIRECT_SAY_SHAFT, "the half-res shaft image could not be made");
+        return 0;
+    }
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                .image = g_vfog_direct.shaft.img,
+                                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                .format = VFOG_SHAFT_FORMAT,
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (!VK_OK(vkCreateImageView(g_vk.dev, &vi, NULL, &g_vfog_direct.shaft.view))) {
+        vfog_direct_image_destroy(&g_vfog_direct.shaft);
+        vfog_direct_warn(VFOG_DIRECT_SAY_SHAFT, "the half-res shaft image view could not be made");
+        return 0;
+    }
+    return 1;
+}
+
+/* The half-res shaft image, made on first use and made again when the scene size changes. 0 on failure. */
+static int vfog_direct_shaft_image_ensure(uint32_t scene_w, uint32_t scene_h) {
+    if (g_vfog_direct.shaft_disabled) return 0;
+    if (g_vfog_direct.shaft.img && g_vfog_direct.shaft_scene_w == scene_w &&
+        g_vfog_direct.shaft_scene_h == scene_h)
+        return 1;
+    if (!vfog_direct_shaft_retire_old()) return 0;
+    VkFormatProperties props;
+    vkGetPhysicalDeviceFormatProperties(g_vk.phys, VFOG_SHAFT_FORMAT, &props);
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if ((props.optimalTilingFeatures & need) != need) {
+        g_vfog_direct.shaft_disabled = 1;
+        vfog_direct_warn(VFOG_DIRECT_SAY_SHAFT, "the half-res RGBA16F format has no storage and sampled support");
+        return 0;
+    }
+    const uint32_t w = (scene_w + 1u) / 2u;
+    const uint32_t h = (scene_h + 1u) / 2u;
+    if (!vfog_direct_shaft_image_make(w, h)) {
+        g_vfog_direct.shaft_disabled = 1;
+        return 0;
+    }
+    g_vfog_direct.shaft_scene_w = scene_w;
+    g_vfog_direct.shaft_scene_h = scene_h;
+    g_vfog_direct.shaft_w = w;
+    g_vfog_direct.shaft_h = h;
+    g_vfog_direct.shaft_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return 1;
+}
+
+/* Makes the 1x1 fallback depth image and its depth-only 2D view. 0 on failure. */
+static int vfog_direct_fallback_ensure(void) {
+    VfogImage* image = &g_vfog_direct.fallback;
+    if (image->img && image->view) return 1;
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .imageType = VK_IMAGE_TYPE_2D,
+                            .format = VK_FORMAT_D16_UNORM,
+                            .extent = {1, 1, 1},
+                            .mipLevels = 1,
+                            .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    if (!vk_image_create(&ii, &image->img, &image->mem)) {
+        *image = (VfogImage){0};
+        return 0;
+    }
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                .image = image->img,
+                                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                .format = VK_FORMAT_D16_UNORM,
+                                .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+    if (!VK_OK(vkCreateImageView(g_vk.dev, &vi, NULL, &image->view))) {
+        vfog_direct_image_destroy(image);
+        return 0;
+    }
+    return 1;
+}
+
+/* Destroys the direct-path objects of one submission slot with direct Vulkan destroys. */
+void vk_vfog_direct_slot_destroy(struct VfogDirectSlot* d) {
+    if (!d) return;
+    if (d->pipe) vkDestroyPipeline(g_vk.dev, d->pipe, NULL);
+    if (d->pipe_inject) vkDestroyPipeline(g_vk.dev, d->pipe_inject, NULL);
+    if (d->pipe_integrate) vkDestroyPipeline(g_vk.dev, d->pipe_integrate, NULL);
+    if (d->pipe_shaft) vkDestroyPipeline(g_vk.dev, d->pipe_shaft, NULL);
+    if (d->pipe_shaft_apply) vkDestroyPipeline(g_vk.dev, d->pipe_shaft_apply, NULL);
+    for (uint32_t i = 0; i < d->retired_pipe_count; i++)
+        if (d->retired_pipes[i]) vkDestroyPipeline(g_vk.dev, d->retired_pipes[i], NULL);
+    free(d->retired_pipes);
+    if (d->pl) vkDestroyPipelineLayout(g_vk.dev, d->pl, NULL);
+    if (d->pl_inject) vkDestroyPipelineLayout(g_vk.dev, d->pl_inject, NULL);
+    if (d->pl_integrate) vkDestroyPipelineLayout(g_vk.dev, d->pl_integrate, NULL);
+    if (d->pl_shaft) vkDestroyPipelineLayout(g_vk.dev, d->pl_shaft, NULL);
+    if (d->pl_shaft_apply) vkDestroyPipelineLayout(g_vk.dev, d->pl_shaft_apply, NULL);
+    if (d->dsl) vkDestroyDescriptorSetLayout(g_vk.dev, d->dsl, NULL);
+    if (d->dsl_inject) vkDestroyDescriptorSetLayout(g_vk.dev, d->dsl_inject, NULL);
+    if (d->dsl_integrate) vkDestroyDescriptorSetLayout(g_vk.dev, d->dsl_integrate, NULL);
+    if (d->dsl_shaft) vkDestroyDescriptorSetLayout(g_vk.dev, d->dsl_shaft, NULL);
+    if (d->dsl_shaft_apply) vkDestroyDescriptorSetLayout(g_vk.dev, d->dsl_shaft_apply, NULL);
+    if (d->sampler) vkDestroySampler(g_vk.dev, d->sampler, NULL);
+    if (d->volume_sampler) vkDestroySampler(g_vk.dev, d->volume_sampler, NULL);
+    if (d->shaft_sampler) vkDestroySampler(g_vk.dev, d->shaft_sampler, NULL);
+    free(d);
+}
+
+/* Destroys the direct-path history images and clears the direct context. Called under g_asagiri_effect_lock. */
+void vk_vfog_direct_shutdown(void) {
+    vfog_direct_image_destroy(&g_vfog_direct.density[0]);
+    vfog_direct_image_destroy(&g_vfog_direct.density[1]);
+    vfog_direct_image_destroy(&g_vfog_direct.integrated);
+    vfog_direct_image_destroy(&g_vfog_direct.shaft);
+    vfog_direct_image_destroy(&g_vfog_direct.fallback);
+    for (uint32_t i = 0; i < g_vfog_direct.retired_image_count; i++)
+        vfog_direct_image_destroy(&g_vfog_direct.retired_images[i]);
+    free(g_vfog_direct.retired_images);
+    memset(&g_vfog_direct, 0, sizeof g_vfog_direct);
+}
+
+/* The direct-path state of the active slot; created on first use inside the slot. Caller holds g_asagiri_effect_lock. */
+static struct VfogDirectSlot* vfog_direct_slot_ensure(AsagiriEffectSlot* slot) {
+    if (!slot) return NULL;
+    if (slot->vfog_direct) return slot->vfog_direct;
+    struct VfogDirectSlot* d = calloc(1, sizeof *d);
+    if (!d) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_SLOT_MEM, "no memory for the direct vfog slot");
+        return NULL;
+    }
+    d->format = VK_FORMAT_UNDEFINED;
+    d->shaft_apply_format = VK_FORMAT_UNDEFINED;
+    slot->vfog_direct = d;
+    return d;
+}
+
+/* Puts a replaced direct-path pipeline on the slot's retire list: it stays alive until the slot is destroyed. */
+static void vfog_direct_retire_pipeline(struct VfogDirectSlot* d, VkPipeline pipe) {
+    if (!d || !pipe) return;
+    if (d->retired_pipe_count == d->retired_pipe_cap) {
+        const uint32_t cap = d->retired_pipe_cap ? d->retired_pipe_cap * 2u : 8u;
+        VkPipeline* grown = realloc(d->retired_pipes, cap * sizeof *grown);
+        if (!grown) {
+            vfog_direct_warn(VFOG_DIRECT_SAY_RETIRE, "no memory to retire an old direct pipeline, it is leaked");
+            return;
+        }
+        d->retired_pipes = grown;
+        d->retired_pipe_cap = cap;
+    }
+    d->retired_pipes[d->retired_pipe_count++] = pipe;
+}
+
+/* The direct slot's samplers, layouts and apply pipeline of the scene format, made on demand. 0 on failure. */
+static int vfog_direct_objects(struct VfogDirectSlot* d, VkFormat fmt) {
+    if (!d) return 0;
+    if (!d->sampler && !vfog_sampler_make(&d->sampler, VK_FILTER_NEAREST)) return 0;
+    if (!d->volume_sampler && !vfog_sampler_make(&d->volume_sampler, VK_FILTER_LINEAR)) return 0;
+    if (!d->dsl && !(d->dsl = vfog_dsl_make())) return 0;
+    if (!d->pl && !(d->pl = vfog_pl_make(d->dsl))) return 0;
+    if (d->pipe && d->format == fmt) return 1;
+    VkPipeline pipe = vfog_pipe_make(fmt, vfog_apply_spv, vfog_apply_spv_size, d->pl);
+    if (!pipe) return 0;
+    vfog_direct_retire_pipeline(d, d->pipe);
+    d->pipe = pipe;
+    d->format = fmt;
+    return 1;
+}
+
+/* The direct slot's inject layout and pipeline, made on demand. 0 on failure. */
+static int vfog_direct_inject_objects(struct VfogDirectSlot* d) {
+    if (!d) return 0;
+    if (!d->dsl_inject && !(d->dsl_inject = vfog_inject_dsl_make())) return 0;
+    if (!d->pl_inject && !(d->pl_inject = vfog_inject_pl_make(d->dsl_inject))) return 0;
+    if (!d->pipe_inject && !(d->pipe_inject = vfog_inject_pipe_make(d->pl_inject))) return 0;
+    return 1;
+}
+
+/* The direct slot's integrate layout and pipeline, made on demand. 0 on failure. */
+static int vfog_direct_integrate_objects(struct VfogDirectSlot* d) {
+    if (!d) return 0;
+    if (!d->dsl_integrate && !(d->dsl_integrate = vfog_integrate_dsl_make())) return 0;
+    if (!d->pl_integrate && !(d->pl_integrate = vfog_integrate_pl_make(d->dsl_integrate))) return 0;
+    if (!d->pipe_integrate && !(d->pipe_integrate = vfog_integrate_pipe_make(d->pl_integrate))) return 0;
+    return 1;
+}
+
+/* The direct slot's shaft layouts and pipelines of the scene format, made on demand. 0 on failure. */
+static int vfog_direct_shaft_objects(struct VfogDirectSlot* d, VkFormat fmt) {
+    if (!d) return 0;
+    if (!d->shaft_sampler && !vfog_sampler_make(&d->shaft_sampler, VK_FILTER_LINEAR)) return 0;
+    if (!d->dsl_shaft && !(d->dsl_shaft = vfog_shaft_dsl_make())) return 0;
+    if (!d->pl_shaft && !(d->pl_shaft = vfog_shaft_pl_make(d->dsl_shaft))) return 0;
+    if (!d->pipe_shaft &&
+        !(d->pipe_shaft = vfog_compute_pipe_make(vfog_shaft_spv, vfog_shaft_spv_size, d->pl_shaft)))
+        return 0;
+    if (!d->dsl_shaft_apply && !(d->dsl_shaft_apply = vfog_shaft_apply_dsl_make())) return 0;
+    if (!d->pl_shaft_apply && !(d->pl_shaft_apply = vfog_shaft_apply_pl_make(d->dsl_shaft_apply))) return 0;
+    if (d->pipe_shaft_apply && d->shaft_apply_format == fmt) return 1;
+    VkPipeline pipe = vfog_pipe_make(fmt, vfog_shaft_apply_spv, vfog_shaft_apply_spv_size, d->pl_shaft_apply);
+    if (!pipe) return 0;
+    vfog_direct_retire_pipeline(d, d->pipe_shaft_apply);
+    d->pipe_shaft_apply = pipe;
+    d->shaft_apply_format = fmt;
+    return 1;
+}
+
+/* One borrowed target during a direct vfog recording: its tracked layout and aspect. */
+typedef struct {
+    VkImage image;
+    VkImageLayout entry, cur;
+    VkImageAspectFlags aspect;
+    int tracked;
+} VfogDirectTarget;
+
+/* One transition of an image with a barrier recorded straight into cb. */
+static void vfog_direct_barrier(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect,
+                                VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkImageLayout from,
+                                VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access, VkImageLayout to) {
+    VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                               .srcStageMask = src_stage,
+                               .srcAccessMask = src_access,
+                               .dstStageMask = dst_stage,
+                               .dstAccessMask = dst_access,
+                               .oldLayout = from,
+                               .newLayout = to,
+                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .image = img,
+                               .subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, 1}};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                          .imageMemoryBarrierCount = 1,
+                          .pImageMemoryBarriers = &b};
+    vkCmdPipelineBarrier2(cb, &d);
+}
+
+/* Moves a borrowed target to a layout for a direct use and remembers its current layout. */
+static void vfog_direct_target_use(VkCommandBuffer cb, VfogDirectTarget* target, VkImageLayout want,
+                                   VkPipelineStageFlags2 stage, VkAccessFlags2 access) {
+    if (!target->tracked || target->cur == want) return;
+    vfog_direct_barrier(cb, target->image, target->aspect, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                        VFOG_DIRECT_SRC_ACCESS, target->cur, stage, access, want);
+    target->cur = want;
+}
+
+/* Returns a borrowed target to the layout it had on entry, when the pass moved it. */
+static void vfog_direct_target_restore(VkCommandBuffer cb, VfogDirectTarget* target) {
+    if (!target->tracked || target->cur == target->entry) return;
+    vfog_direct_barrier(cb, target->image, target->aspect, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                        VFOG_DIRECT_SRC_ACCESS, target->cur, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                        VFOG_DIRECT_SRC_ACCESS, target->entry);
+    target->cur = target->entry;
+}
+
+/* The image aspect of a depth target format. */
+static VkImageAspectFlags vfog_direct_depth_aspect(VkFormat fmt) {
+    if (fmt == VK_FORMAT_D24_UNORM_S8_UINT || fmt == VK_FORMAT_D32_SFLOAT_S8_UINT)
+        return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    return VK_IMAGE_ASPECT_DEPTH_BIT;
+}
+
+/* Clears the 1x1 fallback depth image and moves it to SHADER_READ_ONLY on its first direct use. */
+static void vfog_direct_fallback_use(VkCommandBuffer cb) {
+    VfogImage* image = &g_vfog_direct.fallback;
+    if (image->init) return;
+    vfog_direct_barrier(cb, image->img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const VkClearDepthStencilValue farthest = {1.0f, 0}; /* not far: windef.h defines it away */
+    const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    vkCmdClearDepthStencilImage(cb, image->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &farthest, 1, &range);
+    vfog_direct_barrier(cb, image->img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    image->init = 1;
+}
+
+/* One line at a direct-path history cut, at most once in VFOG_LOG_FRAMES frames. */
+static void vfog_direct_cut_log(float dist, float angle) {
+    if (g_vfog_direct.cut_valid && g_vk_present - g_vfog_direct.cut_frame < VFOG_LOG_FRAMES) return;
+    g_vfog_direct.cut_valid = 1;
+    g_vfog_direct.cut_frame = g_vk_present;
+    LOG("vfog: fog history cut: distance=%g angle=%g\n", (double)dist, (double)angle);
+}
+
+/* Cascade i's matrix with its captured map's depth rule and viewport folded in, and the compare sign from the sun. */
+static int vfog_direct_cascade_matrix(const AsagiriEffectVfogLit* lit, const AsagiriEffectVfogMap* map, int i,
+                                      float out[16], int* sign) {
+    if (!lit || !map || !out || !sign) return 0;
+    *sign = 0;
+    if (i < 0 || i >= VFOG_CASCADE_MAX || !lit->cascade_ok || !map->valid) return 0;
+    if (!vfog_cascade_fold(lit->cascade_m[i], map->viewport, map->width, map->height, map->depth_translate,
+                           map->depth_scale, out))
+        return 0;
+    *sign = vfog_cascade_depth_sign(out, lit->e19, lit->sun_dir);
+    return 1;
+}
+
+/* The tinted sun colour of the direct shaft passes, as vfog_shaft_tint of the legacy path. */
+static void vfog_direct_shaft_tint(const float sun_colour[3], float saturation, float out[3]) {
+    vfog_tint(sun_colour, saturation, 0.0f, 1.0f, out);
+}
+
+/* The preparations of one direct vfog recording: views, descriptor sets, uniform slices and the history flags. */
+typedef struct {
+    VkImageView color_view, depth_view;
+    VkImageView cascade_view[VFOG_CASCADE_MAX];
+    int cascade_ok[VFOG_CASCADE_MAX];
+    int cascade_flags;
+    int light_on, light_debug, debug;
+    int shadow_on;
+    uint32_t cur;
+    int dir_ok;
+    float dir[3];
+    VkDescriptorSet inject_set, integrate_set, apply_set;
+    VkBuffer inject_buf, apply_buf;
+    VkDeviceSize inject_off, apply_off;
+} VfogDirectPlan;
+
+/* Fills the inject uniform from the captured lit draw and the direct history, and advances the history flags. */
+static void vfog_direct_fill_inject(const AsagiriEffectFrameState* s, VfogDirectPlan* plan, VfogInject* uniform) {
+    const AsagiriEffectVfogLit* lit = &s->vfog_lit;
+    const uint32_t frame = g_vfog_direct.inject_frames;
+    const uint32_t cur = frame & 1u;
+    const int fresh = g_vfog_direct.new_images;
+    plan->cur = cur;
+    float density, falloff, saturation, temperature, brightness, light, anisotropy, haze;
+    float shaft_density, shaft_saturation;
+    __atomic_load((const float*)&g_settings.volumetric_fog_density, &density, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.volumetric_fog_height_falloff, &falloff, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.volumetric_fog_saturation, &saturation, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.volumetric_fog_color_temperature, &temperature, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.volumetric_fog_brightness, &brightness, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.volumetric_light_strength, &light, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.volumetric_light_anisotropy, &anisotropy, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.volumetric_light_haze, &haze, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.volumetric_light_shaft_density, &shaft_density, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.volumetric_light_shaft_saturation, &shaft_saturation, __ATOMIC_RELAXED);
+    const u64 now = plat_ns();
+    if (!g_vfog_direct.clock_started) {
+        g_vfog_direct.clock_started = 1;
+        g_vfog_direct.clock_start = now;
+    }
+    const double seconds = (double)(now - g_vfog_direct.clock_start) / 1e9;
+    float offset[3];
+    vfog_noise_offset(seconds, offset);
+    float dir[3];
+    const int dir_ok = vfog_view_dir(lit->m, lit->e19, dir);
+    plan->dir_ok = dir_ok;
+    for (int i = 0; i < 3; ++i) plan->dir[i] = dir_ok ? dir[i] : 0.0f;
+    int have = g_vfog_direct.have_history && !fresh && dir_ok;
+    float prev_inv[16];
+    memset(prev_inv, 0, sizeof prev_inv);
+    if (have) {
+        if (!vfog_mat4_inverse(g_vfog_direct.prev_m, prev_inv)) {
+            have = 0;
+            vfog_direct_warn(VFOG_DIRECT_SAY_INVERSE, "the previous M has no inverse; the fog history is dropped");
+        } else {
+            const float dx = lit->e19[0] - g_vfog_direct.prev_e19[0];
+            const float dy = lit->e19[1] - g_vfog_direct.prev_e19[1];
+            const float dz = lit->e19[2] - g_vfog_direct.prev_e19[2];
+            const float cut_dist = sqrtf(dx * dx + dy * dy + dz * dz);
+            float dot = g_vfog_direct.prev_dir[0] * dir[0] + g_vfog_direct.prev_dir[1] * dir[1] +
+                        g_vfog_direct.prev_dir[2] * dir[2];
+            dot = dot < -1.0f ? -1.0f : (dot > 1.0f ? 1.0f : dot);
+            const float cut_angle = acosf(dot) * (180.0f / 3.14159265358979323846f);
+            if (vfog_history_cut(g_vfog_direct.prev_e19, lit->e19, g_vfog_direct.prev_dir, dir)) {
+                have = 0;
+                vfog_direct_cut_log(cut_dist, cut_angle);
+            }
+        }
+    }
+    const float sun_scale = vfog_sun_scale(plan->light_on, light, lit->sun_intensity, lit->sun_dir);
+    const int sun_medium_on = vfog_sun_medium_on(plan->light_on, sun_scale);
+    const int sun_only = plan->light_on && plan->light_debug == VFOG_LIGHT_DEBUG_SUN_ONLY;
+    const float haze_sigma = vfog_haze_sigma(sun_medium_on ? haze : 0.0f);
+    const float shaft_sigma = vfog_shaft_sigma(sun_medium_on ? shaft_density : 0.0f);
+    g_vfog_direct.haze_sigma = haze_sigma;
+    g_vfog_direct.shaft_sigma = shaft_sigma;
+    const int inject_debug = plan->light_debug <= VFOG_LIGHT_DEBUG_SUN_SHADOW ? plan->light_debug : 0;
+    float tinted[3], shaft_tinted[3];
+    vfog_tint(lit->c, saturation, temperature, brightness, tinted);
+    vfog_direct_shaft_tint(lit->sun_colour, shaft_saturation, shaft_tinted);
+    memset(uniform, 0, sizeof *uniform);
+    uniform->light_debug[0] = (float)(plan->light_on ? inject_debug : 0);
+    uniform->haze[0] = haze_sigma;
+    uniform->shaft[3] = shaft_sigma;
+    uniform->c[0] = sun_only ? 0.0f : tinted[0];
+    uniform->c[1] = sun_only ? 0.0f : tinted[1];
+    uniform->c[2] = sun_only ? 0.0f : tinted[2];
+    uniform->c[3] = lit->c[3];
+    memcpy(uniform->e64, lit->e64, sizeof uniform->e64);
+    memcpy(uniform->e19, lit->e19, sizeof uniform->e19);
+    memcpy(uniform->m, lit->m, sizeof uniform->m);
+    memcpy(uniform->viewport, lit->viewport, sizeof uniform->viewport);
+    uniform->settings[0] = density;
+    uniform->settings[1] = falloff;
+    uniform->settings[2] = lit->floor_value;
+    uniform->settings[3] = 1.0f;
+    for (int i = 0; i < 3; ++i) {
+        uniform->offset[i] = offset[i];
+        uniform->prev_e19[i] = g_vfog_direct.prev_e19[i];
+        uniform->sun_dir[i] = sun_scale > 0.0f ? lit->sun_dir[i] : 0.0f;
+        uniform->sun_colour[i] =
+            sun_scale > 0.0f && isfinite(lit->sun_colour[i]) ? lit->sun_colour[i] : 0.0f;
+        uniform->shaft[i] = sun_scale > 0.0f && isfinite(shaft_tinted[i]) ? shaft_tinted[i] : 0.0f;
+    }
+    uniform->sun_dir[3] = anisotropy;
+    uniform->sun_colour[3] = sun_scale;
+    uniform->prev_e19[3] = g_vfog_direct.prev_far;
+    memcpy(uniform->prev_inv_m, prev_inv, sizeof uniform->prev_inv_m);
+    uniform->history[0] = vfog_jitter(frame);
+    uniform->history[1] = have ? 1.0f : 0.0f;
+    if (plan->shadow_on && plan->cascade_flags) {
+        for (int i = 0; i < VFOG_CASCADE_MAX; ++i) {
+            int sign = 0;
+            float m[16];
+            if (!plan->cascade_ok[i] || !vfog_direct_cascade_matrix(lit, &s->vfog_map[i], i, m, &sign)) continue;
+            memcpy(uniform->cascade_m[i], m, sizeof m);
+            uniform->cascade_b[1 + i] = (float)sign;
+        }
+        uniform->cascade_a[0] = lit->cascade_reach;
+        uniform->cascade_a[1] = (float)lit->cascade_count;
+        uniform->cascade_a[2] = lit->cascade_split[0];
+        uniform->cascade_a[3] = lit->cascade_split[1];
+        uniform->cascade_b[0] = lit->cascade_split[2];
+        uniform->cascade_b[3] = (float)plan->cascade_flags;
+    }
+}
+
+/* Fills the apply uniform from the captured lit draw and the haze and shaft extinctions of this frame. */
+static void vfog_direct_fill_scene(const AsagiriEffectFrameState* s, VfogScene* uniform) {
+    const AsagiriEffectVfogLit* lit = &s->vfog_lit;
+    memset(uniform, 0, sizeof *uniform);
+    memcpy(uniform->c, lit->c, sizeof uniform->c);
+    memcpy(uniform->e64, lit->e64, sizeof uniform->e64);
+    memcpy(uniform->e19, lit->e19, sizeof uniform->e19);
+    memcpy(uniform->m, lit->m, sizeof uniform->m);
+    memcpy(uniform->viewport, lit->viewport, sizeof uniform->viewport);
+    uniform->floorv[0] = lit->floor_value;
+    uniform->floorv[1] = 1.0f;
+    uniform->floorv[2] = g_vfog_direct.haze_sigma + g_vfog_direct.shaft_sigma;
+    if (g_perf_shaders_4k & PERF_4K_FRAGMENT) {
+        const float far_dist = vfog_far(uniform->e64[1]);
+        if (far_dist > VFOG_NEAR) uniform->floorv[3] = VFOG_SLICES / logf(far_dist / VFOG_NEAR);
+    }
+}
+
+/* Prepares views, descriptors, uniform slices and the history flags before any command is recorded. 0 on refusal. */
+static int vfog_direct_prepare(AsagiriEffectCtx* ctx, struct VfogDirectSlot* d, const AsagiriEffectTargets* t,
+                               const AsagiriEffectFrameState* s, VfogDirectPlan* plan) {
+    const AsagiriEffectTarget* sc = &t->scene_color;
+    const AsagiriEffectTarget* sd = &t->scene_depth;
+    if (!vfog_direct_objects(d, sc->format) || !vfog_direct_inject_objects(d) ||
+        !vfog_direct_integrate_objects(d) || !vfog_direct_images_ensure()) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_VIEW, "direct record skipped: the fog objects could not be made");
+        return 0;
+    }
+    const int light_on = __atomic_load_n(&g_settings.volumetric_light, __ATOMIC_RELAXED) != 0;
+    int light_debug = vfog_light_debug(__atomic_load_n(&g_settings.volumetric_light_debug_view, __ATOMIC_RELAXED));
+    if (vfog_history_drop(g_vfog_direct.light_on, light_on, g_vfog_direct.light_debug, light_debug))
+        g_vfog_direct.have_history = 0;
+    g_vfog_direct.light_on = light_on;
+    g_vfog_direct.light_debug = light_debug;
+    plan->light_on = light_on;
+    plan->light_debug = light_debug;
+    int debug = vfog_debug_mode(__atomic_load_n(&g_settings.volumetric_fog_debug_view, __ATOMIC_RELAXED));
+    if (light_on && light_debug == VFOG_LIGHT_DEBUG_SUN_ONLY) debug = VFOG_DEBUG_FOG_ONLY;
+    else if (light_on && light_debug == VFOG_LIGHT_DEBUG_SUN_SHADOW) debug = VFOG_DEBUG_SUN_SHADOW;
+    plan->debug = debug;
+    plan->color_view = asagiri_effects_view(ctx, sc->image, sc->format, VK_IMAGE_ASPECT_COLOR_BIT);
+    plan->depth_view = asagiri_effects_view(ctx, sd->image, sd->format, VK_IMAGE_ASPECT_DEPTH_BIT);
+    if (!plan->color_view || !plan->depth_view) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_VIEW, "direct record skipped: an image view could not be made");
+        return 0;
+    }
+    int shadow_setting, shadows_setting;
+    __atomic_load((const int*)&g_settings.volumetric_light_shadow, &shadow_setting, __ATOMIC_RELAXED);
+    __atomic_load((const int*)&g_settings.shadows, &shadows_setting, __ATOMIC_RELAXED);
+    float light;
+    __atomic_load((const float*)&g_settings.volumetric_light_strength, &light, __ATOMIC_RELAXED);
+    const float sun_scale = vfog_sun_scale(light_on, light, s->vfog_lit.sun_intensity, s->vfog_lit.sun_dir);
+    const int sun_medium_on = vfog_sun_medium_on(light_on, sun_scale);
+    const int shadow_on = light_on &&
+                          (sun_medium_on || light_debug == VFOG_LIGHT_DEBUG_SUN_SHADOW) && shadow_setting &&
+                          shadows_setting && s->vfog_lit.cascade_ok;
+    plan->shadow_on = shadow_on;
+    int flags = 0;
+    for (int i = 0; i < VFOG_CASCADE_MAX; ++i) {
+        plan->cascade_ok[i] = 0;
+        plan->cascade_view[i] = VK_NULL_HANDLE;
+        const AsagiriEffectTarget* ct = &t->shadow_cascade[i];
+        const AsagiriEffectVfogMap* map = &s->vfog_map[i];
+        if (!shadow_on || !map->valid || !ct->valid || !ct->image || !ct->width || !ct->height ||
+            ct->format == VK_FORMAT_UNDEFINED || ct->layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+            continue;
+        if (ct->width != map->width || ct->height != map->height) continue;
+        const VkImageView view = asagiri_effects_view(ctx, ct->image, ct->format, VK_IMAGE_ASPECT_DEPTH_BIT);
+        if (!view) continue;
+        plan->cascade_view[i] = view;
+        plan->cascade_ok[i] = 1;
+        flags |= i == 0 ? VFOG_CASCADE_FLAG_MAP0 : VFOG_CASCADE_FLAG_MAP1;
+    }
+    plan->cascade_flags = flags;
+    if (!vfog_direct_fallback_ensure()) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_VIEW, "direct record skipped: the fallback depth view could not be made");
+        return 0;
+    }
+    const VkImageView fallback = g_vfog_direct.fallback.view;
+    for (int i = 0; i < VFOG_CASCADE_MAX; ++i)
+        if (!plan->cascade_ok[i]) plan->cascade_view[i] = fallback;
+    VfogInject inject_uniform;
+    vfog_direct_fill_inject(s, plan, &inject_uniform);
+    VfogScene scene_uniform;
+    vfog_direct_fill_scene(s, &scene_uniform);
+    plan->inject_set = asagiri_effects_desc_alloc(ctx, d->dsl_inject);
+    plan->integrate_set = asagiri_effects_desc_alloc(ctx, d->dsl_integrate);
+    plan->apply_set = asagiri_effects_desc_alloc(ctx, d->dsl);
+    if (!plan->inject_set || !plan->integrate_set || !plan->apply_set) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_SET, "direct record skipped: a descriptor set could not be allocated");
+        return 0;
+    }
+    if (!asagiri_effects_ubo_write(ctx, &inject_uniform, sizeof inject_uniform, &plan->inject_buf,
+                                   &plan->inject_off) ||
+        !asagiri_effects_ubo_write(ctx, &scene_uniform, sizeof scene_uniform, &plan->apply_buf, &plan->apply_off)) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_SET, "direct record skipped: the uniform buffer slice could not be made");
+        return 0;
+    }
+    const uint32_t cur = plan->cur;
+    VfogImage* current = &g_vfog_direct.density[cur];
+    VfogImage* history = &g_vfog_direct.density[1u - cur];
+    vk_set_write_ubo(plan->inject_set, VFOG_INJECT_SCENE_BINDING, plan->inject_buf, plan->inject_off,
+                     sizeof inject_uniform);
+    vfog_set_write_storage(plan->inject_set, VFOG_INJECT_VOLUME_BINDING, current->view);
+    vfog_set_write_sampled(plan->inject_set, VFOG_INJECT_HISTORY_BINDING, d->volume_sampler, history->view,
+                           VK_IMAGE_LAYOUT_GENERAL);
+    vfog_set_write_sampled(plan->inject_set, VFOG_INJECT_CASCADE0_BINDING, d->sampler, plan->cascade_view[0],
+                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    vfog_set_write_sampled(plan->inject_set, VFOG_INJECT_CASCADE1_BINDING, d->sampler, plan->cascade_view[1],
+                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    vfog_set_write_sampled(plan->integrate_set, VFOG_INTEGRATE_DENSITY_BINDING, d->volume_sampler, current->view,
+                           VK_IMAGE_LAYOUT_GENERAL);
+    vfog_set_write_storage(plan->integrate_set, VFOG_INTEGRATE_VOLUME_BINDING, g_vfog_direct.integrated.view);
+    vfog_set_write_sampled(plan->apply_set, VFOG_SAMPLER_BINDING, d->sampler, plan->depth_view,
+                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    vk_set_write_ubo(plan->apply_set, VFOG_SCENE_BINDING, plan->apply_buf, plan->apply_off, sizeof scene_uniform);
+    vfog_set_write_sampled(plan->apply_set, VFOG_VOLUME_BINDING, d->volume_sampler, current->view,
+                           VK_IMAGE_LAYOUT_GENERAL);
+    vfog_set_write_sampled(plan->apply_set, VFOG_INTEGRATED_BINDING, d->volume_sampler,
+                           g_vfog_direct.integrated.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return 1;
+}
+
+/* Records the inject compute dispatch of the direct path and advances the history to this frame. */
+static void vfog_direct_record_inject(VkCommandBuffer cb, const AsagiriEffectFrameState* s,
+                                      struct VfogDirectSlot* d, const VfogDirectPlan* plan) {
+    const uint32_t cur = plan->cur;
+    VfogImage* current = &g_vfog_direct.density[cur];
+    VfogImage* history = &g_vfog_direct.density[1u - cur];
+    if (!current->init) {
+        vfog_direct_barrier(cb, current->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                            VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
+        current->init = 1;
+    }
+    if (!history->init) {
+        vfog_direct_barrier(cb, history->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                            VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
+        history->init = 1;
+    }
+    vfog_direct_barrier(cb, current->img, VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL);
+    vfog_direct_barrier(cb, history->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL);
+    VkMemoryBarrier2 host_barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                     .srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                                     .srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT,
+                                     .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                     .dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT};
+    VkDependencyInfo host_dep = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &host_barrier};
+    vkCmdPipelineBarrier2(cb, &host_dep);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d->pipe_inject);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d->pl_inject, 0, 1, &plan->inject_set, 0, NULL);
+    vkCmdDispatch(cb, (VFOG_GRID_X + VFOG_INJECT_GROUP - 1u) / VFOG_INJECT_GROUP,
+                  (VFOG_GRID_Y + VFOG_INJECT_GROUP - 1u) / VFOG_INJECT_GROUP, 1);
+    vfog_direct_barrier(cb, current->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    const AsagiriEffectVfogLit* lit = &s->vfog_lit;
+    memcpy(g_vfog_direct.prev_m, lit->m, sizeof g_vfog_direct.prev_m);
+    for (int i = 0; i < 3; ++i) g_vfog_direct.prev_e19[i] = lit->e19[i];
+    g_vfog_direct.prev_far = vfog_far(lit->e64[1]);
+    if (plan->dir_ok)
+        for (int i = 0; i < 3; ++i) g_vfog_direct.prev_dir[i] = plan->dir[i];
+    const int history_drop = vfog_history_drop(plan->light_on, plan->light_on, plan->light_debug, plan->light_debug);
+    g_vfog_direct.have_history = plan->dir_ok && !history_drop;
+    g_vfog_direct.inject_frames++;
+    g_vfog_direct.cur = cur;
+    g_vfog_direct.new_images = 0;
+}
+
+/* Records the integrate compute dispatch of the direct path into cb. */
+static void vfog_direct_record_integrate(VkCommandBuffer cb, const AsagiriEffectFrameState* s,
+                                         struct VfogDirectSlot* d, const VfogDirectPlan* plan) {
+    vfog_direct_barrier(cb, g_vfog_direct.integrated.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL);
+    VfogRange range;
+    memset(&range, 0, sizeof range);
+    range.range[0] = VFOG_NEAR;
+    range.range[1] = vfog_far(s->vfog_lit.e64[1]);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d->pipe_integrate);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d->pl_integrate, 0, 1, &plan->integrate_set, 0, NULL);
+    vkCmdPushConstants(cb, d->pl_integrate, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof range, &range);
+    vkCmdDispatch(cb, (VFOG_GRID_X + VFOG_INJECT_GROUP - 1u) / VFOG_INJECT_GROUP,
+                  (VFOG_GRID_Y + VFOG_INJECT_GROUP - 1u) / VFOG_INJECT_GROUP, 1);
+    vfog_direct_barrier(cb, g_vfog_direct.integrated.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+/* Records the fullscreen fog apply into the borrowed scene colour inside a dynamic rendering pass. */
+static void vfog_direct_record_apply(VkCommandBuffer cb, struct VfogDirectSlot* d, const VfogDirectPlan* plan,
+                                     uint32_t width, uint32_t height) {
+    VkMemoryBarrier2 uniform_barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                        .srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                                        .srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT,
+                                        .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                        .dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT};
+    VkDependencyInfo uniform_dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                    .memoryBarrierCount = 1,
+                                    .pMemoryBarriers = &uniform_barrier};
+    vkCmdPipelineBarrier2(cb, &uniform_dep);
+    VkRenderingAttachmentInfo at = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                    .imageView = plan->color_view,
+                                    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRect2D sc = {{0, 0}, {width, height}};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                          .renderArea = sc,
+                          .layerCount = 1,
+                          .colorAttachmentCount = 1,
+                          .pColorAttachments = &at};
+    VkViewport vp = {0, 0, (float)width, (float)height, 0, 1};
+    VfogPush push;
+    memset(&push, 0, sizeof push);
+    push.mode[0] = (uint32_t)plan->debug;
+    vkCmdBeginRendering(cb, &ri);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->pipe);
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->pl, 0, 1, &plan->apply_set, 0, NULL);
+    vkCmdPushConstants(cb, d->pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRendering(cb);
+}
+
+/* Direct shaft image to GENERAL for the compute storage writes. */
+static void vfog_direct_shaft_use_general(VkCommandBuffer cb) {
+    VkPipelineStageFlags2 src_stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    VkAccessFlags2 src_access = 0;
+    VkImageLayout from = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (g_vfog_direct.shaft_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        src_stage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        src_access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        from = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    } else if (g_vfog_direct.shaft_layout == VK_IMAGE_LAYOUT_GENERAL) {
+        src_stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        src_access = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        from = VK_IMAGE_LAYOUT_GENERAL;
+    }
+    vfog_direct_barrier(cb, g_vfog_direct.shaft.img, VK_IMAGE_ASPECT_COLOR_BIT, src_stage, src_access, from,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL);
+    g_vfog_direct.shaft_layout = VK_IMAGE_LAYOUT_GENERAL;
+}
+
+/* Direct shaft image to SHADER_READ_ONLY for the composite sampled read. */
+static void vfog_direct_shaft_use_sampled(VkCommandBuffer cb) {
+    VkPipelineStageFlags2 src_stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    VkAccessFlags2 src_access = 0;
+    VkImageLayout from = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (g_vfog_direct.shaft_layout == VK_IMAGE_LAYOUT_GENERAL) {
+        src_stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        src_access = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        from = VK_IMAGE_LAYOUT_GENERAL;
+    } else if (g_vfog_direct.shaft_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        return;
+    }
+    vfog_direct_barrier(cb, g_vfog_direct.shaft.img, VK_IMAGE_ASPECT_COLOR_BIT, src_stage, src_access, from,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    g_vfog_direct.shaft_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
+/* Records the optional direct screen-space shafts into cb. */
+static void vfog_direct_record_shaft(VkCommandBuffer cb, const AsagiriEffectTargets* t,
+                                     const AsagiriEffectFrameState* s, struct VfogDirectSlot* d,
+                                     const VfogDirectPlan* plan) {
+    if (g_vfog_direct.shaft_disabled) return;
+    const AsagiriEffectVfogLit* lit = &s->vfog_lit;
+    const int shafts_setting = __atomic_load_n(&g_settings.volumetric_light_shafts, __ATOMIC_RELAXED);
+    float strength, light;
+    __atomic_load((const float*)&g_settings.volumetric_light_shaft_strength, &strength, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.volumetric_light_strength, &light, __ATOMIC_RELAXED);
+    const int shafts_view = plan->light_on && plan->light_debug == VFOG_LIGHT_DEBUG_SHAFTS;
+    const float sun_scale = vfog_sun_scale(plan->light_on, light, lit->sun_intensity, lit->sun_dir);
+    float vp[16];
+    float to_sun[3] = {0.0f, 0.0f, 0.0f};
+    const int vp_ok = vfog_mat4_inverse(lit->m, vp);
+    const int sky_fresh = s->vfog_sky.valid;
+    const int to_sun_ok = sky_fresh && vfog_shaft_to_sun(s->vfog_sky.sun_dir, to_sun);
+    float ndc[2] = {0.0f, 0.0f};
+    float w = 0.0f;
+    float fade = 0.0f;
+    const int sun_ndc_ok = vp_ok && to_sun_ok && vfog_shaft_sun_ndc(vp, to_sun, ndc, &w);
+    if (sun_ndc_ok) fade = vfog_shaft_behind_fade(w) * vfog_shaft_offscreen_fade(ndc[0], ndc[1]);
+    int run = vfog_shaft_should_run(shafts_setting, plan->light_on, strength, sun_scale, fade);
+    const float scene_w = (float)t->scene_color.width;
+    const float scene_h = (float)t->scene_color.height;
+    float sun_uv[2] = {0.5f, 0.5f};
+    float scene_sun_uv[2] = {0.5f, 0.5f};
+    float scene_sun_raw[2] = {0.5f, 0.5f};
+    if (run) {
+        float sun_w = 0.0f;
+        vfog_shaft_sun_uv(vp, to_sun, sun_uv, &sun_w);
+        if (!vfog_shaft_scene_uv(lit->viewport, sun_uv, scene_w, scene_h, scene_sun_uv)) run = 0;
+        const float raw_uv[2] = {ndc[0] * 0.5f + 0.5f, ndc[1] * 0.5f + 0.5f};
+        if (!vfog_shaft_scene_uv(lit->viewport, raw_uv, scene_w, scene_h, scene_sun_raw)) run = 0;
+    }
+    if (!run && !shafts_view) return;
+    if (!vfog_direct_shaft_objects(d, t->scene_color.format) ||
+        !vfog_direct_shaft_image_ensure(t->scene_color.width, t->scene_color.height)) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_SHAFT, "shafts skipped: the shaft objects could not be made");
+        return;
+    }
+    float colour[3] = {0.0f, 0.0f, 0.0f};
+    float gain = 0.0f;
+    if (run) {
+        float saturation;
+        __atomic_load((const float*)&g_settings.volumetric_light_shaft_saturation, &saturation, __ATOMIC_RELAXED);
+        float tinted[3];
+        vfog_direct_shaft_tint(lit->sun_colour, saturation, tinted);
+        for (int i = 0; i < 3; ++i) colour[i] = isfinite(tinted[i]) ? tinted[i] : 0.0f;
+        const float sun = isfinite(sun_scale) ? sun_scale : 0.0f;
+        gain = strength * fade * sun;
+    }
+    const float keep = shafts_view ? 0.0f : 1.0f;
+    const float inv_sum = run ? vfog_shaft_inv_weight_sum(VFOG_SHAFT_SAMPLES, VFOG_SHAFT_DECAY) : 0.0f;
+    AsagiriEffectCtx* ctx = asagiri_effects_ctx();
+    VkDescriptorSet compute_set = VK_NULL_HANDLE;
+    if (run) {
+        compute_set = asagiri_effects_desc_alloc(ctx, d->dsl_shaft);
+        if (!compute_set) {
+            vfog_direct_warn(VFOG_DIRECT_SAY_SET, "shafts skipped: a descriptor set could not be allocated");
+            return;
+        }
+        vfog_set_write_sampled(compute_set, VFOG_SHAFT_DEPTH_BINDING, d->sampler, plan->depth_view,
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        vfog_set_write_storage(compute_set, VFOG_SHAFT_OUT_BINDING, g_vfog_direct.shaft.view);
+    }
+    VkDescriptorSet apply_set = asagiri_effects_desc_alloc(ctx, d->dsl_shaft_apply);
+    if (!apply_set) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_SET, "shafts skipped: a descriptor set could not be allocated");
+        return;
+    }
+    vfog_set_write_sampled(apply_set, VFOG_SHAFT_APPLY_BINDING, d->shaft_sampler, g_vfog_direct.shaft.view,
+                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (run) {
+        VfogShaftPush push;
+        memset(&push, 0, sizeof push);
+        push.p[0] = scene_sun_uv[0];
+        push.p[1] = scene_sun_uv[1];
+        push.p[2] = inv_sum;
+        push.p[3] = (float)t->scene_color.width / (float)t->scene_color.height;
+        push.sun[0] = scene_sun_raw[0];
+        push.sun[1] = scene_sun_raw[1];
+        vfog_direct_shaft_use_general(cb);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d->pipe_shaft);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d->pl_shaft, 0, 1, &compute_set, 0, NULL);
+        vkCmdPushConstants(cb, d->pl_shaft, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+        vkCmdDispatch(cb, (g_vfog_direct.shaft_w + VFOG_SHAFT_GROUP - 1u) / VFOG_SHAFT_GROUP,
+                      (g_vfog_direct.shaft_h + VFOG_SHAFT_GROUP - 1u) / VFOG_SHAFT_GROUP, 1);
+        vfog_direct_shaft_use_sampled(cb);
+    } else {
+        vfog_direct_shaft_use_sampled(cb);
+    }
+    vfog_direct_barrier(cb, t->scene_color.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo at = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                    .imageView = plan->color_view,
+                                    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRect2D sc = {{0, 0}, {t->scene_color.width, t->scene_color.height}};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                          .renderArea = sc,
+                          .layerCount = 1,
+                          .colorAttachmentCount = 1,
+                          .pColorAttachments = &at};
+    VkViewport vpe = {0, 0, scene_w, scene_h, 0, 1};
+    VfogShaftApplyPush apush;
+    memset(&apush, 0, sizeof apush);
+    apush.colour[0] = colour[0];
+    apush.colour[1] = colour[1];
+    apush.colour[2] = colour[2];
+    apush.colour[3] = keep;
+    apush.flags[0] = run ? 1.0f : 0.0f;
+    apush.flags[1] = gain;
+    apush.flags[2] = VFOG_SHAFT_ADD_MAX;
+    vkCmdBeginRendering(cb, &ri);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->pipe_shaft_apply);
+    vkCmdSetViewport(cb, 0, 1, &vpe);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->pl_shaft_apply, 0, 1, &apply_set, 0, NULL);
+    vkCmdPushConstants(cb, d->pl_shaft_apply, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof apush, &apush);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRendering(cb);
+}
+
+/* Validates the borrowed targets of one direct vfog recording: presence, formats, layouts, sizes and aliases. */
+static int vfog_direct_validate(const AsagiriEffectTargets* t) {
+    const AsagiriEffectTarget* sc = &t->scene_color;
+    const AsagiriEffectTarget* sd = &t->scene_depth;
+    if (!sc->valid || !sd->valid || !sc->image || !sd->image || !sc->width || !sc->height || !sd->width ||
+        !sd->height) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_MISSING,
+                         "direct record skipped: the scene color or depth target is missing or has no extent");
+        return 0;
+    }
+    if (sc->format == VK_FORMAT_UNDEFINED || sd->format == VK_FORMAT_UNDEFINED) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_FORMAT, "direct record skipped: a target format is unknown");
+        return 0;
+    }
+    if (sc->layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR || sd->layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_PRESENT, "direct record skipped: a target is in the present layout");
+        return 0;
+    }
+    if (sc->width != sd->width || sc->height != sd->height) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_SIZE,
+                         "direct record skipped: the scene color and depth targets are of different sizes");
+        return 0;
+    }
+    const AsagiriEffectTarget* c[VFOG_CASCADE_MAX] = {&t->shadow_cascade[0], &t->shadow_cascade[1]};
+    VkImage images[2 + VFOG_CASCADE_MAX] = {sc->image, sd->image, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    for (int i = 0; i < VFOG_CASCADE_MAX; ++i) {
+        if (!c[i]->valid || !c[i]->image) continue;
+        if (c[i]->layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+            vfog_direct_warn(VFOG_DIRECT_SAY_PRESENT, "direct record skipped: a target is in the present layout");
+            return 0;
+        }
+        images[2 + i] = c[i]->image;
+    }
+    for (int i = 0; i < 2 + VFOG_CASCADE_MAX; ++i)
+        for (int j = i + 1; j < 2 + VFOG_CASCADE_MAX; ++j)
+            if (images[i] && images[i] == images[j]) {
+                vfog_direct_warn(VFOG_DIRECT_SAY_ALIAS, "direct record skipped: two targets share one image");
+                return 0;
+            }
+    return 1;
+}
+
+int vk_vfog_direct_disabled(void) {
+    return __atomic_load_n(&g_vfog_direct.disabled, __ATOMIC_RELAXED) != 0;
+}
+
+int vk_vfog_record_direct(VkCommandBuffer cb, const AsagiriEffectTargets* t, const AsagiriEffectFrameState* s) {
+    if (!cb || !t || !s || !s->valid) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_NO_ARGS, "direct record skipped: missing command buffer, targets or frame state");
+        return 0;
+    }
+    if (!s->vfog_on) return 0;
+    if (!s->vfog_lit.valid) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_LIT, "direct record skipped: the lit draw state is missing");
+        return 0;
+    }
+    if (!vfog_direct_validate(t)) return 0;
+    AsagiriEffectCtx* ctx = asagiri_effects_ctx();
+    AsagiriEffectSlot* slot = asagiri_effects_active_slot(ctx);
+    if (!slot) {
+        vfog_direct_warn(VFOG_DIRECT_SAY_NO_SLOT, "direct record skipped: there is no active submission slot");
+        return 0;
+    }
+    struct VfogDirectSlot* d = vfog_direct_slot_ensure(slot);
+    if (!d) return 0;
+    VfogDirectPlan plan;
+    memset(&plan, 0, sizeof plan);
+    if (!vfog_direct_prepare(ctx, d, t, s, &plan)) return 0;
+    vfog_direct_fallback_use(cb);
+    const AsagiriEffectTarget* sc = &t->scene_color;
+    const AsagiriEffectTarget* sd = &t->scene_depth;
+    VfogDirectTarget color = {.image = sc->image,
+                              .entry = sc->layout,
+                              .cur = sc->layout,
+                              .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                              .tracked = 1};
+    VfogDirectTarget depth = {.image = sd->image,
+                              .entry = sd->layout,
+                              .cur = sd->layout,
+                              .aspect = vfog_direct_depth_aspect(sd->format),
+                              .tracked = 1};
+    VfogDirectTarget cascades[VFOG_CASCADE_MAX];
+    memset(cascades, 0, sizeof cascades);
+    for (int i = 0; i < VFOG_CASCADE_MAX; ++i) {
+        if (!plan.cascade_ok[i]) continue;
+        const AsagiriEffectTarget* ct = &t->shadow_cascade[i];
+        cascades[i] = (VfogDirectTarget){.image = ct->image,
+                                         .entry = ct->layout,
+                                         .cur = ct->layout,
+                                         .aspect = vfog_direct_depth_aspect(ct->format),
+                                         .tracked = 1};
+    }
+    vfog_direct_target_use(cb, &depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    for (int i = 0; i < VFOG_CASCADE_MAX; ++i)
+        if (plan.cascade_ok[i])
+            vfog_direct_target_use(cb, &cascades[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    vfog_direct_record_inject(cb, s, d, &plan);
+    vfog_direct_record_integrate(cb, s, d, &plan);
+    vfog_direct_target_use(cb, &color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                           VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                           VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    vfog_direct_record_apply(cb, d, &plan, sc->width, sc->height);
+    vfog_direct_record_shaft(cb, t, s, d, &plan);
+    for (int i = 0; i < VFOG_CASCADE_MAX; ++i)
+        if (plan.cascade_ok[i]) vfog_direct_target_restore(cb, &cascades[i]);
+    vfog_direct_target_restore(cb, &depth);
+    vfog_direct_target_restore(cb, &color);
+    return 1;
+}
