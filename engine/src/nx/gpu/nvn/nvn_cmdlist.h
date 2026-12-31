@@ -675,8 +675,8 @@ typedef struct {
 int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                const NvnAsagiriSerializer* ser);
 /* Minimum flat leaf byte length eligible for zero-copy CALL segment emission.
-   512 B skips tiny lists while zero-copying medium/large CALL leaves with zero decode reallocs. */
-#define NVN_ASAGIRI_ZERO_COPY_MIN_BYTES 512u
+   4 KiB avoids per-list decode overhead on small leaves (Probe #45a: 512 B saved 75 us ser but added 172 us decode). */
+#define NVN_ASAGIRI_ZERO_COPY_MIN_BYTES 4096u
 typedef struct {
     const NvnAsagiriBuffer* pinned; /* non-NULL: zero-copy flat leaf (data=pinned->data, length=pinned->used) */
     uint64_t handle;                /* pinned handle (nvn_list_ref owned) when pinned != NULL */
