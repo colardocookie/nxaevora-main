@@ -70,6 +70,7 @@
 #include "nx/gpu/nvn/nvn_replay_fast.h"
 #include "nx/gpu/nvn/nvn_params.h"
 #include "nx/gpu/nvn/nvn_native.h"
+#include "nx/gpu/nvn/nvn_objtab.h"
 #include "nx/gpu/nvn/diag/nvn_trace.h"
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/vk/upscaler_selftest.h"
@@ -1344,7 +1345,15 @@ int snx_main(int argc, char** argv) {
     int win_aff = win_affinity_parse(getenv("SNX_ARCEUS_WIN_AFFINITY"), &aff_bad);
     if (aff_bad) WARN("SNX_ARCEUS_WIN_AFFINITY expects 0, 1 or 2, keeping off\n");
     plat_affinity_init(win_aff);
+    {
+        int spin_bad = 0;
+        const char* kspin = getenv("SNX_ARCEUS_KERNEL_SPIN");
+        g_kernel_spin = kernel_spin_parse(kspin, &spin_bad);
+        if (spin_bad) WARN("kernel-spin: '%s' is not 0 or 1, off\n", kspin ? kspin : "");
+        else if (g_kernel_spin) LOG("kernel-spin: 1 (bounded cross-core pause spin in svcArbitrateLock)\n");
+    }
     kernel_init();
+    nvn_gt_profile_register_svc(kernel_sync_profile_set, kernel_sync_profile_take);
     dispatch_init();
     if (g_arm_mod) arm_dispatch_init();
     load_hints();

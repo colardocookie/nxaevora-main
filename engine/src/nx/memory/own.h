@@ -104,6 +104,7 @@ void own_watch_cancel(void);
 typedef struct {
     u64 acq_ns, acq_lock_ns, acq_wait_ns, acq_land_ns;
     u64 acq_calls, acq_fp, acq_hits;
+    u64 acq_fp_wide_read, acq_fp_large_reg, acq_fp_same_line;
 } OwnWatchProfile;
 void own_watch_profile_set(int on);
 void own_watch_profile_take(OwnWatchProfile* out);

@@ -41,10 +41,10 @@ enum {
     LIVE_REGION_SHIFT = 12,
     LIVE_REGION_SLOTS = 262144,
     LIVE_REGION_MASK = LIVE_REGION_SLOTS - 1,
-    LIVE_LINE_SHIFT = 6,
+    LIVE_LINE_SHIFT = 4,
     LIVE_LINE_SLOTS = 262144,
     LIVE_LINE_MASK = LIVE_LINE_SLOTS - 1,
-    LIVE_LINE_MAX_SPAN = 256,
+    LIVE_LINE_MAX_SPAN = 128,
     LIVE_PAGE_BUCKETS = 4096,
     LIVE_PAGE_MASK = LIVE_PAGE_BUCKETS - 1,
     LIVE_MULTI_SLOTS = 16384,
@@ -94,6 +94,7 @@ static u64 live_insert_gen;
 static int g_watch_profile_on;
 static u64 g_watch_prof_ns, g_watch_prof_lock_ns, g_watch_prof_wait_ns, g_watch_prof_land_ns;
 static u64 g_watch_prof_calls, g_watch_prof_fp, g_watch_prof_hits;
+static u64 g_watch_prof_fp_wide_read, g_watch_prof_fp_large_reg, g_watch_prof_fp_same_line;
 static LandingSlot landing_slots[LANDING_SLOTS_MAX];
 static u32 landing_active_count;
 static u32 landing_waiters;
@@ -320,6 +321,9 @@ void own_watch_profile_take(OwnWatchProfile* out) {
     out->acq_calls = __atomic_exchange_n(&g_watch_prof_calls, 0, __ATOMIC_RELAXED);
     out->acq_fp = __atomic_exchange_n(&g_watch_prof_fp, 0, __ATOMIC_RELAXED);
     out->acq_hits = __atomic_exchange_n(&g_watch_prof_hits, 0, __ATOMIC_RELAXED);
+    out->acq_fp_wide_read = __atomic_exchange_n(&g_watch_prof_fp_wide_read, 0, __ATOMIC_RELAXED);
+    out->acq_fp_large_reg = __atomic_exchange_n(&g_watch_prof_fp_large_reg, 0, __ATOMIC_RELAXED);
+    out->acq_fp_same_line = __atomic_exchange_n(&g_watch_prof_fp_same_line, 0, __ATOMIC_RELAXED);
 }
 
 static void live_bounds_push(Watch* w) {
@@ -1076,6 +1080,13 @@ int own_watch_acquire_bulk(u64 cpu, u64 size, OwnWatchAcquireBulkFn bulk_fn, voi
         } else {
             __atomic_fetch_add(&g_watch_prof_lock_ns, t1 - t0, __ATOMIC_RELAXED);
             __atomic_fetch_add(&g_watch_prof_fp, 1, __ATOMIC_RELAXED);
+            if (size > LIVE_LINE_MAX_SPAN)
+                __atomic_fetch_add(&g_watch_prof_fp_wide_read, 1, __ATOMIC_RELAXED);
+            else if (live_large_region_any(cpu, end) ||
+                     __atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE))
+                __atomic_fetch_add(&g_watch_prof_fp_large_reg, 1, __ATOMIC_RELAXED);
+            else
+                __atomic_fetch_add(&g_watch_prof_fp_same_line, 1, __ATOMIC_RELAXED);
         }
         __atomic_fetch_add(&g_watch_prof_ns, t1 - t0, __ATOMIC_RELAXED);
     }

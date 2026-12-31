@@ -70,7 +70,9 @@ static int core_before(const KThread* a, const KThread* b) {
 static void core_give_nl(int k, KThread* t) {
     g_hle.thread.core_owner[k] = kt_ix(t);
     t->core = k;
-    t->on_core = k;
+    __atomic_store_n(&t->on_core, k, __ATOMIC_RELEASE);
+    const u32 h = __atomic_load_n(&g_host.thread.self_handle[kt_ix(t) - 1], __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_host.thread.core_owner_handle[k], h, __ATOMIC_RELEASE);
     __atomic_store_n(&t->cpu.poll, 0u, __ATOMIC_RELAXED);
     core_flag_nl(k);
     pc_signal(kt_cv(t));
@@ -106,13 +108,13 @@ static void core_handoff_nl(int k) {
 /* t waits on core k's list until a holder hands the core over (it may be another core by then) */
 static void core_wait_nl(KThread* t, int k) {
     t->core = k;
-    t->on_core = -2;
+    __atomic_store_n(&t->on_core, -2, __ATOMIC_RELEASE);
     t->core_ticket = ++g_hle.thread.core_ticket;
     t->core_next = g_hle.thread.core_wait[k];
     g_hle.thread.core_wait[k] = kt_ix(t);
     if (t->prio < g_hle.thread.core_best[k]) g_hle.thread.core_best[k] = t->prio;
     core_flag_nl(k);
-    while (t->on_core == -2) pc_wait(kt_cv(t), &g_host.thread.core_lk, -1);
+    while (__atomic_load_n(&t->on_core, __ATOMIC_ACQUIRE) == -2) pc_wait(kt_cv(t), &g_host.thread.core_lk, -1);
 }
 /* t (holding no core) takes one: its own if free; with a holder it would preempt, it waits there and flags the holder;
    otherwise an idle core of its mask, or a place in its own core's line */
@@ -130,10 +132,14 @@ static void core_take_nl(KThread* t) {
 }
 /* t lets go of the core it holds, which goes to the next thread */
 static void core_release_nl(KThread* t) {
-    int k = t->on_core;
-    t->on_core = -1;
+    int k = __atomic_load_n(&t->on_core, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->on_core, -1, __ATOMIC_RELEASE);
     __atomic_store_n(&t->cpu.poll, 0u, __ATOMIC_RELAXED);
-    if (g_hle.thread.core_owner[k] == kt_ix(t)) g_hle.thread.core_owner[k] = 0;
+    if (g_hle.thread.core_owner[k] == kt_ix(t)) {
+        g_hle.thread.core_owner[k] = 0;
+        /* GB2: clear core_owner_handle BEFORE core_handoff_nl so core_give_nl overwrites cleanly. */
+        __atomic_store_n(&g_host.thread.core_owner_handle[k], 0u, __ATOMIC_RELEASE);
+    }
     core_handoff_nl(k);
 }
 /* after t took a core: its host thread moves to the core's share of the host CPUs, if it was on another one. Fewer
@@ -264,9 +270,34 @@ int kthread_live_count(void) {
    owner, a pause's through its handle), it holds no core and waits on nothing. It may come with g_klock held (a mutex
    waiter's reference to its owner goes as the mutex changes hands), so it takes only the pool's lock */
 void kthread_destroy(KObj* o) {
+    KThread* t = (KThread*)o;
+    const u32 ix = kt_ix(t);
+    if (ix >= 1u && ix <= KTHREAD_MAX) __atomic_store_n(&g_host.thread.self_handle[ix - 1u], 0u, __ATOMIC_RELEASE);
     pm_lock(&g_host.kernel.pool_lk);
-    POOL_PUT((KThread*)o);
+    POOL_PUT(t);
     pm_unlock(&g_host.kernel.pool_lk);
+}
+
+void kthread_set_self_handle(KThread* t, u32 handle) {
+    if (!t) return;
+    const u32 ix = kt_ix(t);
+    if (ix >= 1u && ix <= KTHREAD_MAX) __atomic_store_n(&g_host.thread.self_handle[ix - 1u], handle, __ATOMIC_RELEASE);
+}
+
+/* Rebuild host-only self_handle map from g_hle.kernel.htab after save-state load (GB1). */
+void kthread_rebuild_self_handles(void) {
+    for (int k = 0; k < NCORES; k++) __atomic_store_n(&g_host.thread.core_owner_handle[k], 0u, __ATOMIC_RELEASE);
+    for (int i = 0; i < KTHREAD_MAX; i++) __atomic_store_n(&g_host.thread.self_handle[i], 0u, __ATOMIC_RELEASE);
+    for (int i = 0; i < g_hle.kernel.htop && i < H_MAX; i++) {
+        const u32 id = g_hle.kernel.htab[i].obj;
+        const u16 lin = g_hle.kernel.htab[i].linear;
+        if (!id || !lin || (id >> 24) != KO_THREAD) continue;
+        const u32 slot = id & 0xFFFFFFu;
+        if (slot < KTHREAD_MAX && !g_host.thread.self_handle[slot]) {
+            const u32 h = ((u32)lin << 15) | (u32)i;
+            __atomic_store_n(&g_host.thread.self_handle[slot], h, __ATOMIC_RELEASE);
+        }
+    }
 }
 
 /* a thread that hasn't started, entering at entry with arg in x0 (r0) and sp at stack_top, its return address 0, from
@@ -607,6 +638,7 @@ void kernel_run_main(u64 entry, u64 stack_size, int prio, int core) {
     memcpy(t->name, "main", 5);
     g_hle.thread.main_tid = t->id;
     h = h_new(&t->o);
+    kthread_set_self_handle(t, h);
     t->cpu.x[1] = h;
     t->arm.r[1] = h;
     LOG("main thread: entry %llx, stack %llx (%llu KiB), priority %d, core %d\n", (unsigned long long)entry,

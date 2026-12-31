@@ -225,6 +225,9 @@ typedef struct {
     } waiting_on[KTHREAD_MAX];
     /* the request each thread serves changed what a service holds (kthread_commit), until its SVC leaves */
     u8 committed[KTHREAD_MAX];
+    /* Host-only thread handle map and active core owner handles for cross-core spin checks (GB1). */
+    u32 self_handle[KTHREAD_MAX];
+    u32 core_owner_handle[NCORES];
 } HostThread;
 /* sync.c: the threads blocked in each kind of wait, in arrival order, linked by next_waiter (sync.c says how the
    lists are kept: one for mutexes, one per bucket of the word for the others). Under g_host.kernel.klock */

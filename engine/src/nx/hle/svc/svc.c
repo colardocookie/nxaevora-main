@@ -149,7 +149,9 @@ static u32 create_thread(u64 entry, u64 arg, u64 stack_top, i32 prio, i32 core, 
     R_UNLESS(core >= 0 && core < NCORES && ((g_hle.svcmem.core_mask >> core) & 1), R_BADCORE);
     R_UNLESS(valid_prio(prio), R_BADPRIO);
     t = kthread_create(entry, arg, stack_top, prio, core);
-    return give_handle(&t->o, out);
+    u32 r = give_handle(&t->o, out);
+    if (r == 0) kthread_set_self_handle(t, *out);
+    return r;
 }
 static u32 start_thread(u32 h) {
     KThread* t = thread_of(h);

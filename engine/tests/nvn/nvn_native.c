@@ -910,20 +910,28 @@ static void test_wave16_state_stripes(void) {
     for (u32 i = 0; i < 4u; i++) invoke("nvnCommandBufferFinalize", ctx[i].cb_addr, 0, 0, 0, 0);
 }
 
+static CommandBufferRec* test_find_cb(u64 addr) {
+    CbStripe* st = &cb_stripes[cb_stripe_idx(addr)];
+    pm_lock(&st->lock);
+    CommandBufferRec* cb = cb_stripe_find_locked(st, addr, NULL);
+    pm_unlock(&st->lock);
+    return cb;
+}
+
 static void test_wave16_tls_caches(void) {
-    /* T3: command_hold TLS cache hit + objs.epoch invalidation (kills M3) + GB1 reset_gen + native_call TLS. */
+    /* T3: command_hold TLS cache hit + stripe.tab.epoch invalidation (kills M3) + GB1 g_cb_reset_gen + native_call TLS. */
     const u64 cb_addr = 0x2B00u;
-    nvn_gt_profile_set(1);
+    nvn_gt_profile_set(1, plat_ns());
     NvnGtProfile gt = {0};
-    nvn_gt_profile_take(&gt);
+    nvn_gt_profile_take(&gt, plat_ns());
     assert(invoke("nvnCommandBufferInitialize", cb_addr, 0, 0, 0, 0));
-    CommandBufferRec* cb1 = known_record(cb_addr, NVN_OBJ_COMMAND_BUFFER);
+    CommandBufferRec* cb1 = test_find_cb(cb_addr);
     assert(cb1 != NULL);
     invoke("nvnCommandBufferSetCopyRowStride", cb_addr, 128u, 0, 0, 0);
     assert(t_cmd_hold_tls[0].addr == cb_addr && t_cmd_hold_tls[0].cb == cb1);
     assert(invoke("nvnCommandBufferGetCopyRowStride", cb_addr, 0, 0, 0, 0) == 128u);
 
-    /* Finalize + re-initialize bumps objs.epoch and allocates a fresh CommandBufferRec (kills M3!). */
+    /* Finalize + re-initialize bumps stripe->tab.epoch and allocates a fresh CommandBufferRec (kills M3!). */
     invoke("nvnCommandBufferFinalize", cb_addr, 0, 0, 0, 0);
     assert(invoke("nvnCommandBufferGetCopyRowStride", cb_addr, 0, 0, 0, 0) == 0);
     assert(invoke("nvnCommandBufferInitialize", cb_addr, 0, 0, 0, 0));
@@ -931,10 +939,10 @@ static void test_wave16_tls_caches(void) {
     invoke("nvnCommandBufferSetCopyRowStride", cb_addr, 256u, 0, 0, 0);
     assert(invoke("nvnCommandBufferGetCopyRowStride", cb_addr, 0, 0, 0, 0) == 256u);
 
-    /* GB1: even if an external reset bumps g_objs_reset_gen, stale TLS entry is never trusted. */
-    const uint64_t rgen_before = __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE);
+    /* GB1: even if an external reset bumps g_cb_reset_gen, stale TLS entry is never trusted. */
+    const uint64_t rgen_before = __atomic_load_n(&g_cb_reset_gen, __ATOMIC_ACQUIRE);
     nvn_native_reset_caches();
-    assert(__atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE) == rgen_before + 1u);
+    assert(__atomic_load_n(&g_cb_reset_gen, __ATOMIC_ACQUIRE) == rgen_before + 1u);
     assert(invoke("nvnCommandBufferGetCopyRowStride", cb_addr, 0, 0, 0, 0) == 256u);
     assert(t_cmd_hold_tls[0].reset_gen == rgen_before + 1u);
     invoke("nvnCommandBufferFinalize", cb_addr, 0, 0, 0, 0);
@@ -957,9 +965,212 @@ static void test_wave16_tls_caches(void) {
     slots[slot_i] = saved_slot;
     nvn_native_reset_caches();
 
-    nvn_gt_profile_take(&gt);
+    nvn_gt_profile_take(&gt, plat_ns());
     assert(gt.calls >= 3u);
-    nvn_gt_profile_set(0);
+    nvn_gt_profile_set(0, plat_ns());
+}
+
+typedef struct {
+    u32 id;
+    u64 cb_addr;
+    u64 state_addr;
+    int* stop;
+} W17CbCtx;
+
+#ifdef _WIN32
+static DWORD WINAPI w17_pure_cb_thread(LPVOID arg) {
+#else
+static void* w17_pure_cb_thread(void* arg) {
+#endif
+    const W17CbCtx* c = arg;
+    /* Runs pure CB recording while main thread holds exclusive objs_lock (would deadlock if any call took objs_lock). */
+    assert(invoke("nvnCommandBufferInitialize", c->cb_addr, 0, 0, 0, 0));
+    invoke("nvnCommandBufferBeginRecording", c->cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferBindUniformBuffer", c->cb_addr, 0u, 0u, 0x100000u, 256u);
+    invoke("nvnCommandBufferBindColorState", c->cb_addr, c->state_addr, 0, 0, 0);
+    invoke("nvnCommandBufferDrawElements", c->cb_addr, 4u, 2u, 3u, 0x100100u);
+    const u64 h = invoke("nvnCommandBufferEndRecording", c->cb_addr, 0, 0, 0, 0);
+    assert(h != 0);
+    pm_lock(&lists_lock);
+    nvn_list_unref(&lists, h);
+    pm_unlock(&lists_lock);
+    invoke("nvnCommandBufferFinalize", c->cb_addr, 0, 0, 0, 0);
+    return 0;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI w17_cb_stress_worker(LPVOID arg) {
+#else
+static void* w17_cb_stress_worker(void* arg) {
+#endif
+    const W17CbCtx* c = arg;
+    for (u32 iter = 0; iter < 64u; iter++) {
+        assert(invoke("nvnCommandBufferInitialize", c->cb_addr, 0, 0, 0, 0));
+        invoke("nvnCommandBufferBeginRecording", c->cb_addr, 0, 0, 0, 0);
+        invoke("nvnCommandBufferBindUniformBuffer", c->cb_addr, 0u, 0u, 0x100000u, 256u);
+        invoke("nvnCommandBufferBindColorState", c->cb_addr, c->state_addr, 0, 0, 0);
+        invoke("nvnCommandBufferBindProgram", c->cb_addr, 0x3480u, 0x1Fu, 0, 0);
+        invoke("nvnCommandBufferBindTexture", c->cb_addr, 0u, 0u, 0u, 0);
+        invoke("nvnCommandBufferDrawElements", c->cb_addr, 4u, 2u, 3u, 0x100100u);
+        const u64 h = invoke("nvnCommandBufferEndRecording", c->cb_addr, 0, 0, 0, 0);
+        assert(h != 0);
+        pm_lock(&lists_lock);
+        nvn_list_unref(&lists, h);
+        pm_unlock(&lists_lock);
+        invoke("nvnCommandBufferFinalize", c->cb_addr, 0, 0, 0, 0);
+    }
+    return 0;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI w17_objs_mutator_thread(LPVOID arg) {
+#else
+static void* w17_objs_mutator_thread(void* arg) {
+#endif
+    const W17CbCtx* c = arg;
+    u32 iter = 0;
+    while (!__atomic_load_n(c->stop, __ATOMIC_ACQUIRE)) {
+        const u64 baddr = 0x3800u + (u64)(iter & 15u) * 0x40u;
+        const u64 bldr = 0x3700u;
+        invoke("nvnBufferBuilderSetDefaults", bldr, 0, 0, 0, 0);
+        invoke("nvnBufferBuilderSetStorage", bldr, MEMORY, 0x200u + (u64)(iter & 15u) * 0x40u, 0x40u, 0);
+        invoke("nvnBufferInitialize", baddr, bldr, 0, 0, 0);
+        invoke("nvnBufferFinalize", baddr, 0, 0, 0, 0);
+        iter++;
+    }
+    return 0;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI w17_legacy_bind_buf_thread(LPVOID arg) {
+#else
+static void* w17_legacy_bind_buf_thread(void* arg) {
+#endif
+    const W17CbCtx* c = arg;
+    assert(invoke("nvnCommandBufferInitialize", c->cb_addr, 0, 0, 0, 0));
+    for (u32 iter = 0; iter < 200u; iter++) {
+        invoke("nvnCommandBufferBeginRecording", c->cb_addr, 0, 0, 0, 0);
+        /* Exercises bind_buffer_native_produce -> command_resolve_buffer under concurrent objs mutations (kills M4!). */
+        invoke("nvnCommandBufferBindUniformBuffer", c->cb_addr, 0u, 0u, GPU_BASE + BUFFER_OFFSET, 128u);
+        const u64 h = invoke("nvnCommandBufferEndRecording", c->cb_addr, 0, 0, 0, 0);
+        assert(h != 0);
+        pm_lock(&lists_lock);
+        nvn_list_unref(&lists, h);
+        pm_unlock(&lists_lock);
+    }
+    invoke("nvnCommandBufferFinalize", c->cb_addr, 0, 0, 0, 0);
+    return 0;
+}
+
+static void test_wave17_cb_stripes_and_profile(void) {
+    const int saved_native = g_nvn_asagiri_native;
+    const int saved_live = __atomic_load_n(&g_nvn_asagiri_live, __ATOMIC_ACQUIRE);
+
+    /* T2 + T4 (part 1): with g_nvn_asagiri_live == 1, pure CB recording + BindUniformBuffer completes
+       WHILE main thread holds exclusive objs_lock (zero objs_lock acquisition on pure CB handlers!). */
+    const u64 state_addr = 0x3500u;
+    const u64 prog_addr = 0x3480u;
+    invoke("nvnColorStateSetDefaults", state_addr, 0, 0, 0, 0);
+    assert(invoke("nvnProgramInitialize", prog_addr, DEVICE, 0, 0, 0));
+    g_nvn_asagiri_native = 1;
+    __atomic_store_n(&g_nvn_asagiri_live, 1, __ATOMIC_RELEASE);
+    W17CbCtx pure_ctx = {0u, 0x3600u, state_addr, NULL};
+    objs_lock_take();
+#ifdef _WIN32
+    HANDLE pth = CreateThread(NULL, 0, w17_pure_cb_thread, &pure_ctx, 0, NULL);
+    assert(pth != NULL);
+    assert(WaitForSingleObject(pth, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(pth);
+#else
+    pthread_t pth;
+    assert(!pthread_create(&pth, NULL, w17_pure_cb_thread, &pure_ctx));
+    assert(!pthread_join(pth, NULL));
+#endif
+    pm_unlock(&objs_lock);
+
+    /* T2 (part 2): 4 CB threads (mixing pure CB ops + objs-reading BindTexture/BindProgram) + 1 objs mutator thread. */
+    int stop = 0;
+    W17CbCtx workers[4];
+    for (u32 i = 0; i < 4u; i++) workers[i] = (W17CbCtx){i, 0x3100u + (u64)i * 0x80u, state_addr, &stop};
+    W17CbCtx mut_ctx = {99u, 0u, 0u, &stop};
+#ifdef _WIN32
+    HANDLE mth = CreateThread(NULL, 0, w17_objs_mutator_thread, &mut_ctx, 0, NULL);
+    HANDLE wth[4];
+    assert(mth != NULL);
+    for (u32 i = 0; i < 4u; i++) {
+        wth[i] = CreateThread(NULL, 0, w17_cb_stress_worker, &workers[i], 0, NULL);
+        assert(wth[i] != NULL);
+    }
+    for (u32 i = 0; i < 4u; i++) {
+        assert(WaitForSingleObject(wth[i], INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(wth[i]);
+    }
+    __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+    assert(WaitForSingleObject(mth, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(mth);
+#else
+    pthread_t mth, wth[4];
+    assert(!pthread_create(&mth, NULL, w17_objs_mutator_thread, &mut_ctx));
+    for (u32 i = 0; i < 4u; i++) assert(!pthread_create(&wth[i], NULL, w17_cb_stress_worker, &workers[i]));
+    for (u32 i = 0; i < 4u; i++) assert(!pthread_join(wth[i], NULL));
+    __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+    assert(!pthread_join(mth, NULL));
+#endif
+
+    /* T4 (part 2, kills M4 under TSan): g_nvn_asagiri_live == 0 MUST hold shared objs_lock around
+       command_resolve_buffer() in bind_buffer_native_produce() under concurrent objs table mutations. */
+    __atomic_store_n(&g_nvn_asagiri_live, 0, __ATOMIC_RELEASE);
+    stop = 0;
+    W17CbCtx leg_ctx = {0u, 0x3680u, state_addr, &stop};
+#ifdef _WIN32
+    mth = CreateThread(NULL, 0, w17_objs_mutator_thread, &mut_ctx, 0, NULL);
+    HANDLE lth = CreateThread(NULL, 0, w17_legacy_bind_buf_thread, &leg_ctx, 0, NULL);
+    assert(mth != NULL && lth != NULL);
+    assert(WaitForSingleObject(lth, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(lth);
+    __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+    assert(WaitForSingleObject(mth, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(mth);
+#else
+    pthread_t lth;
+    assert(!pthread_create(&mth, NULL, w17_objs_mutator_thread, &mut_ctx));
+    assert(!pthread_create(&lth, NULL, w17_legacy_bind_buf_thread, &leg_ctx));
+    assert(!pthread_join(lth, NULL));
+    __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+    assert(!pthread_join(mth, NULL));
+#endif
+
+    /* T5: non-overlapping TSC nvn_gt_us (EndRecording adds ONLY to end_ns, NEVER cmd_ns). */
+    const u64 prof_cb = 0x36C0u;
+    assert(invoke("nvnCommandBufferInitialize", prof_cb, 0, 0, 0, 0));
+    invoke("nvnCommandBufferBeginRecording", prof_cb, 0, 0, 0, 0);
+    nvn_gt_profile_set(1, plat_ns());
+    NvnGtProfile gt = {0};
+    nvn_gt_profile_take(&gt, plat_ns());
+    const u64 h_end_only = invoke("nvnCommandBufferEndRecording", prof_cb, 0, 0, 0, 0);
+    assert(h_end_only != 0);
+    nvn_gt_profile_take(&gt, plat_ns());
+    assert(gt.end_ns > 0u && gt.cmd_ns == 0u && gt.state_ns == 0u);
+    pm_lock(&lists_lock);
+    nvn_list_unref(&lists, h_end_only);
+    pm_unlock(&lists_lock);
+
+    invoke("nvnColorStateSetDefaults", state_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferBeginRecording", prof_cb, 0, 0, 0, 0);
+    invoke("nvnCommandBufferBindColorState", prof_cb, state_addr, 0, 0, 0);
+    const u64 h_full = invoke("nvnCommandBufferEndRecording", prof_cb, 0, 0, 0, 0);
+    assert(h_full != 0);
+    nvn_gt_profile_take(&gt, plat_ns());
+    assert(gt.cmd_ns > 0u && gt.end_ns > 0u && gt.state_ns > 0u);
+    pm_lock(&lists_lock);
+    nvn_list_unref(&lists, h_full);
+    pm_unlock(&lists_lock);
+    nvn_gt_profile_set(0, plat_ns());
+    invoke("nvnCommandBufferFinalize", prof_cb, 0, 0, 0, 0);
+    invoke("nvnProgramFinalize", prog_addr, 0, 0, 0, 0);
+
+    __atomic_store_n(&g_nvn_asagiri_live, saved_live, __ATOMIC_RELEASE);
+    g_nvn_asagiri_native = saved_native;
 }
 
 static void test_wave16_skip_bind_buffer_side(CommandBufferRec* cb) {
@@ -999,7 +1210,7 @@ int main(void) {
     test_sync_changes();
     test_program_headers();
     assert(invoke("nvnCommandBufferInitialize", CB, 0, 0, 0, 0));
-    CommandBufferRec* cb = known_record(CB, NVN_OBJ_COMMAND_BUFFER);
+    CommandBufferRec* cb = test_find_cb(CB);
     empty_list(cb);
     test_call_commands_pool_summary(cb);
     for (int enabled = 0; enabled <= 1; enabled++) {
@@ -1022,10 +1233,12 @@ int main(void) {
     test_wave16_skip_bind_buffer_side(cb);
     test_wave16_state_stripes();
     test_wave16_tls_caches();
+    test_wave17_cb_stripes_and_profile();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);
     nvn_list_store_free(&lists);
     nvn_objtab_free(&objs);
     state_stripes_free();
+    cb_stripes_free();
     nvn_native_reset_caches();
     return 0;
 }

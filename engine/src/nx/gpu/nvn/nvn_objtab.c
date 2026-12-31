@@ -175,25 +175,65 @@ uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind) {
 }
 
 int g_nvn_asagiri_live, g_nvn_gt_profile_on;
-static uint64_t g_nvn_gt_cmd_ns, g_nvn_gt_end_ns, g_nvn_gt_state_ns, g_nvn_gt_calls;
+static uint64_t g_nvn_gt_cmd_ticks, g_nvn_gt_end_ticks, g_nvn_gt_state_ticks, g_nvn_gt_calls;
+static uint64_t g_nvn_gt_cal_ns, g_nvn_gt_cal_tsc;
+static void (*g_nvn_svc_profile_set)(int);
+static void (*g_nvn_svc_profile_take)(uint64_t out[5]);
 
-void nvn_gt_profile_set(int on) {
+void nvn_gt_profile_register_svc(void (*set_fn)(int), void (*take_fn)(uint64_t out[5])) {
+    g_nvn_svc_profile_set = set_fn;
+    g_nvn_svc_profile_take = take_fn;
+}
+
+static uint64_t gt_ticks_to_ns(uint64_t ticks, uint64_t dt_ns, uint64_t dt_tsc) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (!ticks) return 0;
+    if (dt_ns > 0 && dt_tsc > 0) {
+        const uint64_t ns = (uint64_t)((double)ticks * ((double)dt_ns / (double)dt_tsc));
+        return ns ? ns : 1u;
+    }
+    return (ticks + 2u) / 3u;
+#else
+    (void)dt_ns;
+    (void)dt_tsc;
+    return ticks;
+#endif
+}
+
+void nvn_gt_profile_set(int on, uint64_t now_ns) {
     __atomic_store_n(&g_nvn_gt_profile_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    if (g_nvn_svc_profile_set) g_nvn_svc_profile_set(on ? 1 : 0);
+    g_nvn_gt_cal_ns = now_ns;
+    g_nvn_gt_cal_tsc = nvn_gt_ticks_now();
     if (!on) {
-        __atomic_store_n(&g_nvn_gt_cmd_ns, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_nvn_gt_end_ns, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_nvn_gt_state_ns, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_nvn_gt_cmd_ticks, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_nvn_gt_end_ticks, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_nvn_gt_state_ticks, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_nvn_gt_calls, 0, __ATOMIC_RELAXED);
     }
 }
-void nvn_gt_profile_take(NvnGtProfile* out) {
+void nvn_gt_profile_take(NvnGtProfile* out, uint64_t now_ns) {
     if (!out) return;
-    out->cmd_ns = __atomic_exchange_n(&g_nvn_gt_cmd_ns, 0, __ATOMIC_RELAXED);
-    out->end_ns = __atomic_exchange_n(&g_nvn_gt_end_ns, 0, __ATOMIC_RELAXED);
-    out->state_ns = __atomic_exchange_n(&g_nvn_gt_state_ns, 0, __ATOMIC_RELAXED);
+    const uint64_t now_tsc = nvn_gt_ticks_now();
+    const uint64_t dt_ns = now_ns > g_nvn_gt_cal_ns ? now_ns - g_nvn_gt_cal_ns : 0;
+    const uint64_t dt_tsc = now_tsc > g_nvn_gt_cal_tsc ? now_tsc - g_nvn_gt_cal_tsc : 0;
+    g_nvn_gt_cal_ns = now_ns;
+    g_nvn_gt_cal_tsc = now_tsc;
+    out->cmd_ns = gt_ticks_to_ns(__atomic_exchange_n(&g_nvn_gt_cmd_ticks, 0, __ATOMIC_RELAXED), dt_ns, dt_tsc);
+    out->end_ns = gt_ticks_to_ns(__atomic_exchange_n(&g_nvn_gt_end_ticks, 0, __ATOMIC_RELAXED), dt_ns, dt_tsc);
+    out->state_ns = gt_ticks_to_ns(__atomic_exchange_n(&g_nvn_gt_state_ticks, 0, __ATOMIC_RELAXED), dt_ns, dt_tsc);
     out->calls = __atomic_exchange_n(&g_nvn_gt_calls, 0, __ATOMIC_RELAXED);
+    uint64_t svc[5] = {0};
+    if (g_nvn_svc_profile_take) g_nvn_svc_profile_take(svc);
+    out->svc_calls = svc[0];
+    out->svc_spin_hits = svc[1];
+    out->svc_sleeps = svc[2];
+    out->svc_unlocks = svc[3];
+    out->svc_lock_ns = svc[4];
 }
-void nvn_gt_profile_add_cmd_ns(uint64_t ns) { __atomic_fetch_add(&g_nvn_gt_cmd_ns, ns, __ATOMIC_RELAXED); }
-void nvn_gt_profile_add_end_ns(uint64_t ns) { __atomic_fetch_add(&g_nvn_gt_end_ns, ns, __ATOMIC_RELAXED); }
-void nvn_gt_profile_add_state_ns(uint64_t ns) { __atomic_fetch_add(&g_nvn_gt_state_ns, ns, __ATOMIC_RELAXED); }
+void nvn_gt_profile_add_cmd_ticks(uint64_t ticks) { __atomic_fetch_add(&g_nvn_gt_cmd_ticks, ticks, __ATOMIC_RELAXED); }
+void nvn_gt_profile_add_end_ticks(uint64_t ticks) { __atomic_fetch_add(&g_nvn_gt_end_ticks, ticks, __ATOMIC_RELAXED); }
+void nvn_gt_profile_add_state_ticks(uint64_t ticks) {
+    __atomic_fetch_add(&g_nvn_gt_state_ticks, ticks, __ATOMIC_RELAXED);
+}
 void nvn_gt_profile_add_call(void) { __atomic_fetch_add(&g_nvn_gt_calls, 1u, __ATOMIC_RELAXED); }

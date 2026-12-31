@@ -470,17 +470,22 @@ static void page_granular_region_filter_and_bounds(void) {
     own_watch_profile_take(&wp);
     assert(wp.acq_calls == 16 && wp.acq_fp == 0 && wp.acq_hits == 0);
 
-    /* Different 64 B cache line on same 4 KiB page: rejected lock-free by W16-B3 line filter (acq_fp == 0). */
+    /* Different 16 B slot on same 4 KiB page (0x10020 & 0x10080): rejected lock-free (acq_fp == 0). */
     own_watch_acquire(0x10080u, 4u);
-    own_watch_profile_take(&wp);
-    assert(wp.acq_calls == 1 && wp.acq_fp == 0 && wp.acq_hits == 0);
-
-    /* Same 64 B cache line outside [0x10000, 0x10020): triggers contiguous live_bounds check, 0 hits. */
     own_watch_acquire(0x10020u, 4u);
     own_watch_profile_take(&wp);
-    assert(wp.acq_calls == 1 && wp.acq_fp == 1 && wp.acq_hits == 0);
-    assert(wp.acq_wait_ns == 0 && wp.acq_land_ns == 0 && wp.acq_lock_ns == wp.acq_ns);
+    assert(wp.acq_calls == 2 && wp.acq_fp == 0 && wp.acq_hits == 0);
     assert(own_watch_drop_exact(0x10000u, 32u, 0x200000u, 1u) == 1 && !g_own_watch_any);
+
+    /* Same 16 B slot outside [0x10000, 0x10008): triggers contiguous live_bounds check, 0 hits, same_line == 1. */
+    own_watch_begin();
+    own_watch_write(0x10000u, 8u, 0x200000u, land, guest);
+    assert(own_watch_publish(1u, &newly, &newly_cap) == 1 && g_own_watch_any);
+    own_watch_acquire(0x10008u, 4u);
+    own_watch_profile_take(&wp);
+    assert(wp.acq_calls == 1 && wp.acq_fp == 1 && wp.acq_fp_same_line == 1 && wp.acq_hits == 0);
+    assert(wp.acq_wait_ns == 0 && wp.acq_land_ns == 0 && wp.acq_lock_ns == wp.acq_ns);
+    assert(own_watch_drop_exact(0x10000u, 8u, 0x200000u, 1u) == 1 && !g_own_watch_any);
 
     /* Actual hit on guest[8..24) records acq_hits == 1 and accounts lock/wait/land timers cleanly. */
     own_watch_begin();
@@ -1258,6 +1263,60 @@ static void wave16_line_filter_and_landing(void) {
     assert(!g_own_watch_any);
 }
 
+static void wave17_16b_line_filter_and_fp_split(void) {
+    /* T6: 16 B line filter (kills M5), 129..256 B large_region fallback (kills M6), and 3 FP split counters. */
+    own_watch_flush();
+    assert(!g_own_watch_any);
+    own_watch_profile_set(1);
+    OwnWatchProfile wp = {0};
+    own_watch_profile_take(&wp);
+
+    /* 1. 16 B watch at page+0: read at page+16 (same 64 B line, DIFFERENT 16 B slot!) -> acq_fp == 0 (kills M5!). */
+    w16_land_calls = 0;
+    own_watch_write(0xB00000u, 16u, 0x10B00000u, w16_land, NULL);
+    for (int i = 0; i < 16; i++) own_watch_acquire(0xB00010u, 8u);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_calls == 16 && wp.acq_fp == 0);
+    own_watch_acquire(0xB00008u, 8u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xB00008u && w16_last_size == 8u);
+    own_watch_flush();
+
+    /* 2. 256 B watch (> 128 B LIVE_LINE_MAX_SPAN) at page+0: read page+200 MUST hit (kills M6!),
+       and non-overlapping 8 B read at page+512 records acq_fp_large_reg == 1. */
+    w16_land_calls = 0;
+    own_watch_write(0xB01000u, 256u, 0x10B01000u, w16_land, NULL);
+    own_watch_profile_take(&wp);
+    own_watch_acquire(0xB01200u, 8u);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_fp == 1 && wp.acq_fp_large_reg == 1 &&
+           wp.acq_fp_wide_read == 0 && wp.acq_fp_same_line == 0);
+    own_watch_acquire(0xB01000u + 200u, 8u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xB01000u + 200u && w16_last_size == 8u);
+    own_watch_flush();
+
+    /* 3. 8 B watch at page+0: read page+12 (same 16 B slot, outside [0, 8)) -> acq_fp_same_line == 1. */
+    w16_land_calls = 0;
+    own_watch_write(0xB02000u, 8u, 0x10B02000u, w16_land, NULL);
+    own_watch_profile_take(&wp);
+    own_watch_acquire(0xB0200Cu, 4u);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_fp == 1 && wp.acq_fp_same_line == 1 &&
+           wp.acq_fp_large_reg == 0 && wp.acq_fp_wide_read == 0);
+    own_watch_flush();
+
+    /* 4. 16 B watch at page+0: wide 512 B read at page+256 (> 128 B) -> acq_fp_wide_read == 1. */
+    w16_land_calls = 0;
+    own_watch_write(0xB03000u, 16u, 0x10B03000u, w16_land, NULL);
+    own_watch_profile_take(&wp);
+    own_watch_acquire(0xB03100u, 512u);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_fp == 1 && wp.acq_fp_wide_read == 1 &&
+           wp.acq_fp_large_reg == 0 && wp.acq_fp_same_line == 0);
+    own_watch_profile_set(0);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+}
+
 int main(void) {
     partial_access();
     submission();
@@ -1276,5 +1335,6 @@ int main(void) {
     concurrent_landing_slots_and_publish_index();
     wave14_bridge_own_watch();
     wave16_line_filter_and_landing();
+    wave17_16b_line_filter_and_fp_split();
     return 0;
 }

@@ -1703,14 +1703,15 @@ static void asagiri_rb_profile_frame_tick(void) {
     OwnWatchProfile wp = {0};
     own_watch_profile_take(&wp);
     NvnGtProfile gt = {0};
-    nvn_gt_profile_take(&gt);
+    nvn_gt_profile_take(&gt, asagiri_mono_ns());
     const double inv_f = frames ? 1.0 / (double)frames : 1.0;
     LOG("asagiri-rb-profile: frames=%llu rb_calls=%llu all=%llu flush_bulk=%llu mempool_inv=%llu "
         "buf_inv=%llu own_watch_acq=%llu gmem_read=%llu other=%llu total_entries=%llu inv_skip=%llu/%llu "
         "lazy_sync_us=%.1f(ww=%.1f inv=%.1f sub=%.1f dirty=%.1f inv_c=%.1f) lazy_pub_us=%.1f(ow=%.1f ww=%.1f) "
         "lazy_new_n=%.1f lazy_live_n=%llu ww_buf_us=%.1f ww_buf_inv_c=%.1f acq_us=%.1f(lock=%.1f wait=%.1f "
-        "land=%.1f gmem=%.1f hits=%.1f) acq_calls=%.1f acq_fp=%.1f frame_us(ser=%.1f(gen=%.1f) sub=%.1f pw=%.1f "
-        "pr=%.1f pc=%.1f) nvn_gt_us(cmd=%.1f end=%.1f state=%.1f calls=%.1f)\n",
+        "land=%.1f gmem=%.1f hits=%.1f) acq_calls=%.1f acq_fp=%.1f(w=%.1f lg=%.1f ln=%.1f) "
+        "frame_us(ser=%.1f(gen=%.1f) sub=%.1f pw=%.1f pr=%.1f pc=%.1f) "
+        "nvn_gt_us(cmd=%.1f end=%.1f state=%.1f calls=%.1f) svc_lk(calls=%.1f spin=%.1f sleep=%.1f unlk=%.1f us=%.1f)\n",
         (unsigned long long)frames, (unsigned long long)total, (unsigned long long)all, (unsigned long long)c_flush,
         (unsigned long long)c_mp, (unsigned long long)c_buf, (unsigned long long)c_acq, (unsigned long long)c_gmem,
         (unsigned long long)c_other, (unsigned long long)entries, (unsigned long long)skip_mp,
@@ -1722,10 +1723,13 @@ static void asagiri_rb_profile_frame_tick(void) {
         (double)wp.acq_ns * inv_f / 1000.0, (double)wp.acq_lock_ns * inv_f / 1000.0,
         (double)wp.acq_wait_ns * inv_f / 1000.0, (double)wp.acq_land_ns * inv_f / 1000.0,
         (double)land_gmem_ns * inv_f / 1000.0, (double)wp.acq_hits * inv_f, (double)wp.acq_calls * inv_f,
-        (double)wp.acq_fp * inv_f, (double)ser_ns * inv_f / 1000.0, (double)ser_gen_ns * inv_f / 1000.0,
+        (double)wp.acq_fp * inv_f, (double)wp.acq_fp_wide_read * inv_f, (double)wp.acq_fp_large_reg * inv_f,
+        (double)wp.acq_fp_same_line * inv_f, (double)ser_ns * inv_f / 1000.0, (double)ser_gen_ns * inv_f / 1000.0,
         (double)sub_ns * inv_f / 1000.0, (double)pw_ns * inv_f / 1000.0, (double)pr_ns * inv_f / 1000.0,
         (double)pc_ns * inv_f / 1000.0, (double)gt.cmd_ns * inv_f / 1000.0, (double)gt.end_ns * inv_f / 1000.0,
-        (double)gt.state_ns * inv_f / 1000.0, (double)gt.calls * inv_f);
+        (double)gt.state_ns * inv_f / 1000.0, (double)gt.calls * inv_f, (double)gt.svc_calls * inv_f,
+        (double)gt.svc_spin_hits * inv_f, (double)gt.svc_sleeps * inv_f, (double)gt.svc_unlocks * inv_f,
+        (double)gt.svc_lock_ns * inv_f / 1000.0);
 }
 
 /* Legacy Vulkan dirty-page tables are unused while Asagiri owns GPU replay; defer to one
@@ -1928,7 +1932,7 @@ int nvn_asagiri_start(void) {
     }
     g_asagiri_profile_on = asagiri_profile_env_on();
     own_watch_profile_set(g_asagiri_profile_on);
-    nvn_gt_profile_set(g_asagiri_profile_on);
+    nvn_gt_profile_set(g_asagiri_profile_on, asagiri_mono_ns());
     g_asagiri_rb_last_ms = 0;
     g_asagiri_rb_frames = 0;
     g_asagiri_ww_buf_clock = 0;
@@ -1996,7 +2000,7 @@ void nvn_asagiri_shutdown(void) {
     if (instance) {
         asagiri_drain_pending_writes(instance);
         own_watch_profile_set(0);
-        nvn_gt_profile_set(0);
+        nvn_gt_profile_set(0, asagiri_mono_ns());
         const asagiri_result result = asagiri_destroy(instance);
         if (result != ASAGIRI_RESULT_OK)
             WARN("asagiri: asagiri_destroy failed (result %d)\n", (int)result);

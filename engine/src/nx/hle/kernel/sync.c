@@ -147,22 +147,96 @@ static KThread* mutex_next_nl(u64 addr, int* more) {
 static u32 mutex_tag(const KThread* n, int more) { return n ? n->wait_tag | (more ? HANDLE_WAIT : 0u) : 0u; }
 
 /* ============================================================ mutexes */
+int g_kernel_spin;
+static int g_svc_lock_profile_on;
+static u64 g_svc_lock_calls, g_svc_lock_spin_hits, g_svc_lock_sleeps, g_svc_unlock_calls, g_svc_lock_ns;
+
+void kernel_sync_profile_set(int on) {
+    __atomic_store_n(&g_svc_lock_profile_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    if (!on) {
+        __atomic_store_n(&g_svc_lock_calls, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_svc_lock_spin_hits, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_svc_lock_sleeps, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_svc_unlock_calls, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_svc_lock_ns, 0, __ATOMIC_RELAXED);
+    }
+}
+void kernel_sync_profile_take(u64 out[5]) {
+    if (!out) return;
+    out[0] = __atomic_exchange_n(&g_svc_lock_calls, 0, __ATOMIC_RELAXED);
+    out[1] = __atomic_exchange_n(&g_svc_lock_spin_hits, 0, __ATOMIC_RELAXED);
+    out[2] = __atomic_exchange_n(&g_svc_lock_sleeps, 0, __ATOMIC_RELAXED);
+    out[3] = __atomic_exchange_n(&g_svc_unlock_calls, 0, __ATOMIC_RELAXED);
+    out[4] = __atomic_exchange_n(&g_svc_lock_ns, 0, __ATOMIC_RELAXED);
+}
+
+static inline void sync_cpu_pause(void) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+/* Returns virtual core k != self_core if owner is currently executing on k, else -1. */
+static inline int sync_owner_on_other_core(u32 owner, int self_core) {
+    if (!owner) return -1;
+    for (int k = 0; k < NCORES; k++) {
+        if (k != self_core && __atomic_load_n(&g_host.thread.core_owner_handle[k], __ATOMIC_ACQUIRE) == owner)
+            return k;
+    }
+    return -1;
+}
+
 /* svcArbitrateLock (Eden's KConditionVariable::WaitForAddress): the game found the mutex held, set the waiters bit, and
    asks to wait for owner. If the word changed meanwhile (it was unlocked) the game tries again itself */
 u32 svc_arbitrate_lock(KThread* t, u32 owner, u64 addr, u32 tag) {
     KObj* o;
     u32 r;
     R_TRY(check_word(addr));
+    const int prof = __atomic_load_n(&g_svc_lock_profile_on, __ATOMIC_RELAXED);
+    const u64 t0 = prof ? plat_ns() : 0;
+    if (prof) __atomic_fetch_add(&g_svc_lock_calls, 1u, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&g_kernel_spin, __ATOMIC_RELAXED)) {
+        const u32 expected = owner | HANDLE_WAIT;
+        const u32* wp = uword(addr);
+        if (word_load(wp) != expected) {
+            if (prof) {
+                __atomic_fetch_add(&g_svc_lock_spin_hits, 1u, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_svc_lock_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+            }
+            R_SUCCEED();
+        }
+        const int self_core = __atomic_load_n(&t->on_core, __ATOMIC_ACQUIRE);
+        const int owner_core = sync_owner_on_other_core(owner, self_core);
+        if (owner_core >= 0) {
+            for (int iter = 0; iter < 64; iter++) {
+                if (word_load(wp) != expected) {
+                    if (prof) {
+                        __atomic_fetch_add(&g_svc_lock_spin_hits, 1u, __ATOMIC_RELAXED);
+                        __atomic_fetch_add(&g_svc_lock_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+                    }
+                    R_SUCCEED();
+                }
+                if (__atomic_load_n(&g_host.thread.core_owner_handle[owner_core], __ATOMIC_ACQUIRE) != owner) break;
+                if (__atomic_load_n(&t->cpu.poll, __ATOMIC_RELAXED)) break;
+                sync_cpu_pause();
+            }
+        }
+    }
     pm_lock(&g_host.kernel.klock);
     if (word_load(uword(addr)) != (owner | HANDLE_WAIT)) {
         pm_unlock(&g_host.kernel.klock);
+        if (prof) __atomic_fetch_add(&g_svc_lock_ns, plat_ns() - t0, __ATOMIC_RELAXED);
         R_SUCCEED();
     }
     o = h_get_nl(owner);
     if (!o || o->type != KO_THREAD) {
         pm_unlock(&g_host.kernel.klock);
+        if (prof) __atomic_fetch_add(&g_svc_lock_ns, plat_ns() - t0, __ATOMIC_RELAXED);
         R_THROW(R_BADHANDLE);
     }
+    if (prof) __atomic_fetch_add(&g_svc_lock_sleeps, 1u, __ATOMIC_RELAXED);
     t->woken = 0;
     t->wait_addr = addr;
     t->wait_tag = tag;
@@ -171,6 +245,7 @@ u32 svc_arbitrate_lock(KThread* t, u32 owner, u64 addr, u32 tag) {
     sleep_nl(t, -1); /* until it is handed the mutex: nothing cancels this wait */
     r = (u32)t->wait_result;
     pm_unlock(&g_host.kernel.klock);
+    if (prof) __atomic_fetch_add(&g_svc_lock_ns, plat_ns() - t0, __ATOMIC_RELAXED);
     return r;
 }
 /* svcArbitrateUnlock (Eden's KConditionVariable::SignalToAddress): the owner unlocks a mutex with waiters, the best of
@@ -179,6 +254,8 @@ u32 svc_arbitrate_unlock(u64 addr) {
     KThread* n;
     int more;
     R_TRY(check_word(addr));
+    if (__atomic_load_n(&g_svc_lock_profile_on, __ATOMIC_RELAXED))
+        __atomic_fetch_add(&g_svc_unlock_calls, 1u, __ATOMIC_RELAXED);
     pm_lock(&g_host.kernel.klock);
     n = mutex_next_nl(addr, &more);
     word_store(uword(addr), mutex_tag(n, more));

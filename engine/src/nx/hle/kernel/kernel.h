@@ -209,4 +209,21 @@ void mem_report(char* out, int n);
    have changed */
 int svc_code_line(u64 addr, u64* code);
 
+/* Opt-in SNX_ARCEUS_KERNEL_SPIN: bounded cross-core pause spin in svcArbitrateLock (default 0). */
+extern int g_kernel_spin;
+static inline int kernel_spin_parse(const char* text, int* bad) {
+    if (bad) *bad = 0;
+    if (!text || !*text) return 0;
+    if (text[0] == '0' && text[1] == '\0') return 0;
+    if (text[0] == '1' && text[1] == '\0') return 1;
+    if (bad) *bad = 1;
+    return 0;
+}
+/* Host-only thread handle table helpers (GB1: never stored inside serialized struct KThread). */
+void kthread_set_self_handle(KThread* t, u32 handle);
+void kthread_rebuild_self_handles(void);
+/* Opt-in SVC mutex arbitration counters (out[5]: calls, spin_hits, sleeps, unlocks, lock_ns). */
+void kernel_sync_profile_set(int on);
+void kernel_sync_profile_take(u64 out[5]);
+
 #endif
