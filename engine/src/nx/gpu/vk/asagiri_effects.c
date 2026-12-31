@@ -9,12 +9,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_asagiri.h"
+#include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/nvn/nvn_objtab.h"
 #include "nx/gpu/nvn/nvn_params.h"
 #include "nx/gpu/vk/ao.h"
 #include "nx/gpu/vk/ao_math.h"
 #include "nx/gpu/vk/bls.h"
+#include "nx/gpu/vk/foliage.h"
+#include "nx/gpu/vk/foliage_math.h"
+#include "nx/gpu/vk/vfog.h"
+#include "nx/gpu/vk/vfog_math.h"
+#include "nx/gpu/vk/vfog_shaft_math.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
 
@@ -25,18 +32,38 @@
 #define ASAGIRI_EFFECT_DESC_POOL_STORAGE 64u
 #define ASAGIRI_EFFECT_DESC_POOL_UBOS 32u
 #define ASAGIRI_EFFECT_NORMAL_SLOT 18u
+#define ASAGIRI_EFFECT_ALBEDO_SLOT 17u
+#define ASAGIRI_EFFECT_SHADOW_SLOT 2u
+#define ASAGIRI_EFFECT_BIND_STAGE_VERTEX 0u
 #define ASAGIRI_EFFECT_BIND_STAGE_FRAGMENT 1u
 #define ASAGIRI_EFFECT_BANK1_BYTES 36u
 #define ASAGIRI_EFFECT_BANK3_BYTES 1040u
 #define ASAGIRI_EFFECT_BANK4_PROJECTION_BYTES 0xC0u
 #define ASAGIRI_EFFECT_BANK4_BYTES 0x140u
+/* SH_CODE of vk/pipeline.c: the code window that one program hash reads. */
+#define ASAGIRI_EFFECT_SHADER_CODE_BYTES 0x20000u
+/* The lit draw's foliage words, as vk/foliage.c reads them. */
+#define ASAGIRI_EFFECT_FOLIAGE_SCALE_OFF 0x000u
+#define ASAGIRI_EFFECT_FOLIAGE_SUN_OFF 0x490u
+#define ASAGIRI_EFFECT_FOLIAGE_COLOUR_OFF 0x950u
+#define ASAGIRI_EFFECT_FOLIAGE_INTENSITY_OFF 0x95Cu
+#define ASAGIRI_EFFECT_FOLIAGE_WORLD_OFF 0xC0u
+#define ASAGIRI_EFFECT_FOLIAGE_CAMERA_OFF 0x130u
+
+_Static_assert(ASAGIRI_EFFECT_CASCADE_MAX == (uint32_t)VFOG_CASCADE_MAX,
+               "the effect state holds every vfog cascade");
 
 enum {
     ASAGIRI_EFFECT_LOG_NO_COMPOSITE = 1u << 0,
     ASAGIRI_EFFECT_LOG_ZERO_SCENE_COLOR = 1u << 1,
     ASAGIRI_EFFECT_LOG_ZERO_SCENE_DEPTH = 1u << 2,
     ASAGIRI_EFFECT_LOG_ZERO_GBUFFER_NORMAL = 1u << 3,
-    ASAGIRI_EFFECT_LOG_DISPATCH_NO_STATE = 1u << 4
+    ASAGIRI_EFFECT_LOG_DISPATCH_NO_STATE = 1u << 4,
+    ASAGIRI_EFFECT_LOG_ZERO_GBUFFER_ALBEDO = 1u << 5,
+    ASAGIRI_EFFECT_LOG_ZERO_SHADOW_MASK = 1u << 6,
+    ASAGIRI_EFFECT_LOG_ZERO_SHADOW_CASCADE_0 = 1u << 7,
+    ASAGIRI_EFFECT_LOG_ZERO_SHADOW_CASCADE_1 = 1u << 8,
+    ASAGIRI_EFFECT_LOG_NO_VFOG_DIRECT = 1u << 9
 };
 
 PMutex g_asagiri_effect_lock = PMUTEX_INIT;
@@ -74,6 +101,70 @@ static int asagiri_effect_log_once_locked(uint32_t bit) {
     if (g_asagiri_effect_ctx.log_flags & bit) return 0;
     g_asagiri_effect_ctx.log_flags |= bit;
     return 1;
+}
+
+/* A constant-buffer read that gives no value: the program hash only needs the program's own code words. */
+static int asagiri_effect_no_read(uint32_t index, uint32_t offset, uint32_t* out) {
+    (void)index;
+    (void)offset;
+    (void)out;
+    return 0;
+}
+
+/* The GPU thread is the only scanner; one static code window keeps a scan free of heap allocation. */
+static uint8_t g_asagiri_effect_shader_code[ASAGIRI_EFFECT_SHADER_CODE_BYTES];
+
+/* The hash of one stage's code of a live program record, from the cache when the record is the same; 0 when the
+   program or its stage is not live. cb_addr receives the stage's constant buffer address when live, else 0. Caller
+   does not hold g_asagiri_effect_lock. */
+static uint64_t asagiri_effect_program_hash(uint64_t program, uint32_t stage, uint64_t* cb_addr) {
+    if (cb_addr) *cb_addr = 0;
+    if (!program) return 0;
+    NvnObjTab* objs = nvn_asagiri_objtab();
+    PMutex* lock = nvn_asagiri_objs_lock();
+    if (!objs || !lock) return 0;
+    uint32_t generation = 0, revision = 0, code_offset = 0, cb_offset = 0;
+    int live = 0;
+    pm_lock_shared(lock);
+    const NvnObj* obj = nvn_objtab_find(objs, program);
+    if (obj && obj->kind == (uint32_t)NVN_OBJ_PROGRAM && obj->data) {
+        const ProgramRec* rec = obj->data;
+        if (rec->stage_mask & (1u << stage)) {
+            generation = obj->generation;
+            revision = rec->shader_revision;
+            code_offset = rec->stage[stage].code_offset;
+            cb_offset = rec->stage[stage].cb_offset;
+            live = 1;
+        }
+    }
+    pm_unlock_shared(lock);
+    if (!live) return 0;
+    if (cb_addr) *cb_addr = NVN_SHADER_REGION_BASE + (uint64_t)cb_offset;
+    pm_lock(&g_asagiri_effect_lock);
+    for (uint32_t i = 0; i < ASAGIRI_EFFECT_HASH_CACHE; i++) {
+        const AsagiriEffectHashEntry* e = &g_asagiri_effect_ctx.hash_cache[i];
+        if (e->valid && e->program == program && e->generation == generation && e->revision == revision &&
+            e->stage == stage) {
+            const uint64_t cached = e->hash;
+            pm_unlock(&g_asagiri_effect_lock);
+            return cached;
+        }
+    }
+    pm_unlock(&g_asagiri_effect_lock);
+    gmem_read_code_raw(NVN_SHADER_REGION_BASE + (uint64_t)code_offset, g_asagiri_effect_shader_code,
+                       ASAGIRI_EFFECT_SHADER_CODE_BYTES);
+    uint32_t mlen = 0;
+    const uint64_t hash =
+        vk_shader_hash(g_asagiri_effect_shader_code, ASAGIRI_EFFECT_SHADER_CODE_BYTES, &mlen, asagiri_effect_no_read);
+    if (!hash) return 0;
+    pm_lock(&g_asagiri_effect_lock);
+    AsagiriEffectHashEntry* slot =
+        &g_asagiri_effect_ctx.hash_cache[g_asagiri_effect_ctx.hash_cache_next % ASAGIRI_EFFECT_HASH_CACHE];
+    g_asagiri_effect_ctx.hash_cache_next = (g_asagiri_effect_ctx.hash_cache_next + 1u) % ASAGIRI_EFFECT_HASH_CACHE;
+    *slot = (AsagiriEffectHashEntry){.valid = 1, .stage = stage, .program = program, .generation = generation,
+                                     .revision = revision, .hash = hash};
+    pm_unlock(&g_asagiri_effect_lock);
+    return hash;
 }
 
 AsagiriEffectSlot* asagiri_effects_active_slot(AsagiriEffectCtx* ctx) {
@@ -267,6 +358,8 @@ void asagiri_effects_retire_submission(uint64_t sync_token) {
         slot->ubo_used = 0;
         vk_ao_direct_slot_destroy(slot->ao_direct);
         slot->ao_direct = NULL;
+        vk_foliage_direct_slot_destroy(slot->foliage_direct);
+        slot->foliage_direct = NULL;
         if (g_asagiri_effect_ctx.active_slot_valid && g_asagiri_effect_ctx.active_slot == i)
             g_asagiri_effect_ctx.active_slot_valid = 0;
         break;
@@ -283,6 +376,8 @@ void asagiri_effects_shutdown(void) {
         slot->pool = VK_NULL_HANDLE;
         vk_ao_direct_slot_destroy(slot->ao_direct);
         slot->ao_direct = NULL;
+        vk_foliage_direct_slot_destroy(slot->foliage_direct);
+        slot->foliage_direct = NULL;
         if (slot->ubo) vmaDestroyBuffer(g_vk.vma, slot->ubo, slot->ubo_mem);
         slot->ubo = VK_NULL_HANDLE;
         slot->ubo_mem = VK_NULL_HANDLE;
@@ -363,6 +458,10 @@ typedef struct {
     int have_targets;
     AsagiriEffectScannedBind tex[NVN_BIND_SLOT_MAX];
     AsagiriEffectScannedUniform uniform[NVN_UNIFORM_SLOT_MAX];
+    AsagiriEffectScannedUniform vuniform[NVN_UNIFORM_SLOT_MAX];
+    uint64_t fs_hash;
+    uint64_t fs_cb;
+    uint8_t fs_cb_valid;
     NvnOpViewport viewport[NVN_VIEWPORTS_MAX];
     uint8_t viewport_valid[NVN_VIEWPORTS_MAX];
     NvnOpDepthRange depth_range[NVN_VIEWPORTS_MAX];
@@ -385,9 +484,13 @@ typedef struct {
     uint32_t post_buffer;
     size_t post_offset;
     int emit_scene_color, emit_scene_depth, emit_gbuffer_normal;
+    int emit_gbuffer_albedo, emit_shadow_mask;
     uint64_t scene_color_addr, scene_depth_addr, gbuffer_normal_addr;
+    uint64_t gbuffer_albedo_addr, shadow_mask_addr;
     uint32_t scene_color_gen, scene_depth_gen, gbuffer_normal_gen;
+    uint32_t gbuffer_albedo_gen, shadow_mask_gen;
     int pre_lit;
+    int post_ao, post_foliage, post_vfog;
 } AsagiriEffectEmit;
 
 /* 1 and the target's captured record when the object is a live texture of this generation. */
@@ -436,11 +539,12 @@ static int asagiri_effect_lookup_bound(const NvnObjTab* objs, const NvnNativeBin
 
 static void asagiri_effect_capture_fog(AsagiriEffectFrameState* st, const AsagiriEffectScan* sc) {
     st->fog = (AsagiriEffectFog){0};
-    const AsagiriEffectScannedUniform b1 = sc->uniform[1];
-    const AsagiriEffectScannedUniform b3 = sc->uniform[3];
-    const AsagiriEffectScannedUniform b4 = sc->uniform[4];
-    if (!b3.valid || !b3.address || b3.size < ASAGIRI_EFFECT_BANK3_BYTES || !b1.valid || !b1.address ||
-        b1.size < ASAGIRI_EFFECT_BANK1_BYTES || !b4.valid || !b4.address || b4.size < ASAGIRI_EFFECT_BANK4_BYTES) {
+    /* Bank 1 is the bound fragment program's constant buffer; banks 3 and 4 are NVN uniform slots 0 and 1. */
+    const AsagiriEffectScannedUniform b1 = {.address = sc->fs_cb, .valid = sc->fs_cb_valid};
+    const AsagiriEffectScannedUniform b3 = sc->uniform[0];
+    const AsagiriEffectScannedUniform b4 = sc->uniform[1];
+    if (!b3.valid || !b3.address || b3.size < ASAGIRI_EFFECT_BANK3_BYTES || !b1.valid || !b1.address || !b4.valid ||
+        !b4.address || b4.size < ASAGIRI_EFFECT_BANK4_BYTES) {
         WARN_LIMIT(1, "asagiri: lit draw fog banks are missing or short; the AO keeps its value\n");
         return;
     }
@@ -459,9 +563,9 @@ static void asagiri_effect_capture_fog(AsagiriEffectFrameState* st, const Asagir
 static void asagiri_effect_capture_normal(AsagiriEffectFrameState* st, const AsagiriEffectScan* sc,
                                           int normal_bound) {
     st->normal = (AsagiriEffectNormal){0};
-    const AsagiriEffectScannedUniform b1 = sc->uniform[1];
-    const AsagiriEffectScannedUniform b4 = sc->uniform[4];
-    if (!normal_bound || !b1.valid || !b1.address || b1.size < 4u || !b4.valid || !b4.address ||
+    const AsagiriEffectScannedUniform b1 = {.address = sc->fs_cb, .valid = sc->fs_cb_valid};
+    const AsagiriEffectScannedUniform b4 = sc->uniform[1];
+    if (!normal_bound || !b1.valid || !b1.address || !b4.valid || !b4.address ||
         b4.size < ASAGIRI_EFFECT_BANK4_PROJECTION_BYTES) {
         return;
     }
@@ -497,7 +601,7 @@ static void asagiri_effect_capture_state(AsagiriEffectFrameState* st, const Asag
         asagiri_effect_capture_normal(st, sc, 1);
     }
     asagiri_effect_capture_fog(st, sc);
-    const AsagiriEffectScannedUniform b4 = sc->uniform[4];
+    const AsagiriEffectScannedUniform b4 = sc->uniform[1];
     if (b4.valid && b4.address && b4.size >= ASAGIRI_EFFECT_BANK4_PROJECTION_BYTES) {
         for (int i = 0; i < 16; i++) st->projection[i] = vk_gmem_f32(b4.address + 0x80u + 4u * (u64)i);
         st->has_projection = 1;
@@ -527,6 +631,154 @@ static void asagiri_effect_capture_state(AsagiriEffectFrameState* st, const Asag
     }
 }
 
+/* Captures the lit draw's foliage inputs from its slots and banks 1, 3 and 4, as vk/foliage.c does. */
+static void asagiri_effect_capture_foliage(AsagiriEffectFrameState* st, const AsagiriEffectScan* sc,
+                                           const AsagiriEffectScannedTexture* albedo,
+                                           const AsagiriEffectScannedTexture* normal,
+                                           const AsagiriEffectScannedTexture* shadow,
+                                           const AsagiriEffectScannedTarget* depth) {
+    AsagiriEffectFoliageLit* lit = &st->foliage_lit;
+    *lit = (AsagiriEffectFoliageLit){0};
+    if (sc->fs_hash != FOLIAGE_LIT_HASH) return;
+    if (!st->has_viewport || !foliage_viewport_ok(st->viewport)) return;
+    if (!albedo->valid || !normal->valid || !shadow->valid) return;
+    if (albedo->width != depth->width || albedo->height != depth->height) return;
+    const AsagiriEffectScannedUniform b1 = {.address = sc->fs_cb, .valid = sc->fs_cb_valid};
+    const AsagiriEffectScannedUniform b3 = sc->uniform[0];
+    const AsagiriEffectScannedUniform b4 = sc->uniform[1];
+    if (!b1.valid || !b1.address || !b3.valid || !b3.address || !foliage_bank3_ok(b3.size) || !b4.valid ||
+        !b4.address || !foliage_bank4_ok(b4.size))
+        return;
+    const float stored[3] = {vk_gmem_f32(b3.address + ASAGIRI_EFFECT_FOLIAGE_SUN_OFF),
+                             vk_gmem_f32(b3.address + ASAGIRI_EFFECT_FOLIAGE_SUN_OFF + 4u),
+                             vk_gmem_f32(b3.address + ASAGIRI_EFFECT_FOLIAGE_SUN_OFF + 8u)};
+    if (!foliage_sun(stored, lit->sun)) return;
+    for (uint32_t i = 0; i < 3u; i++)
+        lit->colour[i] = vk_gmem_f32(b3.address + ASAGIRI_EFFECT_FOLIAGE_COLOUR_OFF + 4u * (u64)i);
+    lit->intensity = vk_gmem_f32(b3.address + ASAGIRI_EFFECT_FOLIAGE_INTENSITY_OFF);
+    if (!foliage_light_ok(lit->colour, lit->intensity)) return;
+    lit->normal_scale = vk_gmem_f32(b1.address + ASAGIRI_EFFECT_FOLIAGE_SCALE_OFF);
+    if (!isfinite(lit->normal_scale) || lit->normal_scale == 0.0f) return;
+    for (uint32_t i = 0; i < 16u; i++)
+        lit->world[i] = vk_gmem_f32(b4.address + ASAGIRI_EFFECT_FOLIAGE_WORLD_OFF + 4u * (u64)i);
+    for (uint32_t i = 0; i < 3u; i++)
+        lit->camera[i] = vk_gmem_f32(b4.address + ASAGIRI_EFFECT_FOLIAGE_CAMERA_OFF + 4u * (u64)i);
+    memcpy(lit->viewport, st->viewport, sizeof lit->viewport);
+    lit->albedo_format = albedo->format;
+    lit->normal_format = normal->format;
+    lit->shadow_format = shadow->format;
+    lit->albedo_width = albedo->width;
+    lit->albedo_height = albedo->height;
+    lit->normal_width = normal->width;
+    lit->normal_height = normal->height;
+    lit->shadow_width = shadow->width;
+    lit->shadow_height = shadow->height;
+    lit->valid = 1;
+}
+
+/* Captures the lit draw's volumetric fog inputs from its banks 1, 3, 4 and 5. */
+static void asagiri_effect_capture_vfog_lit(AsagiriEffectFrameState* st, const AsagiriEffectScan* sc) {
+    AsagiriEffectVfogLit* lit = &st->vfog_lit;
+    *lit = (AsagiriEffectVfogLit){0};
+    if (!vfog_lit_program(sc->fs_hash)) return;
+    const AsagiriEffectScannedUniform b1 = {.address = sc->fs_cb, .valid = sc->fs_cb_valid};
+    const AsagiriEffectScannedUniform b3 = sc->uniform[0];
+    const AsagiriEffectScannedUniform b4 = sc->uniform[1];
+    const AsagiriEffectScannedUniform b5 = sc->uniform[2];
+    if (!b3.valid || !b3.address || !vfog_bank3_capture_ok(b3.size) || !b4.valid || !b4.address ||
+        !vfog_bank4_capture_ok(b4.size) || !b1.valid || !b1.address)
+        return;
+    for (uint32_t i = 0; i < 4u; i++) {
+        lit->c[i] = vk_gmem_f32(b3.address + VFOG_C_OFFSET + 4u * (u64)i);
+        lit->e64[i] = vk_gmem_f32(b3.address + VFOG_E64_OFFSET + 4u * (u64)i);
+        lit->e121[i] = vk_gmem_f32(b3.address + VFOG_E121_OFFSET + 4u * (u64)i);
+        lit->e19[i] = vk_gmem_f32(b4.address + VFOG_E19_OFFSET + 4u * (u64)i);
+    }
+    for (uint32_t i = 0; i < 3u; i++) {
+        lit->sun_dir[i] = vk_gmem_f32(b3.address + VFOG_SUN_DIR_OFFSET + 4u * (u64)i);
+        lit->sun_colour[i] = vk_gmem_f32(b3.address + VFOG_SUN_COLOUR_OFFSET + 4u * (u64)i);
+    }
+    lit->sun_intensity = vk_gmem_f32(b3.address + VFOG_SUN_INTENSITY_OFFSET);
+    for (uint32_t col = 0; col < 4u; col++)
+        for (uint32_t row = 0; row < 4u; row++)
+            lit->m[4u * col + row] = vk_gmem_f32(b4.address + VFOG_M_OFFSET + 16u * (u64)col + 4u * (u64)row);
+    lit->cascade_reach = vk_gmem_f32(b3.address + VFOG_CASCADE_REACH_OFFSET);
+    const float count_f = vk_gmem_f32(b3.address + VFOG_CASCADE_COUNT_OFFSET);
+    lit->cascade_count = isfinite(count_f) && count_f >= 0.0f && count_f < 1e6f ? (int)count_f : 0;
+    lit->cascade_split[0] = vk_gmem_f32(b3.address + VFOG_CASCADE_SPLIT0_OFFSET);
+    lit->cascade_split[1] = vk_gmem_f32(b3.address + VFOG_CASCADE_SPLIT1_OFFSET);
+    lit->cascade_split[2] = vk_gmem_f32(b3.address + VFOG_CASCADE_SPLIT2_OFFSET);
+    if (b5.valid && b5.address && vfog_bank5_capture_ok(b5.size)) {
+        for (uint32_t i = 0; i < (uint32_t)VFOG_CASCADE_MAX; i++)
+            for (uint32_t col = 0; col < 4u; col++)
+                for (uint32_t row = 0; row < 4u; row++)
+                    lit->cascade_m[i][4u * col + row] = vk_gmem_f32(
+                        b5.address + (u64)VFOG_CASCADE_M_STRIDE * (u64)i + 16u * (u64)col + 4u * (u64)row);
+        lit->cascade_ok = 1;
+    }
+    lit->floor_value = vk_gmem_f32(b1.address + VFOG_FLOOR_OFFSET);
+    if (st->has_viewport) memcpy(lit->viewport, st->viewport, sizeof lit->viewport);
+    lit->hash = sc->fs_hash;
+    lit->valid = 1;
+}
+
+/* Captures the sky draw's disc direction from its vertex bank 3, as vk/vfog.c does. */
+static void asagiri_effect_capture_vfog_sky(AsagiriEffectFrameState* st, const AsagiriEffectScan* sc) {
+    if (!vfog_sky_program(sc->fs_hash)) return;
+    AsagiriEffectVfogSky* sky = &st->vfog_sky;
+    *sky = (AsagiriEffectVfogSky){0};
+    const AsagiriEffectScannedUniform b3 = sc->vuniform[0];
+    if (!b3.valid || !b3.address || b3.size < VFOG_SKY_BANK3_MIN) return;
+    for (uint32_t i = 0; i < 3u; i++)
+        sky->sun_dir[i] = vk_gmem_f32(b3.address + VFOG_SKY_DISC_DIR_OFFSET + 4u * (u64)i);
+    sky->valid = vfog_shaft_dir_valid(sky->sun_dir) ? 1u : 0u;
+}
+
+/* Captures one sun shadow pass's depth map, in the order of first sight, from its depth target and pass state. */
+static void asagiri_effect_capture_vfog_map(AsagiriEffectFrameState* st, const AsagiriEffectScan* sc,
+                                            const AsagiriEffectScannedTarget* depth) {
+    if (!depth->valid || !depth->width || !depth->height) return;
+    for (uint32_t i = 0; i < ASAGIRI_EFFECT_CASCADE_MAX; i++)
+        if (st->vfog_map[i].valid && st->vfog_map[i].object == depth->object) return;
+    AsagiriEffectVfogMap* map = NULL;
+    for (uint32_t i = 0; i < ASAGIRI_EFFECT_CASCADE_MAX; i++)
+        if (!st->vfog_map[i].valid) {
+            map = &st->vfog_map[i];
+            break;
+        }
+    if (!map) return;
+    *map = (AsagiriEffectVfogMap){0};
+    map->valid = 1;
+    map->object = depth->object;
+    map->generation = depth->generation;
+    map->format = depth->format;
+    map->width = depth->width;
+    map->height = depth->height;
+    map->hash = sc->fs_hash;
+    map->depth_scale = 1.0f;
+    if (sc->viewport_valid[0]) {
+        map->viewport[0] = sc->viewport[0].x;
+        map->viewport[1] = sc->viewport[0].y;
+        map->viewport[2] = sc->viewport[0].width;
+        map->viewport[3] = sc->viewport[0].height;
+    }
+    if (sc->depth_range_valid[0]) {
+        const NvnOpDepthRange range = sc->depth_range[0];
+        float near_value, far_value;
+        memcpy(&near_value, &range.near_bits, sizeof near_value);
+        memcpy(&far_value, &range.far_bits, sizeof far_value);
+        if (isfinite(near_value) && isfinite(far_value)) {
+            if (range.depth_mode == 1u) {
+                map->depth_translate = near_value;
+                map->depth_scale = far_value - near_value;
+            } else {
+                map->depth_translate = (near_value + far_value) * 0.5f;
+                map->depth_scale = (far_value - near_value) * 0.5f;
+            }
+        }
+    }
+}
+
 /* 1 when the target's attachment view selects a nonzero base layer. */
 static int asagiri_effect_target_layered(const NvnOpTarget* target) {
     return target && target->has_view && (target->view.flags & NVN_VIEW_LAYERS) && target->view.base_layer != 0;
@@ -541,6 +793,8 @@ static void asagiri_effect_eval_draw(AsagiriEffectScan* sc, uint32_t buffer_inde
     memset(colors, 0, sizeof colors);
     AsagiriEffectScannedTarget depth = {0};
     AsagiriEffectScannedTexture normal_bind = {0};
+    AsagiriEffectScannedTexture albedo_bind = {0};
+    AsagiriEffectScannedTexture shadow_bind = {0};
     int color_count = 0;
     int valid_color_count = 0;
     NvnObjTab* objs = nvn_asagiri_objtab();
@@ -559,6 +813,10 @@ static void asagiri_effect_eval_draw(AsagiriEffectScan* sc, uint32_t buffer_inde
             (void)asagiri_effect_lookup_target(objs, targets->depth.texture, targets->depth.generation, 1, &depth);
         if (sc->tex[ASAGIRI_EFFECT_NORMAL_SLOT].has_native)
             (void)asagiri_effect_lookup_bound(objs, &sc->tex[ASAGIRI_EFFECT_NORMAL_SLOT].native, &normal_bind);
+        if (sc->tex[ASAGIRI_EFFECT_ALBEDO_SLOT].has_native)
+            (void)asagiri_effect_lookup_bound(objs, &sc->tex[ASAGIRI_EFFECT_ALBEDO_SLOT].native, &albedo_bind);
+        if (sc->tex[ASAGIRI_EFFECT_SHADOW_SLOT].has_native)
+            (void)asagiri_effect_lookup_bound(objs, &sc->tex[ASAGIRI_EFFECT_SHADOW_SLOT].native, &shadow_bind);
         /* The composite draw: one non-B10G11R11 colour target, no depth target, sampling a B10G11R11 colour and a
            depth texture of equal size. */
         if (targets->count == 1u && color_count == 1 && colors[0].valid &&
@@ -584,6 +842,9 @@ static void asagiri_effect_eval_draw(AsagiriEffectScan* sc, uint32_t buffer_inde
         }
         pm_unlock_shared(lock);
     }
+    if (depth.valid && sc->fs_hash && vfog_shadow_program(sc->fs_hash))
+        asagiri_effect_capture_vfog_map(st, sc, &depth);
+    if (sc->fs_hash && vfog_sky_program(sc->fs_hash)) asagiri_effect_capture_vfog_sky(st, sc);
     const int gbuffer = !sc->gbuffer_taken && sc->learned_depth != 0 && depth.valid &&
                         depth.address == sc->learned_depth && valid_color_count >= 3;
     if (gbuffer) sc->gbuffer_taken = 1;
@@ -634,17 +895,43 @@ static void asagiri_effect_eval_draw(AsagiriEffectScan* sc, uint32_t buffer_inde
                     WARN_LIMIT(1,
                                "asagiri: gbuffer_normal bind omitted: the 0x2C texture bind is unresolved or stale\n");
                 }
+                if (albedo_bind.valid) {
+                    emit->emit_gbuffer_albedo = 1;
+                    emit->gbuffer_albedo_addr = albedo_bind.object;
+                    emit->gbuffer_albedo_gen = albedo_bind.generation;
+                } else if (sc->tex[ASAGIRI_EFFECT_ALBEDO_SLOT].has_native) {
+                    WARN_LIMIT(1,
+                               "asagiri: gbuffer_albedo bind omitted: the 0x2A texture bind is unresolved or stale\n");
+                }
+                if (shadow_bind.valid) {
+                    emit->emit_shadow_mask = 1;
+                    emit->shadow_mask_addr = shadow_bind.object;
+                    emit->shadow_mask_gen = shadow_bind.generation;
+                } else if (sc->tex[ASAGIRI_EFFECT_SHADOW_SLOT].has_native) {
+                    WARN_LIMIT(1,
+                               "asagiri: shadow_mask bind omitted: the 0x0C texture bind is unresolved or stale\n");
+                }
                 asagiri_effect_capture_state(st, sc, &colors[0], &depth, &normal_bind);
+                asagiri_effect_capture_foliage(st, sc, &albedo_bind, &normal_bind, &shadow_bind, &depth);
+                asagiri_effect_capture_vfog_lit(st, sc);
                 st->pre_lit = asagiri_effects_prelit_gate() ? 1u : 0u;
                 emit->pre_lit = st->pre_lit;
             }
         }
     }
-    if (fired && emit->have_lit && vk_ao_on()) {
-        emit->have_post = 1;
-        emit->post_buffer = buffer_index;
-        emit->post_offset = draw_offset;
-        st->post_lit = 1;
+    if (fired && emit->have_lit) {
+        const int post_ao = vk_ao_on();
+        const int post_foliage = vk_foliage_on();
+        const int post_vfog = vk_vfog_on();
+        if (post_ao || post_foliage || post_vfog) {
+            emit->have_post = 1;
+            emit->post_buffer = buffer_index;
+            emit->post_offset = draw_offset;
+            emit->post_ao = post_ao;
+            emit->post_foliage = post_foliage;
+            emit->post_vfog = post_vfog;
+            st->post_lit = 1;
+        }
     }
 }
 
@@ -723,10 +1010,22 @@ int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count
             } else if (h.code == NVN_OP_BIND_BUFFER && h.raw_bytes >= sizeof(NvnOpBindBuffer)) {
                 NvnOpBindBuffer op;
                 memcpy(&op, raw, sizeof op);
-                if (op.kind == NVN_BIND_UNIFORM && op.stage == ASAGIRI_EFFECT_BIND_STAGE_FRAGMENT &&
-                    op.slot < NVN_UNIFORM_SLOT_MAX) {
-                    sc.uniform[op.slot] =
-                        (AsagiriEffectScannedUniform){.address = op.addr, .size = op.size, .valid = 1};
+                if (op.kind == NVN_BIND_UNIFORM && op.slot < NVN_UNIFORM_SLOT_MAX) {
+                    const AsagiriEffectScannedUniform u = {.address = op.addr, .size = op.size, .valid = 1};
+                    if (op.stage == ASAGIRI_EFFECT_BIND_STAGE_FRAGMENT) sc.uniform[op.slot] = u;
+                    else if (op.stage == ASAGIRI_EFFECT_BIND_STAGE_VERTEX) sc.vuniform[op.slot] = u;
+                }
+            } else if (h.code == NVN_OP_BIND_PROGRAM && h.raw_bytes >= sizeof(NvnOpBindProgram)) {
+                NvnOpBindProgram op;
+                memcpy(&op, raw, sizeof op);
+                if (op.stage_mask & (1u << NVN_PROGRAM_STAGE_FRAGMENT)) {
+                    uint64_t cb_addr = 0;
+                    sc.fs_hash =
+                        op.program ? asagiri_effect_program_hash(op.program, NVN_PROGRAM_STAGE_FRAGMENT, &cb_addr) : 0;
+                    if (cb_addr) {
+                        sc.fs_cb = cb_addr;
+                        sc.fs_cb_valid = 1;
+                    }
                 }
             } else if (h.code == NVN_OP_DRAW && h.raw_bytes >= sizeof(NvnOpDraw) && sc.have_targets) {
                 sc.saw_draw = 1;
@@ -758,9 +1057,26 @@ int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count
     if (ok && emit.emit_gbuffer_normal)
         ok = nvn_asagiri_emit_bind_target_name(&lit_block, emit.gbuffer_normal_addr, emit.gbuffer_normal_gen,
                                                NVN_ASAGIRI_TARGET_GBUFFER_NORMAL);
+    if (ok && emit.emit_gbuffer_albedo)
+        ok = nvn_asagiri_emit_bind_target_name(&lit_block, emit.gbuffer_albedo_addr, emit.gbuffer_albedo_gen,
+                                               ASAGIRI_EFFECT_TARGET_GBUFFER_ALBEDO);
+    if (ok && emit.emit_shadow_mask)
+        ok = nvn_asagiri_emit_bind_target_name(&lit_block, emit.shadow_mask_addr, emit.shadow_mask_gen,
+                                               ASAGIRI_EFFECT_TARGET_SHADOW_MASK);
     if (ok && emit.pre_lit)
         ok = nvn_asagiri_emit_effect_point(&lit_block, NVN_ASAGIRI_EFFECT_POINT_PRE_LIT_AO);
-    if (ok && emit.have_post) ok = nvn_asagiri_emit_effect_point(&post_block, NVN_ASAGIRI_EFFECT_POINT_POST_LIT_AO);
+    if (ok && emit.post_ao) ok = nvn_asagiri_emit_effect_point(&post_block, NVN_ASAGIRI_EFFECT_POINT_POST_LIT_AO);
+    if (ok && emit.post_foliage)
+        ok = nvn_asagiri_emit_effect_point(&post_block, ASAGIRI_EFFECT_POINT_POST_LIT_FOLIAGE);
+    if (ok && emit.post_vfog) {
+        if (state.vfog_map[0].valid)
+            ok = nvn_asagiri_emit_bind_target_name(&post_block, state.vfog_map[0].object,
+                                                   state.vfog_map[0].generation, ASAGIRI_EFFECT_TARGET_SHADOW_CASCADE_0);
+        if (ok && state.vfog_map[1].valid)
+            ok = nvn_asagiri_emit_bind_target_name(&post_block, state.vfog_map[1].object,
+                                                   state.vfog_map[1].generation, ASAGIRI_EFFECT_TARGET_SHADOW_CASCADE_1);
+        if (ok) ok = nvn_asagiri_emit_effect_point(&post_block, ASAGIRI_EFFECT_POINT_POST_LIT_VFOG);
+    }
     if (!ok) {
         nvn_asagiri_buffer_free(&lit_block);
         nvn_asagiri_buffer_free(&post_block);
@@ -854,9 +1170,93 @@ static AsagiriEffectTarget asagiri_effect_make_target(const AsagiriEffectTargetD
                                  .height = desc ? desc->height : 0u};
 }
 
+/* The oldest unrecorded submission slot, or -1 when none waits. Caller holds g_asagiri_effect_lock. */
+static int asagiri_effect_pick_slot_locked(const AsagiriEffectCtx* ctx) {
+    int best = -1;
+    for (uint32_t i = 0; i < ASAGIRI_EFFECT_RING_SLOTS; i++) {
+        const AsagiriEffectSlot* slot = &ctx->slots[i];
+        if (!slot->used || slot->recorded) continue;
+        if (best < 0 || slot->sync_token < ctx->slots[best].sync_token) best = (int)i;
+    }
+    return best;
+}
+
+/* Records one foliage effect point with the captured state of the oldest unrecorded slot. */
+static void asagiri_effect_foliage_point(VkCommandBuffer cb, const AsagiriEffectTargetDesc* targets,
+                                         uint32_t target_count) {
+    if (!vk_foliage_on()) return;
+    const AsagiriEffectTargetDesc* d_color =
+        asagiri_effect_find_target(targets, target_count, NVN_ASAGIRI_TARGET_SCENE_COLOR);
+    const AsagiriEffectTargetDesc* d_depth =
+        asagiri_effect_find_target(targets, target_count, NVN_ASAGIRI_TARGET_SCENE_DEPTH);
+    const AsagiriEffectTargetDesc* d_normal =
+        asagiri_effect_find_target(targets, target_count, NVN_ASAGIRI_TARGET_GBUFFER_NORMAL);
+    const AsagiriEffectTargetDesc* d_albedo =
+        asagiri_effect_find_target(targets, target_count, ASAGIRI_EFFECT_TARGET_GBUFFER_ALBEDO);
+    const AsagiriEffectTargetDesc* d_shadow =
+        asagiri_effect_find_target(targets, target_count, ASAGIRI_EFFECT_TARGET_SHADOW_MASK);
+    pm_lock(&g_asagiri_effect_lock);
+    AsagiriEffectCtx* ctx = &g_asagiri_effect_ctx;
+    if (!asagiri_effect_target_ready(d_color, ASAGIRI_EFFECT_LOG_ZERO_SCENE_COLOR,
+                                     NVN_ASAGIRI_TARGET_SCENE_COLOR) ||
+        !asagiri_effect_target_ready(d_depth, ASAGIRI_EFFECT_LOG_ZERO_SCENE_DEPTH,
+                                     NVN_ASAGIRI_TARGET_SCENE_DEPTH) ||
+        !asagiri_effect_target_ready(d_normal, ASAGIRI_EFFECT_LOG_ZERO_GBUFFER_NORMAL,
+                                     NVN_ASAGIRI_TARGET_GBUFFER_NORMAL) ||
+        !asagiri_effect_target_ready(d_albedo, ASAGIRI_EFFECT_LOG_ZERO_GBUFFER_ALBEDO,
+                                     ASAGIRI_EFFECT_TARGET_GBUFFER_ALBEDO) ||
+        !asagiri_effect_target_ready(d_shadow, ASAGIRI_EFFECT_LOG_ZERO_SHADOW_MASK,
+                                     ASAGIRI_EFFECT_TARGET_SHADOW_MASK)) {
+        pm_unlock(&g_asagiri_effect_lock);
+        return;
+    }
+    const int best = asagiri_effect_pick_slot_locked(ctx);
+    if (best < 0) {
+        const int log = asagiri_effect_log_once_locked(ASAGIRI_EFFECT_LOG_DISPATCH_NO_STATE);
+        pm_unlock(&g_asagiri_effect_lock);
+        if (log)
+            WARN("asagiri: effect point %s has no captured frame state; no commands are recorded\n",
+                 ASAGIRI_EFFECT_POINT_POST_LIT_FOLIAGE);
+        return;
+    }
+    ctx->active_slot = (uint32_t)best;
+    ctx->active_slot_valid = 1;
+    const AsagiriEffectFrameState* st = &ctx->slots[best].state;
+    AsagiriEffectTargets eff = {0};
+    eff.scene_color = asagiri_effect_make_target(d_color, st->scene_color_format);
+    eff.scene_depth = asagiri_effect_make_target(d_depth, st->scene_depth_format);
+    eff.gbuffer_normal = asagiri_effect_make_target(d_normal, st->has_gbuffer_normal ? st->gbuffer_normal_format
+                                                                                       : VK_FORMAT_UNDEFINED);
+    eff.gbuffer_albedo = asagiri_effect_make_target(
+        d_albedo, st->foliage_lit.valid ? st->foliage_lit.albedo_format : VK_FORMAT_UNDEFINED);
+    eff.shadow_mask =
+        asagiri_effect_make_target(d_shadow, st->foliage_lit.valid ? st->foliage_lit.shadow_format : VK_FORMAT_UNDEFINED);
+    (void)vk_foliage_record_direct(cb, &eff, st);
+    ctx->active_slot_valid = 0;
+    pm_unlock(&g_asagiri_effect_lock);
+}
+
+/* Records one vfog effect point; the direct vfog adapter is not part of Unit 6 b2 yet. */
+static void asagiri_effect_vfog_point(void) {
+    if (!vk_vfog_on()) return;
+    pm_lock(&g_asagiri_effect_lock);
+    const int log = asagiri_effect_log_once_locked(ASAGIRI_EFFECT_LOG_NO_VFOG_DIRECT);
+    pm_unlock(&g_asagiri_effect_lock);
+    if (log) WARN("asagiri: effect point %s has no direct adapter yet; no commands are recorded\n",
+                  ASAGIRI_EFFECT_POINT_POST_LIT_VFOG);
+}
+
 void asagiri_effects_on_effect_point(const char* point_name, VkCommandBuffer cb,
                                      const AsagiriEffectTargetDesc* targets, uint32_t target_count) {
     if (!point_name || !cb) return;
+    if (strcmp(point_name, ASAGIRI_EFFECT_POINT_POST_LIT_FOLIAGE) == 0) {
+        asagiri_effect_foliage_point(cb, targets, target_count);
+        return;
+    }
+    if (strcmp(point_name, ASAGIRI_EFFECT_POINT_POST_LIT_VFOG) == 0) {
+        asagiri_effect_vfog_point();
+        return;
+    }
     int mode = AO_RUN_APPLY;
     if (strcmp(point_name, NVN_ASAGIRI_EFFECT_POINT_PRE_LIT_AO) == 0) {
         mode = AO_RUN_PRELIT;
