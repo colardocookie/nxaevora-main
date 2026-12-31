@@ -34,10 +34,12 @@
 #include "common/cpu/aarch64/cpu.h"
 #include "common/utilities/endian.h"
 #include "nx/gpu/vk/perf_cpu_fast.h"
+#include "nx/gpu/vk/victor_perf.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/sample_peek.h"
 #include "nx/gpu/vk/dyn_ubo.h"
 #include "nx/gpu/vk/frame_ring.h"
+#include "nx/gpu/vk/vcache.h"
 #include "nx/gpu/vk/aa_label.h"
 #include "nx/runtime/platform/tracy.h"
 #include "volk.h"
@@ -66,7 +68,7 @@ typedef struct {
        asks for it (experimental): FFmpeg's Vulkan decoder decodes on it (vk/nvdec.c), told of the device by the
        extensions and features enabled */
     u32 video_family;
-    const char* dev_ext[30]; /* 22 enabled names at most, and 8 from an upscaler adapter */
+    const char* dev_ext[34]; /* room for 24 renderer extensions and 8 from an upscaler adapter */
     u32 dev_ext_n;
     VkPhysicalDeviceFeatures2 feat2; /* feat, with the 1.1 to 1.3 features enabled chained */
     VkPhysicalDeviceVulkan11Features feat11;
@@ -89,6 +91,7 @@ typedef struct {
     /* optional features that were enabled */
     VkPhysicalDeviceFeatures feat;
     int has_divisor;      /* VK_EXT_vertex_attribute_divisor: instance divisors above 1 */
+    int has_dynamic_vi;
     int has_dynamic_stride; /* a binding's stride is dynamic state, which MoltenVK refuses: a pipeline holds it then */
     int has_vertex_robustness2; /* exact zero/default components for out-of-range mesh fetches */
     int has_calibrated_host; /* VK_EXT_calibrated_timestamps with CLOCK_MONOTONIC_RAW: the GPU's clock goes next to
@@ -117,6 +120,8 @@ typedef struct {
     /* VK_EXT_provoking_vertex's provokingVertexLast: flat inputs take a primitive's last vertex, as the 3D engine's
        PROVOKING_VERTEX (0x5A1) can ask */
     int has_provoking_last;
+    int has_host_import;   /* VK_EXT_external_memory_host for vertex and index uploads */
+    u64 host_import_align; /* minimum imported host pointer alignment, at least one guest page */
 } VkState;
 extern VkState g_vk;
 
@@ -189,6 +194,7 @@ int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32
 
 /* cmd.c */
 void vk_cmd_init(void);
+void vk_cmd_free_buffers(void); /* free the frame slots' handle arrays on shutdown under vk_lock */
 VkCommandBuffer vk_cmd(void); /* the current frame's command buffer, begun on first use */
 /* size bytes of the current frame's mapped staging memory (flushed when the frame is submitted), valid until
    that frame's work is done. NULL past g_vk.alloc_cap: a big upload stages in parts */
@@ -323,6 +329,10 @@ void vk_rec_init(void);
 int vk_rec_threaded(void); /* the frame's commands go through the recording thread */
 u64 vk_rec_behind(void); /* bytes of commands handed to the recording thread and not recorded yet (any thread) */
 void vk_rec_begin(VkCommandBuffer cb); /* begins cb, the frame's command buffer from now on */
+/* Switch recording to the upload buffer after the last command for the main buffer. */
+void vk_rec_upload_begin(VkCommandBuffer ucb);
+void vk_rec_submit_ex(VkCommandBuffer ucb, VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw,
+                      const VkSemaphoreSubmitInfo* s, u32 ns);
 /* ends and submits cb with those semaphores (s[0] the graphics timeline's) */
 void vk_rec_submit(VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw, const VkSemaphoreSubmitInfo* s,
                    u32 ns);
@@ -372,6 +382,8 @@ void rec_CmdSetPrimitiveRestartEnable(VkCommandBuffer cb, VkBool32 on);
 void rec_CmdSetRasterizerDiscardEnable(VkCommandBuffer cb, VkBool32 on);
 void rec_CmdSetLineWidth(VkCommandBuffer cb, float width);
 void rec_CmdSetDepthBiasEnable(VkCommandBuffer cb, VkBool32 on);
+void rec_CmdSetVertexInputEXT(VkCommandBuffer cb, u32 nb, const VkVertexInputBindingDescription2EXT* b, u32 na,
+                              const VkVertexInputAttributeDescription2EXT* a);
 void rec_CmdSetDepthClampEnableEXT(VkCommandBuffer cb, VkBool32 on);
 void rec_CmdSetDepthBias(VkCommandBuffer cb, float constant, float clamp, float slope);
 void rec_CmdSetDepthTestEnable(VkCommandBuffer cb, VkBool32 on);
@@ -1071,6 +1083,15 @@ void vk_query_pred_hold(u32 slot);
 void vk_query_pred_drop(u32 slot);
 VkBuffer vk_query_pred_buffer(void); /* a predicate's word is at slot * 4 */
 void vk_buf_mem_need_map(u64 gva, u64 len);
+/* Vertex and index cache. A clean submission leaves the upload command buffer unused. */
+extern int g_perf_vcache;
+VkCommandBuffer vk_vcache_flush(VkCommandBuffer ucb);
+int vk_vcache_lookup(u64 gva, u64 len, VkBuffer* buf, u64* off);
+void vk_vcache_before_write(u64 gva, u64 size);
+void vk_vcache_before_write_cpu(u64 cpu, u64 size);
+void vk_vcache_on_cpu_unmap(const GuestSpan* cpu, int ncpu);
+void vk_vcache_shutdown(void);
+void vk_vcache_stats(void);
 void vk_buf_before_write(u64 gva, u64 len);
 void vk_buf_land_syncwait(void);
 void vk_buf_land_map(void);
@@ -1207,6 +1228,35 @@ typedef struct {
     u32 alpha_to_coverage; /* the 3D engine's ANTI_ALIAS_ALPHA_CONTROL bit 0: the fragment's alpha thins its coverage */
     u32 arrays;   /* the sets with texture arrays: its layout, vk_playout(arrays) */
 } PipeKey;
+
+/* The file keeps the full key. Dynamic vertex input skips exactly the layout
+   between these two offsets, both during prewarm and at draw time. */
+enum { PIPE_VI_BEGIN = offsetof(PipeKey, nattr), PIPE_VI_END = offsetof(PipeKey, ncolor) };
+_Static_assert(PIPE_VI_BEGIN < PIPE_VI_END &&
+              PIPE_VI_END - PIPE_VI_BEGIN == sizeof(((PipeKey*)0)->nattr) + sizeof(((PipeKey*)0)->nbind) +
+                                             sizeof(((PipeKey*)0)->attr) + sizeof(((PipeKey*)0)->bind),
+              "only vertex input fields may be omitted");
+
+static inline void vk_pipe_key_strip_vi(PipeKey* k) {
+    memset((u8*)k + PIPE_VI_BEGIN, 0, PIPE_VI_END - PIPE_VI_BEGIN);
+}
+
+static inline int vk_pipe_key_eq(const PipeKey* a, const PipeKey* b, int dynamic_vi) {
+    if (!dynamic_vi) return !memcmp(a, b, sizeof *a);
+    return !memcmp(a, b, PIPE_VI_BEGIN) &&
+           !memcmp((const u8*)a + PIPE_VI_END, (const u8*)b + PIPE_VI_END, sizeof *a - PIPE_VI_END);
+}
+
+static inline u64 vk_pipe_key_hash(const PipeKey* k, int dynamic_vi) {
+    if (!dynamic_vi) return vk_hash(k, sizeof *k);
+    const u64 prefix = vk_hash(k, PIPE_VI_BEGIN);
+    const u64 suffix = vk_hash((const u8*)k + PIPE_VI_END, sizeof *k - PIPE_VI_END);
+    return prefix ^ (suffix * 0x9e3779b97f4a7c15ull) ^ (suffix >> 32);
+}
+
+static inline int vk_pf_key_attrs_ok(int dynamic_vi, u32 attrs, u32 inputs) {
+    return dynamic_vi || attrs == inputs;
+}
 
 static inline int vk_src1_factor(u32 f) {
     return f == VK_BLEND_FACTOR_SRC1_COLOR || f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR ||

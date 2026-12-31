@@ -1059,6 +1059,9 @@ int snx_main(int argc, char** argv) {
         int buf_fast_bad;
         g_perf_buf_fast = vk_buf_fast_parse(getenv("SNX_ARCEUS_PERF_BUF_FAST"), &buf_fast_bad);
         if (buf_fast_bad) WARN("SNX_ARCEUS_PERF_BUF_FAST expects 0 through 7, keeping off\n");
+        int vcache_bad;
+        g_perf_vcache = vk_vcache_parse(getenv("SNX_ARCEUS_PERF_VCACHE"), &vcache_bad);
+        if (vcache_bad) WARN("SNX_ARCEUS_PERF_VCACHE expects 0 through 3, keeping off\n");
         int defer_clear_bad;
         g_perf_defer_clear = vk_defer_clear_parse(apple_perf_env("SNX_ARCEUS_PERF_DEFER_CLEAR", "3"), &defer_clear_bad);
         if (defer_clear_bad) WARN("SNX_ARCEUS_PERF_DEFER_CLEAR expects 0, 1, 2 or 3, keeping off\n");
@@ -1101,6 +1104,12 @@ int snx_main(int argc, char** argv) {
         int submit_us_bad;
         g_perf_submit_ns = vk_submit_us_parse(apple_perf_env("SNX_ARCEUS_PERF_SUBMIT_US", "6000"), &submit_us_bad);
         if (submit_us_bad) WARN("SNX_ARCEUS_PERF_SUBMIT_US expects 0 or 100 through 100000, keeping 1000 us\n");
+        int dynamic_vi_bad;
+        g_perf_dynamic_vi = vk_dynamic_vi_parse(getenv("SNX_ARCEUS_PERF_DYNAMIC_VI"), &dynamic_vi_bad);
+        if (dynamic_vi_bad) WARN("SNX_ARCEUS_PERF_DYNAMIC_VI expects 0 or 1, keeping off\n");
+        int desc_recycle_bad;
+        g_perf_desc_recycle = vk_desc_recycle_parse(getenv("SNX_ARCEUS_PERF_DESC_RECYCLE"), &desc_recycle_bad);
+        if (desc_recycle_bad) WARN("SNX_ARCEUS_PERF_DESC_RECYCLE expects 0 or 1, keeping off\n");
         int blit_bad;
         g_perf_blit_async = vk_blit_async_parse(apple_perf_env("SNX_ARCEUS_PERF_BLIT_ASYNC", "1"), &blit_bad);
         if (blit_bad) WARN("SNX_ARCEUS_PERF_BLIT_ASYNC expects 0 or 1, keeping off\n");

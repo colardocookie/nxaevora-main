@@ -12,13 +12,16 @@
 #include <time.h>
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_native.h"
-#include "nx/gpu/vk/ao.h"
 #include "nx/gpu/vk/asagiri_effects.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/memory/own.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
+
+#ifndef SNX_ASAGIRI_TYPED_BINDS
+#define SNX_ASAGIRI_TYPED_BINDS 0
+#endif
 
 extern int g_nvn_asagiri_native; /* defined in nvn_cmdlist.c, set from SNX_ARCEUS_ASAGIRI_NATIVE */
 
@@ -2117,7 +2120,7 @@ static void asagiri_unpin_lists(NvnListStore* store, PMutex* lock, const uint64_
 }
 
 #ifdef SNX_ASAGIRI_TEST_NO_EFFECTS
-int vk_ao_on(void) { return 0; }
+int asagiri_effects_enabled(void) { return 0; }
 int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count, AsagiriEffectFrameState* out_state) {
     (void)buffers;
     (void)count;
@@ -2514,7 +2517,6 @@ static int asagiri_ww_buf_prepare(asagiri* instance, u32* out_wseen, int* out_ra
         !vk_ww_sweep_tracked(g_asagiri_ww_buf_clock, g_asagiri_ww_buf_has_clock, 1, g_asagiri_sweep_hosts,
                              g_asagiri_sweep_lens, live_n, asagiri_cpu_dirty_cb, &cpu_ctx)) {
         vk_unlock();
-        if (dirty_lazy != stack_dirty) free(dirty_lazy);
         *out_ww_buf_failed = 1;
         return 0;
     }
@@ -2820,24 +2822,29 @@ static inline int asagiri_lookup_tex_gen(NvnObjTab* objs, AsagiriTexGenSlot cach
     return 1;
 }
 
-/* Native replay stores the initialization epoch in BIND_TEXTURE. Interface v3 keys all texture references
+/* A pinned list belongs to the store. Only edit submission-owned storage. */
+static int asagiri_private_list(const NvnAsagiriBuffer* meta, NvnAsagiriBuffer* scratch, asagiri_command_list* wire) {
+    if (wire->data == scratch->data) return 1;
+    if (scratch->cap < wire->length) {
+        uint8_t* copy = realloc(scratch->data, wire->length);
+        if (!copy) return 0;
+        scratch->data = copy;
+        scratch->cap = wire->length;
+    }
+    if (wire->length) memcpy(scratch->data, wire->data, wire->length);
+    scratch->used = wire->length;
+    scratch->ops = meta->ops;
+    wire->data = scratch->data;
+    return 1;
+}
+
+/* Native replay stores the initialization epoch in BIND_TEXTURE. Interface v4 keys all texture references
    by object generation. Validate the epoch after dropping lists_lock, and translate only the private copy.
    The list may be pinned and shared across submits, including after a texture is reinitialized in place. */
 static int asagiri_texture_generations_ex(const NvnAsagiriBuffer* meta, NvnAsagiriBuffer* scratch,
                                           asagiri_command_list* wire) {
     if (!meta->has_texture_binds) return 1;
-    if (wire->data != scratch->data) {
-        if (scratch->cap < wire->length) {
-            uint8_t* copy = realloc(scratch->data, wire->length);
-            if (!copy) return 0;
-            scratch->data = copy;
-            scratch->cap = wire->length;
-        }
-        memcpy(scratch->data, wire->data, wire->length);
-        scratch->used = wire->length;
-        scratch->ops = meta->ops;
-        wire->data = scratch->data;
-    }
+    if (!asagiri_private_list(meta, scratch, wire)) return 0;
     NvnObjTab* objs = nvn_asagiri_objtab();
     PMutex* lock = nvn_asagiri_objs_lock();
     AsagiriTexGenSlot cache[64] = {0};
@@ -2889,6 +2896,77 @@ static int asagiri_texture_generations_ex(const NvnAsagiriBuffer* meta, NvnAsagi
     }
     pm_unlock_shared(lock);
     return ok;
+}
+
+/* The public V4 decoder requires typed binds to contain only their raw payload. Other ops, including
+   raw-word shader state and synthetic effect markers, keep their complete records. */
+static int asagiri_typed_binds(NvnAsagiriBuffer* buffer) {
+    size_t src = 0, dst = 0;
+    while (src < buffer->used) {
+        NvnAsagiriEntryHeader h;
+        if (buffer->used - src < sizeof h) return 0;
+        memcpy(&h, buffer->data + src, sizeof h);
+        const size_t payload = src + sizeof h;
+        if (h.bytes > buffer->used - payload || h.raw_bytes > h.bytes || h.native_bytes != h.bytes - h.raw_bytes)
+            return 0;
+        const size_t next = payload + h.bytes;
+        if (h.native_bytes && (h.code == NVN_OP_BIND_TEXTURE || h.code == NVN_OP_BIND_BUFFER)) {
+            const int texture = h.code == NVN_OP_BIND_TEXTURE;
+            const size_t expected = texture ? sizeof(NvnNativeBindTexture) : sizeof(NvnNativeBindBuffer);
+            if (h.raw_bytes < (texture ? sizeof(NvnOpBindTexture) : sizeof(NvnOpBindBuffer))) return 0;
+            NvnNativeHeader native;
+            if (h.native_bytes != expected) return 0;
+            memcpy(&native, buffer->data + payload + h.raw_bytes, sizeof native);
+            if (native.native_version != NVN_NATIVE_VERSION || native.native_bytes != expected) return 0;
+            h.bytes = h.raw_bytes;
+            h.native_bytes = 0;
+            memcpy(buffer->data + src, &h, sizeof h);
+        }
+        if (dst != src) memmove(buffer->data + dst, buffer->data + src, sizeof h + h.bytes);
+        dst += sizeof h + h.bytes;
+        src = next;
+    }
+    buffer->used = dst;
+    buffer->has_bind_side = buffer->has_texture_binds = 0;
+    buffer->tex_bind_count = buffer->tex_bind_overflow = 0;
+    return 1;
+}
+
+/* Return the number of lists prepared, or the index of the first rejected list. The effect scanner
+   needs the original epochs. The renderer needs object generations or typed payloads after the scan. */
+static uint32_t asagiri_prepare_lists(const NvnAsagiriBuffer* const* metas, NvnAsagiriBuffer* buffers,
+                                      asagiri_command_list* lists, uint32_t count, AsagiriEffectFrameState* state,
+                                      int typed_binds) {
+    const int scan = asagiri_effects_enabled();
+    if (scan) {
+        for (uint32_t i = 0; i < count; i++)
+            if (!asagiri_private_list(metas[i], &buffers[i], &lists[i])) return i;
+        (void)asagiri_effects_prepare_submission(buffers, count, state);
+    }
+    const uint64_t gen_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
+    uint32_t i = 0;
+    for (; i < count; i++) {
+        asagiri_command_list* wire = &lists[i];
+        const NvnAsagiriBuffer* meta = metas[i];
+        NvnAsagiriBuffer shifted;
+        if (scan) {
+            /* Even a failed splice can grow a buffer. Only an insertion invalidates the cached offsets. */
+            if (wire->length != buffers[i].used) {
+                shifted = *meta;
+                shifted.tex_bind_overflow = 1;
+                meta = &shifted;
+            }
+            wire->data = buffers[i].data;
+            wire->length = buffers[i].used;
+        }
+        if (!asagiri_texture_generations_ex(meta, &buffers[i], wire)) break;
+        if (typed_binds && meta->has_bind_side) {
+            if (!asagiri_private_list(meta, &buffers[i], wire) || !asagiri_typed_binds(&buffers[i])) break;
+            wire->length = buffers[i].used;
+        }
+    }
+    if (gen_t0) __atomic_fetch_add(&g_asagiri_rb_ser_gen_ns, asagiri_mono_ns() - gen_t0, __ATOMIC_RELAXED);
+    return i;
 }
 
 static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
@@ -2967,45 +3045,9 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         }
         pm_unlock(lists_lock);
     }
-    if (i == count) {
-        const uint64_t gen_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
-        for (i = 0; i < count; i++)
-            if (!asagiri_texture_generations_ex(metas[i], &buffers[i], &cmd_lists[list_offset + i])) break;
-        if (gen_t0) __atomic_fetch_add(&g_asagiri_rb_ser_gen_ns, asagiri_mono_ns() - gen_t0, __ATOMIC_RELAXED);
-    }
     AsagiriEffectFrameState effect_state = {0};
-    if (i == count && count && vk_ao_on()) {
-        int mat_ok = 1;
-        for (uint32_t k = 0; k < count; k++) {
-            if (cmd_lists[list_offset + k].data != buffers[k].data) {
-                const size_t len = cmd_lists[list_offset + k].length;
-                if (len) {
-                    if (buffers[k].cap < len) {
-                        uint8_t* copy = realloc(buffers[k].data, len);
-                        if (!copy) {
-                            mat_ok = 0;
-                            break;
-                        }
-                        buffers[k].data = copy;
-                        buffers[k].cap = len;
-                    }
-                    memcpy(buffers[k].data, cmd_lists[list_offset + k].data, len);
-                }
-                buffers[k].used = len;
-                buffers[k].ops = metas[k] ? metas[k]->ops : 0;
-                cmd_lists[list_offset + k].data = buffers[k].data;
-            }
-        }
-        if (mat_ok) {
-            (void)asagiri_effects_prepare_submission(buffers, count, &effect_state);
-            for (uint32_t k = 0; k < count; k++) {
-                cmd_lists[list_offset + k].data = buffers[k].data;
-                cmd_lists[list_offset + k].length = buffers[k].used;
-            }
-        } else {
-            WARN_LIMIT(1, "asagiri: effect splice skipped: out of memory copying command list\n");
-        }
-    }
+    if (i == count && count)
+        i = asagiri_prepare_lists(metas, buffers, cmd_lists + list_offset, count, &effect_state, SNX_ASAGIRI_TYPED_BINDS);
     if (metas != stack_metas) free(metas);
     if (ser_t0) __atomic_fetch_add(&g_asagiri_rb_ser_ns, asagiri_mono_ns() - ser_t0, __ATOMIC_RELAXED);
     if (i != count) {

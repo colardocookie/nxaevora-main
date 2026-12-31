@@ -21,11 +21,13 @@
 #include "common/gpu/vk/vk_common.h"
 
 int g_perf_shaders_4k;
+int g_perf_vcache;
 int g_vk_preserve_infnan;
 int g_vk_preserve_infnan64;
 int g_vk_flush_denorm;
 VkShaderStageFlags g_vk_subgroup_stages;
 
+int g_perf_dynamic_vi;
 VkState g_vk;
 /* reentrant on the thread that holds it: landing compute results writes guest memory, which can come back here */
 SNX_CACHELINE_ALIGN static PMutex g_vklock;
@@ -416,6 +418,7 @@ static int create_device(void) {
     g_shader_tessellation = want->tessellationShader != 0;
     const char** ext = g_vk.dev_ext;
     int has_pipeline_robustness = 0, has_robustness2 = 0;
+    int has_dynamic_vi = 0;
     int has_budget = 0;
     u32 next = 0;
     int has_shader_clock = 0, has_feedback_dynamic = 0, has_cond = 0, has_provoking = 0, video_exts = 0;
@@ -426,6 +429,7 @@ static int create_device(void) {
     {
         SnxVkExtensions e;
         snx_vk_device_extensions(g_vk.phys, &e);
+        has_dynamic_vi = g_perf_dynamic_vi && snx_vk_extensions_has(&e, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
         g_vk.has_divisor = snx_vk_extensions_has(&e, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
         g_vk.has_xfb = snx_vk_extensions_has(&e, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
         g_vk.has_border_color = snx_vk_extensions_has(&e, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
@@ -438,6 +442,21 @@ static int create_device(void) {
         has_provoking = snx_vk_extensions_has(&e, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
         has_pipeline_robustness = snx_vk_extensions_has(&e, VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
         has_robustness2 = snx_vk_extensions_has(&e, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+        g_vk.has_host_import = 0;
+        g_vk.host_import_align = 0;
+        if ((g_perf_vcache & VK_VCACHE_ON) && !(g_perf_vcache & VK_VCACHE_NO_HOST_IMPORT) &&
+            snx_vk_extensions_has(&e, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+            VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 pp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp};
+            vkGetPhysicalDeviceProperties2(g_vk.phys, &pp);
+            const u64 align = hp.minImportedHostPointerAlignment;
+            if (align && align <= 65536u && !(align & (align - 1))) {
+                ext[next++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+                g_vk.has_host_import = 1;
+                g_vk.host_import_align = align < 4096u ? 4096u : align;
+            }
+        }
         /* the driver's budget for each heap, the other processes' use taken out, for VMA: without it VMA took
            80% of a heap's size as its budget, blind to what the desktop and other programs hold */
         has_budget = snx_vk_extensions_has(&e, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -513,9 +532,12 @@ static int create_device(void) {
     /* with the subset enabled, each of its features is off until the device asks for it: a view's swizzle, for one */
     PortabilityFeatures qport = {.sType = PORTABILITY_FEATURES_STYPE};
     int robustness = has_pipeline_robustness && has_robustness2;
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT dvi = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
     void* const query[] = {&f2,
                            &q11,
                            &q12,
+                           has_dynamic_vi ? &dvi : NULL,
                            g_vk.has_divisor ? &fdiv : NULL,
                            g_vk.has_border_color ? &fbc : NULL,
                            g_vk.has_xfb ? &fxfb : NULL,
@@ -612,6 +634,12 @@ static int create_device(void) {
                                             /* KIL demotes the lane; S2R queries its helper status */
                                             .shaderDemoteToHelperInvocation = VK_TRUE};
     void* chain = &f13;
+    g_vk.has_dynamic_vi = has_dynamic_vi && dvi.vertexInputDynamicState;
+    if (g_vk.has_dynamic_vi) {
+        dvi.pNext = chain;
+        chain = &dvi;
+        ext[next++] = VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME;
+    }
     if (g_vk.has_divisor) {
         fdiv = (VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT){
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT,
@@ -823,6 +851,20 @@ static int create_device(void) {
     g_vk.feat2 = (VkPhysicalDeviceFeatures2){
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &g_vk.feat11, .features = g_vk.feat};
     volkLoadDevice(g_vk.dev);
+    if (g_vk.has_host_import && !vkGetMemoryHostPointerPropertiesEXT) {
+        g_vk.has_host_import = 0;
+        g_vk.host_import_align = 0;
+        WARN("vulkan: external_memory_host missing proc, using staging fallback\n");
+    }
+    if (g_perf_vcache & VK_VCACHE_ON)
+        LOG("vulkan: vcache enabled (host_import=%d align=%llu)\n", g_vk.has_host_import,
+            (unsigned long long)g_vk.host_import_align);
+    if (g_vk.has_dynamic_vi && !vkCmdSetVertexInputEXT) {
+        g_vk.has_dynamic_vi = 0;
+        WARN("vulkan: vkCmdSetVertexInputEXT missing, keeping static vertex input\n");
+    } else if (g_perf_dynamic_vi) {
+        LOG("vulkan: dynamic vertex input %s\n", g_vk.has_dynamic_vi ? "enabled" : "unsupported");
+    }
     pm_lock_announce(&g_vklock, "vulkan"); /* the device's calls, every thread's */
     vkGetDeviceQueue(g_vk.dev, g_vk.gfx_family, 0, &g_vk.gfx);
     vkGetDeviceQueue(g_vk.dev, g_vk.compute_family, second ? 1 : 0, &g_vk.compute);

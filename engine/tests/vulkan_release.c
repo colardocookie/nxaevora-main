@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/vcache.h"
 #include "nx/runtime/platform/plat.h"
 #define SNX_VK_H
 #define VK_NULL_HANDLE 0
@@ -49,6 +50,8 @@ void vk_query_pred_drop(u32);
 int vk_render_predicate(u64 a, int equal, u32* pred);
 void vk_render_predicate_drop(u32 pred);
 static u64 g_vk_drawn; /* vk.h is stood in: release.c reads the draw count with the probes (PERF-33) */
+static int g_perf_vcache;
+static void vk_vcache_before_write_cpu(u64 cpu, u64 size);
 #include "nx/gpu/vk/release.c"
 #include "nx/gpu/vk/writeback.c"
 
@@ -64,6 +67,13 @@ u8* g_mem = memory;
 u64 g_as_size = sizeof memory;
 static u64 mapping = 4096;
 static int writeback_direct;
+static int cache_writes;
+static void vk_vcache_before_write_cpu(u64 cpu, u64 size) {
+    assert(lock_depth && vk_result_landing() && writeback_direct);
+    assert(cpu == mapping && size == 130);
+    assert(!memory[cpu + 7] && !memory[cpu + 128]);
+    cache_writes++;
+}
 static int queue_locked, overlap_wait;
 static u64 overlap_cgate;
 static int linear_published, images_saved, compute_landed, graphics_landed;
@@ -459,9 +469,13 @@ static void check_landed_record(void) {
                 memset(memory + mapping, 0, sizeof original);
                 memset(landed, 0, sizeof landed);
                 landed_calls = 0;
+                g_perf_vcache = VK_VCACHE_ON;
+                cache_writes = 0;
                 vk_lock();
                 vk_write_changed(0x31000, result, original, sizeof original);
                 vk_unlock();
+                assert(cache_writes == direct);
+                g_perf_vcache = 0;
                 assert(memory[mapping + 7] == 1 && memory[mapping + 128] == 2);
                 if (on < 2) {
                     assert(!landed_calls);

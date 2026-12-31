@@ -53,6 +53,7 @@ static uint32_t vk_ww_epoch(void) { return 1; }
 static uint32_t g_perf_hold_walk;
 #include "nx/gpu/vk/landing.h"
 #include "nx/gpu/vk/readwatch.h"
+#include "nx/gpu/vk/vcache.h"
 #include "nx/gpu/vk/out_pool.h"
 static int g_perf_out_pool;
 static OutPool g_out_pool;
@@ -186,6 +187,12 @@ static void* test_realloc(void* p, size_t n) { return alloc_fails ? NULL : reall
 static unsigned result_depth;
 static void vk_result_begin(void) { result_depth++; }
 static void vk_result_end(void) { result_depth--; }
+static int g_perf_vcache;
+static u64 cache_cpu, cache_size;
+static void vk_vcache_before_write_cpu(u64 cpu, u64 size) {
+    assert(result_depth && direct && !cache_size);
+    cache_cpu = cpu, cache_size = size;
+}
 static u32 invalidations;
 static void (*invalidate_hook)(void);
 static int vmaInvalidateAllocation(void* vma, VmaAllocation m, u64 at, u64 n) {
@@ -616,8 +623,14 @@ static void check_found(void) {
         GfxOut* o = make(&s, 1);
         const int unchanged = !memcmp(o->ptr, o->org, o->size), how = round % 4; /* 3: level 3 without AVX-512BW */
         g_perf_landing = how ? 3 : 0, g_landing_masked = how == 1 || how == 2, direct = how != 2;
+        g_perf_vcache = (round >> 2) & 3;
+        cache_size = 0;
         ntold = 0;
         const int r = vk_write_changed_found(o->addr, o->ptr, o->org, o->size, told_run, NULL);
+        if (direct && !unchanged && (g_perf_vcache & VK_VCACHE_ON))
+            assert(cache_cpu == o->addr && cache_size == o->size);
+        else
+            assert(!cache_size);
         const u32 want = out_changed_runs(o); /* into g_chg, with nothing put there for o */
         if (unchanged)
             assert(r == 1 && !ntold && !want), cases[0]++;
@@ -628,6 +641,7 @@ static void check_found(void) {
         free(o);
     }
     assert(cases[0] && cases[1] > 50 && cases[2] > 50 && cases[3] > 50);
+    g_perf_vcache = 0;
     g_perf_landing = 0, g_landing_masked = 0, direct = 1;
     free_owned();
 }

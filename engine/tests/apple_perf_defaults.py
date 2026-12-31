@@ -23,6 +23,8 @@ shared = {
     "PERF_STAGE_HASH_SKIP", "PERF_TEX_BIND_FAST", "PERF_BIND_DEDUPE",
 }
 modes = {
+    "PERF_DESC_RECYCLE": (0, 1),
+    "PERF_DYNAMIC_VI": (0, 1),
     "PERF_CAPTURE_COUNTS": (0, 2),
     "PERF_WW_FAST": (0, 15),
     "WIN_AFFINITY": (0, 2),
@@ -32,6 +34,7 @@ modes = {
     "PERF_TEX_MEMO_FAST": (0, 1),
     "PERF_STAGE_MEMO": (0, 3),
     "PERF_BUF_FAST": (0, 7),
+    "PERF_VCACHE": (0, 3),
     "PERF_FTZ_UNFUSED_FMA": (1, 1),
     "ASYNC_PIPELINES": (1, 1),
     "PERF_TEX_BIND_FAST": (7, 7),
@@ -85,6 +88,7 @@ headers = """
 #include "nx/gpu/vk/stage_memo.h"
 #include "nx/gpu/vk/tex_memo_fast.h"
 #include "nx/gpu/vk/buf_fast.h"
+#include "nx/gpu/vk/vcache.h"
 #include "nx/gpu/vk/stage_hash_skip.h"
 #include "nx/gpu/maxwell/capture_counts.h"
 #include "nx/gpu/vk/ww_fast.h"
@@ -101,6 +105,7 @@ headers = """
 #include "nx/gpu/vk/present_fast.h"
 #include "nx/gpu/vk/frame_ring.h"
 #include "nx/gpu/vk/blit_async.h"
+#include "nx/gpu/vk/victor_perf.h"
 #include "nx/gpu/vk/blit2d_copy.h"
 #include "nx/gpu/vk/release_page_mask.h"
 #include "nx/gpu/vk/guest_read_gpu.h"
@@ -117,12 +122,14 @@ static void plat_affinity_init(int mode) { g_perf_win_affinity = mode; }
 static int g_perf_write_subpage = -1;
 static void gpu_set_write_subpage(int mode) { g_perf_write_subpage = mode; }
 int main(void) {
+    int g_perf_desc_recycle;
+    int g_perf_dynamic_vi;
     int g_perf_overlap;
     int g_perf_replay_fast, g_macro_instances;
     int g_perf_small, g_perf_times = 0;
     int g_perf_ftz_unfused_fma, g_perf_async_pipelines, g_perf_tex_bind_fast, g_perf_bind_dedupe;
     int g_perf_tex_memo_fast, g_perf_stage_memo;
-    int g_perf_buf_fast;
+    int g_perf_buf_fast, g_perf_vcache;
     int g_perf_rec_sync, g_perf_own_publish_batch, g_perf_stage_hash_skip;
     int g_gpu_capture_counts;
     int g_perf_ww_fast;

@@ -76,7 +76,7 @@ To track object lifetimes for native recording without changing legacy `generati
 
 `nvn_objtab_put` sets a fresh non-zero `native_epoch` and skips 0 on wrap, while `nvn_objtab_remove` sets `native_finalized = 1`. `h_buffer_initialize` calls `nvn_objtab_native_reinit` and `h_buffer_finalize` calls `nvn_objtab_native_finalize`. Texture pool initialization and sampler pool initialization call `nvn_objtab_native_reinit`, and `h_texture_pool_finalize`, `h_sampler_pool_finalize` and `h_texture_finalize` call `nvn_objtab_native_finalize`. `NvnTexture` records `pool_generation` and `DescriptorPoolRec` records `memory_pool_generation`. `CommandBufferRec` tracks `texture_pool_native_epoch`; `command_pool_track` copies the cached native epoch from the pool tracker, and `command_resolve_texture` validates the tracked epoch with `nvn_objtab_native_valid`.
 
-The bridge uses the public Asagiri v3 interface. CPU memory access reports each GPU alias, and a full flush uses the all-range sentinel. Writes requested under the Vulkan lock wait until `vk_let_go`. Readback can run during a mapping change, so `memory_find` calls `gmem_host` without acquiring the object lock or changing memory ownership. External queue submissions use only the Vulkan queue lock.
+The bridge uses Asagiri interface V4. The `memory_find_run` callback reports the length of the contiguous mapping it returns. CPU memory access reports each GPU alias, and a full flush uses the all-range sentinel. Writes requested under the Vulkan lock wait until `vk_let_go`. Readback can run during a mapping change, so `memory_find` calls `gmem_host` without acquiring the object lock or changing memory ownership. External queue submissions use only the Vulkan queue lock.
 
 The bridge splits each GPU write reported by `range_gpu_written` into mapped CPU spans. Each span retains the original GPU address. The submitter publishes the spans only after acceptance and discards them on refusal. Guest load helpers, ownership, staging and host readwatch hooks call `own_watch_acquire` before accessing overlapping bytes. The callback sends that slice to `asagiri_range_need_read` and marks the CPU bytes and GPU aliases changed. A short host write can leave some bytes untouched, so it also acquires the previous contents. Reads of unrelated bytes proceed while a readback runs. This works with the readwatch performance probe disabled.
 
@@ -90,7 +90,16 @@ Mapping changes, renderer idle and reset drain submitted work before taking the 
 
 At the end of recording the host serializes lists without calls before taking the list store lock. A submission takes the lock once to resolve handles and pin cached lists. The bytes remain valid until the renderer returns from submission. The host releases all pins even if a later handle fails. When a called list would exceed the remaining op budget, the serializer walks it to emit the same prefix as an uncached call. Each list tracks the last texture pool in replay order. At the nesting limit the host walks the calls up to the depth limit.
 
-A native `BIND_TEXTURE` records the texture's initialization epoch. Once the list lock is released, the bridge validates each such epoch and substitutes the object generation on a private copy of the wire data. This keeps shared list bytes intact for reuse and legacy replay. Finalized records cannot supply Asagiri descriptors.
+A native `BIND_TEXTURE` records the texture's initialization epoch. When ambient occlusion, foliage lighting or
+volumetric fog is active, the scanner uses these epochs to validate textures and their pools. It inserts effect
+markers into private copies. The bridge then translates epochs into object generations and walks any list whose
+insertions shifted the cached offsets. Pinned lists stay intact for reuse and legacy replay.
+
+The paired renderer consumes native texture and buffer records by default. For decoder tests with public
+`nxaevora/asagiri` revision `825f5dc`, configure the engine with `-DSNX_ASAGIRI_TYPED_BINDS=ON`. That decoder
+requires `BIND_TEXTURE` and `BIND_BUFFER` to contain only their typed payloads. The bridge removes their side
+records after validation and keeps native shader state and synthetic markers. That library revision implements
+target and effect hooks but does not record game render passes. A successful decode verifies the wire format only.
 
 The bridge translates all six shader stages. For indirect branches, the translator passes the constant bank encoded by the shader's load instruction. The bridge reads CB1 at `shader_base + stage_cb_offset[stage]`, including a zero relative offset. Each word must be mapped and fit in 64 KiB. Compute also requires an enabled CB1 and respects its padded launch size. The program alone cannot supply driver data at CB0, texture handles at CB2 or guest uniform bindings at higher banks. The bridge reports early fragment tests, full image dimensions and shared texture array bindings. Program removal notifies Asagiri before retiring cached shaders.
 
@@ -98,7 +107,7 @@ The translator expects an 80-byte shader header. Compute code starts with instru
 
 `SetShaders` validates the vertex capture layout at header offset `0xdc` and appends its Maxwell words to `ProgramRec`. The guest can reuse the header after that call. On a vertex cache miss, `shader_get` decodes the saved words under the object lock and passes the buffer strides and component locations to the translator. The resulting SPIR-V uses `VK_EXT_transform_feedback`. A draw with the same shader outside a begin/end capture interval leaves the feedback buffers untouched. The bridge refuses a capture layout if the device lacks the feature.
 
-The v3 shader callback receives only a program address, generation and stage. Its base modules use float vertex inputs and fragment outputs. A renderer using integer formats must specialize the module for the effective vertex attributes and attachment views at each draw, preserving register bits. A sparse unsigned attachment at color location 1 needs bit `0x02` in `rt_int_mask` if the fragment shader exports that location. Unsigned vertex inputs need their location bits in `attr_int_mask`. Signed inputs also need them in `attr_sint_mask`. Normalized and scaled formats use float inputs.
+The V4 shader callback receives only a program address, generation and stage. Its base modules use float vertex inputs and fragment outputs. A renderer using integer formats must specialize the module for the effective vertex attributes and attachment views at each draw, preserving register bits. A sparse unsigned attachment at color location 1 needs bit `0x02` in `rt_int_mask` if the fragment shader exports that location. Unsigned vertex inputs need their location bits in `attr_int_mask`. Signed inputs also need them in `attr_sint_mask`. Normalized and scaled formats use float inputs.
 
 ### The frame job and the replay
 
@@ -106,9 +115,11 @@ The v3 shader callback receives only a program address, generation and stage. It
 
 The GPU thread first tries `frame_asagiri` for both flushes and presents. An accepted job advances its syncpoint once on completion. Only an accepted last submission advances the frame number. Before signaling an empty flush or starting legacy replay after a refusal, the GPU thread drains all earlier jobs, including those still recording. It saves the queue initialization words for the first legacy job and clears them on reset or shutdown.
 
-A present names the live NVN texture object in `targets[0]`, including when an earlier flush already sent all the lists. The name is `present:%016llx:%08x` with the object address and generation in lowercase hexadecimal. The producer supplies the image and tracks its previous contents. The requested exit layout is `VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL`. The submission signals one dedicated binary semaphore.
+A present uses the canonical V4 name `present` in `targets[0]`. A separate 40-byte `BIND_TARGET_NAME` list
+precedes the guest lists and carries the texture address and generation. An earlier flush may have consumed all
+the guest lists. The producer supplies the image and tracks its previous contents. The requested exit layout is `VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL`. The submission signals one dedicated binary semaphore.
 
-The GPU thread waits for the matching `frame_done` and calls `asagiri_target_acquire`. The producer returns a single-sample RGBA8 UNORM image and the same semaphore. The receiver waits on it once, copies the pixels into its own surface and waits for completion before `asagiri_target_release` with the final layout. Both display paths use the same crop, swapchain, ImGui and retained screenshot source. The retained copy survives target reuse and is cleared on reset and shutdown.
+In synchronous mode the GPU thread waits for the matching `frame_done` and calls `asagiri_target_acquire`. The producer returns a single-sample RGBA8 UNORM image and the same semaphore. The receiver waits on it once, copies the pixels into its own surface and waits for completion before `asagiri_target_release` with the final layout. Both display paths use the same crop, swapchain, ImGui and retained screenshot source. The retained copy survives target reuse and is cleared on reset and shutdown.
 
 `frame_done` can publish the target while the GPU is still writing it. If acquisition is unsupported, the target is invalid or the copy fails, the submitter waits for submitted fences before releasing any acquired image and destroying the signal semaphore. It uses its existing admission so shutdown cannot skip that wait. A successful copy already waits on its own fence.
 
@@ -165,6 +176,28 @@ At a clean exit, `nvn_native_report` lists the resolved addresses, the number wi
 `engine/src/nx/gpu/shader/shader.h` is the translator. `shader_to_spirv` translates a Maxwell graphics program and `shader_compute_to_spirv` translates a compute program. Both return allocated SPIR-V words. The module holds `decode.c`, `shader.c`, `structure.c`, `spirv_translate.c`, `spirv_compute.c`, `corpus.c` and `shipped.c`.
 
 The translator is shared by both NVN paths. The renderer makes pipelines from the game's shader code in `engine/src/nx/gpu/vk/`. The translated shaders and the pipelines are cached in `shader_cache/`. The runtime change `0002-global-red-add-u64` adds `RED.E.ADD.64` to the translator and declares `Int64Atomics`, so each global buffer gets a 64-bit aliased view. It also needs the device feature `shaderBufferInt64Atomics`. A device without the feature refuses the program.
+
+### Vertex and index uploads
+
+`SNX_ARCEUS_PERF_VCACHE` is read at startup. The default 0 and mode 2 keep the usual buffer path.
+Mode 1 tries `VK_EXT_external_memory_host` for the copy source. Mode 3 always stages the source.
+Both enabled modes draw from device-local buffers. Invalid values log a warning and leave the cache off.
+
+An eligible binding shares a buffer with other bindings of the same contiguous guest CPU pages.
+Submeshes reuse the full index range. Draws whose vertex streams all qualify skip the last-vertex scan.
+Restrided streams, pending GPU results, owned pages and ranges over 64 MiB use the existing input path.
+The cache also needs native write tracking and turns off when readwatch is active.
+
+At submit, `gpu/vk/vcache.inc` consults the shared write generations in `buffer.c`. Only dirty pages need
+copies. The recorder submits those copies ahead of the draw commands, after earlier vertex and index reads.
+Only coherent, compatible host allocations inside a committed block qualify for direct copies. A front-end
+write that overlaps an open draw snapshots the old data through staging. Unmapping flushes pending reads
+while the pages are still mapped and retires overlapping imports after GPU completion.
+
+With `SNX_ARCEUS_PERF_TIMES` enabled, the `perf-vcache` line every 600 presents reports cumulative hits,
+misses, copy counts, host and staging bytes, and write hazard flushes alongside current memory usage.
+The `vcache_unit` test covers tracking, eviction and unmapping. The `vulkan_vcache_1` and `vulkan_vcache_3`
+tests require a Vulkan 1.3 device with synchronization validation and skip when native write tracking is unavailable.
 
 ### Storage result landing
 
@@ -403,6 +436,7 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 | `SNX_ARCEUS_PERF_ALIAS_SKIP` | 1 | Skip redundant write stamps on mappings without aliases. |
 | `SNX_ARCEUS_PERF_WRITE_SUBPAGE` | 2 | Track writes in 64-byte regions and reuse unchanged sample hashes. |
 | `SNX_ARCEUS_PERF_STAGE_HASH_SKIP` | 1 | Skip repeated hashes of frequently changing staged buffers between periodic checks. |
+| `SNX_ARCEUS_PERF_VCACHE` | 0 | Batch [vertex and index uploads](#vertex-and-index-uploads) in device memory. Use 1 for host import with staging fallback or 3 for staging only. Mode 2 keeps the cache off. |
 | `SNX_ARCEUS_PERF_WW_FAST` | 0 | With native write tracking, skip clean 64 KiB groups within 4 MiB leaves (1), advance the last checked generation of clean contiguous staged and owned buffers (2), or do both (3). Multi-run checks and patches keep their existing baselines. All modes fall back to content checks before the generation counter wraps. |
 | `SNX_ARCEUS_PERF_LANDING` | 3 | Storage results land with one of three passes, chosen at start, as [Storage result landing](#storage-result-landing) describes. The only level is 3. |
 | `SNX_ARCEUS_PERF_CONST_FAST` | 5 | Add 1 to skip unchanged constant writes and 4 to group graphics binds. Set 0 to disable both. |
@@ -410,6 +444,8 @@ An unset switch uses the default in the table. Set a switch to one of its listed
 | `SNX_ARCEUS_PERF_QUERY` | 1 | A samples-passed report leaves the pass open and its counts are copied at the submission's end. The only level is 1. |
 | `SNX_ARCEUS_PERF_SAMPLE` | 1 | With write tracking, a buffer's full check takes no sampled hash. The only level is 1. |
 | `SNX_ARCEUS_PERF_COMPARE` | 2 | A landing's masked pass finds its changed runs, and the pending results are kept by mapped page. The only level is 2. |
+| `SNX_ARCEUS_PERF_DYNAMIC_VI` | 0 | Set 1 to record vertex input changes with VK_EXT_vertex_input_dynamic_state. Dynamic pipelines use a separate cache key. Unsupported devices keep static layouts. |
+| `SNX_ARCEUS_PERF_DESC_RECYCLE` | 0 | Set 1 to reuse graphics descriptor sets by frame slot and layout. Large frames reset the pools. Native queue submissions of up to 64 handles use the stack. |
 | `SNX_ARCEUS_PERF_SCAN` | 1 | A command list keeps the offsets of its fence, wait and call ops, and the submit reads them there. The only level is 1. |
 | `SNX_ARCEUS_PERF_STORAGE` | 1 | The release queue walks translate the range they look for once. The only level is 1. |
 | `SNX_ARCEUS_PERF_INPLACE` | 4 | Reads bind pending results in place (1), a vertex stream is looked up at its exact length (2), a read skips the reuse barrier (3), and a writable composition skips `gfx_overlay` (4). Each level adds to those below, and the levels are 1 to 4. |

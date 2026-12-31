@@ -41,7 +41,7 @@ typedef struct {
 } VkPhysicalDeviceProperties;
 static struct {
     VkPhysicalDeviceProperties props;
-    int feat, has_divisor, has_dynamic_stride, has_shader_draw_parameters, has_feedback, has_feedback_dynamic;
+    int feat, has_dynamic_vi, has_divisor, has_dynamic_stride, has_shader_draw_parameters, has_feedback, has_feedback_dynamic;
     int has_provoking_last, has_vertex_robustness2, has_pipe_parts;
 } g_vk;
 static int g_shader_texture_arrays, g_shader_stage_point_size, g_shader_output_layer, g_shader_geometry;
@@ -118,6 +118,11 @@ int main(void) {
     char a[512], b[512];
     size_t na, nb;
     pf_key(a, sizeof a, &na);
+    assert(!strstr(a, " dynvi="));
+    g_vk.has_dynamic_vi = 1;
+    pf_key(b, sizeof b, &nb);
+    assert(nb > na && strstr(b, " dynvi=1;"));
+    g_vk.has_dynamic_vi = 0;
     g_vk_ftz = 2;
     pf_key(b, sizeof b, &nb);
     assert(na && na == nb && !memcmp(a, b, na));

@@ -898,6 +898,8 @@ static void flush_land(Surf* s, const u8* p, const u8* original, u64 wgen) {
     u64 gva = s->gva, row = (u64)s->w * s->f.bpp, slice = row * s->h;
     u64 sz = rt_bytes(s);
     u8* dst = original ? NULL : gmem_ptr(gva, sz);
+    /* Direct row and block-linear writes bypass gmem_write_by. */
+    if (dst && (g_perf_vcache & VK_VCACHE_ON)) vk_vcache_before_write_cpu((u64)(dst - g_mem), sz);
     u8* tmp = NULL;
     if (!dst) {
         tmp = malloc(sz);

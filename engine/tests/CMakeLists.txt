@@ -804,6 +804,11 @@ add_dependencies(snx-test-temporal-upscaler-boundary snx-test-upscaler-standin-0
                  snx-test-upscaler-standin-2 snx-test-upscaler-standin-3 snx-test-upscaler-standin-4)
 add_test(NAME upscaler_boundary COMMAND snx-test-temporal-upscaler-boundary ${snx_upscaler_standins})
 # NGX's lifetimes in DLSS's module (msvc/upscaler_dlss/dlss_core.h) against a stand-in NGX, with no SDK
+add_executable(snx-test-vcache-unit vcache_unit.c)
+snx_test_target(snx-test-vcache-unit 11)
+target_link_libraries(snx-test-vcache-unit PRIVATE Vulkan::Headers)
+add_test(NAME vcache_unit COMMAND snx-test-vcache-unit)
+
 add_executable(snx-test-upscaler-depth upscaler_depth.c)
 snx_test_target(snx-test-upscaler-depth 11)
 target_link_libraries(snx-test-upscaler-depth PRIVATE Vulkan::Headers)
@@ -1230,6 +1235,11 @@ add_executable(snx-test-pipe-parts pipe_parts.c)
 snx_test_target(snx-test-pipe-parts 11)
 target_link_libraries(snx-test-pipe-parts PRIVATE snx_nx_flags)
 add_test(NAME pipe_parts COMMAND snx-test-pipe-parts)
+
+add_executable(snx-test-victor-perf victor_perf.c)
+snx_test_target(snx-test-victor-perf 11)
+target_link_libraries(snx-test-victor-perf PRIVATE snx_nx_flags)
+add_test(NAME victor_perf COMMAND snx-test-victor-perf)
 
 # SNX_ARCEUS_XFB_ORDER's pure frame analysis (gpu/vk/xfb_order.c), with written event lists
 add_executable(snx-test-xfb-order xfb_order.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/xfb_order.c")

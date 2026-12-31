@@ -5,6 +5,7 @@
    off, nothing is captured and no pass is recorded. The rules are in foliage_math.h. */
 #ifndef SNX_VK_FOLIAGE_H
 #define SNX_VK_FOLIAGE_H
+#include "nx/gpu/vk/asagiri_effects.h"
 #include "nx/gpu/vk/vk.h"
 
 /* The pass's fragment program (shaders/foliage_apply.frag), in generated/spirv/foliage_apply_spv.c. */
@@ -20,5 +21,10 @@ int vk_foliage_on(void);
 void vk_foliage_before(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n, Surf* zt);
 /* Releases the foliage objects at the state reset and when the setting goes off; the next enable makes them again. */
 void vk_foliage_free(void);
+/* Records the foliage pass directly into cb for one Asagiri effect point, with the targets and the submission's
+   captured guest state, and restores each borrowed target to its entry layout. 1 when recorded, 0 when skipped. */
+int vk_foliage_record_direct(VkCommandBuffer cb, const AsagiriEffectTargets* t, const AsagiriEffectFrameState* s);
+/* Destroys the direct-path objects of one submission slot with direct Vulkan destroys. */
+void vk_foliage_direct_slot_destroy(struct FoliageDirectSlot* slot);
 
 #endif
