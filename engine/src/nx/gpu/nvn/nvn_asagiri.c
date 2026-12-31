@@ -2613,6 +2613,31 @@ static void asagiri_ww_alias_cb(void* user, u64 gva, u64 n) {
 /* Unified write-watch preparation for SNX_ARCEUS_ASAGIRI_WW_BUFFERS=1: sweeps tracked 64 KiB
    sub-leaves plus live lazy spans via vk_ww_sweep_tracked(), translates dirty tracked 4 KiB
    CPU runs via gmmu_aliases_batch, and subtracts clean GPU-written spans before emitting writes. */
+typedef struct {
+    u64 gva_pg;
+    u8* host_pg;
+    u8 valid;
+} AsagiriHostPageSlot;
+
+/* Direct-mapped per-call cache for single-page gmem_host() lookups on 4 KiB GMMU pages. */
+static inline u8* asagiri_cached_gmem_host(AsagiriHostPageSlot cache[256], u64 gva, u64 size, int* out_dup_page) {
+    if (out_dup_page) *out_dup_page = 0;
+    if (size && size <= 4096u && (gva >> 12) == ((gva + size - 1u) >> 12)) {
+        const u64 pg = gva >> 12;
+        const size_t idx = (size_t)((pg * UINT64_C(0x9e3779b97f4a7c15)) >> 56);
+        if (cache[idx].valid && cache[idx].gva_pg == pg) {
+            if (out_dup_page) *out_dup_page = 1;
+            return cache[idx].host_pg ? cache[idx].host_pg + (gva & 4095u) : NULL;
+        }
+        u8* host = gmem_host(gva, size);
+        cache[idx].gva_pg = pg;
+        cache[idx].host_pg = host ? host - (gva & 4095u) : NULL;
+        cache[idx].valid = 1;
+        return host;
+    }
+    return gmem_host(gva, size);
+}
+
 static int asagiri_ww_buf_prepare(asagiri* instance, u32* out_wseen, int* out_ran_epoch, int* out_ww_buf_failed) {
     const uint64_t t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     const int lazy_on = g_nvn_asagiri_lazy_watch != 0;
@@ -2627,8 +2652,10 @@ static int asagiri_ww_buf_prepare(asagiri* instance, u32* out_wseen, int* out_ra
         *out_ww_buf_failed = 1;
         return 0;
     }
+    AsagiriHostPageSlot pg_cache[256] = {0};
     for (size_t i = 0; i < live_n; i++) {
-        g_asagiri_sweep_hosts[i] = gmem_host(g_asagiri_live_snap[i].gva, g_asagiri_live_snap[i].size);
+        g_asagiri_sweep_hosts[i] =
+            asagiri_cached_gmem_host(pg_cache, g_asagiri_live_snap[i].gva, g_asagiri_live_snap[i].size, NULL);
         g_asagiri_sweep_lens[i] = g_asagiri_live_snap[i].size;
     }
 
@@ -2817,8 +2844,10 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
         return 1;
     }
     if (!asagiri_sweep_buf_reserve(live_n)) return 0;
+    AsagiriHostPageSlot pg_cache[256] = {0};
     for (size_t i = 0; i < live_n; i++) {
-        g_asagiri_sweep_hosts[i] = gmem_host(g_asagiri_live_snap[i].gva, g_asagiri_live_snap[i].size);
+        g_asagiri_sweep_hosts[i] =
+            asagiri_cached_gmem_host(pg_cache, g_asagiri_live_snap[i].gva, g_asagiri_live_snap[i].size, NULL);
         g_asagiri_sweep_lens[i] = g_asagiri_live_snap[i].size;
     }
     OwnWatchLiveSpan stack_dirty[64];
@@ -3383,13 +3412,26 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                    publishing so own_watch_publish() stamps clean_wseen in a single ranges lock. */
                 swept = 0;
                 if (asagiri_sweep_buf_reserve(pend_n)) {
+                    AsagiriHostPageSlot pg_cache[256] = {0};
+                    size_t sweep_n = 0;
                     for (size_t k = 0; k < pend_n; k++) {
-                        g_asagiri_sweep_hosts[k] = gmem_host(g_asagiri_new_spans[k].gva, g_asagiri_new_spans[k].size);
-                        g_asagiri_sweep_lens[k] = g_asagiri_new_spans[k].size;
+                        const u64 gva = g_asagiri_new_spans[k].gva;
+                        const u64 sz = g_asagiri_new_spans[k].size;
+                        int dup = 0;
+                        u8* host = asagiri_cached_gmem_host(pg_cache, gva, sz, &dup);
+                        if (dup || !host) continue;
+                        if (sz && sz <= 4096u && (gva >> 12) == ((gva + sz - 1u) >> 12)) {
+                            g_asagiri_sweep_hosts[sweep_n] = host - (gva & 4095u);
+                            g_asagiri_sweep_lens[sweep_n] = 4096u;
+                        } else {
+                            g_asagiri_sweep_hosts[sweep_n] = host;
+                            g_asagiri_sweep_lens[sweep_n] = sz;
+                        }
+                        sweep_n++;
                     }
                     const uint64_t ww_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
                     vk_lock();
-                    swept = vk_ww_sweep_hosts_pages(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, pend_n);
+                    swept = sweep_n ? vk_ww_sweep_hosts_sub(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, sweep_n) : 1;
                     if (swept) clean_wseen = vk_ww_now();
                     vk_unlock();
                     if (ww_t0) pub_ww_ns = asagiri_mono_ns() - ww_t0;

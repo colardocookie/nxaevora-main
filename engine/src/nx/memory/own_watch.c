@@ -1112,7 +1112,10 @@ static OwnWatchSpan* bulk_spans_get(size_t need, OwnWatchSpan* stack_buf) {
 }
 
 static void span_list_push(OwnWatchSpan** buf, size_t* cap, size_t* count, u64 cpu, u64 size, u64 gva) {
-    if (!buf || !cap) return;
+    if (!buf || !cap) {
+        (*count)++;
+        return;
+    }
     if (*count == *cap) {
         size_t next_cap = *cap ? *cap * 2u : 64u;
         if (next_cap > SIZE_MAX / sizeof **buf) fatal("Out of memory tracking an Asagiri GPU write");

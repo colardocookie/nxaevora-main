@@ -1692,7 +1692,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     mock_bulk_write_count = 0;
     CHECK(mock_range_read_calls == 0 && mock_range_write_calls == 0 && g_own_watch_any);
-    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 0 && mock_ww_sweep_hosts_pages_calls == 1 &&
+    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 0 && mock_ww_sweep_hosts_sub_calls == 1 &&
           mock_ww_clock == 138);
     {
         OwnWatchLiveSpan* snap = NULL;
@@ -1708,7 +1708,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     mock_bulk_write_count = 0;
     CHECK(mock_range_read_calls == 0 && mock_range_write_calls == 0 && g_own_watch_any);
-    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 0 && mock_ww_sweep_hosts_sub_calls == 1 &&
+    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 0 && mock_ww_sweep_hosts_sub_calls == 3 &&
           mock_ww_page_written_calls == 128 && mock_ww_written_since_calls == 0 && mock_ww_clock == 138);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
 
@@ -1719,7 +1719,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     CHECK(mock_range_read_calls == 0 && mock_range_write_calls == 1);
     CHECK(mock_range_write_last.address == 0x100000u + 42u * 64u && mock_range_write_last.length == 32u);
-    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_hosts_sub_calls == 2);
+    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_hosts_sub_calls == 4);
     CHECK(g_own_watch_any);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
 
@@ -1758,10 +1758,10 @@ static void test_lazy_watch_and_dirty_sync(void) {
     memset(mock_ww_os_dirty, 0, sizeof mock_ww_os_dirty);
     own_watch_begin();
     own_watch_write(0x100040u, 64u, 0x100040u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(100u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(100u, NULL, NULL) == 1);
     own_watch_begin();
     own_watch_write(0x100000u, 64u, 0x100000u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(101u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(101u, NULL, NULL) == 1);
     mock_ww_os_dirty[0] = 1;
     mock_ww_os_dirty[1] = 1;
     mock_serialize_calls = 0;
@@ -1786,7 +1786,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
     own_watch_write(0x100040u, 16u, 0x100040u, asagiri_land, mock_created);
     own_watch_write(0x101080u, 16u, 0x101080u, asagiri_land, mock_created);
     own_watch_write(0x104000u, 16u, 0x104000u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(200u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(200u, NULL, NULL) == 4);
     mock_ww_os_dirty[0] = 1;   /* 0x100000 */
     mock_ww_os_dirty[1] = 1;   /* 0x100040 */
     mock_ww_os_dirty[66] = 1;  /* 0x101080 */
@@ -1812,7 +1812,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
     own_watch_begin();
     own_watch_write(0x100000u, 16u, 0x100000u, asagiri_land, mock_created);
     own_watch_write(0x100800u, 0x0a00u, 0x100800u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(210u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(210u, NULL, NULL) == 2);
     mock_ww_os_dirty[0] = 1;  /* 0x100000 */
     mock_ww_os_dirty[64] = 1; /* 0x101000 (second page of multi-page span) */
     mock_serialize_calls = 0;
@@ -1836,10 +1836,10 @@ static void test_lazy_watch_and_dirty_sync(void) {
     own_watch_begin();
     own_watch_write(0x100000u, 16u, 0x100000u, asagiri_land, mock_created);
     own_watch_write(0x100200u, 16u, 0x100200u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(220u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(220u, NULL, NULL) == 2);
     own_watch_begin();
     own_watch_write(0x100100u, 16u, 0x100100u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(225u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(225u, NULL, NULL) == 1);
     /* Page write at clock 222: dirty for A and B (222 > 220), clean for C (222 <= 225). */
     mock_ww_slot_clock[0] = 222;
     mock_ww_slot_clock[4] = 222;
@@ -1872,7 +1872,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
     own_watch_write(0x200000u, 0x20000u, 0x200000u, asagiri_land, mock_created);
     own_watch_write(0x100000u, 16u, 0x100000u, asagiri_land, mock_created);
     own_watch_write(0x100040u, 16u, 0x100040u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(230u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(230u, NULL, NULL) == 3);
     mock_ww_os_dirty[0] = 1; /* 0x100000 */
     mock_ww_os_dirty[1] = 1; /* 0x100040 */
     mock_serialize_calls = 0;
@@ -1896,10 +1896,10 @@ static void test_lazy_watch_and_dirty_sync(void) {
     own_watch_begin();
     own_watch_write(0x200000u, 16u, 0x200000u, asagiri_land, mock_created);
     own_watch_write(0x200080u, 16u, 0x200080u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(240u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(240u, NULL, NULL) == 2);
     own_watch_begin();
     own_watch_write(0x200100u, 0x20000u, 0x200100u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(245u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(245u, NULL, NULL) == 1);
     mock_ww_wide_slot_clock[0] = 242; /* dirty for 240, clean for 245 */
     mock_serialize_calls = 0;
     mock_range_write_calls = 0;
@@ -2016,10 +2016,10 @@ static void test_ww_buffers(void) {
     own_watch_begin();
     own_watch_write(0x100000u, 8u, 0x100000u, asagiri_land, mock_created);
     own_watch_write(0x101000u, 0x1000u, 0x101000u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(305u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(305u, NULL, NULL) == 2);
     own_watch_begin();
     own_watch_write(0x104000u, 64u, 0x104000u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(300u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(300u, NULL, NULL) == 1);
     mock_ww_slot_clock[0] = 302;   /* cpu 0x100000: mapped at 0x100000 (has clean S) and alias 0x200000 */
     mock_ww_slot_clock[64] = 302;  /* cpu 0x101000: fully covered by clean S2 */
     mock_ww_slot_clock[128] = 302; /* cpu 0x104000: untracked by memory_find, dirty lazy S3 MUST still invalidate */
@@ -2082,9 +2082,9 @@ static void test_ww_buffers(void) {
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     mock_submit_hook = NULL;
     mock_bulk_write_count = 0;
-    CHECK(mock_ww_sweep_tracked_calls == 1 && mock_ww_sweep_hosts_pages_calls == 1 && mock_ww_sweep_calls == 0);
+    CHECK(mock_ww_sweep_tracked_calls == 1 && mock_ww_sweep_hosts_sub_calls == 1 && mock_ww_sweep_calls == 0);
     CHECK(mock_ww_epoch == epoch_before + 1u);
-    CHECK(mock_ww_os_dirty[0] == 0); /* T1 dirty bit absorbed by exact 4 KiB lazy_pub page-run sweep */
+    CHECK(mock_ww_os_dirty[0] == 0); /* T1 dirty bit absorbed by lazy_pub sub-leaf sweep */
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
     /* Frame N+1: S=[0x100000,0x100020) must remain live while neighbor [0x100020,0x101000) + alias 0x200000 invalidate. */
     mock_range_write_calls = 0;
@@ -2257,7 +2257,7 @@ static void test_wave12_bridge(void) {
     /* Seed an existing live span on slot 1 so lazy_sync runs and sets prepare_ran_epoch = 1. */
     own_watch_begin();
     own_watch_write(0x100040u, 32u, 0x100040u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(700u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(700u, NULL, NULL) == 1);
     mock_ww_sweep_hosts_sub_calls = 0;
     mock_ww_sweep_hosts_pages_calls = 0;
     mock_range_write_calls = 0;
@@ -2268,7 +2268,7 @@ static void test_wave12_bridge(void) {
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     mock_submit_hook = NULL;
     mock_bulk_write_count = 0;
-    CHECK(mock_ww_sweep_hosts_sub_calls == 1 && mock_ww_sweep_hosts_pages_calls == 1);
+    CHECK(mock_ww_sweep_hosts_sub_calls == 2 && mock_ww_sweep_hosts_pages_calls == 0);
     CHECK(mock_ww_os_dirty[0] == 0); /* T1 dirty bit absorbed by lazy_pub! */
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
     /* Frame N+1: slot 0 MUST stay live (zero false drop!). */
@@ -2447,7 +2447,7 @@ static void test_wave12_bridge(void) {
     /* Seed an existing live span on slot 1 so lazy_sync runs and sets prepare_ran_epoch = 1. */
     own_watch_begin();
     own_watch_write(0x100040u, 32u, 0x100040u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(700u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(700u, NULL, NULL) == 1);
     mock_ww_sweep_hosts_sub_calls = 0;
     mock_ww_sweep_hosts_pages_calls = 0;
     mock_range_write_calls = 0;
@@ -2458,7 +2458,7 @@ static void test_wave12_bridge(void) {
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     mock_submit_hook = NULL;
     mock_bulk_write_count = 0;
-    CHECK(mock_ww_sweep_hosts_sub_calls == 1 && mock_ww_sweep_hosts_pages_calls == 1);
+    CHECK(mock_ww_sweep_hosts_sub_calls == 2 && mock_ww_sweep_hosts_pages_calls == 0);
     CHECK(mock_ww_os_dirty[0] == 0); /* T1 dirty bit absorbed by lazy_pub! */
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
     /* Frame N+1: slot 0 MUST stay live (zero false drop!). */
