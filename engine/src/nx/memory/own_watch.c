@@ -694,13 +694,19 @@ static int landing_slot_claim_locked(u64 lo, u64 hi) {
 static void landing_slot_tighten_locked(int idx, u64 new_lo, u64 new_hi) {
     const LandingSlot old = landing_slots[idx];
     if (old.lo == new_lo && old.hi == new_hi) return;
+    /* A reader may have checked live_region already. Keep the wide guard until the callback
+       completes, but tighten the locked overlap check so disjoint landings can proceed. */
+    if (old.is_wide) {
+        landing_slots[idx].lo = new_lo;
+        landing_slots[idx].hi = new_hi;
+        return;
+    }
     const int new_wide = (new_hi - new_lo) >= (UINT64_C(1) << 30);
     /* Publish the tighter range BEFORE removing the broader range so live_region never drops to 0. */
     if (new_wide) __atomic_add_fetch(&g_own_watch_landing_full, 1, __ATOMIC_RELEASE);
     else live_region_add(new_lo, new_hi, 1u);
     landing_slots[idx] = (LandingSlot){new_lo, new_hi, 1, new_wide};
-    if (old.is_wide) __atomic_sub_fetch(&g_own_watch_landing_full, 1, __ATOMIC_RELEASE);
-    else live_region_add(old.lo, old.hi, (u32)-1);
+    live_region_add(old.lo, old.hi, (u32)-1);
 }
 
 static void landing_slot_release_locked(int idx) {

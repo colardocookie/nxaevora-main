@@ -9,6 +9,7 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| asagiri-wave12 | Segmented serialization references pinned CALL leaves without copying them. The bridge reuses present semaphores only when known to be unsignaled. Write-watch tracks sub-leaf changes and lets disjoint readbacks run concurrently while overlapping reads wait for landing. |
 | victor-wave2 | [Cache Vulkan vertex and index buffers](../dev/engine/nvn-vulkan.md#vertex-and-index-uploads) by guest CPU pages. `SNX_ARCEUS_PERF_VCACHE` defaults to 0. Mode 1 tries coherent host imports with staging fallback, mode 3 forces staging, and mode 2 leaves the cache off. |
 | desc_recycle | The Vulkan recorder can reuse descriptor sets after a frame slot completes. Small native queue submissions then use a local handle array. |
 | dynamic_vi | An opt-in Vulkan path shares pipelines across vertex layouts on devices with dynamic vertex input. |

@@ -3563,7 +3563,8 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         WARN("asagiri: submission failed (result %d): %s\n", (int)result, reason ? reason : "(no reason)");
     }
     asagiri_shaders_free(ready);
-    if (!failed.submitted_to_queue) {
+    /* A missing fence means submission_done already took the record; ready_sem may be signaled. */
+    if (failed.fence && !failed.submitted_to_queue) {
         asagiri_effects_retire_submission(sync_token);
         asagiri_fence_release(failed.fence, 1);
         asagiri_sem_release(ready_sem, 1);
@@ -3599,7 +3600,11 @@ int nvn_asagiri_submit_frame_ex(const NvnAsagiriSubmitReq* req) {
     if (req && req->presented) *req->presented = 0;
     if (!req || !asagiri_call_enter()) return 0;
     const int submitted = asagiri_submit_frame(req);
-    if (!submitted) asagiri_flush_skipped_gmem();
+    if (!submitted) {
+        /* Land earlier lazy writes before the final invalidation, even for one frame of legacy replay. */
+        own_watch_flush();
+        asagiri_flush_skipped_gmem();
+    }
     asagiri_call_leave();
     return submitted;
 }
