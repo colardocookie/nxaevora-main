@@ -38,6 +38,7 @@ void pm_init(PMutex* m) { (void)m; }
 void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }
 void pm_lock_announce(PMutex* m, const char* name) { (void)m, (void)name; }
+void pm_wait_note(const void* m, const void* at, int cond) { (void)m, (void)at, (void)cond; }
 
 /* Commit and decommit use whole host pages, including 16 KiB pages on Apple silicon. */
 u64 plat_vm_page(void) {

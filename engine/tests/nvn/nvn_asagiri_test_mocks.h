@@ -17,12 +17,18 @@
 #include "nx/runtime/platform/plat.h"
 #include "nx/memory/own.h"
 
-static int mock_written;
+static int mock_written, mock_written_all;
 static u64 mock_written_cpu, mock_written_size;
 void gpu_mem_written_cpu(u64 cpu, u64 size) {
     mock_written++;
     mock_written_cpu = cpu;
     mock_written_size = size;
+}
+void gpu_mem_written_all(void) { mock_written_all++; }
+void pm_wait_note(const void* m, const void* at, int cond) {
+    (void)m;
+    (void)at;
+    (void)cond;
 }
 static int mock_pc_init_calls, mock_pc_signal_calls, mock_pc_broadcast_calls, mock_pc_wait_calls;
 static const PCond* mock_pc_last_cond;
@@ -131,6 +137,12 @@ int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int
     return 0;
 }
 int vk_ww_sweep_hosts_sub(const u8* const* hosts, const u64* lens, size_t count) {
+    (void)hosts;
+    (void)lens;
+    (void)count;
+    return 0;
+}
+int vk_ww_sweep_hosts_pages(const u8* const* hosts, const u64* lens, size_t count) {
     (void)hosts;
     (void)lens;
     (void)count;
@@ -304,6 +316,27 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
     out->used = 8;
     out->cap = 8;
     out->ops = 1;
+    return 1;
+}
+
+int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
+                                    const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink) {
+    if (!sink || !nvn_asagiri_serialize_list(out, list, side, ser)) return 0;
+    if (sink->count == sink->cap) {
+        const uint32_t next_cap = sink->cap ? sink->cap * 2u : 64u;
+        NvnAsagiriWireSeg* next = sink->items == sink->stack_items
+                                      ? malloc((size_t)next_cap * sizeof *next)
+                                      : realloc(sink->items, (size_t)next_cap * sizeof *next);
+        if (!next) {
+            sink->oom = 1;
+            return 0;
+        }
+        if (sink->items == sink->stack_items && sink->count)
+            memcpy(next, sink->stack_items, (size_t)sink->count * sizeof *next);
+        sink->items = next;
+        sink->cap = next_cap;
+    }
+    sink->items[sink->count++] = (NvnAsagiriWireSeg){NULL, 0, sink->scratch_idx, 0, out->used};
     return 1;
 }
 

@@ -3677,6 +3677,40 @@ static inline int ww_sub_is_set(const u64* leaf_mask, const u64* sub_mask, u64 s
     const u64 l = sub >> 6;
     return (leaf_mask[l >> 6] & (UINT64_C(1) << (l & 63u))) && (sub_mask[l] & (UINT64_C(1) << (sub & 63u)));
 }
+static int ww_sweep_commit_buf(void) {
+    ww_take_changed();
+    if (g_wclock == UINT32_MAX) {
+        g_ww = 0;
+        return 0;
+    }
+    ww_take_scanned();
+    if (g_wclock == UINT32_MAX) {
+        g_ww = 0;
+        return 0;
+    }
+    if (g_wsweep_all_buf.n) {
+        g_wclock++;
+        pm_lock(&g_wland_lk);
+        if (g_wland_n) {
+            u32 keep = 0;
+            landed_sort();
+            for (size_t i = 0; i < g_wsweep_all_buf.n; i++)
+                ww_mark_scanned(g_wsweep_all_buf.r[i].a, g_wsweep_all_buf.r[i].e);
+            for (u32 i = 0; i < g_wland_n; i++)
+                if (g_wland[i].bytes) g_wland[keep++] = g_wland[i];
+            g_wland_n = keep;
+        } else {
+            for (size_t i = 0; i < g_wsweep_all_buf.n; i++)
+                ww_mark_range(g_wsweep_all_buf.r[i].a, g_wsweep_all_buf.r[i].e);
+        }
+        pm_unlock(&g_wland_lk);
+    }
+    if (g_wclock == UINT32_MAX) {
+        g_ww = 0;
+        return 0;
+    }
+    return 1;
+}
 /* Sweeps only the 64 KiB sub-leaves marked in (leaf_mask, sub_mask) without advancing g_wleaf_seen/done on
    partial 4 MiB leaves so legacy vk_written_since() never skips unswept sub-leaves. Caller holds vk_lock(). */
 static int ww_sweep_sub_mask(const u64* leaf_mask, const u64* sub_mask, u64 min_leaf, u64 max_leaf) {
@@ -3723,39 +3757,7 @@ static int ww_sweep_sub_mask(const u64* leaf_mask, const u64* sub_mask, u64 min_
         }
         s = run_hi + 1u;
     }
-
-    ww_take_changed();
-    if (g_wclock == UINT32_MAX) {
-        g_ww = 0;
-        return 0;
-    }
-    ww_take_scanned();
-    if (g_wclock == UINT32_MAX) {
-        g_ww = 0;
-        return 0;
-    }
-    if (g_wsweep_all_buf.n) {
-        g_wclock++;
-        pm_lock(&g_wland_lk);
-        if (g_wland_n) {
-            u32 keep = 0;
-            landed_sort();
-            for (size_t i = 0; i < g_wsweep_all_buf.n; i++)
-                ww_mark_scanned(g_wsweep_all_buf.r[i].a, g_wsweep_all_buf.r[i].e);
-            for (u32 i = 0; i < g_wland_n; i++)
-                if (g_wland[i].bytes) g_wland[keep++] = g_wland[i];
-            g_wland_n = keep;
-        } else {
-            for (size_t i = 0; i < g_wsweep_all_buf.n; i++)
-                ww_mark_range(g_wsweep_all_buf.r[i].a, g_wsweep_all_buf.r[i].e);
-        }
-        pm_unlock(&g_wland_lk);
-    }
-    if (g_wclock == UINT32_MAX) {
-        g_ww = 0;
-        return 0;
-    }
-    return 1;
+    return ww_sweep_commit_buf();
 }
 /* Sweeps ONLY the exact 64 KiB sub-leaves covering hosts[0..count) into g_wleaf without bumping g_ww_epoch. */
 int vk_ww_sweep_hosts_sub(const u8* const* hosts, const u64* lens, size_t count) {
@@ -3808,6 +3810,103 @@ int vk_ww_sweep_hosts_sub(const u8* const* hosts, const u64* lens, size_t count)
     }
     if (!any) return 1;
     return ww_sweep_sub_mask(host_leaf_mask, host_sub_mask, min_leaf, max_leaf);
+}
+typedef struct {
+    u64 lo, hi;
+} WwPageRun;
+static int ww_page_run_cmp(const void* a, const void* b) {
+    const WwPageRun* x = (const WwPageRun*)a;
+    const WwPageRun* y = (const WwPageRun*)b;
+    if (x->lo != y->lo) return x->lo < y->lo ? -1 : 1;
+    if (x->hi != y->hi) return x->hi < y->hi ? -1 : 1;
+    return 0;
+}
+/* Sweeps exact 4 KiB page runs covering hosts[0..count) into g_wleaf without advancing g_wleaf_seen/done.
+   Falls back to 64 KiB sub-leaf sweep if intervals exceed 256 runs or any single span exceeds 1 MiB. */
+int vk_ww_sweep_hosts_pages(const u8* const* hosts, const u64* lens, size_t count) {
+    if (g_ww <= 0) return 0;
+    if (__atomic_load_n(&g_wscan_failed, __ATOMIC_ACQUIRE)) {
+        g_ww = 0;
+        LOG("vulkan: write tracking failed, caches check contents\n");
+        return 0;
+    }
+    if (g_wclock == UINT32_MAX) {
+        g_ww = 0;
+        return 0;
+    }
+    const u64 nleaves = AS_SIZE >> WW_LEAF_SHIFT;
+    if (!count || !hosts || !lens || !nleaves || !g_mem) return 1;
+
+    enum { WW_PAGE_RUN_CAP = 1024, WW_PAGE_RUN_MAX = 256, WW_PAGE_GAP_MAX = 4 };
+    WwPageRun runs[WW_PAGE_RUN_CAP];
+    size_t rn = 0;
+    const uintptr_t base = (uintptr_t)g_mem;
+    for (size_t i = 0; i < count; i++) {
+        const u8* h = hosts[i];
+        const u64 len = lens[i];
+        if (!h || !len) continue;
+        const uintptr_t p = (uintptr_t)h;
+        if (p < base || (u64)(p - base) >= AS_SIZE) continue;
+        const u64 o = (u64)(p - base);
+        const u64 e_off = len > AS_SIZE - o ? AS_SIZE - 1u : o + len - 1u;
+        const u64 pg_lo = o >> 12;
+        const u64 pg_hi = e_off >> 12;
+        if (pg_hi - pg_lo >= WW_PAGE_RUN_MAX) return vk_ww_sweep_hosts_sub(hosts, lens, count);
+        if (rn && pg_lo >= runs[rn - 1u].lo && pg_hi <= runs[rn - 1u].hi) continue;
+        if (rn == WW_PAGE_RUN_CAP) return vk_ww_sweep_hosts_sub(hosts, lens, count);
+        runs[rn++] = (WwPageRun){pg_lo, pg_hi};
+    }
+    if (!rn) return 1;
+    if (rn <= 32u) {
+        for (size_t i = 1; i < rn; i++) {
+            const WwPageRun key = runs[i];
+            size_t j = i;
+            while (j > 0 && (runs[j - 1u].lo > key.lo || (runs[j - 1u].lo == key.lo && runs[j - 1u].hi > key.hi))) {
+                runs[j] = runs[j - 1u];
+                j--;
+            }
+            runs[j] = key;
+        }
+    } else {
+        qsort(runs, rn, sizeof *runs, ww_page_run_cmp);
+    }
+
+    g_wsweep_all_buf.n = 0;
+    g_wsweep_all_buf.oom = 0;
+    for (size_t i = 0; i < rn;) {
+        const u64 cur_lo = runs[i].lo;
+        u64 cur_hi = runs[i].hi;
+        i++;
+        while (i < rn) {
+            const u64 next_lo = runs[i].lo;
+            const u64 next_hi = runs[i].hi;
+            const u64 merged_hi = next_hi > cur_hi ? next_hi : cur_hi;
+            if (next_lo <= cur_hi + 1u + WW_PAGE_GAP_MAX && merged_hi - cur_lo < WW_PAGE_RUN_MAX) {
+                cur_hi = merged_hi;
+                i++;
+            } else {
+                break;
+            }
+        }
+        const u64 leaf_lo = cur_lo >> (WW_LEAF_SHIFT - 12);
+        const u64 leaf_hi = cur_hi >> (WW_LEAF_SHIFT - 12);
+        for (u64 a = leaf_lo; a <= leaf_hi; a++)
+            while (!ww_claim(a)) plat_yield();
+        t_wsweep_buf = &g_wsweep_all_buf;
+        const u64 s0 = g_perf_probes ? plat_ns() : 0;
+        const int r = plat_ww_scan(g_mem + (cur_lo << 12), (cur_hi - cur_lo + 1u) << 12, ww_sweep_all_note);
+        if (s0) perf_wait_note(PW_SCAN, __builtin_return_address(0), plat_ns() - s0);
+        t_wsweep_buf = NULL;
+        if (r < 0) __atomic_store_n(&g_wscan_failed, 1, __ATOMIC_RELEASE);
+        const int scan_ok = (r == 0 && !g_wsweep_all_buf.oom);
+        for (u64 a = leaf_lo; a <= leaf_hi; a++) __atomic_store_n(&g_wleaf_busy[a], 0, __ATOMIC_RELEASE);
+        if (!scan_ok) {
+            g_ww = 0;
+            if (r < 0) LOG("vulkan: write tracking failed, caches check contents\n");
+            return 0;
+        }
+    }
+    return ww_sweep_commit_buf();
 }
 /* Sweeps only tracked 64 KiB sub-leaves plus extra_hosts sub-leaves under vk_lock(), updates g_wleaf,
    and emits dirty CPU runs with clock > since for tracked 4 KiB pages only. */

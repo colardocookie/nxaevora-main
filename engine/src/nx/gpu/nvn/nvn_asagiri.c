@@ -239,18 +239,24 @@ static AsagiriInFlight* asagiri_in_flight_find_locked(uint64_t token) {
 
 #define ASAGIRI_SCRATCH_BUFFER_KEEP_MAX (4u * 1024u * 1024u)
 #define ASAGIRI_SCRATCH_SLOTS_KEEP_MAX 64u
+#define ASAGIRI_SCRATCH_LISTS_KEEP_MAX 512u
 #define ASAGIRI_FENCE_POOL_MAX 16u
+#define ASAGIRI_SEM_POOL_MAX 8u
 
 typedef struct {
     NvnAsagiriBuffer* buffers;
     asagiri_command_list* cmd_lists;
     uint32_t cap;
+    uint32_t cmd_lists_cap;
 } AsagiriSubmitScratch;
 
-/* The in-flight lock protects the idle scratch and fences. A submitter owns its scratch until submit returns. */
+/* The in-flight lock protects the idle scratch, fences, and display semaphores. */
 static AsagiriSubmitScratch g_asagiri_scratch;
 static VkFence g_asagiri_fence_pool[ASAGIRI_FENCE_POOL_MAX];
 static uint32_t g_asagiri_fence_pool_count;
+static VkSemaphore g_asagiri_sem_pool[ASAGIRI_SEM_POOL_MAX];
+static uint32_t g_asagiri_sem_pool_head, g_asagiri_sem_pool_count;
+static int g_asagiri_gmem_skipped; /* atomic: 1 when gpu_mem_written_cpu was skipped while Asagiri is active */
 
 static void asagiri_scratch_free(AsagiriSubmitScratch* s) {
     for (uint32_t i = 0; i < s->cap; i++) nvn_asagiri_buffer_free(&s->buffers[i]);
@@ -263,6 +269,11 @@ static void asagiri_scratch_put(AsagiriSubmitScratch* s) {
     if (s->cap <= ASAGIRI_SCRATCH_SLOTS_KEEP_MAX) {
         for (uint32_t i = 0; i < s->cap; i++)
             if (s->buffers[i].cap > ASAGIRI_SCRATCH_BUFFER_KEEP_MAX) nvn_asagiri_buffer_free(&s->buffers[i]);
+        if (s->cmd_lists_cap > ASAGIRI_SCRATCH_LISTS_KEEP_MAX) {
+            free(s->cmd_lists);
+            s->cmd_lists = NULL;
+            s->cmd_lists_cap = 0;
+        }
         pm_lock(&g_asagiri_in_flight_lock);
         if (!g_asagiri_scratch.cap && !__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST)) {
             g_asagiri_scratch = *s;
@@ -270,7 +281,18 @@ static void asagiri_scratch_put(AsagiriSubmitScratch* s) {
         }
         pm_unlock(&g_asagiri_in_flight_lock);
     }
-    if (s->cap) asagiri_scratch_free(s);
+    if (s->cap || s->cmd_lists) asagiri_scratch_free(s);
+}
+
+static int asagiri_scratch_reserve_lists(AsagiriSubmitScratch* s, uint32_t need) {
+    if (need <= s->cmd_lists_cap) return 1;
+    const size_t n = need;
+    if (n > SIZE_MAX / sizeof *s->cmd_lists) return 0;
+    asagiri_command_list* lists = realloc(s->cmd_lists, n * sizeof *lists);
+    if (!lists) return 0;
+    s->cmd_lists = lists;
+    s->cmd_lists_cap = need;
+    return 1;
 }
 
 static int asagiri_scratch_take(uint32_t count, AsagiriSubmitScratch* out) {
@@ -278,11 +300,16 @@ static int asagiri_scratch_take(uint32_t count, AsagiriSubmitScratch* out) {
     *out = g_asagiri_scratch;
     g_asagiri_scratch = (AsagiriSubmitScratch){0};
     pm_unlock(&g_asagiri_in_flight_lock);
-    if (count <= out->cap) return 1;
+    if (count <= out->cap) {
+        if (count <= out->cmd_lists_cap || asagiri_scratch_reserve_lists(out, count)) return 1;
+        asagiri_scratch_put(out);
+        return 0;
+    }
 
     /* Keep the old arrays intact until both allocations succeed. Only the buffer storage carries over. */
+    const uint32_t lists_need = count > out->cmd_lists_cap ? count : out->cmd_lists_cap;
     NvnAsagiriBuffer* buffers = calloc(count, sizeof *buffers);
-    asagiri_command_list* lists = calloc(count, sizeof *lists);
+    asagiri_command_list* lists = calloc(lists_need, sizeof *lists);
     if (!buffers || !lists) {
         free(buffers);
         free(lists);
@@ -292,8 +319,55 @@ static int asagiri_scratch_take(uint32_t count, AsagiriSubmitScratch* out) {
     if (out->cap) memcpy(buffers, out->buffers, out->cap * sizeof *buffers);
     free(out->buffers);
     free(out->cmd_lists);
-    *out = (AsagiriSubmitScratch){buffers, lists, count};
+    *out = (AsagiriSubmitScratch){buffers, lists, count, lists_need};
     return 1;
+}
+
+static VkResult asagiri_sem_acquire(VkSemaphore* out) {
+    pm_lock(&g_asagiri_in_flight_lock);
+    if (g_asagiri_sem_pool_count) {
+        *out = g_asagiri_sem_pool[g_asagiri_sem_pool_head];
+        g_asagiri_sem_pool_head = (g_asagiri_sem_pool_head + 1u) % ASAGIRI_SEM_POOL_MAX;
+        g_asagiri_sem_pool_count--;
+        pm_unlock(&g_asagiri_in_flight_lock);
+        return VK_SUCCESS;
+    }
+    pm_unlock(&g_asagiri_in_flight_lock);
+    const VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    return vkCreateSemaphore(g_vk.dev, &info, NULL, out);
+}
+
+/* Only return a binary VkSemaphore to the pool when it is provably unsignaled and idle. */
+static void asagiri_sem_release(VkSemaphore sem, int reusable) {
+    if (!sem || !g_vk.dev) return;
+    if (reusable) {
+        pm_lock(&g_asagiri_in_flight_lock);
+        if (g_asagiri_sem_pool_count < ASAGIRI_SEM_POOL_MAX &&
+            !__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST)) {
+            const uint32_t tail = (g_asagiri_sem_pool_head + g_asagiri_sem_pool_count) % ASAGIRI_SEM_POOL_MAX;
+            g_asagiri_sem_pool[tail] = sem;
+            g_asagiri_sem_pool_count++;
+            pm_unlock(&g_asagiri_in_flight_lock);
+            return;
+        }
+        pm_unlock(&g_asagiri_in_flight_lock);
+    }
+    vkDestroySemaphore(g_vk.dev, sem, NULL);
+}
+
+static void asagiri_sem_pool_drain(void) {
+    VkSemaphore local[ASAGIRI_SEM_POOL_MAX];
+    uint32_t n = 0;
+    pm_lock(&g_asagiri_in_flight_lock);
+    while (g_asagiri_sem_pool_count) {
+        local[n++] = g_asagiri_sem_pool[g_asagiri_sem_pool_head];
+        g_asagiri_sem_pool_head = (g_asagiri_sem_pool_head + 1u) % ASAGIRI_SEM_POOL_MAX;
+        g_asagiri_sem_pool_count--;
+    }
+    g_asagiri_sem_pool_head = 0;
+    pm_unlock(&g_asagiri_in_flight_lock);
+    for (uint32_t i = 0; i < n; i++)
+        if (local[i] && g_vk.dev) vkDestroySemaphore(g_vk.dev, local[i], NULL);
 }
 
 static VkResult asagiri_fence_acquire(VkFence* out) {
@@ -1531,6 +1605,8 @@ static uint64_t g_asagiri_rb_lazy_sync_ns;
 static uint64_t g_asagiri_rb_lazy_ww_ns;
 static uint64_t g_asagiri_rb_lazy_inv_ns;
 static uint64_t g_asagiri_rb_lazy_pub_ns;
+static uint64_t g_asagiri_rb_lazy_pub_ow_ns;
+static uint64_t g_asagiri_rb_lazy_pub_ww_ns;
 static uint64_t g_asagiri_rb_lazy_new_n;
 static uint64_t g_asagiri_rb_lazy_live_n;
 static uint64_t g_asagiri_rb_lazy_dirty_n;
@@ -1611,6 +1687,8 @@ static void asagiri_rb_profile_frame_tick(void) {
     const uint64_t lazy_ww_ns = __atomic_exchange_n(&g_asagiri_rb_lazy_ww_ns, 0, __ATOMIC_RELAXED);
     const uint64_t lazy_inv_ns = __atomic_exchange_n(&g_asagiri_rb_lazy_inv_ns, 0, __ATOMIC_RELAXED);
     const uint64_t lazy_pub_ns = __atomic_exchange_n(&g_asagiri_rb_lazy_pub_ns, 0, __ATOMIC_RELAXED);
+    const uint64_t lazy_pub_ow_ns = __atomic_exchange_n(&g_asagiri_rb_lazy_pub_ow_ns, 0, __ATOMIC_RELAXED);
+    const uint64_t lazy_pub_ww_ns = __atomic_exchange_n(&g_asagiri_rb_lazy_pub_ww_ns, 0, __ATOMIC_RELAXED);
     const uint64_t lazy_new_n = __atomic_exchange_n(&g_asagiri_rb_lazy_new_n, 0, __ATOMIC_RELAXED);
     const uint64_t lazy_live_n = __atomic_load_n(&g_asagiri_rb_lazy_live_n, __ATOMIC_RELAXED);
     const uint64_t lazy_dirty_n = __atomic_exchange_n(&g_asagiri_rb_lazy_dirty_n, 0, __ATOMIC_RELAXED);
@@ -1630,15 +1708,17 @@ static void asagiri_rb_profile_frame_tick(void) {
     const double inv_f = frames ? 1.0 / (double)frames : 1.0;
     LOG("asagiri-rb-profile: frames=%llu rb_calls=%llu all=%llu flush_bulk=%llu mempool_inv=%llu "
         "buf_inv=%llu own_watch_acq=%llu gmem_read=%llu other=%llu total_entries=%llu inv_skip=%llu/%llu "
-        "lazy_sync_us=%.1f(ww=%.1f inv=%.1f sub=%.1f dirty=%.1f inv_c=%.1f) lazy_pub_us=%.1f lazy_new_n=%.1f "
-        "lazy_live_n=%llu ww_buf_us=%.1f ww_buf_inv_c=%.1f acq_us=%.1f(lock=%.1f wait=%.1f land=%.1f gmem=%.1f "
-        "hits=%.1f) acq_calls=%.1f acq_fp=%.1f frame_us(ser=%.1f(gen=%.1f) sub=%.1f pw=%.1f pr=%.1f pc=%.1f)\n",
+        "lazy_sync_us=%.1f(ww=%.1f inv=%.1f sub=%.1f dirty=%.1f inv_c=%.1f) lazy_pub_us=%.1f(ow=%.1f ww=%.1f) "
+        "lazy_new_n=%.1f lazy_live_n=%llu ww_buf_us=%.1f ww_buf_inv_c=%.1f acq_us=%.1f(lock=%.1f wait=%.1f "
+        "land=%.1f gmem=%.1f hits=%.1f) acq_calls=%.1f acq_fp=%.1f frame_us(ser=%.1f(gen=%.1f) sub=%.1f pw=%.1f "
+        "pr=%.1f pc=%.1f)\n",
         (unsigned long long)frames, (unsigned long long)total, (unsigned long long)all, (unsigned long long)c_flush,
         (unsigned long long)c_mp, (unsigned long long)c_buf, (unsigned long long)c_acq, (unsigned long long)c_gmem,
         (unsigned long long)c_other, (unsigned long long)entries, (unsigned long long)skip_mp,
         (unsigned long long)skip_buf, (double)lazy_sync_ns * inv_f / 1000.0, (double)lazy_ww_ns * inv_f / 1000.0,
         (double)lazy_inv_ns * inv_f / 1000.0, (double)lazy_submits * inv_f, (double)lazy_dirty_n * inv_f,
-        (double)lazy_inv_calls * inv_f, (double)lazy_pub_ns * inv_f / 1000.0, (double)lazy_new_n * inv_f,
+        (double)lazy_inv_calls * inv_f, (double)lazy_pub_ns * inv_f / 1000.0, (double)lazy_pub_ow_ns * inv_f / 1000.0,
+        (double)lazy_pub_ww_ns * inv_f / 1000.0, (double)lazy_new_n * inv_f,
         (unsigned long long)lazy_live_n, (double)ww_buf_ns * inv_f / 1000.0, (double)ww_buf_inv_calls * inv_f,
         (double)wp.acq_ns * inv_f / 1000.0, (double)wp.acq_lock_ns * inv_f / 1000.0,
         (double)wp.acq_wait_ns * inv_f / 1000.0, (double)wp.acq_land_ns * inv_f / 1000.0,
@@ -1646,6 +1726,21 @@ static void asagiri_rb_profile_frame_tick(void) {
         (double)wp.acq_fp * inv_f, (double)ser_ns * inv_f / 1000.0, (double)ser_gen_ns * inv_f / 1000.0,
         (double)sub_ns * inv_f / 1000.0, (double)pw_ns * inv_f / 1000.0, (double)pr_ns * inv_f / 1000.0,
         (double)pc_ns * inv_f / 1000.0);
+}
+
+/* Legacy Vulkan dirty-page tables are unused while Asagiri owns GPU replay; defer to one
+   gpu_mem_written_all() on fallback, single-frame refusal, queue drain, or shutdown. */
+static inline void asagiri_note_cpu_landed(u64 cpu, u64 size) {
+    if (nvn_asagiri_active() && !nvn_asagiri_fallen_back()) {
+        if (!__atomic_load_n(&g_asagiri_gmem_skipped, __ATOMIC_RELAXED))
+            __atomic_store_n(&g_asagiri_gmem_skipped, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    gpu_mem_written_cpu(cpu, size);
+}
+
+static void asagiri_flush_skipped_gmem(void) {
+    if (__atomic_exchange_n(&g_asagiri_gmem_skipped, 0, __ATOMIC_ACQ_REL)) gpu_mem_written_all();
 }
 
 /* The submitter retains the instance until every watch has landed. Direct host memory access here must
@@ -1658,7 +1753,7 @@ static int asagiri_land(void* ctx, u64 gva, u64 cpu, u64 size) {
     if (gmmu_run(gva, size, &current) != size || current != cpu ||
         asagiri_range_need_read(ctx, &range) != ASAGIRI_RESULT_OK) return 0;
     const uint64_t gt0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
-    gpu_mem_written_cpu(cpu, size);
+    asagiri_note_cpu_landed(cpu, size);
     if (gt0) __atomic_fetch_add(&g_asagiri_rb_land_gmem_ns, asagiri_mono_ns() - gt0, __ATOMIC_RELAXED);
     return 1;
 }
@@ -1670,7 +1765,7 @@ static int asagiri_land_all(void* ctx, const OwnWatchSpan* spans, size_t count) 
                                  .length = ASAGIRI_RANGE_ALL_LENGTH};
     asagiri_rb_profile_note(NVN_ASAGIRI_RB_FLUSH_BULK, 1, (uint64_t)count);
     if (asagiri_range_need_read(ctx, &range) != ASAGIRI_RESULT_OK) return 0;
-    for (size_t i = 0; i < count; i++) gpu_mem_written_cpu(spans[i].cpu, spans[i].size);
+    for (size_t i = 0; i < count; i++) asagiri_note_cpu_landed(spans[i].cpu, spans[i].size);
     return 1;
 }
 
@@ -1698,7 +1793,7 @@ static int asagiri_land_bulk_common(asagiri* instance, NvnAsagiriReadCaller call
         asagiri_rb_profile_note(caller, is_all, (uint64_t)count);
         if (asagiri_range_need_read(instance, &range) != ASAGIRI_RESULT_OK) return 0;
         const uint64_t gt0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
-        for (size_t i = 0; i < count; i++) gpu_mem_written_cpu(spans[i].cpu, spans[i].size);
+        for (size_t i = 0; i < count; i++) asagiri_note_cpu_landed(spans[i].cpu, spans[i].size);
         if (gt0) __atomic_fetch_add(&g_asagiri_rb_land_gmem_ns, asagiri_mono_ns() - gt0, __ATOMIC_RELAXED);
         return 2;
     }
@@ -1847,6 +1942,7 @@ int nvn_asagiri_start(void) {
     g_asagiri_rb_frames = 0;
     g_asagiri_ww_buf_clock = 0;
     g_asagiri_ww_buf_has_clock = 0;
+    __atomic_store_n(&g_asagiri_gmem_skipped, 0, __ATOMIC_RELEASE);
     own_watch_set_acquire_bulk(asagiri_land_bulk_generic);
     asagiri_instance_store(instance);
     asagiri_active_store(1);
@@ -1863,7 +1959,7 @@ static void asagiri_async_slot_retire(asagiri* instance, uint32_t slot_idx) {
         if (released != ASAGIRI_RESULT_OK)
             WARN("asagiri: release of %s failed (result %d)\n", slot->name, (int)released);
     }
-    if (slot->ready && g_vk.dev) vkDestroySemaphore(g_vk.dev, slot->ready, NULL);
+    asagiri_sem_release(slot->ready, 1);
     *slot = (AsagiriAsyncSlot){0};
 }
 
@@ -1873,6 +1969,7 @@ static void asagiri_async_present_drain(asagiri* instance) {
     asagiri_deferred_present_flush(instance, 0);
     for (uint32_t i = 0; i < ASAGIRI_ASYNC_PRESENT_SLOTS; i++) asagiri_async_slot_retire(instance, i);
     g_asagiri_async_next = 0;
+    asagiri_sem_pool_drain();
 }
 
 /* Drains pending GPU writes to host memory before the bridge stops admitting range reads. A failure is logged once
@@ -1887,6 +1984,7 @@ static void asagiri_drain_pending_writes(asagiri* instance) {
     const asagiri_result result = asagiri_range_need_read(instance, &range);
     if (result != ASAGIRI_RESULT_OK)
         WARN("asagiri: pending write drain failed (result %d)\n", (int)result);
+    asagiri_flush_skipped_gmem();
 }
 
 void nvn_asagiri_shutdown(void) {
@@ -1931,6 +2029,7 @@ void nvn_asagiri_shutdown(void) {
     pm_unlock(&g_asagiri_in_flight_lock);
     asagiri_release_deferred(deferred);
     asagiri_scratch_free(&scratch);
+    asagiri_sem_pool_drain();
     for (uint32_t i = 0; i < pooled; i++) {
         VkFence f = g_asagiri_fence_pool[i];
         if (f && g_vk.dev) vkDestroyFence(g_vk.dev, f, NULL);
@@ -2061,6 +2160,7 @@ static void asagiri_drain(int wait_recording) {
             asagiri* instance = asagiri_instance_load();
             if (instance) asagiri_deferred_present_flush(instance, 1);
         }
+        if (wait_recording) asagiri_flush_skipped_gmem();
     }
     asagiri_call_leave();
 }
@@ -2127,12 +2227,47 @@ static VkSemaphoreSubmitInfo asagiri_sem(uint64_t handle, uint64_t value, uint64
                                     .semaphore = (VkSemaphore)(uintptr_t)handle, .value = value,
                                     .stageMask = stage ? stage : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
 }
-#define ASAGIRI_PIN_STACK_MAX 32u
-static void asagiri_unpin_lists(NvnListStore* store, PMutex* lock, const uint64_t* pinned, uint32_t count) {
-    if (!count) return;
+#define ASAGIRI_PIN_STACK_MAX 64u
+static void asagiri_unpin_segs(NvnListStore* store, PMutex* lock, const NvnAsagiriWireSeg* segs, uint32_t count) {
+    int any = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (segs[i].handle) {
+            any = 1;
+            break;
+        }
+    }
+    if (!any) return;
     pm_lock(lock);
-    for (uint32_t i = 0; i < count; i++) nvn_list_unref(store, pinned[i]);
+    for (uint32_t i = 0; i < count; i++)
+        if (segs[i].handle) nvn_list_unref(store, segs[i].handle);
     pm_unlock(lock);
+}
+
+static int asagiri_submit_seg_push(NvnAsagiriSegSink* sink, const NvnAsagiriBuffer* pinned, uint64_t handle,
+                                   uint32_t scratch_idx, size_t offset, size_t length) {
+    if (sink->count == sink->cap) {
+        const size_t cur_cap = sink->cap;
+        if (cur_cap > UINT32_MAX / 2u || cur_cap > SIZE_MAX / 2u / sizeof *sink->items) {
+            sink->oom = 1;
+            return 0;
+        }
+        const uint32_t next_cap = sink->cap ? sink->cap * 2u : ASAGIRI_PIN_STACK_MAX;
+        NvnAsagiriWireSeg* next;
+        if (sink->items == sink->stack_items) {
+            next = malloc((size_t)next_cap * sizeof *next);
+            if (next && sink->count) memcpy(next, sink->stack_items, (size_t)sink->count * sizeof *next);
+        } else {
+            next = realloc(sink->items, (size_t)next_cap * sizeof *next);
+        }
+        if (!next) {
+            sink->oom = 1;
+            return 0;
+        }
+        sink->items = next;
+        sink->cap = next_cap;
+    }
+    sink->items[sink->count++] = (NvnAsagiriWireSeg){pinned, handle, scratch_idx, offset, length};
+    return 1;
 }
 
 #ifdef SNX_ASAGIRI_TEST_NO_EFFECTS
@@ -2312,7 +2447,7 @@ static int asagiri_present(asagiri* instance, uint64_t wait_frame, const char* n
         if (released != ASAGIRI_RESULT_OK)
             WARN("asagiri: release of %s failed (result %d)\n", name, (int)released);
     }
-    if (complete) vkDestroySemaphore(g_vk.dev, ready, NULL);
+    if (complete) asagiri_sem_release(ready, shown);
     else WARN("asagiri: cannot confirm display signal completion, retaining semaphore\n");
     return shown;
 }
@@ -2339,7 +2474,7 @@ static void asagiri_deferred_present_flush(asagiri* instance, int show_on_screen
         }
     }
     if (dp.ready && g_vk.dev) {
-        if (complete) vkDestroySemaphore(g_vk.dev, dp.ready, NULL);
+        if (complete) asagiri_sem_release(dp.ready, 0);
         else WARN("asagiri: cannot confirm display signal completion, retaining semaphore\n");
     }
 }
@@ -2503,6 +2638,31 @@ static void asagiri_ww_alias_cb(void* user, u64 gva, u64 n) {
 /* Unified write-watch preparation for SNX_ARCEUS_ASAGIRI_WW_BUFFERS=1: sweeps tracked 64 KiB
    sub-leaves plus live lazy spans via vk_ww_sweep_tracked(), translates dirty tracked 4 KiB
    CPU runs via gmmu_aliases_batch, and subtracts clean GPU-written spans before emitting writes. */
+typedef struct {
+    u64 gva_pg;
+    u8* host_pg;
+    u8 valid;
+} AsagiriHostPageSlot;
+
+/* Direct-mapped per-call cache for single-page gmem_host() lookups on 4 KiB GMMU pages. */
+static inline u8* asagiri_cached_gmem_host(AsagiriHostPageSlot cache[256], u64 gva, u64 size, int* out_dup_page) {
+    if (out_dup_page) *out_dup_page = 0;
+    if (size && size <= 4096u && (gva >> 12) == ((gva + size - 1u) >> 12)) {
+        const u64 pg = gva >> 12;
+        const size_t idx = (size_t)((pg * UINT64_C(0x9e3779b97f4a7c15)) >> 56);
+        if (cache[idx].valid && cache[idx].gva_pg == pg) {
+            if (out_dup_page) *out_dup_page = 1;
+            return cache[idx].host_pg ? cache[idx].host_pg + (gva & 4095u) : NULL;
+        }
+        u8* host = gmem_host(gva, size);
+        cache[idx].gva_pg = pg;
+        cache[idx].host_pg = host ? host - (gva & 4095u) : NULL;
+        cache[idx].valid = 1;
+        return host;
+    }
+    return gmem_host(gva, size);
+}
+
 static int asagiri_ww_buf_prepare(asagiri* instance, u32* out_wseen, int* out_ran_epoch, int* out_ww_buf_failed) {
     const uint64_t t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     const int lazy_on = g_nvn_asagiri_lazy_watch != 0;
@@ -2517,8 +2677,10 @@ static int asagiri_ww_buf_prepare(asagiri* instance, u32* out_wseen, int* out_ra
         *out_ww_buf_failed = 1;
         return 0;
     }
+    AsagiriHostPageSlot pg_cache[256] = {0};
     for (size_t i = 0; i < live_n; i++) {
-        g_asagiri_sweep_hosts[i] = gmem_host(g_asagiri_live_snap[i].gva, g_asagiri_live_snap[i].size);
+        g_asagiri_sweep_hosts[i] =
+            asagiri_cached_gmem_host(pg_cache, g_asagiri_live_snap[i].gva, g_asagiri_live_snap[i].size, NULL);
         g_asagiri_sweep_lens[i] = g_asagiri_live_snap[i].size;
     }
 
@@ -2707,8 +2869,10 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
         return 1;
     }
     if (!asagiri_sweep_buf_reserve(live_n)) return 0;
+    AsagiriHostPageSlot pg_cache[256] = {0};
     for (size_t i = 0; i < live_n; i++) {
-        g_asagiri_sweep_hosts[i] = gmem_host(g_asagiri_live_snap[i].gva, g_asagiri_live_snap[i].size);
+        g_asagiri_sweep_hosts[i] =
+            asagiri_cached_gmem_host(pg_cache, g_asagiri_live_snap[i].gva, g_asagiri_live_snap[i].size, NULL);
         g_asagiri_sweep_lens[i] = g_asagiri_live_snap[i].size;
     }
     OwnWatchLiveSpan stack_dirty[64];
@@ -2720,7 +2884,7 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
     int has_wide_clean = 0;
     const uint64_t ww_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     vk_lock();
-    if (!vk_ww_sweep_hosts(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, live_n, 1)) {
+    if (!vk_ww_sweep_hosts_sub(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, live_n)) {
         vk_unlock();
         return 0;
     }
@@ -2728,7 +2892,7 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
     for (size_t i = 0; i < live_n; i++) {
         const OwnWatchLiveSpan* s = &g_asagiri_live_snap[i];
         const u8* host = g_asagiri_sweep_hosts[i];
-        if (!host || vk_written_since(host, s->size, s->wseen) != 0) {
+        if (!host || vk_ww_page_written_since(host, s->size, s->wseen) != 0) {
             if (dirty_n == dirty_cap) {
                 const size_t next_cap = dirty_cap * 2u;
                 OwnWatchLiveSpan* next =
@@ -3039,13 +3203,28 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     PMutex* lists_lock = nvn_asagiri_lists_lock();
     NvnAsagiriStats stats = {0};
     const NvnAsagiriSerializer serializer = {.store = store, .stats = &stats};
-    uint64_t stack_pinned[ASAGIRI_PIN_STACK_MAX];
+    const int allow_split = !asagiri_effects_enabled() && !SNX_ASAGIRI_TYPED_BINDS;
+    NvnAsagiriWireSeg stack_segs[ASAGIRI_PIN_STACK_MAX];
+    NvnAsagiriSegSink sink = {.items = stack_segs,
+                              .stack_items = stack_segs,
+                              .count = 0,
+                              .cap = ASAGIRI_PIN_STACK_MAX,
+                              .pin_store = allow_split ? store : NULL,
+                              .scratch_idx = 0,
+                              .allow_split = allow_split,
+                              .oom = 0};
     const NvnAsagiriBuffer* stack_metas[ASAGIRI_PIN_STACK_MAX];
-    uint64_t* pinned = count <= ASAGIRI_PIN_STACK_MAX ? stack_pinned : calloc(count, sizeof *pinned);
-    const NvnAsagiriBuffer** metas = count <= ASAGIRI_PIN_STACK_MAX ? stack_metas : calloc(count, sizeof *metas);
-    uint32_t pin_count = 0, i = 0;
+    const NvnAsagiriBuffer** metas = NULL;
+    if (!allow_split && count)
+        metas = count <= ASAGIRI_PIN_STACK_MAX ? stack_metas : calloc(count, sizeof *metas);
+    uint8_t stack_root_pinned[ASAGIRI_PIN_STACK_MAX];
+    uint8_t* root_pinned = NULL;
+    if (allow_split && count)
+        root_pinned = count <= ASAGIRI_PIN_STACK_MAX ? stack_root_pinned : calloc(count, sizeof *root_pinned);
+    if (allow_split && root_pinned == stack_root_pinned && count) memset(root_pinned, 0, count);
+    uint32_t i = 0;
     const uint64_t ser_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
-    if (count && pinned && metas) {
+    if (count && (allow_split ? (root_pinned != NULL) : (metas != NULL))) {
         pm_lock(lists_lock);
         for (; i < count; i++) {
             const NvnOpList* list = nvn_list_find(store, handles[i]);
@@ -3054,32 +3233,108 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                 stats.budget_exhausted = 1;
                 break;
             }
-            const NvnAsagiriBuffer* wire = &buffers[i];
             if (list->asagiri_flat_state == NVN_FLAT_READY && nvn_list_ref(store, handles[i])) {
-                pinned[pin_count++] = handles[i];
-                wire = &list->asagiri_flat;
-            } else if (!nvn_asagiri_serialize_list(&buffers[i], list, list->side, &serializer) ||
-                       stats.budget_exhausted) {
-                break;
+                if (!asagiri_submit_seg_push(&sink, &list->asagiri_flat, handles[i], i, 0, list->asagiri_flat.used)) {
+                    nvn_list_unref(store, handles[i]);
+                    break;
+                }
+                if (allow_split) {
+                    root_pinned[i] = 1;
+                } else {
+                    metas[i] = &list->asagiri_flat;
+                    cmd_lists[list_offset + i] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
+                                                                        .version = ASAGIRI_INTERFACE_VERSION,
+                                                                        .data = list->asagiri_flat.data,
+                                                                        .length = list->asagiri_flat.used};
+                }
+            } else if (allow_split) {
+                sink.scratch_idx = i;
+                if (!nvn_asagiri_serialize_list_segs(&buffers[i], list, list->side, &serializer, &sink) ||
+                    stats.budget_exhausted)
+                    break;
+            } else {
+                if (!nvn_asagiri_serialize_list(&buffers[i], list, list->side, &serializer) || stats.budget_exhausted)
+                    break;
+                metas[i] = &buffers[i];
+                cmd_lists[list_offset + i] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
+                                                                    .version = ASAGIRI_INTERFACE_VERSION,
+                                                                    .data = buffers[i].data,
+                                                                    .length = buffers[i].used};
             }
-            metas[i] = wire;
-            cmd_lists[list_offset + i] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
-                                                                .version = ASAGIRI_INTERFACE_VERSION,
-                                                                .data = wire->data,
-                                                                .length = wire->used};
         }
         pm_unlock(lists_lock);
     }
     AsagiriEffectFrameState effect_state = {0};
-    if (i == count && count)
-        i = asagiri_prepare_lists(metas, buffers, cmd_lists + list_offset, count, &effect_state, SNX_ASAGIRI_TYPED_BINDS);
-    if (metas != stack_metas) free(metas);
+    uint32_t final_wire_count = wire_count;
+    int lists_oom = 0;
+    if (i == count && count) {
+        if (!allow_split) {
+            i = asagiri_prepare_lists(metas, buffers, cmd_lists + list_offset, count, &effect_state,
+                                      SNX_ASAGIRI_TYPED_BINDS);
+        } else {
+            const uint64_t gen_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
+            uint32_t fail_root = count;
+            for (uint32_t r = 0; r < count; r++) {
+                if (root_pinned[r] || !buffers[r].has_texture_binds) continue;
+                asagiri_command_list tmp = {.data = buffers[r].data, .length = buffers[r].used};
+                if (!asagiri_texture_generations_ex(&buffers[r], &buffers[r], &tmp)) {
+                    fail_root = r;
+                    break;
+                }
+            }
+            for (uint32_t s = 0; fail_root == count && s < sink.count; s++) {
+                NvnAsagiriWireSeg* seg = &sink.items[s];
+                if (!seg->pinned || seg->scratch_idx == UINT32_MAX || !seg->pinned->has_texture_binds) continue;
+                const uint32_t r = seg->scratch_idx;
+                asagiri_command_list tmp = {.data = seg->pinned->data, .length = seg->pinned->used};
+                if (!asagiri_texture_generations_ex(seg->pinned, &buffers[r], &tmp)) {
+                    fail_root = r;
+                    break;
+                }
+                seg->pinned = NULL;
+                seg->offset = 0;
+                seg->length = buffers[r].used;
+            }
+            if (gen_t0) __atomic_fetch_add(&g_asagiri_rb_ser_gen_ns, asagiri_mono_ns() - gen_t0, __ATOMIC_RELAXED);
+            if (fail_root != count) {
+                i = fail_root;
+            } else if (sink.count > UINT32_MAX - list_offset ||
+                       !asagiri_scratch_reserve_lists(&scratch, list_offset + sink.count)) {
+                lists_oom = 1;
+            } else {
+                cmd_lists = scratch.cmd_lists;
+                final_wire_count = list_offset + sink.count;
+                for (uint32_t s = 0; s < sink.count; s++) {
+                    const NvnAsagiriWireSeg* seg = &sink.items[s];
+                    const void* data = seg->pinned ? seg->pinned->data
+                                                   : (seg->length ? buffers[seg->scratch_idx].data + seg->offset : NULL);
+                    const size_t len = seg->pinned ? seg->pinned->used : seg->length;
+                    cmd_lists[list_offset + s] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
+                                                                        .version = ASAGIRI_INTERFACE_VERSION,
+                                                                        .data = data,
+                                                                        .length = len};
+                }
+            }
+        }
+    }
+    if (metas && metas != stack_metas) free(metas);
+    if (root_pinned && root_pinned != stack_root_pinned) free(root_pinned);
     if (ser_t0) __atomic_fetch_add(&g_asagiri_rb_ser_ns, asagiri_mono_ns() - ser_t0, __ATOMIC_RELAXED);
+    if (lists_oom) {
+        WARN("asagiri: out of memory for %u command list segments\n", sink.count);
+        asagiri_unpin_segs(store, lists_lock, sink.items, sink.count);
+        if (sink.items != stack_segs) free(sink.items);
+        asagiri_scratch_put(&scratch);
+        asagiri_fence_release(fence, 1);
+        free(entry);
+        if (present) asagiri_deferred_present_flush(instance, 1);
+        return 0;
+    }
     if (i != count) {
         WARN("asagiri: serialize failed for frame handle %llx%s\n", (unsigned long long)handles[i],
              stats.budget_exhausted ? ": op budget exhausted" : "");
-        asagiri_unpin_lists(store, lists_lock, pinned, pin_count);
-        if (pinned != stack_pinned) free(pinned);
+        asagiri_unpin_segs(store, lists_lock, sink.items, sink.count);
+        if (sink.items != stack_segs) free(sink.items);
         asagiri_scratch_put(&scratch);
         asagiri_fence_release(fence, 1);
         free(entry);
@@ -3095,12 +3350,11 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                                               .version = ASAGIRI_INTERFACE_VERSION,
                                               .data = present_bind_buf,
                                               .length = sizeof present_bind_buf};
-        const VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        const VkResult created = vkCreateSemaphore(g_vk.dev, &info, NULL, &ready_sem);
+        const VkResult created = asagiri_sem_acquire(&ready_sem);
         if (created != VK_SUCCESS || !ready_sem) {
             WARN("asagiri: cannot create display semaphore (result %d)\n", (int)created);
-            asagiri_unpin_lists(store, lists_lock, pinned, pin_count);
-            if (pinned != stack_pinned) free(pinned);
+            asagiri_unpin_segs(store, lists_lock, sink.items, sink.count);
+            if (sink.items != stack_segs) free(sink.items);
             asagiri_scratch_put(&scratch);
             asagiri_fence_release(fence, 1);
             free(entry);
@@ -3115,12 +3369,12 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     const int lazy_ww_ok = asagiri_lazy_watch_prepare(instance, &submit_wseen, &prepare_ran_epoch, &ww_buf_failed);
     if (ww_buf_failed) {
         WARN("asagiri: write-watch buffer sweep failed, falling back to legacy Vulkan\n");
-        asagiri_unpin_lists(store, lists_lock, pinned, pin_count);
-        if (pinned != stack_pinned) free(pinned);
+        asagiri_unpin_segs(store, lists_lock, sink.items, sink.count);
+        if (sink.items != stack_segs) free(sink.items);
         asagiri_scratch_put(&scratch);
         asagiri_fence_release(fence, 1);
         free(entry);
-        if (ready_sem) vkDestroySemaphore(g_vk.dev, ready_sem, NULL);
+        asagiri_sem_release(ready_sem, 1);
         if (present) asagiri_deferred_present_flush(instance, 1);
         asagiri_drain_pending_writes(instance);
         const asagiri_range all = {.size = (uint32_t)sizeof all,
@@ -3174,8 +3428,8 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     const asagiri_submission submission = {
         .size = sizeof(asagiri_submission),
         .version = ASAGIRI_INTERFACE_VERSION,
-        .command_lists = wire_count ? cmd_lists : NULL,
-        .command_list_count = wire_count,
+        .command_lists = final_wire_count ? cmd_lists : NULL,
+        .command_list_count = final_wire_count,
         .sync_token = sync_token,
         .wait_semaphores = wait ? &wait : NULL,
         .wait_semaphore_count = !!wait,
@@ -3209,35 +3463,49 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (result == ASAGIRI_RESULT_OK) {
         if (lazy_ww_ok) {
             const uint64_t pub_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
-            const size_t new_n = own_watch_publish(submit_wseen, &g_asagiri_new_spans, &g_asagiri_new_spans_cap);
-            if (new_n) {
-                /* Absorb pre-existing and T0..T2 OS write-watch dirty bits on newly-published spans before
-                   syncpt_incr while keeping g_asagiri_ww_buf_clock at T0 for Frame N+1 neighbor invalidation. */
-                int swept = 0;
-                u32 clean_wseen = submit_wseen;
-                if (asagiri_sweep_buf_reserve(new_n)) {
-                    for (size_t k = 0; k < new_n; k++) {
-                        g_asagiri_sweep_hosts[k] = gmem_host(g_asagiri_new_spans[k].gva, g_asagiri_new_spans[k].size);
-                        g_asagiri_sweep_lens[k] = g_asagiri_new_spans[k].size;
+            const size_t pend_n = own_watch_pending_snapshot(&g_asagiri_new_spans, &g_asagiri_new_spans_cap);
+            uint64_t pub_ww_ns = 0;
+            int swept = 1;
+            u32 clean_wseen = submit_wseen;
+            if (pend_n) {
+                /* Absorb pre-existing and T0..T2 OS write-watch dirty bits on pending spans BEFORE
+                   publishing so own_watch_publish() stamps clean_wseen in a single ranges lock. */
+                swept = 0;
+                if (asagiri_sweep_buf_reserve(pend_n)) {
+                    AsagiriHostPageSlot pg_cache[256] = {0};
+                    size_t sweep_n = 0;
+                    for (size_t k = 0; k < pend_n; k++) {
+                        const u64 gva = g_asagiri_new_spans[k].gva;
+                        const u64 sz = g_asagiri_new_spans[k].size;
+                        int dup = 0;
+                        u8* host = asagiri_cached_gmem_host(pg_cache, gva, sz, &dup);
+                        if (dup || !host) continue;
+                        if (sz && sz <= 4096u && (gva >> 12) == ((gva + sz - 1u) >> 12)) {
+                            g_asagiri_sweep_hosts[sweep_n] = host - (gva & 4095u);
+                            g_asagiri_sweep_lens[sweep_n] = 4096u;
+                        } else {
+                            g_asagiri_sweep_hosts[sweep_n] = host;
+                            g_asagiri_sweep_lens[sweep_n] = sz;
+                        }
+                        sweep_n++;
                     }
+                    const uint64_t ww_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
                     vk_lock();
-                    swept = g_nvn_asagiri_ww_buffers
-                                ? vk_ww_sweep_hosts_sub(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, new_n)
-                                : vk_ww_sweep_hosts(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, new_n,
-                                                    !prepare_ran_epoch);
+                    swept = sweep_n ? vk_ww_sweep_hosts_sub(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, sweep_n) : 1;
                     if (swept) clean_wseen = vk_ww_now();
                     vk_unlock();
-                }
-                if (swept) {
-                    if (clean_wseen != submit_wseen)
-                        own_watch_refresh_wseen(g_asagiri_new_spans, new_n, submit_wseen, clean_wseen);
-                } else {
-                    own_watch_acquire(0, UINT64_MAX);
+                    if (ww_t0) pub_ww_ns = asagiri_mono_ns() - ww_t0;
                 }
             }
+            const size_t new_n = own_watch_publish(clean_wseen, NULL, NULL);
+            if (pend_n && !swept) own_watch_acquire(0, UINT64_MAX);
             if (g_asagiri_profile_on) {
+                const uint64_t pub_tot = asagiri_mono_ns() - pub_t0;
                 __atomic_fetch_add(&g_asagiri_rb_lazy_new_n, (uint64_t)new_n, __ATOMIC_RELAXED);
-                __atomic_fetch_add(&g_asagiri_rb_lazy_pub_ns, asagiri_mono_ns() - pub_t0, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_asagiri_rb_lazy_pub_ns, pub_tot, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_asagiri_rb_lazy_pub_ww_ns, pub_ww_ns, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_asagiri_rb_lazy_pub_ow_ns, pub_tot > pub_ww_ns ? pub_tot - pub_ww_ns : 0,
+                                   __ATOMIC_RELAXED);
             }
         } else {
             own_watch_flush_bulk(asagiri_land_all, instance);
@@ -3245,6 +3513,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     } else {
         own_watch_cancel();
     }
+    (void)prepare_ran_epoch;
     pm_lock(&g_asagiri_in_flight_lock);
     /* Remove failures in this same critical section so a late callback cannot
        signal a syncpoint that now belongs to legacy replay. */
@@ -3257,8 +3526,8 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     g_asagiri_current_submission = NULL;
     g_asagiri_current_sync_done = NULL;
     pm_unlock(&g_asagiri_in_flight_lock);
-    asagiri_unpin_lists(store, lists_lock, pinned, pin_count);
-    if (pinned != stack_pinned) free(pinned);
+    asagiri_unpin_segs(store, lists_lock, sink.items, sink.count);
+    if (sink.items != stack_segs) free(sink.items);
     asagiri_scratch_put(&scratch);
     if (result == ASAGIRI_RESULT_OK) {
         if (sync_done_seen && req->has_syncpoint) syncpt_incr(req->syncpoint_id);
@@ -3294,10 +3563,11 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         WARN("asagiri: submission failed (result %d): %s\n", (int)result, reason ? reason : "(no reason)");
     }
     asagiri_shaders_free(ready);
-    if (!failed.submitted_to_queue) {
+    /* A missing fence means submission_done already took the record; ready_sem may be signaled. */
+    if (failed.fence && !failed.submitted_to_queue) {
         asagiri_effects_retire_submission(sync_token);
         asagiri_fence_release(failed.fence, 1);
-        if (ready_sem) vkDestroySemaphore(g_vk.dev, ready_sem, NULL);
+        asagiri_sem_release(ready_sem, 1);
     } else if (failed.fence && g_vk.dev) {
         const VkResult wait_result = vkWaitForFences(g_vk.dev, 1, &failed.fence, VK_TRUE, UINT64_MAX);
         if (wait_result == VK_SUCCESS || wait_result == VK_ERROR_DEVICE_LOST) {
@@ -3314,14 +3584,14 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
             }
             pm_unlock(&g_asagiri_in_flight_lock);
             if (!deferred_fence) vkDestroyFence(g_vk.dev, failed.fence, NULL);
-            if (ready_sem) vkDestroySemaphore(g_vk.dev, ready_sem, NULL);
+            asagiri_sem_release(ready_sem, 0);
         } else {
             WARN("asagiri: cannot confirm completion of failed submit, retaining fence and effect slot (result %d)\n",
                  (int)wait_result);
         }
     } else {
         asagiri_effects_retire_submission(sync_token);
-        if (ready_sem) vkDestroySemaphore(g_vk.dev, ready_sem, NULL);
+        asagiri_sem_release(ready_sem, 0);
     }
     return 0;
 }
@@ -3330,6 +3600,11 @@ int nvn_asagiri_submit_frame_ex(const NvnAsagiriSubmitReq* req) {
     if (req && req->presented) *req->presented = 0;
     if (!req || !asagiri_call_enter()) return 0;
     const int submitted = asagiri_submit_frame(req);
+    if (!submitted) {
+        /* Land earlier lazy writes before the final invalidation, even for one frame of legacy replay. */
+        own_watch_flush();
+        asagiri_flush_skipped_gmem();
+    }
     asagiri_call_leave();
     return submitted;
 }

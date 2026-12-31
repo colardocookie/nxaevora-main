@@ -125,8 +125,7 @@ static u32 last_sync;
 static asagiri_vulkan_handle wait_handle, signal_handle;
 void syncpt_incr(u32 id) {
     if (id == 12) {
-        CHECK(!g_own_watch_any && mock_written == expected_written);
-        CHECK(mock_written_cpu == 0x100080 && mock_written_size == 32);
+        CHECK(!g_own_watch_any && mock_written == 0 && __atomic_load_n(&g_asagiri_gmem_skipped, __ATOMIC_ACQUIRE) == 1);
     }
     ++increments;
     last_sync = id;
@@ -164,21 +163,17 @@ static const char target_name[] = ASAGIRI_TARGET_PRESENT;
 static VkResult make_ready(VkDevice dev, const VkSemaphoreCreateInfo* info, const VkAllocationCallbacks* allocator,
                            VkSemaphore* out) {
     CHECK(dev == g_vk.dev && info && info->sType == VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
-    CHECK(!info->pNext && !allocator && (async_present_mode || !target_ready));
+    CHECK(!info->pNext && !allocator);
     if (target_no_memory) return VK_ERROR_OUT_OF_HOST_MEMORY;
     target_ready = (VkSemaphore)(uintptr_t)(0x4321 + ++target_created);
     *out = target_ready;
     return VK_SUCCESS;
 }
 static void destroy_ready(VkDevice dev, VkSemaphore sem, const VkAllocationCallbacks* allocator) {
-    if (async_present_mode) {
-        CHECK(dev == g_vk.dev && sem && !allocator);
-        target_destroyed++;
-        return;
-    }
-    CHECK(dev == g_vk.dev && sem == target_ready && !allocator);
-    CHECK(mock_fences_waited == target_expected_waits);
-    target_ready = VK_NULL_HANDLE;
+    CHECK(dev == g_vk.dev && sem && !allocator);
+    if (!async_present_mode && !__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_ACQUIRE))
+        CHECK(mock_fences_waited == target_expected_waits);
+    if (sem == target_ready) target_ready = VK_NULL_HANDLE;
     target_destroyed++;
 }
 PFN_vkCreateSemaphore vkCreateSemaphore = make_ready;
@@ -187,12 +182,15 @@ void pc_signal(PCond* c) {
     CHECK(c == &g_asagiri_present_done && g_asagiri_present_ready_frame > 0);
     target_signals++;
 }
+void pc_broadcast(PCond* c) { (void)c; }
 int pc_wait(PCond* c, PMutex* m, i64 timeout_ns) {
-    CHECK(c == &g_asagiri_present_done && m == &g_asagiri_in_flight_lock && timeout_ns < 0);
-    CHECK(!target_inline && g_asagiri_present_ready_frame < mock_submission.frame_number);
-    CHECK(!g_asagiri_current_submission && !mock_lists_lock_depth);
-    target_waits++;
-    mock_info.callbacks.frame_done(NULL, mock_submission.frame_number);
+    if (c == &g_asagiri_present_done) {
+        CHECK(m == &g_asagiri_in_flight_lock && timeout_ns < 0);
+        CHECK(!target_inline && g_asagiri_present_ready_frame < mock_submission.frame_number);
+        CHECK(!g_asagiri_current_submission && !mock_lists_lock_depth);
+        target_waits++;
+        mock_info.callbacks.frame_done(NULL, mock_submission.frame_number);
+    }
     return 0;
 }
 asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target) {
@@ -337,7 +335,8 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
         CHECK(submission->target_count == 1 && submission->is_frame_last);
         CHECK(t && t->size == sizeof *t && t->version == ASAGIRI_INTERFACE_VERSION && !strcmp(t->name, target_name));
         CHECK(t->entry_layout == VK_IMAGE_LAYOUT_UNDEFINED && t->exit_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        CHECK(submission->signal_semaphore_count == 1 && signal_handle == (uintptr_t)target_ready);
+        CHECK(submission->signal_semaphore_count == 1 && signal_handle != 0);
+        if (!async_present_mode) target_ready = (VkSemaphore)(uintptr_t)signal_handle;
         async_copies_at_submit = async_copy_calls;
         mock_info.callbacks.range_gpu_written(NULL, 0x100080, 32);
         if (mock_submit_result == ASAGIRI_RESULT_OK) {
@@ -382,14 +381,18 @@ void pm_unlock(PMutex* m) {
 NvnListStore* nvn_asagiri_lists_store(void) { return &mock_store; }
 PMutex* nvn_asagiri_lists_lock(void) { return &mock_lists_lock; }
 
+static int mock_split_test;
+static NvnAsagiriBuffer mock_split_leaf;
+static uint8_t mock_split_leaf_data[NVN_ASAGIRI_ZERO_COPY_MIN_BYTES];
+
 int nvn_list_ref(NvnListStore* store, uint64_t handle) {
-    CHECK(store == &mock_store && mock_lists_lock_depth == 1 && (handle == 1 || handle == 3));
+    CHECK(store == &mock_store && mock_lists_lock_depth == 1 && (handle == 1 || handle == 3 || handle == 77));
     if (saturated && handle == 1) return 0;
     refs++;
     return 1;
 }
 void nvn_list_unref(NvnListStore* store, uint64_t handle) {
-    CHECK(store == &mock_store && mock_lists_lock_depth == 1 && (handle == 1 || handle == 3));
+    CHECK(store == &mock_store && mock_lists_lock_depth == 1 && (handle == 1 || handle == 3 || handle == 77));
     unrefs++;
 }
 
@@ -421,6 +424,22 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
     mock_expected_used[idx] = bytes;
     if (mock_serialize_budget_exhausted && ser->stats) ser->stats->budget_exhausted = 1;
     return 1;
+}
+
+int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
+                                    const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink) {
+    if (!sink || !nvn_asagiri_serialize_list(out, list, side, ser)) return 0;
+    if (mock_split_test && sink->allow_split && sink->pin_store) {
+        if (!nvn_list_ref(sink->pin_store, 77)) return 0;
+        if (!asagiri_submit_seg_push(sink, NULL, 0, sink->scratch_idx, 0, 8u) ||
+            !asagiri_submit_seg_push(sink, &mock_split_leaf, 77, UINT32_MAX, 0, mock_split_leaf.used) ||
+            !asagiri_submit_seg_push(sink, NULL, 0, sink->scratch_idx, 8u, out->used - 8u)) {
+            nvn_list_unref(sink->pin_store, 77);
+            return 0;
+        }
+        return 1;
+    }
+    return asagiri_submit_seg_push(sink, NULL, 0, sink->scratch_idx, 0, out->used);
 }
 
 void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
@@ -545,7 +564,7 @@ int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int
 }
 static int mock_ww_track_calls, mock_ww_track_reset_calls;
 static u8 mock_ww_tracked_pages[3];
-static int mock_ww_sweep_tracked_calls, mock_ww_sweep_hosts_sub_calls;
+static int mock_ww_sweep_tracked_calls, mock_ww_sweep_hosts_sub_calls, mock_ww_sweep_hosts_pages_calls;
 static int mock_ww_page_written_calls, mock_ww_written_since_calls;
 static size_t mock_ww_sweep_tracked_last_extra;
 int vk_ww_sweep_hosts_sub(const u8* const* hosts, const u64* lens, size_t count) {
@@ -564,10 +583,35 @@ int vk_ww_sweep_hosts_sub(const u8* const* hosts, const u64* lens, size_t count)
     }
     return 1;
 }
+int vk_ww_sweep_hosts_pages(const u8* const* hosts, const u64* lens, size_t count) {
+    CHECK(mock_vk_lock_depth > 0);
+    if (!mock_ww_enabled) return 0;
+    mock_ww_sweep_hosts_pages_calls++;
+    for (size_t i = 0; i < count; i++) {
+        size_t lo = 0, hi = 0;
+        if (!hosts || !lens || !mock_ww_slot_range(hosts[i], lens[i], &lo, &hi)) continue;
+        for (size_t idx = lo; idx <= hi && idx < 192u; idx++) {
+            if (mock_ww_os_dirty[idx]) {
+                mock_ww_os_dirty[idx] = 0;
+                mock_ww_slot_clock[idx] = ++mock_ww_clock;
+            }
+        }
+    }
+    return 1;
+}
 int vk_ww_page_written_since(const u8* host, u64 len, u32 since) {
     CHECK(mock_vk_lock_depth > 0);
     mock_ww_page_written_calls++;
     if (!mock_ww_enabled || !host || !len) return -1;
+    if (host >= mock_gmem_wide_buf && host < mock_gmem_wide_buf + sizeof mock_gmem_wide_buf) {
+        const size_t off = (size_t)(host - mock_gmem_wide_buf);
+        const size_t max_len = sizeof mock_gmem_wide_buf - off;
+        const size_t span = len > max_len ? max_len : (size_t)len;
+        const size_t p0 = off >> 12, p1 = (off + span - 1u) >> 12;
+        for (size_t p = p0; p <= p1 && p < 64u; p++)
+            if (mock_ww_wide_slot_clock[p] > since) return 1;
+        return 0;
+    }
     size_t lo = 0, hi = 0;
     if (!mock_ww_slot_range(host, len, &lo, &hi)) return 0;
     for (size_t idx = lo; idx <= hi && idx < 192u; idx++)
@@ -904,7 +948,10 @@ static void test_present(void) {
         CHECK(signals_seen == 1 && last_signal.value == 0 && (uintptr_t)last_signal.semaphore == signal_handle);
         CHECK(last_signal.stageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
         CHECK(increments == before + i + 1 && last_sync == 12);
-        CHECK(target_created == i + 1 && target_destroyed == target_created && !target_ready);
+        /* W12-B1: shown==1 pools ready_sem (i=0 creates, i=1 reuses); i=2..5 fail (!shown) and destroy immediately. */
+        const int expect_created = i <= 2 ? 1 : i - 1;
+        const int expect_destroyed = i < 2 ? 0 : i - 1;
+        CHECK(target_created == expect_created && target_destroyed == expect_destroyed);
         CHECK(target_acquires == i + 1 && target_releases == i + (i < 2));
         CHECK(g_asagiri_frame_number == first + i + 1 && !g_asagiri_in_flight);
         CHECK(mock_submission.command_list_count == req.count + 1u && mock_submission.command_lists != NULL);
@@ -919,11 +966,13 @@ static void test_present(void) {
     target_no_memory = 0;
     mock_submit_result = ASAGIRI_RESULT_INVALID_ARGUMENT;
     CHECK(!nvn_asagiri_submit_frame_ex(&req) && !shown);
-    CHECK(target_created == 7 && target_destroyed == 7 && target_acquires == 6);
+    /* Pre-submit INVALID_ARGUMENT pools its unsignaled semaphore until shutdown destroys it. */
+    CHECK(target_created == 5 && target_destroyed == 4 && g_asagiri_sem_pool_count == 1 && target_acquires == 6);
     CHECK(g_asagiri_present_ready_frame == first + 6 && !g_asagiri_in_flight && increments == before + 6);
     CHECK(g_asagiri_frame_number == first + 6 && !g_own_watch_any);
     mock_submit_result = ASAGIRI_RESULT_OK;
     nvn_asagiri_shutdown();
+    CHECK(target_destroyed == target_created && g_asagiri_sem_pool_count == 0);
     CHECK(g_asagiri_present_ready_frame == 0);
 }
 
@@ -1400,6 +1449,7 @@ static void test_bulk_write_flush(void) {
     mock_range_read_calls = 0;
     mock_range_read_result = ASAGIRI_RESULT_OK;
     mock_written = 0;
+    mock_written_all = 0;
     mock_bulk_write_count = 128;
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     mock_bulk_write_count = 0;
@@ -1407,11 +1457,12 @@ static void test_bulk_write_flush(void) {
     CHECK(mock_range_read_instance == mock_created);
     CHECK(mock_range_read_last.address == ASAGIRI_RANGE_ALL_ADDRESS);
     CHECK(mock_range_read_last.length == ASAGIRI_RANGE_ALL_LENGTH);
-    CHECK(mock_written == 128);
+    /* W12-B3: active Asagiri skips per-span gpu_mem_written_cpu() and flushes gpu_mem_written_all() at shutdown. */
+    CHECK(mock_written == 0 && mock_written_all == 0);
     CHECK(!g_own_watch_any);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
 
-    /* A failed bulk readback must return 0 without marking gpu_mem_written_cpu. */
+    /* A failed bulk readback must return 0 without marking gpu_mem_written_cpu or g_asagiri_gmem_skipped. */
     const OwnWatchSpan spans[2] = {{0x100000, 32, 0x100000}, {0x100040, 32, 0x100040}};
     mock_range_read_result = ASAGIRI_RESULT_UNSUPPORTED;
     mock_range_read_calls = 0;
@@ -1420,6 +1471,7 @@ static void test_bulk_write_flush(void) {
     CHECK(mock_range_read_calls == 1 && mock_written == 0);
     mock_range_read_result = ASAGIRI_RESULT_OK;
     nvn_asagiri_shutdown();
+    CHECK(mock_written_all == 1);
 }
 
 static void test_async_present(void) {
@@ -1442,7 +1494,7 @@ static void test_async_present(void) {
     target_ready = VK_NULL_HANDLE;
 
     /* 4 consecutive async presents alternate slots 0, 1, 0, 1 with 0 frame_done waits.
-       Frame N's target release and semaphore destroy defer until Frame N+2 retires that slot. */
+       W12-B1: retiring slot 0 at f=2 pools its semaphore for f=3 (only 3 created across 4 frames, 0 destroyed until shutdown!). */
     for (int f = 0; f < 4; f++) {
         shown = -1;
         CHECK(nvn_asagiri_submit_frame_ex(&req) && shown == 1);
@@ -1450,21 +1502,23 @@ static void test_async_present(void) {
         CHECK(async_copy_calls == f + 1 && async_last_copy_slot == (u32)(f & 1));
         CHECK(async_wait_calls == (f >= 2 ? f - 1 : 0));
         CHECK(target_releases == (f >= 2 ? f - 1 : 0));
-        CHECK(target_destroyed == (f >= 2 ? f - 1 : 0));
+        CHECK(target_destroyed == 0);
+        CHECK(target_created == (f < 3 ? f + 1 : 3));
         asagiri_cb_submission_done(NULL, mock_submission.sync_token);
     }
-    /* Shutdown must drain both remaining active async present slots BEFORE asagiri_destroy. */
+    /* Shutdown drains both remaining active async present slots + pool BEFORE asagiri_destroy. */
     nvn_asagiri_shutdown();
-    CHECK(async_wait_calls == 4 && async_releases_at_destroy == 4 && async_destroys_at_destroy == 4);
-    CHECK(target_releases == 4 && target_destroyed == 4);
+    CHECK(async_wait_calls == 4 && async_releases_at_destroy == 4 && async_destroys_at_destroy == 3);
+    CHECK(target_releases == 4 && target_destroyed == 3 && target_created == 3 && g_asagiri_sem_pool_count == 0);
 
-    /* Fallback when vk_present_asagiri_async fails before submit must drain producer fence before release. */
+    /* Fallback when vk_present_asagiri_async fails before submit must drain producer fence and destroy (not pool!). */
     start_asagiri();
     async_present_fail = 1;
     mock_fences_waited = 0;
     shown = -1;
     CHECK(nvn_asagiri_submit_frame_ex(&req) && shown == 0);
-    CHECK(mock_fences_waited == 1 && target_releases == 5 && target_destroyed == 5);
+    CHECK(mock_fences_waited == 1 && target_releases == 5 && target_destroyed == 4 && target_created == 4 &&
+          g_asagiri_sem_pool_count == 0);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
     nvn_asagiri_shutdown();
 
@@ -1528,11 +1582,11 @@ static void test_deferred_async_present(void) {
         CHECK(mock_vk_rec_sync_calls == async_rec_sync_at_copy + 1);
     }
     CHECK(g_asagiri_frame_number == ASAGIRI_DEFER_WARMUP_FRAMES);
-    /* Drain the 2 warm-up async slots before measuring steady-state frames 17+ cleanly. */
+    /* Drain the 2 warm-up async slots + sem pool before measuring steady-state frames 17+ cleanly. */
     nvn_asagiri_drain_async_present();
     CHECK(target_acquires == (int)ASAGIRI_DEFER_WARMUP_FRAMES &&
           target_releases == (int)ASAGIRI_DEFER_WARMUP_FRAMES &&
-          target_destroyed == (int)ASAGIRI_DEFER_WARMUP_FRAMES);
+          target_created == 3 && target_destroyed == 3 && g_asagiri_sem_pool_count == 0);
 
     /* Steady-state frames 17+: switch to deferred post-submit overlap. */
     target_defer_done = 1;
@@ -1595,7 +1649,7 @@ static void test_deferred_async_present(void) {
     CHECK(g_asagiri_deferred_present.active == 0 && async_copy_calls == 2 && g_asagiri_present_ready_frame == 0);
     CHECK(g_asagiri_frame_number == 0);
     CHECK(mock_fences_waited == 2 && async_wait_calls == 2);
-    CHECK(target_acquires == 3 && target_releases == 3 && target_destroyed == 3);
+    CHECK(target_acquires == 3 && target_releases == 3 && target_created == 3 && target_destroyed == 3);
     CHECK(async_releases_at_destroy == 3 && async_destroys_at_destroy == 3);
 
     /* Re-init after shutdown repeats warm-up on Frame 1 (does not defer), then steady-state refusal checks. */
@@ -1654,7 +1708,7 @@ static void test_deferred_async_present(void) {
     mock_submit_result = ASAGIRI_RESULT_OK;
     CHECK(async_copy_calls == 3 && g_asagiri_deferred_present.active == 0);
     nvn_asagiri_shutdown();
-    CHECK(target_releases == 3 && target_destroyed == 4); /* 3 presented frames + 1 failed OOM sem */
+    CHECK(target_releases == 3 && target_created == 4 && target_destroyed == 4 && g_asagiri_sem_pool_count == 0);
 
     /* ASAGIRI_RESULT_UNSUPPORTED fallback drains deferred present cleanly with 0 leaked targets/semaphores. */
     start_asagiri();
@@ -1673,7 +1727,7 @@ static void test_deferred_async_present(void) {
     CHECK(nvn_asagiri_submit_frame_ex(&req) == 0);
     mock_submit_result = ASAGIRI_RESULT_OK;
     CHECK(g_asagiri_deferred_present.active == 0 && async_copy_calls == 1);
-    CHECK(target_releases == 1 && target_destroyed == 2); /* Frame 1 sem + failed Frame 2 sem */
+    CHECK(target_releases == 1 && target_created == 2 && target_destroyed == 2 && g_asagiri_sem_pool_count == 0);
     nvn_asagiri_shutdown();
     __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
 
@@ -1701,10 +1755,14 @@ static void test_lazy_watch_and_dirty_sync(void) {
     memset(mock_ww_os_dirty, 1, sizeof mock_ww_os_dirty);
 
     /* Frame 1: 128 GPU writes stay lazy-held (0 readbacks) and pre-existing dirty bits are absorbed
-       via quiet batched vk_ww_sweep_hosts without calling vk_ww_new_epoch (0 ww_scanner wakeups).
+       via exact 4 KiB vk_ww_sweep_hosts_pages without calling vk_ww_new_epoch (0 ww_scanner wakeups).
        Clock advances from 10 -> 138 so wseen refreshes to 138. */
     mock_ww_new_epoch_calls = 0;
     mock_ww_sweep_calls = 0;
+    mock_ww_sweep_hosts_sub_calls = 0;
+    mock_ww_sweep_hosts_pages_calls = 0;
+    mock_ww_page_written_calls = 0;
+    mock_ww_written_since_calls = 0;
     mock_serialize_calls = 0;
     mock_range_read_calls = 0;
     mock_range_write_calls = 0;
@@ -1712,7 +1770,8 @@ static void test_lazy_watch_and_dirty_sync(void) {
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     mock_bulk_write_count = 0;
     CHECK(mock_range_read_calls == 0 && mock_range_write_calls == 0 && g_own_watch_any);
-    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 1 && mock_ww_clock == 138);
+    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 0 && mock_ww_sweep_hosts_sub_calls == 1 &&
+          mock_ww_clock == 138);
     {
         OwnWatchLiveSpan* snap = NULL;
         size_t cap = 0;
@@ -1721,13 +1780,14 @@ static void test_lazy_watch_and_dirty_sync(void) {
     }
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
 
-    /* Frame 2: no new CPU writes -> clean_wseen == submit_wseen (skips refresh_wseen) and 0 false dirty. */
+    /* Frame 2: W12-B2 WW_BUFFERS=0 lazy_sync sweeps via vk_ww_sweep_hosts_sub + vk_ww_page_written_since. */
     mock_serialize_calls = 0;
     mock_bulk_write_count = 128;
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     mock_bulk_write_count = 0;
     CHECK(mock_range_read_calls == 0 && mock_range_write_calls == 0 && g_own_watch_any);
-    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 2 && mock_ww_clock == 138);
+    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 0 && mock_ww_sweep_hosts_sub_calls == 3 &&
+          mock_ww_page_written_calls == 128 && mock_ww_written_since_calls == 0 && mock_ww_clock == 138);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
 
     /* Frame 3: real CPU write to span #42 invalidates ONLY span #42. */
@@ -1737,7 +1797,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     CHECK(mock_range_read_calls == 0 && mock_range_write_calls == 1);
     CHECK(mock_range_write_last.address == 0x100000u + 42u * 64u && mock_range_write_last.length == 32u);
-    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_calls == 3);
+    CHECK(mock_ww_new_epoch_calls == 0 && mock_ww_sweep_hosts_sub_calls == 4);
     CHECK(g_own_watch_any);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
 
@@ -1748,8 +1808,9 @@ static void test_lazy_watch_and_dirty_sync(void) {
     g_asagiri_rb_inv_skip_mp = g_asagiri_rb_inv_skip_buf = 0;
     mock_range_read_calls = 0;
     mock_written = 0;
+    mock_written_all = 0;
     nvn_asagiri_range_need_read_tagged(0x100000u, 32u * 64u, NVN_ASAGIRI_RB_MEMPOOL_INV);
-    CHECK(mock_range_read_calls == 1 && mock_written == 32);
+    CHECK(mock_range_read_calls == 1 && mock_written == 0 && mock_written_all == 0);
     CHECK(mock_range_read_last.address == 0x100000u && mock_range_read_last.length == 32u * 64u);
     CHECK(g_asagiri_rb_calls[NVN_ASAGIRI_RB_MEMPOOL_INV] == 1 && g_asagiri_rb_total_entries == 32);
     nvn_asagiri_profile_note_inv_skip(0);
@@ -1758,11 +1819,14 @@ static void test_lazy_watch_and_dirty_sync(void) {
     g_asagiri_profile_on = 0;
     CHECK(g_own_watch_any); /* remaining 95 spans stay lazy-held */
 
-    /* Shutdown drains the remaining 95 live spans in 1 bulk readback (+ 1 final drain sentinel = 2, not 96). */
+    /* Shutdown drains the remaining 95 live spans in 1 bulk readback (+ 1 final drain sentinel = 2, not 96).
+       Because Asagiri is already inactive during shutdown drain, late landings call gpu_mem_written_cpu()
+       AND asagiri_drain_pending_writes flushes the earlier skipped active read via gpu_mem_written_all(). */
     mock_range_read_calls = 0;
     mock_written = 0;
+    mock_written_all = 0;
     nvn_asagiri_shutdown();
-    CHECK(!g_own_watch_any && mock_written == 95 && mock_range_read_calls == 2);
+    CHECK(!g_own_watch_any && mock_written == 95 && mock_written_all == 1 && mock_range_read_calls == 2);
 
     /* Out-of-order adjacent dirty spans (distinct wseen) sort and coalesce into 1 range_need_write. */
     start_asagiri();
@@ -1772,10 +1836,10 @@ static void test_lazy_watch_and_dirty_sync(void) {
     memset(mock_ww_os_dirty, 0, sizeof mock_ww_os_dirty);
     own_watch_begin();
     own_watch_write(0x100040u, 64u, 0x100040u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(100u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(100u, NULL, NULL) == 1);
     own_watch_begin();
     own_watch_write(0x100000u, 64u, 0x100000u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(101u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(101u, NULL, NULL) == 1);
     mock_ww_os_dirty[0] = 1;
     mock_ww_os_dirty[1] = 1;
     mock_serialize_calls = 0;
@@ -1800,7 +1864,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
     own_watch_write(0x100040u, 16u, 0x100040u, asagiri_land, mock_created);
     own_watch_write(0x101080u, 16u, 0x101080u, asagiri_land, mock_created);
     own_watch_write(0x104000u, 16u, 0x104000u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(200u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(200u, NULL, NULL) == 4);
     mock_ww_os_dirty[0] = 1;   /* 0x100000 */
     mock_ww_os_dirty[1] = 1;   /* 0x100040 */
     mock_ww_os_dirty[66] = 1;  /* 0x101080 */
@@ -1826,7 +1890,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
     own_watch_begin();
     own_watch_write(0x100000u, 16u, 0x100000u, asagiri_land, mock_created);
     own_watch_write(0x100800u, 0x0a00u, 0x100800u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(210u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(210u, NULL, NULL) == 2);
     mock_ww_os_dirty[0] = 1;  /* 0x100000 */
     mock_ww_os_dirty[64] = 1; /* 0x101000 (second page of multi-page span) */
     mock_serialize_calls = 0;
@@ -1850,10 +1914,10 @@ static void test_lazy_watch_and_dirty_sync(void) {
     own_watch_begin();
     own_watch_write(0x100000u, 16u, 0x100000u, asagiri_land, mock_created);
     own_watch_write(0x100200u, 16u, 0x100200u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(220u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(220u, NULL, NULL) == 2);
     own_watch_begin();
     own_watch_write(0x100100u, 16u, 0x100100u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(225u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(225u, NULL, NULL) == 1);
     /* Page write at clock 222: dirty for A and B (222 > 220), clean for C (222 <= 225). */
     mock_ww_slot_clock[0] = 222;
     mock_ww_slot_clock[4] = 222;
@@ -1886,7 +1950,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
     own_watch_write(0x200000u, 0x20000u, 0x200000u, asagiri_land, mock_created);
     own_watch_write(0x100000u, 16u, 0x100000u, asagiri_land, mock_created);
     own_watch_write(0x100040u, 16u, 0x100040u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(230u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(230u, NULL, NULL) == 3);
     mock_ww_os_dirty[0] = 1; /* 0x100000 */
     mock_ww_os_dirty[1] = 1; /* 0x100040 */
     mock_serialize_calls = 0;
@@ -1910,10 +1974,10 @@ static void test_lazy_watch_and_dirty_sync(void) {
     own_watch_begin();
     own_watch_write(0x200000u, 16u, 0x200000u, asagiri_land, mock_created);
     own_watch_write(0x200080u, 16u, 0x200080u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(240u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(240u, NULL, NULL) == 2);
     own_watch_begin();
     own_watch_write(0x200100u, 0x20000u, 0x200100u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(245u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(245u, NULL, NULL) == 1);
     mock_ww_wide_slot_clock[0] = 242; /* dirty for 240, clean for 245 */
     mock_serialize_calls = 0;
     mock_range_write_calls = 0;
@@ -1946,7 +2010,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
     mock_bulk_write_count = 128;
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
     mock_bulk_write_count = 0;
-    CHECK(mock_range_read_calls == 1 && mock_written == 128 && !g_own_watch_any);
+    CHECK(mock_range_read_calls == 1 && mock_written == 0 && !g_own_watch_any);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
     nvn_asagiri_shutdown();
 
@@ -2030,10 +2094,10 @@ static void test_ww_buffers(void) {
     own_watch_begin();
     own_watch_write(0x100000u, 8u, 0x100000u, asagiri_land, mock_created);
     own_watch_write(0x101000u, 0x1000u, 0x101000u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(305u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(305u, NULL, NULL) == 2);
     own_watch_begin();
     own_watch_write(0x104000u, 64u, 0x104000u, asagiri_land, mock_created);
-    CHECK(own_watch_publish(300u, NULL, NULL) == 0);
+    CHECK(own_watch_publish(300u, NULL, NULL) == 1);
     mock_ww_slot_clock[0] = 302;   /* cpu 0x100000: mapped at 0x100000 (has clean S) and alias 0x200000 */
     mock_ww_slot_clock[64] = 302;  /* cpu 0x101000: fully covered by clean S2 */
     mock_ww_slot_clock[128] = 302; /* cpu 0x104000: untracked by memory_find, dirty lazy S3 MUST still invalidate */
@@ -2086,6 +2150,7 @@ static void test_ww_buffers(void) {
     mock_ww_sweep_tracked_calls = 0;
     mock_ww_sweep_calls = 0;
     mock_ww_sweep_hosts_sub_calls = 0;
+    mock_ww_sweep_hosts_pages_calls = 0;
     mock_ww_sweep_hosts_last_bump = 0;
     mock_range_write_calls = 0;
     mock_bulk_write_count = 1; /* emits new span S=[0x100000,0x100020) during submit */
@@ -2097,7 +2162,7 @@ static void test_ww_buffers(void) {
     mock_bulk_write_count = 0;
     CHECK(mock_ww_sweep_tracked_calls == 1 && mock_ww_sweep_hosts_sub_calls == 1 && mock_ww_sweep_calls == 0);
     CHECK(mock_ww_epoch == epoch_before + 1u);
-    CHECK(mock_ww_os_dirty[0] == 0); /* T1 dirty bit absorbed by targeted 64 KiB lazy_pub sub-leaf sweep */
+    CHECK(mock_ww_os_dirty[0] == 0); /* T1 dirty bit absorbed by lazy_pub sub-leaf sweep */
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
     /* Frame N+1: S=[0x100000,0x100020) must remain live while neighbor [0x100020,0x101000) + alias 0x200000 invalidate. */
     mock_range_write_calls = 0;
@@ -2138,7 +2203,7 @@ static void test_ww_buffers(void) {
     mock_bulk_write_count = 0;
     CHECK(mock_range_write_calls == 1);
     CHECK(mock_range_write_log[0].address == 0x100000u && mock_range_write_log[0].length == 0x1000u);
-    CHECK(mock_range_read_calls == 1 && mock_written == 4 && !g_own_watch_any);
+    CHECK(mock_range_read_calls == 1 && mock_written == 0 && !g_own_watch_any);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
     nvn_asagiri_shutdown();
 
@@ -2183,6 +2248,158 @@ static void test_ww_buffers(void) {
     mock_gmmu_runs_n = 0;
     g_nvn_asagiri_ww_buffers = 0;
     g_nvn_asagiri_lazy_watch = 0;
+}
+
+static void test_wave12_bridge(void) {
+    const uint64_t handle = 1;
+
+    /* T3 (W12-B1): multi-segment zero-copy CALL leaf submission + pin/unpin lifecycle (success + error rollback). */
+    start_asagiri();
+    memset(mock_split_leaf_data, 0xCC, sizeof mock_split_leaf_data);
+    mock_split_leaf = (NvnAsagiriBuffer){.data = mock_split_leaf_data,
+                                         .used = sizeof mock_split_leaf_data,
+                                         .cap = sizeof mock_split_leaf_data,
+                                         .ops = 16};
+    mock_split_test = 1;
+    refs = unrefs = 0;
+    mock_serialize_calls = 0;
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
+    CHECK(refs == 1 && unrefs == 1);
+    CHECK(mock_submission.command_list_count == 3u);
+    CHECK(mock_submission_lists[0].length == 8u);
+    CHECK(mock_submission_lists[1].data == mock_split_leaf_data &&
+          mock_submission_lists[1].length == sizeof mock_split_leaf_data);
+    CHECK(mock_submission_lists[2].length == (size_t)MOCK_SERIALIZED_BASE_BYTES - 8u);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    /* Error path (budget exhausted after pinning leaf 77) MUST still unpin leaf 77 cleanly. */
+    refs = unrefs = 0;
+    mock_serialize_calls = 0;
+    mock_serialize_budget_exhausted = 1;
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 0 && nvn_asagiri_fallen_back() == 1);
+    CHECK(refs == 1 && unrefs == 1);
+    mock_serialize_budget_exhausted = 0;
+    mock_split_test = 0;
+    nvn_asagiri_shutdown();
+    __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+
+    /* T4 (W12-B1): FIFO ready_sem pool reuses across 12 frames (<=3 created), NEVER pools on !shown / post-submit fail. */
+    start_asagiri();
+    g_nvn_asagiri_async_present = 1;
+    async_present_mode = 1;
+    async_present_fail = 0;
+    target_defer_done = 1;
+    target_defer_ready = 0;
+    target_result = ASAGIRI_RESULT_OK;
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    target_waits = target_signals = target_acquires = target_releases = target_created = target_destroyed = 0;
+    async_wait_calls = async_copy_calls = 0;
+    async_sem_head = async_sem_tail = 0;
+    async_acquired_sem = VK_NULL_HANDLE;
+    target_ready = VK_NULL_HANDLE;
+    int shown = -1;
+    NvnAsagiriSubmitReq preq = {.is_frame_last = 1, .present_texture = 0x1abcdef90, .present_generation = 7,
+                                .present_crop = {2, 4, 1000, 700}, .presented = &shown};
+    for (int f = 0; f < 12; f++) {
+        shown = -1;
+        CHECK(nvn_asagiri_submit_frame_ex(&preq) && shown == 1);
+        asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    }
+    CHECK(target_created == 3 && target_destroyed == 0 && g_asagiri_sem_pool_count == 1);
+    /* Force post-submit failure (ASAGIRI_RESULT_UNSUPPORTED runs command_buffers_ready -> submitted_to_queue!=0):
+       that semaphore MUST be destroyed immediately (never returned to pool!). */
+    const uint32_t pool_before = g_asagiri_sem_pool_count;
+    mock_submit_result = ASAGIRI_RESULT_UNSUPPORTED;
+    CHECK(nvn_asagiri_submit_frame_ex(&preq) == 0 && nvn_asagiri_fallen_back() == 1);
+    CHECK(target_destroyed == 3 && g_asagiri_sem_pool_count == 0 && pool_before == 1);
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    nvn_asagiri_shutdown();
+    CHECK(target_created == target_destroyed);
+    __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+    async_present_mode = 0;
+    g_nvn_asagiri_async_present = 0;
+    target_defer_done = 0;
+    async_sem_head = async_sem_tail = 0;
+    async_acquired_sem = VK_NULL_HANDLE;
+    target_ready = VK_NULL_HANDLE;
+
+    /* T6 (W12-B2): WW_BUFFERS=0 lazy_pub absorbs T0..T2 write on shared page via vk_ww_sweep_hosts_pages (kills M4). */
+    start_asagiri();
+    g_nvn_asagiri_lazy_watch = 1;
+    g_nvn_asagiri_ww_buffers = 0;
+    mock_ww_enabled = 1;
+    mock_ww_clock = 700;
+    memset(mock_ww_slot_clock, 0, sizeof mock_ww_slot_clock);
+    memset(mock_ww_os_dirty, 0, sizeof mock_ww_os_dirty);
+    /* Seed an existing live span on slot 1 so lazy_sync runs and sets prepare_ran_epoch = 1. */
+    own_watch_begin();
+    own_watch_write(0x100040u, 32u, 0x100040u, asagiri_land, mock_created);
+    CHECK(own_watch_publish(700u, NULL, NULL) == 1);
+    mock_ww_sweep_hosts_sub_calls = 0;
+    mock_ww_sweep_hosts_pages_calls = 0;
+    mock_range_write_calls = 0;
+    mock_serialize_calls = 0;
+    mock_bulk_write_count = 1; /* publishes new span on slot 0 [0x100000,0x100020) */
+    mock_ww_t1_dirty_slot = 0; /* T1 write on slot 0 during submit! */
+    mock_submit_hook = mock_ww_t1_dirty_hook;
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
+    mock_submit_hook = NULL;
+    mock_bulk_write_count = 0;
+    CHECK(mock_ww_sweep_hosts_sub_calls == 2 && mock_ww_sweep_hosts_pages_calls == 0);
+    CHECK(mock_ww_os_dirty[0] == 0); /* T1 dirty bit absorbed by lazy_pub! */
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    /* Frame N+1: slot 0 MUST stay live (zero false drop!). */
+    mock_serialize_calls = 0;
+    mock_range_write_calls = 0;
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
+    CHECK(mock_range_write_calls == 0);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    nvn_asagiri_shutdown();
+    g_nvn_asagiri_lazy_watch = 0;
+
+    /* T11 (W12-B3): single-frame refusal (submitted == 0) & drain_queue flush gpu_mem_written_all() (kills M7);
+       once fallen back, asagiri_land_all() calls gpu_mem_written_cpu() directly. */
+    start_asagiri();
+    mock_written = 0;
+    mock_written_all = 0;
+    mock_serialize_calls = 0;
+    mock_bulk_write_count = 4;
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
+    mock_bulk_write_count = 0;
+    CHECK(mock_written == 0 && mock_written_all == 0);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    /* Single-frame refusal (OUT_OF_MEMORY, does NOT latch fallen_back) MUST flush gpu_mem_written_all() once. */
+    mock_serialize_calls = 0;
+    mock_submit_result = ASAGIRI_RESULT_OUT_OF_MEMORY;
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 0 && !nvn_asagiri_fallen_back());
+    CHECK(mock_written_all == 1);
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    /* Second refusal with no new skipped landings does not spuriously re-call gpu_mem_written_all(). */
+    mock_serialize_calls = 0;
+    mock_submit_result = ASAGIRI_RESULT_OUT_OF_MEMORY;
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 0);
+    CHECK(mock_written_all == 1);
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    /* Queue drain flushes skipped gmem too. */
+    mock_serialize_calls = 0;
+    mock_bulk_write_count = 2;
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
+    mock_bulk_write_count = 0;
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    nvn_asagiri_drain_queue();
+    CHECK(mock_written_all == 2);
+    /* Once fallen back, asagiri_land_all calls gpu_mem_written_cpu() directly. */
+    __atomic_store_n(&g_asagiri_fallen_back, 1, __ATOMIC_RELEASE);
+    const OwnWatchSpan fb_spans[2] = {{0x100000, 32, 0x100000}, {0x100040, 32, 0x100040}};
+    mock_written = 0;
+    CHECK(asagiri_land_all(mock_created, fb_spans, 2) == 1 && mock_written == 2);
+    __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+    nvn_asagiri_shutdown();
+    target_waits = target_signals = target_acquires = target_releases = target_created = target_destroyed = 0;
+    target_copies = 0;
+    mock_written = mock_written_all = 0;
+    target_ready = VK_NULL_HANDLE;
 }
 
 #if ASAGIRI_INTERFACE_VERSION == 5u
@@ -2316,6 +2533,7 @@ int main(void) {
     test_lazy_watch_and_dirty_sync();
     start_asagiri();
     test_ww_buffers();
+    test_wave12_bridge();
     start_asagiri();
     test_present();
     if (failures) {

@@ -8,6 +8,16 @@
 #include "nx/runtime/platform/log.h"
 #include <assert.h>
 #include <stdlib.h>
+#ifndef _WIN32
+#include <sched.h>
+#endif
+static void watch_yield(void) {
+#ifdef _WIN32
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
 
 static u8 guest[256];
 u8* g_mem = guest;
@@ -592,7 +602,7 @@ static void drop_exact_batch_and_freelist(void) {
 }
 
 static unsigned wide_land_calls;
-static u64 wide_last_cpu, wide_last_size, wide_last_gva;
+static _Thread_local u64 wide_last_cpu, wide_last_size, wide_last_gva;
 
 static int wide_land(void* ctx, u64 gva, u64 cpu, u64 size) {
     assert(ctx == guest && size > 0);
@@ -731,6 +741,213 @@ static void single_page_bucket_and_multi_transitions(void) {
     free(snap);
 }
 
+/* W12-B3 T8/T9/T10: verify disjoint ranges land concurrently (barrier inside land),
+   overlapping ranges block until landing finishes, unrelated pages stay lock-free,
+   cross-GVA alias globally serializes, and >16 concurrent slots wait cleanly. */
+static int conc_in_land, conc_both_entered, conc_overlap_gate, conc_overlap_done, conc_overlap_saw_val;
+static int conc_alias_in_land, conc_alias_overlap_detected;
+static u8 conc_ram[65536];
+
+static int conc_disjoint_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    (void)ctx;
+    (void)gva;
+    (void)size;
+    const int n = __atomic_add_fetch(&conc_in_land, 1, __ATOMIC_ACQ_REL);
+    if (n >= 2) __atomic_store_n(&conc_both_entered, 1, __ATOMIC_RELEASE);
+    /* Spin briefly until the peer thread enters land() concurrently (fails if global readers mutex exists!). */
+    for (int i = 0; i < 200000 && !__atomic_load_n(&conc_both_entered, __ATOMIC_ACQUIRE); i++) watch_yield();
+    conc_ram[(cpu >> 12) & 0xffu] = 0x77u;
+    __atomic_sub_fetch(&conc_in_land, 1, __ATOMIC_ACQ_REL);
+    return 1;
+}
+
+static int conc_gated_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    (void)ctx;
+    (void)gva;
+    (void)size;
+    __atomic_store_n(&conc_overlap_gate, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&conc_overlap_gate, __ATOMIC_ACQUIRE) == 1) watch_yield();
+    conc_ram[(cpu >> 12) & 0xffu] = 0xABu;
+    __atomic_store_n(&conc_overlap_done, 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static int conc_alias_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    (void)ctx;
+    (void)gva;
+    (void)cpu;
+    (void)size;
+    if (__atomic_add_fetch(&conc_alias_in_land, 1, __ATOMIC_ACQ_REL) > 1)
+        __atomic_store_n(&conc_alias_overlap_detected, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 5000; i++) watch_yield();
+    __atomic_sub_fetch(&conc_alias_in_land, 1, __ATOMIC_ACQ_REL);
+    return 1;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI conc_disjoint_worker(void* arg) {
+#else
+static void* conc_disjoint_worker(void* arg) {
+#endif
+    const u64 cpu = (u64)(uintptr_t)arg;
+    own_watch_acquire(cpu, 8u);
+    return 0;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI conc_overlap_waiter(void* arg) {
+#else
+static void* conc_overlap_waiter(void* arg) {
+#endif
+    (void)arg;
+    own_watch_acquire(0x10004u, 8u);
+    __atomic_store_n(&conc_overlap_saw_val, (int)conc_ram[0x10u], __ATOMIC_RELEASE);
+    return 0;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI conc_slot_worker(void* arg) {
+#else
+static void* conc_slot_worker(void* arg) {
+#endif
+    const u64 idx = (u64)(uintptr_t)arg;
+    own_watch_acquire(0x800000u + idx * 4096u, 8u);
+    return 0;
+}
+
+static int conc_slot_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    (void)ctx;
+    (void)gva;
+    (void)cpu;
+    (void)size;
+    for (int i = 0; i < 2000; i++) watch_yield();
+    return 1;
+}
+
+static void concurrent_landing_slots_and_publish_index(void) {
+    own_watch_set_acquire_bulk(NULL);
+
+    /* T7: O(1) single-page live_overlaps_diff_gva + watch_take under shared pages + multi-page + alias. */
+    own_watch_begin();
+    for (u64 i = 0; i < 256; i++)
+        own_watch_write(0x500000u + (i & 3u) * 4096u + (i / 4u) * 16u, 8u,
+                        0x900000u + (i & 3u) * 4096u + (i / 4u) * 16u, wide_land, guest);
+    own_watch_write(0x500000u + 500u, 5000u, 0x900000u + 500u, wide_land, guest);
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+    const size_t pub_n = own_watch_publish(10u, &newly, &newly_cap);
+    assert(pub_n > 0);
+    /* Inject cross-GVA alias on single page 0x500000 -> live_overlaps_diff_gva MUST catch it via single-page index. */
+    own_watch_write(0x500000u, 8u, 0xD00000u, wide_land, guest);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+    free(newly);
+
+    /* T8: Two threads landing disjoint pages MUST enter conc_disjoint_land() simultaneously. */
+    memset(conc_ram, 0, sizeof conc_ram);
+    __atomic_store_n(&conc_in_land, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&conc_both_entered, 0, __ATOMIC_RELAXED);
+    own_watch_write(0x10000u, 8u, 0x10010000u, conc_disjoint_land, NULL);
+    own_watch_write(0x20000u, 8u, 0x10020000u, conc_disjoint_land, NULL);
+#ifdef _WIN32
+    HANDLE t1 = CreateThread(NULL, 0, conc_disjoint_worker, (void*)(uintptr_t)0x10000u, 0, NULL);
+    HANDLE t2 = CreateThread(NULL, 0, conc_disjoint_worker, (void*)(uintptr_t)0x20000u, 0, NULL);
+    assert(t1 && t2);
+    assert(WaitForSingleObject(t1, INFINITE) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(t2, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(t1);
+    CloseHandle(t2);
+#else
+    pthread_t t1, t2;
+    assert(!pthread_create(&t1, NULL, conc_disjoint_worker, (void*)(uintptr_t)0x10000u));
+    assert(!pthread_create(&t2, NULL, conc_disjoint_worker, (void*)(uintptr_t)0x20000u));
+    assert(!pthread_join(t1, NULL) && !pthread_join(t2, NULL));
+#endif
+    assert(__atomic_load_n(&conc_both_entered, __ATOMIC_ACQUIRE) == 1);
+    assert(conc_ram[0x10u] == 0x77u && conc_ram[0x20u] == 0x77u && !g_own_watch_any);
+
+    /* T9: Overlapping reader blocks until gated landing finishes; unrelated page completes immediately! */
+    memset(conc_ram, 0, sizeof conc_ram);
+    __atomic_store_n(&conc_overlap_gate, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&conc_overlap_done, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&conc_overlap_saw_val, 0, __ATOMIC_RELAXED);
+    own_watch_write(0x10000u, 8u, 0x10010000u, conc_gated_land, NULL);
+#ifdef _WIN32
+    HANDLE ta = CreateThread(NULL, 0, conc_disjoint_worker, (void*)(uintptr_t)0x10000u, 0, NULL);
+    assert(ta);
+#else
+    pthread_t ta, tb;
+    assert(!pthread_create(&ta, NULL, conc_disjoint_worker, (void*)(uintptr_t)0x10000u));
+#endif
+    while (__atomic_load_n(&conc_overlap_gate, __ATOMIC_ACQUIRE) == 0) watch_yield();
+    /* Unrelated page [0x30000, 0x30008) must return immediately without blocking on Thread A! */
+    own_watch_acquire(0x30000u, 8u);
+#ifdef _WIN32
+    HANDLE tb = CreateThread(NULL, 0, conc_overlap_waiter, NULL, 0, NULL);
+    assert(tb);
+#else
+    assert(!pthread_create(&tb, NULL, conc_overlap_waiter, NULL));
+#endif
+    for (int i = 0; i < 2000; i++) watch_yield();
+    assert(__atomic_load_n(&conc_overlap_saw_val, __ATOMIC_ACQUIRE) == 0);
+    __atomic_store_n(&conc_overlap_gate, 2, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    assert(WaitForSingleObject(ta, INFINITE) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(tb, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(ta);
+    CloseHandle(tb);
+#else
+    assert(!pthread_join(ta, NULL) && !pthread_join(tb, NULL));
+#endif
+    assert(__atomic_load_n(&conc_overlap_done, __ATOMIC_ACQUIRE) == 1);
+    assert(__atomic_load_n(&conc_overlap_saw_val, __ATOMIC_ACQUIRE) == 0xAB);
+    assert(!g_own_watch_any);
+
+    /* T10a: Cross-GVA alias forces global serialization across landing_slots (kills M6). */
+    __atomic_store_n(&conc_alias_in_land, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&conc_alias_overlap_detected, 0, __ATOMIC_RELAXED);
+    own_watch_write(0x10000u, 8u, 0x10010000u, conc_alias_land, NULL);
+    own_watch_write(0x10000u, 8u, 0x20010000u, conc_alias_land, NULL); /* triggers live_has_alias = 1 */
+    own_watch_write(0x20000u, 8u, 0x10020000u, conc_alias_land, NULL);
+#ifdef _WIN32
+    HANDLE a1 = CreateThread(NULL, 0, conc_disjoint_worker, (void*)(uintptr_t)0x10000u, 0, NULL);
+    HANDLE a2 = CreateThread(NULL, 0, conc_disjoint_worker, (void*)(uintptr_t)0x20000u, 0, NULL);
+    assert(a1 && a2);
+    assert(WaitForSingleObject(a1, INFINITE) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(a2, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(a1);
+    CloseHandle(a2);
+#else
+    pthread_t a1, a2;
+    assert(!pthread_create(&a1, NULL, conc_disjoint_worker, (void*)(uintptr_t)0x10000u));
+    assert(!pthread_create(&a2, NULL, conc_disjoint_worker, (void*)(uintptr_t)0x20000u));
+    assert(!pthread_join(a1, NULL) && !pthread_join(a2, NULL));
+#endif
+    assert(__atomic_load_n(&conc_alias_overlap_detected, __ATOMIC_ACQUIRE) == 0 && !g_own_watch_any);
+
+    /* T10b: >16 concurrent disjoint threads exercise LANDING_SLOTS_MAX saturation + wake without deadlock. */
+    enum { SLOT_WORKERS = 20 };
+    for (u64 k = 0; k < SLOT_WORKERS; k++)
+        own_watch_write(0x800000u + k * 4096u, 8u, 0x10800000u + k * 4096u, conc_slot_land, NULL);
+#ifdef _WIN32
+    HANDLE sw[SLOT_WORKERS];
+    for (u64 k = 0; k < SLOT_WORKERS; k++) {
+        sw[k] = CreateThread(NULL, 0, conc_slot_worker, (void*)(uintptr_t)k, 0, NULL);
+        assert(sw[k]);
+    }
+    for (u64 k = 0; k < SLOT_WORKERS; k++) {
+        assert(WaitForSingleObject(sw[k], INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(sw[k]);
+    }
+#else
+    pthread_t sw[SLOT_WORKERS];
+    for (u64 k = 0; k < SLOT_WORKERS; k++)
+        assert(!pthread_create(&sw[k], NULL, conc_slot_worker, (void*)(uintptr_t)k));
+    for (u64 k = 0; k < SLOT_WORKERS; k++) assert(!pthread_join(sw[k], NULL));
+#endif
+    assert(!g_own_watch_any);
+}
+
 int main(void) {
     partial_access();
     submission();
@@ -746,5 +963,6 @@ int main(void) {
     reverse_scan_split_and_reinsert();
     drop_exact_batch_and_freelist();
     single_page_bucket_and_multi_transitions();
+    concurrent_landing_slots_and_publish_index();
     return 0;
 }
