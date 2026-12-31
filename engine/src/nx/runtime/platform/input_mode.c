@@ -18,6 +18,21 @@ int input_mode_resolve(int setting, int pad_connected) {
 #endif
 }
 
+int input_mode_pad_change_for_platform(int setting, int current_mode, int pad_connected, int auto_both,
+                                       int* release_out) {
+    int next = input_mode_resolve_for_platform(setting, pad_connected, auto_both);
+    if (release_out) *release_out = next != current_mode;
+    return next;
+}
+
+int input_mode_pad_change(int setting, int current_mode, int pad_connected, int* release_out) {
+#ifdef __APPLE__
+    return input_mode_pad_change_for_platform(setting, current_mode, pad_connected, 1, release_out);
+#else
+    return input_mode_pad_change_for_platform(setting, current_mode, pad_connected, 0, release_out);
+#endif
+}
+
 int input_mode_accept(int mode, int input_class) {
     if (input_class == INPUT_CLASS_FINGER || input_class == INPUT_CLASS_HOTKEY) return 1;
     if (input_class == INPUT_CLASS_GAMEPAD) return mode == INPUT_MODE_CONTROLLER || mode == INPUT_MODE_BOTH;

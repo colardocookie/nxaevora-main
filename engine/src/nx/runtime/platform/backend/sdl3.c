@@ -80,8 +80,8 @@ static char* apple_vulkan_library(void) {
 }
 #endif
 
-/* the mode of this moment: the frontend resolves it after gamepad_scan and on a change of input_mode, and the renderer
-   reads it for the UI's hints. Atomic: the frontend writes it, the frontend and the renderer read it */
+/* the mode of this moment: the frontend resolves it after gamepad_scan, on hot-plug/unplug, and on a change of
+   input_mode. The renderer reads it for the UI's hints. Atomic: the frontend writes it, both threads read it */
 static int g_input_mode = INPUT_MODE_KEYBOARD_MOUSE;
 static int g_input_mode_setting = -1; /* the input_mode setting of the last resolve */
 /* 1 when a gamepad has a player slot: the frontend updates it on a pad's add or remove and on a resolve */
@@ -96,16 +96,28 @@ static const char* input_mode_label(int mode) {
         default: return "keyboard and mouse";
     }
 }
-/* a pad's add or remove: the menu's rule and the hints read it, while the resolved mode stays */
-static void input_mode_pads_changed(void) {
+static int input_mode_scan_pads(void) {
     int pad = 0;
     for (int i = 0; i < SNX_GAMEPADS; i++) pad |= gamepad_slot_connected(i);
     __atomic_store_n(&g_pad_connected, pad, __ATOMIC_RELAXED);
+    return pad;
+}
+/* a pad's add or remove: updates g_pad_connected and re-resolves Auto mode for the new pad presence */
+static void input_mode_pads_changed(void) {
+    int pad = input_mode_scan_pads();
+    int was, now, release = 0;
+    if (g_input_mode_setting == -1) return;
+    was = __atomic_load_n(&g_input_mode, __ATOMIC_RELAXED);
+    now = input_mode_pad_change(g_settings.input_mode, was, pad, &release);
+    __atomic_store_n(&g_input_mode, now, __ATOMIC_RELAXED);
+    if (now != was)
+        LOG("input: mode %s (setting %d, pad %s)\n", input_mode_label(now), g_settings.input_mode,
+            pad ? "connected" : "none");
+    if (release) input_mode_release_all();
 }
 static void input_mode_refresh(void) {
     int first = g_input_mode_setting == -1, was = __atomic_load_n(&g_input_mode, __ATOMIC_RELAXED), now, pad;
-    input_mode_pads_changed();
-    pad = __atomic_load_n(&g_pad_connected, __ATOMIC_RELAXED);
+    pad = input_mode_scan_pads();
     g_input_mode_setting = g_settings.input_mode;
     now = input_mode_resolve(g_settings.input_mode, pad);
     __atomic_store_n(&g_input_mode, now, __ATOMIC_RELAXED);
@@ -1726,6 +1738,7 @@ void video_poll(void) {
     HidTaps edges = {0};
     u32 edge_id[HID_PADS] = {0};
     static int last_setting = -1;
+    static int last_mode = -1;
     int lost_focus = 0;
     const int capturing = taps && __atomic_load_n(&g_keycap, __ATOMIC_ACQUIRE) == KEYCAP_WAIT;
     SDL_Event e;
@@ -1905,8 +1918,10 @@ void video_poll(void) {
     input_key_sticks(k, st);
     pm_lock(&g_host.hid.input_lock);
     touch_lift();
-    const int mode_changed = last_setting != -1 && last_setting != g_settings.input_mode;
+    const int mode_changed = (last_setting != -1 && last_setting != g_settings.input_mode) ||
+                             (last_mode != -1 && last_mode != mode);
     last_setting = g_settings.input_mode;
+    last_mode = mode;
     if (taps && (mode_changed || lost_focus)) memset(&g_hid_taps, 0, sizeof g_hid_taps);
     /* Each SDL slot is one guest Npad. Keyboard, scripted and on-screen input also drive No1. */
     static u32 previous_ids[SNX_GAMEPADS];
