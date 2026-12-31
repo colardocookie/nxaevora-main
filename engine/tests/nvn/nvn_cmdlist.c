@@ -1829,6 +1829,79 @@ static void test_wave16_list_pool(void) {
     g_nvn_asagiri_native = saved;
 }
 
+static void test_wave18_side_pool_and_gb2(void) {
+    /* T4: NvnNativeSide pool reuse, nvn_side_reset (kills M4), GB2 empty-side publish & preserialize, >256 KiB cap. */
+    const int saved = g_nvn_asagiri_native;
+    g_nvn_asagiri_native = 1;
+    NvnListStore s = {0};
+
+    /* 1. Publish a list with >=512 B side buffer, then unref -> side buffer MUST enter side_pool. */
+    NvnOpList l1 = {0};
+    NvnOpBindTexture bt = {.stage = 4, .slot = 0, .handle = 0x100};
+    NvnNativeBindTexture nb = {.header = {NVN_NATIVE_VERSION, sizeof nb}, .texture = 0x9000, .generation = 7, .resolved = 1};
+    for (uint32_t i = 0; i < 20u; i++) {
+        CHECK(nvn_oplist_append(&l1, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+        CHECK(nvn_oplist_side_append(&l1, NVN_OP_BIND_TEXTURE, i, &nb, sizeof nb));
+    }
+    const NvnNativeSide* orig_side = l1.side;
+    CHECK(orig_side != NULL && orig_side->records == 20u && orig_side->cap >= 512u);
+    const uint64_t h1 = nvn_list_publish(&s, &l1);
+    CHECK(h1 != 0);
+    nvn_list_unref(&s, h1);
+    CHECK(s.side_pool_count == 1u);
+
+    /* 2. Borrow open list -> MUST reuse exact orig_side pointer, reset to records==0 & bytes==16 (kills M4!). */
+    NvnOpList l2 = {0};
+    nvn_list_borrow_open(&s, &l2);
+    CHECK(s.side_pool_count == 0u && l2.side == orig_side);
+    CHECK(l2.side->records == 0u && l2.side->bytes == NVN_SIDE_HEADER_BYTES && l2.side->last_ordinal == 0u);
+
+    /* 3. GB2: Append ONLY non-side ops, preserialize, and publish -> side returned to side_pool, side==NULL, VALID! */
+    NvnOpBarrier bar = {.bits = 0x42u};
+    CHECK(nvn_oplist_append(&l2, NVN_OP_BARRIER, &bar, sizeof bar));
+    nvn_oplist_preserialize(&l2);
+    CHECK(l2.asagiri_flat_state == NVN_FLAT_READY && l2.side_state == NVN_SIDE_VALID);
+    const uint64_t h2 = nvn_list_publish(&s, &l2);
+    CHECK(h2 != 0 && s.side_pool_count == 1u);
+    const NvnOpList* pub2 = nvn_list_find(&s, h2);
+    CHECK(pub2 != NULL && pub2->side == NULL && pub2->side_state == NVN_SIDE_VALID &&
+          pub2->asagiri_flat_state == NVN_FLAT_READY);
+    nvn_list_unref(&s, h2);
+
+    /* 4. Borrow again and append a side record at ordinal 0 (tests GB2 side_append empty recycled side!). */
+    NvnOpList l3 = {0};
+    nvn_list_borrow_open(&s, &l3);
+    CHECK(l3.side == orig_side);
+    nb.generation = 9u;
+    CHECK(nvn_oplist_append(&l3, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+    CHECK(nvn_oplist_side_append(&l3, NVN_OP_BIND_TEXTURE, 0u, &nb, sizeof nb));
+    CHECK(l3.side->records == 1u && l3.side->last_ordinal == 0u);
+    nvn_oplist_preserialize(&l3);
+    CHECK(l3.asagiri_flat_state == NVN_FLAT_READY && l3.side_state == NVN_SIDE_VALID);
+    const uint64_t h3 = nvn_list_publish(&s, &l3);
+    CHECK(h3 != 0);
+    const NvnOpList* pub3 = nvn_list_find(&s, h3);
+    CHECK(pub3 != NULL && pub3->side == orig_side && pub3->side->records == 1u && pub3->side_state == NVN_SIDE_VALID);
+    nvn_list_unref(&s, h3);
+    CHECK(s.side_pool_count == 1u);
+
+    /* 5. Oversized side (> 256 KiB) MUST be freed, NOT cached in side_pool. */
+    NvnOpList lbig = {0};
+    for (uint32_t i = 0; i < 9000u; i++) {
+        CHECK(nvn_oplist_append(&lbig, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+        CHECK(nvn_oplist_side_append(&lbig, NVN_OP_BIND_TEXTURE, i, &nb, sizeof nb));
+    }
+    CHECK(lbig.side && lbig.side->cap > NVN_LIST_POOL_MAX_BYTES);
+    const uint64_t hbig = nvn_list_publish(&s, &lbig);
+    CHECK(hbig != 0);
+    nvn_list_unref(&s, hbig);
+    CHECK(s.side_pool_count == 1u); /* still only the small recycled side */
+
+    nvn_list_store_free(&s);
+    CHECK(s.side_pool_count == 0u && s.op_pool_count == 0u && s.flat_pool_count == 0u);
+    g_nvn_asagiri_native = saved;
+}
+
 static void test_owner_claim(void) {
     uint32_t owner = 0;
     const uint32_t a = 11, b = 22;
@@ -1879,6 +1952,7 @@ int main(void) {
     test_asagiri_serialize_list_segs();
     test_wave14_bake_and_chunks();
     test_wave16_list_pool();
+    test_wave18_side_pool_and_gb2();
     test_owner_claim();
     if (failures) {
         printf("%d failures\n", failures);

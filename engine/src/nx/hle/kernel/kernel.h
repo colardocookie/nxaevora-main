@@ -222,8 +222,8 @@ static inline int kernel_spin_parse(const char* text, int* bad) {
 /* Host-only thread handle table helpers (GB1: never stored inside serialized struct KThread). */
 void kthread_set_self_handle(KThread* t, u32 handle);
 void kthread_rebuild_self_handles(void);
-/* Opt-in SVC mutex arbitration counters (out[5]: calls, spin_hits, sleeps, unlocks, lock_ns). */
+/* Opt-in SVC mutex/CV counters (out[8]: calls, spin_hits, sleeps, unlocks, lock_ns, cv_waits, cv_signals, cv_wait_ns). */
 void kernel_sync_profile_set(int on);
-void kernel_sync_profile_take(u64 out[5]);
+void kernel_sync_profile_take(u64 out[8]);
 
 #endif

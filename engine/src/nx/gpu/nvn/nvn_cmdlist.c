@@ -788,8 +788,15 @@ static void asagiri_buffer_reset_keep_data(NvnAsagiriBuffer* flat) {
     flat->cap = cap;
 }
 
+static inline int side_is_empty_recycled(const NvnNativeSide* side) {
+    return side && side->records == 0 && side->bytes == NVN_SIDE_HEADER_BYTES;
+}
+
 void nvn_oplist_preserialize(NvnOpList* list) {
     if (!list || !g_nvn_asagiri_native || list->has_call || list->asagiri_flat_state != NVN_FLAT_NONE) return;
+    /* GB2: temporarily hide empty recycled side buffer so validate_side sees NULL; nvn_list_publish returns it. */
+    NvnNativeSide* empty_side = side_is_empty_recycled(list->side) ? list->side : NULL;
+    if (empty_side) list->side = NULL;
     validate_side(list);
     NvnAsagiriBuffer* flat = &list->asagiri_flat;
     asagiri_buffer_reset_keep_data(flat);
@@ -797,26 +804,28 @@ void nvn_oplist_preserialize(NvnOpList* list) {
     list->asagiri_chunks = NULL;
     list->asagiri_chunk_count = 0;
     list->asagiri_flat_state = NVN_FLAT_FAILED;
-    if (list->side_state == NVN_SIDE_INVALID) return;
+    if (list->side_state == NVN_SIDE_INVALID) goto out;
     if (list->ops > NVN_ASAGIRI_OPS_BUDGET) {
         list->asagiri_flat_state = NVN_FLAT_BUDGET;
-        return;
+        goto out;
     }
     if (list->ops) {
         /* The budget bounds the header expansion. The side buffer includes its own headers. */
         const size_t extra = sizeof(NvnAsagiriEntryHeader) - sizeof(NvnOpHeader);
         const size_t side = list->side ? list->side->bytes : 0;
-        if (list->used > SIZE_MAX - side || list->ops > (SIZE_MAX - side - list->used) / extra) return;
+        if (list->used > SIZE_MAX - side || list->ops > (SIZE_MAX - side - list->used) / extra) goto out;
         const size_t cap = list->used + list->ops * extra + side;
-        if (!asagiri_reserve(flat, cap)) return;
+        if (!asagiri_reserve(flat, cap)) goto out;
         const NvnAsagiriSerializer ser = {0};
         uint32_t left = NVN_ASAGIRI_OPS_BUDGET;
         if (!asagiri_list_at_segs(flat, list, list->side, &ser, 0, &left, NULL, NULL, 0u) || flat->ops != list->ops) {
             nvn_asagiri_buffer_free(flat);
-            return;
+            goto out;
         }
     }
     list->asagiri_flat_state = NVN_FLAT_READY;
+out:
+    if (empty_side) list->side = empty_side;
 }
 
 static int asagiri_chunk_push(NvnAsagiriFlatChunk** chunks, uint32_t* count, uint32_t* cap,
@@ -837,22 +846,24 @@ static int asagiri_chunk_push(NvnAsagiriFlatChunk** chunks, uint32_t* count, uin
 /* Pre-serialize a CALL-bearing list into inline wire slices + CALL markers off the submit thread. */
 void nvn_oplist_preserialize_calls(NvnOpList* list) {
     if (!list || !g_nvn_asagiri_native || !list->has_call || list->asagiri_flat_state != NVN_FLAT_NONE) return;
+    NvnNativeSide* empty_side = side_is_empty_recycled(list->side) ? list->side : NULL;
+    if (empty_side) list->side = NULL;
     validate_side(list);
     NvnAsagiriBuffer* flat = &list->asagiri_flat;
     asagiri_buffer_reset_keep_data(flat);
     free(list->asagiri_chunks);
     list->asagiri_chunks = NULL;
     list->asagiri_chunk_count = 0;
-    if (list->side_state == NVN_SIDE_INVALID) return;
+    if (list->side_state == NVN_SIDE_INVALID) goto out;
     if (list->ops > NVN_ASAGIRI_OPS_BUDGET) {
         list->asagiri_flat_state = NVN_FLAT_BUDGET;
-        return;
+        goto out;
     }
     const size_t extra = sizeof(NvnAsagiriEntryHeader) - sizeof(NvnOpHeader);
     const size_t side = list->side ? list->side->bytes : 0;
-    if (list->used > SIZE_MAX - side || list->ops > (SIZE_MAX - side - list->used) / extra) return;
+    if (list->used > SIZE_MAX - side || list->ops > (SIZE_MAX - side - list->used) / extra) goto out;
     const size_t cap = list->used + list->ops * extra + side;
-    if (cap && !asagiri_reserve(flat, cap)) return;
+    if (cap && !asagiri_reserve(flat, cap)) goto out;
     NvnAsagiriFlatChunk* chunks = NULL;
     uint32_t chunk_count = 0, chunk_cap = 0;
     size_t side_pos = NVN_SIDE_HEADER_BYTES;
@@ -899,13 +910,15 @@ void nvn_oplist_preserialize_calls(NvnOpList* list) {
     list->asagiri_chunks = chunks;
     list->asagiri_chunk_count = chunk_count;
     list->asagiri_flat_state = NVN_FLAT_CHUNKS;
-    return;
+    goto out;
 fail:
     free(chunks);
     nvn_asagiri_buffer_free(flat);
     list->asagiri_chunks = NULL;
     list->asagiri_chunk_count = 0;
     list->asagiri_flat_state = NVN_FLAT_NONE;
+out:
+    if (empty_side) list->side = empty_side;
 }
 
 /* Bake object generations into an immutable preserialized list before publish, recording
@@ -1078,6 +1091,18 @@ static void summarize_calls(NvnListStore* store, NvnOpList* list) {
     }
 }
 
+#define NVN_SIDE_POOL_MIN_BYTES 512u
+static void side_pool_return(NvnListStore* s, NvnNativeSide* side) {
+    if (!side) return;
+    if (s && side->data && side->cap >= NVN_SIDE_POOL_MIN_BYTES && side->cap <= NVN_LIST_POOL_MAX_BYTES &&
+        s->side_pool_count < NVN_LIST_POOL_MAX) {
+        nvn_side_reset(side);
+        s->side_pool[s->side_pool_count++] = side;
+        return;
+    }
+    nvn_side_free(side);
+}
+
 uint64_t nvn_list_publish(NvnListStore* s, NvnOpList* list) {
     if (!store_reserve(s)) return 0;
     uint32_t index;
@@ -1094,6 +1119,11 @@ uint64_t nvn_list_publish(NvnListStore* s, NvnOpList* list) {
     slot->generation = s->next_generation;
     slot->refs = 1;
     slot->list = *list;
+    /* GB2: return empty recycled side buffer to side_pool before validate_side so records==0 never marks malformed. */
+    if (side_is_empty_recycled(slot->list.side)) {
+        side_pool_return(s, slot->list.side);
+        slot->list.side = NULL;
+    }
     validate_side(&slot->list);
     if (g_nvn_asagiri_native) {
         if (slot->list.has_call) summarize_calls(s, &slot->list);
@@ -1110,6 +1140,11 @@ void nvn_list_borrow_open(NvnListStore* s, NvnOpList* list) {
         const NvnRecycledBuf b = s->op_pool[--s->op_pool_count];
         list->data = b.data;
         list->cap = b.cap;
+    }
+    if (s && s->side_pool_count) {
+        NvnNativeSide* side = s->side_pool[--s->side_pool_count];
+        nvn_side_reset(side);
+        list->side = side;
     }
 }
 
@@ -1199,6 +1234,10 @@ void nvn_list_unref(NvnListStore* s, uint64_t handle) {
                 slot->list.asagiri_flat.data = NULL;
                 slot->list.asagiri_flat.cap = 0;
             }
+            if (slot->list.side) {
+                side_pool_return(s, slot->list.side);
+                slot->list.side = NULL;
+            }
             nvn_oplist_free(&slot->list);
             if (!free_slot_remember(s, ((uint32_t)handle >> 1) - 1)) {
                 slot->refs = 1; /* the slot cannot be reused: it stays out of use and counts as leaked */
@@ -1224,6 +1263,7 @@ void nvn_list_store_free(NvnListStore* s) {
     }
     for (uint32_t i = 0; i < s->op_pool_count; i++) free(s->op_pool[i].data);
     for (uint32_t i = 0; i < s->flat_pool_count; i++) free(s->flat_pool[i].data);
+    for (uint32_t i = 0; i < s->side_pool_count; i++) nvn_side_free(s->side_pool[i]);
     free(s->slot);
     free(s->free_index);
     *s = (NvnListStore){0};

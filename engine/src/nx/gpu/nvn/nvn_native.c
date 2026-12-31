@@ -60,10 +60,15 @@ SNX_CACHELINE_ALIGN static PMutex objs_lock = PMUTEX_INIT;
 static uint64_t g_objs_reset_gen = 1;
 static uint64_t g_cb_reset_gen = 1;
 static uint64_t g_native_slots_gen = 1;
+/* Single-device depth_mode fast cache: 0=unset, device addr=single, UINT64_MAX=multi-device fallback. */
+static uint64_t g_depth_mode_device;
+static uint32_t g_depth_mode_val;
 static void nvn_native_reset_caches(void) {
     __atomic_fetch_add(&g_objs_reset_gen, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_cb_reset_gen, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_native_slots_gen, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_depth_mode_device, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_depth_mode_val, 0u, __ATOMIC_RELEASE);
 }
 static inline u64 gt_now_ticks(void) {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -356,6 +361,13 @@ static void h_device_initialize(CPU* c, u64 entry) {
     NvnObj* o = nvn_objtab_put(&objs, c->x[0], NVN_OBJ_DEVICE, sizeof(DeviceRec));
     if (!o) fatal("nvn-native: out of memory for the record of the device\n");
     ((DeviceRec*)o->data)->flags = b->flags;
+    const uint64_t cur_dev = __atomic_load_n(&g_depth_mode_device, __ATOMIC_RELAXED);
+    if (cur_dev == 0u || cur_dev == c->x[0]) {
+        __atomic_store_n(&g_depth_mode_val, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_depth_mode_device, c->x[0], __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g_depth_mode_device, UINT64_MAX, __ATOMIC_RELEASE);
+    }
     pm_unlock(&objs_lock);
     c->x[0] = 1;
 }
@@ -363,6 +375,7 @@ static DeviceRec* device_rec(u64 addr) { return rec_get(addr, NVN_OBJ_DEVICE, si
 /* DeviceFinalize would destroy the device, its queues, pools and programs; the host keeps them to the process end. */
 static void h_device_finalize(CPU* c, u64 entry) {
     (void)entry;
+    __atomic_store_n(&g_depth_mode_device, UINT64_MAX, __ATOMIC_RELEASE);
     LOG_LIMIT(8, "nvn-native: nvnDeviceFinalize device=%llx is not supported, the records stay\n",
               (unsigned long long)c->x[0]);
 }
@@ -391,6 +404,8 @@ static void h_device_set_depth_mode(CPU* c, u64 entry) {
     (void)entry;
     objs_lock_take();
     device_rec(c->x[0])->depth_mode = (u32)c->x[1];
+    if (__atomic_load_n(&g_depth_mode_device, __ATOMIC_RELAXED) == c->x[0])
+        __atomic_store_n(&g_depth_mode_val, (u32)c->x[1], __ATOMIC_RELEASE);
     pm_unlock(&objs_lock);
 }
 static void h_device_get_depth_mode(CPU* c, u64 entry) {
@@ -1947,6 +1962,9 @@ static NvnTextureView* texture_view(u64 addr) {
 }
 /* Check each memory region for the permission before using the guest access helpers. */
 static int native_guest_access(u64 addr, u64 size, int perm) {
+#ifndef mem_query
+    return mem_perm_check(addr, size, perm);
+#else
     if (!addr || addr >= AS_SIZE || size > AS_SIZE - addr) return 0;
     u64 end = addr + size;
     while (addr < end) {
@@ -1957,6 +1975,7 @@ static int native_guest_access(u64 addr, u64 size, int perm) {
         addr = block.addr + block.size;
     }
     return 1;
+#endif
 }
 static int native_guest_readable(u64 addr, u64 size) { return native_guest_access(addr, size, PERM_R); }
 static int native_guest_writable(u64 addr, u64 size) { return native_guest_access(addr, size, PERM_W); }
@@ -2708,6 +2727,20 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
     if (ok) {
         next.set_ns = plat_ns();
         next.shader_revision = r->shader_revision + 1u;
+        /* GB3: pre-build bind words & native block strictly on the committed ok path. */
+        next.bind_word_count =
+            nvn_bind_program_words(next.stage_mask, next.words, next.word_count, next.bind_words);
+        NvnOpBindProgram cached_op = {
+            .program = addr,
+            .set_ns = next.set_ns,
+            .stage_mask = next.stage_mask,
+            .program_mask = next.stage_mask,
+            .word_count = next.bind_word_count,
+        };
+        if (next.bind_word_count)
+            memcpy(cached_op.words, next.bind_words, (size_t)next.bind_word_count * sizeof(uint32_t));
+        program_native_build(&cached_op, generation, &next.cached_native);
+        next.cached_native_gen = generation;
         *r = next;
         /* The first set of each stage mask is logged in full, the rest only counts in the summary. */
         if (program_sets_by_mask[next.stage_mask]++ == 0)
@@ -5151,12 +5184,20 @@ static void h_command_buffer_dispatch_compute(CPU* c, u64 entry) {
 
 typedef struct {
     const NvnOpBindProgram* op;
+    const NvnNativeBindProgram* cached;
     uint32_t generation;
 } ProgramNativeCtx;
 static uint32_t program_native_produce(void* ctx, void* block, uint32_t cap) {
     if (!ctx || !block || cap < sizeof(NvnNativeBindProgram)) return 0;
     const ProgramNativeCtx* produce = ctx;
     if (!produce->op) return 0;
+    if (produce->cached) {
+        const uint32_t bytes = produce->cached->header.native_bytes;
+        if (bytes && bytes <= cap) {
+            memcpy(block, produce->cached, bytes);
+            return bytes;
+        }
+    }
     NvnNativeBindProgram* native = block;
     program_native_build(produce->op, produce->generation, native);
     return native->header.native_bytes;
@@ -5179,10 +5220,18 @@ static void h_command_buffer_bind_program(CPU* c, u64 entry) {
                 const ProgramRec* program = program_obj->data;
                 op.program_mask = program->stage_mask;
                 op.set_ns = program->set_ns;
-                op.word_count = nvn_bind_program_words(program->stage_mask, program->words, program->word_count,
-                                                       op.words);
+                const int use_cached =
+                    program->cached_native_gen == program_obj->generation && program->cached_native_gen != 0 &&
+                    op.stage_mask == program->stage_mask;
+                if (use_cached) {
+                    op.word_count = program->bind_word_count;
+                    if (op.word_count) memcpy(op.words, program->bind_words, (size_t)op.word_count * sizeof(uint32_t));
+                } else {
+                    op.word_count = nvn_bind_program_words(program->stage_mask, program->words, program->word_count,
+                                                           op.words);
+                }
                 NvnNativeBindProgram native;
-                ProgramNativeCtx produce = {&op, program_obj->generation};
+                ProgramNativeCtx produce = {&op, use_cached ? &program->cached_native : NULL, program_obj->generation};
                 command_record_native(cb, c->x[0], name, NVN_OP_BIND_PROGRAM, &op, sizeof op,
                                       program_native_produce, &produce, &native, (uint32_t)sizeof native);
             }
@@ -5302,11 +5351,21 @@ static void command_depth_range(CommandBufferRec* cb, u64 addr, const char* oper
     NvnOpDepthRange op = {index, depth_mode, near_bits, far_bits};
     command_record(cb, addr, operation, NVN_OP_SET_DEPTH_RANGE, &op, sizeof op);
 }
+static u32 command_depth_mode_read(const CommandBufferRec* cb) {
+    const uint64_t cached_dev = __atomic_load_n(&g_depth_mode_device, __ATOMIC_ACQUIRE);
+    if (cb->device != 0u && cached_dev == cb->device)
+        return __atomic_load_n(&g_depth_mode_val, __ATOMIC_ACQUIRE);
+    objs_lock_take_shared();
+    const DeviceRec* device = known_record(cb->device, NVN_OBJ_DEVICE);
+    const u32 depth_mode = device ? device->depth_mode : 0u; /* a new device record is zeroed */
+    pm_unlock_shared(&objs_lock);
+    return depth_mode;
+}
 static void h_command_buffer_set_depth_ranges(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetDepthRanges";
-    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
     u32 first = (u32)c->x[1], count = (u32)c->x[2];
     if (cb && (int32_t)count > 0) {
         if (first >= NVN_VIEWPORTS_MAX || count > NVN_VIEWPORTS_MAX - first)
@@ -5314,8 +5373,7 @@ static void h_command_buffer_set_depth_ranges(CPU* c, u64 entry) {
         else if (!native_guest_readable(c->x[3], (u64)count * 8))
             command_dropped(cb, name, "unreadable array", c->x[3]);
         else {
-            const DeviceRec* device = known_record(cb->device, NVN_OBJ_DEVICE);
-            u32 depth_mode = device ? device->depth_mode : 0; /* a new device record is zeroed */
+            const u32 depth_mode = command_depth_mode_read(cb);
             for (u32 i = 0; i < count; i++)
                 command_depth_range(cb, c->x[0], name, first + i, depth_mode, gr32(c->x[3] + (u64)i * 8),
                                     gr32(c->x[3] + (u64)i * 8 + 4));
@@ -5327,10 +5385,9 @@ static void h_command_buffer_set_depth_range(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetDepthRange";
-    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
     if (cb) {
-        const DeviceRec* device = known_record(cb->device, NVN_OBJ_DEVICE);
-        u32 depth_mode = device ? device->depth_mode : 0; /* a new device record is zeroed */
+        const u32 depth_mode = command_depth_mode_read(cb);
         command_depth_range(cb, c->x[0], name, 0, depth_mode, SNX_VS(c->v[0], 0), SNX_VS(c->v[1], 0));
     }
     command_unhold(&hold);

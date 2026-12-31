@@ -623,6 +623,8 @@ typedef struct {
     uint32_t op_pool_count;
     NvnRecycledBuf flat_pool[NVN_LIST_POOL_MAX];
     uint32_t flat_pool_count;
+    NvnNativeSide* side_pool[NVN_LIST_POOL_MAX];
+    uint32_t side_pool_count;
 } NvnListStore;
 
 #define NVN_POOL_TRACK_CACHE_MIN_CAPACITY 64u /* open-addressing last-pool summaries; grows at 3/4 load, no eviction */

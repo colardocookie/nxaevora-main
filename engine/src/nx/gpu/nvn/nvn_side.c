@@ -94,8 +94,12 @@ static int side_append(NvnNativeSide** side, uint32_t op_ordinal, const void* bl
     const uint32_t record_bytes = NVN_SIDE_RECORD_HEADER_BYTES + block_bytes;
     NvnNativeSide* current = *side;
     if (current) {
-        const int ok = full_check ? nvn_side_valid(current) : side_header_valid(current);
-        if (!ok || op_ordinal <= current->last_ordinal) return 0;
+        /* GB2: treat a pre-allocated empty recycled side buffer as empty so ordinal 0 can be appended cleanly. */
+        const int is_empty = current->records == 0 && current->bytes == NVN_SIDE_HEADER_BYTES;
+        if (!is_empty) {
+            const int ok = full_check ? nvn_side_valid(current) : side_header_valid(current);
+            if (!ok || op_ordinal <= current->last_ordinal) return 0;
+        }
     }
     const uint32_t used = current ? current->bytes : NVN_SIDE_HEADER_BYTES;
     if (used > UINT32_MAX - record_bytes) return 0;
@@ -149,6 +153,20 @@ int nvn_side_append(NvnNativeSide** side, uint32_t op_ordinal, const void* block
 
 int nvn_side_append_valid(NvnNativeSide** side, uint32_t op_ordinal, const void* block, uint32_t block_bytes) {
     return side_append(side, op_ordinal, block, block_bytes, 0);
+}
+
+void nvn_side_reset(NvnNativeSide* side) {
+    if (!side) return;
+    side->bytes = NVN_SIDE_HEADER_BYTES;
+    side->records = 0;
+    side->last_ordinal = 0;
+    if (side->data && side->cap >= NVN_SIDE_HEADER_BYTES) {
+        NvnNativeSideHeader* h = (NvnNativeSideHeader*)side->data;
+        h->native_version = NVN_NATIVE_VERSION;
+        h->native_bytes = NVN_SIDE_HEADER_BYTES;
+        h->record_count = 0;
+        h->reserved = 0;
+    }
 }
 
 void nvn_side_free(NvnNativeSide* side) {

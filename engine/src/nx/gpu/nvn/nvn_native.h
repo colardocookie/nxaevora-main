@@ -69,6 +69,11 @@ typedef struct {
     uint32_t compute_shared_bytes; /* shared_bytes of the compute stage, else 0 */
     uint32_t word_count;
     uint32_t words[NVN_PROGRAM_WORDS_MAX];
+    /* Pre-built bind payload & native block updated strictly on committed SetShaders (GB3). */
+    uint32_t bind_word_count;
+    uint32_t bind_words[NVN_PROGRAM_WORDS_MAX];
+    NvnNativeBindProgram cached_native;
+    uint32_t cached_native_gen;
 } ProgramRec;
 /* G2 and G5: pool state stays in host records. A pool maps its storage at its GPU address from Initialize to
    Finalize (nvn_gpu_map_range), so the renderer reads the pool by GPU address. */

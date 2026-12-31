@@ -245,7 +245,7 @@ static void test_wave17_kernel_spin(void) {
     __atomic_store_n(&g_host.thread.core_owner_handle[0], handle(a), __ATOMIC_RELEASE);
     __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);
     kernel_sync_profile_set(1);
-    u64 prof[5] = {0};
+    u64 prof[8] = {0};
     kernel_sync_profile_take(prof);
     snx_st_le32(g_mem + SNX_KMT_SPIN_M, handle(a)); /* unlocked/no waiters bit */
     CHECK(svc_arbitrate_lock(b, handle(a), SNX_KMT_SPIN_M, handle(b)) == 0, "T1(c) lock");
@@ -358,7 +358,26 @@ static void test_wave17_kernel_spin(void) {
     CHECK(shared_counter == 2000 && word(SNX_KMT_SPIN_M) == 0u && !g_hle.sync.mwait,
           "T1(d) 4-thread bounce: count=%d word=%x mwait=%u", shared_counter, word(SNX_KMT_SPIN_M), g_hle.sync.mwait);
     g_real_klock = 0;
+
+    /* Wave 18-B T5 (kills M5): svc_wait_cv & svc_signal_cv populate out[5..7] when profiled, 0 when unprofiled. */
+    t = reset(start_prio);
+    a = &t[0], b = &t[1];
+    memset(g_hle.sync.cvwait, 0, sizeof g_hle.sync.cvwait);
+    kernel_sync_profile_take(prof);
+    snx_st_le32(g_mem + SNX_KMT_SPIN_M, handle(b));
+    CHECK(svc_wait_cv(b, SNX_KMT_SPIN_M, SNX_KMT_SPIN_M + 4, handle(b), -1) == 0, "T5 wait_cv");
+    CHECK(svc_signal_cv(SNX_KMT_SPIN_M + 4, 1) == 0, "T5 signal_cv");
+    kernel_sync_profile_take(prof);
+    CHECK(prof[5] == 1 && prof[6] == 1, "T5 cv counters profiled: waits=%llu signals=%llu",
+          (unsigned long long)prof[5], (unsigned long long)prof[6]);
     kernel_sync_profile_set(0);
+    memset(g_hle.sync.cvwait, 0, sizeof g_hle.sync.cvwait);
+    snx_st_le32(g_mem + SNX_KMT_SPIN_M, handle(b));
+    CHECK(svc_wait_cv(b, SNX_KMT_SPIN_M, SNX_KMT_SPIN_M + 4, handle(b), -1) == 0, "T5 unprofiled wait_cv");
+    CHECK(svc_signal_cv(SNX_KMT_SPIN_M + 4, 1) == 0, "T5 unprofiled signal_cv");
+    kernel_sync_profile_take(prof);
+    CHECK(prof[5] == 0 && prof[6] == 0 && prof[7] == 0, "T5 cv counters off");
+
     __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);
     memset(g_host.thread.core_owner_handle, 0, sizeof g_host.thread.core_owner_handle);
 #ifdef _WIN32

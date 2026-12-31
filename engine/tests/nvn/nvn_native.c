@@ -1062,6 +1062,178 @@ static void* w17_legacy_bind_buf_thread(void* arg) {
     return 0;
 }
 
+typedef struct {
+    u64 cb_addr;
+    u64 arr_addr;
+    u64 out_handle;
+} W18DepthCtx;
+
+#ifdef _WIN32
+static DWORD WINAPI w18_depth_range_thread(LPVOID arg) {
+#else
+static void* w18_depth_range_thread(void* arg) {
+#endif
+    W18DepthCtx* c = arg;
+    /* Runs SetDepthRange + SetDepthRanges WHILE main thread holds exclusive objs_lock (zero objs_lock!). */
+    invoke("nvnCommandBufferBeginRecording", c->cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetDepthRange", c->cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetDepthRanges", c->cb_addr, 1u, 1u, c->arr_addr, 0);
+    c->out_handle = invoke("nvnCommandBufferEndRecording", c->cb_addr, 0, 0, 0, 0);
+    return 0;
+}
+
+static void test_wave18_depth_mode_and_program_cache(void) {
+    /* T2: Single-device zero-objs_lock SetDepthRange/SetDepthRanges + SetDepthMode update (kills M2) + multi-device. */
+    const u64 dev1 = 0x3900u, dev2 = 0x3940u, dev_bldr = 0x3980u, cb1 = 0x39C0u, cb2 = 0x3A00u, arr = 0x3A40u;
+    gw32(arr, 0x3F000000u);
+    gw32(arr + 4, 0x3F800000u);
+    /* Reset device depth_mode cache cleanly to test single-device fast path from a fresh state. */
+    nvn_native_reset_caches();
+    invoke("nvnDeviceBuilderSetDefaults", dev_bldr, 0, 0, 0, 0);
+    assert(invoke("nvnDeviceInitialize", dev1, dev_bldr, 0, 0, 0));
+    assert(__atomic_load_n(&g_depth_mode_device, __ATOMIC_ACQUIRE) == dev1);
+    assert(invoke("nvnCommandBufferInitialize", cb1, dev1, 0, 0, 0));
+    invoke("nvnDeviceSetDepthMode", dev1, 1u, 0, 0, 0);
+
+    W18DepthCtx dctx = {cb1, arr, 0};
+    objs_lock_take();
+#ifdef _WIN32
+    HANDLE dth = CreateThread(NULL, 0, w18_depth_range_thread, &dctx, 0, NULL);
+    assert(dth != NULL);
+    assert(WaitForSingleObject(dth, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(dth);
+#else
+    pthread_t dth;
+    assert(!pthread_create(&dth, NULL, w18_depth_range_thread, &dctx));
+    assert(!pthread_join(dth, NULL));
+#endif
+    pm_unlock(&objs_lock);
+    assert(dctx.out_handle != 0);
+    {
+        const NvnOpList* list = nvn_list_find(&lists, dctx.out_handle);
+        assert(list && list->ops == 2u);
+        size_t pos = 0;
+        NvnOpHeader hdr;
+        const void* payload;
+        for (int i = 0; i < 2; i++) {
+            assert(nvn_oplist_next(list, &pos, &hdr, &payload) && hdr.code == NVN_OP_SET_DEPTH_RANGE);
+            NvnOpDepthRange dr;
+            memcpy(&dr, payload, sizeof dr);
+            assert(dr.depth_mode == 1u); /* kills M2 if SetDepthMode fails to update g_depth_mode_val */
+        }
+    }
+    pm_lock(&lists_lock);
+    nvn_list_unref(&lists, dctx.out_handle);
+    pm_unlock(&lists_lock);
+
+    /* Multi-device fallback: initializing a second device sets UINT64_MAX sentinel and reads each device safely. */
+    assert(invoke("nvnDeviceInitialize", dev2, dev_bldr, 0, 0, 0));
+    assert(__atomic_load_n(&g_depth_mode_device, __ATOMIC_ACQUIRE) == UINT64_MAX);
+    invoke("nvnDeviceSetDepthMode", dev2, 0u, 0, 0, 0);
+    assert(invoke("nvnCommandBufferInitialize", cb2, dev2, 0, 0, 0));
+    invoke("nvnCommandBufferBeginRecording", cb2, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetDepthRange", cb2, 0, 0, 0, 0);
+    const u64 h2 = invoke("nvnCommandBufferEndRecording", cb2, 0, 0, 0, 0);
+    assert(h2 != 0);
+    {
+        const NvnOpList* list = nvn_list_find(&lists, h2);
+        size_t pos = 0;
+        NvnOpHeader hdr;
+        const void* payload;
+        assert(list && nvn_oplist_next(list, &pos, &hdr, &payload) && hdr.code == NVN_OP_SET_DEPTH_RANGE);
+        NvnOpDepthRange dr;
+        memcpy(&dr, payload, sizeof dr);
+        assert(dr.depth_mode == 0u);
+    }
+    pm_lock(&lists_lock);
+    nvn_list_unref(&lists, h2);
+    pm_unlock(&lists_lock);
+    invoke("nvnCommandBufferFinalize", cb1, 0, 0, 0, 0);
+    invoke("nvnCommandBufferFinalize", cb2, 0, 0, 0, 0);
+
+    /* T3: Cached ProgramRec bind words & NvnNativeBindProgram parity across full mask, partial mask, and re-SetShaders (kills M3). */
+    const int saved_native = g_nvn_asagiri_native;
+    g_nvn_asagiri_native = 1;
+    const u64 prog = 0x3A80u, entry_a = 0x3B00u, hdr_a = 0x2000u, pcb = 0x3AC0u;
+    assert(invoke("nvnProgramInitialize", prog, DEVICE, 0, 0, 0));
+    assert(invoke("nvnCommandBufferInitialize", pcb, DEVICE, 0, 0, 0));
+    /* Build a valid fragment shader header at hdr_a (code_offset 0x1000). */
+    memset(guest + hdr_a, 0, 0x800u);
+    gw32(hdr_a + 4, NVN_PROGRAM_HEADER_VERSION);
+    gw32(hdr_a + 8, NVN_PROGRAM_LAYOUT_FIRST);
+    gw32(hdr_a + 12, NVN_PROGRAM_HEADER_SIZE);
+    gw32(hdr_a + 16, NVN_PROGRAM_HEADER_KIND);
+    gw32(hdr_a + NVN_PROGRAM_STAGE_OFFSET, NVN_PROGRAM_STAGE_FRAGMENT);
+    gw32(hdr_a + PROGRAM_HEADER_CODE_OFFSET, 0x1000u);
+    gw64(entry_a, 0u);
+    gw64(entry_a + 8, hdr_a);
+    assert(invoke("nvnProgramSetShaders", prog, 1u, entry_a, 0, 0));
+
+    invoke("nvnCommandBufferBeginRecording", pcb, 0, 0, 0, 0);
+    invoke("nvnCommandBufferBindProgram", pcb, prog, (1u << NVN_PROGRAM_STAGE_FRAGMENT), 0, 0);
+    const u64 hp1 = invoke("nvnCommandBufferEndRecording", pcb, 0, 0, 0, 0);
+    assert(hp1 != 0);
+    const NvnOpList* lp1 = nvn_list_find(&lists, hp1);
+    const void* blk1 = NULL;
+    u32 nb1_bytes = 0;
+    assert(lp1 && nvn_side_find(lp1->side, 0u, &blk1, &nb1_bytes) && nb1_bytes >= sizeof(NvnNativeHeader) &&
+           nb1_bytes <= sizeof(NvnNativeBindProgram));
+    /* Verify cached native block matches fresh program_native_build() byte-for-byte. */
+    {
+        size_t pos = 0;
+        NvnOpHeader hdr;
+        const void* payload;
+        assert(nvn_oplist_next(lp1, &pos, &hdr, &payload) && hdr.code == NVN_OP_BIND_PROGRAM);
+        NvnOpBindProgram op;
+        memcpy(&op, payload, sizeof op);
+        NvnNativeBindProgram ref;
+        program_native_build(&op, nvn_objtab_find(&objs, prog)->generation, &ref);
+        assert(nb1_bytes == ref.header.native_bytes && memcmp(blk1, &ref, nb1_bytes) == 0);
+    }
+
+    /* Update shader code_offset via second nvnProgramSetShaders (kills M3 if stale cached_native reused!). */
+    gw32(hdr_a + PROGRAM_HEADER_CODE_OFFSET, 0x2400u);
+    assert(invoke("nvnProgramSetShaders", prog, 1u, entry_a, 0, 0));
+    invoke("nvnCommandBufferBeginRecording", pcb, 0, 0, 0, 0);
+    invoke("nvnCommandBufferBindProgram", pcb, prog, (1u << NVN_PROGRAM_STAGE_FRAGMENT), 0, 0);
+    /* Also test partial/superset stage mask fallback path (stage_mask != program->stage_mask). */
+    invoke("nvnCommandBufferBindProgram", pcb, prog, NVN_PROGRAM_STAGE_MASK_ALL, 0, 0);
+    const u64 hp2 = invoke("nvnCommandBufferEndRecording", pcb, 0, 0, 0, 0);
+    assert(hp2 != 0);
+    const NvnOpList* lp2 = nvn_list_find(&lists, hp2);
+    const void* blk2 = NULL;
+    u32 nb2_bytes = 0;
+    assert(lp2 && nvn_side_find(lp2->side, 0u, &blk2, &nb2_bytes) && nb2_bytes == nb1_bytes);
+    assert(memcmp(blk2, blk1, nb2_bytes) != 0);
+    {
+        size_t pos = 0;
+        NvnOpHeader hdr;
+        const void* payload;
+        assert(nvn_oplist_next(lp2, &pos, &hdr, &payload) && hdr.code == NVN_OP_BIND_PROGRAM);
+        NvnOpBindProgram op;
+        memcpy(&op, payload, sizeof op);
+        NvnNativeBindProgram ref;
+        program_native_build(&op, nvn_objtab_find(&objs, prog)->generation, &ref);
+        assert(nb2_bytes == ref.header.native_bytes && memcmp(blk2, &ref, nb2_bytes) == 0);
+        /* Check ordinal 1 (fallback path with superset stage_mask). */
+        const void* blk3 = NULL;
+        u32 nb3_bytes = 0;
+        assert(nvn_side_find(lp2->side, 1u, &blk3, &nb3_bytes));
+        assert(nvn_oplist_next(lp2, &pos, &hdr, &payload) && hdr.code == NVN_OP_BIND_PROGRAM);
+        memcpy(&op, payload, sizeof op);
+        program_native_build(&op, nvn_objtab_find(&objs, prog)->generation, &ref);
+        assert(nb3_bytes == ref.header.native_bytes && memcmp(blk3, &ref, nb3_bytes) == 0);
+    }
+
+    pm_lock(&lists_lock);
+    nvn_list_unref(&lists, hp1);
+    nvn_list_unref(&lists, hp2);
+    pm_unlock(&lists_lock);
+    invoke("nvnCommandBufferFinalize", pcb, 0, 0, 0, 0);
+    invoke("nvnProgramFinalize", prog, 0, 0, 0, 0);
+    g_nvn_asagiri_native = saved_native;
+}
+
 static void test_wave17_cb_stripes_and_profile(void) {
     const int saved_native = g_nvn_asagiri_native;
     const int saved_live = __atomic_load_n(&g_nvn_asagiri_live, __ATOMIC_ACQUIRE);
@@ -1234,6 +1406,7 @@ int main(void) {
     test_wave16_state_stripes();
     test_wave16_tls_caches();
     test_wave17_cb_stripes_and_profile();
+    test_wave18_depth_mode_and_program_cache();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);
     nvn_list_store_free(&lists);
     nvn_objtab_free(&objs);

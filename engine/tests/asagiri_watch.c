@@ -1281,17 +1281,29 @@ static void wave17_16b_line_filter_and_fp_split(void) {
     assert(w16_land_calls == 1 && w16_last_cpu == 0xB00008u && w16_last_size == 8u);
     own_watch_flush();
 
-    /* 2. 256 B watch (> 128 B LIVE_LINE_MAX_SPAN) at page+0: read page+200 MUST hit (kills M6!),
-       and non-overlapping 8 B read at page+512 records acq_fp_large_reg == 1. */
+    /* 2. 256 B watch (<= 256 B LIVE_LINE_MAX_SPAN, Wave 18-B T6 kills M6!):
+       read page+512 (size 8) MUST reject lock-free (acq_fp == 0), while page+200 hits cleanly. */
     w16_land_calls = 0;
     own_watch_write(0xB01000u, 256u, 0x10B01000u, w16_land, NULL);
     own_watch_profile_take(&wp);
     own_watch_acquire(0xB01200u, 8u);
     own_watch_profile_take(&wp);
-    assert(w16_land_calls == 0 && wp.acq_fp == 1 && wp.acq_fp_large_reg == 1 &&
-           wp.acq_fp_wide_read == 0 && wp.acq_fp_same_line == 0);
+    assert(w16_land_calls == 0 && wp.acq_fp == 0 && wp.acq_fp_large_reg == 0);
     own_watch_acquire(0xB01000u + 200u, 8u);
     assert(w16_land_calls == 1 && w16_last_cpu == 0xB01000u + 200u && w16_last_size == 8u);
+    own_watch_flush();
+
+    /* 2b. 512 B watch (> 256 B LIVE_LINE_MAX_SPAN) at page+0: read page+600 -> acq_fp_large_reg == 1,
+       read page+300 -> hits via live_large_region. */
+    w16_land_calls = 0;
+    own_watch_write(0xB01800u, 512u, 0x10B01800u, w16_land, NULL);
+    own_watch_profile_take(&wp);
+    own_watch_acquire(0xB01800u + 600u, 8u);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_fp == 1 && wp.acq_fp_large_reg == 1 &&
+           wp.acq_fp_wide_read == 0 && wp.acq_fp_same_line == 0);
+    own_watch_acquire(0xB01800u + 300u, 8u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xB01800u + 300u && w16_last_size == 8u);
     own_watch_flush();
 
     /* 3. 8 B watch at page+0: read page+12 (same 16 B slot, outside [0, 8)) -> acq_fp_same_line == 1. */

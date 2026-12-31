@@ -1711,7 +1711,8 @@ static void asagiri_rb_profile_frame_tick(void) {
         "lazy_new_n=%.1f lazy_live_n=%llu ww_buf_us=%.1f ww_buf_inv_c=%.1f acq_us=%.1f(lock=%.1f wait=%.1f "
         "land=%.1f gmem=%.1f hits=%.1f) acq_calls=%.1f acq_fp=%.1f(w=%.1f lg=%.1f ln=%.1f) "
         "frame_us(ser=%.1f(gen=%.1f) sub=%.1f pw=%.1f pr=%.1f pc=%.1f) "
-        "nvn_gt_us(cmd=%.1f end=%.1f state=%.1f calls=%.1f) svc_lk(calls=%.1f spin=%.1f sleep=%.1f unlk=%.1f us=%.1f)\n",
+        "nvn_gt_us(cmd=%.1f end=%.1f state=%.1f calls=%.1f) svc_lk(calls=%.1f spin=%.1f sleep=%.1f unlk=%.1f us=%.1f) "
+        "svc_cv(w=%.1f s=%.1f us=%.1f)\n",
         (unsigned long long)frames, (unsigned long long)total, (unsigned long long)all, (unsigned long long)c_flush,
         (unsigned long long)c_mp, (unsigned long long)c_buf, (unsigned long long)c_acq, (unsigned long long)c_gmem,
         (unsigned long long)c_other, (unsigned long long)entries, (unsigned long long)skip_mp,
@@ -1729,7 +1730,8 @@ static void asagiri_rb_profile_frame_tick(void) {
         (double)pc_ns * inv_f / 1000.0, (double)gt.cmd_ns * inv_f / 1000.0, (double)gt.end_ns * inv_f / 1000.0,
         (double)gt.state_ns * inv_f / 1000.0, (double)gt.calls * inv_f, (double)gt.svc_calls * inv_f,
         (double)gt.svc_spin_hits * inv_f, (double)gt.svc_sleeps * inv_f, (double)gt.svc_unlocks * inv_f,
-        (double)gt.svc_lock_ns * inv_f / 1000.0);
+        (double)gt.svc_lock_ns * inv_f / 1000.0, (double)gt.svc_cv_waits * inv_f, (double)gt.svc_cv_signals * inv_f,
+        (double)gt.svc_cv_wait_ns * inv_f / 1000.0);
 }
 
 /* Legacy Vulkan dirty-page tables are unused while Asagiri owns GPU replay; defer to one
