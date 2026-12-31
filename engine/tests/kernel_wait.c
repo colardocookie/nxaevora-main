@@ -299,7 +299,7 @@ static void test_wave19_sleep_spin(void) {
         __atomic_store_n(&g_host.thread.sleeping[i], 0u, __ATOMIC_RELEASE);
     }
     kernel_sync_profile_set(1);
-    u64 prof[12] = {0};
+    u64 prof[18] = {0};
 
     /* T1(a) (kills M1): g_kernel_spin=1 short CV wait wakes via spin with sleeping==0 (zero pc_broadcast!). */
     __atomic_store_n(&g_kernel_spin, 1, __ATOMIC_RELEASE);

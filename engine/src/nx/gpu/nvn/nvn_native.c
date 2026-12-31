@@ -85,8 +85,9 @@ static inline u64 gt_now_ticks(void) {
 typedef struct {
     SNX_CACHELINE_ALIGN PMutex lock;
     NvnObjTab tab;
+    uint64_t val_gen; /* monotonic >= 1, bumped under lock on every state mutation and free (GB2) */
 } StateStripe;
-#define STATE_STRIPE_INIT_1 { .lock = PMUTEX_INIT }
+#define STATE_STRIPE_INIT_1 { .lock = PMUTEX_INIT, .val_gen = 1u }
 #define STATE_STRIPE_INIT_4 STATE_STRIPE_INIT_1, STATE_STRIPE_INIT_1, STATE_STRIPE_INIT_1, STATE_STRIPE_INIT_1
 #define STATE_STRIPE_INIT_16 STATE_STRIPE_INIT_4, STATE_STRIPE_INIT_4, STATE_STRIPE_INIT_4, STATE_STRIPE_INIT_4
 static StateStripe state_stripes[STATE_STRIPES] = {
@@ -99,8 +100,11 @@ typedef struct {
     SNX_CACHELINE_ALIGN PMutex lock;
     NvnObjTab tab;
 } CbStripe;
+#define CB_STRIPE_INIT_1 { .lock = PMUTEX_INIT }
+#define CB_STRIPE_INIT_4 CB_STRIPE_INIT_1, CB_STRIPE_INIT_1, CB_STRIPE_INIT_1, CB_STRIPE_INIT_1
+#define CB_STRIPE_INIT_16 CB_STRIPE_INIT_4, CB_STRIPE_INIT_4, CB_STRIPE_INIT_4, CB_STRIPE_INIT_4
 static CbStripe cb_stripes[CB_STRIPES] = {
-    STATE_STRIPE_INIT_16, STATE_STRIPE_INIT_16, STATE_STRIPE_INIT_16, STATE_STRIPE_INIT_16
+    CB_STRIPE_INIT_16, CB_STRIPE_INIT_16, CB_STRIPE_INIT_16, CB_STRIPE_INIT_16
 };
 static inline uint32_t cb_stripe_idx(u64 addr) {
     return (uint32_t)(((addr >> 2) * 2654435761u) >> 26) & (CB_STRIPES - 1u);
@@ -122,6 +126,7 @@ static inline StateStripe* state_stripe_lock(u64 addr, u64* prof_t0) {
     return st;
 }
 static inline void state_stripe_unlock(StateStripe* st, u64 prof_t0) {
+    __atomic_fetch_add(&st->val_gen, 1u, __ATOMIC_RELEASE);
     pm_unlock(&st->lock);
     if (prof_t0) nvn_gt_profile_add_state_ticks(gt_now_ticks() - prof_t0);
 }
@@ -129,6 +134,7 @@ static void state_stripes_free(void) {
     for (uint32_t i = 0; i < STATE_STRIPES; i++) {
         pm_lock(&state_stripes[i].lock);
         nvn_objtab_free(&state_stripes[i].tab);
+        __atomic_fetch_add(&state_stripes[i].val_gen, 1u, __ATOMIC_RELEASE);
         pm_unlock(&state_stripes[i].lock);
     }
 }
@@ -305,18 +311,42 @@ static void* state_stripe_rec_get(StateStripe* st, u64 addr, NvnObjKind kind, si
     record_defaults(kind, o->data);
     return o->data;
 }
+#define STATE_VAL_TLS_SLOTS 256u
+typedef struct {
+    u64 addr;
+    uint64_t val_gen;
+    uint32_t kind;
+    uint32_t count;
+    uint32_t words[NVN_STATE_WORDS_MAX];
+} StateValTlsEntry;
+static _Thread_local StateValTlsEntry t_state_val_tls[STATE_VAL_TLS_SLOTS];
+
 static void state_stripe_read_words(u64 addr, NvnObjKind kind, uint32_t* out, uint32_t count) {
+    if (!count || count > NVN_STATE_WORDS_MAX) return;
     StateStripe* st = &state_stripes[state_stripe_idx(addr)];
+    const uint64_t g = __atomic_load_n(&st->val_gen, __ATOMIC_ACQUIRE);
+    const uint32_t slot = ((uint32_t)(addr >> 2) ^ ((uint32_t)kind * 37u)) & (STATE_VAL_TLS_SLOTS - 1u);
+    StateValTlsEntry* e = &t_state_val_tls[slot];
+    if (e->val_gen != 0u && e->val_gen == g && e->addr == addr && e->kind == (uint32_t)kind && e->count >= count) {
+        memcpy(out, e->words, (size_t)count * sizeof(uint32_t));
+        return;
+    }
     pm_lock(&st->lock);
+    const uint64_t g_locked = __atomic_load_n(&st->val_gen, __ATOMIC_ACQUIRE);
     const NvnObj* o = nvn_objtab_find(&st->tab, addr);
     if (o && o->kind == (uint32_t)kind && o->data) {
         memcpy(out, o->data, (size_t)count * sizeof(uint32_t));
         pm_unlock(&st->lock);
-        return;
+    } else {
+        pm_unlock(&st->lock);
+        memset(out, 0, (size_t)count * sizeof(uint32_t));
+        record_defaults(kind, out);
     }
-    pm_unlock(&st->lock);
-    memset(out, 0, (size_t)count * sizeof(uint32_t));
-    record_defaults(kind, out);
+    e->addr = addr;
+    e->val_gen = g_locked;
+    e->kind = (uint32_t)kind;
+    e->count = count;
+    memcpy(e->words, out, (size_t)count * sizeof(uint32_t));
 }
 /* Caller holds objs_lock. Removes the live record at addr when it has kind, or any kind for NVN_OBJ_NONE. Copies its
    kind and generation before the removal. 1 when a record was removed. */
@@ -3754,9 +3784,17 @@ static void command_unhold(CommandHold* h) {
 }
 static void command_buffer_drop_owned(CommandBufferRec* cb, int (*test)(const OwnedList*, uint64_t, uint64_t),
                                       uint64_t begin, uint64_t end) {
-    uint32_t kept = 0;
-    pm_lock(&lists_lock);
+    uint32_t first_drop = cb->owned_count;
     for (uint32_t i = 0; i < cb->owned_count; i++) {
+        if (test(&cb->owned[i], begin, end)) {
+            first_drop = i;
+            break;
+        }
+    }
+    if (first_drop == cb->owned_count) return;
+    uint32_t kept = first_drop;
+    pm_lock(&lists_lock);
+    for (uint32_t i = first_drop; i < cb->owned_count; i++) {
         if (test(&cb->owned[i], begin, end))
             nvn_list_unref(&lists, cb->owned[i].handle);
         else
@@ -3838,7 +3876,7 @@ COMMAND_GETTER_HANDLER(get_control_memory_size, "nvnCommandBufferGetControlMemor
 static void h_command_buffer_add_command_memory(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], "nvnCommandBufferAddCommandMemory");
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], "nvnCommandBufferAddCommandMemory", NVN_GT_CAT_CTRL);
     if (cb) {
         cb->command_pool = c->x[1];
         cb->command_offset = c->x[2];
@@ -3850,7 +3888,7 @@ static void h_command_buffer_add_command_memory(CPU* c, u64 entry) {
 static void h_command_buffer_add_control_memory(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], "nvnCommandBufferAddControlMemory");
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], "nvnCommandBufferAddControlMemory", NVN_GT_CAT_CTRL);
     if (cb) {
         cb->control_begin = c->x[1];
         cb->control_end = c->x[1] <= UINT64_MAX - c->x[2] ? c->x[1] + c->x[2] : UINT64_MAX;
@@ -3894,7 +3932,7 @@ static void h_command_buffer_get_copy_image_stride(CPU* c, u64 entry) {
 static void h_command_buffer_begin_recording(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], "nvnCommandBufferBeginRecording");
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], "nvnCommandBufferBeginRecording", NVN_GT_CAT_CTRL);
     if (cb) {
         if (cb->recording) {
             COMMAND_LOG("nvn-native: BeginRecording during a recording, command buffer=%llx drops %u ops\n",
@@ -5466,7 +5504,7 @@ static void h_command_buffer_clear_colorui(CPU* c, u64 entry) {
 static void h_command_buffer_barrier(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], "nvnCommandBufferBarrier");
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], "nvnCommandBufferBarrier", NVN_GT_CAT_SYNC);
     NvnOpBarrier op = {(u32)c->x[1], 0};
     if (cb) command_record(cb, c->x[0], "nvnCommandBufferBarrier", NVN_OP_BARRIER, &op, sizeof op);
     command_unhold(&hold);
@@ -5530,49 +5568,72 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferCallCommands";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_CALL);
     u32 count = (u32)c->x[1];
     if (cb && (int32_t)count > 0) {
         if (count > COMMAND_CALL_COUNT_MAX)
             command_dropped(cb, name, "too many handles", count);
         else if (!native_guest_readable(c->x[2], (u64)count * 8))
             command_dropped(cb, name, "unreadable handle array", c->x[2]);
-        else
+        else if (!cb->recording) {
             for (u32 i = 0; i < count; i++) {
                 NvnOpCall op = {gr64(c->x[2] + (u64)i * 8)};
-                if (!cb->recording) {
-                    command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op);
-                } else {
-                    pm_lock(&lists_lock);
-                    const NvnOpList* target = nvn_list_find(&lists, op.handle);
-                    const int live = target && nvn_list_ref(&lists, op.handle);
-                    if (!live) {
-                        pm_unlock(&lists_lock);
-                        command_dropped(cb, name, "handle is not a live list", op.handle);
-                    } else {
-                        if (command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op)) {
-                            if (g_nvn_asagiri_native && target->call_depth < NVN_CALL_DEPTH_MAX) {
-                                if (target->has_texture_pool) {
-                                    cb->texture_pool = target->last_texture_pool.pool;
-                                    cb->texture_pool_generation = target->last_texture_pool.generation;
-                                    cb->texture_pool_native_epoch = target->last_texture_pool.native_epoch;
-                                }
-                            } else {
-                                command_pool_track(cb, target, 0, 1u);
-                            }
-                        } else {
-                            nvn_list_unref(&lists, op.handle);
+                command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op);
+            }
+        } else {
+            uint64_t stack_handles[64];
+            uint64_t* handles = count <= 64u ? stack_handles : malloc((size_t)count * sizeof *handles);
+            if (!handles) fatal("nvn-native: out of memory for CallCommands handles\n");
+            for (u32 i = 0; i < count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
+            uint64_t unref_stack[16];
+            uint64_t* unrefs = unref_stack;
+            uint32_t unref_count = 0, unref_cap = 16u;
+            pm_lock_shared(&lists_lock);
+            for (u32 i = 0; i < count; i++) {
+                NvnOpCall op = {handles[i]};
+                const NvnOpList* target = nvn_list_find_and_ref(&lists, op.handle);
+                if (!target) {
+                    command_dropped(cb, name, "handle is not a live list", op.handle);
+                } else if (command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op)) {
+                    if (g_nvn_asagiri_native && target->call_depth < NVN_CALL_DEPTH_MAX) {
+                        if (target->has_texture_pool) {
+                            cb->texture_pool = target->last_texture_pool.pool;
+                            cb->texture_pool_generation = target->last_texture_pool.generation;
+                            cb->texture_pool_native_epoch = target->last_texture_pool.native_epoch;
                         }
-                        pm_unlock(&lists_lock);
+                    } else {
+                        command_pool_track(cb, target, 0, 1u);
                     }
+                } else {
+                    if (unref_count == unref_cap) {
+                        const uint32_t next_cap = unref_cap * 2u;
+                        uint64_t* next = unrefs == unref_stack
+                                             ? malloc((size_t)next_cap * sizeof *next)
+                                             : realloc(unrefs, (size_t)next_cap * sizeof *next);
+                        if (next) {
+                            if (unrefs == unref_stack) memcpy(next, unref_stack, (size_t)unref_count * sizeof *next);
+                            unrefs = next;
+                            unref_cap = next_cap;
+                        }
+                    }
+                    if (unref_count < unref_cap) unrefs[unref_count++] = op.handle;
                 }
             }
+            pm_unlock_shared(&lists_lock);
+            if (unref_count) {
+                pm_lock(&lists_lock);
+                for (uint32_t i = 0; i < unref_count; i++) nvn_list_unref(&lists, unrefs[i]);
+                pm_unlock(&lists_lock);
+            }
+            if (unrefs != unref_stack) free(unrefs);
+            if (handles != stack_handles) free(handles);
+        }
     }
     command_unhold(&hold);
 }
 /* CopyCommands: a deep copy of each source list into the open list, as the library copies command memory. A CALL op
    keeps its reference model and takes one more, so the destination does not depend on the source after the call.
-   Caller holds lists_lock: the copy reads src and refs the CALL targets. */
+   Caller holds shared lists_lock for CALL-free lists, or exclusive lists_lock for CALL-bearing lists (GB1). */
 static void command_copy_commands(CommandBufferRec* cb, const NvnOpList* src, const char* operation) {
     if (!cb->recording) {
         command_dropped(cb, operation, "outside a recording", src->ops);
@@ -5580,37 +5641,65 @@ static void command_copy_commands(CommandBufferRec* cb, const NvnOpList* src, co
     }
     uint64_t failed = 0;
     const size_t base_byte = cb->open.used;
-    if (!nvn_oplist_copy(&cb->open, src, &lists, &failed)) {
+    const int ok = nvn_oplist_copy(&cb->open, src, &lists, &failed);
+    if (!ok) {
         if (failed) command_dropped(cb, operation, "handle is not a live list", failed);
         else command_dropped(cb, operation, "the command list is full", src->ops);
+        return;
     }
-    command_pool_track(cb, &cb->open, base_byte, 0);
+    if (g_nvn_asagiri_native && !src->has_call) {
+        if (src->has_texture_pool) {
+            cb->texture_pool = src->last_texture_pool.pool;
+            cb->texture_pool_generation = src->last_texture_pool.generation;
+            cb->texture_pool_native_epoch = src->last_texture_pool.native_epoch;
+        }
+    } else {
+        command_pool_track(cb, &cb->open, base_byte, 0);
+    }
 }
 static void h_command_buffer_copy_commands(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferCopyCommands";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_COPY);
     u32 count = (u32)c->x[1];
     if (cb && (int32_t)count > 0) {
         if (count > COMMAND_CALL_COUNT_MAX)
             command_dropped(cb, name, "too many handles", count);
         else if (!native_guest_readable(c->x[2], (u64)count * 8))
             command_dropped(cb, name, "unreadable handle array", c->x[2]);
-        else
+        else {
+            uint64_t stack_handles[64];
+            uint64_t* handles = count <= 64u ? stack_handles : malloc((size_t)count * sizeof *handles);
+            if (!handles) fatal("nvn-native: out of memory for CopyCommands handles\n");
+            for (u32 i = 0; i < count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
+            pm_lock_shared(&lists_lock);
             for (u32 i = 0; i < count; i++) {
-                uint64_t handle = gr64(c->x[2] + (u64)i * 8);
-                pm_lock(&lists_lock);
+                const uint64_t handle = handles[i];
                 const NvnOpList* src = nvn_list_find(&lists, handle);
                 if (!src) {
-                    pm_unlock(&lists_lock);
                     command_dropped(cb, name, "handle is not a live list", handle);
                     continue;
                 }
-                command_copy_commands(cb, src, name);
-                pm_unlock(&lists_lock);
+                if (src->has_call) {
+                    /* GB1: upgrade to exclusive lists_lock for CALL-bearing copies so OOM rollback can unref safely. */
+                    pm_unlock_shared(&lists_lock);
+                    pm_lock(&lists_lock);
+                    src = nvn_list_find(&lists, handle);
+                    if (!src)
+                        command_dropped(cb, name, "handle is not a live list", handle);
+                    else
+                        command_copy_commands(cb, src, name);
+                    pm_unlock(&lists_lock);
+                    pm_lock_shared(&lists_lock);
+                } else {
+                    command_copy_commands(cb, src, name);
+                }
                 if (!cb->recording) break;
             }
+            pm_unlock_shared(&lists_lock);
+            if (handles != stack_handles) free(handles);
+        }
     }
     command_unhold(&hold);
 }
@@ -5837,7 +5926,7 @@ static void h_command_buffer_report_counter(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferReportCounter";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_SYNC);
     NvnOpReportCounter op = {(uint32_t)c->x[1], 0, c->x[2]};
     if (cb) {
         if (op.type > NVN_REPORT_TYPE_MAX) {
@@ -5856,7 +5945,7 @@ static void h_command_buffer_report_value(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferReportValue";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_SYNC);
     NvnOpReportValue op = {(uint32_t)c->x[1], 0, c->x[2]};
     if (cb) command_record(cb, c->x[0], name, NVN_OP_REPORT_VALUE, &op, sizeof op);
     command_unhold(&hold);
@@ -5865,7 +5954,7 @@ static void h_command_buffer_signal_event(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSignalEvent";
-    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_SYNC);
     /* (cb, event, mode, location, flags, value): the library reads location in w3, flags in w4, value in w5. */
     NvnOpSignalEvent op = {c->x[1], 0, (uint32_t)c->x[2], (uint32_t)c->x[5], (uint32_t)c->x[3]};
     if (!cb) {
@@ -5880,7 +5969,7 @@ static void h_command_buffer_wait_event(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferWaitEvent";
-    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_SYNC);
     NvnOpWaitEvent op = {c->x[1], 0, (uint32_t)c->x[2], (uint32_t)c->x[3], 0};
     if (!cb) {
     } else if (!command_object(op.event, NVN_OBJ_EVENT, &op.generation)) {
@@ -5894,7 +5983,7 @@ static void h_command_buffer_fence_sync(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferFenceSync";
-    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_SYNC);
     NvnOpFenceSync op = {c->x[1], 0, (uint32_t)c->x[2], (uint32_t)c->x[3] & NVN_QUEUE_FENCE_FLUSH_FOR_CPU};
     if (!cb) {
     } else if (!command_object(op.sync, NVN_OBJ_SYNC, &op.generation)) {
@@ -5915,7 +6004,7 @@ static void h_command_buffer_wait_sync(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferWaitSync";
-    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_SYNC);
     NvnOpWaitSync op = {c->x[1], 0, 0};
     if (!cb) {
     } else if (!command_object(op.sync, NVN_OBJ_SYNC, &op.generation)) {
@@ -6169,7 +6258,7 @@ static void h_command_buffer_reset_counter(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferResetCounter";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_SYNC);
     NvnOpResetCounter op = {(uint32_t)c->x[1], 0};
     uint32_t word;
     if (cb) {
@@ -8885,7 +8974,7 @@ static void queue_submit_commands(CPU* c, u64 entry) {
     for (uint32_t i = 0; i < handle_count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
     uint32_t skipped = 0;
     int flush = 0;
-    pm_lock(&lists_lock);
+    pm_lock_shared(&lists_lock);
     const uint64_t t2 = t0 ? plat_ns() : 0;
     int result = nvn_frame_add_lists(&q->pending, &lists, handles, handle_count, &skipped);
     const uint64_t t3 = t0 ? plat_ns() : 0;
@@ -8911,7 +9000,7 @@ static void queue_submit_commands(CPU* c, u64 entry) {
         frame_submitted_lists += handle_count - skipped;
         frame_skipped_lists += skipped;
     }
-    pm_unlock(&lists_lock);
+    pm_unlock_shared(&lists_lock);
     if (flush && !nvn_frame_is_empty(&q->pending)) {
         const FrameTarget target = {.kind = NVN_FRAME_FLUSH};
         job = queue_post_frame(c->x[0], q, &target, &notify);

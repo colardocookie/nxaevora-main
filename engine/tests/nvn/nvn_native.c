@@ -1457,6 +1457,238 @@ static void test_wave19_tex_cache_and_gt_cat(void) {
     g_nvn_asagiri_native = saved_native;
 }
 
+typedef struct {
+    u32 tid;
+    u64 cb_addr;
+    u64 leaf_handle;
+    u64 state_color;
+    u64 state_va;
+    int* stop;
+} W20WorkerCtx;
+
+#ifdef _WIN32
+static DWORD WINAPI w20_lists_worker(LPVOID p) {
+#else
+static void* w20_lists_worker(void* p) {
+#endif
+    W20WorkerCtx* ctx = (W20WorkerCtx*)p;
+    const u64 h_slot = 0x3E00u + (u64)ctx->tid * 32u;
+    const u64 ctrl_mem = 0x100000u + (u64)ctx->tid * 0x1000u;
+    for (int r = 0; r < 120; r++) {
+        gw64(h_slot, ctx->leaf_handle);
+        invoke("nvnCommandBufferAddControlMemory", ctx->cb_addr, ctrl_mem, 0x1000u, 0, 0);
+        invoke("nvnCommandBufferBeginRecording", ctx->cb_addr, 0, 0, 0, 0);
+        invoke("nvnCommandBufferCallCommands", ctx->cb_addr, 1u, h_slot, 0, 0);
+        invoke("nvnCommandBufferCopyCommands", ctx->cb_addr, 1u, h_slot, 0, 0);
+        invoke("nvnCommandBufferBindColorState", ctx->cb_addr, ctx->state_color, 0, 0, 0);
+        invoke("nvnCommandBufferBindVertexAttribState", ctx->cb_addr, 1u, ctx->state_va, 0, 0);
+        u64 h = invoke("nvnCommandBufferEndRecording", ctx->cb_addr, 0, 0, 0, 0);
+        assert(h != 0u);
+    }
+    return 0;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI w20_state_mutator(LPVOID p) {
+#else
+static void* w20_state_mutator(void* p) {
+#endif
+    W20WorkerCtx* ctx = (W20WorkerCtx*)p;
+    u32 iter = 0;
+    while (!__atomic_load_n(ctx->stop, __ATOMIC_ACQUIRE)) {
+        invoke("nvnColorStateSetBlendEnable", ctx->state_color, 0u, iter & 1u, 0, 0);
+        invoke("nvnVertexAttribStateSetFormat", ctx->state_va, (iter & 7u) + 1u, (iter & 15u) * 4u, 0, 0);
+        iter++;
+    }
+    return 0;
+}
+
+static void test_wave20_lists_state_and_gt_cat(void) {
+    const int saved_native = g_nvn_asagiri_native;
+    g_nvn_asagiri_native = 1;
+    const u64 cb_src = 0x3A40u, cb_dst = 0x3A80u, cb_call = 0x3AC0u;
+    const u64 st_color = 0x3B00u, st_va = 0x3B40u, prog_addr = 0x3B80u;
+    assert(invoke("nvnCommandBufferInitialize", cb_src, 0, 0, 0, 0));
+    assert(invoke("nvnCommandBufferInitialize", cb_dst, 0, 0, 0, 0));
+    assert(invoke("nvnCommandBufferInitialize", cb_call, 0, 0, 0, 0));
+    invoke("nvnColorStateSetDefaults", st_color, 0, 0, 0, 0);
+    invoke("nvnColorStateSetBlendEnable", st_color, 0u, 1u, 0, 0);
+    invoke("nvnVertexAttribStateSetDefaults", st_va, 0, 0, 0, 0);
+    invoke("nvnVertexAttribStateSetFormat", st_va, 5u, 12u, 0, 0);
+
+    /* T1(a) (kills M1): fast block nvn_oplist_copy preserves ops, rebased side ordinals, pool summary, and CALLs. */
+    invoke("nvnCommandBufferBeginRecording", cb_src, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetViewport", cb_src, 0, 0, 128, 64);
+    invoke("nvnCommandBufferDrawArrays", cb_src, 4u, 0u, 3u, 0);
+    const u64 h_plain = invoke("nvnCommandBufferEndRecording", cb_src, 0, 0, 0, 0);
+
+    invoke("nvnCommandBufferBeginRecording", cb_src, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetTexturePool", cb_src, POOL_B, 0, 0, 0);
+    invoke("nvnCommandBufferBindTexture", cb_src, 0, 0, INDEX, 0);
+    invoke("nvnCommandBufferBindColorState", cb_src, st_color, 0, 0, 0);
+    invoke("nvnCommandBufferBindVertexAttribState", cb_src, 1u, st_va, 0, 0);
+    const u64 h_side = invoke("nvnCommandBufferEndRecording", cb_src, 0, 0, 0, 0);
+
+    gw64(0x3D80u, h_side);
+    invoke("nvnCommandBufferBeginRecording", cb_call, 0, 0, 0, 0);
+    invoke("nvnCommandBufferCallCommands", cb_call, 1u, 0x3D80u, 0, 0);
+    const u64 h_with_call = invoke("nvnCommandBufferEndRecording", cb_call, 0, 0, 0, 0);
+
+    /* Record 2 prefix ops in cb_dst (base=2), then CopyCommands(h_plain, h_side, h_with_call). */
+    gw64(0x3D90u, h_plain);
+    gw64(0x3D98u, h_side);
+    gw64(0x3DA0u, h_with_call);
+    invoke("nvnCommandBufferBeginRecording", cb_dst, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetViewport", cb_dst, 0, 0, 64, 64);
+    invoke("nvnCommandBufferBarrier", cb_dst, 1u, 0, 0, 0);
+    invoke("nvnCommandBufferCopyCommands", cb_dst, 3u, 0x3D90u, 0, 0);
+    CommandBufferRec* dst_rec = test_find_cb(cb_dst);
+    assert(dst_rec && dst_rec->texture_pool == POOL_B);
+    const u64 h_copied = invoke("nvnCommandBufferEndRecording", cb_dst, 0, 0, 0, 0);
+    const NvnOpList* l_copied = nvn_list_find(&lists, h_copied);
+    /* 2 prefix + 2 plain + 4 side + 1 CALL = 9 ops; side records from h_side (ordinals 1,2,3) MUST be at 5,6,7! */
+    assert(l_copied && l_copied->ops == 9u && l_copied->side != NULL && nvn_side_valid(l_copied->side));
+    const NvnNativeBindTexture* bt_rebased = side_block(l_copied, 5u, sizeof *bt_rebased);
+    assert(bt_rebased->resolved && bt_rebased->texture == TEXTURE);
+    const void* b_blk = NULL;
+    u32 b_len = 0;
+    assert(nvn_side_find(l_copied->side, 6u, &b_blk, &b_len) && b_len == sizeof(NvnNativeBindStateColor));
+    assert(nvn_side_find(l_copied->side, 7u, &b_blk, &b_len) && b_len > sizeof(NvnNativeHeader));
+    /* No stale unrebased side record at ordinal 1! (kills M1) */
+    assert(!nvn_side_find(l_copied->side, 1u, &b_blk, &b_len));
+
+    /* T2(a) (kills M2 & M3): lock-free TLS state cache invalidates on setter mutation and on state_stripes_free(). */
+    invoke("nvnCommandBufferBeginRecording", cb_dst, 0, 0, 0, 0);
+    invoke("nvnCommandBufferBindColorState", cb_dst, st_color, 0, 0, 0);
+    invoke("nvnCommandBufferBindVertexAttribState", cb_dst, 1u, st_va, 0, 0);
+    const u64 h_st1 = invoke("nvnCommandBufferEndRecording", cb_dst, 0, 0, 0, 0);
+    const NvnOpList* l_st1 = nvn_list_find(&lists, h_st1);
+    const NvnNativeBindStateColor* cs1 = side_block(l_st1, 0u, sizeof *cs1);
+    assert(cs1->blend_enable[0] == 1u);
+
+    /* Mutate state objects via setters (MUST bump st->val_gen, kills M2). */
+    invoke("nvnColorStateSetBlendEnable", st_color, 0u, 0u, 0, 0);
+    invoke("nvnVertexAttribStateSetFormat", st_va, 9u, 24u, 0, 0);
+    invoke("nvnCommandBufferBeginRecording", cb_dst, 0, 0, 0, 0);
+    invoke("nvnCommandBufferBindColorState", cb_dst, st_color, 0, 0, 0);
+    invoke("nvnCommandBufferBindVertexAttribState", cb_dst, 1u, st_va, 0, 0);
+    const u64 h_st2 = invoke("nvnCommandBufferEndRecording", cb_dst, 0, 0, 0, 0);
+    const NvnOpList* l_st2 = nvn_list_find(&lists, h_st2);
+    const NvnNativeBindStateColor* cs2 = side_block(l_st2, 0u, sizeof *cs2);
+    assert(cs2->blend_enable[0] == 0u);
+    /* Verify updated vertex attrib format=9, offset=24 (GB2 exact 4-byte copy!). */
+    const void* va2_blk = NULL;
+    u32 va2_len = 0;
+    assert(nvn_side_find(l_st2->side, 1u, &va2_blk, &va2_len) &&
+           va2_len == sizeof(NvnNativeHeader) + sizeof(NvnNativeVertexAttrib));
+    const NvnNativeBindVertexAttrib* va2 = va2_blk;
+    assert(va2->attribs[0].format_index == 9u && va2->attribs[0].relative_offset == 24u);
+
+    /* Mutate blend back to 1, bind to warm TLS cache, then reset state_stripes_free() (kills M3). */
+    invoke("nvnColorStateSetBlendEnable", st_color, 0u, 1u, 0, 0);
+    invoke("nvnCommandBufferBeginRecording", cb_dst, 0, 0, 0, 0);
+    invoke("nvnCommandBufferBindColorState", cb_dst, st_color, 0, 0, 0);
+    const u64 h_st3 = invoke("nvnCommandBufferEndRecording", cb_dst, 0, 0, 0, 0);
+    const NvnNativeBindStateColor* cs3 = side_block(nvn_list_find(&lists, h_st3), 0u, sizeof *cs3);
+    assert(cs3->blend_enable[0] == 1u);
+    state_stripes_free();
+    invoke("nvnCommandBufferBeginRecording", cb_dst, 0, 0, 0, 0);
+    invoke("nvnCommandBufferBindColorState", cb_dst, st_color, 0, 0, 0);
+    const u64 h_st4 = invoke("nvnCommandBufferEndRecording", cb_dst, 0, 0, 0, 0);
+    /* Default color state has blend_enable[0] == 0 (kills M3 if TLS served stale 1!). */
+    const NvnNativeBindStateColor* cs4 = side_block(nvn_list_find(&lists, h_st4), 0u, sizeof *cs4);
+    assert(cs4->blend_enable[0] == 0u);
+
+    /* T1(b) + T2(b): 3 workers (shared lists_lock + TLS state cache) + 1 state mutator + 1 shared serializer (TSan). */
+    const u64 w_cb[3] = {0x3BC0u, 0x3C00u, 0x3C40u};
+    for (int i = 0; i < 3; i++) assert(invoke("nvnCommandBufferInitialize", w_cb[i], 0, 0, 0, 0));
+    int stop = 0;
+    W20WorkerCtx mctx = {0u, 0u, h_side, st_color, st_va, &stop};
+    W20WorkerCtx wctx[3];
+    for (u32 i = 0; i < 3u; i++) wctx[i] = (W20WorkerCtx){i, w_cb[i], h_side, st_color, st_va, &stop};
+#ifdef _WIN32
+    HANDLE mth = CreateThread(NULL, 0, w20_state_mutator, &mctx, 0, NULL);
+    HANDLE wth[3];
+    for (int i = 0; i < 3; i++) wth[i] = CreateThread(NULL, 0, w20_lists_worker, &wctx[i], 0, NULL);
+#else
+    pthread_t mth, wth[3];
+    assert(!pthread_create(&mth, NULL, w20_state_mutator, &mctx));
+    for (int i = 0; i < 3; i++) assert(!pthread_create(&wth[i], NULL, w20_lists_worker, &wctx[i]));
+#endif
+    /* Concurrent serializer reading h_with_call under per-root shared lists_lock. */
+    NvnAsagiriBuffer ser_buf = {0};
+    const NvnAsagiriSerializer ser = {.store = &lists};
+    for (int r = 0; r < 120; r++) {
+        NvnAsagiriWireSeg segs[16];
+        NvnAsagiriSegSink sink = {.items = segs, .stack_items = segs, .cap = 16u, .pin_store = &lists, .allow_split = 1};
+        pm_lock_shared(&lists_lock);
+        const NvnOpList* lst = nvn_list_find(&lists, h_with_call);
+        assert(lst != NULL);
+        assert(nvn_asagiri_serialize_list_segs(&ser_buf, lst, lst->side, &ser, &sink));
+        pm_unlock_shared(&lists_lock);
+        pm_lock(&lists_lock);
+        for (u32 k = 0; k < sink.count; k++)
+            if (sink.items[k].pinned && sink.items[k].handle) nvn_list_unref(&lists, sink.items[k].handle);
+        pm_unlock(&lists_lock);
+        if (sink.items != sink.stack_items) free(sink.items);
+    }
+    nvn_asagiri_buffer_free(&ser_buf);
+#ifdef _WIN32
+    for (int i = 0; i < 3; i++) { WaitForSingleObject(wth[i], INFINITE); CloseHandle(wth[i]); }
+    __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+    WaitForSingleObject(mth, INFINITE); CloseHandle(mth);
+#else
+    for (int i = 0; i < 3; i++) assert(!pthread_join(wth[i], NULL));
+    __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+    assert(!pthread_join(mth, NULL));
+#endif
+    for (int i = 0; i < 3; i++) invoke("nvnCommandBufferFinalize", w_cb[i], 0, 0, 0, 0);
+
+    /* T2(c): full gt_cat X-ray split (buf, tex, prog, st, draw, call, copy, ctrl, sync all > 0). */
+    assert(invoke("nvnProgramInitialize", prog_addr, DEVICE, 0, 0, 0));
+    gw64(0x3DB0u, h_plain);
+    nvn_gt_profile_set(1, plat_ns());
+    NvnGtProfile gt = {0};
+    nvn_gt_profile_take(&gt, plat_ns());
+    invoke("nvnCommandBufferAddControlMemory", cb_dst, 0x200000u, 0x1000u, 0, 0);
+    invoke("nvnCommandBufferBeginRecording", cb_dst, 0, 0, 0, 0);
+    invoke("nvnCommandBufferBindUniformBuffer", cb_dst, 0, 0, GPU_BASE + BUFFER_OFFSET, 64);
+    invoke("nvnCommandBufferSetTexturePool", cb_dst, POOL_B, 0, 0, 0);
+    invoke("nvnCommandBufferBindTexture", cb_dst, 0, 0, INDEX, 0);
+    invoke("nvnCommandBufferBindProgram", cb_dst, prog_addr, 0x11u, 0, 0);
+    invoke("nvnCommandBufferBindColorState", cb_dst, st_color, 0, 0, 0);
+    invoke("nvnCommandBufferDrawElements", cb_dst, 4u, 1u, 3u, GPU_BASE + BUFFER_OFFSET);
+    invoke("nvnCommandBufferCallCommands", cb_dst, 1u, 0x3DB0u, 0, 0);
+    invoke("nvnCommandBufferCopyCommands", cb_dst, 1u, 0x3DB0u, 0, 0);
+    invoke("nvnCommandBufferBarrier", cb_dst, 1u, 0, 0, 0);
+    const u64 h_cat = invoke("nvnCommandBufferEndRecording", cb_dst, 0, 0, 0, 0);
+    assert(h_cat != 0u);
+    nvn_gt_profile_take(&gt, plat_ns());
+    assert(gt.cmd_buf_ns > 0u && gt.cmd_tex_ns > 0u && gt.cmd_prog_ns > 0u && gt.cmd_state_ns > 0u &&
+           gt.cmd_draw_ns > 0u && gt.cmd_call_ns > 0u && gt.cmd_copy_ns > 0u && gt.cmd_ctrl_ns > 0u &&
+           gt.cmd_sync_ns > 0u);
+    assert(gt.cmd_buf_ns + gt.cmd_tex_ns + gt.cmd_prog_ns + gt.cmd_state_ns + gt.cmd_draw_ns +
+           gt.cmd_call_ns + gt.cmd_copy_ns + gt.cmd_ctrl_ns + gt.cmd_sync_ns + gt.cmd_other_ns <= gt.cmd_ns + 10u);
+    nvn_gt_profile_set(0, plat_ns());
+
+    pm_lock(&lists_lock);
+    nvn_list_unref(&lists, h_plain);
+    nvn_list_unref(&lists, h_side);
+    nvn_list_unref(&lists, h_with_call);
+    nvn_list_unref(&lists, h_copied);
+    nvn_list_unref(&lists, h_st1);
+    nvn_list_unref(&lists, h_st2);
+    nvn_list_unref(&lists, h_st3);
+    nvn_list_unref(&lists, h_st4);
+    nvn_list_unref(&lists, h_cat);
+    pm_unlock(&lists_lock);
+    invoke("nvnProgramFinalize", prog_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferFinalize", cb_src, 0, 0, 0, 0);
+    invoke("nvnCommandBufferFinalize", cb_dst, 0, 0, 0, 0);
+    invoke("nvnCommandBufferFinalize", cb_call, 0, 0, 0, 0);
+    g_nvn_asagiri_native = saved_native;
+}
+
 int main(void) {
     g_mem = guest;
     g_as_size = 1ull << 32;
@@ -1495,6 +1727,7 @@ int main(void) {
     test_wave17_cb_stripes_and_profile();
     test_wave18_depth_mode_and_program_cache();
     test_wave19_tex_cache_and_gt_cat();
+    test_wave20_lists_state_and_gt_cat();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);
     nvn_list_store_free(&lists);
     nvn_objtab_free(&objs);

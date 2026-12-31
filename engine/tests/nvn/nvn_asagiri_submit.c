@@ -58,7 +58,7 @@ static int failures;
     } while (0)
 
 /* ------------------------------------------------------------ Asagiri and list mocks */
-static int sync_done, increments, mock_lists_lock_depth, expected_written;
+static int sync_done, increments, mock_lists_lock_depth, mock_lists_shared_depth, expected_written;
 static unsigned mock_bulk_write_count;
 static u32 last_sync;
 static asagiri_vulkan_handle wait_handle, signal_handle;
@@ -120,7 +120,7 @@ int pc_wait(PCond* c, PMutex* m, i64 timeout_ns) {
     if (c == &g_asagiri_present_done) {
         CHECK(m == &g_asagiri_in_flight_lock && timeout_ns < 0);
         CHECK(!target_inline && g_asagiri_present_ready_frame < mock_submission.frame_number);
-        CHECK(!g_asagiri_current_submission && !mock_lists_lock_depth);
+        CHECK(!g_asagiri_current_submission && !mock_lists_lock_depth && !mock_lists_shared_depth);
         target_waits++;
         mock_info.callbacks.frame_done(NULL, mock_submission.frame_number);
     }
@@ -131,7 +131,7 @@ asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target)
     if (!async_present_mode) CHECK(g_asagiri_present_ready_frame >= mock_submission.frame_number);
     else CHECK(g_asagiri_present_ready_frame >= 1);
     CHECK(target->size == sizeof *target && target->version == ASAGIRI_INTERFACE_VERSION);
-    CHECK(!strcmp(target->name, target_name) && target_ready && !mock_lists_lock_depth);
+    CHECK(!strcmp(target->name, target_name) && target_ready && !mock_lists_lock_depth && !mock_lists_shared_depth);
     target_acquires++;
     if (target_close_admission) {
         /* Shutdown closes admission before waiting for this submitter. */
@@ -201,7 +201,7 @@ static NvnListStore mock_store;
 static PMutex mock_lists_lock = PMUTEX_INIT;
 static NvnOpList mock_oplist;
 static NvnOpList flat[3];
-static int pin_test, refs, unrefs, lock_calls, saturated;
+static int pin_test, refs, unrefs, lock_calls, shared_lock_calls, saturated;
 static const void* mock_expected_data[MOCK_MAX_LISTS];
 static size_t mock_expected_used[MOCK_MAX_LISTS];
 
@@ -237,8 +237,8 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
     if (mock_submit_hook) mock_submit_hook();
     mock_submitted_instance = instance;
     mock_rec_sync_at_submit = mock_vk_rec_sync_calls;
-    if (pin_test) CHECK(lock_calls == 1 && refs == (saturated ? 1 : 2) && !unrefs);
-    CHECK(mock_lists_lock_depth == 0);
+    if (pin_test) CHECK(lock_calls == 0 && shared_lock_calls == 3 && refs == (saturated ? 1 : 2) && !unrefs);
+    CHECK(mock_lists_lock_depth == 0 && mock_lists_shared_depth == 0);
     if (submission) {
         mock_submission = *submission;
         if (submission->wait_semaphore_count)
@@ -287,8 +287,11 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
 static int mock_objs_shared_locks;
 void pm_lock_shared(PMutex* m) {
     if (m == nvn_asagiri_objs_lock()) mock_objs_shared_locks++;
+    if (m == &mock_lists_lock) mock_lists_shared_depth++, shared_lock_calls++;
 }
-void pm_unlock_shared(PMutex* m) { (void)m; }
+void pm_unlock_shared(PMutex* m) {
+    if (m == &mock_lists_lock) mock_lists_shared_depth--;
+}
 void pm_lock(PMutex* m) {
     if (m == &mock_lists_lock) mock_lists_lock_depth++, lock_calls++;
 }
@@ -311,13 +314,16 @@ static NvnAsagiriBuffer mock_split_leaf, mock_baked_copy_flat;
 static uint8_t mock_split_leaf_data[NVN_ASAGIRI_ZERO_COPY_MIN_BYTES];
 
 int nvn_list_ref(NvnListStore* store, uint64_t handle) {
-    CHECK(store == &mock_store && mock_lists_lock_depth == 1 && (handle == 1 || handle == 3 || handle == 77));
+    CHECK(store == &mock_store && mock_lists_shared_depth == 1 && mock_lists_lock_depth == 0 &&
+          (handle == 1 || handle == 3 || handle == 77));
     if (saturated && handle == 1) return 0;
     refs++;
     return 1;
 }
 void nvn_list_unref(NvnListStore* store, uint64_t handle) {
-    CHECK(store == &mock_store && mock_lists_lock_depth == 1 && (handle == 1 || handle == 3 || handle == 77));
+    /* GB1: nvn_list_unref MUST only ever run under exclusive lists_lock, never shared! */
+    CHECK(store == &mock_store && mock_lists_lock_depth == 1 && mock_lists_shared_depth == 0 &&
+          (handle == 1 || handle == 3 || handle == 77));
     unrefs++;
 }
 
@@ -325,7 +331,7 @@ const NvnOpList* nvn_list_find(const NvnListStore* store, uint64_t handle) {
     (void)store;
     (void)handle;
     mock_find_calls++;
-    CHECK(mock_lists_lock_depth > 0);
+    CHECK(mock_lists_shared_depth > 0 && mock_lists_lock_depth == 0);
     if (pin_test || mock_baked_pin_test) return handle && handle <= 3 ? &flat[handle - 1] : NULL;
     return &mock_oplist;
 }
@@ -334,7 +340,7 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
                                const NvnAsagiriSerializer* ser) {
     (void)list;
     (void)side;
-    CHECK(mock_lists_lock_depth > 0);
+    CHECK(mock_lists_shared_depth > 0 && mock_lists_lock_depth == 0);
     CHECK(ser && ser->store == &mock_store);
     if (!out || mock_serialize_calls >= MOCK_MAX_LISTS) return 0;
     const int idx = mock_serialize_calls++;
@@ -1266,10 +1272,10 @@ static void test_flat_submit(void) {
     pin_test = 1;
     for (int i = 0; i < 3; ++i) {
         saturated = i == 2;
-        refs = unrefs = lock_calls = mock_serialize_calls = 0;
+        refs = unrefs = lock_calls = shared_lock_calls = mock_serialize_calls = 0;
         mock_submit_result = i == 1 ? ASAGIRI_RESULT_INVALID_ARGUMENT : ASAGIRI_RESULT_OK;
         CHECK(nvn_asagiri_submit_frame(handles, 3, 1) == (i != 1));
-        CHECK(lock_calls == 2 && refs == 2 - saturated && refs == unrefs);
+        CHECK(lock_calls == 1 && shared_lock_calls == 3 && refs == 2 - saturated && refs == unrefs);
         CHECK(mock_serialize_calls == 1 + saturated);
         if (!saturated) CHECK(mock_submission_lists[0].data == data[0]);
         CHECK(mock_submission_lists[2].data == data[1] && mock_submission_lists[2].length == 16);
@@ -1280,10 +1286,10 @@ static void test_flat_submit(void) {
     uint64_t many[34];
     for (unsigned i = 0; i < 33; i++) many[i] = 1;
     for (int i = 0; i < 2; i++) {
-        refs = unrefs = lock_calls = 0;
+        refs = unrefs = lock_calls = shared_lock_calls = 0;
         many[33] = i ? 99 : 2;
         CHECK(!nvn_asagiri_submit_frame(many, 34, 1) && nvn_asagiri_fallen_back());
-        CHECK(refs == 33 && refs == unrefs && lock_calls == 2);
+        CHECK(refs == 33 && refs == unrefs && lock_calls == 1 && shared_lock_calls == 34);
         __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
     }
     /* V4 zero-copy present prepend (Mutant M5): BIND_TARGET_NAME("present") goes in stack cmd_lists[0],
@@ -1294,7 +1300,7 @@ static void test_flat_submit(void) {
         NvnAsagiriSubmitReq preq = {.handles = handles, .count = 3, .is_frame_last = 1,
                                     .present_texture = 0x1abcdef90ull, .present_generation = 7u,
                                     .present_crop = {2, 4, 1000, 700}, .presented = &shown};
-        refs = unrefs = lock_calls = mock_serialize_calls = 0;
+        refs = unrefs = lock_calls = shared_lock_calls = mock_serialize_calls = 0;
         mock_submit_result = ASAGIRI_RESULT_OK;
         target_inline = 1;
         target_result = ASAGIRI_RESULT_OK;
@@ -1307,7 +1313,7 @@ static void test_flat_submit(void) {
         CHECK(mock_submission_lists[0].length == ASAGIRI_PRESENT_BIND_BYTES);
         CHECK(mock_submission_lists[1].data == data[0] && mock_submission_lists[1].length == 16u);
         CHECK(mock_submission_lists[3].data == data[1] && mock_submission_lists[3].length == 16u);
-        CHECK(lock_calls == 2 && refs == 2 && refs == unrefs && mock_serialize_calls == 1);
+        CHECK(lock_calls == 1 && shared_lock_calls == 3 && refs == 2 && refs == unrefs && mock_serialize_calls == 1);
         target_inline = 0;
         target_created = target_destroyed = target_acquires = target_releases = 0;
         target_copies = target_waits = target_signals = 0;

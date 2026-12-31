@@ -245,7 +245,7 @@ static void test_wave17_kernel_spin(void) {
     __atomic_store_n(&g_host.thread.core_owner_handle[0], handle(a), __ATOMIC_RELEASE);
     __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);
     kernel_sync_profile_set(1);
-    u64 prof[12] = {0};
+    u64 prof[18] = {0};
     kernel_sync_profile_take(prof);
     snx_st_le32(g_mem + SNX_KMT_SPIN_M, handle(a)); /* unlocked/no waiters bit */
     CHECK(svc_arbitrate_lock(b, handle(a), SNX_KMT_SPIN_M, handle(b)) == 0, "T1(c) lock");
@@ -377,6 +377,21 @@ static void test_wave17_kernel_spin(void) {
     CHECK(svc_signal_cv(SNX_KMT_SPIN_M + 4, 1) == 0, "T5 unprofiled signal_cv");
     kernel_sync_profile_take(prof);
     CHECK(prof[5] == 0 && prof[6] == 0 && prof[7] == 0, "T5 cv counters off");
+
+    /* Wave 20-B T4: svc_wait_addr lockless fast-path + opt-in addr telemetry (prof[12..14]). */
+    t = reset(start_prio);
+    a = &t[0], b = &t[1];
+    __atomic_store_n(&g_kernel_spin, 1, __ATOMIC_RELEASE);
+    kernel_sync_profile_set(1);
+    kernel_sync_profile_take(prof);
+    snx_st_le32(g_mem + SNX_KMT_SPIN_M, 0u);
+    CHECK(svc_wait_addr(b, SNX_KMT_SPIN_M, 2u, 1, -1) == R_BADSTATE, "T4 WaitIfEqual lockless fast-path");
+    CHECK(svc_wait_addr(b, SNX_KMT_SPIN_M, 0u, 0, -1) == R_BADSTATE, "T4 WaitIfLessThan lockless fast-path");
+    CHECK(svc_signal_addr(SNX_KMT_SPIN_M, 0u, 0, 1) == 0, "T4 signal_addr");
+    kernel_sync_profile_take(prof);
+    CHECK(prof[12] == 2u && prof[13] == 1u, "T4 addr telemetry: waits=%llu signals=%llu",
+          (unsigned long long)prof[12], (unsigned long long)prof[13]);
+    kernel_sync_profile_set(0);
 
     __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);
     memset(g_host.thread.core_owner_handle, 0, sizeof g_host.thread.core_owner_handle);

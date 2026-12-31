@@ -68,14 +68,16 @@ static int core_before(const KThread* a, const KThread* b) {
 }
 /* t holds core k from now on, and the host thread waiting for it (if any) goes on */
 static void core_give_nl(int k, KThread* t) {
-    g_hle.thread.core_owner[k] = kt_ix(t);
+    const u32 ix = kt_ix(t);
+    g_hle.thread.core_owner[k] = ix;
     t->core = k;
     __atomic_store_n(&t->on_core, k, __ATOMIC_RELEASE);
-    const u32 h = __atomic_load_n(&g_host.thread.self_handle[kt_ix(t) - 1], __ATOMIC_ACQUIRE);
+    const u32 h = __atomic_load_n(&g_host.thread.self_handle[ix - 1u], __ATOMIC_ACQUIRE);
     __atomic_store_n(&g_host.thread.core_owner_handle[k], h, __ATOMIC_RELEASE);
     __atomic_store_n(&t->cpu.poll, 0u, __ATOMIC_RELAXED);
     core_flag_nl(k);
-    pc_signal(kt_cv(t));
+    if (!ix || ix > KTHREAD_MAX || __atomic_load_n(&g_host.thread.core_sleeping[ix - 1u], __ATOMIC_ACQUIRE))
+        pc_signal(kt_cv(t));
 }
 /* core k has just fallen free: its best waiter takes it. With none, it takes the best thread waiting for another core
    that its mask lets run here, unless that thread is about to preempt its own core's holder, as the console's
@@ -107,6 +109,9 @@ static void core_handoff_nl(int k) {
 }
 /* t waits on core k's list until a holder hands the core over (it may be another core by then) */
 static void core_wait_nl(KThread* t, int k) {
+    const int prof = __atomic_load_n(&g_kernel_sync_profile_on, __ATOMIC_RELAXED);
+    const u64 t0 = prof ? plat_ns() : 0;
+    if (prof) __atomic_fetch_add(&g_core_wait_calls, 1u, __ATOMIC_RELAXED);
     t->core = k;
     __atomic_store_n(&t->on_core, -2, __ATOMIC_RELEASE);
     t->core_ticket = ++g_hle.thread.core_ticket;
@@ -114,7 +119,35 @@ static void core_wait_nl(KThread* t, int k) {
     g_hle.thread.core_wait[k] = kt_ix(t);
     if (t->prio < g_hle.thread.core_best[k]) g_hle.thread.core_best[k] = t->prio;
     core_flag_nl(k);
-    while (__atomic_load_n(&t->on_core, __ATOMIC_ACQUIRE) == -2) pc_wait(kt_cv(t), &g_host.thread.core_lk, -1);
+    const u32 ix = kt_ix(t);
+    if (__atomic_load_n(&g_kernel_spin, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&g_hle.thread.hold, __ATOMIC_SEQ_CST) &&
+        !__atomic_load_n(&g_host.thread.retire, __ATOMIC_ACQUIRE)) {
+        pm_unlock(&g_host.thread.core_lk);
+        for (int iter = 0; iter < 1024; iter++) {
+            if (__atomic_load_n(&t->on_core, __ATOMIC_ACQUIRE) != -2 ||
+                __atomic_load_n(&g_hle.thread.hold, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&g_host.thread.retire, __ATOMIC_ACQUIRE))
+                break;
+            kernel_cpu_pause();
+        }
+        pm_lock(&g_host.thread.core_lk);
+        if (__atomic_load_n(&t->on_core, __ATOMIC_ACQUIRE) != -2) {
+            if (prof) {
+                __atomic_fetch_add(&g_core_spin_hits, 1u, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_core_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+            }
+            return;
+        }
+    }
+    while (__atomic_load_n(&t->on_core, __ATOMIC_ACQUIRE) == -2) {
+        if (ix >= 1u && ix <= KTHREAD_MAX)
+            __atomic_store_n(&g_host.thread.core_sleeping[ix - 1u], 1u, __ATOMIC_RELEASE);
+        pc_wait(kt_cv(t), &g_host.thread.core_lk, -1);
+        if (ix >= 1u && ix <= KTHREAD_MAX)
+            __atomic_store_n(&g_host.thread.core_sleeping[ix - 1u], 0u, __ATOMIC_RELEASE);
+    }
+    if (prof) __atomic_fetch_add(&g_core_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
 }
 /* t (holding no core) takes one: its own if free; with a holder it would preempt, it waits there and flags the holder;
    otherwise an idle core of its mask, or a place in its own core's line */
@@ -275,6 +308,7 @@ void kthread_destroy(KObj* o) {
     if (ix >= 1u && ix <= KTHREAD_MAX) {
         __atomic_store_n(&g_host.thread.self_handle[ix - 1u], 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_host.thread.sleeping[ix - 1u], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_host.thread.core_sleeping[ix - 1u], 0u, __ATOMIC_RELEASE);
     }
     pm_lock(&g_host.kernel.pool_lk);
     POOL_PUT(t);
@@ -293,6 +327,7 @@ void kthread_rebuild_self_handles(void) {
     for (int i = 0; i < KTHREAD_MAX; i++) {
         __atomic_store_n(&g_host.thread.self_handle[i], 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_host.thread.sleeping[i], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_host.thread.core_sleeping[i], 0u, __ATOMIC_RELEASE);
     }
     for (int i = 0; i < g_hle.kernel.htop && i < H_MAX; i++) {
         const u32 id = g_hle.kernel.htab[i].obj;

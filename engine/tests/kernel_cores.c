@@ -272,6 +272,23 @@ void kobj_unref(KObj* o) {
     if (o && --o->refs == 0 && o->type == KO_THREAD) kthread_destroy(o);
 }
 
+typedef struct {
+    KThread* t;
+    int rounds;
+    int* phase;
+} W20CoreWaitCtx;
+
+static void* w20_core_waiter(void* p) {
+    W20CoreWaitCtx* ctx = (W20CoreWaitCtx*)p;
+    for (int r = 1; r <= ctx->rounds; r++) {
+        while (__atomic_load_n(ctx->phase, __ATOMIC_ACQUIRE) < r * 2 - 1) kernel_cpu_pause();
+        core_enter(ctx->t);
+        core_leave(ctx->t);
+        __atomic_store_n(ctx->phase, r * 2, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+
 int main(void) {
     hle_init();
     g_hle.svcmem.core_mask = 7; /* cores 0 to 2, as an application's npdm gives */
@@ -570,6 +587,94 @@ int main(void) {
         __atomic_store_n(&g[3].stop, 1, __ATOMIC_SEQ_CST);
         pthread_join(gh[3], NULL);
         g[3].t->state = 2;
+    }
+
+    /* Wave 20-B T3 (kills M4 & M5): core_wait_nl adaptive spin + core_sleeping[] wake bypass. */
+    {
+        KThread* t0 = &g_hle.thread.threads[0];
+        KThread* t1 = &g_hle.thread.threads[1];
+        memset(t0, 0, sizeof *t0);
+        memset(t1, 0, sizeof *t1);
+        t0->o.type = KO_THREAD;
+        t1->o.type = KO_THREAD;
+        t0->prio = t0->base_prio = 44;
+        t1->prio = t1->base_prio = 44;
+        t0->core = t0->ideal_core = 0;
+        t1->core = t1->ideal_core = 0;
+        t0->affinity = 1ull;
+        t1->affinity = 1ull;
+        t0->on_core = t0->pinned = -1;
+        t1->on_core = t1->pinned = -1;
+        pc_init(kt_cv(t0));
+        pc_init(kt_cv(t1));
+        for (int k = 0; k < NCORES; k++) {
+            g_hle.thread.core_owner[k] = 0;
+            g_hle.thread.core_wait[k] = 0;
+            g_hle.thread.core_best[k] = 64;
+            __atomic_store_n(&g_host.thread.core_owner_handle[k], 0u, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&g_host.thread.core_sleeping[0], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_host.thread.core_sleeping[1], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_kernel_sync_profile_on, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_core_wait_calls, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_core_spin_hits, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_core_wait_ns, 0u, __ATOMIC_RELAXED);
+
+        /* T3(a) (kills M4): short core handoff with g_kernel_spin=1 wakes via spin. */
+        __atomic_store_n(&g_kernel_spin, 1, __ATOMIC_RELEASE);
+        int phase = 0;
+        W20CoreWaitCtx wctx = {t1, 64, &phase};
+        pthread_t wth;
+        CHECK(!pthread_create(&wth, NULL, w20_core_waiter, &wctx), "T3(a) spawn waiter");
+        for (int r = 1; r <= wctx.rounds; r++) {
+            core_enter(t0);
+            __atomic_store_n(&phase, r * 2 - 1, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&t1->on_core, __ATOMIC_ACQUIRE) != -2) kernel_cpu_pause();
+            core_leave(t0);
+            while (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) < r * 2) kernel_cpu_pause();
+        }
+        pthread_join(wth, NULL);
+        const u64 spin_a = __atomic_load_n(&g_core_spin_hits, __ATOMIC_RELAXED);
+        const u64 waits_a = __atomic_load_n(&g_core_wait_calls, __ATOMIC_RELAXED);
+        CHECK(waits_a == 64u && spin_a >= 1u, "T3(a) core_wait spin: waits=%llu spin_hits=%llu",
+              (unsigned long long)waits_a, (unsigned long long)spin_a);
+
+        /* T3(b) (kills M5): long core hold (> spin budget) sets core_sleeping[1]=1, enters pc_wait, wakes cleanly. */
+        phase = 0;
+        wctx = (W20CoreWaitCtx){t1, 1, &phase};
+        CHECK(!pthread_create(&wth, NULL, w20_core_waiter, &wctx), "T3(b) spawn waiter");
+        core_enter(t0);
+        __atomic_store_n(&phase, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&t1->on_core, __ATOMIC_ACQUIRE) != -2) kernel_cpu_pause();
+        plat_sleep_ns(12000000);
+        const u8 saw_sleep = __atomic_load_n(&g_host.thread.core_sleeping[1], __ATOMIC_ACQUIRE);
+        core_leave(t0);
+        pthread_join(wth, NULL);
+        CHECK(saw_sleep == 1u && __atomic_load_n(&g_host.thread.core_sleeping[1], __ATOMIC_ACQUIRE) == 0u,
+              "T3(b) core_sleeping: saw=%u after=%u", (unsigned)saw_sleep,
+              (unsigned)__atomic_load_n(&g_host.thread.core_sleeping[1], __ATOMIC_ACQUIRE));
+
+        /* T3(c): g_kernel_spin=0 MUST never spin in core_wait_nl (core_spin_hits == 0). */
+        __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_core_wait_calls, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_core_spin_hits, 0u, __ATOMIC_RELAXED);
+        phase = 0;
+        wctx = (W20CoreWaitCtx){t1, 8, &phase};
+        CHECK(!pthread_create(&wth, NULL, w20_core_waiter, &wctx), "T3(c) spawn waiter");
+        for (int r = 1; r <= wctx.rounds; r++) {
+            core_enter(t0);
+            __atomic_store_n(&phase, r * 2 - 1, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&t1->on_core, __ATOMIC_ACQUIRE) != -2) kernel_cpu_pause();
+            core_leave(t0);
+            while (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) < r * 2) kernel_cpu_pause();
+        }
+        pthread_join(wth, NULL);
+        CHECK(__atomic_load_n(&g_core_wait_calls, __ATOMIC_RELAXED) == 8u &&
+                  __atomic_load_n(&g_core_spin_hits, __ATOMIC_RELAXED) == 0u,
+              "T3(c) spin off: waits=%llu spin_hits=%llu",
+              (unsigned long long)__atomic_load_n(&g_core_wait_calls, __ATOMIC_RELAXED),
+              (unsigned long long)__atomic_load_n(&g_core_spin_hits, __ATOMIC_RELAXED));
+        __atomic_store_n(&g_kernel_sync_profile_on, 0, __ATOMIC_RELEASE);
     }
 
     printf("%u checks, %u failed\n", checks, failures);

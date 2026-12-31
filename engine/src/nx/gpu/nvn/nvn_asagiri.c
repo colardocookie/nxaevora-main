@@ -1712,9 +1712,10 @@ static void asagiri_rb_profile_frame_tick(void) {
         "land=%.1f gmem=%.1f hits=%.1f) acq_calls=%.1f acq_fp=%.1f(w=%.1f lg=%.1f ln=%.1f) "
         "frame_us(ser=%.1f(gen=%.1f) sub=%.1f pw=%.1f pr=%.1f pc=%.1f) "
         "nvn_gt_us(cmd=%.1f end=%.1f state=%.1f calls=%.1f) "
-        "gt_cat(buf=%.1f tex=%.1f prog=%.1f st=%.1f draw=%.1f) "
+        "gt_cat(buf=%.1f tex=%.1f prog=%.1f st=%.1f draw=%.1f call=%.1f copy=%.1f ctrl=%.1f sync=%.1f oth=%.1f) "
         "svc_lk(calls=%.1f spin=%.1f sleep=%.1f unlk=%.1f us=%.1f main_us=%.1f) "
-        "svc_cv(w=%.1f s=%.1f us=%.1f main_w=%.1f main_us=%.1f sspin=%.1f)\n",
+        "svc_cv(w=%.1f s=%.1f us=%.1f main_w=%.1f main_us=%.1f sspin=%.1f) "
+        "svc_addr(w=%.1f s=%.1f us=%.1f) core_w(n=%.1f spin=%.1f us=%.1f)\n",
         (unsigned long long)frames, (unsigned long long)total, (unsigned long long)all, (unsigned long long)c_flush,
         (unsigned long long)c_mp, (unsigned long long)c_buf, (unsigned long long)c_acq, (unsigned long long)c_gmem,
         (unsigned long long)c_other, (unsigned long long)entries, (unsigned long long)skip_mp,
@@ -1732,12 +1733,17 @@ static void asagiri_rb_profile_frame_tick(void) {
         (double)pc_ns * inv_f / 1000.0, (double)gt.cmd_ns * inv_f / 1000.0, (double)gt.end_ns * inv_f / 1000.0,
         (double)gt.state_ns * inv_f / 1000.0, (double)gt.calls * inv_f, (double)gt.cmd_buf_ns * inv_f / 1000.0,
         (double)gt.cmd_tex_ns * inv_f / 1000.0, (double)gt.cmd_prog_ns * inv_f / 1000.0,
-        (double)gt.cmd_state_ns * inv_f / 1000.0, (double)gt.cmd_draw_ns * inv_f / 1000.0, (double)gt.svc_calls * inv_f,
+        (double)gt.cmd_state_ns * inv_f / 1000.0, (double)gt.cmd_draw_ns * inv_f / 1000.0,
+        (double)gt.cmd_call_ns * inv_f / 1000.0, (double)gt.cmd_copy_ns * inv_f / 1000.0,
+        (double)gt.cmd_ctrl_ns * inv_f / 1000.0, (double)gt.cmd_sync_ns * inv_f / 1000.0,
+        (double)gt.cmd_other_ns * inv_f / 1000.0, (double)gt.svc_calls * inv_f,
         (double)gt.svc_spin_hits * inv_f, (double)gt.svc_sleeps * inv_f, (double)gt.svc_unlocks * inv_f,
         (double)gt.svc_lock_ns * inv_f / 1000.0, (double)gt.svc_main_lk_ns * inv_f / 1000.0,
         (double)gt.svc_cv_waits * inv_f, (double)gt.svc_cv_signals * inv_f, (double)gt.svc_cv_wait_ns * inv_f / 1000.0,
         (double)gt.svc_main_cv_waits * inv_f, (double)gt.svc_main_cv_wait_ns * inv_f / 1000.0,
-        (double)gt.svc_sleep_spin_hits * inv_f);
+        (double)gt.svc_sleep_spin_hits * inv_f, (double)gt.svc_addr_waits * inv_f, (double)gt.svc_addr_signals * inv_f,
+        (double)gt.svc_addr_ns * inv_f / 1000.0, (double)gt.core_waits * inv_f, (double)gt.core_spin_hits * inv_f,
+        (double)gt.core_wait_ns * inv_f / 1000.0);
 }
 
 /* Legacy Vulkan dirty-page tables are unused while Asagiri owns GPU replay; defer to one
@@ -3245,48 +3251,48 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     uint32_t i = 0;
     const uint64_t ser_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     if (count && (allow_split ? (root_pinned != NULL) : (metas != NULL))) {
-        pm_lock(lists_lock);
+        /* Per-root shared lists_lock: lets RenderWorker shared readers run concurrently and yields between roots. */
         for (; i < count; i++) {
+            pm_lock_shared(lists_lock);
             const NvnOpList* list = nvn_list_find(store, handles[i]);
-            if (!list) break;
-            if (list->asagiri_flat_state == NVN_FLAT_BUDGET) {
+            int step_ok = 0;
+            if (!list) {
+            } else if (list->asagiri_flat_state == NVN_FLAT_BUDGET) {
                 stats.budget_exhausted = 1;
-                break;
-            }
-            if (list->asagiri_flat_state == NVN_FLAT_READY && nvn_list_ref(store, handles[i])) {
-                if (!asagiri_submit_seg_push(&sink, &list->asagiri_flat, handles[i], i, 0, list->asagiri_flat.used)) {
-                    nvn_list_unref(store, handles[i]);
-                    break;
-                }
+            } else if (list->asagiri_flat_state == NVN_FLAT_READY && nvn_asagiri_seg_reserve(&sink, 1u) &&
+                       nvn_list_ref(store, handles[i])) {
+                (void)asagiri_submit_seg_push(&sink, &list->asagiri_flat, handles[i], i, 0, list->asagiri_flat.used);
                 if (allow_split) {
-                    if (list->asagiri_flat.tex_gens_baked &&
-                        !nvn_asagiri_sink_note_baked(&sink, &list->asagiri_flat, handles[i], 1))
-                        break;
-                    root_pinned[i] = 1;
+                    if (!list->asagiri_flat.tex_gens_baked ||
+                        nvn_asagiri_sink_note_baked(&sink, &list->asagiri_flat, handles[i], 1)) {
+                        root_pinned[i] = 1;
+                        step_ok = 1;
+                    }
                 } else {
                     metas[i] = &list->asagiri_flat;
                     cmd_lists[list_offset + i] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
                                                                         .version = ASAGIRI_INTERFACE_VERSION,
                                                                         .data = list->asagiri_flat.data,
                                                                         .length = list->asagiri_flat.used};
+                    step_ok = 1;
                 }
-            } else if (allow_split) {
+            } else if (!sink.oom && allow_split) {
                 sink.scratch_idx = i;
                 sink.root_handle = handles[i];
-                if (!nvn_asagiri_serialize_list_segs(&buffers[i], list, list->side, &serializer, &sink) ||
-                    stats.budget_exhausted)
-                    break;
-            } else {
-                if (!nvn_asagiri_serialize_list(&buffers[i], list, list->side, &serializer) || stats.budget_exhausted)
-                    break;
+                step_ok = nvn_asagiri_serialize_list_segs(&buffers[i], list, list->side, &serializer, &sink) &&
+                          !stats.budget_exhausted;
+            } else if (!sink.oom && nvn_asagiri_serialize_list(&buffers[i], list, list->side, &serializer) &&
+                       !stats.budget_exhausted) {
                 metas[i] = &buffers[i];
                 cmd_lists[list_offset + i] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
                                                                     .version = ASAGIRI_INTERFACE_VERSION,
                                                                     .data = buffers[i].data,
                                                                     .length = buffers[i].used};
+                step_ok = 1;
             }
+            pm_unlock_shared(lists_lock);
+            if (!step_ok) break;
         }
-        pm_unlock(lists_lock);
     }
     AsagiriEffectFrameState effect_state = {0};
     uint32_t final_wire_count = wire_count;

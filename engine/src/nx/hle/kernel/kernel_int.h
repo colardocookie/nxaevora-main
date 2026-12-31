@@ -80,6 +80,8 @@ void wake(KThread* t, int result);
 void kobj_signal_nl(KObj* o);
 int sleep_nl(KThread* t, i64 timeout);
 void kernel_sync_note_sleep_spin(void);
+extern int g_kernel_sync_profile_on;
+extern u64 g_core_wait_calls, g_core_spin_hits, g_core_wait_ns;
 
 static inline void kernel_cpu_pause(void) {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -238,6 +240,7 @@ typedef struct {
     u32 self_handle[KTHREAD_MAX];
     u32 core_owner_handle[NCORES];
     u8 sleeping[KTHREAD_MAX];
+    u8 core_sleeping[KTHREAD_MAX];
 } HostThread;
 /* sync.c: the threads blocked in each kind of wait, in arrival order, linked by next_waiter (sync.c says how the
    lists are kept: one for mutexes, one per bucket of the word for the others). Under g_host.kernel.klock */

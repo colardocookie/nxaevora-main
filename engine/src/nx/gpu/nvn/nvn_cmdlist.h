@@ -669,8 +669,10 @@ void nvn_list_borrow_open(NvnListStore* store, NvnOpList* list);
 void nvn_list_borrow_flat(NvnListStore* store, NvnAsagiriBuffer* flat);
 /* The list of a live handle, NULL for any other value. */
 const NvnOpList* nvn_list_find(const NvnListStore* store, uint64_t handle);
-/* 1 and one more reference for a live handle, else 0. */
+/* 1 and one more reference for a live handle, else 0. Thread-safe under shared lists_lock. */
 int nvn_list_ref(NvnListStore* store, uint64_t handle);
+/* Looks up and references a live handle in one slot lookup, or NULL. Thread-safe under shared lists_lock. */
+const NvnOpList* nvn_list_find_and_ref(NvnListStore* store, uint64_t handle);
 /* One reference less. The last one frees the list and gives up the references of its CALL ops. A handle that is not
    live is ignored. */
 void nvn_list_unref(NvnListStore* store, uint64_t handle);
@@ -750,6 +752,43 @@ typedef struct {
 int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                     const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink);
 void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer);
+/* Pre-reserves space for need segments in sink before taking a list reference under shared lists_lock (GB1). */
+static inline int nvn_asagiri_seg_reserve(NvnAsagiriSegSink* sink, uint32_t need) {
+    if (!sink) return 0;
+    if (need > UINT32_MAX - sink->count) {
+        sink->oom = 1;
+        return 0;
+    }
+    const uint32_t want = sink->count + need;
+    if (want <= sink->cap) return 1;
+    uint32_t next_cap = sink->cap ? sink->cap : 64u;
+    while (next_cap < want) {
+        const size_t cur = next_cap;
+        if (cur > UINT32_MAX / 2u || cur > SIZE_MAX / 2u / sizeof *sink->items) {
+            next_cap = want;
+            break;
+        }
+        next_cap *= 2u;
+    }
+    if ((size_t)next_cap > SIZE_MAX / sizeof *sink->items) {
+        sink->oom = 1;
+        return 0;
+    }
+    NvnAsagiriWireSeg* next;
+    if (sink->items == sink->stack_items) {
+        next = malloc((size_t)next_cap * sizeof *next);
+        if (next && sink->count) memcpy(next, sink->stack_items, (size_t)sink->count * sizeof *next);
+    } else {
+        next = realloc(sink->items, (size_t)next_cap * sizeof *next);
+    }
+    if (!next) {
+        sink->oom = 1;
+        return 0;
+    }
+    sink->items = next;
+    sink->cap = next_cap;
+    return 1;
+}
 /* Notes a baked flat buffer in sink->validate_items when its tex_valid_obj_epoch != sink->snap_tex_epoch. */
 static inline int nvn_asagiri_sink_note_baked(NvnAsagiriSegSink* sink, const NvnAsagiriBuffer* flat, uint64_t handle,
                                               int already_pinned) {
