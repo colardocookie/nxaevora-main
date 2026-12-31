@@ -1406,9 +1406,9 @@ static void test_asagiri_serialize_list_segs(void) {
     NvnListStore s = {0};
     NvnOpBarrier bar = {0x11u, 0};
 
-    /* T1: Large flat leaf (>= 256 B, !has_texture_binds) splits zero-copy; inline slices stay exact across realloc. */
+    /* T1: Large flat leaf (>= 4 KiB, !has_texture_binds) splits zero-copy; inline slices stay exact across realloc. */
     NvnOpList leaf_a = {0}, leaf_b = {0};
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 180; i++) {
         bar.bits = (uint32_t)(0x100u + i);
         CHECK(nvn_oplist_append(&leaf_a, NVN_OP_BARRIER, &bar, sizeof bar));
         bar.bits = (uint32_t)(0x200u + i);
@@ -1431,8 +1431,8 @@ static void test_asagiri_serialize_list_segs(void) {
           leaf_tiny.asagiri_flat.used < NVN_ASAGIRI_ZERO_COPY_MIN_BYTES);
     const uint64_t htiny = nvn_list_publish(&s, &leaf_tiny);
 
-    for (int i = 0; i < 12; i++) {
-        NvnOpBindTexture bt = {4u, (uint32_t)i, 0x1000u + (uint64_t)i, 0u};
+    for (int i = 0; i < 70; i++) {
+        NvnOpBindTexture bt = {4u, (uint32_t)(i & 15), 0x1000u + (uint64_t)i, 0u};
         NvnNativeBindTexture nb = {{NVN_NATIVE_VERSION, sizeof nb}, 0x20000u + (uint64_t)i, 7u, 1u};
         CHECK(nvn_oplist_append(&leaf_tex, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
         CHECK(nvn_oplist_side_append(&leaf_tex, NVN_OP_BIND_TEXTURE, (uint32_t)i, &nb, sizeof nb));

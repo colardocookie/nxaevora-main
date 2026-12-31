@@ -90,6 +90,7 @@ static u64 g_watch_prof_ns, g_watch_prof_lock_ns, g_watch_prof_wait_ns, g_watch_
 static u64 g_watch_prof_calls, g_watch_prof_fp, g_watch_prof_hits;
 static LandingSlot landing_slots[LANDING_SLOTS_MAX];
 static u32 landing_active_count;
+static u32 landing_waiters;
 #if defined(_WIN32)
 static CONDITION_VARIABLE landing_cv = CONDITION_VARIABLE_INIT;
 #else
@@ -650,6 +651,7 @@ void own_watch_set_acquire_bulk(OwnWatchAcquireBulkFn bulk_fn) {
 }
 
 static void landing_cv_wait_locked(void) {
+    landing_waiters++;
     pm_wait_note(&ranges, __builtin_return_address(0), 1);
 #if defined(_WIN32)
     (void)SleepConditionVariableSRW(&landing_cv, &ranges.l, INFINITE, 0);
@@ -657,6 +659,7 @@ static void landing_cv_wait_locked(void) {
     (void)pthread_cond_wait(&landing_cv, &ranges.l);
 #endif
     pm_wait_note(NULL, NULL, 0);
+    landing_waiters--;
 }
 
 static void landing_cv_broadcast_locked(void) {
@@ -710,7 +713,7 @@ static void landing_slot_release_locked(int idx) {
         live_has_alias = 0;
         __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
     }
-    landing_cv_broadcast_locked();
+    if (landing_waiters) landing_cv_broadcast_locked();
 }
 
 static int live_overlaps_locked(u64 lo, u64 hi) {
@@ -1249,6 +1252,33 @@ size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap)
     pending_release_locked();
     pm_unlock(&ranges);
     return new_count;
+}
+
+/* Copy the current thread-local pending spans without taking any lock so callers
+   can sweep write-watch before publishing with the final clean_wseen in one lock. */
+size_t own_watch_pending_snapshot(OwnWatchSpan** out_spans, size_t* out_cap) {
+    if (!out_spans || !out_cap || !pending.count) return 0;
+    const size_t n = pending.count;
+    if (n > *out_cap) {
+        size_t next_cap = *out_cap ? *out_cap : 64u;
+        while (next_cap < n) {
+            if (next_cap > SIZE_MAX / 2u / sizeof **out_spans) {
+                next_cap = n;
+                break;
+            }
+            next_cap *= 2u;
+        }
+        if (next_cap > SIZE_MAX / sizeof **out_spans) fatal("Out of memory tracking an Asagiri GPU write");
+        OwnWatchSpan* next = realloc(*out_spans, next_cap * sizeof *next);
+        if (!next) fatal("Out of memory tracking an Asagiri GPU write");
+        *out_spans = next;
+        *out_cap = next_cap;
+    }
+    for (size_t i = 0; i < n; i++) {
+        const WatchSpan* s = &pending.items[i];
+        (*out_spans)[i] = (OwnWatchSpan){s->cpu, s->end - s->cpu, s->gva};
+    }
+    return n;
 }
 
 size_t own_watch_snapshot_live(OwnWatchLiveSpan** out_buf, size_t* out_cap) {

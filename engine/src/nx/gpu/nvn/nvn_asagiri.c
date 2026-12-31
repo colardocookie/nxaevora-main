@@ -3374,32 +3374,29 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (result == ASAGIRI_RESULT_OK) {
         if (lazy_ww_ok) {
             const uint64_t pub_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
-            const size_t new_n = own_watch_publish(submit_wseen, &g_asagiri_new_spans, &g_asagiri_new_spans_cap);
+            const size_t pend_n = own_watch_pending_snapshot(&g_asagiri_new_spans, &g_asagiri_new_spans_cap);
             uint64_t pub_ww_ns = 0;
-            if (new_n) {
-                /* Absorb pre-existing and T0..T2 OS write-watch dirty bits on newly-published spans before
-                   syncpt_incr while keeping g_asagiri_ww_buf_clock at T0 for Frame N+1 neighbor invalidation. */
-                int swept = 0;
-                u32 clean_wseen = submit_wseen;
-                if (asagiri_sweep_buf_reserve(new_n)) {
-                    for (size_t k = 0; k < new_n; k++) {
+            int swept = 1;
+            u32 clean_wseen = submit_wseen;
+            if (pend_n) {
+                /* Absorb pre-existing and T0..T2 OS write-watch dirty bits on pending spans BEFORE
+                   publishing so own_watch_publish() stamps clean_wseen in a single ranges lock. */
+                swept = 0;
+                if (asagiri_sweep_buf_reserve(pend_n)) {
+                    for (size_t k = 0; k < pend_n; k++) {
                         g_asagiri_sweep_hosts[k] = gmem_host(g_asagiri_new_spans[k].gva, g_asagiri_new_spans[k].size);
                         g_asagiri_sweep_lens[k] = g_asagiri_new_spans[k].size;
                     }
                     const uint64_t ww_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
                     vk_lock();
-                    swept = vk_ww_sweep_hosts_pages(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, new_n);
+                    swept = vk_ww_sweep_hosts_pages(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, pend_n);
                     if (swept) clean_wseen = vk_ww_now();
                     vk_unlock();
                     if (ww_t0) pub_ww_ns = asagiri_mono_ns() - ww_t0;
                 }
-                if (swept) {
-                    if (clean_wseen != submit_wseen)
-                        own_watch_refresh_wseen(g_asagiri_new_spans, new_n, submit_wseen, clean_wseen);
-                } else {
-                    own_watch_acquire(0, UINT64_MAX);
-                }
             }
+            const size_t new_n = own_watch_publish(clean_wseen, NULL, NULL);
+            if (pend_n && !swept) own_watch_acquire(0, UINT64_MAX);
             if (g_asagiri_profile_on) {
                 const uint64_t pub_tot = asagiri_mono_ns() - pub_t0;
                 __atomic_fetch_add(&g_asagiri_rb_lazy_new_n, (uint64_t)new_n, __ATOMIC_RELAXED);

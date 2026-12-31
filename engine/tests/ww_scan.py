@@ -285,17 +285,28 @@ static void sweep_tracked_test(void) {
         assert(vk_ww_page_written_since(pg_h[0], 8u, pg_ck) == 1);
         assert(vk_ww_page_written_since(g_mem + 7u * LEAF + 10u * 4096u + 512u, 16u, pg_ck) == 1);
         assert(vk_ww_page_written_since(pg_h[2], 8u, pg_ck) == 0);
-        /* >256 disjoint intervals falls back cleanly to 64 KiB sub-leaf sweep. */
-        const u8* many_h[260];
-        u64 many_l[260];
-        for (int k = 0; k < 260; k++) {
+        /* 400 spans on 20 disjoint 4 KiB pages stays on exact 4 KiB page-run path (no 64 KiB fallback). */
+        const u8* med_h[400];
+        u64 med_l[400];
+        for (int k = 0; k < 400; k++) {
+            med_h[k] = g_mem + 8u * LEAF + (u64)(k % 20) * 6u * 4096u + (u64)(k / 20) * 16u;
+            med_l[k] = 8u;
+        }
+        calls = 0;
+        write_at = g_mem + 8u * LEAF + 18u * 6u * 4096u;
+        assert(vk_ww_sweep_hosts_pages(med_h, med_l, 400) == 1);
+        assert(!write_at && calls == 20 && sizes[0] == 4096u && g_wleaf_seen[8] == 0);
+        /* >1024 disjoint intervals falls back cleanly to 64 KiB sub-leaf sweep. */
+        const u8* many_h[1030];
+        u64 many_l[1030];
+        for (int k = 0; k < 1030; k++) {
             many_h[k] = g_mem + 8u * LEAF + (u64)k * 4096u;
             many_l[k] = 8u;
         }
         calls = 0;
         write_at = g_mem + 8u * LEAF + 200u * 4096u;
-        assert(vk_ww_sweep_hosts_pages(many_h, many_l, 260) == 1);
-        assert(!write_at && calls == 1 && sizes[0] == 17u * SUB && g_wleaf_seen[8] == 0);
+        assert(vk_ww_sweep_hosts_pages(many_h, many_l, 1030) == 1);
+        assert(!write_at && calls == 1 && sizes[0] == 65u * SUB && g_wleaf_seen[8] == 0);
         /* Whole-leaf fallback (!g_wleaf[l]) emits only tracked 4 KiB pages and coalesces contiguous tracked ranges. */
         vk_ww_track_reset();
         vk_ww_track_host(g_mem + 0u, 2u * SUB);

@@ -3837,7 +3837,7 @@ int vk_ww_sweep_hosts_pages(const u8* const* hosts, const u64* lens, size_t coun
     const u64 nleaves = AS_SIZE >> WW_LEAF_SHIFT;
     if (!count || !hosts || !lens || !nleaves || !g_mem) return 1;
 
-    enum { WW_PAGE_RUN_CAP = 256, WW_PAGE_RUN_MAX = 256, WW_PAGE_GAP_MAX = 4 };
+    enum { WW_PAGE_RUN_CAP = 1024, WW_PAGE_RUN_MAX = 256, WW_PAGE_GAP_MAX = 4 };
     WwPageRun runs[WW_PAGE_RUN_CAP];
     size_t rn = 0;
     const uintptr_t base = (uintptr_t)g_mem;
@@ -3852,7 +3852,7 @@ int vk_ww_sweep_hosts_pages(const u8* const* hosts, const u64* lens, size_t coun
         const u64 pg_lo = o >> 12;
         const u64 pg_hi = e_off >> 12;
         if (pg_hi - pg_lo >= WW_PAGE_RUN_MAX) return vk_ww_sweep_hosts_sub(hosts, lens, count);
-        if (rn && pg_lo == runs[rn - 1u].lo && pg_hi <= runs[rn - 1u].hi) continue;
+        if (rn && pg_lo >= runs[rn - 1u].lo && pg_hi <= runs[rn - 1u].hi) continue;
         if (rn == WW_PAGE_RUN_CAP) return vk_ww_sweep_hosts_sub(hosts, lens, count);
         runs[rn++] = (WwPageRun){pg_lo, pg_hi};
     }
