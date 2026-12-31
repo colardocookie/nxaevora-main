@@ -2128,28 +2128,28 @@ static int vfog_direct_volume_make(VfogImage* image) {
 
 /* The two density volumes and the integrated volume, made on demand and kept until shutdown. 0 on failure. */
 static int vfog_direct_images_ensure(void) {
-    if (g_vfog_direct.disabled) return 0;
+    if (__atomic_load_n(&g_vfog_direct.disabled, __ATOMIC_RELAXED)) return 0;
     if (g_vfog_direct.density[0].img && g_vfog_direct.density[1].img && g_vfog_direct.integrated.img) return 1;
     VkFormatProperties props;
     vkGetPhysicalDeviceFormatProperties(g_vk.phys, VFOG_VOLUME_FORMAT, &props);
     const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
     if ((props.optimalTilingFeatures & need) != need) {
-        g_vfog_direct.disabled = 1;
+        __atomic_store_n(&g_vfog_direct.disabled, 1, __ATOMIC_RELAXED);
         vfog_direct_warn(VFOG_DIRECT_SAY_VOLUME, "the 3D RGBA16F format has no storage and sampled support");
         return 0;
     }
     const int had_density = g_vfog_direct.density[0].img && g_vfog_direct.density[1].img;
     if (!g_vfog_direct.density[0].img && !vfog_direct_volume_make(&g_vfog_direct.density[0])) {
-        g_vfog_direct.disabled = 1;
+        __atomic_store_n(&g_vfog_direct.disabled, 1, __ATOMIC_RELAXED);
         return 0;
     }
     if (!g_vfog_direct.density[1].img && !vfog_direct_volume_make(&g_vfog_direct.density[1])) {
-        g_vfog_direct.disabled = 1;
+        __atomic_store_n(&g_vfog_direct.disabled, 1, __ATOMIC_RELAXED);
         return 0;
     }
     if (!had_density) g_vfog_direct.new_images = 1;
     if (!g_vfog_direct.integrated.img && !vfog_direct_volume_make(&g_vfog_direct.integrated)) {
-        g_vfog_direct.disabled = 1;
+        __atomic_store_n(&g_vfog_direct.disabled, 1, __ATOMIC_RELAXED);
         return 0;
     }
     return 1;
@@ -3058,6 +3058,10 @@ static int vfog_direct_validate(const AsagiriEffectTargets* t) {
                 return 0;
             }
     return 1;
+}
+
+int vk_vfog_direct_disabled(void) {
+    return __atomic_load_n(&g_vfog_direct.disabled, __ATOMIC_RELAXED) != 0;
 }
 
 int vk_vfog_record_direct(VkCommandBuffer cb, const AsagiriEffectTargets* t, const AsagiriEffectFrameState* s) {

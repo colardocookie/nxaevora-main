@@ -43,6 +43,8 @@ void vk_vfog_free(void);
 /* Records the volumetric fog passes directly into cb for one Asagiri effect point, with the targets and the submission's
    captured guest state, and restores each borrowed target to its entry layout. 1 when recorded, 0 when skipped. */
 int vk_vfog_record_direct(VkCommandBuffer cb, const AsagiriEffectTargets* t, const AsagiriEffectFrameState* s);
+/* 1 when the direct path is disabled for the run. A lock-free atomic load; takes no lock. */
+int vk_vfog_direct_disabled(void);
 /* Destroys the direct-path objects of one submission slot with direct Vulkan destroys. */
 void vk_vfog_direct_slot_destroy(struct VfogDirectSlot* slot);
 /* Destroys the device-owned cross-frame history images and state of the direct path. */

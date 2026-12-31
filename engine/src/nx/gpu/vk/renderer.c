@@ -55,6 +55,8 @@ static Surf* g_cpu_img;
 static Surf* g_last;
 static u32 g_last_x, g_last_y, g_last_w, g_last_h;
 static u32 g_last_transform;
+/* The last external image crop presented, clamped against its image size; read in vkr_refresh under vk_lock. */
+static PresentCropLast g_present_crop_last;
 /* vk_lock once around the hooks: each takes it again only as a depth count. Each took and dropped it on its own, and
    every drop let the lock go (vk_let_go) on the GPU thread's writes, the constant buffer uploads before most draws */
 /* PERF-37 (research 2026-11-22 14:39, PERF_PROBES): what the hook finds pending over the bytes by kind, before it
@@ -1145,6 +1147,8 @@ int vk_present_external_image(VkImage image, VkSemaphore semaphore, u32* layout,
             int safe[4];
             vk_ui_clear_part(safe);
             const PresentCropRect src = present_crop_clamp(crop, w, h);
+            /* Lock order: vk_lock only. This store holds vk_lock; vkr_refresh reads it under vk_lock. */
+            present_crop_remember(&g_present_crop_last, (uintptr_t)image, w, h, src);
             const u32 src_w = src.x1 - src.x0, src_h = src.y1 - src.y0;
             u32 cw = (u32)safe[2], ch = (u32)safe[3], dw = cw, dh = (u32)((u64)cw * src_h / src_w);
             if (dh > ch) {
@@ -1247,8 +1251,20 @@ static void vkr_refresh(void) {
     last = now;
     vk_render_end();
     if (acquired) {
+        /* Lock order: vk_lock only. vk_present_external_image writes it under vk_lock; this read holds vk_lock. */
+        const PresentCropRect* last_crop =
+            present_crop_reuse(&g_present_crop_last, (uintptr_t)target.image, target.width, target.height);
+        i32 crop[4];
+        const i32* use = NULL;
+        if (last_crop) {
+            crop[0] = (i32)last_crop->x0;
+            crop[1] = (i32)last_crop->y0;
+            crop[2] = (i32)last_crop->x1;
+            crop[3] = (i32)last_crop->y1;
+            use = crop;
+        }
         if (vk_present_external_image((VkImage)(uintptr_t)target.image, (VkSemaphore)(uintptr_t)target.semaphore,
-                                      &target.layout, target.width, target.height, 0, 0, NULL))
+                                      &target.layout, target.width, target.height, 0, 0, use))
             vk_finish();
     } else
         show(g_last, g_last_w, g_last_h, g_last_transform, 0);

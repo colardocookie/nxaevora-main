@@ -12,6 +12,7 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/vk/asagiri_effects.h"
+#include "nx/gpu/vk/vfog.h"
 #include "nx/gpu/vk/vfog_math.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/nvn/asagiri_memory.h"
@@ -1697,11 +1698,14 @@ int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count
     if (out_state) memset(out_state, 0, sizeof *out_state);
     return 1;
 }
-void asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state) {
+int asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state) {
     (void)sync_token;
     (void)frame_number;
     (void)state;
+    return 0;
 }
+void asagiri_effects_clear_vfog_on(uint64_t sync_token) { (void)sync_token; }
+int vk_vfog_direct_disabled(void) { return 0; }
 int asagiri_effects_build_vfog_mute(const AsagiriEffectFrameState* state, uint8_t** out_bytes, uint32_t* out_size) {
     (void)state;
     if (out_bytes) *out_bytes = NULL;
@@ -1848,11 +1852,17 @@ static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_
         g_asagiri_pending_presents = present;
         pm_unlock(&g_asagiri_in_flight_lock);
     }
-    asagiri_effects_store_frame(sync_token, frame_number, &effect_state);
+    const int stored = asagiri_effects_store_frame(sync_token, frame_number, &effect_state);
     uint8_t* mute_bytes = NULL;
     uint32_t mute_size = 0;
     asagiri_host_buffer_bind mute_bind = {0};
-    if (asagiri_effects_build_vfog_mute(&effect_state, &mute_bytes, &mute_size) && mute_bytes &&
+    /* The mute needs a stored state and an enabled direct path; vk_vfog_direct_disabled takes no lock. A mute build
+       failure clears the stored vfog_on through asagiri_effects_clear_vfog_on, which takes only
+       g_asagiri_effect_lock. Lock order: never hold g_asagiri_effect_lock while taking vk_lock, and never the reverse.
+       The engine owns mute_bytes and frees it after asagiri_submission_submit returns; the lib copies it during the
+       call. */
+    const int mute_wanted = stored && !vk_vfog_direct_disabled();
+    if (mute_wanted && asagiri_effects_build_vfog_mute(&effect_state, &mute_bytes, &mute_size) && mute_bytes &&
         mute_size >= VFOG_BANK3_MUTE_MIN) {
         mute_bind = (asagiri_host_buffer_bind){.stage = ASAGIRI_EFFECT_BIND_STAGE_FRAGMENT,
                                                .slot = 0u,
@@ -1862,6 +1872,7 @@ static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_
         free(mute_bytes);
         mute_bytes = NULL;
         mute_size = 0;
+        if (mute_wanted) asagiri_effects_clear_vfog_on(sync_token);
     }
     const int have_mute = mute_bind.data != NULL;
     const asagiri_submission submission = {

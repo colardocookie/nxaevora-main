@@ -307,8 +307,8 @@ static void asagiri_effect_slot_views_destroy(AsagiriEffectSlot* slot) {
     slot->view_count = 0;
 }
 
-void asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state) {
-    if (!state || !state->valid) return;
+int asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state) {
+    if (!state || !state->valid) return 0;
     pm_lock(&g_asagiri_effect_lock);
     AsagiriEffectSlot* slot = NULL;
     for (uint32_t i = 0; i < ASAGIRI_EFFECT_RING_SLOTS; i++) {
@@ -320,7 +320,7 @@ void asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, con
     if (!slot) {
         pm_unlock(&g_asagiri_effect_lock);
         WARN_LIMIT(1, "asagiri: effect frame state ring is full, the frame has no effect state\n");
-        return;
+        return 0;
     }
     slot->used = 1;
     slot->recorded = 0;
@@ -328,6 +328,20 @@ void asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, con
     slot->frame_number = frame_number;
     slot->state = *state;
     slot->ubo_used = 0;
+    pm_unlock(&g_asagiri_effect_lock);
+    return 1;
+}
+
+/* Clears vfog_on of the stored slot of sync_token. Takes g_asagiri_effect_lock only; takes no vk_lock. */
+void asagiri_effects_clear_vfog_on(uint64_t sync_token) {
+    if (!sync_token) return;
+    pm_lock(&g_asagiri_effect_lock);
+    for (uint32_t i = 0; i < ASAGIRI_EFFECT_RING_SLOTS; i++) {
+        AsagiriEffectSlot* slot = &g_asagiri_effect_ctx.slots[i];
+        if (!slot->used || slot->sync_token != sync_token) continue;
+        slot->state.vfog_on = 0;
+        break;
+    }
     pm_unlock(&g_asagiri_effect_lock);
 }
 
@@ -1155,6 +1169,8 @@ int asagiri_effects_build_vfog_mute(const AsagiriEffectFrameState* state, uint8_
         why = "no effect state";
     else if (!state->vfog_on)
         why = "volumetric fog is off";
+    else if (!state->vfog_lit.valid)
+        why = "no captured lit draw state";
     else if (!state->vfog_lit.bank3_valid)
         why = "no captured bank 3";
     else if (!state->vfog_lit.bank3_addr)

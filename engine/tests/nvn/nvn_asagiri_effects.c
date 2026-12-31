@@ -2054,6 +2054,69 @@ static void fill_vfog_targets(asagiri_target targets[4], uint32_t w, uint32_t h)
     }
 }
 
+static void test_vfog_mute_readiness_gates(void) {
+    const uint32_t bank3_size = 2400u;
+    AsagiriEffectFrameState state;
+    NvnAsagiriBuffer buffers[4];
+    uint8_t* bytes = NULL;
+    uint32_t size = 0;
+
+    /* Bank 3 mute metadata is set but the lit state is not valid: the mute is refused. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    setup_objects();
+    setup_vfog_program(VFOG_LIT_HASH_A);
+    guest_fill_words(TEST_FOLIAGE_BANK3, bank3_size, 0x5A5A5A5Au);
+    build_vfog_frame(buffers, TEST_PROG_LIT, TEST_FOLIAGE_BANK3, bank3_size);
+    CHECK(asagiri_effects_prepare_submission(buffers, 4u, &state) == 1);
+    CHECK(state.vfog_on == 1 && state.vfog_lit.valid == 1 && state.vfog_lit.bank3_valid == 1);
+    state.vfog_lit.valid = 0;
+    bytes = (uint8_t*)(uintptr_t)1;
+    size = 1u;
+    CHECK(asagiri_effects_build_vfog_mute(&state, &bytes, &size) == 0);
+    CHECK(bytes == NULL && size == 0);
+    free_buffers(buffers, 4u);
+
+    /* Store return values: invalid state and full ring are refused. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    AsagiriEffectFrameState st = make_vfog_state();
+    AsagiriEffectFrameState bad = st;
+    bad.valid = 0;
+    CHECK(asagiri_effects_store_frame(9501u, 1u, &bad) == 0);
+    CHECK(asagiri_effects_store_frame(9501u, 1u, NULL) == 0);
+    CHECK(asagiri_effects_store_frame(9501u, 1u, &st) == 1);
+    for (uint32_t i = 1u; i < ASAGIRI_EFFECT_RING_SLOTS; i++)
+        CHECK(asagiri_effects_store_frame(9501u + i, 1u + i, &st) == 1);
+    CHECK(asagiri_effects_store_frame(9600u, 99u, &st) == 0);
+
+    /* Clearing by sync token zeroes the stored vfog_on; the direct point then skips the frame. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    CHECK(asagiri_effects_store_frame(9701u, 1u, &st) == 1);
+    AsagiriEffectCtx* ctx = asagiri_effects_ctx();
+    CHECK(ctx->slots[0].used == 1 && ctx->slots[0].state.vfog_on == 1);
+    asagiri_effects_clear_vfog_on(9701u);
+    CHECK(ctx->slots[0].state.vfog_on == 0);
+    const asagiri_vulkan_handle cb = (asagiri_vulkan_handle)(uintptr_t)0xcb82u;
+    mock_cmd_expected_cb = (VkCommandBuffer)(uintptr_t)cb;
+    asagiri_target targets[4];
+    fill_vfog_targets(targets, 64u, 64u);
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, targets, 2u);
+    CHECK(mock_cmd_calls == 0);
+    CHECK(asagiri_effects_store_frame(9702u, 2u, &st) == 1);
+    asagiri_effects_clear_vfog_on(9703u);
+    CHECK(ctx->slots[1].state.vfog_on == 1);
+
+    /* The direct-path disabled accessor reports the stored flag without a lock. */
+    __atomic_store_n(&g_vfog_direct.disabled, 0, __ATOMIC_RELAXED);
+    CHECK(vk_vfog_direct_disabled() == 0);
+    __atomic_store_n(&g_vfog_direct.disabled, 1, __ATOMIC_RELAXED);
+    CHECK(vk_vfog_direct_disabled() == 1);
+    __atomic_store_n(&g_vfog_direct.disabled, 0, __ATOMIC_RELAXED);
+}
+
 static void test_vfog_direct_record_and_barriers(void) {
     reset_all_effects();
     g_settings.volumetric_fog = 1;
@@ -2527,6 +2590,7 @@ int main(void) {
     test_foliage_errors();
     test_vfog_mute_capture_and_build();
     test_vfog_mute_refusals();
+    test_vfog_mute_readiness_gates();
     test_vfog_direct_record_and_barriers();
     test_vfog_direct_guards();
     test_vfog_direct_slot_retire();

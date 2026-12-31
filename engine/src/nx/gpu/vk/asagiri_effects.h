@@ -219,8 +219,11 @@ AsagiriEffectCtx* asagiri_effects_ctx(void);
    Fills out_state for the later asagiri_effects_store_frame call. 1 when the scan finished (also when it emitted
    nothing), 0 when an allocation failed (buffers stay unchanged and one warning is logged). */
 int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count, AsagiriEffectFrameState* out_state);
-/* Stores the frame state of one accepted submission in the ring, keyed by sync_token and frame_number. */
-void asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state);
+/* Stores the frame state of one accepted submission in the ring, keyed by sync_token and frame_number. 1 when
+   stored; 0 for a NULL or invalid state or a full ring. */
+int asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state);
+/* Clears vfog_on of the stored slot of sync_token. Takes only g_asagiri_effect_lock. */
+void asagiri_effects_clear_vfog_on(uint64_t sync_token);
 /* Builds a host copy of the lit draw's bank 3 with its alpha zeroed for the v5 submission override. 1 with a
    calloc'd *out_bytes of *out_size bytes; 0 with both set to NULL/0 and one warning on a refusal or allocation
    failure. Reads guest memory only; takes no lock and calls no library function. */

@@ -45,6 +45,9 @@ static void* count_calloc(size_t n, size_t size) {
 
 /* Effect-state mocks for the vfog host-buffer override test. */
 static int mock_effect_state_ready, mock_mute_ready;
+static int mock_store_frame_result = 1, mock_store_frame_calls, mock_mute_build_calls;
+static int mock_clear_vfog_on_calls, mock_vfog_direct_disabled;
+static uint64_t mock_clear_vfog_on_token;
 static uint32_t mock_mute_size = 1040u;
 static uint8_t mock_mute_source[1040u];
 
@@ -61,12 +64,20 @@ int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count
     out_state->vfog_lit.bank3_size = mock_mute_size;
     return 1;
 }
-void asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state) {
+int asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state) {
     (void)sync_token;
     (void)frame_number;
     (void)state;
+    mock_store_frame_calls++;
+    return mock_store_frame_result;
 }
+void asagiri_effects_clear_vfog_on(uint64_t sync_token) {
+    mock_clear_vfog_on_calls++;
+    mock_clear_vfog_on_token = sync_token;
+}
+int vk_vfog_direct_disabled(void) { return mock_vfog_direct_disabled; }
 int asagiri_effects_build_vfog_mute(const AsagiriEffectFrameState* state, uint8_t** out_bytes, uint32_t* out_size) {
+    mock_mute_build_calls++;
     if (out_bytes) *out_bytes = NULL;
     if (out_size) *out_size = 0;
     if (!mock_mute_ready || !state || !state->vfog_lit.bank3_valid || !out_bytes || !out_size) return 0;
@@ -749,6 +760,8 @@ static void test_submit_vfog_host_override(void) {
     mock_effect_state_ready = 1;
     mock_mute_ready = 1;
     mock_mute_size = 1040u;
+    mock_store_frame_result = 1;
+    mock_vfog_direct_disabled = 0;
     for (uint32_t i = 0; i < sizeof mock_mute_source; i++) mock_mute_source[i] = 0x11u;
     memset(mock_mute_source + 1020u, 0x22, 4u);
     mock_find_calls = mock_serialize_calls = mock_buffer_free_calls = 0;
@@ -760,8 +773,12 @@ static void test_submit_vfog_host_override(void) {
     mock_host_buffer_count = 0;
     mock_host_buffers_null = 0;
     mock_host_bind = (asagiri_host_buffer_bind){0, 0u, 0u, NULL};
+    mock_store_frame_calls = mock_mute_build_calls = mock_clear_vfog_on_calls = 0;
     CHECK(nvn_asagiri_submit_frame(handles, 1, 0, 0x1000ull, 7u) == 1);
     CHECK(mock_submit_calls == 1);
+    CHECK(mock_store_frame_calls == 1);
+    CHECK(mock_mute_build_calls == 1);
+    CHECK(mock_clear_vfog_on_calls == 0);
     CHECK(mock_host_buffer_count == 1);
     CHECK(mock_host_buffers_null == 0);
     CHECK(mock_submission.host_buffer_count == 1);
@@ -774,14 +791,58 @@ static void test_submit_vfog_host_override(void) {
     CHECK(mock_host_data[0] == 0x11u && mock_host_data[1019u] == 0x11u && mock_host_data[1024u] == 0x11u);
     mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
 
-    /* vfog off: the mute helper refuses and the submission carries no override. */
+    /* Refused store: the mute is not built and the submission carries no override. */
+    mock_store_frame_result = 0;
+    mock_submit_calls = 0;
+    mock_host_buffer_count = 0;
+    mock_host_buffers_null = 0;
+    mock_host_bind = (asagiri_host_buffer_bind){0, 0u, 0u, NULL};
+    mock_store_frame_calls = mock_mute_build_calls = mock_clear_vfog_on_calls = 0;
+    CHECK(nvn_asagiri_submit_frame(handles, 1, 0, 0x1000ull, 7u) == 1);
+    CHECK(mock_submit_calls == 1);
+    CHECK(mock_store_frame_calls == 1);
+    CHECK(mock_mute_build_calls == 0);
+    CHECK(mock_clear_vfog_on_calls == 0);
+    CHECK(mock_host_buffer_count == 0);
+    CHECK(mock_host_buffers_null == 1);
+    CHECK(mock_submission.host_buffer_count == 0);
+    CHECK(mock_submission.host_buffers == NULL);
+    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
+
+    /* Disabled direct path: the mute is not built and the submission carries no override. */
+    mock_store_frame_result = 1;
+    mock_vfog_direct_disabled = 1;
+    mock_submit_calls = 0;
+    mock_host_buffer_count = 0;
+    mock_host_buffers_null = 0;
+    mock_host_bind = (asagiri_host_buffer_bind){0, 0u, 0u, NULL};
+    mock_store_frame_calls = mock_mute_build_calls = mock_clear_vfog_on_calls = 0;
+    CHECK(nvn_asagiri_submit_frame(handles, 1, 0, 0x1000ull, 7u) == 1);
+    CHECK(mock_submit_calls == 1);
+    CHECK(mock_store_frame_calls == 1);
+    CHECK(mock_mute_build_calls == 0);
+    CHECK(mock_clear_vfog_on_calls == 0);
+    CHECK(mock_host_buffer_count == 0);
+    CHECK(mock_host_buffers_null == 1);
+    CHECK(mock_submission.host_buffer_count == 0);
+    CHECK(mock_submission.host_buffers == NULL);
+    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
+    mock_vfog_direct_disabled = 0;
+
+    /* Mute build refusal after a stored state: clears the stored vfog_on and sends no override. */
     mock_mute_ready = 0;
     mock_submit_calls = 0;
     mock_host_buffer_count = 0;
     mock_host_buffers_null = 0;
     mock_host_bind = (asagiri_host_buffer_bind){0, 0u, 0u, NULL};
+    mock_store_frame_calls = mock_mute_build_calls = mock_clear_vfog_on_calls = 0;
+    mock_clear_vfog_on_token = 0;
     CHECK(nvn_asagiri_submit_frame(handles, 1, 0, 0x1000ull, 7u) == 1);
     CHECK(mock_submit_calls == 1);
+    CHECK(mock_store_frame_calls == 1);
+    CHECK(mock_mute_build_calls == 1);
+    CHECK(mock_clear_vfog_on_calls == 1);
+    CHECK(mock_clear_vfog_on_token == mock_submission.sync_token);
     CHECK(mock_host_buffer_count == 0);
     CHECK(mock_host_buffers_null == 1);
     CHECK(mock_submission.host_buffer_count == 0);
