@@ -1618,6 +1618,160 @@ static uint64_t g_asagiri_rb_pr_ns;
 static uint64_t g_asagiri_rb_pc_ns;
 static uint64_t g_asagiri_rb_ww_buf_ns;
 static uint64_t g_asagiri_rb_ww_buf_inv_calls;
+static uint64_t g_asagiri_rb_tex_w_ns;
+static uint64_t g_asagiri_rb_tex_w_inv;
+static uint64_t g_asagiri_rb_tex_w_fp;
+static uint64_t g_asagiri_rb_tex_w_n;
+
+typedef struct {
+    uint64_t tex_handle;
+    uint64_t pool_handle;
+    uint64_t gva;
+    uint64_t alias_gva;
+    uint64_t size;
+    uint64_t hash_lo;
+    uint64_t hash_hi;
+    uint32_t generation;
+    uint32_t wseen;
+    uint8_t has_hash;
+    uint8_t is_atlas_candidate;
+} AsagiriTexWatchEntry;
+
+/* Leaf-only lock: never acquired while holding objs_lock or vk_lock, and never held across
+   vk_lock, gmem_host, guest hashing, or asagiri_range_need_write. */
+static PMutex g_tex_watch_lock = PMUTEX_INIT;
+static AsagiriTexWatchEntry* g_tex_watch;
+static size_t g_tex_watch_len, g_tex_watch_cap;
+static size_t g_tex_watch_count; /* atomic snapshot of g_tex_watch_len for lock-free empty check */
+/* Submit-thread-only scratch buffers for asagiri_tex_watch_prepare; freed on shutdown. */
+static AsagiriTexWatchEntry* g_tex_watch_snap;
+static const u8** g_tex_watch_hosts;
+static u64* g_tex_watch_lens;
+static uint8_t* g_tex_watch_dirty;
+static size_t g_tex_watch_snap_cap;
+
+static void asagiri_tex_watch_free_all(void) {
+    pm_lock(&g_tex_watch_lock);
+    free(g_tex_watch);
+    g_tex_watch = NULL;
+    g_tex_watch_len = g_tex_watch_cap = 0;
+    __atomic_store_n(&g_tex_watch_count, 0u, __ATOMIC_RELEASE);
+    pm_unlock(&g_tex_watch_lock);
+    free(g_tex_watch_snap);
+    g_tex_watch_snap = NULL;
+    free(g_tex_watch_hosts);
+    g_tex_watch_hosts = NULL;
+    free(g_tex_watch_lens);
+    g_tex_watch_lens = NULL;
+    free(g_tex_watch_dirty);
+    g_tex_watch_dirty = NULL;
+    g_tex_watch_snap_cap = 0;
+}
+
+void nvn_asagiri_tex_watch_set(uint64_t tex_handle, uint64_t pool_handle, uint64_t gva, uint64_t alias_gva,
+                               uint64_t size, uint32_t generation, int is_atlas_candidate) {
+    if (!tex_handle || !gva || !size) return;
+    const AsagiriTexWatchEntry next = {
+        .tex_handle = tex_handle,
+        .pool_handle = pool_handle,
+        .gva = gva,
+        .alias_gva = alias_gva == gva ? 0 : alias_gva,
+        .size = size,
+        .hash_lo = 0,
+        .hash_hi = 0,
+        .generation = generation,
+        .wseen = 0,
+        .has_hash = 0,
+        .is_atlas_candidate = is_atlas_candidate ? 1u : 0u,
+    };
+    pm_lock(&g_tex_watch_lock);
+    for (size_t i = 0; i < g_tex_watch_len; i++) {
+        if (g_tex_watch[i].tex_handle == tex_handle) {
+            g_tex_watch[i] = next;
+            pm_unlock(&g_tex_watch_lock);
+            return;
+        }
+    }
+    if (g_tex_watch_len == g_tex_watch_cap) {
+        const size_t new_cap = g_tex_watch_cap ? g_tex_watch_cap * 2u : 64u;
+        if (new_cap <= SIZE_MAX / sizeof *g_tex_watch) {
+            AsagiriTexWatchEntry* grown = realloc(g_tex_watch, new_cap * sizeof *g_tex_watch);
+            if (grown) {
+                g_tex_watch = grown;
+                g_tex_watch_cap = new_cap;
+            }
+        }
+    }
+    if (g_tex_watch_len < g_tex_watch_cap) {
+        g_tex_watch[g_tex_watch_len++] = next;
+        __atomic_store_n(&g_tex_watch_count, g_tex_watch_len, __ATOMIC_RELEASE);
+    }
+    pm_unlock(&g_tex_watch_lock);
+}
+
+void nvn_asagiri_tex_watch_remove(uint64_t tex_handle) {
+    if (!tex_handle || !__atomic_load_n(&g_tex_watch_count, __ATOMIC_ACQUIRE)) return;
+    pm_lock(&g_tex_watch_lock);
+    for (size_t i = 0; i < g_tex_watch_len; i++) {
+        if (g_tex_watch[i].tex_handle == tex_handle) {
+            g_tex_watch[i] = g_tex_watch[--g_tex_watch_len];
+            __atomic_store_n(&g_tex_watch_count, g_tex_watch_len, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    pm_unlock(&g_tex_watch_lock);
+}
+
+void nvn_asagiri_tex_watch_remove_pool(uint64_t pool_handle) {
+    if (!pool_handle || !__atomic_load_n(&g_tex_watch_count, __ATOMIC_ACQUIRE)) return;
+    pm_lock(&g_tex_watch_lock);
+    size_t dst = 0;
+    for (size_t i = 0; i < g_tex_watch_len; i++) {
+        if (g_tex_watch[i].pool_handle != pool_handle) g_tex_watch[dst++] = g_tex_watch[i];
+    }
+    if (dst != g_tex_watch_len) {
+        g_tex_watch_len = dst;
+        __atomic_store_n(&g_tex_watch_count, g_tex_watch_len, __ATOMIC_RELEASE);
+    }
+    pm_unlock(&g_tex_watch_lock);
+}
+
+static void asagiri_tex_watch_hash128(const u8* data, u64 size, uint64_t* out_lo, uint64_t* out_hi) {
+    uint64_t h0 = 0x9e3779b97f4a7c15ull ^ size;
+    uint64_t h1 = 0xbf58476d1ce4e5b9ull ^ (size * 0x94d049bb133111ebull);
+    u64 off = 0;
+    while (off + 16u <= size) {
+        uint64_t w0, w1;
+        memcpy(&w0, data + off, 8);
+        memcpy(&w1, data + off + 8, 8);
+        h0 = (h0 ^ w0) * 0x9e3779b185ebca87ull;
+        h0 ^= h0 >> 29;
+        h1 = (h1 ^ w1) * 0xbf58476d1ce4e5b9ull;
+        h1 ^= h1 >> 31;
+        off += 16u;
+    }
+    if (off + 8u <= size) {
+        uint64_t w0;
+        memcpy(&w0, data + off, 8);
+        h0 = (h0 ^ w0) * 0x9e3779b185ebca87ull;
+        h0 ^= h0 >> 29;
+        off += 8u;
+    }
+    if (off < size) {
+        uint64_t tail = 0;
+        memcpy(&tail, data + off, (size_t)(size - off));
+        h1 = (h1 ^ tail) * 0xbf58476d1ce4e5b9ull;
+        h1 ^= h1 >> 31;
+    }
+    h0 ^= h1 >> 27;
+    h0 *= 0x94d049bb133111ebull;
+    h0 ^= h0 >> 31;
+    h1 ^= h0 >> 29;
+    h1 *= 0x9e3779b185ebca87ull;
+    h1 ^= h1 >> 30;
+    *out_lo = h0;
+    *out_hi = h1;
+}
 
 static uint64_t asagiri_mono_ns(void) {
 #if defined(_WIN32)
@@ -1700,6 +1854,10 @@ static void asagiri_rb_profile_frame_tick(void) {
     const uint64_t pc_ns = __atomic_exchange_n(&g_asagiri_rb_pc_ns, 0, __ATOMIC_RELAXED);
     const uint64_t ww_buf_ns = __atomic_exchange_n(&g_asagiri_rb_ww_buf_ns, 0, __ATOMIC_RELAXED);
     const uint64_t ww_buf_inv_calls = __atomic_exchange_n(&g_asagiri_rb_ww_buf_inv_calls, 0, __ATOMIC_RELAXED);
+    const uint64_t tex_w_ns = __atomic_exchange_n(&g_asagiri_rb_tex_w_ns, 0, __ATOMIC_RELAXED);
+    const uint64_t tex_w_inv = __atomic_exchange_n(&g_asagiri_rb_tex_w_inv, 0, __ATOMIC_RELAXED);
+    const uint64_t tex_w_fp = __atomic_exchange_n(&g_asagiri_rb_tex_w_fp, 0, __ATOMIC_RELAXED);
+    const uint64_t tex_w_n = __atomic_load_n(&g_asagiri_rb_tex_w_n, __ATOMIC_RELAXED);
     OwnWatchProfile wp = {0};
     own_watch_profile_take(&wp);
     NvnGtProfile gt = {0};
@@ -1715,7 +1873,8 @@ static void asagiri_rb_profile_frame_tick(void) {
         "gt_cat(buf=%.1f tex=%.1f prog=%.1f st=%.1f draw=%.1f call=%.1f copy=%.1f ctrl=%.1f sync=%.1f oth=%.1f) "
         "svc_lk(calls=%.1f spin=%.1f sleep=%.1f unlk=%.1f us=%.1f main_us=%.1f) "
         "svc_cv(w=%.1f s=%.1f us=%.1f main_w=%.1f main_us=%.1f sspin=%.1f) "
-        "svc_addr(w=%.1f s=%.1f us=%.1f) core_w(n=%.1f spin=%.1f us=%.1f)\n",
+        "svc_addr(w=%.1f s=%.1f us=%.1f) core_w(n=%.1f spin=%.1f us=%.1f) "
+        "tex_w(n=%llu inv=%.1f fp=%.1f us=%.1f)\n",
         (unsigned long long)frames, (unsigned long long)total, (unsigned long long)all, (unsigned long long)c_flush,
         (unsigned long long)c_mp, (unsigned long long)c_buf, (unsigned long long)c_acq, (unsigned long long)c_gmem,
         (unsigned long long)c_other, (unsigned long long)entries, (unsigned long long)skip_mp,
@@ -1743,7 +1902,8 @@ static void asagiri_rb_profile_frame_tick(void) {
         (double)gt.svc_main_cv_waits * inv_f, (double)gt.svc_main_cv_wait_ns * inv_f / 1000.0,
         (double)gt.svc_sleep_spin_hits * inv_f, (double)gt.svc_addr_waits * inv_f, (double)gt.svc_addr_signals * inv_f,
         (double)gt.svc_addr_ns * inv_f / 1000.0, (double)gt.core_waits * inv_f, (double)gt.core_spin_hits * inv_f,
-        (double)gt.core_wait_ns * inv_f / 1000.0);
+        (double)gt.core_wait_ns * inv_f / 1000.0, (unsigned long long)tex_w_n, (double)tex_w_inv * inv_f,
+        (double)tex_w_fp * inv_f, (double)tex_w_ns * inv_f / 1000.0);
 }
 
 /* Legacy Vulkan dirty-page tables are unused while Asagiri owns GPU replay; defer to one
@@ -2077,6 +2237,7 @@ void nvn_asagiri_shutdown(void) {
     free(g_asagiri_clean_lazy);
     g_asagiri_clean_lazy = NULL;
     g_asagiri_clean_lazy_cap = 0;
+    asagiri_tex_watch_free_all();
     g_asagiri_ww_buf_clock = 0;
     g_asagiri_ww_buf_has_clock = 0;
     vk_lock();
@@ -2216,6 +2377,8 @@ void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t 
 }
 
 void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation) {
+    if (nvn_kind == NVN_OBJ_TEXTURE) nvn_asagiri_tex_watch_remove(address);
+    else if (nvn_kind == NVN_OBJ_MEMORY_POOL) nvn_asagiri_tex_watch_remove_pool(address);
     asagiri_object_event event;
     if (!asagiri_object_event_init(nvn_kind, address, generation, &event)) return;
     asagiri* instance = asagiri_range_admit();
@@ -2996,6 +3159,163 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
     return 1;
 }
 
+static int asagiri_tex_watch_snap_reserve(size_t need) {
+    if (need <= g_tex_watch_snap_cap) return 1;
+    size_t cap = g_tex_watch_snap_cap ? g_tex_watch_snap_cap : 64u;
+    while (cap < need) {
+        if (cap > SIZE_MAX / 2u) return 0;
+        cap *= 2u;
+    }
+    if (cap > SIZE_MAX / sizeof *g_tex_watch_snap) return 0;
+    AsagiriTexWatchEntry* snap = realloc(g_tex_watch_snap, cap * sizeof *g_tex_watch_snap);
+    if (!snap) return 0;
+    g_tex_watch_snap = snap;
+    const u8** hosts = realloc(g_tex_watch_hosts, cap * sizeof *g_tex_watch_hosts);
+    if (!hosts) return 0;
+    g_tex_watch_hosts = hosts;
+    u64* lens = realloc(g_tex_watch_lens, cap * sizeof *g_tex_watch_lens);
+    if (!lens) return 0;
+    g_tex_watch_lens = lens;
+    uint8_t* dirty = realloc(g_tex_watch_dirty, cap * sizeof *g_tex_watch_dirty);
+    if (!dirty) return 0;
+    g_tex_watch_dirty = dirty;
+    g_tex_watch_snap_cap = cap;
+    return 1;
+}
+
+static void asagiri_tex_watch_emit(asagiri* instance, uint64_t gva, uint64_t alias_gva, uint64_t size) {
+    const asagiri_range r0 = {
+        .size = (uint32_t)sizeof r0, .version = ASAGIRI_INTERFACE_VERSION, .address = gva, .length = size};
+    const asagiri_result res0 = asagiri_range_need_write(instance, &r0);
+    if (res0 != ASAGIRI_RESULT_OK)
+        WARN("asagiri: tex-watch invalidate failed gva=%llx len=%llu (result %d)\n", (unsigned long long)gva,
+             (unsigned long long)size, (int)res0);
+    if (alias_gva && alias_gva != gva) {
+        const asagiri_range r1 = {
+            .size = (uint32_t)sizeof r1, .version = ASAGIRI_INTERFACE_VERSION, .address = alias_gva, .length = size};
+        const asagiri_result res1 = asagiri_range_need_write(instance, &r1);
+        if (res1 != ASAGIRI_RESULT_OK)
+            WARN("asagiri: tex-watch alias invalidate failed gva=%llx len=%llu (result %d)\n",
+                 (unsigned long long)alias_gva, (unsigned long long)size, (int)res1);
+    }
+}
+
+/* Sweep CPU-accessible watched textures (e.g. glyph atlases) for direct CPU writes without FlushTexels.
+   WW_BUFFERS=1 already sweeps all dirty leaves across every pool, so skip when it is active. */
+static void asagiri_tex_watch_prepare(asagiri* instance, int present) {
+    if (g_nvn_asagiri_ww_buffers) return;
+    if (!__atomic_load_n(&g_tex_watch_count, __ATOMIC_ACQUIRE)) {
+        if (g_asagiri_profile_on) __atomic_store_n(&g_asagiri_rb_tex_w_n, 0u, __ATOMIC_RELAXED);
+        return;
+    }
+    const uint64_t t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
+    pm_lock(&g_tex_watch_lock);
+    const size_t n = g_tex_watch_len;
+    if (!n || !asagiri_tex_watch_snap_reserve(n)) {
+        pm_unlock(&g_tex_watch_lock);
+        return;
+    }
+    memcpy(g_tex_watch_snap, g_tex_watch, n * sizeof *g_tex_watch_snap);
+    pm_unlock(&g_tex_watch_lock);
+    if (g_asagiri_profile_on) __atomic_store_n(&g_asagiri_rb_tex_w_n, (uint64_t)n, __ATOMIC_RELAXED);
+
+    size_t valid_n = 0;
+    for (size_t i = 0; i < n; i++) {
+        g_tex_watch_hosts[i] = gmem_host(g_tex_watch_snap[i].gva, g_tex_watch_snap[i].size);
+        g_tex_watch_lens[i] = g_tex_watch_snap[i].size;
+        g_tex_watch_dirty[i] = 0;
+        if (g_tex_watch_hosts[i]) valid_n++;
+    }
+    if (!valid_n) {
+        if (t0) __atomic_fetch_add(&g_asagiri_rb_tex_w_ns, asagiri_mono_ns() - t0, __ATOMIC_RELAXED);
+        return;
+    }
+
+    u32 wnow = 0;
+    int advance_wseen = 0;
+    vk_lock();
+    const int ww_ok = vk_ww_ensure_active();
+    if (ww_ok) {
+        const int sweep_ok = vk_ww_sweep_hosts_sub(g_tex_watch_hosts, g_tex_watch_lens, n);
+        if (sweep_ok) {
+            wnow = vk_ww_now();
+            advance_wseen = 1;
+            for (size_t i = 0; i < n; i++) {
+                if (!g_tex_watch_hosts[i]) continue;
+                if (!g_tex_watch_snap[i].has_hash ||
+                    vk_ww_page_written_since(g_tex_watch_hosts[i], g_tex_watch_snap[i].size,
+                                             g_tex_watch_snap[i].wseen) != 0)
+                    g_tex_watch_dirty[i] = 1;
+            }
+        } else {
+            /* Conservative fallback on WW sweep failure: content-hash every live watched texture. */
+            for (size_t i = 0; i < n; i++)
+                if (g_tex_watch_hosts[i]) g_tex_watch_dirty[i] = 1;
+        }
+    }
+    vk_unlock();
+    if (!ww_ok) {
+        for (size_t i = 0; i < n; i++) {
+            if (g_tex_watch_hosts[i] && g_tex_watch_snap[i].is_atlas_candidate &&
+                (present || !g_tex_watch_snap[i].has_hash))
+                g_tex_watch_dirty[i] = 1;
+        }
+    }
+
+    uint64_t inv_n = 0, fp_n = 0;
+    int any_updated = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!g_tex_watch_dirty[i]) continue;
+        AsagiriTexWatchEntry* s = &g_tex_watch_snap[i];
+        uint64_t h_lo = 0, h_hi = 0;
+        asagiri_tex_watch_hash128(g_tex_watch_hosts[i], s->size, &h_lo, &h_hi);
+        const int changed = !s->has_hash || h_lo != s->hash_lo || h_hi != s->hash_hi;
+        s->hash_lo = h_lo;
+        s->hash_hi = h_hi;
+        s->has_hash = 1;
+        if (advance_wseen) s->wseen = wnow;
+        any_updated = 1;
+        if (changed) {
+            asagiri_tex_watch_emit(instance, s->gva, s->alias_gva, s->size);
+            inv_n++;
+        } else {
+            fp_n++;
+        }
+    }
+
+    if (any_updated) {
+        pm_lock(&g_tex_watch_lock);
+        for (size_t i = 0; i < n; i++) {
+            if (!g_tex_watch_dirty[i]) continue;
+            const AsagiriTexWatchEntry* s = &g_tex_watch_snap[i];
+            if (i < g_tex_watch_len && g_tex_watch[i].tex_handle == s->tex_handle &&
+                g_tex_watch[i].generation == s->generation) {
+                g_tex_watch[i].hash_lo = s->hash_lo;
+                g_tex_watch[i].hash_hi = s->hash_hi;
+                g_tex_watch[i].has_hash = s->has_hash;
+                if (advance_wseen) g_tex_watch[i].wseen = s->wseen;
+                continue;
+            }
+            for (size_t j = 0; j < g_tex_watch_len; j++) {
+                if (g_tex_watch[j].tex_handle == s->tex_handle && g_tex_watch[j].generation == s->generation) {
+                    g_tex_watch[j].hash_lo = s->hash_lo;
+                    g_tex_watch[j].hash_hi = s->hash_hi;
+                    g_tex_watch[j].has_hash = s->has_hash;
+                    if (advance_wseen) g_tex_watch[j].wseen = s->wseen;
+                    break;
+                }
+            }
+        }
+        pm_unlock(&g_tex_watch_lock);
+    }
+
+    if (t0) {
+        __atomic_fetch_add(&g_asagiri_rb_tex_w_ns, asagiri_mono_ns() - t0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_asagiri_rb_tex_w_inv, inv_n, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_asagiri_rb_tex_w_fp, fp_n, __ATOMIC_RELAXED);
+    }
+}
+
 typedef struct {
     uint64_t texture;
     uint32_t epoch, gen;
@@ -3439,6 +3759,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         __atomic_store_n(&g_nvn_asagiri_live, 0, __ATOMIC_RELEASE);
         return 0;
     }
+    asagiri_tex_watch_prepare(instance, present);
     const uint64_t frame_number = g_asagiri_frame_number + 1;
     const asagiri_vulkan_handle wait = req->wait_semaphore;
     const asagiri_vulkan_handle signal = present ? (uint64_t)(uintptr_t)ready_sem : req->signal_semaphore;
@@ -3943,6 +4264,18 @@ void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t 
     (void)address;
     (void)generation;
 }
+void nvn_asagiri_tex_watch_set(uint64_t tex_handle, uint64_t pool_handle, uint64_t gva, uint64_t alias_gva,
+                               uint64_t size, uint32_t generation, int is_atlas_candidate) {
+    (void)tex_handle;
+    (void)pool_handle;
+    (void)gva;
+    (void)alias_gva;
+    (void)size;
+    (void)generation;
+    (void)is_atlas_candidate;
+}
+void nvn_asagiri_tex_watch_remove(uint64_t tex_handle) { (void)tex_handle; }
+void nvn_asagiri_tex_watch_remove_pool(uint64_t pool_handle) { (void)pool_handle; }
 #endif
 
 int g_nvn_asagiri_async_present, g_nvn_asagiri_lazy_watch, g_nvn_asagiri_ww_buffers;

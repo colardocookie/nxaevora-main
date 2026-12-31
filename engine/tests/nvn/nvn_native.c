@@ -139,8 +139,14 @@ static void retire_post(void* job);
 #define nvn_replay_list(env, list, stats) ((void)(env), (void)(list), (void)(stats), replay_saved())
 #define nvn_gpu_unmap_range check_unmap
 #define nvn_gpu_va_free check_free
+static void note_write_range(u64 addr, u64 len);
+static void note_tex_watch_set(u64 tex, u64 pool, u64 gva, u64 alias, u64 size, u32 gen, int atlas);
+static void note_tex_watch_remove(u64 tex);
 #define nvn_asagiri_object_changed(k, a, g) note_event(k, a, g, 0)
 #define nvn_asagiri_object_removed(k, a, g) note_event(k, a, g, 1)
+#define nvn_asagiri_range_need_write(a, l) note_write_range(a, l)
+#define nvn_asagiri_tex_watch_set(t, p, g, al, s, gn, at) note_tex_watch_set(t, p, g, al, s, gn, at)
+#define nvn_asagiri_tex_watch_remove(t) note_tex_watch_remove(t)
 static u32 handle_allocs;
 static void* count_malloc(size_t size) {
     handle_allocs++;
@@ -164,7 +170,54 @@ static void* count_malloc(size_t size) {
 #undef malloc
 #undef nvn_asagiri_object_changed
 #undef nvn_asagiri_object_removed
+#undef nvn_asagiri_range_need_write
+#undef nvn_asagiri_tex_watch_set
+#undef nvn_asagiri_tex_watch_remove
 #undef nvn_replay_list
+
+static struct {
+    u64 addr, len;
+} write_ranges[16];
+static unsigned write_range_count;
+static struct {
+    u64 tex, pool, gva, alias, size;
+    u32 gen;
+    int atlas, removed;
+} tex_watches[16];
+static unsigned tex_watch_count;
+static void note_write_range(u64 addr, u64 len) {
+    assert(pm_trylock(&objs_lock));
+    pm_unlock(&objs_lock);
+    if (write_range_count < 16) {
+        write_ranges[write_range_count].addr = addr;
+        write_ranges[write_range_count].len = len;
+    }
+    write_range_count++;
+}
+static void note_tex_watch_set(u64 tex, u64 pool, u64 gva, u64 alias, u64 size, u32 gen, int atlas) {
+    assert(pm_trylock(&objs_lock));
+    pm_unlock(&objs_lock);
+    if (tex_watch_count < 16) {
+        tex_watches[tex_watch_count].tex = tex;
+        tex_watches[tex_watch_count].pool = pool;
+        tex_watches[tex_watch_count].gva = gva;
+        tex_watches[tex_watch_count].alias = alias;
+        tex_watches[tex_watch_count].size = size;
+        tex_watches[tex_watch_count].gen = gen;
+        tex_watches[tex_watch_count].atlas = atlas;
+        tex_watches[tex_watch_count].removed = 0;
+    }
+    tex_watch_count++;
+}
+static void note_tex_watch_remove(u64 tex) {
+    assert(pm_trylock(&objs_lock));
+    pm_unlock(&objs_lock);
+    if (tex_watch_count < 16) {
+        tex_watches[tex_watch_count].tex = tex;
+        tex_watches[tex_watch_count].removed = 1;
+    }
+    tex_watch_count++;
+}
 
 static int fail_map, replace_on_map;
 static int map_page(void) {
@@ -1689,6 +1742,101 @@ static void test_wave20_lists_state_and_gt_cat(void) {
     g_nvn_asagiri_native = saved_native;
 }
 
+static void test_5090_text_write_and_watch(void) {
+    const u64 pool_uc = 0x520u, pool_ca = 0x540u, pool_no = 0x560u;
+    const u64 tex_uc = 0x580u, tex_ca_r8 = 0x5A0u, tex_ca_bc1 = 0x5C0u, tex_no = 0x5E0u;
+    const u64 src_buf = 0x2800u, region_va = 0x2900u;
+
+    /* Create three memory pools with distinct gpu_address and block_linear_address. */
+    objs_lock_take();
+    NvnObj* o_uc = nvn_objtab_put(&objs, pool_uc, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec));
+    NvnObj* o_ca = nvn_objtab_put(&objs, pool_ca, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec));
+    NvnObj* o_no = nvn_objtab_put(&objs, pool_no, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec));
+    assert(o_uc && o_ca && o_no);
+    *(MemoryPoolRec*)o_uc->data = (MemoryPoolRec){.storage = 0x1000u,
+                                                  .size = 0x1000u,
+                                                  .gpu_address = 0x800000u,
+                                                  .block_linear_address = 0x900000u,
+                                                  .flags = NVN_POOL_CPU_UNCACHED | NVN_POOL_GPU_CACHED};
+    *(MemoryPoolRec*)o_ca->data = (MemoryPoolRec){.storage = 0x1000u,
+                                                  .size = 0x1000u,
+                                                  .gpu_address = 0xA00000u,
+                                                  .block_linear_address = 0xB00000u,
+                                                  .flags = NVN_POOL_CPU_CACHED | NVN_POOL_GPU_CACHED};
+    *(MemoryPoolRec*)o_no->data = (MemoryPoolRec){.storage = 0x1000u,
+                                                  .size = 0x1000u,
+                                                  .gpu_address = 0xC00000u,
+                                                  .block_linear_address = 0xD00000u,
+                                                  .flags = NVN_POOL_CPU_NO_ACCESS | NVN_POOL_GPU_CACHED};
+    pm_unlock(&objs_lock);
+
+    /* CPU_UNCACHED R8_UNORM 2D 1-level -> watched with is_atlas_candidate=1 and alias GVA. */
+    tex_watch_count = 0;
+    invoke("nvnTextureBuilderSetDefaults", BUILDER, 0, 0, 0, 0);
+    invoke("nvnTextureBuilderSetStorage", BUILDER, pool_uc, 0, 0, 0);
+    invoke("nvnTextureBuilderSetTarget", BUILDER, 1u, 0, 0, 0);
+    invoke("nvnTextureBuilderSetFormat", BUILDER, 0x01u, 0, 0, 0); /* R8_UNORM */
+    invoke("nvnTextureBuilderSetSize2D", BUILDER, 16u, 8u, 0, 0);
+    invoke("nvnTextureBuilderSetLevels", BUILDER, 1u, 0, 0, 0);
+    assert(invoke("nvnTextureInitialize", tex_uc, BUILDER, 0, 0, 0) == 1u);
+    assert(tex_watch_count == 1u && !tex_watches[0].removed && tex_watches[0].tex == tex_uc &&
+           tex_watches[0].pool == pool_uc && tex_watches[0].gva == 0x900000u &&
+           tex_watches[0].alias == 0x800000u && tex_watches[0].atlas == 1 && tex_watches[0].size > 0u);
+    const u64 r8_size = tex_watches[0].size;
+
+    /* T1: nvnTextureWriteTexels & Strided MUST notify Asagiri on both block-linear and linear aliases. */
+    memset(guest + src_buf, 0x5Au, 128u);
+    gw32(region_va + 0u, 0u);
+    gw32(region_va + 4u, 0u);
+    gw32(region_va + 8u, 0u);
+    gw32(region_va + 12u, 16u);
+    gw32(region_va + 16u, 8u);
+    gw32(region_va + 20u, 1u);
+    write_range_count = 0;
+    invoke("nvnTextureWriteTexels", tex_uc, 0, region_va, src_buf, 0);
+    assert(write_range_count == 2u);
+    assert(write_ranges[0].addr == 0x900000u && write_ranges[0].len == r8_size);
+    assert(write_ranges[1].addr == 0x800000u && write_ranges[1].len == r8_size);
+
+    write_range_count = 0;
+    invoke("nvnTextureWriteTexelsStrided", tex_uc, 0, region_va, src_buf, 16u);
+    assert(write_range_count == 2u);
+    assert(write_ranges[0].addr == 0x900000u && write_ranges[0].len == r8_size);
+    assert(write_ranges[1].addr == 0x800000u && write_ranges[1].len == r8_size);
+
+    /* T2: nvnTextureFlushTexels MUST notify Asagiri on both block-linear and linear aliases. */
+    write_range_count = 0;
+    invoke("nvnTextureFlushTexels", tex_uc, 0, 0, 0, 0);
+    assert(write_range_count == 2u);
+    assert(write_ranges[0].addr == 0x900000u && write_ranges[0].len == r8_size);
+    assert(write_ranges[1].addr == 0x800000u && write_ranges[1].len == r8_size);
+
+    /* CPU_CACHED R8_UNORM 2D 1-level -> watched (uncompressed glyph atlas). */
+    tex_watch_count = 0;
+    invoke("nvnTextureBuilderSetStorage", BUILDER, pool_ca, 0, 0, 0);
+    assert(invoke("nvnTextureInitialize", tex_ca_r8, BUILDER, 0, 0, 0) == 1u);
+    assert(tex_watch_count == 1u && !tex_watches[0].removed && tex_watches[0].atlas == 1 &&
+           tex_watches[0].gva == 0xB00000u && tex_watches[0].alias == 0xA00000u);
+
+    /* CPU_CACHED BC1 compressed (0x42) -> NOT watched (calls tex_watch_remove, not set). */
+    tex_watch_count = 0;
+    invoke("nvnTextureBuilderSetFormat", BUILDER, 0x42u, 0, 0, 0);
+    assert(invoke("nvnTextureInitialize", tex_ca_bc1, BUILDER, 0, 0, 0) == 1u);
+    assert(tex_watch_count == 1u && tex_watches[0].removed && tex_watches[0].tex == tex_ca_bc1);
+
+    /* CPU_NO_ACCESS R8_UNORM -> NOT watched. */
+    tex_watch_count = 0;
+    invoke("nvnTextureBuilderSetStorage", BUILDER, pool_no, 0, 0, 0);
+    invoke("nvnTextureBuilderSetFormat", BUILDER, 0x01u, 0, 0, 0);
+    assert(invoke("nvnTextureInitialize", tex_no, BUILDER, 0, 0, 0) == 1u);
+    assert(tex_watch_count == 1u && tex_watches[0].removed && tex_watches[0].tex == tex_no);
+
+    invoke("nvnTextureFinalize", tex_uc, 0, 0, 0, 0);
+    invoke("nvnTextureFinalize", tex_ca_r8, 0, 0, 0, 0);
+    invoke("nvnTextureFinalize", tex_ca_bc1, 0, 0, 0, 0);
+    invoke("nvnTextureFinalize", tex_no, 0, 0, 0, 0);
+}
+
 int main(void) {
     g_mem = guest;
     g_as_size = 1ull << 32;
@@ -1728,6 +1876,7 @@ int main(void) {
     test_wave18_depth_mode_and_program_cache();
     test_wave19_tex_cache_and_gt_cat();
     test_wave20_lists_state_and_gt_cat();
+    test_5090_text_write_and_watch();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);
     nvn_list_store_free(&lists);
     nvn_objtab_free(&objs);

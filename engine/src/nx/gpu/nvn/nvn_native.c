@@ -1529,14 +1529,6 @@ static void h_event_signal(CPU* c, u64 entry) {
 static void host_cache_range_noop(const char* name) {
     LOG_LIMIT(1, "nvn-native: %s is a no-op (the renderer reads the same host memory)\n", name);
 }
-/* Caller holds objs_lock. A mapped flush moves no bytes, but cached images can still contain old data.
-   Snapshot the CPU address here and publish to its GPU aliases after releasing the lock. */
-static u64 mapped_flush_address(u64 handle, u64 offset, u64 size) {
-    const MemoryPoolRec* pool = known_record(handle, NVN_OBJ_MEMORY_POOL);
-    if (!pool || !size || !nvn_pool_range_fits(pool->size, offset, size)) return 0;
-    const u64 base = nvn_memory_pool_map(pool->flags, pool->storage);
-    return base ? base + offset : 0;
-}
 static void h_memory_pool_flush_mapped_range(CPU* c, u64 entry) {
     (void)entry;
     const u64 handle = c->x[0], offset = c->x[1], size = c->x[2];
@@ -3363,13 +3355,40 @@ static void h_texture_initialize(CPU* c, u64 entry) {
     memset(t, 0, sizeof *t);
     const int ok = texture_initialize(t, &b);
     int removed = 0;
-    if (ok)
+    int watch_tex = 0, atlas_cand = 0;
+    u64 watch_gva = 0, watch_alias = 0, watch_size = 0;
+    if (ok) {
         nvn_objtab_native_reinit(&objs, addr, NVN_OBJ_TEXTURE);
-    else
+        const MemoryPoolRec* pool = known_record(b.pool, NVN_OBJ_MEMORY_POOL);
+        if (pool && t->layout.size && nvn_memory_pool_map(pool->flags, pool->storage) != 0) {
+            const int is_uncached = (pool->flags & NVN_POOL_CPU_UNCACHED) != 0;
+            const int is_2d_single = b.target == 1 && b.levels <= 1 && b.depth <= 1;
+            const int is_uncomp_2d =
+                t->layout.block_width == 1 && t->layout.block_height == 1 && is_2d_single &&
+                t->layout.size <= (16u << 20);
+            if (is_uncached || is_uncomp_2d) {
+                watch_tex = 1;
+                watch_gva = t->address;
+                watch_size = t->layout.size;
+                const u64 gpu_a =
+                    pool->gpu_address && b.offset <= UINT64_MAX - pool->gpu_address ? pool->gpu_address + b.offset : 0;
+                const u64 bl_a = pool->block_linear_address && b.offset <= UINT64_MAX - pool->block_linear_address
+                                     ? pool->block_linear_address + b.offset
+                                     : 0;
+                if (gpu_a && gpu_a != watch_gva) watch_alias = gpu_a;
+                else if (bl_a && bl_a != watch_gva) watch_alias = bl_a;
+                atlas_cand = (b.format == 0x01u || b.format == 0x0du) && is_2d_single && t->layout.size <= (4u << 20);
+            }
+        }
+    } else
         removed = nvn_objtab_remove(&objs, addr); /* later calls must not find a half-made texture */
     c->x[0] = ok;
     pm_unlock(&objs_lock);
     notify_replaced(addr, old);
+    if (ok && watch_tex)
+        nvn_asagiri_tex_watch_set(addr, b.pool, watch_gva, watch_alias, watch_size, generation, atlas_cand);
+    else
+        nvn_asagiri_tex_watch_remove(addr);
     if (ok) nvn_asagiri_object_changed(NVN_OBJ_TEXTURE, addr, generation);
     else if (removed && !created) nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, addr, generation);
 }
@@ -3383,12 +3402,29 @@ static void h_texture_finalize(CPU* c, u64 entry) {
 static void h_texture_flush_texels(CPU* c, u64 entry) {
     (void)entry;
     /* The view/region can be absent. Bound the notice to the backing allocation of this texture. */
+    u64 cpu = 0, size = 0, tex_gva = 0, gpu_addr = 0, bl_addr = 0;
     objs_lock_take();
     const TextureRec* t = known_record(c->x[0], NVN_OBJ_TEXTURE);
-    const u64 size = t ? t->layout.size : 0;
-    const u64 cpu = t ? mapped_flush_address(t->builder.pool, t->builder.offset, size) : 0;
+    if (t && t->layout.size) {
+        size = t->layout.size;
+        const MemoryPoolRec* pool = known_record(t->builder.pool, NVN_OBJ_MEMORY_POOL);
+        if (pool && nvn_pool_range_fits(pool->size, t->builder.offset, size)) {
+            const u64 base = nvn_memory_pool_map(pool->flags, pool->storage);
+            if (base) cpu = base + t->builder.offset;
+            if (pool->gpu_address && t->builder.offset <= UINT64_MAX - pool->gpu_address)
+                gpu_addr = pool->gpu_address + t->builder.offset;
+            if (pool->block_linear_address && t->builder.offset <= UINT64_MAX - pool->block_linear_address)
+                bl_addr = pool->block_linear_address + t->builder.offset;
+        }
+        tex_gva = t->address;
+    }
     pm_unlock(&objs_lock);
     if (cpu) gpu_mem_written_cpu(cpu, size);
+    if (size) {
+        if (tex_gva) nvn_asagiri_range_need_write(tex_gva, size);
+        if (gpu_addr && gpu_addr != tex_gva) nvn_asagiri_range_need_write(gpu_addr, size);
+        if (bl_addr && bl_addr != tex_gva && bl_addr != gpu_addr) nvn_asagiri_range_need_write(bl_addr, size);
+    }
 }
 static void h_texture_invalidate_texels(CPU* c, u64 entry) {
     (void)entry;
@@ -3640,18 +3676,31 @@ static void texture_transfer(CPU* c, const char* operation, int to_texture, uint
                              uint32_t image_stride) {
     objs_lock_take();
     TextureWriteCall call;
-    u64 cpu = 0, size = 0;
+    u64 cpu = 0, size = 0, tex_gva = 0, gpu_addr = 0, bl_addr = 0;
     if (texture_write_check(c, &call, operation, to_texture, row_stride, image_stride)) {
         for (uint32_t i = 0; i < call.layer_count; i++) texture_write_slice(&call, i, to_texture);
         if (to_texture) {
             /* One notice enclosing the validated levels, even for a multi-slice write. */
             const u64 stride = call.texture->layout.dim == 3 ? 0 : call.texture->layout.layer_stride;
-            cpu = call.pool->storage + call.texture->builder.offset + call.level.offset + call.layer_first * stride;
+            const u64 rel = call.level.offset + call.layer_first * stride;
+            const u64 pool_off = call.texture->builder.offset + rel;
+            cpu = call.pool->storage + pool_off;
             size = call.level.size + (call.layer_count - 1) * stride;
+            if (call.texture->address && rel <= UINT64_MAX - call.texture->address)
+                tex_gva = call.texture->address + rel;
+            if (call.pool->gpu_address && pool_off <= UINT64_MAX - call.pool->gpu_address)
+                gpu_addr = call.pool->gpu_address + pool_off;
+            if (call.pool->block_linear_address && pool_off <= UINT64_MAX - call.pool->block_linear_address)
+                bl_addr = call.pool->block_linear_address + pool_off;
         }
     }
     pm_unlock(&objs_lock);
-    if (size) gpu_mem_written_cpu(cpu, size);
+    if (size) {
+        gpu_mem_written_cpu(cpu, size);
+        if (tex_gva) nvn_asagiri_range_need_write(tex_gva, size);
+        if (gpu_addr && gpu_addr != tex_gva) nvn_asagiri_range_need_write(gpu_addr, size);
+        if (bl_addr && bl_addr != tex_gva && bl_addr != gpu_addr) nvn_asagiri_range_need_write(bl_addr, size);
+    }
 }
 static void h_texture_write_texels(CPU* c, u64 entry) {
     (void)entry;

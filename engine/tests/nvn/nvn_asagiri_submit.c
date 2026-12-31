@@ -500,10 +500,11 @@ static int mock_ww_track_calls, mock_ww_track_reset_calls;
 static u8 mock_ww_tracked_pages[3];
 static int mock_ww_sweep_tracked_calls, mock_ww_sweep_hosts_sub_calls, mock_ww_sweep_hosts_pages_calls;
 static int mock_ww_page_written_calls, mock_ww_written_since_calls;
+static int mock_ww_fail_sub_sweep;
 static size_t mock_ww_sweep_tracked_last_extra;
 int vk_ww_sweep_hosts_sub(const u8* const* hosts, const u64* lens, size_t count) {
     CHECK(mock_vk_lock_depth > 0);
-    if (!mock_ww_enabled) return 0;
+    if (!mock_ww_enabled || mock_ww_fail_sub_sweep) return 0;
     mock_ww_sweep_hosts_sub_calls++;
     for (size_t i = 0; i < count; i++) {
         size_t lo = 0, hi = 0;
@@ -2455,6 +2456,140 @@ static void test_wave14_bridge(void) {
     __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
 }
 
+static void test_5090_tex_watch(void) {
+    /* T3: WW direct CPU write detection + hash FP suppression + GT1/GT2 (with g_own_watch_any == 0!). */
+    start_asagiri();
+    g_nvn_asagiri_lazy_watch = 2;
+    g_nvn_asagiri_ww_buffers = 0;
+    g_asagiri_profile_on = 1;
+    mock_ww_enabled = 1;
+    mock_ww_fail_sub_sweep = 0;
+    mock_ww_clock = 50;
+    memset(mock_ww_os_dirty, 0, sizeof mock_ww_os_dirty);
+    memset(mock_ww_slot_clock, 0, sizeof mock_ww_slot_clock);
+    memset(mock_gmem_ptr_buffer, 0x11, 0x2000u);
+
+    const uint64_t h1 = 1u;
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    CHECK(!__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE));
+
+    /* Register Tex A (0x100000, alias 0x700000, atlas=1) and Tex B (0x101000, atlas=0). */
+    nvn_asagiri_tex_watch_set(0x51000u, 0x71000u, 0x100000u, 0x700000u, 0x1000u, 1u, 1);
+    nvn_asagiri_tex_watch_set(0x51020u, 0x71000u, 0x101000u, 0u, 0x1000u, 1u, 0);
+    /* GT2: Re-init same tex_handle updates in place (no duplicate entry). */
+    nvn_asagiri_tex_watch_set(0x51000u, 0x71000u, 0x100000u, 0x700000u, 0x1000u, 2u, 1);
+    CHECK(g_tex_watch_len == 2u && g_tex_watch_count == 2u);
+
+    /* Submit 1 (first sight): invalidates Tex A (gva + alias) and Tex B once and records baseline hashes. */
+    mock_serialize_calls = 0;
+    mock_range_write_calls = 0;
+    g_asagiri_rb_tex_w_inv = g_asagiri_rb_tex_w_fp = 0;
+    CHECK(nvn_asagiri_submit_frame(&h1, 1, 1) == 1);
+    CHECK(mock_range_write_calls == 3);
+    CHECK(mock_range_write_log[0].address == 0x100000u && mock_range_write_log[0].length == 0x1000u);
+    CHECK(mock_range_write_log[1].address == 0x700000u && mock_range_write_log[1].length == 0x1000u);
+    CHECK(mock_range_write_log[2].address == 0x101000u && mock_range_write_log[2].length == 0x1000u);
+    CHECK(g_asagiri_rb_tex_w_inv == 2u && g_asagiri_rb_tex_w_fp == 0u);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    /* Submit 2 (clean WW): zero dirty pages -> zero invalidations, zero false positives. */
+    mock_serialize_calls = 0;
+    mock_range_write_calls = 0;
+    g_asagiri_rb_tex_w_inv = g_asagiri_rb_tex_w_fp = 0;
+    CHECK(nvn_asagiri_submit_frame(&h1, 1, 1) == 1);
+    CHECK(mock_range_write_calls == 0 && g_asagiri_rb_tex_w_inv == 0u && g_asagiri_rb_tex_w_fp == 0u);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    /* Submit 3 (WW dirty page, bytes UNCHANGED -> hash FP filter suppresses invalidation!). */
+    mock_ww_os_dirty[0] = 1;
+    mock_serialize_calls = 0;
+    mock_range_write_calls = 0;
+    g_asagiri_rb_tex_w_inv = g_asagiri_rb_tex_w_fp = 0;
+    CHECK(nvn_asagiri_submit_frame(&h1, 1, 1) == 1);
+    CHECK(mock_range_write_calls == 0 && g_asagiri_rb_tex_w_inv == 0u && g_asagiri_rb_tex_w_fp == 1u);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    /* Submit 4 (WW dirty page + 1 glyph byte modified in Tex A -> invalidates Tex A + alias only!). */
+    mock_gmem_ptr_buffer[123] ^= 0xFFu;
+    mock_ww_os_dirty[1] = 1;
+    mock_serialize_calls = 0;
+    mock_range_write_calls = 0;
+    g_asagiri_rb_tex_w_inv = g_asagiri_rb_tex_w_fp = 0;
+    CHECK(nvn_asagiri_submit_frame(&h1, 1, 1) == 1);
+    CHECK(mock_range_write_calls == 2);
+    CHECK(mock_range_write_log[0].address == 0x100000u && mock_range_write_log[0].length == 0x1000u);
+    CHECK(mock_range_write_log[1].address == 0x700000u && mock_range_write_log[1].length == 0x1000u);
+    CHECK(g_asagiri_rb_tex_w_inv == 1u && g_asagiri_rb_tex_w_fp == 0u);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    /* Submit 5 (GT1 WW sweep failure fallback): sweep returns 0, conservative hash STILL catches Tex B write! */
+    mock_gmem_ptr_buffer[0x1000u + 77u] ^= 0x55u;
+    mock_ww_fail_sub_sweep = 1;
+    mock_serialize_calls = 0;
+    mock_range_write_calls = 0;
+    g_asagiri_rb_tex_w_inv = g_asagiri_rb_tex_w_fp = 0;
+    CHECK(nvn_asagiri_submit_frame(&h1, 1, 1) == 1);
+    CHECK(mock_range_write_calls == 1);
+    CHECK(mock_range_write_log[0].address == 0x101000u && mock_range_write_log[0].length == 0x1000u);
+    CHECK(g_asagiri_rb_tex_w_inv == 1u && g_asagiri_rb_tex_w_fp == 1u);
+    mock_ww_fail_sub_sweep = 0;
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    /* Removal via nvn_asagiri_object_removed(TEXTURE) and (MEMORY_POOL). */
+    nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, 0x51000u, 2u);
+    CHECK(g_tex_watch_len == 1u && g_tex_watch_count == 1u);
+    nvn_asagiri_object_removed(NVN_OBJ_MEMORY_POOL, 0x71000u, 1u);
+    CHECK(g_tex_watch_len == 0u && g_tex_watch_count == 0u);
+
+    /* T4: Non-WW fallback (macOS / Linux) hashes is_atlas_candidate entries on present frames. */
+    mock_ww_enabled = 0;
+    nvn_asagiri_tex_watch_set(0x52000u, 0x72000u, 0x100000u, 0u, 0x1000u, 1u, 1);
+    nvn_asagiri_tex_watch_set(0x52020u, 0x72000u, 0x101000u, 0u, 0x1000u, 1u, 0);
+
+    mock_serialize_calls = 0;
+    mock_range_write_calls = 0;
+    CHECK(nvn_asagiri_submit_frame(&h1, 1, 0) == 1);
+    CHECK(mock_range_write_calls == 1 && mock_range_write_log[0].address == 0x100000u);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    /* Modify Tex A; non-present submit does not re-hash yet. */
+    mock_gmem_ptr_buffer[17] ^= 0x33u;
+    mock_serialize_calls = 0;
+    mock_range_write_calls = 0;
+    CHECK(nvn_asagiri_submit_frame(&h1, 1, 0) == 1);
+    CHECK(mock_range_write_calls == 0);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    /* Present submit catches the 1-byte glyph change via non-WW atlas fallback! */
+    target_inline = 1;
+    target_invalid = 0;
+    target_copy_failed = 0;
+    target_result = ASAGIRI_RESULT_OK;
+    target_defer_done = 0;
+    target_close_admission = 0;
+    NvnAsagiriSubmitReq preq = {.handles = &h1, .count = 1, .is_frame_last = 1,
+                                .present_texture = 0x99900u, .present_generation = 1u,
+                                .present_crop = {2, 4, 1000, 700}};
+    int presented = 0;
+    preq.presented = &presented;
+    mock_serialize_calls = 0;
+    mock_range_write_calls = 0;
+    CHECK(nvn_asagiri_submit_frame_ex(&preq) == 1);
+    CHECK(mock_range_write_calls == 1 && mock_range_write_log[0].address == 0x100000u);
+
+    /* Subsequent present with unchanged bytes produces 0 invalidations. */
+    mock_serialize_calls = 0;
+    mock_range_write_calls = 0;
+    CHECK(nvn_asagiri_submit_frame_ex(&preq) == 1);
+    CHECK(mock_range_write_calls == 0);
+
+    g_asagiri_profile_on = 0;
+    g_nvn_asagiri_lazy_watch = 0;
+    /* GT2: Shutdown frees both g_tex_watch and g_tex_watch_snap cleanly (zero leaks under ASan). */
+    nvn_asagiri_shutdown();
+    CHECK(g_tex_watch == NULL && g_tex_watch_snap == NULL && g_tex_watch_count == 0u);
+}
+
 int main(void) {
     set_vulkan_handles();
     test_inactive();
@@ -2486,6 +2621,7 @@ int main(void) {
     test_wave14_bridge();
     start_asagiri();
     test_present();
+    test_5090_tex_watch();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

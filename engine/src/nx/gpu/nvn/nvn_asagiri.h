@@ -88,6 +88,12 @@ void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t 
 /* Reports the removal of one NVN object to Asagiri when it is active. Retire cached shaders after reporting a
    program removal. Internal NVN kinds are ignored and a refusal logs one warning. */
 void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation);
+/* Tracks CPU-accessible textures (such as dynamic glyph atlases) for direct CPU write detection under Asagiri.
+   Must be called without objs_lock or vk_lock held. */
+void nvn_asagiri_tex_watch_set(uint64_t tex_handle, uint64_t pool_handle, uint64_t gva, uint64_t alias_gva,
+                               uint64_t size, uint32_t generation, int is_atlas_candidate);
+void nvn_asagiri_tex_watch_remove(uint64_t tex_handle);
+void nvn_asagiri_tex_watch_remove_pool(uint64_t pool_handle);
 /* Caller tags for SNX_ARCEUS_ASAGIRI_PROFILE=1 range_need_read attribution. */
 typedef enum {
     NVN_ASAGIRI_RB_OTHER = 0,
