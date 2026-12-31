@@ -280,7 +280,8 @@ void pipe_parts_fill_vi(const PipeKey* k, PipePartsViState* s) {
     s->ndyn = 0;
     s->dyn[s->ndyn++] = VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY;
     s->dyn[s->ndyn++] = VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE;
-    if (k->nbind && g_vk.has_dynamic_stride) s->dyn[s->ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+    if (g_vk.has_dynamic_vi) s->dyn[s->ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
+    else if (k->nbind && g_vk.has_dynamic_stride) s->dyn[s->ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
     s->dy = (VkPipelineDynamicStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                                .dynamicStateCount = s->ndyn,
                                                .pDynamicStates = s->dyn};
@@ -478,7 +479,7 @@ VkPipeline pipe_parts_vi_create(const PipeKey* k, VkPipelineCache cache) {
     VkGraphicsPipelineCreateInfo gi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
                                        .pNext = &lib,
                                        .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
-                                       .pVertexInputState = &st.vi,
+                                       .pVertexInputState = g_vk.has_dynamic_vi ? NULL : &st.vi,
                                        .pInputAssemblyState = &st.ia,
                                        .pDynamicState = &st.dy};
     return parts_create("vertex input", cache, &gi);

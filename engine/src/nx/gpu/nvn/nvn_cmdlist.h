@@ -464,6 +464,7 @@ typedef struct {
     uint32_t ops; /* emitted non-CALL ops */
     uint32_t* tex_bind_offsets; /* byte offsets of resolved NVN_OP_BIND_TEXTURE side blocks in data */
     uint32_t tex_bind_count, tex_bind_cap;
+    uint8_t has_bind_side; /* texture or buffer side data, including unresolved records */
     uint8_t has_texture_binds; /* native epochs need validation before handing the list to Asagiri */
     uint8_t tex_bind_overflow; /* offsets could not be kept; fall back to full wire scan */
 } NvnAsagiriBuffer;

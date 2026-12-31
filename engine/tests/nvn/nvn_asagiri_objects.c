@@ -454,7 +454,8 @@ void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemory
     memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
     mock_memory_properties.memoryTypeCount = 1u;
     mock_memory_properties.memoryTypes[0].propertyFlags =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     *out_properties = &mock_memory_properties;
 }
 

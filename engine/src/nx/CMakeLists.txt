@@ -74,7 +74,8 @@ snx_component(gpu gpu/gpu.c gpu/perf_times.c gpu/frame_log.c gpu/first_use.c gpu
 # mme_jit.c compiles the macros mme_hle.c has no implementation for with the LLVM backend
 target_link_libraries(snx_gpu PRIVATE snx_llvm)
 if(SNX_ASAGIRI AND TARGET asagiri)
-    target_compile_definitions(snx_gpu PRIVATE SNX_HAVE_ASAGIRI=1)
+    target_compile_definitions(snx_gpu PRIVATE SNX_HAVE_ASAGIRI=1
+        SNX_ASAGIRI_TYPED_BINDS=$<BOOL:${SNX_ASAGIRI_TYPED_BINDS}>)
     target_link_libraries(snx_gpu PRIVATE asagiri)
 endif()
 include("${PROJECT_SOURCE_DIR}/cmake/ship_walk.cmake")
@@ -351,9 +352,19 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     set_tests_properties(vulkan_asagiri_present PROPERTIES TIMEOUT 60
         ENVIRONMENT "SNX_TEST_ASAGIRI_PRESENT=1;SNX_NO_WW=1"
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    add_test(NAME vulkan_vertex_input COMMAND snx-test-vulkan -H --vk_validation=1)
+    set_tests_properties(vulkan_vertex_input PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+        ENVIRONMENT "SNX_TEST_VERTEX_INPUT=1;SNX_ARCEUS_PERF_DYNAMIC_VI=1;SNX_ARCEUS_PERF_DESC_RECYCLE=1;SNX_NO_WW=1"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
     add_test(NAME vulkan_headless_atlas COMMAND snx-test-vulkan -H --vk_validation=1)
     set_tests_properties(vulkan_headless_atlas PROPERTIES TIMEOUT 60 ENVIRONMENT "SNX_TEST_ATLAS_ONLY=1;SNX_NO_WW=1"
         FAIL_REGULAR_EXPRESSION "failed: VK_ERROR")
+    foreach(mode 1 3)
+        add_test(NAME vulkan_vcache_${mode} COMMAND snx-test-vulkan -H --vk_validation=1)
+        set_tests_properties(vulkan_vcache_${mode} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "SNX_TEST_VCACHE=1;SNX_ARCEUS_PERF_VCACHE=${mode}"
+            FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    endforeach()
     foreach(mode 0 3)
         add_test(NAME vulkan_stage_slices_${mode} COMMAND snx-test-vulkan -H --vk_validation=1)
         set_tests_properties(vulkan_stage_slices_${mode} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77

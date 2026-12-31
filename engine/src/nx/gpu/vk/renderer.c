@@ -23,6 +23,7 @@
 #include "nx/runtime/platform/stats.h"
 #include "nx/gpu/vk/barrier_coalesce.h"
 #include "nx/gpu/vk/present_fast.h"
+#include "nx/gpu/vk/present_crop.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pipe_overlap.h"
 #include "nx/gpu/perf_times.h"
@@ -72,6 +73,7 @@ static void before_write_note(u64 gva, u64 size) {
 }
 static void vkr_before_write(u64 gva, u64 size, int overwrite) {
     vk_lock();
+    if (g_perf_vcache & VK_VCACHE_ON) vk_vcache_before_write(gva, size);
     if (g_perf_probes) before_write_note(gva, size);
     if (size && overwrite && vk_pipe_overlap_supersede(g_perf_pipe_overlap))
         vk_release_before_write(gva, size);
@@ -134,6 +136,11 @@ static void vkr_mapping_begin(const GpuMapChange* ch) {
     const u64 landed0 = g_perf_times ? vk_buf_held_landed() : 0;
     g_mapping_gva = ch->gva;
     g_mapping_size = ch->full ? 0 : ch->size;
+    /* Both pending staging copies and live host imports need the old mapping.
+       Complete them here, before mem.c takes its block lock and unmaps. */
+    const int cache_unmap = ch->full && (g_perf_vcache & VK_VCACHE_ON);
+    if (cache_unmap) vk_vcache_on_cpu_unmap(ch->cpu, ch->ncpu);
+    const u64 checked_submit = cache_unmap && g_vk.has_host_import ? vk_submit_number() : 0;
     vk_release_drain();
     if (ch->full) {
         if (ch->ncpu > 0 && ch->ncpu <= (int)READWATCH_SPANS) {
@@ -151,6 +158,9 @@ static void vkr_mapping_begin(const GpuMapChange* ch) {
             vk_buf_land_map();
         vk_gfx_image_land();
         vk_compute_land();
+        /* A drain can submit a disjoint upload whose new host import also
+           spans the retiring pages. Retire that import before unmapping. */
+        if (checked_submit && checked_submit != vk_submit_number()) vk_vcache_on_cpu_unmap(ch->cpu, ch->ncpu);
     } else {
         vk_buf_mem_need_map(ch->gva, ch->size);
         vk_gfx_image_mem_need(ch->gva, ch->size);
@@ -905,6 +915,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
                 LOG("%s\n", line);
             }
             if (g_perf_times) vk_depth_fb_line(PRESENT_REPORT_FRAMES);
+            if (g_perf_times && (g_perf_vcache & VK_VCACHE_ON)) vk_vcache_stats();
             if (g_perf_times && g_perf_defer_clear) vk_defer_clear_line(PRESENT_REPORT_FRAMES);
             if (g_perf_stage_memo) vk_stage_memo_line(PRESENT_REPORT_FRAMES);
             if (g_perf_capture_batch) vk_xfb_batch_line();
@@ -1145,14 +1156,9 @@ static int asagiri_present_copy_slot(AsagiriPresentSlot* slot, VkImage image, Vk
 }
 
 static void present_surface(Surf* src, u32 w, u32 h, const i32 crop[4], u32 transform) {
-    /* the part of the buffer shown: vi's crop, or all of it */
-    u32 x0 = 0, y0 = 0, x1 = w, y1 = h;
-    if (crop && crop[2] > crop[0] && crop[3] > crop[1] && crop[0] >= 0 && crop[1] >= 0) {
-        x0 = (u32)crop[0] < w ? (u32)crop[0] : 0;
-        y0 = (u32)crop[1] < h ? (u32)crop[1] : 0;
-        x1 = (u32)crop[2] < w ? (u32)crop[2] : w;
-        y1 = (u32)crop[3] < h ? (u32)crop[3] : h;
-    }
+    /* Save the scaled crop with the copied surface before show can drop a frame. Refresh reuses g_last. */
+    const PresentCropRect rect = present_crop_clamp(crop, w, h);
+    u32 x0 = rect.x0, y0 = rect.y0, x1 = rect.x1, y1 = rect.y1;
     if (src) { /* the render target found for the buffer can be smaller than it: a crop outside it shows all of it */
         if (x1 > src->w) x1 = src->w;
         if (y1 > src->h) y1 = src->h;
@@ -1483,7 +1489,12 @@ static void vkr_shutdown(void) {
     nvn_native_clear_deferred_init();
     vk_lock();
     asagiri_present_free();
+    if (g_perf_vcache & VK_VCACHE_ON) {
+        vk_finish();
+        vk_vcache_shutdown();
+    }
     vk_depth_blit_free();
+    if (g_perf_vcache & VK_VCACHE_ON) vk_cmd_free_buffers();
     vk_unlock();
 }
 

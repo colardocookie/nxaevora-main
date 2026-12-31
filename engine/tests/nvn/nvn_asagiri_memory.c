@@ -201,7 +201,8 @@ void vmaGetMemoryProperties(VmaAllocator allocator, const VkPhysicalDeviceMemory
     memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
     mock_memory_properties.memoryTypeCount = 1u;
     mock_memory_properties.memoryTypes[0].propertyFlags =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     *out_properties = &mock_memory_properties;
 }
 
@@ -290,8 +291,8 @@ static void start_asagiri(void) {
 }
 
 /* ------------------------------------------------------------ tests */
-static void test_interface_v4(void) {
-    CHECK(ASAGIRI_INTERFACE_VERSION == 4u);
+static void test_interface_version(void) {
+    CHECK(ASAGIRI_INTERFACE_VERSION == 4u || ASAGIRI_INTERFACE_VERSION == 5u);
     CHECK(strcmp(ASAGIRI_TARGET_PRESENT, NVN_ASAGIRI_PRESENT_TARGET_NAME) == 0);
     CHECK(strcmp(ASAGIRI_TARGET_SCENE_COLOR, NVN_ASAGIRI_TARGET_SCENE_COLOR) == 0);
     CHECK(strcmp(ASAGIRI_TARGET_SCENE_DEPTH, NVN_ASAGIRI_TARGET_SCENE_DEPTH) == 0);
@@ -806,7 +807,7 @@ static void test_shutdown_skips(void) {
 }
 
 int main(void) {
-    test_interface_v4();
+    test_interface_version();
     set_vulkan_handles();
     test_inactive();
     start_asagiri();

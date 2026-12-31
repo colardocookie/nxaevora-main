@@ -50,6 +50,7 @@ typedef struct {
 typedef struct {
     VkCommandPool pool;
     VkCommandBuffer* cbs; /* one per submission in this use of the frame */
+    VkCommandBuffer* ucbs; /* optional uploads from the same pool, indexed with cbs */
     u32 ncb, icb;         /* icb: the one recording, or the next to begin */
     u64 last;             /* the timeline value of the frame's last submission, 0 when it has none */
     u64 hold;             /* latest submission reading this slot's rings from a later frame, or 0 */
@@ -195,6 +196,18 @@ void vk_cmd_init(void) {
         g_fr[i].fresh = 1;
     }
     vk_rec_init();
+}
+
+/* Packets in the recording ring hold the handles by value. The pools own the Vulkan buffers. */
+void vk_cmd_free_buffers(void) {
+    for (u32 i = 0; i < g_vk_frames; i++) {
+        Frame* f = &g_fr[i];
+        free(f->ucbs);
+        free(f->cbs);
+        f->ucbs = f->cbs = NULL;
+        f->ncb = f->icb = 0;
+        f->recording = 0;
+    }
 }
 
 #define STAGE_MIN (16ull << 20)
@@ -413,6 +426,13 @@ VkCommandBuffer vk_cmd(void) {
             if (!cbs) fatal("vulkan: out of memory for command buffers");
             f->cbs = cbs;
             VK_OK(vkAllocateCommandBuffers(g_vk.dev, &ai, &f->cbs[f->ncb]));
+            if (g_perf_vcache & VK_VCACHE_ON) {
+                VkCommandBuffer* ucbs = realloc(f->ucbs, sizeof *ucbs * (size_t)(f->ncb + add));
+                if (!ucbs) fatal("vulkan: out of memory for upload command buffers");
+                f->ucbs = ucbs;
+                if (!VK_OK(vkAllocateCommandBuffers(g_vk.dev, &ai, &f->ucbs[f->ncb])))
+                    fatal("vulkan: cannot allocate upload command buffers");
+            }
             f->ncb += (int)add;
         }
         vk_rec_begin(f->cbs[f->icb]);
@@ -554,6 +574,12 @@ u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem) {
                       VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT, 0, buf, off, mem);
 }
 
+/* Only a dirty entry starts recording the companion buffer. The main buffer stays open for staging allocations. */
+static VkCommandBuffer frame_upload_cb(Frame* f) {
+    if (!(g_perf_vcache & VK_VCACHE_ON) || vk_rec_unknown()) return VK_NULL_HANDLE;
+    return vk_vcache_flush(f->ucbs[f->icb]);
+}
+
 /* the frame's commands submitted, waiting for xw and signaling xs besides the graphics timeline (one each at most) */
 static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo* xs, int land) {
     SNX_ZONE(z_submit, "vk submit");
@@ -564,6 +590,7 @@ static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo*
     VkCommandBuffer cb = vk_cmd(); /* a submit with nothing recorded still has to wait and signal */
     vk_query_flush(cb);            /* the samples-passed counts of the passes ended (query.c) */
     vk_buf_host_barrier(cb, g_gval + 1);
+    VkCommandBuffer ucb = frame_upload_cb(f);
     /* staging memory may not be host coherent: the host writes are made visible to the GPU here */
     if (f->stage.mem) vmaFlushAllocation(g_vk.vma, f->stage.mem, 0, VK_WHOLE_SIZE);
     if (f->output.mem) vmaFlushAllocation(g_vk.vma, f->output.mem, 0, VK_WHOLE_SIZE);
@@ -589,7 +616,7 @@ static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo*
     if (g_perf_times) perf_sub_queued(&g_perf, g_gval + 1, why, plat_ns()); /* before the recorder can hand it over */
     /* ended and submitted after its commands, on the recording thread (a submission that fails signals the timeline
        from the host there, so waits for it end) */
-    vk_rec_submit(cb, w, nw, s, xs ? 2u : 1u);
+    vk_rec_submit_ex(ucb, cb, w, nw, s, xs ? 2u : 1u);
     memset(g_after, 0, sizeof g_after);
     __atomic_store_n(&g_gval, g_gval + 1, __ATOMIC_RELEASE); /* publish the recorder packet to external submitters */
     g_sub_ns = plat_ns();

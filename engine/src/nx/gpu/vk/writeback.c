@@ -73,6 +73,8 @@ static int write_changed(u64 addr, const u8* res, const u8* org, u32 size, Landi
         t0 = now;
     }
     u8* dst = gmem_ptr(addr, size);
+    /* Masked and direct stores bypass gmem_write_by's before-write hook. */
+    if (dst && (g_perf_vcache & VK_VCACHE_ON)) vk_vcache_before_write_cpu((u64)(dst - g_mem), size);
     u8* tmp = NULL;
     const u8* cur = dst;
     int changed = 0, found = 0;

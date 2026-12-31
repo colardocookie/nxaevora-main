@@ -95,6 +95,10 @@ static void *g_cpu_img, *g_last;
 #define vk_stage_memo_reset() abort()
 #define vk_xfb_reset() abort()
 #define vk_depth_blit_free() assert(locked)
+enum { VK_VCACHE_ON = 1 };
+static int g_perf_vcache, cache_shutdowns, buffers_freed;
+static void vk_vcache_shutdown(void) { assert(locked && display_frees == 2); cache_shutdowns++; }
+static void vk_cmd_free_buffers(void) { assert(locked && cache_shutdowns == 1); buffers_freed++; }
 static void asagiri_present_free(void) { assert(locked); display_frees++; }
 #define vk_defer_image(...) abort()
 #define vk_buf_land_syncwait() assert(locked)
@@ -147,8 +151,10 @@ int main(void) {
     drains = 0;
     vkr_reset();
     assert(drains == 1 && async_drains == 1 && clears == 1 && display_frees == 1 && !locked && g_vk.shader_generation == 1);
+    g_perf_vcache = VK_VCACHE_ON;
     vkr_shutdown();
     assert(shutdowns == 1 && clears == 2 && display_frees == 2 && !locked);
+    assert(cache_shutdowns == 1 && buffers_freed == 1);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

@@ -18,6 +18,18 @@ static int mesh_program(u64 address, const u64* ops, u32 count, int fragment) {
 static int mesh_pixel_check(GpuChannel* channel, u64 target, u32 instance, const u8 expected[4], u32 mask) {
     u64 drawn = g_vk_drawn;
     vk_lock();
+    if (g_perf_desc_recycle) {
+        /* These shaders may need no resources. Write a fresh buffer descriptor
+           in each slot anyway so validation sees updates after reuse. */
+        VkDescriptorBufferInfo info = {.range = 16};
+        u8* data = vk_stage(info.range, vk_stage_align(), &info.buffer, &info.offset);
+        CHECK(data);
+        memset(data, (int)vk_frame_id(), info.range);
+        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                      .dstBinding = SNX_VKB_RS, .descriptorCount = 1,
+                                      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &info};
+        CHECK(vk_rec_new_set(g_vk_dslayout[0][1], 1, &write));
+    }
     rt_clear(channel, target, 4, 4, 0, 0);
     vk_render_draw(channel, 0, 4, 0, 3, 0, instance, 1);
     CHECK(g_vk_drawn == drawn + 1);
@@ -41,6 +53,7 @@ static int mesh_pixel_check(GpuChannel* channel, u64 target, u32 instance, const
                 data[0], data[1], data[2], data[3], expected[0], expected[1], expected[2], expected[3]);
         CHECK(matches);
     }
+    if (g_perf_desc_recycle) vk_frame_next(); /* revisit each recording slot with new writes */
     vk_unlock();
     return 0;
 }

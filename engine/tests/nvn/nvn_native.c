@@ -136,6 +136,12 @@ static void retire_post(void* job);
 #define nvn_gpu_va_free check_free
 #define nvn_asagiri_object_changed(k, a, g) note_event(k, a, g, 0)
 #define nvn_asagiri_object_removed(k, a, g) note_event(k, a, g, 1)
+static u32 handle_allocs;
+static void* count_malloc(size_t size) {
+    handle_allocs++;
+    return malloc(size);
+}
+#define malloc count_malloc
 /* Redirect the fixed high address of the format table pointer into the small guest fixture. */
 #define gr64 guest_read64
 #define mem_query query_guest
@@ -150,6 +156,7 @@ static void retire_post(void* job);
 #undef maxwell3d_method
 #undef mem_query
 #undef gr64
+#undef malloc
 #undef nvn_asagiri_object_changed
 #undef nvn_asagiri_object_removed
 #undef nvn_replay_list
@@ -756,6 +763,35 @@ static void test_asagiri_jobs(u64 handle) {
     channel.id = 0;
 }
 
+static void submit_sizes(u64 handle) {
+    const u64 queue = 0xc00, array = 0xd00;
+    NvnObj* obj = nvn_objtab_put(&objs, queue, NVN_OBJ_QUEUE, sizeof(QueueRec));
+    assert(obj);
+    QueueRec* q = obj->data;
+    for (u32 i = 0; i < 65; i++) gw64(array + 8 * i, handle);
+    const u32 sizes[] = {1, 64, 65};
+    g_perf_probes = 1;
+    u64 per_list = 0;
+    for (u32 i = 0; i < 3; i++) {
+        const u32 n = sizes[i];
+        for (int on = 0; on <= 1; on++) {
+            g_perf_desc_recycle = on;
+            handle_allocs = 0;
+            const u64 before = scan_ops + scan_marked;
+            invoke("nvnQueueSubmitCommands", queue, n, array, 0, 0);
+            assert(handle_allocs == (!on || n > 64));
+            if (!i && !on) per_list = scan_ops + scan_marked - before;
+            assert(per_list && scan_ops + scan_marked - before == per_list * n);
+            assert(q->pending.handle_count == n);
+            for (u32 j = 0; j < n; j++) assert(q->pending.handles[j] == handle);
+            nvn_frame_release(&q->pending, &lists);
+        }
+    }
+    g_perf_desc_recycle = 0;
+    g_perf_probes = 0;
+    assert(nvn_objtab_remove(&objs, queue));
+}
+
 int main(void) {
     g_mem = guest;
     g_as_size = 1ull << 32;
@@ -776,6 +812,7 @@ int main(void) {
         u64 handle = record_commands(cb);
         const NvnOpList* list = nvn_list_find(&lists, handle);
         check_stream(list);
+        if (!enabled) submit_sizes(handle);
         replay(list, enabled ? 3 : 0, 0);
         if (enabled) {
             test_asagiri_jobs(handle);

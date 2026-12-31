@@ -4909,6 +4909,8 @@ static int range_owned(u64 gva, u64 len) {
    (temporal.c, SNX_ARCEUS_UPSCALER=spatial), vk_lock held */
 int vk_buf_owned(u64 gva, u64 len) { return range_owned(gva, len); }
 
+#include "nx/gpu/vk/vcache.inc"
+
 /* vk_guest_read consumes the bytes on the GPU. Resolve other producers first, then use the
    same source and frame holds as a read-only binding. Never overlay a second GPU writer on
    top of the owned-memory copies that cpu_read may record. */
@@ -5688,6 +5690,7 @@ u64 vk_buf_reclaim(u32 before, u64 want) {
         drop_own(i); /* the entry stays: its range is copied into a buffer again when next read */
         vk_defer_bytes(g_vb[i].len);
     }
+    if (freed < want && (g_perf_vcache & VK_VCACHE_ON)) freed += vk_vcache_reclaim(before, want - freed);
     return freed;
 }
 void vk_buf_stats(u32* count, u64* bytes) {
@@ -5747,6 +5750,7 @@ void vk_buf_frame(void) {
 
 /* a save state's load: every buffer kept of guest memory goes, and their host addresses with it */
 void vk_buf_forget_all(void) {
+    vk_vcache_shutdown();
     if (g_perf_small & PSM_HELD_EXACT) memset(g_held_exact, 0, sizeof g_held_exact);
     vk_buf_writable_abort();
     u32 i;

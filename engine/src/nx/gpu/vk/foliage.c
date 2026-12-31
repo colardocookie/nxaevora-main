@@ -88,6 +88,19 @@ enum {
     FOLIAGE_SKIP_COUNT
 };
 
+/* One submission slot's direct-path foliage objects, owned by AsagiriEffectSlot and destroyed directly at slot
+   retire or shutdown. Replaced pipelines stay alive on the retire list until the slot is destroyed. */
+struct FoliageDirectSlot {
+    VkSampler sampler;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout pl;
+    VkPipeline pipe;
+    VkPipeline pipe_debug;
+    VkFormat format;
+    VkPipeline* retired_pipes;
+    uint32_t retired_pipe_count, retired_pipe_cap;
+};
+
 static struct {
     int frame_valid;
     uint32_t frame;
@@ -317,7 +330,7 @@ static VkPipelineLayout foliage_pl_make(VkDescriptorSetLayout dsl) {
 /* The apply's fragment pass into the scene colour. The light adds (source ONE, destination ONE), so the pass never reads
    the colour; the alpha is kept (source ZERO, destination ONE). The debug pass has no blend and writes the three colour
    parts only, so its grey replaces the scene colour and the scene alpha stays. */
-static VkPipeline foliage_pipe_make(VkFormat fmt, int debug) {
+static VkPipeline foliage_pipe_make(VkPipelineLayout pl, VkFormat fmt, int debug) {
     VkPipelineShaderStageCreateInfo st[2] = {{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                               .stage = VK_SHADER_STAGE_VERTEX_BIT,
                                               .pName = "main"},
@@ -367,7 +380,7 @@ static VkPipeline foliage_pipe_make(VkFormat fmt, int debug) {
                                        .pMultisampleState = &ms,
                                        .pColorBlendState = &cb,
                                        .pDynamicState = &ds,
-                                       .layout = g_foliage.pl};
+                                       .layout = pl};
     VkShaderModule vs = vk_module_spv(post_vs_spv, (size_t)(post_vs_spv_size / 4));
     VkShaderModule fs = vk_module_spv(foliage_apply_spv, (size_t)(foliage_apply_spv_size / 4));
     st[0].module = vs;
@@ -435,27 +448,35 @@ static void foliage_objects_free(void) {
     vk_defer_call(foliage_hold_destroy_deferred, hold);
 }
 
+/* One linear clamp-to-edge sampler for the pass's sampled inputs. 0 when it cannot be made. */
+static int foliage_sampler_make(VkSampler* out) {
+    if (!out) return 0;
+    *out = VK_NULL_HANDLE;
+    VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                               .magFilter = VK_FILTER_LINEAR,
+                               .minFilter = VK_FILTER_LINEAR,
+                               .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                               .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                               .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                               .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                               .minLod = 0.0f,
+                               .maxLod = 0.0f};
+    if (!VK_OK(vkCreateSampler(g_vk.dev, &sci, NULL, out))) {
+        *out = VK_NULL_HANDLE;
+        return 0;
+    }
+    return 1;
+}
+
 /* The sampler, the set layout, the pipeline layout and the pipeline of the scene format, made on demand. 0 when one
    cannot be made. */
 static int foliage_objects(VkFormat fmt) {
-    if (!g_foliage.sampler) {
-        VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-                                   .magFilter = VK_FILTER_LINEAR,
-                                   .minFilter = VK_FILTER_LINEAR,
-                                   .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
-                                   .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                   .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                   .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                   .minLod = 0.0f,
-                                   .maxLod = 0.0f};
-        if (!VK_OK(vkCreateSampler(g_vk.dev, &sci, NULL, &g_foliage.sampler))) g_foliage.sampler = VK_NULL_HANDLE;
-        if (!g_foliage.sampler) return 0;
-    }
+    if (!g_foliage.sampler && !foliage_sampler_make(&g_foliage.sampler)) return 0;
     if (!g_foliage.dsl && !(g_foliage.dsl = foliage_dsl_make())) return 0;
     if (!g_foliage.pl && !(g_foliage.pl = foliage_pl_make(g_foliage.dsl))) return 0;
     if (g_foliage.pipe && g_foliage.pipe_debug && g_foliage.format == fmt) return 1;
-    VkPipeline pipe = foliage_pipe_make(fmt, 0);
-    VkPipeline pipe_debug = foliage_pipe_make(fmt, 1);
+    VkPipeline pipe = foliage_pipe_make(g_foliage.pl, fmt, 0);
+    VkPipeline pipe_debug = foliage_pipe_make(g_foliage.pl, fmt, 1);
     if (!pipe || !pipe_debug) {
         if (pipe) vkDestroyPipeline(g_vk.dev, pipe, NULL);
         if (pipe_debug) vkDestroyPipeline(g_vk.dev, pipe_debug, NULL);
@@ -469,11 +490,11 @@ static int foliage_objects(VkFormat fmt) {
     return 1;
 }
 
-static void foliage_set_write_views(VkDescriptorSet set, const VkImageView views[4]) {
+static void foliage_set_write_views(VkDescriptorSet set, VkSampler sampler, const VkImageView views[4]) {
     VkDescriptorImageInfo di[4];
     VkWriteDescriptorSet wr[4];
     for (u32 i = 0; i < 4; ++i) {
-        di[i] = (VkDescriptorImageInfo){g_foliage.sampler, views[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        di[i] = (VkDescriptorImageInfo){sampler, views[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         wr[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                        .dstSet = set,
                                        .dstBinding = i,
@@ -523,7 +544,7 @@ static int foliage_record(Surf* scene, Surf* depth) {
     memcpy(uniform.camera, g_foliage.lit.camera, 3 * sizeof uniform.camera[0]);
     memcpy(scene_bytes, &uniform, sizeof uniform);
     const VkImageView views[4] = {albedo_view, normal_view, depth_view, shadow_view};
-    foliage_set_write_views(set, views);
+    foliage_set_write_views(set, g_foliage.sampler, views);
     vk_set_write_ubo(set, FOLIAGE_SCENE_BINDING, scene_buf, scene_off, sizeof uniform);
     float strength;
     __atomic_load((const float*)&g_settings.foliage_light_strength, &strength, __ATOMIC_RELAXED);
@@ -694,4 +715,329 @@ void vk_foliage_free(void) {
     g_foliage.had_capture = 0;
     g_foliage.had_inject = 0;
     g_foliage.had_match = 0;
+}
+
+/* One borrowed target during an Asagiri effect point: its tracked layout and the view of its image. */
+typedef struct {
+    VkImage image;
+    VkImageLayout entry, cur;
+    VkImageAspectFlags aspect;
+    VkImageView view;
+    int tracked;
+} FoliageDirectTarget;
+
+#define FOLIAGE_DIRECT_SRC_ACCESS (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT)
+
+/* The direct-path state of the active slot; created on first use inside the slot. Caller holds g_asagiri_effect_lock. */
+static struct FoliageDirectSlot* foliage_direct_slot_ensure(AsagiriEffectSlot* slot) {
+    if (!slot) return NULL;
+    if (slot->foliage_direct) return slot->foliage_direct;
+    struct FoliageDirectSlot* d = calloc(1, sizeof *d);
+    if (!d) {
+        LOG_LIMIT(1, "foliage: no memory for the direct foliage slot\n");
+        return NULL;
+    }
+    d->format = VK_FORMAT_UNDEFINED;
+    slot->foliage_direct = d;
+    return d;
+}
+
+/* Puts a replaced direct-path pipeline on the slot's retire list: it stays alive until the slot is destroyed. */
+static void foliage_direct_retire_pipeline(struct FoliageDirectSlot* d, VkPipeline pipe) {
+    if (!d || !pipe) return;
+    if (d->retired_pipe_count == d->retired_pipe_cap) {
+        const uint32_t cap = d->retired_pipe_cap ? d->retired_pipe_cap * 2u : 8u;
+        VkPipeline* grown = realloc(d->retired_pipes, cap * sizeof *grown);
+        if (!grown) {
+            LOG_LIMIT(1, "foliage: no memory to retire the old direct pipeline, it is leaked\n");
+            return;
+        }
+        d->retired_pipes = grown;
+        d->retired_pipe_cap = cap;
+    }
+    d->retired_pipes[d->retired_pipe_count++] = pipe;
+}
+
+/* The direct slot's sampler, layouts and pipelines of the scene format, made on demand. 0 on failure. */
+static int foliage_direct_objects(struct FoliageDirectSlot* d, VkFormat fmt) {
+    if (!d) return 0;
+    if (!d->sampler && !foliage_sampler_make(&d->sampler)) return 0;
+    if (!d->dsl && !(d->dsl = foliage_dsl_make())) return 0;
+    if (!d->pl && !(d->pl = foliage_pl_make(d->dsl))) return 0;
+    if (d->pipe && d->pipe_debug && d->format == fmt) return 1;
+    VkPipeline pipe = foliage_pipe_make(d->pl, fmt, 0);
+    VkPipeline pipe_debug = foliage_pipe_make(d->pl, fmt, 1);
+    if (!pipe || !pipe_debug) {
+        if (pipe) vkDestroyPipeline(g_vk.dev, pipe, NULL);
+        if (pipe_debug) vkDestroyPipeline(g_vk.dev, pipe_debug, NULL);
+        return 0;
+    }
+    foliage_direct_retire_pipeline(d, d->pipe);
+    foliage_direct_retire_pipeline(d, d->pipe_debug);
+    d->pipe = pipe;
+    d->pipe_debug = pipe_debug;
+    d->format = fmt;
+    return 1;
+}
+
+/* Destroys the direct-path objects of one submission slot with direct Vulkan destroys. */
+void vk_foliage_direct_slot_destroy(struct FoliageDirectSlot* d) {
+    if (!d) return;
+    if (d->pipe) vkDestroyPipeline(g_vk.dev, d->pipe, NULL);
+    if (d->pipe_debug) vkDestroyPipeline(g_vk.dev, d->pipe_debug, NULL);
+    for (uint32_t i = 0; i < d->retired_pipe_count; i++)
+        if (d->retired_pipes[i]) vkDestroyPipeline(g_vk.dev, d->retired_pipes[i], NULL);
+    free(d->retired_pipes);
+    if (d->pl) vkDestroyPipelineLayout(g_vk.dev, d->pl, NULL);
+    if (d->dsl) vkDestroyDescriptorSetLayout(g_vk.dev, d->dsl, NULL);
+    if (d->sampler) vkDestroySampler(g_vk.dev, d->sampler, NULL);
+    free(d);
+}
+
+/* One transition of an image with a barrier recorded straight into cb. */
+static void foliage_direct_barrier(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect,
+                                   VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkImageLayout from,
+                                   VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access, VkImageLayout to) {
+    VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                               .srcStageMask = src_stage,
+                               .srcAccessMask = src_access,
+                               .dstStageMask = dst_stage,
+                               .dstAccessMask = dst_access,
+                               .oldLayout = from,
+                               .newLayout = to,
+                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .image = img,
+                               .subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, 1}};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                          .imageMemoryBarrierCount = 1,
+                          .pImageMemoryBarriers = &b};
+    vkCmdPipelineBarrier2(cb, &d);
+}
+
+/* Moves a borrowed target to a layout for a direct use and remembers its current layout. */
+static void foliage_direct_target_use(VkCommandBuffer cb, FoliageDirectTarget* target, VkImageLayout want,
+                                      VkPipelineStageFlags2 stage, VkAccessFlags2 access) {
+    if (!target->tracked || target->cur == want) return;
+    foliage_direct_barrier(cb, target->image, target->aspect, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           FOLIAGE_DIRECT_SRC_ACCESS, target->cur, stage, access, want);
+    target->cur = want;
+}
+
+/* Returns a borrowed target to the layout it had on entry, when the pass moved it. */
+static void foliage_direct_target_restore(VkCommandBuffer cb, FoliageDirectTarget* target) {
+    if (!target->tracked || target->cur == target->entry) return;
+    foliage_direct_barrier(cb, target->image, target->aspect, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           FOLIAGE_DIRECT_SRC_ACCESS, target->cur, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           FOLIAGE_DIRECT_SRC_ACCESS, target->entry);
+    target->cur = target->entry;
+}
+
+/* 1 when the scene colour format is known and can blend, as the foliage pass requires. */
+static int foliage_direct_color_format_ok(VkFormat fmt) {
+    if (fmt == VK_FORMAT_UNDEFINED) return 0;
+    VkFormatProperties props;
+    memset(&props, 0, sizeof props);
+    vkGetPhysicalDeviceFormatProperties(g_vk.phys, fmt, &props);
+    return (props.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+}
+
+int vk_foliage_record_direct(VkCommandBuffer cb, const AsagiriEffectTargets* t, const AsagiriEffectFrameState* s) {
+    if (!cb || !t || !s || !s->valid) {
+        LOG_LIMIT(1, "foliage: direct record skipped: missing command buffer, targets or frame state\n");
+        return 0;
+    }
+    if (!vk_foliage_on()) return 0;
+    const AsagiriEffectFoliageLit* lit = &s->foliage_lit;
+    if (!lit->valid) {
+        LOG_LIMIT(1, "foliage: direct record skipped: the lit draw state is missing\n");
+        return 0;
+    }
+    const AsagiriEffectTarget* sc = &t->scene_color;
+    const AsagiriEffectTarget* sd = &t->scene_depth;
+    const AsagiriEffectTarget* na = &t->gbuffer_albedo;
+    const AsagiriEffectTarget* nn = &t->gbuffer_normal;
+    const AsagiriEffectTarget* sh = &t->shadow_mask;
+    if (!sc->valid || !sd->valid || !na->valid || !nn->valid || !sh->valid || !sc->image || !sd->image ||
+        !na->image || !nn->image || !sh->image || !sc->width || !sc->height || !sd->width || !sd->height ||
+        !na->width || !na->height || !nn->width || !nn->height || !sh->width || !sh->height) {
+        LOG_LIMIT(1, "foliage: direct record skipped: a required target is missing or has no extent\n");
+        return 0;
+    }
+    if (sc->format == VK_FORMAT_UNDEFINED || sd->format == VK_FORMAT_UNDEFINED ||
+        na->format == VK_FORMAT_UNDEFINED || nn->format == VK_FORMAT_UNDEFINED ||
+        sh->format == VK_FORMAT_UNDEFINED) {
+        LOG_LIMIT(1, "foliage: direct record skipped: a target format is unknown\n");
+        return 0;
+    }
+    if (!foliage_direct_color_format_ok(sc->format)) {
+        LOG_LIMIT(1, "foliage: direct record skipped: the scene colour format cannot blend\n");
+        return 0;
+    }
+    if (sc->layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR || sd->layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
+        na->layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR || nn->layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
+        sh->layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+        LOG_LIMIT(1, "foliage: direct record skipped: a target is in the present layout\n");
+        return 0;
+    }
+    if (sc->width != sd->width || sc->height != sd->height) {
+        LOG_LIMIT(1, "foliage: direct record skipped: the scene color and depth targets are of different sizes\n");
+        return 0;
+    }
+    if (na->width != sc->width || na->height != sc->height) {
+        LOG_LIMIT(1, "foliage: direct record skipped: the albedo target is not the scene size\n");
+        return 0;
+    }
+    if (nn->width != sc->width || nn->height != sc->height) {
+        LOG_LIMIT(1, "foliage: direct record skipped: the normal target is not the scene size\n");
+        return 0;
+    }
+    if (sc->image == sd->image || sc->image == na->image || sc->image == nn->image ||
+        sc->image == sh->image || sd->image == na->image || sd->image == nn->image ||
+        sd->image == sh->image || na->image == nn->image || na->image == sh->image ||
+        nn->image == sh->image) {
+        LOG_LIMIT(1, "foliage: direct record skipped: two targets share one image\n");
+        return 0;
+    }
+    if (!foliage_viewport_ok(lit->viewport)) {
+        LOG_LIMIT(1, "foliage: direct record skipped: the captured viewport has no area\n");
+        return 0;
+    }
+    if (!isfinite(lit->normal_scale) || lit->normal_scale == 0.0f ||
+        !foliage_light_ok(lit->colour, lit->intensity)) {
+        LOG_LIMIT(1, "foliage: direct record skipped: the captured light values are not usable\n");
+        return 0;
+    }
+    AsagiriEffectCtx* ctx = asagiri_effects_ctx();
+    AsagiriEffectSlot* slot = asagiri_effects_active_slot(ctx);
+    if (!slot) {
+        LOG_LIMIT(1, "foliage: direct record skipped: there is no active submission slot\n");
+        return 0;
+    }
+    struct FoliageDirectSlot* d = foliage_direct_slot_ensure(slot);
+    if (!d) return 0;
+    if (!foliage_direct_objects(d, sc->format)) {
+        LOG_LIMIT(1, "foliage: direct record skipped: the pipelines could not be made\n");
+        return 0;
+    }
+    const VkImageView color_view = asagiri_effects_view(ctx, sc->image, sc->format, VK_IMAGE_ASPECT_COLOR_BIT);
+    const VkImageView depth_view = asagiri_effects_view(ctx, sd->image, sd->format, VK_IMAGE_ASPECT_DEPTH_BIT);
+    const VkImageView albedo_view = asagiri_effects_view(ctx, na->image, na->format, VK_IMAGE_ASPECT_COLOR_BIT);
+    const VkImageView normal_view = asagiri_effects_view(ctx, nn->image, nn->format, VK_IMAGE_ASPECT_COLOR_BIT);
+    const VkImageView shadow_view = asagiri_effects_view(ctx, sh->image, sh->format, VK_IMAGE_ASPECT_COLOR_BIT);
+    if (!color_view || !depth_view || !albedo_view || !normal_view || !shadow_view) {
+        LOG_LIMIT(1, "foliage: direct record skipped: an image view could not be made\n");
+        return 0;
+    }
+    VkDescriptorSet set = asagiri_effects_desc_alloc(ctx, d->dsl);
+    if (!set) {
+        LOG_LIMIT(1, "foliage: direct record skipped: the descriptor set could not be allocated\n");
+        return 0;
+    }
+    FoliageScene uniform;
+    memset(&uniform, 0, sizeof uniform);
+    memcpy(uniform.world, lit->world, sizeof uniform.world);
+    memcpy(uniform.camera, lit->camera, 3 * sizeof uniform.camera[0]);
+    VkBuffer scene_buf;
+    VkDeviceSize scene_off;
+    if (!asagiri_effects_ubo_write(ctx, &uniform, sizeof uniform, &scene_buf, &scene_off)) {
+        LOG_LIMIT(1, "foliage: direct record skipped: the uniform slice could not be written\n");
+        return 0;
+    }
+    const VkImageView views[4] = {albedo_view, normal_view, depth_view, shadow_view};
+    foliage_set_write_views(set, d->sampler, views);
+    vk_set_write_ubo(set, FOLIAGE_SCENE_BINDING, scene_buf, scene_off, sizeof uniform);
+    float strength;
+    __atomic_load((const float*)&g_settings.foliage_light_strength, &strength, __ATOMIC_RELAXED);
+    const int debug = foliage_debug_mode(__atomic_load_n(&g_settings.foliage_debug_view, __ATOMIC_RELAXED));
+    FoliagePush push;
+    memset(&push, 0, sizeof push);
+    memcpy(push.sun, lit->sun, 3 * sizeof push.sun[0]);
+    push.sun[3] = lit->intensity * strength;
+    memcpy(push.colour, lit->colour, 3 * sizeof push.colour[0]);
+    push.colour[3] = lit->normal_scale;
+    push.params[0] = FOLIAGE_DISTORTION;
+    push.params[1] = FOLIAGE_POWER;
+    push.params[2] = FOLIAGE_LEAF_WEIGHT;
+    push.params[3] = FOLIAGE_GRASS_WEIGHT;
+    const uint64_t leaf = foliage_leaf_mask();
+    const uint64_t grass = foliage_grass_mask();
+    push.leaf[0] = (uint32_t)leaf;
+    push.leaf[1] = (uint32_t)(leaf >> 32);
+    push.grass[0] = (uint32_t)grass;
+    push.grass[1] = (uint32_t)(grass >> 32);
+    memcpy(push.viewport, lit->viewport, sizeof push.viewport);
+    push.mode[0] = (uint32_t)debug;
+    const float transmission = FOLIAGE_TRANSMISSION;
+    memcpy(&push.mode[1], &transmission, sizeof transmission);
+    FoliageDirectTarget color = {.image = sc->image,
+                                 .entry = sc->layout,
+                                 .cur = sc->layout,
+                                 .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                                 .view = color_view,
+                                 .tracked = 1};
+    const int depth_has_stencil =
+        sd->format == VK_FORMAT_D24_UNORM_S8_UINT || sd->format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    FoliageDirectTarget depth = {.image = sd->image,
+                                 .entry = sd->layout,
+                                 .cur = sd->layout,
+                                 .aspect = depth_has_stencil ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                                                             : VK_IMAGE_ASPECT_DEPTH_BIT,
+                                 .view = depth_view,
+                                 .tracked = 1};
+    FoliageDirectTarget albedo = {.image = na->image,
+                                  .entry = na->layout,
+                                  .cur = na->layout,
+                                  .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                                  .view = albedo_view,
+                                  .tracked = 1};
+    FoliageDirectTarget normal = {.image = nn->image,
+                                  .entry = nn->layout,
+                                  .cur = nn->layout,
+                                  .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                                  .view = normal_view,
+                                  .tracked = 1};
+    FoliageDirectTarget shadow = {.image = sh->image,
+                                  .entry = sh->layout,
+                                  .cur = sh->layout,
+                                  .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                                  .view = shadow_view,
+                                  .tracked = 1};
+    foliage_direct_target_use(cb, &color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                              VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    foliage_direct_target_use(cb, &albedo, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    foliage_direct_target_use(cb, &normal, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    foliage_direct_target_use(cb, &depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    foliage_direct_target_use(cb, &shadow, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    VkRenderingAttachmentInfo at = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                    .imageView = color_view,
+                                    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRect2D scissor = {{0, 0}, {sc->width, sc->height}};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                          .renderArea = scissor,
+                          .layerCount = 1,
+                          .colorAttachmentCount = 1,
+                          .pColorAttachments = &at};
+    VkViewport vp = {0, 0, (float)sc->width, (float)sc->height, 0, 1};
+    vkCmdBeginRendering(cb, &ri);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, debug ? d->pipe_debug : d->pipe);
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &scissor);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->pl, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(cb, d->pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRendering(cb);
+    foliage_direct_target_restore(cb, &color);
+    foliage_direct_target_restore(cb, &depth);
+    foliage_direct_target_restore(cb, &albedo);
+    foliage_direct_target_restore(cb, &normal);
+    foliage_direct_target_restore(cb, &shadow);
+    return 1;
 }

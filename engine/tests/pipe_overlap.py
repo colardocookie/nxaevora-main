@@ -38,6 +38,7 @@ code = r'''
 #include <assert.h>
 #include <string.h>
 #include "nx/gpu/vk/pipe_overlap.h"
+#include "nx/gpu/vk/vcache.h"
 #undef __APPLE__
 ''' + cap + r'''
 _Static_assert(GP_QUERIES == 8192, "desktop");
@@ -126,6 +127,12 @@ static struct { int (*stream_incr_overlap)(u32); void (*stream_end)(void); void 
                 void (*release_need)(u64, u64); int (*release_read)(u64, void*, u64); }
     renderer = {overlap, end, run, NULL, mock_cs_mem_need, mock_gfx_mem_need, mock_release_need, mock_release_read},
     *g_renderer = &renderer;
+static int g_perf_vcache, vcache_writes;
+static void vk_vcache_before_write(u64 a, u64 n) {
+    assert(vk_depth > 0 && a == 8 && (n == 4 || !n));
+    assert(vcache_writes == needs + overwrites);
+    vcache_writes++;
+}
 #define before_write_note(...) ((void)0)
 #define vk_release_before_write(a,n) (assert((a) == 8 && (n) == 4), overwrites++)
 #define vk_release_need(a,n) (assert((a) == 8 && (n) == 4), needs++)
@@ -214,8 +221,9 @@ int main(void) {
     }
     for (int mode = 0; mode <= 7; mode++) {
         g_perf_pipe_overlap = mode;
+        g_perf_vcache = mode & 3;
         g_gpu_before_write = vkr_before_write;
-        needs = overwrites = 0;
+        vcache_writes = needs = overwrites = 0;
         asagiri_reset();
         gmem_before_write(8, 4); /* span can have holes */
         assert(needs == 1 && !overwrites);
@@ -226,6 +234,7 @@ int main(void) {
         assert(asagiri_count == 3);
         assert(asagiri_events[2].kind == ASAGIRI_WRITE && asagiri_events[2].addr == 8 && asagiri_events[2].len == 4);
         assert(!gmem_write_raw_if_changed(8, &mode, 4, NULL));
+        assert(vcache_writes == ((mode & 1) ? 3 : 0));
         assert(overwrites == (mode & 2) && needs + overwrites == 3);
         assert(asagiri_count == 4);
         assert(asagiri_events[3].kind == ASAGIRI_WRITE && asagiri_events[3].addr == 8 && asagiri_events[3].len == 4);
@@ -237,16 +246,17 @@ int main(void) {
         assert(vk_pipe_overlap_slice_now(mode, 1, 799, 100) == !(mode & 4));
         assert(vk_pipe_overlap_slice_now(mode, 1, 800, 100));
     }
+    g_perf_vcache = VK_VCACHE_ON;
     for (int overwrite = 0; overwrite <= 1; overwrite++) {
-        needs = overwrites = 0;
+        vcache_writes = needs = overwrites = 0;
         asagiri_reset();
         vkr_before_write(8, 0, overwrite);
-        assert(!needs && !overwrites);
+        assert(vcache_writes == 1 && !needs && !overwrites);
         assert(asagiri_count == 1 && asagiri_events[0].kind == ASAGIRI_READ_ALL);
     }
     /* vkr_before_write at depth 0 sends at once; at depth >= 1 reads are synchronous and writes defer until the
        outermost vk_unlock. */
-    g_perf_pipe_overlap = 0;
+    g_perf_vcache = g_perf_pipe_overlap = 0;
     for (int overwrite = 0; overwrite <= 1; overwrite++) {
         for (int locked = 0; locked <= 1; locked++) {
             vk_depth = 0;
@@ -839,7 +849,7 @@ typedef struct { int sType; VkSemaphore semaphore; u64 value; } VkSemaphoreSigna
 typedef struct { VkDevice dev; VkQueue gfx; } VkState;
 static VkState g_vk;
 typedef struct {
-    VkCommandBuffer cb;
+    VkCommandBuffer cb, ucb;
     VkSemaphoreSubmitInfo w[2], s[2];
     u32 nw, ns;
     VkSemaphore timeline;
