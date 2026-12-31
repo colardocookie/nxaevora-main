@@ -416,7 +416,6 @@ static void* asagiri_cb_memory_find_run(void* user_data, uint64_t address, uint6
     if (!run || run > max_length) return NULL;
     u8* host = gmem_host(address, run);
     if (!host) return NULL;
-    if (g_nvn_asagiri_ww_buffers) vk_ww_track_host(host, run);
     *out_length = run;
     return host;
 }
@@ -1650,7 +1649,7 @@ static int asagiri_land(void* ctx, u64 gva, u64 cpu, u64 size) {
                                  .address = gva, .length = size};
     u64 current = 0;
     asagiri_rb_profile_note(NVN_ASAGIRI_RB_OWN_WATCH_ACQ, 0, 1);
-    if (gmmu_run(gva, size, &current) != size || current != cpu || !gmem_host(gva, size) ||
+    if (gmmu_run(gva, size, &current) != size || current != cpu ||
         asagiri_range_need_read(ctx, &range) != ASAGIRI_RESULT_OK) return 0;
     const uint64_t gt0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     gpu_mem_written_cpu(cpu, size);

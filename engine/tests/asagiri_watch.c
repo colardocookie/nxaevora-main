@@ -591,6 +591,146 @@ static void drop_exact_batch_and_freelist(void) {
     free(snap);
 }
 
+static unsigned wide_land_calls;
+static u64 wide_last_cpu, wide_last_size, wide_last_gva;
+
+static int wide_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    assert(ctx == guest && size > 0);
+    __atomic_fetch_add(&wide_land_calls, 1, __ATOMIC_RELAXED);
+    wide_last_cpu = cpu;
+    wide_last_size = size;
+    wide_last_gva = gva;
+    return 1;
+}
+
+static int wide_bulk_land(void* ctx, const OwnWatchSpan* spans, size_t count, u64 range_gva, u64 range_len) {
+    (void)range_gva;
+    (void)range_len;
+    assert(ctx == guest && spans && count > 0);
+    __atomic_fetch_add(&wide_land_calls, (unsigned)count, __ATOMIC_RELAXED);
+    wide_last_cpu = spans[count - 1].cpu;
+    wide_last_size = spans[count - 1].size;
+    wide_last_gva = spans[count - 1].gva;
+    return 2;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI page_index_reader_thread(void* arg)
+#else
+static void* page_index_reader_thread(void* arg)
+#endif
+{
+    const u64 tid = (u64)(uintptr_t)arg;
+    for (u64 round = 0; round < 64; round++) {
+        const u64 base = 0x400000u + ((round * 17u + tid * 31u) & 255u) * 4096u;
+        own_watch_acquire(base + 16u, 8u);
+        own_watch_acquire(base + 24u, 8u);
+        own_watch_acquire(base + 512u, 8u);
+    }
+    return 0;
+}
+
+static void single_page_bucket_and_multi_transitions(void) {
+    OwnWatchSpan* newly = NULL;
+    size_t newly_cap = 0;
+    OwnWatchLiveSpan* snap = NULL;
+    size_t snap_cap = 0;
+    own_watch_set_acquire_bulk(wide_bulk_land);
+
+    /* 2,000 single-page spans + 50 multi-page spans: hit, miss (same bucket and empty), partial split. */
+    own_watch_begin();
+    for (u64 i = 0; i < 2000u; i++) {
+        const u64 cpu = 0x100000u + i * 4096u + 32u;
+        own_watch_write(cpu, 16u, cpu + 0x10000000u, wide_land, guest);
+    }
+    for (u64 i = 0; i < 50u; i++) {
+        const u64 cpu = 0x2000000u + i * 16384u + 2048u;
+        own_watch_write(cpu, 6144u, cpu + 0x10000000u, wide_land, guest);
+    }
+    assert(own_watch_publish(1u, &newly, &newly_cap) == 2050u && g_own_watch_any);
+
+    /* Misses on empty page and populated page offset must not land. */
+    wide_land_calls = 0;
+    own_watch_acquire(0x50000u, 8u);
+    own_watch_acquire(0x100000u + 123u * 4096u + 64u, 8u);
+    assert(wide_land_calls == 0);
+
+    /* Partial split of single-page span [a, a+16) into [a, a+8) then [a+8, a+16). */
+    const u64 s_cpu = 0x100000u + 777u * 4096u + 32u;
+    own_watch_acquire(s_cpu, 8u);
+    assert(wide_land_calls == 1 && wide_last_cpu == s_cpu && wide_last_size == 8u);
+    own_watch_acquire(s_cpu, 8u);
+    assert(wide_land_calls == 1);
+    own_watch_acquire(s_cpu + 8u, 8u);
+    assert(wide_land_calls == 2 && wide_last_cpu == s_cpu + 8u && wide_last_size == 8u);
+
+    /* Multi-page span hit on second page. */
+    const u64 m_cpu = 0x2000000u + 10u * 16384u + 2048u;
+    own_watch_acquire(m_cpu + 4096u, 8u);
+    assert(wide_land_calls == 3 && wide_last_cpu == m_cpu + 4096u && wide_last_size == 8u);
+
+    /* Drop all remaining 2,050 spans via drop_exact_batch (mixed single-page + multi-page). */
+    const size_t rem = own_watch_snapshot_live(&snap, &snap_cap);
+    assert(rem == 2050u);
+    assert(own_watch_drop_exact_batch(snap, rem) == rem && !g_own_watch_any);
+
+    /* Multi-page span trimmed down to single-page via watch_take_node (kills Mutant M6). */
+    wide_land_calls = 0;
+    own_watch_write(0x10800u, 0x1800u, 0x10010800u, wide_land, guest); /* [0x10800, 0x12000) spans pages 0x10 & 0x11 */
+    own_watch_acquire(0x10800u, 0x800u); /* trims to single-page [0x11000, 0x12000) */
+    assert(wide_land_calls == 1 && wide_last_cpu == 0x10800u && wide_last_size == 0x800u);
+    own_watch_acquire(0x10900u, 16u); /* trimmed prefix must miss */
+    assert(wide_land_calls == 1);
+    own_watch_acquire(0x11100u, 16u); /* surviving single-page tail must hit */
+    assert(wide_land_calls == 2 && wide_last_cpu == 0x11100u && wide_last_size == 16u);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    /* Single-page span grown across 4 KiB boundary via watch_append_dedup tail coalesce (kills Mutant M7). */
+    wide_land_calls = 0;
+    own_watch_write(0x20f00u, 0x100u, 0x10020f00u, wide_land, guest); /* single-page [0x20f00, 0x21000) */
+    own_watch_write(0x21000u, 0x200u, 0x10021000u, wide_land, guest); /* coalesces to multi-page [0x20f00, 0x21200) */
+    own_watch_acquire(0x21080u, 16u); /* second page MUST hit via multi-page index */
+    assert(wide_land_calls == 1 && wide_last_cpu == 0x21080u && wide_last_size == 16u);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    /* Concurrent TSan stress: publisher publishing single-page + multi-page spans while 2 readers acquire. */
+    own_watch_set_acquire_bulk(NULL);
+#ifdef _WIN32
+    HANDLE r1 = CreateThread(NULL, 0, page_index_reader_thread, (void*)(uintptr_t)1, 0, NULL);
+    HANDLE r2 = CreateThread(NULL, 0, page_index_reader_thread, (void*)(uintptr_t)2, 0, NULL);
+    assert(r1 && r2);
+#else
+    pthread_t r1, r2;
+    assert(!pthread_create(&r1, NULL, page_index_reader_thread, (void*)(uintptr_t)1));
+    assert(!pthread_create(&r2, NULL, page_index_reader_thread, (void*)(uintptr_t)2));
+#endif
+    for (u64 round = 0; round < 32; round++) {
+        own_watch_begin();
+        for (u64 k = 0; k < 16; k++) {
+            const u64 base = 0x400000u + ((round * 16u + k) & 255u) * 4096u;
+            own_watch_write(base + 16u, 16u, base + 0x20000010u, wide_land, guest);
+        }
+        own_watch_write(0x400000u + (round & 15u) * 8192u + 500u, 4200u, 0x20400000u + (round & 15u) * 8192u + 500u,
+                        wide_land, guest);
+        (void)own_watch_publish(100u + (u32)round, &newly, &newly_cap);
+    }
+#ifdef _WIN32
+    assert(WaitForSingleObject(r1, INFINITE) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(r2, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(r1);
+    CloseHandle(r2);
+#else
+    assert(!pthread_join(r1, NULL) && !pthread_join(r2, NULL));
+#endif
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    free(newly);
+    free(snap);
+}
+
 int main(void) {
     partial_access();
     submission();
@@ -605,5 +745,6 @@ int main(void) {
     page_granular_region_filter_and_bounds();
     reverse_scan_split_and_reinsert();
     drop_exact_batch_and_freelist();
+    single_page_bucket_and_multi_transitions();
     return 0;
 }

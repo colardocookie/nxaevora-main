@@ -238,13 +238,25 @@ static void sweep_tracked_test(void) {
         assert(g_wleaf_seen[0] == 0 && g_wleaf_done[0] == 0);
         write_at = g_mem + 2u * SUB;
         assert(vk_written_since(g_mem + 2u * SUB, 4096u, 200u) == 1 && calls == 4);
-        /* Sub-leaf gap <= 1 coalescing (sub 0 and sub 2 of leaf 2 -> one 3*SUB = 192 KiB scan). */
+        /* Sub-leaf gap <= 24 coalescing (W10-C1 T7): sub 0 + sub 20 (gap=19 <= 24) merge into 21*SUB,
+           sub 60 (gap=39 > 24) stays a separate 1*SUB scan; dirty pages in untracked gap [1..19] are filtered out. */
         calls = 0;
         vk_ww_track_reset();
         vk_ww_track_host(g_mem + 2u * LEAF, 4096u);
-        vk_ww_track_host(g_mem + 2u * LEAF + 2u * SUB, 4096u);
-        assert(vk_ww_sweep_tracked(g_wclock, 0, 1, NULL, NULL, 0, NULL, NULL) == 1);
-        assert(calls == 1 && sizes[0] == 3u * SUB);
+        vk_ww_track_host(g_mem + 2u * LEAF + 20u * SUB, 4096u);
+        vk_ww_track_host(g_mem + 2u * LEAF + 60u * SUB, 4096u);
+        const u32 c_gap = g_wclock;
+        vk_mem_changed(2u * LEAF, 4096u);
+        vk_mem_changed(2u * LEAF + 10u * SUB, 4096u); /* untracked gap page: MUST NOT emit */
+        vk_mem_changed(2u * LEAF + 20u * SUB, 4096u);
+        write_at = g_mem + 2u * LEAF + 60u * SUB;
+        wr_count = 0;
+        assert(vk_ww_sweep_tracked(c_gap, 1, 1, NULL, NULL, 0, wr_cb, NULL) == 1);
+        assert(!write_at && calls == 2 && sizes[0] == 21u * SUB && sizes[1] == SUB);
+        assert(wr_count == 3);
+        assert(wr_runs[0].at == 2u * LEAF && wr_runs[0].n == 4096u);
+        assert(wr_runs[1].at == 2u * LEAF + 20u * SUB && wr_runs[1].n == 4096u);
+        assert(wr_runs[2].at == 2u * LEAF + 60u * SUB && wr_runs[2].n == 4096u);
         /* Targeted vk_ww_sweep_hosts_sub scans ONLY the 64 KiB sub-leaf without bumping g_ww_epoch or g_wleaf_seen. */
         const u32 ep_before = g_ww_epoch;
         const u32 ck_before = g_wclock;

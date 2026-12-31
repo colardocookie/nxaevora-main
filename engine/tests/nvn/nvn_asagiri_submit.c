@@ -1935,11 +1935,13 @@ static void test_ww_buffers(void) {
     mock_gmmu_aliases_batch_calls = 0;
     mock_range_write_calls = 0;
     mock_bulk_write_count = 0;
-    /* Track pages 0x100000..0x102000 via memory_find and verify memory_find_run also tracks when WW_BUFFERS=1.
+    /* Track pages 0x100000..0x102000 via memory_find while verifying memory_find_run does NOT track (W10-C2).
        Leave page 0x104000 (slot 2) UNTRACKED to verify unseen GPU-written spans still invalidate via dirty_lazy! */
     uint64_t found_run = 0;
     CHECK(asagiri_cb_memory_find(NULL, 0x100000u, 0x1000u) != NULL);
     CHECK(asagiri_cb_memory_find_run(NULL, 0x101000u, 0x1000u, &found_run) != NULL && found_run == 0x1000u);
+    CHECK(mock_ww_track_calls == 1);
+    CHECK(asagiri_cb_memory_find(NULL, 0x101000u, 0x1000u) != NULL);
     CHECK(mock_ww_track_calls == 2);
     /* Frame 1 establishes g_asagiri_ww_buf_clock = 300 with 1 vk_ww_sweep_tracked call and 0 invalidations. */
     CHECK(nvn_asagiri_submit_frame(&handle, 1, 1) == 1);
@@ -2078,6 +2080,25 @@ static void test_ww_buffers(void) {
     CHECK(mock_range_write_calls == 1);
     CHECK(mock_range_write_log[0].address == ASAGIRI_RANGE_ALL_ADDRESS &&
           mock_range_write_log[0].length == ASAGIRI_RANGE_ALL_LENGTH);
+    nvn_asagiri_shutdown();
+
+    /* Case 4b (W10-C2 T8 / kills Mutant M8): memory_find_run is readback-only and MUST NOT call vk_ww_track_host,
+       while memory_find DOES track the page for WW_BUFFERS=1. */
+    __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
+    g_nvn_asagiri_ww_buffers = 1;
+    g_nvn_asagiri_lazy_watch = 1;
+    start_asagiri();
+    mock_gmmu_runs[0] = (GmmuRunSpan){0x104000u, 0x104000u, 0x1000u};
+    mock_gmmu_runs_n = 1;
+    mock_ww_track_calls = 0;
+    memset(mock_ww_tracked_pages, 0, sizeof mock_ww_tracked_pages);
+    uint64_t find_run_len = 0;
+    void* run_ptr = asagiri_cb_memory_find_run(NULL, 0x104000u, 0x1000u, &find_run_len);
+    CHECK(run_ptr == mock_gmem_ptr_buffer + 0x2000u && find_run_len == 0x1000u);
+    CHECK(mock_ww_track_calls == 0 && mock_ww_tracked_pages[2] == 0);
+    void* find_ptr = asagiri_cb_memory_find(NULL, 0x104000u, 0x1000u);
+    CHECK(find_ptr == mock_gmem_ptr_buffer + 0x2000u);
+    CHECK(mock_ww_track_calls == 1 && mock_ww_tracked_pages[2] == 1);
     nvn_asagiri_shutdown();
 
     __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);

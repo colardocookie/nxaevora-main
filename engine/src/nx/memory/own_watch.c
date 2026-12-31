@@ -17,7 +17,9 @@ typedef struct Watch {
     void* ctx;
     u32 wseen;
     size_t bound_idx;
+    size_t multi_idx;
     struct Watch *prev, *next;
+    struct Watch *pg_prev, *pg_next;
 } Watch;
 
 typedef struct {
@@ -38,6 +40,10 @@ enum {
     LIVE_REGION_SHIFT = 12,
     LIVE_REGION_SLOTS = 262144,
     LIVE_REGION_MASK = LIVE_REGION_SLOTS - 1,
+    LIVE_PAGE_BUCKETS = 4096,
+    LIVE_PAGE_MASK = LIVE_PAGE_BUCKETS - 1,
+    LIVE_MULTI_SLOTS = 16384,
+    LIVE_MULTI_MASK = LIVE_MULTI_SLOTS - 1,
     LIVE_EXACT_MIN_CAP = 256,
     WATCH_FREE_MAX = 4096,
 };
@@ -65,6 +71,11 @@ static LiveExactTab live_exact;
 static LiveBound* live_bounds;
 static Watch** live_vec;
 static size_t live_bounds_count, live_bounds_cap;
+static Watch* live_page_head[LIVE_PAGE_BUCKETS];
+static LiveBound* live_multi_bounds;
+static Watch** live_multi_vec;
+static size_t live_multi_count, live_multi_cap;
+static u32 live_multi_region[LIVE_MULTI_SLOTS];
 static int live_has_alias;
 static u64 live_insert_gen;
 static int g_watch_profile_on;
@@ -271,6 +282,76 @@ static void live_bounds_remove(Watch* w) {
     w->bound_idx = SIZE_MAX;
 }
 
+static inline int watch_is_single_page(u64 lo, u64 hi) {
+    return hi > lo && (lo >> 12) == ((hi - 1u) >> 12);
+}
+
+static inline size_t live_page_bucket(u64 page) {
+    return (size_t)(((page * UINT64_C(0x9e3779b97f4a7c15)) >> 52) & LIVE_PAGE_MASK);
+}
+
+static void live_multi_region_add(u64 lo, u64 hi, u32 delta) {
+    if (lo >= hi) return;
+    const u64 r0 = lo >> 12;
+    const u64 r1 = (hi - 1u) >> 12;
+    if (r1 - r0 >= LIVE_MULTI_SLOTS) {
+        for (size_t r = 0; r < LIVE_MULTI_SLOTS; r++) live_multi_region[r] += delta;
+        return;
+    }
+    for (u64 r = r0; r <= r1; r++) live_multi_region[r & LIVE_MULTI_MASK] += delta;
+}
+
+static void live_page_index_add(Watch* w) {
+    if (watch_is_single_page(w->cpu, w->end)) {
+        const size_t b = live_page_bucket(w->cpu >> 12);
+        Watch* head = live_page_head[b];
+        w->pg_prev = NULL;
+        w->pg_next = head;
+        if (head) head->pg_prev = w;
+        live_page_head[b] = w;
+        w->multi_idx = SIZE_MAX;
+        return;
+    }
+    w->pg_prev = w->pg_next = NULL;
+    if (live_multi_count == live_multi_cap) {
+        const size_t next_cap = live_multi_cap ? live_multi_cap * 2u : 64u;
+        if (next_cap > SIZE_MAX / sizeof *live_multi_bounds || next_cap > SIZE_MAX / sizeof *live_multi_vec)
+            fatal("Out of memory tracking an Asagiri GPU write");
+        LiveBound* nb = realloc(live_multi_bounds, next_cap * sizeof *nb);
+        if (!nb) fatal("Out of memory tracking an Asagiri GPU write");
+        live_multi_bounds = nb;
+        Watch** nv = realloc(live_multi_vec, next_cap * sizeof *nv);
+        if (!nv) fatal("Out of memory tracking an Asagiri GPU write");
+        live_multi_vec = nv;
+        live_multi_cap = next_cap;
+    }
+    const size_t idx = live_multi_count++;
+    live_multi_bounds[idx] = (LiveBound){w->cpu, w->end};
+    live_multi_vec[idx] = w;
+    w->multi_idx = idx;
+    live_multi_region_add(w->cpu, w->end, 1u);
+}
+
+static void live_page_index_remove(Watch* w) {
+    if (w->multi_idx == SIZE_MAX) {
+        const size_t b = live_page_bucket(w->cpu >> 12);
+        if (w->pg_prev) w->pg_prev->pg_next = w->pg_next;
+        else live_page_head[b] = w->pg_next;
+        if (w->pg_next) w->pg_next->pg_prev = w->pg_prev;
+        w->pg_prev = w->pg_next = NULL;
+        return;
+    }
+    const size_t idx = w->multi_idx;
+    const size_t last = --live_multi_count;
+    if (idx != last) {
+        live_multi_bounds[idx] = live_multi_bounds[last];
+        live_multi_vec[idx] = live_multi_vec[last];
+        live_multi_vec[idx]->multi_idx = idx;
+    }
+    w->multi_idx = SIZE_MAX;
+    live_multi_region_add(w->cpu, w->end, (u32)-1);
+}
+
 static void live_link_node(Watch* w) {
     w->prev = live.tail;
     w->next = NULL;
@@ -281,11 +362,13 @@ static void live_link_node(Watch* w) {
     live_insert_gen++;
     live_exact_insert(w);
     live_bounds_push(w);
+    live_page_index_add(w);
     live_region_add(w->cpu, w->end, 1u);
 }
 
 static void live_unlink_node(Watch* w) {
     live_exact_remove(w);
+    live_page_index_remove(w);
     live_bounds_remove(w);
     live_region_add(w->cpu, w->end, (u32)-1);
     if (w->prev) w->prev->next = w->next;
@@ -391,15 +474,17 @@ static int watch_take_node(WatchQueue* queue, Watch* w, int is_live, u64 lo, u64
     const u64 gva = w->gva + (a - w->cpu);
     if (replacement && (replacement->gva + (a - lo) != gva || replacement->ctx != w->ctx ||
                         replacement->land != w->land)) return 0;
-    if (out) *out = (Watch){a, b, gva, w->land, w->ctx, w->wseen, SIZE_MAX, NULL, NULL};
+    if (out) *out = (Watch){a, b, gva, w->land, w->ctx, w->wseen, SIZE_MAX, SIZE_MAX, NULL, NULL, NULL, NULL};
     if (is_live) {
         live_exact_remove(w);
+        live_page_index_remove(w);
         live_region_add(w->cpu, w->end, (u32)-1);
     }
     if (a > w->cpu) {
         if (b < w->end) {
             Watch* right = is_live ? watch_alloc_locked() : watch_new();
-            *right = (Watch){b, w->end, w->gva + (b - w->cpu), w->land, w->ctx, w->wseen, SIZE_MAX, w, w->next};
+            *right = (Watch){b, w->end, w->gva + (b - w->cpu), w->land, w->ctx, w->wseen, SIZE_MAX, SIZE_MAX, w,
+                             w->next, NULL, NULL};
             if (w->next) w->next->prev = right;
             w->next = right;
             if (queue->tail == w) queue->tail = right;
@@ -407,6 +492,7 @@ static int watch_take_node(WatchQueue* queue, Watch* w, int is_live, u64 lo, u64
             if (is_live) {
                 live_exact_insert(right);
                 live_bounds_push(right);
+                live_page_index_add(right);
                 live_region_add(right->cpu, right->end, 1u);
             }
         }
@@ -414,6 +500,7 @@ static int watch_take_node(WatchQueue* queue, Watch* w, int is_live, u64 lo, u64
         if (is_live) {
             live_exact_insert(w);
             live_bounds[w->bound_idx] = (LiveBound){w->cpu, w->end};
+            live_page_index_add(w);
             live_region_add(w->cpu, w->end, 1u);
         }
     } else if (b < w->end) {
@@ -422,6 +509,7 @@ static int watch_take_node(WatchQueue* queue, Watch* w, int is_live, u64 lo, u64
         if (is_live) {
             live_exact_insert(w);
             live_bounds[w->bound_idx] = (LiveBound){w->cpu, w->end};
+            live_page_index_add(w);
             live_region_add(w->cpu, w->end, 1u);
         }
     } else {
@@ -457,7 +545,7 @@ static int watch_take(WatchQueue* queue, u64 lo, u64 hi, const Watch* replacemen
 
 static void watch_append_dedup(WatchQueue* queue, u64 cpu, u64 end, u64 gva, OwnWatchLand land, void* ctx, u32 wseen) {
     const int is_live = queue == &live;
-    const Watch added = {cpu, end, gva, land, ctx, wseen, SIZE_MAX, NULL, NULL};
+    const Watch added = {cpu, end, gva, land, ctx, wseen, SIZE_MAX, SIZE_MAX, NULL, NULL, NULL, NULL};
     /* Reading a GVA consumes its latest result. For alias writes A, B, A,
        reading A early would leave the final A clean and B in guest RAM. */
     if (!is_live || live_region_any(cpu, end)) {
@@ -468,6 +556,7 @@ static void watch_append_dedup(WatchQueue* queue, u64 cpu, u64 end, u64 gva, Own
         tail->wseen == wseen) {
         if (is_live) {
             live_exact_remove(tail);
+            live_page_index_remove(tail);
             live_region_add(tail->cpu, tail->end, (u32)-1);
         }
         tail->end = end;
@@ -475,6 +564,7 @@ static void watch_append_dedup(WatchQueue* queue, u64 cpu, u64 end, u64 gva, Own
             live_insert_gen++;
             live_exact_insert(tail);
             live_bounds[tail->bound_idx].end = end;
+            live_page_index_add(tail);
             live_region_add(tail->cpu, tail->end, 1u);
         }
     } else {
@@ -559,6 +649,45 @@ static int watch_finish_ex(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, void* 
                         taken[n++] = w;
                     }
                     cur = next;
+                }
+            } else if (watch_is_single_page(lo, hi)) {
+                const u64 page = lo >> 12;
+                for (Watch* cur = live_page_head[live_page_bucket(page)]; cur;) {
+                    Watch* next = cur->pg_next;
+                    if (cur->end > lo && cur->cpu < hi) {
+                        Watch w;
+                        if (watch_take_node(&live, cur, 1, lo, hi, NULL, &w)) {
+                            if (n == taken_cap) {
+                                const size_t next_cap = taken_cap * 2u;
+                                Watch* nw = taken == stack_w ? malloc(next_cap * sizeof *nw) :
+                                                               realloc(taken, next_cap * sizeof *nw);
+                                if (!nw) fatal("Out of memory landing Asagiri GPU writes");
+                                if (taken == stack_w) memcpy(nw, stack_w, n * sizeof *nw);
+                                taken = nw;
+                                taken_cap = next_cap;
+                            }
+                            taken[n++] = w;
+                        }
+                    }
+                    cur = next;
+                }
+                if (live_multi_region[page & LIVE_MULTI_MASK]) {
+                    for (size_t i = live_multi_count; i-- > 0;) {
+                        if (live_multi_bounds[i].end <= lo || live_multi_bounds[i].cpu >= hi) continue;
+                        Watch w;
+                        if (watch_take_node(&live, live_multi_vec[i], 1, lo, hi, NULL, &w)) {
+                            if (n == taken_cap) {
+                                const size_t next_cap = taken_cap * 2u;
+                                Watch* nw = taken == stack_w ? malloc(next_cap * sizeof *nw) :
+                                                               realloc(taken, next_cap * sizeof *nw);
+                                if (!nw) fatal("Out of memory landing Asagiri GPU writes");
+                                if (taken == stack_w) memcpy(nw, stack_w, n * sizeof *nw);
+                                taken = nw;
+                                taken_cap = next_cap;
+                            }
+                            taken[n++] = w;
+                        }
+                    }
                 }
             } else {
                 /* Reverse scan stays exact under swap-remove and right-split pushes at the end. */
@@ -700,11 +829,29 @@ int own_watch_acquire_bulk(u64 cpu, u64 size, OwnWatchAcquireBulkFn bulk_fn, voi
     pm_lock(&ranges);
     int hit = cpu < landing_hi && end > landing_lo;
     if (!hit) {
-        const size_t n = live_bounds_count;
-        for (size_t i = 0; i < n; i++) {
-            if (cpu < live_bounds[i].end && end > live_bounds[i].cpu) {
-                hit = 1;
-                break;
+        if (watch_is_single_page(cpu, end)) {
+            const u64 page = cpu >> 12;
+            for (const Watch* w = live_page_head[live_page_bucket(page)]; w; w = w->pg_next) {
+                if (cpu < w->end && end > w->cpu) {
+                    hit = 1;
+                    break;
+                }
+            }
+            if (!hit && live_multi_region[page & LIVE_MULTI_MASK]) {
+                for (size_t i = 0; i < live_multi_count; i++) {
+                    if (cpu < live_multi_bounds[i].end && end > live_multi_bounds[i].cpu) {
+                        hit = 1;
+                        break;
+                    }
+                }
+            }
+        } else {
+            const size_t n = live_bounds_count;
+            for (size_t i = 0; i < n; i++) {
+                if (cpu < live_bounds[i].end && end > live_bounds[i].cpu) {
+                    hit = 1;
+                    break;
+                }
             }
         }
     }
