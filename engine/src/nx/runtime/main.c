@@ -1592,6 +1592,13 @@ int snx_main(int argc, char** argv) {
                 kernel_spin_on(KSPIN_NO_ADDR));
     }
     kernel_init();
+    {
+        int w27_bad = 0;
+        const char* w27_svc = getenv("SNX_ARCEUS_W27_SVC_FAST");
+        g_w27_svc_fast = w27_svc_fast_parse(w27_svc, &w27_bad);
+        if (w27_bad) WARN("w27-svc-fast: '%s' is not 0 or 1, keeping off\n", w27_svc ? w27_svc : "");
+        else if (g_w27_svc_fast) LOG("w27-svc-fast: on (lock-free core_enter, quiet sync SVC ring 0x1a..0x1d)\n");
+    }
     kernel_profile_name = kernel_sdk_name;
     kernel_profile_current = kthread_cur;
     kernel_profile_reset_gpu = nvn_gt_reset_threads;
