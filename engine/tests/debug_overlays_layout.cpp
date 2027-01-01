@@ -166,8 +166,8 @@ void HudPlacement() {
 }
 
 void DetailedPlacement() {
-    const float detailed_w = 600.0f;
-    const float detailed_h = 405.0f;
+    const float detailed_w = 640.0f;
+    const float detailed_h = 432.0f;
     for (int corner = 0; corner < debug_overlay::kCornerCount; ++corner) {
         debug_overlay::OverlayPlacementInput in = Base();
         in.perf_shown = true;

@@ -43,8 +43,8 @@ constexpr int kOverlayFadeMs = 150;
 
 constexpr float kPerfMinimalWidthPx = 200.0f;
 constexpr float kPerfStandardWidthPx = 240.0f;
-// The Detailed panel renders at 0.75 of the theme scale (600 px wide at scale 1.0).
-constexpr float kPerfDetailedScale = 0.75f;
+// The Detailed panel renders at 0.80 of the theme scale (640 px wide at scale 1.0).
+constexpr float kPerfDetailedScale = 0.80f;
 constexpr float kPerfDetailedWidthPx = 800.0f;
 constexpr float kPerfDetailedPadXPx = 18.0f;
 constexpr float kPerfDetailedPadYPx = 16.0f;
