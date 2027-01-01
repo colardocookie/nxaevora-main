@@ -210,6 +210,11 @@ uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind) {
 }
 
 int g_nvn_asagiri_live, g_nvn_gt_profile_on;
+uint32_t g_nvn_diag_any;
+void nvn_diag_set_bit(uint32_t bit, int on) {
+    if (on) __atomic_fetch_or(&g_nvn_diag_any, bit, __ATOMIC_RELEASE);
+    else __atomic_fetch_and(&g_nvn_diag_any, ~bit, __ATOMIC_RELEASE);
+}
 static uint64_t g_nvn_gt_cmd_ticks, g_nvn_gt_end_ticks, g_nvn_gt_state_ticks, g_nvn_gt_calls;
 static uint64_t g_nvn_gt_cmd_cat_ticks[NVN_GT_CAT_COUNT];
 typedef struct {
@@ -331,8 +336,12 @@ void nvn_gt_reset_threads(void) {
 
 void nvn_gt_profile_set(int on, uint64_t now_ns) {
     __atomic_store_n(&g_nvn_gt_profile_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    nvn_diag_set_bit(NVN_DIAG_GT, on);
     discard_uncalibrated = 0;
-    if (!on && w_gpu) __atomic_store_n(&w_gpu->on, 0, __ATOMIC_RELAXED);
+    if (!on && w_gpu) {
+        __atomic_store_n(&w_gpu->on, 0, __ATOMIC_RELAXED);
+        nvn_diag_set_bit(NVN_DIAG_W23, 0);
+    }
     if (g_nvn_svc_profile_set) g_nvn_svc_profile_set(on ? 1 : 0);
     g_nvn_gt_cal_ns = now_ns;
     g_nvn_gt_cal_tsc = on ? nvn_gt_ticks_now() : 0;

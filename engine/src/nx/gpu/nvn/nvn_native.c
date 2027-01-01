@@ -9041,6 +9041,7 @@ static void frame_run(void* arg) {
     static uint32_t frame_jobs, flush_jobs; /* only the GPU thread runs the frame jobs */
     const int flush = job->kind == NVN_FRAME_FLUSH;
     const int measure = g_settings.nvn_measure;
+    nvn_diag_set_bit(NVN_DIAG_MEASURE, measure);
     u64 measure_t0 = measure ? plat_ns() : 0;
     const u64 perf_start = g_perf_times ? plat_ns() : 0;
     if (g_perf_probes) perf_who_set(PTH_GPU); /* PERF-32's label for the GPU thread */
@@ -10305,17 +10306,24 @@ static NativeSlot* slot_find(u64 addr) {
 }
 
 #define NATIVE_SLOT_TLS_SLOTS 16u
+#define NATIVE_SLOT_TLS_SLOTS_W27 128u
 typedef struct {
     u64 entry;
     NativeSlot* slot;
     uint64_t gen;
 } NativeSlotTlsEntry;
 static _Thread_local NativeSlotTlsEntry t_native_slot_tls[NATIVE_SLOT_TLS_SLOTS];
+static _Thread_local NativeSlotTlsEntry t_native_slot_tls_w27[NATIVE_SLOT_TLS_SLOTS_W27];
 
-/* The function that g_disp holds for every host handler. A guest function ends with RET, which sets c->pc to x30, and
-   the caller's check_return compares c->pc with its return address. A handler leaves c->pc at the caller's last block
-   entry, so without this step the caller runs that block again. The handlers do not change x30. */
-static void native_call(CPU* c, u64 entry) {
+static inline u32 w27_native_slot_tls_idx(u64 entry) {
+    return (u32)(((entry >> 2) ^ (entry >> 9)) & (NATIVE_SLOT_TLS_SLOTS_W27 - 1u));
+}
+
+/* Full diagnostic and legacy 16-slot dispatch path. Kept out-of-line so native_call's W27 fast path avoids spills. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void native_call_slow(CPU* c, u64 entry) {
     _Static_assert(NATIVE_SLOTS == 1024, "P2 packed dispatch width");
     if (p2_local.block) p2_begin(&p2_local);
     const uint64_t gen = __atomic_load_n(&g_native_slots_gen, __ATOMIC_ACQUIRE);
@@ -10379,6 +10387,32 @@ static void native_call(CPU* c, u64 entry) {
                (unsigned)((entry >> 2) ^ (entry >> 11) ^ (entry >> 19)) & 15u);
     }
     c->pc = lr;
+}
+
+/* The function that g_disp holds for every host handler. A guest function ends with RET, which sets c->pc to x30, and
+   the caller's check_return compares c->pc with its return address. A handler leaves c->pc at the caller's last block
+   entry, so without this step the caller runs that block again. The handlers do not change x30. */
+static void native_call(CPU* c, u64 entry) {
+    if (__atomic_load_n(&g_nvn_w27_dispatch_fast, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&g_nvn_diag_any, __ATOMIC_RELAXED)) {
+        const uint64_t gen = __atomic_load_n(&g_native_slots_gen, __ATOMIC_ACQUIRE);
+        NativeSlotTlsEntry* tc = &t_native_slot_tls_w27[w27_native_slot_tls_idx(entry)];
+        NativeSlot* s = (tc->entry == entry && tc->gen == gen) ? tc->slot : NULL;
+        if (!s) {
+            s = slot_find(entry);
+            if (!s)
+                fatal("nvn-native: a host handler runs for an address it never registered (%llx)\n",
+                      (unsigned long long)entry);
+            tc->entry = entry;
+            tc->slot = s;
+            tc->gen = gen;
+        }
+        const u64 lr = c->x[30];
+        s->handler(c, entry);
+        c->pc = lr;
+        return;
+    }
+    native_call_slow(c, entry);
 }
 
 static void missing_handler(CPU* c, u64 entry) {
@@ -10496,6 +10530,12 @@ void nvn_native_init(void) {
     cb_stripes_free();
     nvn_native_reset_caches();
     nvn_native_clear_deferred_init();
+    nvn_diag_set_bit(NVN_DIAG_MEASURE, g_settings.nvn_measure);
+    nvn_diag_set_bit(NVN_DIAG_GT, __atomic_load_n(&g_nvn_gt_profile_on, __ATOMIC_RELAXED));
+    if (w_gpu) {
+        nvn_diag_set_bit(NVN_DIAG_W23, W_LOAD(w_gpu->on) != 0);
+        nvn_diag_set_bit(NVN_DIAG_P2, p2_active(w_gpu) != NULL);
+    }
     const char* perf_ops = getenv("SNX_ARCEUS_PERF_OPS");
     g_perf_ops = perf_ops && !strcmp(perf_ops, "1");
     if (g_settings.nvn_legacy) return;

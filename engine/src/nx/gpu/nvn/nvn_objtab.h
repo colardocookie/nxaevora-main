@@ -135,6 +135,15 @@ uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind);
 extern int g_nvn_asagiri_live;
 /* Opt-in game-thread NVN timing counters, gated on SNX_ARCEUS_ASAGIRI_PROFILE=1 (zero-QPC TSC on x86_64). */
 extern int g_nvn_gt_profile_on;
+/* Unified diagnostic bitmask (W27-R3e) so native_call() collapses all profiling checks to one load. */
+enum {
+    NVN_DIAG_GT = 1u << 0,
+    NVN_DIAG_W23 = 1u << 1,
+    NVN_DIAG_MEASURE = 1u << 2,
+    NVN_DIAG_P2 = 1u << 3,
+};
+extern uint32_t g_nvn_diag_any;
+void nvn_diag_set_bit(uint32_t bit, int on);
 enum {
     NVN_GT_CAT_OTHER = 0,
     NVN_GT_CAT_BUF = 1,

@@ -2507,6 +2507,108 @@ static void test_w27_objs_cache(void) {
     g_nvn_asagiri_native = saved_native;
 }
 
+static u64 w27_disp_handler_hits;
+static void w27_disp_dummy_handler(CPU* c, u64 entry) {
+    w27_disp_handler_hits++;
+    c->x[0] = entry ^ UINT64_C(0x5A5A);
+}
+
+static void test_w27_dispatch_fast(void) {
+    const int saved_disp = g_nvn_w27_dispatch_fast;
+    const int saved_measure = g_settings.nvn_measure;
+    const uint32_t saved_diag = __atomic_load_n(&g_nvn_diag_any, __ATOMIC_ACQUIRE);
+    const u32 saved_nslots = nslots;
+    NativeSlot* saved_slots = malloc(sizeof slots);
+    assert(saved_slots != NULL);
+    memcpy(saved_slots, slots, sizeof slots);
+
+    memset(slots, 0, sizeof slots);
+    nslots = 0;
+    nvn_native_reset_caches();
+    nvn_diag_set_bit(NVN_DIAG_GT | NVN_DIAG_W23 | NVN_DIAG_MEASURE | NVN_DIAG_P2, 0);
+    g_settings.nvn_measure = 0;
+    g_nvn_w27_dispatch_fast = 1;
+
+    /* 1. Register 64 distinct NVN entries (> 16, <= 128) and call via native_call fast path. */
+    u64 addrs[64];
+    for (u32 i = 0; i < 64; i++) {
+        addrs[i] = 0x71000000ull + (u64)i * 16u;
+        u32 idx = slot_hash(addrs[i]);
+        while (slots[idx].addr) idx = (idx + 1u) & (NATIVE_SLOTS - 1u);
+        slots[idx].addr = addrs[i];
+        slots[idx].handler = w27_disp_dummy_handler;
+        nslots++;
+    }
+    w27_disp_handler_hits = 0;
+    for (u32 pass = 0; pass < 2; pass++) {
+        for (u32 i = 0; i < 64; i++) {
+            CPU cpu = {0};
+            cpu.x[30] = 0x80000000ull + i * 4u;
+            native_call(&cpu, addrs[i]);
+            assert(cpu.x[0] == (addrs[i] ^ UINT64_C(0x5A5A)));
+            assert(cpu.pc == cpu.x[30]);
+        }
+    }
+    assert(w27_disp_handler_hits == 128);
+    const uint64_t gen0 = __atomic_load_n(&g_native_slots_gen, __ATOMIC_ACQUIRE);
+    u32 live_tls = 0;
+    for (u32 i = 0; i < NATIVE_SLOT_TLS_SLOTS_W27; i++)
+        if (t_native_slot_tls_w27[i].gen == gen0 && t_native_slot_tls_w27[i].slot) live_tls++;
+    assert(live_tls == 64);
+
+    /* 2. Reset invalidates 128-slot TLS via g_native_slots_gen. */
+    nvn_native_reset_caches();
+    const uint64_t gen1 = __atomic_load_n(&g_native_slots_gen, __ATOMIC_ACQUIRE);
+    assert(gen1 > gen0);
+    CPU cpu = {0};
+    cpu.x[30] = 0x81234560ull;
+    native_call(&cpu, addrs[0]);
+    assert(cpu.x[0] == (addrs[0] ^ UINT64_C(0x5A5A)) && cpu.pc == 0x81234560ull);
+    assert(t_native_slot_tls_w27[w27_native_slot_tls_idx(addrs[0])].gen == gen1);
+
+    /* 3. GT profile toggle sets NVN_DIAG_GT and routes native_call through slow path. */
+    nvn_gt_profile_set(1, plat_ns());
+    assert((__atomic_load_n(&g_nvn_diag_any, __ATOMIC_ACQUIRE) & NVN_DIAG_GT) != 0);
+    NvnGtProfile gt = {0};
+    nvn_gt_profile_take(&gt, plat_ns());
+    native_call(&cpu, addrs[1]);
+    nvn_gt_profile_take(&gt, plat_ns());
+    assert(gt.calls >= 1);
+    nvn_gt_profile_set(0, 0);
+    assert((__atomic_load_n(&g_nvn_diag_any, __ATOMIC_ACQUIRE) & NVN_DIAG_GT) == 0);
+
+    /* 4. nvn_measure toggle sets NVN_DIAG_MEASURE and counts measure_calls on the slot. */
+    g_settings.nvn_measure = 1;
+    nvn_diag_set_bit(NVN_DIAG_MEASURE, 1);
+    NativeSlot* s2 = slot_find(addrs[2]);
+    assert(s2 && s2->measure_calls == 0);
+    native_call(&cpu, addrs[2]);
+    assert(s2->measure_calls == 1);
+    nvn_diag_set_bit(NVN_DIAG_MEASURE, 0);
+    g_settings.nvn_measure = 0;
+
+    /* 5. W23 and P2 bits set g_nvn_diag_any and clear cleanly back to 0. */
+    nvn_diag_set_bit(NVN_DIAG_W23, 1);
+    assert(__atomic_load_n(&g_nvn_diag_any, __ATOMIC_ACQUIRE) == NVN_DIAG_W23);
+    nvn_diag_set_bit(NVN_DIAG_P2, 1);
+    assert(__atomic_load_n(&g_nvn_diag_any, __ATOMIC_ACQUIRE) == (NVN_DIAG_W23 | NVN_DIAG_P2));
+    nvn_diag_set_bit(NVN_DIAG_W23 | NVN_DIAG_P2, 0);
+    assert(__atomic_load_n(&g_nvn_diag_any, __ATOMIC_ACQUIRE) == 0);
+
+    /* Fast path resumes cleanly with g_nvn_diag_any == 0. */
+    s2->measure_calls = 0;
+    native_call(&cpu, addrs[2]);
+    assert(s2->measure_calls == 0 && cpu.x[0] == (addrs[2] ^ UINT64_C(0x5A5A)));
+
+    memcpy(slots, saved_slots, sizeof slots);
+    free(saved_slots);
+    nslots = saved_nslots;
+    nvn_native_reset_caches();
+    __atomic_store_n(&g_nvn_diag_any, saved_diag, __ATOMIC_RELEASE);
+    g_settings.nvn_measure = saved_measure;
+    g_nvn_w27_dispatch_fast = saved_disp;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--pin")) assert(nvn_list_enable_pin(&lists));
     g_mem = guest;
@@ -2556,6 +2658,7 @@ int main(int argc, char** argv) {
     test_5090_text_write_and_watch();
     test_w27_sync_flag_scan();
     test_w27_objs_cache();
+    test_w27_dispatch_fast();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);
     const int pin = lists.pins != NULL;
     nvn_list_store_free(&lists);
