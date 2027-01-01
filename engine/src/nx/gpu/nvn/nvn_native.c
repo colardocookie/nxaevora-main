@@ -10305,13 +10305,13 @@ void nvn_native_init(void) {
         return;
     }
     const char* pin = getenv("SNX_ARCEUS_CALL_PIN");
-    if (pin && !strcmp(pin, "1")) {
-        if (!g_nvn_asagiri_native || !g_nvn_call_one)
-            WARN("nvn: CALL_PIN requires native recording and CALL_ONE=1, disabled\n");
-        else if (nvn_list_enable_pin(&lists))
+    if (nvn_call_pin_enabled(pin, g_nvn_asagiri_native, g_nvn_call_one)) {
+        if (nvn_list_enable_pin(&lists))
             LOG("nvn: bounded single CALL pin enabled\n");
         else
             WARN("nvn: CALL_PIN directory unavailable, using locked lookup\n");
+    } else if (pin && !strcmp(pin, "1")) {
+        WARN("nvn: CALL_PIN requires native recording and CALL_ONE=1, disabled\n");
     }
     *slot = bootstrap_native; /* before any guest thread runs */
     active = 1;

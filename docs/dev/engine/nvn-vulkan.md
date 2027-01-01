@@ -64,7 +64,7 @@ A queue keeps a pending frame in `engine/src/nx/gpu/nvn/nvn_frame.h`. The frame 
 
 ### Native recording (Asagiri)
 
-With `SNX_ARCEUS_ASAGIRI_NATIVE=1` (default 0), command recording writes native GPU values beside the raw NVN words into an optional side buffer on `NvnOpList`. The side buffer is allocated only when Asagiri is active. `engine/src/nx/gpu/nvn/nvn_resolve.c` and `engine/src/nx/gpu/nvn/nvn_resolve.h` provide the texture index hash map, the resolve cache and the pool-VA buffer range index. `engine/src/nx/gpu/nvn/nvn_build.c` and `engine/src/nx/gpu/nvn/nvn_build.h` provide the command builders and the side policy helpers.
+With `SNX_ARCEUS_ASAGIRI_NATIVE=1` (the default in Asagiri builds using the native NVN loader), command recording writes native GPU values beside the raw NVN words into an optional side buffer on `NvnOpList`. The side buffer is allocated only when Asagiri is active. `engine/src/nx/gpu/nvn/nvn_resolve.c` and `engine/src/nx/gpu/nvn/nvn_resolve.h` provide the texture index hash map, the resolve cache and the pool-VA buffer range index. `engine/src/nx/gpu/nvn/nvn_build.c` and `engine/src/nx/gpu/nvn/nvn_build.h` provide the command builders and the side policy helpers.
 
 `NvnNativeHeader` uses 8-byte alignment (`NVN_NATIVE_ALIGN`, `_Alignas`), and `NvnNativeRasterPolygonOffset` stores its factor fields as `float` instead of `uint32_t`. When `nvn_oplist_copy` appends ops from a source list, it shifts the copied side-record ordinals by `dst->ops`.
 
@@ -560,7 +560,18 @@ These switches are off unless set, except `SNX_ARCEUS_PIPE_PARTS`, which is on b
 | `SNX_ARCEUS_VK_VALIDATION` | `1` turns on the validation layer and its synchronisation checks; `2` does the same. See [A run under the validation layer](#a-run-under-the-validation-layer). |
 | `SNX_ARCEUS_PATCH_HASH` | `1` takes a buffer patched in place as changed at its next full check. |
 | `SNX_ARCEUS_PIPE_PARTS` | On by default, and only `0` turns it off. With `0`, one log line says that the libraries are off. When it is on, `g_vk.has_pipe_parts` is 1 when the device has `VK_KHR_pipeline_library`, `VK_EXT_graphics_pipeline_library` with the `graphicsPipelineLibrary` feature and `graphicsPipelineLibraryFastLinking` property, and `VK_EXT_extended_dynamic_state3` with the `extendedDynamicState3DepthClampEnable` feature. When one is missing, one line names it and the three extensions stay off. With `has_pipe_parts`, every guest pipeline of `pipe_create` has dynamic depth clamp and each guest draw sets it from `k->depth_clamp`. Before play the reading thread makes the empty fragment shader library, then workers make one pre-rasterization or fragment shader library for each shipped VS or FS shader that is usable; a draw links the four libraries into a fast pipeline (`Pipe.fast`) while the complete pipeline is still made by a worker. `gpu/vk/pipe_parts.{c,h}` holds the libraries, the sub key tables and the link; the work list end and each 600-frame stats line log their counts. Measured on one machine for 8597 shaders, the preparation before play took 27.0 seconds with an empty shader cache (16.5 seconds before the libraries) and 1.2 seconds at a later start (about 0.15 seconds before). On that machine, `vk_pipelines.bin` was 153 MB (about 20 MB before). |
-| `SNX_ARCEUS_ASAGIRI_NATIVE` | Off by default (`0`). Set `1` to record native GPU values into the `NvnOpList` side buffer and consume them during replay via `asagiri_native`. See [Native recording (Asagiri)](#native-recording-asagiri). |
+| `SNX_ARCEUS_ASAGIRI_NATIVE` | Defaults to `1` in Asagiri builds. Without Asagiri or with `--nvn_legacy=1` it stays off. See [Native recording (Asagiri)](#native-recording-asagiri). |
+| `SNX_ARCEUS_ASAGIRI_ASYNC_PRESENT` | Defaults to `2` for deferred display copies. Use `1` for the non-deferred asynchronous ring. |
+| `SNX_ARCEUS_ASAGIRI_LAZY_WATCH` | Defaults to `2` for lazy watches with skipped eager range invalidation. Use `1` to retain eager invalidation. |
+| `SNX_ARCEUS_ASAGIRI_TEXEL_DEFER` | Defaults to `1` to batch texel writes. |
+| `SNX_ARCEUS_PERF_OVERLAP` | Defaults to `1`. Native NVN CPU waits on the last present fence can return at the previous present, potentially exposing unfinished work to the guest. |
+| `SNX_ARCEUS_KERNEL_SPIN` | Defaults to `1`. Odd masks through 31 disable individual sites with bits 2 (core), 4 (sleep), 8 (lock) and 16 (address fast path). |
+| `SNX_ARCEUS_LISTS_DEFER_FREE` | Defaults to `1` to destroy released lists outside the list lock. |
+| `SNX_ARCEUS_CALL_ONE` | Defaults to `1` for single-handle CALL recording. |
+| `SNX_ARCEUS_OP_INLINE` | Defaults to `1` for fixed-size CALL and state writes. |
+| `SNX_ARCEUS_CALL_PIN` | Defaults to `1` when native recording and CALL_ONE are enabled. Falls back to locked lookup if the pin directory is unavailable. |
+
+For these ten switches, an unset variable selects the default. Set it to `0` to disable the optimization. Empty or invalid values also disable it. `SNX_ARCEUS_ASAGIRI_WW_BUFFERS`, profiling and Wave 23–25 diagnostics remain off by default.
 
 The in-game tests are in `engine/src/nx/gpu/nvn/test/`. `nvn_selftest.c` needs `nvn_trace=1` and `nvn_legacy=1`. `nvn_exectest.c` needs `nvn_trace=1` and `nvn_legacy=0`. Both are diagnostics and draw nothing. The host tests are in `engine/tests/nvn/`: `nvn_objtab`, `nvn_cmdlist`, `nvn_frame`, `nvn_replay`, `nvn_rt`, `nvn_dirty`, `nvn_marks`, `nvn_sink`, `nvn_blend_slots`, `draw_record`, `nvn_measure`, `nvn_params`, `nvn_exectest`, `nvn_enum_trace`, `nvn_command_gap` and `nvn_control`, with the selftest parts `nvn_selftest_cmp`, `nvn_selftest_mem`, `nvn_selftest_rec`, `nvn_selftest_dec` and `nvn_selftest_regdiff`. `engine/tests/CMakeLists.txt` adds them to `ctest`.
 

@@ -1572,7 +1572,7 @@ static void test_async_present(void) {
 static void test_deferred_async_present(void) {
     /* Strict parser accepts 0, 1, 2 and rejects anything else. */
     int bad = 0;
-    CHECK(nvn_asagiri_async_present_parse(NULL, &bad) == 0 && !bad);
+    CHECK(nvn_asagiri_async_present_parse(NULL, &bad) == 2 && !bad);
     CHECK(nvn_asagiri_async_present_parse("", &bad) == 0 && !bad);
     CHECK(nvn_asagiri_async_present_parse("0", &bad) == 0 && !bad);
     CHECK(nvn_asagiri_async_present_parse("1", &bad) == 1 && !bad);
@@ -2039,7 +2039,7 @@ static void test_lazy_watch_and_dirty_sync(void) {
 
     /* Verify lazy_watch strict parser accepts 0, 1, 2 and rejects anything else. */
     int bad = 0;
-    CHECK(nvn_asagiri_lazy_watch_parse(NULL, &bad) == 0 && !bad);
+    CHECK(nvn_asagiri_lazy_watch_parse(NULL, &bad) == 2 && !bad);
     CHECK(nvn_asagiri_lazy_watch_parse("", &bad) == 0 && !bad);
     CHECK(nvn_asagiri_lazy_watch_parse("0", &bad) == 0 && !bad);
     CHECK(nvn_asagiri_lazy_watch_parse("1", &bad) == 1 && !bad);

@@ -2332,7 +2332,7 @@ int nvn_asagiri_start(void) {
         cond_initialized = 1;
     }
     const char* defer = getenv("SNX_ARCEUS_ASAGIRI_TEXEL_DEFER");
-    texel_init(defer && !strcmp(defer, "1"));
+    texel_init(nvn_default_on_parse(defer, NULL));
     g_asagiri_profile_on = asagiri_profile_env_on();
     own_watch_profile_set(g_asagiri_profile_on);
     nvn_gt_profile_set(g_asagiri_profile_on, g_asagiri_profile_on ? asagiri_mono_ns() : 0);

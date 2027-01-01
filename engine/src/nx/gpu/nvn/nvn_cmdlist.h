@@ -513,12 +513,12 @@ typedef struct {
 extern int g_nvn_oplist_marks;
 /* SNX_ARCEUS_PERF_NVN_UNREF: fast marks[] walk, inline_stack[32], and frame_finish lock split (default 1). */
 extern int g_perf_nvn_unref;
-/* SNX_ARCEUS_ASAGIRI_NATIVE: records the native side buffer (off by default, read once before any list exists). */
+/* Read once before recording. Native needs an Asagiri build and the native NVN loader. */
 extern int g_nvn_asagiri_native;
-/* Opt-in Unit P8 / W7-A2 switches (off by default, defined in nvn_asagiri.c). */
+/* Async present and lazy watch default to level 2. Write-watch buffers remain opt-in. */
 extern int g_nvn_asagiri_async_present, g_nvn_asagiri_lazy_watch, g_nvn_asagiri_ww_buffers;
-/* Strict fail-closed parser for SNX_ARCEUS_PERF_NVN_UNREF: ""/"0" -> 0, NULL/"1" -> 1, invalid -> 0 (*bad = 1). */
-static inline int nvn_perf_unref_parse(const char* text, int* bad) {
+/* Only an absent variable selects the default. Empty disables silently, malformed values fail closed. */
+static inline int nvn_default_on_parse(const char* text, int* bad) {
     if (bad) *bad = 0;
     if (!text) return 1;
     if (!*text) return 0;
@@ -527,35 +527,32 @@ static inline int nvn_perf_unref_parse(const char* text, int* bad) {
     if (bad) *bad = 1;
     return 0;
 }
-/* Strict fail-closed parser for SNX_ARCEUS_ASAGIRI_NATIVE: NULL, "" and "0" -> 0, "1" -> 1, other -> 0 (*bad = 1). */
-static inline int nvn_asagiri_native_parse(const char* text, int* bad) {
-    if (bad) *bad = 0;
-    if (!text) return 0;
-    if (!*text) return 0;
-    if (text[0] == '0' && text[1] == '\0') return 0;
-    if (text[0] == '1' && text[1] == '\0') return 1;
-    if (bad) *bad = 1;
-    return 0;
+static inline int nvn_perf_unref_parse(const char* text, int* bad) {
+    return nvn_default_on_parse(text, bad);
 }
-/* Strict fail-closed parser for SNX_ARCEUS_ASAGIRI_ASYNC_PRESENT: NULL, "", "0" -> 0, "1" -> 1, "2" -> 2, else *bad = 1. */
+static inline int nvn_asagiri_native_parse(const char* text, int legacy, int* bad) {
+    const int requested = nvn_default_on_parse(text, bad);
+#if defined(SNX_HAVE_ASAGIRI) && SNX_HAVE_ASAGIRI
+    return requested && !legacy;
+#else
+    (void)requested;
+    (void)legacy;
+    return 0;
+#endif
+}
+static inline int nvn_call_pin_enabled(const char* text, int native, int call_one) {
+    return native && call_one && nvn_default_on_parse(text, NULL);
+}
 static inline int nvn_asagiri_async_present_parse(const char* text, int* bad) {
     if (bad) *bad = 0;
-    if (!text || !*text) return 0;
-    if (text[0] == '0' && text[1] == '\0') return 0;
-    if (text[0] == '1' && text[1] == '\0') return 1;
-    if (text[0] == '2' && text[1] == '\0') return 2;
+    if (!text) return 2;
+    if (!*text) return 0;
+    if (text[0] >= '0' && text[0] <= '2' && !text[1]) return text[0] - '0';
     if (bad) *bad = 1;
     return 0;
 }
-/* Strict fail-closed parser for SNX_ARCEUS_ASAGIRI_LAZY_WATCH: NULL, "", "0" -> 0, "1" -> 1, "2" -> 2, else *bad = 1. */
 static inline int nvn_asagiri_lazy_watch_parse(const char* text, int* bad) {
-    if (bad) *bad = 0;
-    if (!text || !*text) return 0;
-    if (text[0] == '0' && text[1] == '\0') return 0;
-    if (text[0] == '1' && text[1] == '\0') return 1;
-    if (text[0] == '2' && text[1] == '\0') return 2;
-    if (bad) *bad = 1;
-    return 0;
+    return nvn_asagiri_async_present_parse(text, bad);
 }
 /* Strict fail-closed parser for SNX_ARCEUS_ASAGIRI_WW_BUFFERS: NULL, "", "0" -> 0, "1" -> 1, else *bad = 1. */
 static inline int nvn_asagiri_ww_buffers_parse(const char* text, int* bad) {

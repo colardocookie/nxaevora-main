@@ -3762,7 +3762,7 @@ int main(int argc, char** argv) {
     const char* modes[] = {NULL, "", "0", "1", "01", "2", "-1"};
     for (unsigned i = 0; i < sizeof modes / sizeof *modes; ++i) {
         int bad;
-        CHECK(nvn_perf_overlap_parse(modes[i], &bad) == (i == 3) && bad == (i > 3));
+        CHECK(nvn_perf_overlap_parse(modes[i], &bad) == (i == 0 || i == 3) && bad == (i > 3));
     }
     test_sync_wait_limit();
     test_window_present_args();

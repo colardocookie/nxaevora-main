@@ -233,7 +233,7 @@ static void* w17_bounce_thread(void* arg) {
 static void test_wave17_kernel_spin(void) {
     enum { SNX_KMT_SPIN_M = 0x600 };
     int bad = 0;
-    CHECK(kernel_spin_parse(NULL, &bad) == 0 && !bad, "parse NULL");
+    CHECK(kernel_spin_parse(NULL, &bad) == 1 && !bad, "parse NULL");
     CHECK(kernel_spin_parse("", &bad) == 0 && !bad, "parse empty");
     CHECK(kernel_spin_parse("0", &bad) == 0 && !bad, "parse 0");
     CHECK(kernel_spin_parse("1", &bad) == 1 && !bad, "parse 1");

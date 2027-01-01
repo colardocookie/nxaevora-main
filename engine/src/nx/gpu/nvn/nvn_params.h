@@ -102,7 +102,8 @@ void nvn_overlap_sync_drop(NvnOverlapTable* t, uint64_t sync);
 int nvn_overlap_sync_get(const NvnOverlapTable* t, uint64_t sync, uint32_t serial, uint32_t* early);
 static inline int nvn_perf_overlap_parse(const char* v, int* bad) {
     if (bad) *bad = 0;
-    if (!v || !*v) return 0;
+    if (!v) return 1;
+    if (!*v) return 0;
     if ((*v == '0' || *v == '1') && !v[1]) return *v - '0';
     if (bad) *bad = 1;
     return 0;

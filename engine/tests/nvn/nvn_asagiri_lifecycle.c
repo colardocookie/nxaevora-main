@@ -101,6 +101,7 @@ static const char* p2_switch;
 static const char* p2_value;
 static int p2_test_mode;
 static char* fixture_env(const char* key) {
+    if (p2_test_mode == 2) return !strcmp(key, "SNX_ARCEUS_ASAGIRI_TEXEL_DEFER") ? (char*)p2_value : NULL;
     if (!p2_test_mode) return getenv(key);
     if (p2_switch && !strcmp(key, p2_switch)) return (char*)p2_value;
     if (!strcmp(key, "SNX_ARCEUS_ASAGIRI_PROFILE") || !strcmp(key, "SNX_ARCEUS_PERF_TIMES") ||
@@ -487,6 +488,25 @@ static void test_shutdown_timeout(void) {
 static void fixture_edge(unsigned a, uint64_t b, uint64_t c, uint64_t d, unsigned e) {
     (void)a; (void)b; (void)c; (void)d; (void)e;
 }
+static void test_native_defaults(void) {
+    const char* values[] = {NULL, "", "0", "1", "2", "01", "yes"};
+    p2_test_mode = 2;
+    for (unsigned i = 0; i < sizeof values / sizeof *values; ++i) {
+        const int on = i == 0 || i == 3;
+        int bad = -1;
+        CHECK(nvn_asagiri_native_parse(values[i], 0, &bad) == on && bad == (i > 3));
+        CHECK(!nvn_asagiri_native_parse(values[i], 1, &bad) && bad == (i > 3));
+        p2_value = values[i];
+        setup_start_mocks();
+        CHECK(nvn_asagiri_start() == 1 && nvn_asagiri_active());
+        CHECK(g_nvn_texel_defer == on && !g_asagiri_profile_on && !p2_mode(0));
+        nvn_asagiri_shutdown();
+        CHECK(!g_nvn_texel_defer);
+    }
+    p2_test_mode = 0;
+    p2_value = NULL;
+}
+
 static void test_p2_start(void) {
     static WDiag diag;
     WDiag* saved = w_gpu;
@@ -535,6 +555,7 @@ int main(void) {
     test_host_memory_selection();
     test_submit_readback();
     test_range_gpu_written();
+    test_native_defaults();
     test_p2_start();
     test_shutdown_timeout();
     if (failures) {

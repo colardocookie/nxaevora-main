@@ -15,9 +15,13 @@ helper = main[start:main.index("\n}", end) + 2]
 settings = main[main.index("        int fence_bad;"):main.index("        int batch_bad;")]
 settings += main[main.index("        int ftz_unfused_bad;"):main.index("        const char* draw_fast =")]
 settings += main[main.index("        int uma_own_bad;"):main.index("        const char* compute_submit =")]
+start = main.rindex("        {\n", 0, main.index("            g_nvn_defer_free ="))
+settings += main[start:main.index("        const char* patch_hash =", start)]
 settings += main[main.index("    int aff_bad;"):main.index("    kernel_init();")]
 # (Apple default, highest valid mode). These settings also use the Apple value on other platforms.
 shared = {
+    "KERNEL_SPIN", "ASAGIRI_NATIVE", "ASAGIRI_ASYNC_PRESENT", "ASAGIRI_LAZY_WATCH",
+    "LISTS_DEFER_FREE", "CALL_ONE", "OP_INLINE", "PERF_OVERLAP",
     "PERF_OWN_PUBLISH_BATCH", "PERF_GUEST_READ_GPU", "PERF_RELEASE_MASK",
     "PERF_COPYABLE_FAST", "PERF_PEND_BITMAP", "PERF_ALIAS_SKIP", "PERF_WRITE_SUBPAGE",
     "PERF_STAGE_HASH_SKIP", "PERF_TEX_BIND_FAST", "PERF_BIND_DEDUPE",
@@ -28,7 +32,14 @@ modes = {
     "PERF_CAPTURE_COUNTS": (0, 2),
     "PERF_WW_FAST": (0, 15),
     "WIN_AFFINITY": (0, 2),
-    "PERF_OVERLAP": (0, 1),
+    "PERF_OVERLAP": (1, 1),
+    "KERNEL_SPIN": (1, 1),  # Additional odd masks are covered in kernel_mutex.
+    "ASAGIRI_NATIVE": (1, 1),
+    "ASAGIRI_ASYNC_PRESENT": (2, 2),
+    "ASAGIRI_LAZY_WATCH": (2, 2),
+    "LISTS_DEFER_FREE": (1, 1),
+    "CALL_ONE": (1, 1),
+    "OP_INLINE": (1, 1),
     "PERF_REPLAY_FAST": (0, 7),
     "PERF_SMALL": (0, 15),
     "PERF_TEX_MEMO_FAST": (0, 1),
@@ -65,7 +76,7 @@ modes = {
 keys = [*modes, "PERF_SUBMIT_US", "PERF_FRAMES"]
 prefix = "SNX_ARCEUS_"
 env = os.environ.copy()
-for key in keys:
+for key in [*keys, "ASAGIRI_WW_BUFFERS"]:
     env.pop(prefix + key, None)
 
 # Only the format checks in this header need Vulkan SDK types.
@@ -74,7 +85,11 @@ start = atlas.index("static inline int vk_atlas_fresh_parse(")
 atlas_parse = atlas[start:atlas.index("\n}", start) + 2]
 headers = """
 #include "nx/runtime/platform/win_topo.h"
-#include "nx/gpu/nvn/nvn_params.h"
+#include "nx/hle/kernel/kernel.h"
+#define plat_affinity_init test_affinity_init
+#define LOG(...) ((void)0)
+#define SNX_HAVE_ASAGIRI 1
+#include "nx/gpu/nvn/nvn_cmdlist.h"
 #include "nx/gpu/nvn/nvn_replay_fast.h"
 #include "nx/gpu/vk/perf_small.h"
 #include <stdio.h>
@@ -117,6 +132,11 @@ headers = """
 #undef __APPLE__
 """ + atlas_parse + "\n"
 program = """
+int g_kernel_spin;
+int g_nvn_oplist_marks, g_nvn_asagiri_ww_buffers;
+int g_nvn_defer_free, g_nvn_call_one, g_nvn_op_inline;
+int g_nvn_asagiri_native, g_nvn_asagiri_async_present, g_nvn_asagiri_lazy_watch;
+static struct { int nvn_legacy; } g_settings;
 static int g_perf_win_affinity = -1;
 static void plat_affinity_init(int mode) { g_perf_win_affinity = mode; }
 static int g_perf_write_subpage = -1;
@@ -148,12 +168,18 @@ int main(void) {
 # Keep each output paired with its setting instead of maintaining parallel positional lists.
 for key in modes:
     field = "g_" + key.lower() if key.startswith("PERF_") else "g_perf_" + key.lower()
+    if key.startswith("ASAGIRI_") or key in ("CALL_ONE", "OP_INLINE"):
+        field = "g_nvn_" + key.lower()
+    if key == "LISTS_DEFER_FREE":
+        field = "g_nvn_defer_free"
+    if key == "KERNEL_SPIN":
+        field = "g_kernel_spin"
     if key == "PERF_CAPTURE_COUNTS":
         field = "g_gpu_capture_counts"
     program += f'    printf("%d ", {field});\n'
 program += """
     printf("%llu %u %d", (unsigned long long)g_perf_submit_ns, g_vk_frames, g_vk_recycle_prewait);
-    return 0;
+    return g_nvn_asagiri_ww_buffers;
 }
 """
 
@@ -188,7 +214,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for name, (_, maximum) in modes.items():
             for mode in range(maximum + 1):
                 check({name: str(mode)}, dict(defaults, **{name: mode}))
-            for value in ("", "-1", "01", str(maximum + 1)):
+            for value in ("", "-1", "1x" if name == "KERNEL_SPIN" else "01", str(maximum + 1)):
                 check({name: value}, dict(defaults, **{name: 0}))
         for value in ("0", "1", "2", "3", "4", "", "01", "03", "3x", "-1"):
             check({"PERF_FRAMES": value}, dict(defaults, PERF_FRAMES=3 if value == "3" else 2,

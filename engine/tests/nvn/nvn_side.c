@@ -469,15 +469,28 @@ static int test_remember(void* ctx) {
 
 static void test_switch_and_registration(void) {
     int bad = -1;
-    CHECK(nvn_asagiri_native_parse(NULL, &bad) == 0 && bad == 0);
-    CHECK(nvn_asagiri_native_parse("", &bad) == 0 && bad == 0);
-    CHECK(nvn_asagiri_native_parse("0", &bad) == 0 && bad == 0);
-    CHECK(nvn_asagiri_native_parse("1", &bad) == 1 && bad == 0);
-    CHECK(nvn_asagiri_native_parse("1", NULL) == 1);
+    CHECK(nvn_default_on_parse(NULL, &bad) == 1 && bad == 0);
+    CHECK(nvn_call_pin_enabled(NULL, 1, 1));
+    CHECK(nvn_call_pin_enabled("1", 1, 1));
+    CHECK(!nvn_call_pin_enabled("", 1, 1));
+    CHECK(!nvn_call_pin_enabled("0", 1, 1));
+    CHECK(!nvn_call_pin_enabled(NULL, 0, 1));
+    CHECK(!nvn_call_pin_enabled(NULL, 1, 0));
+    CHECK(!nvn_call_pin_enabled("1", 0, 1));
+    CHECK(!nvn_call_pin_enabled("1", 1, 0));
+#if !defined(SNX_HAVE_ASAGIRI) || !SNX_HAVE_ASAGIRI
+    CHECK(!nvn_asagiri_native_parse(NULL, 0, &bad) && !bad);
+    CHECK(!nvn_asagiri_native_parse("1", 0, &bad) && !bad);
+#endif
+    CHECK(nvn_default_on_parse("", &bad) == 0 && bad == 0);
+    CHECK(nvn_default_on_parse("0", &bad) == 0 && bad == 0);
+    CHECK(nvn_default_on_parse("1", &bad) == 1 && bad == 0);
+    CHECK(nvn_default_on_parse("1", NULL) == 1);
     const char* invalid[] = {"2", "-1", "01", "10", "true", " 1", "1a"};
     for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
         bad = 0;
-        CHECK(nvn_asagiri_native_parse(invalid[i], &bad) == 0 && bad == 1);
+        CHECK(!nvn_call_pin_enabled(invalid[i], 1, 1));
+        CHECK(nvn_default_on_parse(invalid[i], &bad) == 0 && bad == 1);
     }
 
     g_nvn_asagiri_native = 0;

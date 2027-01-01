@@ -1393,13 +1393,13 @@ int snx_main(int argc, char** argv) {
         }
         {
             int bad;
-            g_nvn_defer_free = nvn_asagiri_native_parse(getenv("SNX_ARCEUS_LISTS_DEFER_FREE"), &bad);
+            g_nvn_defer_free = nvn_default_on_parse(getenv("SNX_ARCEUS_LISTS_DEFER_FREE"), &bad);
             if (bad) WARN("SNX_ARCEUS_LISTS_DEFER_FREE expects 0 or 1, keeping off\n");
             if (g_nvn_defer_free) LOG("nvn: deferred list destruction enabled\n");
-            g_nvn_op_inline = nvn_asagiri_native_parse(getenv("SNX_ARCEUS_OP_INLINE"), &bad);
+            g_nvn_op_inline = nvn_default_on_parse(getenv("SNX_ARCEUS_OP_INLINE"), &bad);
             if (bad) WARN("SNX_ARCEUS_OP_INLINE expects 0 or 1, keeping off\n");
             if (g_nvn_op_inline) LOG("nvn: fixed-size CALL and state writes enabled\n");
-            g_nvn_call_one = nvn_asagiri_native_parse(getenv("SNX_ARCEUS_CALL_ONE"), &bad);
+            g_nvn_call_one = nvn_default_on_parse(getenv("SNX_ARCEUS_CALL_ONE"), &bad);
             if (bad) WARN("SNX_ARCEUS_CALL_ONE expects 0 or 1, keeping off\n");
             if (g_nvn_call_one) LOG("nvn: single-handle CALL recording enabled\n");
         }
@@ -1409,7 +1409,7 @@ int snx_main(int argc, char** argv) {
         {
             const char* asagiri = getenv("SNX_ARCEUS_ASAGIRI_NATIVE");
             int bad = 0;
-            g_nvn_asagiri_native = nvn_asagiri_native_parse(asagiri, &bad);
+            g_nvn_asagiri_native = nvn_asagiri_native_parse(asagiri, g_settings.nvn_legacy, &bad);
             if (bad)
                 WARN("asagiri-native: '%s' is not 0 or 1, off\n", asagiri ? asagiri : "");
             else if (g_nvn_asagiri_native)
@@ -1547,7 +1547,7 @@ int snx_main(int argc, char** argv) {
         const char* kspin = getenv("SNX_ARCEUS_KERNEL_SPIN");
         g_kernel_spin = kernel_spin_parse(kspin, &spin_bad);
         if (spin_bad) WARN("kernel-spin: '%s' is not 0 or an odd mask up to 31, off\n", kspin ? kspin : "");
-        else if (kspin && *kspin)
+        else if (!kspin || *kspin)
             LOG("kernel-spin: mask=%d core_wait=%d sleep=%d lock=%d addr_fast=%d\n", g_kernel_spin,
                 kernel_spin_on(KSPIN_NO_CORE), kernel_spin_on(KSPIN_NO_SLEEP), kernel_spin_on(KSPIN_NO_LOCK),
                 kernel_spin_on(KSPIN_NO_ADDR));

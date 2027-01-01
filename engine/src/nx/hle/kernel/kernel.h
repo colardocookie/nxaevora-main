@@ -210,7 +210,7 @@ void mem_report(char* out, int n);
    have changed */
 int svc_code_line(u64 addr, u64* code);
 
-/* Opt-in SNX_ARCEUS_KERNEL_SPIN mask (default 0). Bit 0 turns the set on, the other bits turn one site off:
+/* SNX_ARCEUS_KERNEL_SPIN mask (default 1). Bit 0 turns the set on, the other bits turn one site off:
    2 core_wait_nl spin, 4 sleep_nl spin, 8 svcArbitrateLock spin, 16 svcWaitForAddress lockless fast path. */
 extern int g_kernel_spin;
 enum { KSPIN_ON = 1, KSPIN_NO_CORE = 2, KSPIN_NO_SLEEP = 4, KSPIN_NO_LOCK = 8, KSPIN_NO_ADDR = 16, KSPIN_MASK = 31 };
@@ -221,7 +221,8 @@ static inline int kernel_spin_on(int off_bit) {
 }
 static inline int kernel_spin_parse(const char* text, int* bad) {
     if (bad) *bad = 0;
-    if (!text || !*text) return 0;
+    if (!text) return KSPIN_ON;
+    if (!*text) return 0;
     int v = 0;
     for (const char* p = text; *p; p++) {
         if (*p < '0' || *p > '9' || v > KSPIN_MASK) {
