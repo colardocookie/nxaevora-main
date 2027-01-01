@@ -316,7 +316,32 @@ float DetailedSectionHeaderHeight(const md3::Theme& theme, const char* meta) {
     return height + md3::kSectionHeaderBottomPx * theme.scale;
 }
 
-DetailedMetrics ComputeDetailedMetrics(const md3::Theme& theme) {
+void DetailedChipsForFrame(const ImguiFrame& frame, const char* chips[kPerfDetailedChipMax]) {
+    chips[0] = aa_label(frame.anti_aliasing, frame.aa_frame, frame.aa_reason);
+    chips[1] = frame.scaling_filter == 1 ? "Bicubic" : "Bilinear";
+    chips[2] = frame.fps_limit != nullptr ? frame.fps_limit : kUnknownValue;
+    chips[3] = frame.vsync == 2 ? "On (Mailbox)" : frame.vsync ? "On (FIFO)" : "Off";
+}
+
+int DetailedChipRows(const md3::Theme& theme, float width, const char* const* chips, int count) {
+    const float pad_x = kPerfDetailedChipPadXPx * theme.scale;
+    const float gap_x = kPerfDetailedChipGapXPx * theme.scale;
+    float chip_x = 0.0f;
+    int rows = 0;
+    for (int i = 0; i < count; ++i) {
+        if (chips[i] == nullptr) continue;
+        const float chip_w = TextWidth(chips[i], theme.label_medium) + 2.0f * pad_x;
+        if (rows > 0 && chip_x + chip_w > width) {
+            rows += 1;
+            chip_x = 0.0f;
+        }
+        if (rows == 0) rows = 1;
+        chip_x += chip_w + gap_x;
+    }
+    return rows;
+}
+
+DetailedMetrics ComputeDetailedMetrics(const md3::Theme& theme, float width, const char* const* chips, int count) {
     const float s = theme.scale;
     DetailedMetrics m{};
     m.section_gap = kPerfDetailedSectionGapPx * s;
@@ -340,7 +365,11 @@ DetailedMetrics ComputeDetailedMetrics(const md3::Theme& theme) {
     m.gpu_kv_height = 3.0f * m.line_medium + 2.0f * m.kv_gap;
     m.gpu_visual_height = std::max(m.ring_height, m.gpu_kv_height);
     m.chip_height = m.line_medium + 2.0f * kPerfDetailedChipPadYPx * s;
-    m.chips_height = 2.0f * m.chip_height + kPerfDetailedChipGapYPx * s;
+    const int chip_rows = DetailedChipRows(theme, width, chips, count);
+    m.chips_height = chip_rows > 0
+                         ? static_cast<float>(chip_rows) * m.chip_height +
+                               static_cast<float>(chip_rows - 1) * kPerfDetailedChipGapYPx * s
+                         : 0.0f;
     m.gpu_height = m.header_section_height + m.gpu_visual_height + m.list_gap + m.line_medium + m.list_gap +
                    m.chips_height;
     m.memory_height = m.header_section_height + m.line_large + m.block_gap + m.bar_height + m.list_gap +
@@ -362,7 +391,8 @@ float DetailedRightHeight(const DetailedMetrics& m) {
            4.0f * m.section_gap;
 }
 
-void PerfCardSize(int level, int upscaler_row, float scale, float* width, float* height) {
+void PerfCardSize(int level, int upscaler_row, float scale, const ImguiFrame* frame, float viewport_width,
+                  float* width, float* height) {
     const md3::Theme& theme = md3::CurrentTheme();
     const float pad = kOverlayCardPaddingPx * scale;
     const float row_height = theme.label_large;
@@ -374,7 +404,16 @@ void PerfCardSize(int level, int upscaler_row, float scale, float* width, float*
     if (height == nullptr) return;
     if (level == kLevelDetailed) {
         const md3::Theme detailed_theme = DetailedTheme(theme);
-        const DetailedMetrics m = ComputeDetailedMetrics(detailed_theme);
+        float panel_w = base_width * scale;
+        const float limit = viewport_width - 2.0f * kOverlayMarginPx * scale;
+        if (!(panel_w <= limit)) panel_w = limit;
+        if (!(panel_w > 0.0f)) panel_w = 0.0f;
+        const float pad_x = kPerfDetailedPadXPx * detailed_theme.scale;
+        const float column_gap = kPerfDetailedColumnGapPx * detailed_theme.scale;
+        const float col_w = (panel_w - 2.0f * pad_x - column_gap) * 0.5f;
+        const char* chips[kPerfDetailedChipMax] = {};
+        if (frame != nullptr) DetailedChipsForFrame(*frame, chips);
+        const DetailedMetrics m = ComputeDetailedMetrics(detailed_theme, col_w, chips, kPerfDetailedChipMax);
         const float left = DetailedLeftHeight(m);
         const float right = DetailedRightHeight(m);
         *height = 2.0f * kPerfDetailedPadYPx * detailed_theme.scale + std::max(left, right);
@@ -669,15 +708,12 @@ void DrawDetailedChips(ImDrawList* draw, float x, float width, float y, const De
     const float pad_y = kPerfDetailedChipPadYPx * s;
     float chip_x = x;
     float chip_y = y;
-    int row = 0;
     for (int i = 0; i < count; ++i) {
         if (chips[i] == nullptr) continue;
         const float chip_w = TextWidth(chips[i], theme.label_medium) + 2.0f * pad_x;
         if (chip_x > x && chip_x + chip_w > x + width) {
-            if (row >= 1) break;
             chip_x = x;
             chip_y += m.chip_height + kPerfDetailedChipGapYPx * s;
-            row += 1;
         }
         draw->AddRectFilled(ImVec2(chip_x, chip_y), ImVec2(chip_x + chip_w, chip_y + m.chip_height),
                             md3::FadeColor(md3::ToImU32(theme.scheme.surface_container_highest), alpha),
@@ -742,12 +778,8 @@ float DrawDetailedGpu(ImDrawList* draw, float x, float width, float y, const Det
     TextAt(draw, render, ImVec2(x, y), theme.label_medium, md3::ToImU32(theme.scheme.on_surface), alpha);
     if (upscaler_w > 0.0f) draw->PopClipRect();
     y += m.line_medium + m.list_gap;
-    const char* chips[kPerfDetailedChipMax] = {
-        aa_label(frame.anti_aliasing, frame.aa_frame, frame.aa_reason),
-        frame.scaling_filter == 1 ? "Bicubic" : "Bilinear",
-        frame.fps_limit != nullptr ? frame.fps_limit : kUnknownValue,
-        frame.vsync == 2 ? "On (Mailbox)" : frame.vsync ? "On (FIFO)" : "Off",
-    };
+    const char* chips[kPerfDetailedChipMax];
+    DetailedChipsForFrame(frame, chips);
     DrawDetailedChips(draw, x, width, y, m, chips, kPerfDetailedChipMax, alpha);
     return y + m.chips_height;
 }
@@ -875,7 +907,9 @@ void DrawDetailedPerformance(ImDrawList* draw, const ImVec2& origin, const ImVec
     const float col_w = (content_w - column_gap) * 0.5f;
     const float col_h = size.y - 2.0f * pad_y;
     if (!(col_w > 0.0f) || !(col_h > 0.0f)) return;
-    const DetailedMetrics m = ComputeDetailedMetrics(theme);
+    const char* chips[kPerfDetailedChipMax];
+    DetailedChipsForFrame(frame, chips);
+    const DetailedMetrics m = ComputeDetailedMetrics(theme, col_w, chips, kPerfDetailedChipMax);
     const ImVec2 left_origin(origin.x + pad_x, origin.y + pad_y);
     const ImVec2 right_origin(left_origin.x + col_w + column_gap, left_origin.y);
 
@@ -1249,7 +1283,9 @@ OverlayDrawLists Draw(const ImguiFrame* frame, bool panel_closed) {
     in.hud_shown = hud_shown;
     in.perf_corner = stats_corner();
     in.input_corner = vpad_showcase_corner();
-    if (perf_shown) PerfCardSize(g_perf_last_level, UpscalerRowShown(frame->upscaler), s, &in.perf_w, &in.perf_h);
+    if (perf_shown)
+        PerfCardSize(g_perf_last_level, UpscalerRowShown(frame->upscaler), s, frame, viewport_size.x, &in.perf_w,
+                     &in.perf_h);
     if (input_shown) ShowcaseCardSize(s, &in.input_w, &in.input_h);
     if (hud_shown) {
         if (hud_list[0] != '\0') {
