@@ -1759,6 +1759,12 @@ void vk_mem_trim(u64 extra, int force) {
         g_forced = g_vk_present + 1;
     } else if (g_trim_dry == g_vk_present + 1)
         return; /* nothing more to free until the next present */
+    if (!force && !extra && !g_held[VK_LRU_TEX].n && !g_held[VK_LRU_RT].n && !g_parked) {
+        u32 bn = 0;
+        u64 bb = 0;
+        vk_buf_stats(&bn, &bb);
+        if (!bn) return;
+    }
     vk_mem_use(&usage, &budget);
     usage += extra;
     if (force) { /* the allocation's size, less what evictions before it are releasing already */

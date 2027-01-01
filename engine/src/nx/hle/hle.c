@@ -1,12 +1,104 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 /* g_hle, the HLE's state, its initialization, and its pools (hle.h) */
+#include "nx/w23.h"
+WDiag* w_kernel;
+_Thread_local unsigned w_depth, w_edge;
 #include "nx/hle/hle.h"
 #include <assert.h>
+#include <string.h>
+
+int (*kernel_profile_name)(const KThread*, char*, int);
+KThread* (*kernel_profile_current)(void);
+
+void (*kernel_profile_reset_gpu)(void);
+
+_Static_assert(PROF_THREADS <= UINT8_MAX, "profile index + 1 must fit");
+int kernel_profile_cached(u32 index) {
+    if (index >= KTHREAD_MAX) return -1;
+    const int tag = __atomic_load_n(&g_host.thread.prof_slot[index], __ATOMIC_ACQUIRE);
+    return tag && tag <= PROF_THREADS ? tag - 1 : -1;
+}
+
+int kernel_profile_cached_tls(void) {
+    const KThread* t = kernel_profile_current ? kernel_profile_current() : NULL;
+    return t ? kernel_profile_cached(kt_ix(t) - 1u) : -1;
+}
+
+/* Claims last until quiescent restore, even across exit and profile toggles. */
+static int worker_slot(u64 id) {
+    if (!id) return -1;
+    for (int i = 0; i < PROF_WORKERS; ++i) {
+        uint64_t expected = 0;
+        if (__atomic_compare_exchange_n(&g_host.thread.profile.worker_id[i], &expected, id, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || expected == id)
+            return PROF_RW0 + i;
+    }
+    return PROF_RW_OVERFLOW;
+}
+
+int kernel_profile_slot(const KThread* t) {
+    if (!t) return -1;
+    const u32 ix = kt_ix(t) - 1u;
+    if (ix >= KTHREAD_MAX) return -1;
+    const int cached = kernel_profile_cached(ix);
+    if (cached >= 0) return cached;
+    char sdk[32];
+    int valid = 0;
+    if (kernel_profile_name) {
+        __atomic_fetch_add(&g_host.thread.profile.lookups, 1u, __ATOMIC_RELAXED);
+        const int n = kernel_profile_name(t, sdk, sizeof sdk);
+        valid = n > 0 && n < (int)sizeof sdk && !sdk[n] && !memchr(sdk, 0, (size_t)n);
+    }
+    const char* name = valid ? sdk : t->name;
+    int slot = -1;
+    if (!strcmp(name, "MainThread") || (ix == 0 && !strcmp(name, "main"))) slot = PROF_MAIN;
+    else if (!strcmp(name, "JobThread1")) slot = PROF_JOB1;
+    else if (!strcmp(name, "JobThread2")) slot = PROF_JOB2;
+    else if (valid && !strcmp(name, "RenderWorker")) slot = worker_slot(t->id);
+    else if (valid) {
+        /* First validated SDK name is stable for this thread. Early TLS misses stay retryable. */
+        slot = PROF_OTHER;
+        __atomic_fetch_add(&g_host.thread.profile.negative, 1u, __ATOMIC_RELAXED);
+    }
+    if (slot >= 0) __atomic_store_n(&g_host.thread.prof_slot[ix], (u8)(slot + 1), __ATOMIC_RELEASE);
+    return slot;
+}
+
+int kernel_profile_tls_slot(void) {
+    return kernel_profile_current ? kernel_profile_slot(kernel_profile_current()) : -1;
+}
+
+void kernel_profile_take(ThreadProfile* out) {
+#define TAKE(field) out->field = __atomic_exchange_n(&g_host.thread.profile.field, 0, __ATOMIC_RELAXED)
+    for (int i = 0; i < PROF_THREADS; i++) {
+        TAKE(threads[i].svc_n);
+        TAKE(threads[i].svc_ns);
+        TAKE(threads[i].core_n);
+        TAKE(threads[i].core_ns);
+        TAKE(threads[i].cv_n);
+        TAKE(threads[i].cv_ns);
+    }
+    for (int i = 0; i < PROF_WORKERS; ++i)
+        out->worker_id[i] = __atomic_load_n(&g_host.thread.profile.worker_id[i], __ATOMIC_ACQUIRE);
+    TAKE(lookups);
+    TAKE(negative);
+    TAKE(pre_n);
+    TAKE(pre_ns);
+    TAKE(wake_n);
+    TAKE(signal_ns);
+    TAKE(resume_ns);
+#undef TAKE
+}
+
 
 /* zero, in .bss: hle_init sets what starts out non-zero */
 Hle g_hle;
 HleHost g_host;
+/* Host-only kernel spin switch and core-wait telemetry (GB3: defined in hle.c for all kernel tests). */
+int g_kernel_spin;
+int g_kernel_sync_profile_on;
+u64 g_core_wait_calls, g_core_spin_hits, g_core_wait_ns;
 
 void hle_init(void) {
     int i;

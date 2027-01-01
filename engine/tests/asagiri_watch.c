@@ -470,12 +470,22 @@ static void page_granular_region_filter_and_bounds(void) {
     own_watch_profile_take(&wp);
     assert(wp.acq_calls == 16 && wp.acq_fp == 0 && wp.acq_hits == 0);
 
-    /* Same 4 KiB page outside [0x10000, 0x10020): triggers contiguous live_bounds check, 0 hits. */
+    /* Different 16 B slot on same 4 KiB page (0x10020 & 0x10080): rejected lock-free (acq_fp == 0). */
     own_watch_acquire(0x10080u, 4u);
+    own_watch_acquire(0x10020u, 4u);
     own_watch_profile_take(&wp);
-    assert(wp.acq_calls == 1 && wp.acq_fp == 1 && wp.acq_hits == 0);
-    assert(wp.acq_wait_ns == 0 && wp.acq_land_ns == 0 && wp.acq_lock_ns == wp.acq_ns);
+    assert(wp.acq_calls == 2 && wp.acq_fp == 0 && wp.acq_hits == 0);
     assert(own_watch_drop_exact(0x10000u, 32u, 0x200000u, 1u) == 1 && !g_own_watch_any);
+
+    /* Same 16 B slot outside [0x10000, 0x10008): triggers contiguous live_bounds check, 0 hits, same_line == 1. */
+    own_watch_begin();
+    own_watch_write(0x10000u, 8u, 0x200000u, land, guest);
+    assert(own_watch_publish(1u, &newly, &newly_cap) == 1 && g_own_watch_any);
+    own_watch_acquire(0x10008u, 4u);
+    own_watch_profile_take(&wp);
+    assert(wp.acq_calls == 1 && wp.acq_fp == 1 && wp.acq_fp_same_line == 1 && wp.acq_hits == 0);
+    assert(wp.acq_wait_ns == 0 && wp.acq_land_ns == 0 && wp.acq_lock_ns == wp.acq_ns);
+    assert(own_watch_drop_exact(0x10000u, 8u, 0x200000u, 1u) == 1 && !g_own_watch_any);
 
     /* Actual hit on guest[8..24) records acq_hits == 1 and accounts lock/wait/land timers cleanly. */
     own_watch_begin();
@@ -673,6 +683,7 @@ static void single_page_bucket_and_multi_transitions(void) {
     assert(wide_land_calls == 1);
     own_watch_acquire(s_cpu + 8u, 8u);
     assert(wide_land_calls == 2 && wide_last_cpu == s_cpu + 8u && wide_last_size == 8u);
+    assert(wide_last_gva == s_cpu + 0x10000000u + 8u);
 
     /* Multi-page span hit on second page. */
     const u64 m_cpu = 0x2000000u + 10u * 16384u + 2048u;
@@ -948,8 +959,393 @@ static void concurrent_landing_slots_and_publish_index(void) {
     assert(!g_own_watch_any);
 }
 
+static int w14_noop_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    (void)ctx;
+    (void)gva;
+    (void)cpu;
+    (void)size;
+    return 1;
+}
+
+static int w14_alias_seq_order[8];
+static int w14_alias_seq_n;
+static int w14_alias_seq_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    (void)ctx;
+    (void)cpu;
+    (void)size;
+    if (w14_alias_seq_n < 8) w14_alias_seq_order[w14_alias_seq_n++] = (int)(gva >> 20);
+    return 1;
+}
+
+static volatile int w14_stress_stop;
+#ifdef _WIN32
+static DWORD WINAPI w14_stress_reader(void* arg) {
+#else
+static void* w14_stress_reader(void* arg) {
+#endif
+    (void)arg;
+    while (!__atomic_load_n(&w14_stress_stop, __ATOMIC_ACQUIRE)) {
+        own_watch_acquire(0x4000000u, 65536u);
+        own_watch_acquire(0x4400000u, 4096u);
+        own_watch_acquire(0x5000000u, 4096u);
+    }
+    return 0;
+}
+
+static int w14_bulk_called;
+static int w14_forbid_bulk(void* ctx, const OwnWatchSpan* spans, size_t count, u64 range_gva, u64 range_len) {
+    (void)ctx;
+    (void)spans;
+    (void)count;
+    (void)range_gva;
+    (void)range_len;
+    w14_bulk_called++;
+    return 1;
+}
+
+static void wave14_bridge_own_watch(void) {
+    own_watch_set_acquire_bulk(NULL);
+
+    /* T1 (W14-B1): multi-threaded publish + drop_exact_batch + lock-free acquire across 64 KiB and 4 MiB spans. */
+    __atomic_store_n(&w14_stress_stop, 0, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    HANDLE rt = CreateThread(NULL, 0, w14_stress_reader, NULL, 0, NULL);
+    assert(rt);
+#else
+    pthread_t rt;
+    assert(!pthread_create(&rt, NULL, w14_stress_reader, NULL));
+#endif
+    OwnWatchSpan* snap = NULL;
+    size_t snap_cap = 0;
+    OwnWatchLiveSpan* live_snap = NULL;
+    size_t live_cap = 0;
+    for (u32 round = 1; round <= 24; round++) {
+        own_watch_begin();
+        own_watch_write(0x4000000u, 65536u, 0x14000000u, w14_noop_land, NULL);
+        own_watch_write(0x4400000u, 4u * 1024u * 1024u, 0x14400000u, w14_noop_land, NULL);
+        assert(own_watch_pending_prepare_merged(&snap, &snap_cap) == 2u);
+        (void)own_watch_publish(round, NULL, NULL);
+        const size_t ln = own_watch_snapshot_live(&live_snap, &live_cap);
+        if (ln) (void)own_watch_drop_exact_batch(live_snap, ln);
+    }
+    __atomic_store_n(&w14_stress_stop, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    assert(WaitForSingleObject(rt, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(rt);
+#else
+    assert(!pthread_join(rt, NULL));
+#endif
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    /* T2 (W14-B1): own_watch_pending_prepare_merged merges unsorted/overlapping same-GVA spans AND restores
+       seq order on cross-GVA A->B->A aliases (kills M1). Also tests pre-merged publish onto aliased live. */
+    own_watch_begin();
+    own_watch_write(0x602000u, 4096u, 0x20602000u, w14_noop_land, NULL);
+    own_watch_write(0x600000u, 4096u, 0x20600000u, w14_noop_land, NULL);
+    own_watch_write(0x601000u, 4096u, 0x20601000u, w14_noop_land, NULL); /* bridges into 1 contiguous 12 KiB span */
+    own_watch_write(0x600800u, 2048u, 0x20600800u, w14_noop_land, NULL); /* overlaps inside */
+    assert(own_watch_pending_prepare_merged(&snap, &snap_cap) == 1u);
+    assert(snap[0].cpu == 0x600000u && snap[0].size == 12288u && snap[0].gva == 0x20600000u);
+    assert(own_watch_publish(10u, NULL, NULL) == 1u);
+    assert(own_watch_snapshot_live(&live_snap, &live_cap) == 1u);
+    assert(live_snap[0].cpu == 0x600000u && live_snap[0].size == 12288u);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    /* Cross-GVA overlapping aliases with distinct cpu starts: cpu sort puts B before A, so prepare_merged MUST
+       restore seq order so A lands before B on [0x700020, 0x700040) (kills M1)! */
+    w14_alias_seq_n = 0;
+    own_watch_begin();
+    own_watch_write(0x700020u, 64u, 0x10700020u, w14_alias_seq_land, NULL); /* A (0x107): [0x20, 0x60) */
+    own_watch_write(0x700000u, 64u, 0x20700000u, w14_alias_seq_land, NULL); /* B (0x207): [0x00, 0x40), smaller cpu! */
+    assert(own_watch_pending_prepare_merged(&snap, &snap_cap) == 2u);
+    assert(snap[0].cpu == 0x700020u && snap[1].cpu == 0x700000u);
+    assert(own_watch_publish(20u, NULL, NULL) == 2u);
+    own_watch_acquire(0x700020u, 32u);
+    assert(w14_alias_seq_n == 2 && w14_alias_seq_order[0] == 0x107 && w14_alias_seq_order[1] == 0x207);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    /* Pre-merged non-aliased pending published onto already-aliased live preserves landing order. */
+    w14_alias_seq_n = 0;
+    own_watch_write(0x710000u, 64u, 0x10710000u, w14_alias_seq_land, NULL);
+    own_watch_write(0x710000u, 64u, 0x20710000u, w14_alias_seq_land, NULL); /* sets live_has_alias = 1 */
+    own_watch_begin();
+    own_watch_write(0x710020u, 32u, 0x30710020u, w14_alias_seq_land, NULL);
+    own_watch_write(0x710000u, 32u, 0x30710000u, w14_alias_seq_land, NULL);
+    assert(own_watch_pending_prepare_merged(&snap, &snap_cap) == 1u);
+    assert(own_watch_publish(25u, NULL, NULL) == 1u);
+    own_watch_acquire(0x710000u, 64u);
+    assert(w14_alias_seq_n == 3 && w14_alias_seq_order[0] == 0x107 && w14_alias_seq_order[1] == 0x207 &&
+           w14_alias_seq_order[2] == 0x307);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    /* T3 (W14-B1): bounded <=16-page index scan covers both single-page live_page_head and live_multi_vec (kills M2). */
+    w14_alias_seq_n = 0;
+    /* Insert a 3-page span into live_multi_vec: [0x800000, 0x803000) under GVA 0x10800000. */
+    own_watch_begin();
+    own_watch_write(0x800000u, 12288u, 0x10800000u, w14_alias_seq_land, NULL);
+    /* And a single-page span on page 0x805: [0x805000, 0x805100) under GVA 0x10805000. */
+    own_watch_write(0x805000u, 256u, 0x10805000u, w14_alias_seq_land, NULL);
+    assert(own_watch_publish(30u, NULL, NULL) == 2u);
+    /* Now insert a 3-page (<=16 pages) cross-GVA span overlapping live_multi_vec ONLY.
+       With acquire_bulk registered, live_overlaps_diff_gva MUST set live_has_alias=1 via live_multi_vec
+       so acquire falls back to per-span land (w14_bulk_called == 0) in exact alias order (kills M2)! */
+    own_watch_begin();
+    own_watch_write(0x801000u, 12288u, 0x20801000u, w14_alias_seq_land, NULL);
+    assert(own_watch_publish(31u, NULL, NULL) == 1u);
+    w14_bulk_called = 0;
+    own_watch_set_acquire_bulk(w14_forbid_bulk);
+    own_watch_acquire(0x801000u, 8192u);
+    own_watch_set_acquire_bulk(NULL);
+    assert(w14_bulk_called == 0 && w14_alias_seq_n == 2 && w14_alias_seq_order[0] == 0x108 &&
+           w14_alias_seq_order[1] == 0x208);
+    /* Acquire 4 pages [0x804000, 0x808000): MUST land single-page span on 0x805 via watch_is_small_multi! */
+    w14_alias_seq_n = 0;
+    own_watch_acquire(0x804000u, 16384u);
+    assert(w14_alias_seq_n == 1 && w14_alias_seq_order[0] == 0x108);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    /* Same-GVA dedup/split across <=16-page live_multi_vec span via watch_take(). */
+    own_watch_begin();
+    own_watch_write(0x900000u, 16384u, 0x10900000u, w14_noop_land, NULL); /* 4 pages in live_multi_vec */
+    assert(own_watch_publish(40u, NULL, NULL) == 1u);
+    own_watch_begin();
+    own_watch_write(0x901000u, 8192u, 0x10901000u, w14_noop_land, NULL); /* 2-page middle replace, same GVA */
+    assert(own_watch_publish(41u, NULL, NULL) == 1u);
+    /* Original 16 KiB span split into left [0x900000, 0x901000), right [0x903000, 0x904000), plus new middle [0x901000, 0x903000). */
+    assert(own_watch_snapshot_live(&live_snap, &live_cap) == 3u);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+
+    free(snap);
+    free(live_snap);
+}
+
+/* W16-B3 T6: 64-byte line filter kills same-page false positives (acq_fp == 0), preserves
+   wide >256 B watches via live_large_region (M5), preserves large size >256 B reads via
+   live_region, preserves coalesce/trim transitions across 256 B, and preserves in-flight
+   landing slot overlap under TSan (M6). */
+static int w16_land_calls;
+static u64 w16_last_cpu, w16_last_size;
+static int w16_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    (void)ctx;
+    (void)gva;
+    w16_land_calls++;
+    w16_last_cpu = cpu;
+    w16_last_size = size;
+    return 1;
+}
+
+static int w16_gate, w16_reader_entered, w16_reader_saw_landed;
+static u8 w16_ram[64];
+static int w16_gated_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    (void)ctx;
+    (void)gva;
+    (void)cpu;
+    (void)size;
+    __atomic_store_n(&w16_gate, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&w16_gate, __ATOMIC_ACQUIRE) == 1) watch_yield();
+    w16_ram[4] = 0xCDu;
+    return 1;
+}
+#ifdef _WIN32
+static DWORD WINAPI w16_landing_holder_thread(LPVOID arg) {
+#else
+static void* w16_landing_holder_thread(void* arg) {
+#endif
+    (void)arg;
+    own_watch_acquire(0xA05000u, 16u);
+    return 0;
+}
+#ifdef _WIN32
+static DWORD WINAPI w16_landing_reader_thread(LPVOID arg) {
+#else
+static void* w16_landing_reader_thread(void* arg) {
+#endif
+    (void)arg;
+    while (__atomic_load_n(&w16_gate, __ATOMIC_ACQUIRE) == 0) watch_yield();
+    __atomic_store_n(&w16_reader_entered, 1, __ATOMIC_RELEASE);
+    /* Watch at 0xA05000..0xA05010 is removed from live_line and held ONLY by a landing slot.
+       If M6 skips live_large_region in landing_slot_claim_locked, this 4 B read returns
+       lock-free before w16_gated_land writes 0xCD! */
+    own_watch_acquire(0xA05004u, 4u);
+    __atomic_store_n(&w16_reader_saw_landed, w16_ram[4] == 0xCDu ? 1 : 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void wave16_line_filter_and_landing(void) {
+    own_watch_flush();
+    assert(!g_own_watch_any);
+    own_watch_profile_set(1);
+    OwnWatchProfile wp = {0};
+    own_watch_profile_take(&wp);
+
+    /* 1. 16 B watch at page+0: 32 reads at page+64 (same 4 KiB page, different 64 B line) -> acq_fp == 0! */
+    w16_land_calls = 0;
+    own_watch_write(0xA00000u, 16u, 0x10A00000u, w16_land, NULL);
+    for (int i = 0; i < 32; i++) own_watch_acquire(0xA00040u, 8u);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_fp == 0);
+    /* Reading page+8 MUST hit and land. */
+    own_watch_acquire(0xA00008u, 4u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xA00008u && w16_last_size == 4u);
+    own_watch_flush();
+
+    /* 2. 512 B watch (> 256 B) at page+0: reading page+300 MUST hit via live_large_region (kills M5). */
+    w16_land_calls = 0;
+    own_watch_write(0xA02000u, 512u, 0x10A02000u, w16_land, NULL);
+    own_watch_acquire(0xA02000u + 300u, 8u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xA02000u + 300u && w16_last_size == 8u);
+    own_watch_flush();
+
+    /* 3. 16 B watch at page+0: wide 4096 B read covering page MUST hit via live_region. */
+    w16_land_calls = 0;
+    own_watch_write(0xA03000u, 16u, 0x10A03000u, w16_land, NULL);
+    own_watch_acquire(0xA03000u, 4096u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xA03000u && w16_last_size == 16u);
+    own_watch_flush();
+
+    /* 4. Tail-coalesce crossing 256 B boundary (192 B + 192 B = 384 B > 256 B): read at +320 MUST hit. */
+    w16_land_calls = 0;
+    own_watch_write(0xA04000u, 192u, 0x10A04000u, w16_land, NULL);
+    own_watch_write(0xA040C0u, 192u, 0x10A040C0u, w16_land, NULL);
+    own_watch_acquire(0xA04140u, 8u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xA04140u && w16_last_size == 8u);
+    own_watch_flush();
+
+    /* 5. Wide 512 B watch trimmed to 128 B tail (<= 256 B): tail+8 hits, unrelated line on same page has acq_fp == 0. */
+    w16_land_calls = 0;
+    own_watch_write(0xA04800u, 512u, 0x10A04800u, w16_land, NULL);
+    own_watch_acquire(0xA04800u, 384u); /* trims to [0xA04980, 0xA04A00) = 128 B */
+    assert(w16_land_calls == 1);
+    own_watch_profile_take(&wp);
+    own_watch_acquire(0xA04800u, 8u); /* unrelated 64 B line on same page */
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 1 && wp.acq_fp == 0);
+    own_watch_acquire(0xA04988u, 4u); /* surviving 128 B tail */
+    assert(w16_land_calls == 2 && w16_last_cpu == 0xA04988u);
+    own_watch_flush();
+
+    /* 6. Concurrent landing-slot overlap under TSan (kills M6). */
+    for (int iter = 0; iter < 8; iter++) {
+        w16_gate = 0;
+        w16_reader_entered = 0;
+        w16_reader_saw_landed = 0;
+        memset(w16_ram, 0, sizeof w16_ram);
+        own_watch_write(0xA05000u, 16u, 0x10A05000u, w16_gated_land, NULL);
+#ifdef _WIN32
+        HANDLE ht = CreateThread(NULL, 0, w16_landing_holder_thread, NULL, 0, NULL);
+        HANDLE rt = CreateThread(NULL, 0, w16_landing_reader_thread, NULL, 0, NULL);
+        assert(ht != NULL && rt != NULL);
+#else
+        pthread_t ht, rt;
+        assert(!pthread_create(&ht, NULL, w16_landing_holder_thread, NULL));
+        assert(!pthread_create(&rt, NULL, w16_landing_reader_thread, NULL));
+#endif
+        while (__atomic_load_n(&w16_reader_entered, __ATOMIC_ACQUIRE) == 0) watch_yield();
+        for (int spin = 0; spin < 2000; spin++) watch_yield();
+        __atomic_store_n(&w16_gate, 2, __ATOMIC_RELEASE);
+#ifdef _WIN32
+        assert(WaitForSingleObject(ht, INFINITE) == WAIT_OBJECT_0);
+        assert(WaitForSingleObject(rt, INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(ht);
+        CloseHandle(rt);
+#else
+        assert(!pthread_join(ht, NULL) && !pthread_join(rt, NULL));
+#endif
+        assert(__atomic_load_n(&w16_reader_saw_landed, __ATOMIC_ACQUIRE) == 1);
+    }
+    own_watch_profile_set(0);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+}
+
+static void wave17_16b_line_filter_and_fp_split(void) {
+    /* T6: 16 B line filter (kills M5), 129..256 B large_region fallback (kills M6), and 3 FP split counters. */
+    own_watch_flush();
+    assert(!g_own_watch_any);
+    own_watch_profile_set(1);
+    OwnWatchProfile wp = {0};
+    own_watch_profile_take(&wp);
+
+    /* 1. 16 B watch at page+0: read at page+16 (same 64 B line, DIFFERENT 16 B slot!) -> acq_fp == 0 (kills M5!). */
+    w16_land_calls = 0;
+    own_watch_write(0xB00000u, 16u, 0x10B00000u, w16_land, NULL);
+    for (int i = 0; i < 16; i++) own_watch_acquire(0xB00010u, 8u);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_calls == 16 && wp.acq_fp == 0);
+    own_watch_acquire(0xB00008u, 8u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xB00008u && w16_last_size == 8u);
+    own_watch_flush();
+
+    /* 2. 256 B watch (<= 256 B LIVE_LINE_MAX_SPAN, Wave 18-B T6 kills M6!):
+       read page+512 (size 8) MUST reject lock-free (acq_fp == 0), while page+200 hits cleanly. */
+    w16_land_calls = 0;
+    own_watch_write(0xB01000u, 256u, 0x10B01000u, w16_land, NULL);
+    own_watch_profile_take(&wp);
+    own_watch_acquire(0xB01200u, 8u);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_fp == 0 && wp.acq_fp_large_reg == 0);
+    own_watch_acquire(0xB01000u + 200u, 8u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xB01000u + 200u && w16_last_size == 8u);
+    own_watch_flush();
+
+    /* 2b. 512 B watch (> 256 B LIVE_LINE_MAX_SPAN) at page+0: read page+600 -> acq_fp_large_reg == 1,
+       read page+300 -> hits via live_large_region. */
+    w16_land_calls = 0;
+    own_watch_write(0xB01800u, 512u, 0x10B01800u, w16_land, NULL);
+    own_watch_profile_take(&wp);
+    own_watch_acquire(0xB01800u + 600u, 8u);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_fp == 1 && wp.acq_fp_large_reg == 1 &&
+           wp.acq_fp_wide_read == 0 && wp.acq_fp_same_line == 0);
+    own_watch_acquire(0xB01800u + 300u, 8u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xB01800u + 300u && w16_last_size == 8u);
+    own_watch_flush();
+
+    /* 3. 8 B watch at page+0: read page+12 (same 16 B slot, outside [0, 8)) -> acq_fp_same_line == 1. */
+    w16_land_calls = 0;
+    own_watch_write(0xB02000u, 8u, 0x10B02000u, w16_land, NULL);
+    own_watch_profile_take(&wp);
+    own_watch_acquire(0xB0200Cu, 4u);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_fp == 1 && wp.acq_fp_same_line == 1 &&
+           wp.acq_fp_large_reg == 0 && wp.acq_fp_wide_read == 0);
+    own_watch_flush();
+
+    /* 4. 16 B watch at page+0: wide 512 B read at page+256 (> 128 B) -> acq_fp_wide_read == 1. */
+    w16_land_calls = 0;
+    own_watch_write(0xB03000u, 16u, 0x10B03000u, w16_land, NULL);
+    own_watch_profile_take(&wp);
+    own_watch_acquire(0xB03100u, 512u);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_fp == 1 && wp.acq_fp_wide_read == 1 &&
+           wp.acq_fp_large_reg == 0 && wp.acq_fp_same_line == 0);
+    own_watch_profile_set(0);
+    own_watch_flush();
+    assert(!g_own_watch_any);
+}
+
+#include "nx/w23.h"
+static WDiag diag;
+static uint64_t diag_clock(void) { static uint64_t ns; return ns += 1000000; }
+static unsigned diag_current(void) { return W_HOST; }
 int main(void) {
+    w_watch = &diag;
+    diag.now = diag_clock;
+    diag.current = diag_current;
+    diag.on = 1;
+    diag.jobs = 2;
+    diag.frame = 41;
     partial_access();
+    WEvent slow;
+    assert(w_pop(&diag.rows[W_HOST], &slow) && slow.op == W_LAND && slow.size &&
+           slow.end - slow.start == 1000000 && slow.jobs == 2 && slow.frame == 41);
+    w_watch = NULL;
     submission();
     concurrent_access();
     bulk_disjoint_and_coalesce();
@@ -964,5 +1360,8 @@ int main(void) {
     drop_exact_batch_and_freelist();
     single_page_bucket_and_multi_transitions();
     concurrent_landing_slots_and_publish_index();
+    wave14_bridge_own_watch();
+    wave16_line_filter_and_landing();
+    wave17_16b_line_filter_and_fp_split();
     return 0;
 }

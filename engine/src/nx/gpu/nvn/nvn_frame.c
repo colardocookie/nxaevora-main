@@ -56,7 +56,11 @@ NvnPendingFrame nvn_frame_take(NvnPendingFrame* frame) {
 }
 
 void nvn_frame_release(NvnPendingFrame* frame, NvnListStore* store) {
-    for (uint32_t i = 0; i < frame->handle_count; i++) nvn_list_unref(store, frame->handles[i]);
+    nvn_frame_release_batch(frame, store, NULL);
+}
+
+void nvn_frame_release_batch(NvnPendingFrame* frame, NvnListStore* store, NvnFreeBatch* batch) {
+    for (uint32_t i = 0; i < frame->handle_count; i++) nvn_list_unref_batch(store, frame->handles[i], batch);
     free(frame->handles);
     free(frame->tokens);
     *frame = (NvnPendingFrame){0};

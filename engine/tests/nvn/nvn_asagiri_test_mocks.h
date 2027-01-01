@@ -214,6 +214,14 @@ static VkResult mock_vkWaitForFences(VkDevice dev, uint32_t count, const VkFence
 PFN_vkResetFences vkResetFences = mock_vkResetFences;
 PFN_vkWaitForFences vkWaitForFences = mock_vkWaitForFences;
 
+#ifndef ASAGIRI_TARGETS_TEST
+void nvn_list_unref_batch(NvnListStore* store, uint64_t handle, NvnFreeBatch* batch) {
+    (void)batch;
+    nvn_list_unref(store, handle);
+}
+void nvn_free_drain(NvnFreeBatch* batch) { (void)batch; }
+#endif
+
 #ifndef ASAGIRI_OBJECTS_TEST
 
 /* ------------------------------------------------------------ Asagiri event mocks (called from nvn_asagiri.c) */
@@ -253,6 +261,7 @@ static int mock_pm_lock_depth, mock_pm_shared_depth;
 static PMutex* mock_pm_lock_pointers[MOCK_PM_LOCK_POINTERS_MAX];
 static int mock_pm_lock_pointer_count, mock_pm_shared_calls, mock_pm_exclusive_calls;
 #endif
+int pm_trylock_shared(PMutex* m) { (void)m; return 0; }
 void pm_lock_shared(PMutex* m) {
     (void)m;
 #ifdef ASAGIRI_EFFECTS_TEST

@@ -174,12 +174,21 @@ static void mem_unlock(void) {
    page run it touches, about two million times a second in one game, across more blocks than a few kept runs held:
    with one run kept, or a handful searched, it took g_mem_lk and searched the blocks for most of them */
 static u64 g_unmap_gen = 1;
+static u64 g_perm_gen = 1;
 #define MEM_RUNS 64
 #define MEM_RUN_SLOT(a) (((a) >> 20) & (MEM_RUNS - 1))
 static __thread struct {
     u64 lo[MEM_RUNS], hi[MEM_RUNS], gen;
 } t_runs;
-static void runs_stale_nl(void) { __atomic_add_fetch(&g_unmap_gen, 1, __ATOMIC_RELEASE); }
+static __thread struct {
+    u64 lo[MEM_RUNS], hi[MEM_RUNS], gen;
+    u32 perm[MEM_RUNS];
+} t_perm_runs;
+static void perm_runs_stale_nl(void) { __atomic_add_fetch(&g_perm_gen, 1, __ATOMIC_RELEASE); }
+static void runs_stale_nl(void) {
+    __atomic_add_fetch(&g_unmap_gen, 1, __ATOMIC_RELEASE);
+    perm_runs_stale_nl();
+}
 
 static void (*g_code_invalidate)(u64, u64); /* the runtime's JIT: what was compiled in the range is stale now */
 void mem_set_code_invalidate(void (*fn)(u64, u64)) { g_code_invalidate = fn; }
@@ -259,6 +268,7 @@ typedef struct {
 static void blk_change_nl(u64 a, u64 size, const Change* c) {
     u32 i = blk_split_nl(a), j = blk_split_nl(a + size), k;
     if (c->set_state && (c->state == MS_FREE || c->state == MS_INACCESSIBLE)) runs_stale_nl();
+    if (c->set_perm || c->set_state) perm_runs_stale_nl();
     for (k = i; k < j; k++) {
         MemBlock* b = &g_blk[k];
         if (c->set_pool) b->pool = c->pool ? c->pool + (b->addr - a) : 0;
@@ -814,6 +824,65 @@ u64 mem_mapped_run(u64 addr, u64 size) {
     }
     if (mine) mem_unlock();
     return run;
+}
+/* Lock-free TLS permission check mirroring mem_mapped_run (GB1: reuses MEM_RUNS=64, checks !g_nblk and AS_END). */
+int mem_perm_check(u64 addr, u64 size, int perm) {
+    if (!addr || addr >= AS_SIZE || size > AS_SIZE - addr) return 0;
+    if (!size) return 1;
+    const u32 slot = MEM_RUN_SLOT(addr);
+    const u32 want = (u32)perm;
+    if (__atomic_load_n(&g_perm_gen, __ATOMIC_ACQUIRE) == t_perm_runs.gen && addr >= t_perm_runs.lo[slot] &&
+        addr < t_perm_runs.hi[slot] && size <= t_perm_runs.hi[slot] - addr &&
+        (t_perm_runs.perm[slot] & want) == want)
+        return 1;
+    const int mine = !t_mem_held;
+    if (mine) mem_lock();
+    const u64 gen = __atomic_load_n(&g_perm_gen, __ATOMIC_RELAXED);
+    int ok = 0;
+    if (g_nblk && addr < AS_END && size <= AS_END - addr) {
+        const u64 end = addr + size;
+        u32 b = blk_index_nl(addr);
+        u64 cur = addr;
+        const u64 run_lo = g_blk[b].addr;
+        u64 run_hi = run_lo;
+        u32 run_perm = ~0u;
+        ok = 1;
+        while (cur < end) {
+            if (b >= g_nblk) {
+                ok = 0;
+                break;
+            }
+            const MemBlock* blk = &g_blk[b];
+            if ((blk->perm & want) != want || !blk->size || blk->addr > cur || blk->size > AS_SIZE - blk->addr ||
+                blk->addr + blk->size <= cur) {
+                ok = 0;
+                break;
+            }
+            run_perm &= blk->perm;
+            cur = blk->addr + blk->size;
+            run_hi = cur;
+            b++;
+        }
+        if (ok && run_hi > run_lo) {
+            /* Extend forward across adjacent blocks carrying at least want (up to 16 MiB). */
+            const u64 reach = run_hi < AS_END - (16u << 20) ? run_hi + (16u << 20) : AS_END;
+            while (b < g_nblk && run_hi < reach && (g_blk[b].perm & want) == want && g_blk[b].size &&
+                   g_blk[b].addr == run_hi && g_blk[b].size <= AS_SIZE - g_blk[b].addr) {
+                run_perm &= g_blk[b].perm;
+                run_hi += g_blk[b].size;
+                b++;
+            }
+            if (t_perm_runs.gen != gen) {
+                memset(&t_perm_runs, 0, sizeof t_perm_runs);
+                t_perm_runs.gen = gen;
+            }
+            t_perm_runs.lo[slot] = run_lo;
+            t_perm_runs.hi[slot] = run_hi;
+            t_perm_runs.perm[slot] = run_perm;
+        }
+    }
+    if (mine) mem_unlock();
+    return ok;
 }
 /* the state and permission of mapped memory (the loader's sections, ldr's code views, the memory SVCs) */
 int mem_set_state(u64 addr, u64 size, u32 state, u32 perm) {

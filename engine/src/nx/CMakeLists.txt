@@ -74,6 +74,7 @@ snx_component(gpu gpu/gpu.c gpu/perf_times.c gpu/frame_log.c gpu/first_use.c gpu
 # mme_jit.c compiles the macros mme_hle.c has no implementation for with the LLVM backend
 target_link_libraries(snx_gpu PRIVATE snx_llvm)
 if(SNX_ASAGIRI AND TARGET asagiri)
+    target_compile_definitions(snx_core PRIVATE SNX_HAVE_ASAGIRI=1)
     target_compile_definitions(snx_gpu PRIVATE SNX_HAVE_ASAGIRI=1
         SNX_ASAGIRI_TYPED_BINDS=$<BOOL:${SNX_ASAGIRI_TYPED_BINDS}>)
     target_link_libraries(snx_gpu PRIVATE asagiri)

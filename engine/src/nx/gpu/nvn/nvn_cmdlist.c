@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
+#include "nx/w23.h"
+#include "nx/w25.h"
+WDiag* w_store;
+_Thread_local P2Local p2_local;
 #include "nx/gpu/nvn/nvn_cmdlist.h"
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +14,7 @@
 
 static uint32_t padded(uint32_t bytes) { return (bytes + NVN_OP_ALIGN - 1) & ~(NVN_OP_ALIGN - 1); }
 
+int g_nvn_defer_free, g_nvn_op_inline;
 int g_nvn_oplist_marks, g_perf_nvn_unref, g_nvn_asagiri_native;
 /* the op stored at pos is marked. One that cannot be (no memory, or past 32 bits) loses the list's marks, never
    the op */
@@ -56,40 +61,81 @@ int nvn_oplist_side_append(NvnOpList* list, NvnOpCode code, uint32_t op_ordinal,
     return nvn_side_append_valid(&list->side, op_ordinal, block, block_bytes);
 }
 
-int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
-    if (!list || code <= NVN_OP_NONE || code >= NVN_OP_COUNT) return 0;
-    if (bytes > NVN_OP_MAX_PAYLOAD || (bytes && !payload)) return 0;
-    uint32_t body = padded(bytes);
-    size_t need = list->used + sizeof(NvnOpHeader) + body;
-    if (need > list->cap) {
-        size_t cap = list->cap ? list->cap : OPLIST_MIN_CAPACITY;
-        while (cap < need) cap *= 2;
-        uint8_t* fresh = realloc(list->data, cap);
-        if (!fresh) return 0;
-        list->data = fresh;
-        list->cap = cap;
+static int oplist_reserve(NvnOpList* list, size_t need) {
+    if (need <= list->cap) return 1;
+    size_t cap = list->cap ? list->cap : OPLIST_MIN_CAPACITY;
+    while (cap < need) {
+        if (cap > SIZE_MAX / 2) { cap = need; break; }
+        cap *= 2;
     }
-    NvnOpHeader header = {(uint32_t)code, body};
-    memcpy(list->data + list->used, &header, sizeof header);
-    if (bytes) memcpy(list->data + list->used + sizeof header, payload, bytes); /* NULL with 0 bytes */
-    memset(list->data + list->used + sizeof header + bytes, 0, body - bytes);
+    uint8_t* fresh = realloc(list->data, cap);
+    if (!fresh) return 0;
+    list->data = fresh;
+    list->cap = cap;
+    return 1;
+}
+
+static inline void oplist_metadata(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
     if (code == NVN_OP_FENCE_SYNC || code == NVN_OP_WAIT_SYNC || code == NVN_OP_CALL) {
         if (g_nvn_oplist_marks)
             mark(list, list->used); /* the offset of the op entry: its header beginning */
         else
             list->marks_lost = 1;
     }
+    if (code == NVN_OP_CALL) list->has_call = 1;
     if (g_nvn_asagiri_native) {
         list->asagiri_flat_state = NVN_FLAT_NONE;
-        if (code == NVN_OP_CALL) list->has_call = 1;
         if (code == NVN_OP_SET_TEXTURE_POOL && bytes == sizeof(NvnOpPool)) {
             list->has_texture_pool = 1;
             memcpy(&list->last_texture_pool, payload, sizeof list->last_texture_pool);
         }
     }
-    list->used = need;
+}
+
+static inline void oplist_write(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
+    const uint32_t body = padded(bytes);
+    const NvnOpHeader header = {(uint32_t)code, body};
+    uint8_t* dst = list->data + list->used;
+    memcpy(dst, &header, sizeof header);
+    if (bytes) memcpy(dst + sizeof header, payload, bytes);
+    if (body > bytes) memset(dst + sizeof header + bytes, 0, body - bytes);
+    oplist_metadata(list, code, payload, bytes);
+    list->used += sizeof header + body;
     list->ops++;
+}
+
+static int oplist_append_impl(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
+    if (!list || code <= NVN_OP_NONE || code >= NVN_OP_COUNT) return 0;
+    if (bytes > NVN_OP_MAX_PAYLOAD || (bytes && !payload)) return 0;
+    const size_t extent = sizeof(NvnOpHeader) + padded(bytes);
+    if (extent > SIZE_MAX - list->used) return 0;
+    const size_t need = list->used + extent;
+    /* Keep the exact payload sizes visible to the compiler. A copied BIND_STATE already
+       includes its padding and must take the generic path, preserving those bytes. */
+    if (g_nvn_op_inline && need <= list->cap) {
+        if (code == NVN_OP_CALL && bytes == sizeof(NvnOpCall)) {
+            oplist_write(list, NVN_OP_CALL, payload, sizeof(NvnOpCall));
+            return 1;
+        }
+        if (code == NVN_OP_BIND_STATE && bytes == sizeof(NvnOpBindState)) {
+            oplist_write(list, NVN_OP_BIND_STATE, payload, sizeof(NvnOpBindState));
+            return 1;
+        }
+    }
+    if (!oplist_reserve(list, need)) return 0;
+    oplist_write(list, code, payload, bytes);
     return 1;
+}
+
+int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
+    if (!p2_current()) return oplist_append_impl(list, code, payload, bytes);
+    unsigned prev = p2_enter(P2_APPEND);
+    int ok = oplist_append_impl(list, code, payload, bytes);
+    p2_phase(prev);
+    if (!ok) p2_current()->failed++;
+    else if (UINT32_MAX - p2_current()->bytes < bytes) p2_current()->bad++;
+    else p2_current()->bytes += bytes;
+    return ok;
 }
 
 int nvn_oplist_next(const NvnOpList* list, size_t* pos, NvnOpHeader* header, const void** payload) {
@@ -267,6 +313,11 @@ int nvn_oplist_pool_track_list(NvnPoolTracker* track, const NvnOpList* list, siz
 }
 
 int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, uint64_t* failed) {
+    return nvn_oplist_copy_batch(dst, src, store, failed, NULL);
+}
+
+int nvn_oplist_copy_batch(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, uint64_t* failed,
+                          NvnFreeBatch* batch) {
     if (!dst || !src || !store || !failed) return 0;
     *failed = 0;
     const size_t old_used = dst->used;
@@ -284,6 +335,45 @@ int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, u
     const NvnNativeSide* src_side = g_nvn_asagiri_native ? src->side : NULL;
     const int src_side_ok = src_side && (src->side_state == NVN_SIDE_VALID ||
                                           (src->side_state == NVN_SIDE_UNCHECKED && nvn_side_valid(src_side)));
+    /* Fast whole-buffer block copy for CALL/mark-free lists: zero op-by-op decode, zero nvn_list_unref (GB1). */
+    if (!src->has_call && !src->nmarks && !src->marks_lost) {
+        if (src->used) {
+            if (src->used > SIZE_MAX - dst->used) goto fail;
+            const size_t need = dst->used + src->used;
+            if (need > dst->cap) {
+                size_t cap = dst->cap ? dst->cap : OPLIST_MIN_CAPACITY;
+                while (cap < need) {
+                    if (cap > SIZE_MAX / 2u) { cap = need; break; }
+                    cap *= 2u;
+                }
+                uint8_t* fresh = realloc(dst->data, cap);
+                if (!fresh) goto fail;
+                dst->data = fresh;
+                dst->cap = cap;
+            }
+            memcpy(dst->data + dst->used, src->data, src->used);
+        }
+        dst->used = old_used + src->used;
+        dst->ops = base + src->ops;
+        dst->marks_lost |= src->marks_lost;
+        if (g_nvn_asagiri_native) {
+            dst->asagiri_flat_state = NVN_FLAT_NONE;
+            if (src->has_texture_pool) {
+                dst->has_texture_pool = 1;
+                dst->last_texture_pool = src->last_texture_pool;
+            }
+        }
+        if (src_side_ok && src_side->records) {
+            dst->side_state = NVN_SIDE_UNCHECKED;
+            size_t spos = NVN_SIDE_HEADER_BYTES;
+            uint32_t sord = 0, sbytes = 0;
+            const void* sblk = NULL;
+            while (nvn_side_next(src_side, &spos, &sord, &sblk, &sbytes)) {
+                if (!nvn_side_append_valid(&dst->side, base + sord, sblk, sbytes)) goto fail;
+            }
+        }
+        return 1;
+    }
     size_t side_pos = NVN_SIDE_HEADER_BYTES;
     uint32_t side_ordinal = 0, side_bytes = 0;
     const void* side_block = NULL;
@@ -303,7 +393,7 @@ int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, u
             }
         }
         if (!nvn_oplist_append(dst, (NvnOpCode)header.code, payload, header.bytes)) {
-            if (header.code == NVN_OP_CALL) nvn_list_unref(store, call);
+            if (header.code == NVN_OP_CALL) nvn_list_unref_batch(store, call, batch);
             goto fail;
         }
         if (src_side_ok) {
@@ -326,7 +416,7 @@ fail:
         if (header.code != NVN_OP_CALL || header.bytes < sizeof(NvnOpCall)) continue;
         NvnOpCall call;
         memcpy(&call, payload, sizeof call);
-        nvn_list_unref(store, call.handle);
+        nvn_list_unref_batch(store, call.handle, batch);
     }
     dst->used = old_used;
     dst->ops = base;
@@ -479,33 +569,156 @@ static void asagiri_report(const NvnAsagiriSerializer* ser, const char* what, ui
 }
 static int asagiri_seg_push(NvnAsagiriSegSink* sink, const NvnAsagiriBuffer* pinned, uint64_t handle,
                             uint32_t scratch_idx, size_t offset, size_t length) {
-    if (sink->count == sink->cap) {
-        const size_t cur_cap = sink->cap;
-        if (cur_cap > UINT32_MAX / 2u || cur_cap > SIZE_MAX / 2u / sizeof *sink->items) {
-            sink->oom = 1;
-            return 0;
-        }
-        const uint32_t next_cap = sink->cap ? sink->cap * 2u : 64u;
-        NvnAsagiriWireSeg* next;
-        if (sink->items == sink->stack_items) {
-            next = malloc((size_t)next_cap * sizeof *next);
-            if (next && sink->count) memcpy(next, sink->stack_items, (size_t)sink->count * sizeof *next);
-        } else {
-            next = realloc(sink->items, (size_t)next_cap * sizeof *next);
-        }
-        if (!next) {
-            sink->oom = 1;
-            return 0;
-        }
-        sink->items = next;
-        sink->cap = next_cap;
-    }
+    if (!nvn_asagiri_seg_reserve(sink, 1u)) return 0;
     sink->items[sink->count++] = (NvnAsagiriWireSeg){pinned, handle, scratch_idx, offset, length};
     return 1;
 }
+/* Copy slice [slice_off, slice_off + copy_len) from flat into out. Filters/rebases
+   tex_bind_offsets to [slice_off, slice_off + copy_len) and restores native_epoch when !allow_split. */
+static int asagiri_copy_flat_slice(NvnAsagiriBuffer* out, const NvnAsagiriBuffer* flat, size_t slice_off,
+                                   size_t copy_len, uint32_t slice_ops, NvnAsagiriSegSink* sink, uint64_t list_handle) {
+    if (!copy_len) {
+        out->ops += slice_ops;
+        return 1;
+    }
+    const size_t base = out->used;
+    if (!asagiri_reserve(out, copy_len)) return 0;
+    memcpy(out->data + base, flat->data + slice_off, copy_len);
+    out->used = base + copy_len;
+    out->ops += slice_ops;
+    out->has_bind_side |= flat->has_bind_side;
+    if (flat->has_texture_binds) {
+        if (sink && sink->allow_split && flat->tex_gens_baked) {
+            if (!nvn_asagiri_sink_note_baked(sink, flat, list_handle, 0)) return 0;
+        } else if (flat->tex_bind_overflow || !flat->tex_bind_offsets || base > UINT32_MAX) {
+            out->has_texture_binds = 1;
+            out->tex_bind_overflow = 1;
+        } else {
+            const size_t slice_end = slice_off + copy_len;
+            for (uint32_t k = 0; k < flat->tex_bind_count; k++) {
+                const size_t off = flat->tex_bind_offsets[k];
+                if (off < slice_off) continue;
+                if (off >= slice_end) break;
+                const size_t rel = off - slice_off;
+                if (flat->tex_gens_baked && flat->tex_bind_epochs &&
+                    rel + sizeof(NvnNativeBindTexture) <= copy_len) {
+                    memcpy(out->data + base + rel + offsetof(NvnNativeBindTexture, generation),
+                           &flat->tex_bind_epochs[k], sizeof(uint32_t));
+                }
+                if (rel > UINT32_MAX - (uint32_t)base) {
+                    out->has_texture_binds = 1;
+                    out->tex_bind_overflow = 1;
+                    break;
+                }
+                asagiri_tex_bind_note(out, base + rel);
+            }
+        }
+    }
+    return 1;
+}
+
 static int asagiri_list_at_segs(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                 const NvnAsagiriSerializer* ser, uint32_t depth, uint32_t* ops_left,
-                                NvnAsagiriSegSink* sink, size_t* seg_start) {
+                                NvnAsagiriSegSink* sink, size_t* seg_start, uint64_t list_handle) {
+    if (list->asagiri_flat_state == NVN_FLAT_CHUNKS && side == list->side) {
+        const NvnAsagiriBuffer* flat = &list->asagiri_flat;
+        for (uint32_t c = 0; c < list->asagiri_chunk_count; c++) {
+            const NvnAsagiriFlatChunk* ch = &list->asagiri_chunks[c];
+            if (!ch->call_handle) {
+                if (ch->ops > *ops_left) {
+                    const uint32_t take = *ops_left;
+                    size_t pos = ch->off;
+                    const size_t ch_end = ch->off + ch->len;
+                    uint32_t taken = 0;
+                    while (taken < take && pos < ch_end) {
+                        NvnAsagiriEntryHeader h;
+                        if (ch_end - pos < sizeof h) break;
+                        memcpy(&h, flat->data + pos, sizeof h);
+                        if (h.bytes > ch_end - pos - sizeof h) break;
+                        pos += sizeof h + h.bytes;
+                        taken++;
+                    }
+                    const size_t copy_len = pos - ch->off;
+                    if (!asagiri_copy_flat_slice(out, flat, ch->off, copy_len, taken, sink, list_handle)) return 0;
+                    *ops_left = 0;
+                    if (ser->stats) ser->stats->budget_exhausted = 1;
+                    asagiri_report(ser, "op budget", NVN_ASAGIRI_OPS_BUDGET);
+                    return 1;
+                }
+                if (!ch->len) {
+                    out->ops += ch->ops;
+                    *ops_left -= ch->ops;
+                } else if (sink && sink->allow_split && sink->pin_store && list_handle &&
+                           (!flat->has_texture_binds || flat->tex_gens_baked) &&
+                           ch->len >= NVN_ASAGIRI_ZERO_COPY_MIN_BYTES) {
+                    if (!nvn_asagiri_seg_reserve(sink, 2u)) return 0;
+                    if (nvn_list_ref(sink->pin_store, list_handle)) {
+                        if (out->used > *seg_start)
+                            (void)asagiri_seg_push(sink, NULL, 0, sink->scratch_idx, *seg_start, out->used - *seg_start);
+                        (void)asagiri_seg_push(sink, flat, list_handle, UINT32_MAX, ch->off, ch->len);
+                        if (flat->tex_gens_baked && !nvn_asagiri_sink_note_baked(sink, flat, list_handle, 1)) return 0;
+                        *seg_start = out->used;
+                        out->ops += ch->ops;
+                        *ops_left -= ch->ops;
+                    } else {
+                        if (!asagiri_copy_flat_slice(out, flat, ch->off, ch->len, ch->ops, sink, list_handle)) return 0;
+                        *ops_left -= ch->ops;
+                    }
+                } else {
+                    if (!asagiri_copy_flat_slice(out, flat, ch->off, ch->len, ch->ops, sink, list_handle)) return 0;
+                    *ops_left -= ch->ops;
+                }
+                continue;
+            }
+            if (*ops_left == 0) {
+                if (ser->stats) ser->stats->budget_exhausted = 1;
+                asagiri_report(ser, "op budget", NVN_ASAGIRI_OPS_BUDGET);
+                return 1;
+            }
+            (*ops_left)--;
+            if (!ser->store) return 0;
+            const NvnOpList* target = nvn_list_find(ser->store, ch->call_handle);
+            if (!target) {
+                if (ser->stats) ser->stats->dead_calls++;
+                asagiri_report(ser, "call dead", ch->call_handle);
+            } else if (depth >= NVN_CALL_DEPTH_MAX) {
+                if (ser->stats) ser->stats->depth_skips++;
+                asagiri_report(ser, "call depth", ch->call_handle);
+            } else if (target->asagiri_flat_state == NVN_FLAT_READY && target->asagiri_flat.ops <= *ops_left) {
+                const NvnAsagiriBuffer* tflat = &target->asagiri_flat;
+                if (!tflat->used) {
+                    out->ops += tflat->ops;
+                    *ops_left -= tflat->ops;
+                } else if (sink && sink->allow_split && sink->pin_store &&
+                           (!tflat->has_texture_binds || tflat->tex_gens_baked) &&
+                           tflat->used >= NVN_ASAGIRI_ZERO_COPY_MIN_BYTES) {
+                    if (!nvn_asagiri_seg_reserve(sink, 2u)) return 0;
+                    if (nvn_list_ref(sink->pin_store, ch->call_handle)) {
+                        if (out->used > *seg_start)
+                            (void)asagiri_seg_push(sink, NULL, 0, sink->scratch_idx, *seg_start, out->used - *seg_start);
+                        (void)asagiri_seg_push(sink, tflat, ch->call_handle, UINT32_MAX, 0, tflat->used);
+                        if (tflat->tex_gens_baked && !nvn_asagiri_sink_note_baked(sink, tflat, ch->call_handle, 1))
+                            return 0;
+                        *seg_start = out->used;
+                        out->ops += tflat->ops;
+                        *ops_left -= tflat->ops;
+                    } else {
+                        if (!asagiri_copy_flat_slice(out, tflat, 0, tflat->used, tflat->ops, sink, ch->call_handle))
+                            return 0;
+                        *ops_left -= tflat->ops;
+                    }
+                } else {
+                    if (!asagiri_copy_flat_slice(out, tflat, 0, tflat->used, tflat->ops, sink, ch->call_handle))
+                        return 0;
+                    *ops_left -= tflat->ops;
+                }
+            } else if (!asagiri_list_at_segs(out, target, target->side, ser, depth + 1u, ops_left, sink, seg_start,
+                                             ch->call_handle)) {
+                return 0;
+            }
+        }
+        return 1;
+    }
     const NvnNativeSide* valid_side = side;
     const NvnSideState state = side == list->side ? list->side_state : NVN_SIDE_UNCHECKED;
     if (valid_side && (state == NVN_SIDE_INVALID || (state == NVN_SIDE_UNCHECKED && !nvn_side_valid(side)))) {
@@ -551,46 +764,31 @@ static int asagiri_list_at_segs(NvnAsagiriBuffer* out, const NvnOpList* list, co
                     if (!flat->used) {
                         out->ops += flat->ops;
                         *ops_left -= flat->ops;
-                    } else if (sink && sink->allow_split && sink->pin_store && !flat->has_texture_binds &&
-                               flat->used >= NVN_ASAGIRI_ZERO_COPY_MIN_BYTES &&
-                               nvn_list_ref(sink->pin_store, call.handle)) {
-                        if (out->used > *seg_start &&
-                            !asagiri_seg_push(sink, NULL, 0, sink->scratch_idx, *seg_start, out->used - *seg_start)) {
-                            nvn_list_unref(sink->pin_store, call.handle);
-                            return 0;
+                    } else if (sink && sink->allow_split && sink->pin_store &&
+                               (!flat->has_texture_binds || flat->tex_gens_baked) &&
+                               flat->used >= NVN_ASAGIRI_ZERO_COPY_MIN_BYTES) {
+                        if (!nvn_asagiri_seg_reserve(sink, 2u)) return 0;
+                        if (nvn_list_ref(sink->pin_store, call.handle)) {
+                            if (out->used > *seg_start)
+                                (void)asagiri_seg_push(sink, NULL, 0, sink->scratch_idx, *seg_start,
+                                                       out->used - *seg_start);
+                            (void)asagiri_seg_push(sink, flat, call.handle, UINT32_MAX, 0, flat->used);
+                            if (flat->tex_gens_baked && !nvn_asagiri_sink_note_baked(sink, flat, call.handle, 1))
+                                return 0;
+                            *seg_start = out->used;
+                            out->ops += flat->ops;
+                            *ops_left -= flat->ops;
+                        } else {
+                            if (!asagiri_copy_flat_slice(out, flat, 0, flat->used, flat->ops, sink, call.handle))
+                                return 0;
+                            *ops_left -= flat->ops;
                         }
-                        if (!asagiri_seg_push(sink, flat, call.handle, UINT32_MAX, 0, flat->used)) {
-                            nvn_list_unref(sink->pin_store, call.handle);
-                            return 0;
-                        }
-                        *seg_start = out->used;
-                        out->ops += flat->ops;
-                        *ops_left -= flat->ops;
                     } else {
-                        const size_t base = out->used;
-                        if (!asagiri_reserve(out, flat->used)) return 0;
-                        memcpy(out->data + base, flat->data, flat->used);
-                        out->used = base + flat->used;
-                        out->ops += flat->ops;
-                        out->has_bind_side |= flat->has_bind_side;
-                        if (flat->has_texture_binds) {
-                            out->has_texture_binds = 1;
-                            if (flat->tex_bind_overflow || !flat->tex_bind_offsets || base > UINT32_MAX) {
-                                out->tex_bind_overflow = 1;
-                            } else {
-                                for (uint32_t k = 0; k < flat->tex_bind_count; k++) {
-                                    if (flat->tex_bind_offsets[k] > UINT32_MAX - (uint32_t)base) {
-                                        out->tex_bind_overflow = 1;
-                                        break;
-                                    }
-                                    asagiri_tex_bind_note(out, base + flat->tex_bind_offsets[k]);
-                                }
-                            }
-                        }
+                        if (!asagiri_copy_flat_slice(out, flat, 0, flat->used, flat->ops, sink, call.handle)) return 0;
                         *ops_left -= flat->ops;
                     }
-                } else if (!asagiri_list_at_segs(out, target, target->side, ser, depth + 1u, ops_left, sink,
-                                                 seg_start)) {
+                } else if (!asagiri_list_at_segs(out, target, target->side, ser, depth + 1u, ops_left, sink, seg_start,
+                                                 call.handle)) {
                     return 0;
                 }
             }
@@ -613,8 +811,9 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
     out->has_bind_side = 0;
     out->has_texture_binds = 0;
     out->tex_bind_overflow = 0;
+    out->tex_gens_baked = 0;
     uint32_t ops_left = NVN_ASAGIRI_OPS_BUDGET;
-    return asagiri_list_at_segs(out, list, side, ser, 0u, &ops_left, NULL, NULL);
+    return asagiri_list_at_segs(out, list, side, ser, 0u, &ops_left, NULL, NULL, 0u);
 }
 int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                     const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink) {
@@ -625,10 +824,11 @@ int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list
     out->has_bind_side = 0;
     out->has_texture_binds = 0;
     out->tex_bind_overflow = 0;
+    out->tex_gens_baked = 0;
     uint32_t ops_left = NVN_ASAGIRI_OPS_BUDGET;
     const uint32_t before = sink->count;
     size_t seg_start = 0;
-    if (!asagiri_list_at_segs(out, list, side, ser, 0u, &ops_left, sink, &seg_start)) return 0;
+    if (!asagiri_list_at_segs(out, list, side, ser, 0u, &ops_left, sink, &seg_start, sink->root_handle)) return 0;
     if (out->used > seg_start) {
         if (!asagiri_seg_push(sink, NULL, 0, sink->scratch_idx, seg_start, out->used - seg_start)) return 0;
     } else if (sink->count == before) {
@@ -640,6 +840,8 @@ void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
     if (!buffer) return;
     free(buffer->data);
     free(buffer->tex_bind_offsets);
+    free(buffer->tex_bind_epochs);
+    free(buffer->tex_checks);
     *buffer = (NvnAsagiriBuffer){0};
 }
 
@@ -648,32 +850,228 @@ static void validate_side(NvnOpList* list) {
         list->side_state = !list->side || nvn_side_valid(list->side) ? NVN_SIDE_VALID : NVN_SIDE_INVALID;
 }
 
+static void asagiri_buffer_reset_keep_data(NvnAsagiriBuffer* flat) {
+    uint8_t* data = flat->data;
+    const size_t cap = flat->cap;
+    flat->data = NULL;
+    flat->cap = 0;
+    nvn_asagiri_buffer_free(flat);
+    flat->data = data;
+    flat->cap = cap;
+}
+
+static inline int side_is_empty_recycled(const NvnNativeSide* side) {
+    return side && side->records == 0 && side->bytes == NVN_SIDE_HEADER_BYTES;
+}
+
 void nvn_oplist_preserialize(NvnOpList* list) {
     if (!list || !g_nvn_asagiri_native || list->has_call || list->asagiri_flat_state != NVN_FLAT_NONE) return;
+    /* GB2: temporarily hide empty recycled side buffer so validate_side sees NULL; nvn_list_publish returns it. */
+    NvnNativeSide* empty_side = side_is_empty_recycled(list->side) ? list->side : NULL;
+    if (empty_side) list->side = NULL;
     validate_side(list);
     NvnAsagiriBuffer* flat = &list->asagiri_flat;
-    nvn_asagiri_buffer_free(flat);
+    asagiri_buffer_reset_keep_data(flat);
+    free(list->asagiri_chunks);
+    list->asagiri_chunks = NULL;
+    list->asagiri_chunk_count = 0;
     list->asagiri_flat_state = NVN_FLAT_FAILED;
-    if (list->side_state == NVN_SIDE_INVALID) return;
+    if (list->side_state == NVN_SIDE_INVALID) goto out;
     if (list->ops > NVN_ASAGIRI_OPS_BUDGET) {
         list->asagiri_flat_state = NVN_FLAT_BUDGET;
-        return;
+        goto out;
     }
     if (list->ops) {
         /* The budget bounds the header expansion. The side buffer includes its own headers. */
         const size_t extra = sizeof(NvnAsagiriEntryHeader) - sizeof(NvnOpHeader);
         const size_t side = list->side ? list->side->bytes : 0;
-        if (list->used > SIZE_MAX - side || list->ops > (SIZE_MAX - side - list->used) / extra) return;
+        if (list->used > SIZE_MAX - side || list->ops > (SIZE_MAX - side - list->used) / extra) goto out;
         const size_t cap = list->used + list->ops * extra + side;
-        if (!asagiri_reserve(flat, cap)) return;
+        if (!asagiri_reserve(flat, cap)) goto out;
         const NvnAsagiriSerializer ser = {0};
         uint32_t left = NVN_ASAGIRI_OPS_BUDGET;
-        if (!asagiri_list_at_segs(flat, list, list->side, &ser, 0, &left, NULL, NULL) || flat->ops != list->ops) {
+        if (!asagiri_list_at_segs(flat, list, list->side, &ser, 0, &left, NULL, NULL, 0u) || flat->ops != list->ops) {
             nvn_asagiri_buffer_free(flat);
-            return;
+            goto out;
         }
     }
     list->asagiri_flat_state = NVN_FLAT_READY;
+out:
+    if (empty_side) list->side = empty_side;
+}
+
+static int asagiri_chunk_push(NvnAsagiriFlatChunk** chunks, uint32_t* count, uint32_t* cap,
+                              NvnAsagiriFlatChunk item) {
+    if (*count == *cap) {
+        const size_t cur = *cap;
+        if (cur > UINT32_MAX / 2u || cur > SIZE_MAX / 2u / sizeof **chunks) return 0;
+        const uint32_t next_cap = *cap ? *cap * 2u : 16u;
+        NvnAsagiriFlatChunk* next = realloc(*chunks, (size_t)next_cap * sizeof *next);
+        if (!next) return 0;
+        *chunks = next;
+        *cap = next_cap;
+    }
+    (*chunks)[(*count)++] = item;
+    return 1;
+}
+
+/* Pre-serialize a CALL-bearing list into inline wire slices + CALL markers off the submit thread. */
+void nvn_oplist_preserialize_calls(NvnOpList* list) {
+    if (!list || !g_nvn_asagiri_native || !list->has_call || list->asagiri_flat_state != NVN_FLAT_NONE) return;
+    NvnNativeSide* empty_side = side_is_empty_recycled(list->side) ? list->side : NULL;
+    if (empty_side) list->side = NULL;
+    validate_side(list);
+    NvnAsagiriBuffer* flat = &list->asagiri_flat;
+    asagiri_buffer_reset_keep_data(flat);
+    free(list->asagiri_chunks);
+    list->asagiri_chunks = NULL;
+    list->asagiri_chunk_count = 0;
+    if (list->side_state == NVN_SIDE_INVALID) goto out;
+    if (list->ops > NVN_ASAGIRI_OPS_BUDGET) {
+        list->asagiri_flat_state = NVN_FLAT_BUDGET;
+        goto out;
+    }
+    const size_t extra = sizeof(NvnAsagiriEntryHeader) - sizeof(NvnOpHeader);
+    const size_t side = list->side ? list->side->bytes : 0;
+    if (list->used > SIZE_MAX - side || list->ops > (SIZE_MAX - side - list->used) / extra) goto out;
+    const size_t cap = list->used + list->ops * extra + side;
+    if (cap && !asagiri_reserve(flat, cap)) goto out;
+    NvnAsagiriFlatChunk* chunks = NULL;
+    uint32_t chunk_count = 0, chunk_cap = 0;
+    size_t side_pos = NVN_SIDE_HEADER_BYTES;
+    uint32_t side_ordinal = 0, side_bytes = 0;
+    const void* side_block = NULL;
+    int have_side = list->side && nvn_side_next(list->side, &side_pos, &side_ordinal, &side_block, &side_bytes);
+    size_t pos = 0, slice_start = 0;
+    uint32_t ordinal = 0, slice_ops = 0;
+    NvnOpHeader header;
+    const void* payload;
+    while (nvn_oplist_next(list, &pos, &header, &payload)) {
+        while (have_side && side_ordinal < ordinal)
+            have_side = nvn_side_next(list->side, &side_pos, &side_ordinal, &side_block, &side_bytes);
+        const int matched = have_side && side_ordinal == ordinal;
+        if (header.code == NVN_OP_CALL) {
+            if (header.bytes != sizeof(NvnOpCall)) goto fail;
+            NvnOpCall call;
+            memcpy(&call, payload, sizeof call);
+            if (!call.handle) goto fail;
+            if (flat->used > slice_start || slice_ops) {
+                if (!asagiri_chunk_push(&chunks, &chunk_count, &chunk_cap,
+                                        (NvnAsagiriFlatChunk){0u, slice_start, flat->used - slice_start, slice_ops}))
+                    goto fail;
+                slice_start = flat->used;
+                slice_ops = 0;
+            }
+            if (!asagiri_chunk_push(&chunks, &chunk_count, &chunk_cap, (NvnAsagiriFlatChunk){call.handle, 0u, 0u, 0u}))
+                goto fail;
+        } else {
+            if (!asagiri_append(flat, header.code, payload, header.bytes, matched ? side_block : NULL,
+                                matched ? side_bytes : 0u))
+                goto fail;
+            slice_ops++;
+        }
+        if (matched)
+            have_side = nvn_side_next(list->side, &side_pos, &side_ordinal, &side_block, &side_bytes);
+        ordinal++;
+    }
+    if (flat->used > slice_start || slice_ops) {
+        if (!asagiri_chunk_push(&chunks, &chunk_count, &chunk_cap,
+                                (NvnAsagiriFlatChunk){0u, slice_start, flat->used - slice_start, slice_ops}))
+            goto fail;
+    }
+    list->asagiri_chunks = chunks;
+    list->asagiri_chunk_count = chunk_count;
+    list->asagiri_flat_state = NVN_FLAT_CHUNKS;
+    goto out;
+fail:
+    free(chunks);
+    nvn_asagiri_buffer_free(flat);
+    list->asagiri_chunks = NULL;
+    list->asagiri_chunk_count = 0;
+    list->asagiri_flat_state = NVN_FLAT_NONE;
+out:
+    if (empty_side) list->side = empty_side;
+}
+
+/* Bake object generations into an immutable preserialized list before publish, recording
+   unique (texture, native_epoch) pairs for O(1) tex_epoch submit validation and original
+   epochs for dynamic effects restore. Fails closed with rollback on any invalid texture. */
+void nvn_oplist_bake_tex_gens(NvnOpList* list, NvnTexGenLookupFn lookup, const void* ctx, uint64_t tex_epoch) {
+    if (!list || !lookup || !tex_epoch) return;
+    if (list->asagiri_flat_state != NVN_FLAT_READY && list->asagiri_flat_state != NVN_FLAT_CHUNKS) return;
+    NvnAsagiriBuffer* flat = &list->asagiri_flat;
+    if (!flat->has_texture_binds || flat->tex_bind_overflow || !flat->tex_bind_offsets || !flat->tex_bind_count ||
+        flat->tex_gens_baked)
+        return;
+    const uint32_t n = flat->tex_bind_count;
+    uint32_t* epochs = malloc((size_t)n * sizeof *epochs);
+    if (!epochs) return;
+    typedef struct {
+        uint64_t texture;
+        uint32_t epoch, gen;
+    } BakeSlot;
+    BakeSlot cache[64] = {0};
+    NvnAsagiriTexCheck* checks = NULL;
+    uint32_t check_count = 0, check_cap = 0;
+    uint32_t patched = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        const size_t off = flat->tex_bind_offsets[k];
+        if (off > flat->used || flat->used - off < sizeof(NvnNativeBindTexture)) goto rollback;
+        uint8_t* side = flat->data + off;
+        NvnNativeBindTexture bind;
+        memcpy(&bind, side, sizeof bind);
+        epochs[k] = bind.generation;
+        if (!bind.resolved) {
+            patched++;
+            continue;
+        }
+        uint32_t gen = 0;
+        BakeSlot* slot = &cache[((uint32_t)(bind.texture >> 4) * 2654435761u) & 63u];
+        int in_cache = slot->gen && slot->texture == bind.texture && slot->epoch == bind.generation;
+        if (in_cache) {
+            gen = slot->gen;
+        } else {
+            if (!lookup(ctx, bind.texture, bind.generation, &gen) || !gen) goto rollback;
+            slot->texture = bind.texture;
+            slot->epoch = bind.generation;
+            slot->gen = gen;
+            int dup = 0;
+            for (uint32_t j = 0; j < check_count; j++) {
+                if (checks[j].texture == bind.texture && checks[j].epoch == bind.generation) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup) {
+                if (check_count == check_cap) {
+                    const size_t cur = check_cap;
+                    if (cur > UINT32_MAX / 2u || cur > SIZE_MAX / 2u / sizeof *checks) goto rollback;
+                    const uint32_t next_cap = check_cap ? check_cap * 2u : 16u;
+                    NvnAsagiriTexCheck* next = realloc(checks, (size_t)next_cap * sizeof *next);
+                    if (!next) goto rollback;
+                    checks = next;
+                    check_cap = next_cap;
+                }
+                checks[check_count++] = (NvnAsagiriTexCheck){bind.texture, bind.generation};
+            }
+        }
+        memcpy(side + offsetof(NvnNativeBindTexture, generation), &gen, sizeof gen);
+        patched++;
+    }
+    flat->tex_bind_epochs = epochs;
+    flat->tex_checks = checks;
+    flat->tex_check_count = check_count;
+    flat->tex_check_cap = check_cap;
+    flat->tex_gens_baked = 1;
+    __atomic_store_n(&flat->tex_valid_obj_epoch, tex_epoch, __ATOMIC_RELEASE);
+    return;
+rollback:
+    for (uint32_t j = 0; j < patched; j++) {
+        uint8_t* side = flat->data + flat->tex_bind_offsets[j];
+        memcpy(side + offsetof(NvnNativeBindTexture, generation), &epochs[j], sizeof(uint32_t));
+    }
+    free(epochs);
+    free(checks);
 }
 
 #define ASAGIRI_INSERT_MIN_CAPACITY 256u
@@ -703,6 +1101,7 @@ int asagiri_insert_at(NvnAsagiriBuffer* dst, size_t offset, const NvnAsagiriBuff
 
 void nvn_oplist_free(NvnOpList* list) {
     nvn_asagiri_buffer_free(&list->asagiri_flat);
+    free(list->asagiri_chunks);
     free(list->data);
     free(list->marks); /* the only place marks go (publish moves them with the list) */
     nvn_side_free(list->side);
@@ -726,13 +1125,82 @@ static uint64_t make_handle(uint32_t index, uint32_t generation) {
     return (uint64_t)generation << 32 | (uint64_t)(index + 1) << 1;
 }
 
+int nvn_list_enable_pin(NvnListStore* s) {
+    if (s->pins) return 1;
+    if (s->count || !__atomic_always_lock_free(sizeof(uint64_t), 0) ||
+        !__atomic_always_lock_free(sizeof(NvnListSlot*), 0) ||
+        _Alignof(NvnListSlot) < 8 || offsetof(NvnListSlot, pin_state) % 8) return 0;
+    s->pins = calloc(NVN_PIN_CAP, sizeof *s->pins);
+    return s->pins != NULL;
+}
+
+/* Locked or quiescent. The mode never changes while slots exist. */
+uint64_t nvn_list_slot_state(const NvnListStore* s, const NvnListSlot* slot) {
+    if (s->pins) return __atomic_load_n(&slot->pin_state, __ATOMIC_ACQUIRE);
+    return ((uint64_t)slot->generation << 32) | __atomic_load_n(&slot->refs, __ATOMIC_ACQUIRE);
+}
+
+static void slot_publish(NvnListStore* s, NvnListSlot* slot, uint32_t generation) {
+    if (s->pins) {
+        __atomic_store_n(&slot->pin_state, ((uint64_t)generation << 32) | 1u, __ATOMIC_RELEASE);
+    } else {
+        slot->generation = generation;
+        __atomic_store_n(&slot->refs, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+/* CAS is the lookup linearization point. Even across a full generation
+   wrap no list bytes or metadata are read before success. A delayed CAS
+   matching a republished handle acquires that current list, exactly like
+   a delayed locked lookup of the same 64-bit handle. An acquired reference
+   prevents reuse. The directory and individual slots never move or retire
+   until all callers have stopped. */
+static int packed_ref(NvnListSlot* slot, uint32_t generation, int bounded) {
+    uint64_t state = __atomic_load_n(&slot->pin_state, __ATOMIC_ACQUIRE);
+    unsigned remaining = 2;
+    for (;;) {
+        const uint32_t refs = (uint32_t)state;
+        if (!refs || refs == UINT32_MAX || (uint32_t)(state >> 32) != generation) return 0;
+        if (__atomic_compare_exchange_n(&slot->pin_state, &state, state + 1, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
+        if (p2_current()) p2_current()->retries++;
+        w_note(w_store, W_RETRY);
+        if (bounded && !--remaining) return 0;
+    }
+}
+
+const NvnOpList* nvn_list_try_pin(const NvnListStore* s, uint64_t handle) {
+    const uint32_t low = (uint32_t)handle, generation = (uint32_t)(handle >> 32);
+    const uint32_t index = (low >> 1) - 1u;
+    if (!s->pins || !generation || (low & 1) || index >= NVN_PIN_CAP) return NULL;
+    NvnListSlot* slot = __atomic_load_n(&s->pins[index], __ATOMIC_ACQUIRE);
+    if (!slot || !packed_ref(slot, generation, 1)) return NULL;
+    return &slot->list;
+}
+
+/* The exclusive owner is the only decrementer. New pins can race the
+   last release until the CAS to zero, never during the subsequent cascade. */
+static int slot_last(NvnListStore* s, NvnListSlot* slot, uint32_t generation) {
+    if (!s->pins) return __atomic_sub_fetch(&slot->refs, 1u, __ATOMIC_ACQ_REL) == 0u;
+    uint64_t state = __atomic_load_n(&slot->pin_state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint32_t refs = (uint32_t)state;
+        if (!refs || (uint32_t)(state >> 32) != generation) return 0;
+        if (__atomic_compare_exchange_n(&slot->pin_state, &state, state - 1, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return refs == 1;
+        if (p2_current()) p2_current()->retries++;
+        w_note(w_store, W_RETRY);
+    }
+}
+
 static NvnListSlot* slot_of(const NvnListStore* s, uint64_t handle) {
     uint32_t low = (uint32_t)handle, generation = (uint32_t)(handle >> 32);
     if (!generation || (low & 1) || !low) return NULL;
     uint32_t index = (low >> 1) - 1;
     if (index >= s->count) return NULL;
     NvnListSlot* slot = s->slot[index];
-    return slot->refs && slot->generation == generation ? slot : NULL;
+    const uint64_t state = nvn_list_slot_state(s, slot);
+    return (uint32_t)state && (uint32_t)(state >> 32) == generation ? slot : NULL;
 }
 
 /* Fold the already published children in replay order. A caller whose
@@ -764,6 +1232,23 @@ static void summarize_calls(NvnListStore* store, NvnOpList* list) {
     }
 }
 
+#define NVN_SIDE_POOL_MIN_BYTES 512u
+static int side_pool_try_return(NvnListStore* s, NvnNativeSide* side) {
+    if (!side) return 0;
+    if (s && side->data && side->cap >= NVN_SIDE_POOL_MIN_BYTES && side->cap <= NVN_LIST_POOL_MAX_BYTES &&
+        s->side_pool_count < NVN_LIST_POOL_MAX) {
+        nvn_side_reset(side);
+        s->side_pool[s->side_pool_count++] = side;
+        w_note(w_store, W_POOL);
+        return 1;
+    }
+    return 0;
+}
+
+static void side_pool_return(NvnListStore* s, NvnNativeSide* side) {
+    if (!side_pool_try_return(s, side)) nvn_side_free(side);
+}
+
 uint64_t nvn_list_publish(NvnListStore* s, NvnOpList* list) {
     if (!store_reserve(s)) return 0;
     uint32_t index;
@@ -774,19 +1259,58 @@ uint64_t nvn_list_publish(NvnListStore* s, NvnOpList* list) {
         if (!fresh) return 0;
         index = s->count++;
         s->slot[index] = fresh;
+        /* A new directory entry exposes only an empty, unpinnable word. */
+        if (s->pins && index < NVN_PIN_CAP)
+            __atomic_store_n(&s->pins[index], fresh, __ATOMIC_RELEASE);
     }
     NvnListSlot* slot = s->slot[index];
     if (++s->next_generation == 0) s->next_generation = 1; /* generation 0 never names a list */
-    slot->generation = s->next_generation;
-    slot->refs = 1;
+    /* Legacy construction stays unchanged. Summaries fold only children
+       already owned by CALL ops, never the unpublished parent. */
+    if (!s->pins) slot_publish(s, slot, s->next_generation);
+#ifdef SNX_LIST_TEST
+    extern void before_list_init(NvnListStore*, uint64_t);
+    if (s->pins) before_list_init(s, make_handle(index, s->next_generation));
+#endif
     slot->list = *list;
+    /* GB2: return empty recycled side buffer to side_pool before validate_side so records==0 never marks malformed. */
+    if (side_is_empty_recycled(slot->list.side)) {
+        side_pool_return(s, slot->list.side);
+        slot->list.side = NULL;
+    }
     validate_side(&slot->list);
     if (g_nvn_asagiri_native) {
         if (slot->list.has_call) summarize_calls(s, &slot->list);
         else nvn_oplist_preserialize(&slot->list);
     }
     *list = (NvnOpList){0};
-    return make_handle(index, slot->generation);
+    if (s->pins) slot_publish(s, slot, s->next_generation);
+    return make_handle(index, s->next_generation);
+}
+
+void nvn_list_borrow_open(NvnListStore* s, NvnOpList* list) {
+    if (!list) return;
+    nvn_oplist_free(list);
+    if (s && s->op_pool_count) {
+        const NvnRecycledBuf b = s->op_pool[--s->op_pool_count];
+        list->data = b.data;
+        list->cap = b.cap;
+    }
+    if (s && s->side_pool_count) {
+        NvnNativeSide* side = s->side_pool[--s->side_pool_count];
+        nvn_side_reset(side);
+        list->side = side;
+    }
+}
+
+void nvn_list_borrow_flat(NvnListStore* s, NvnAsagiriBuffer* flat) {
+    if (!flat) return;
+    nvn_asagiri_buffer_free(flat);
+    if (s && s->flat_pool_count) {
+        const NvnRecycledBuf b = s->flat_pool[--s->flat_pool_count];
+        flat->data = b.data;
+        flat->cap = b.cap;
+    }
 }
 
 const NvnOpList* nvn_list_find(const NvnListStore* s, uint64_t handle) {
@@ -794,11 +1318,23 @@ const NvnOpList* nvn_list_find(const NvnListStore* s, uint64_t handle) {
     return slot ? &slot->list : NULL;
 }
 
-int nvn_list_ref(NvnListStore* s, uint64_t handle) {
+static int slot_ref(NvnListStore* s, NvnListSlot* slot, uint64_t handle) {
+    if (!slot) return 0;
+    if (s->pins) return packed_ref(slot, (uint32_t)(handle >> 32), 0);
+    uint32_t cur = __atomic_load_n(&slot->refs, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (!cur || cur == UINT32_MAX) return 0;
+        if (__atomic_compare_exchange_n(&slot->refs, &cur, cur + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
+        if (p2_current()) p2_current()->retries++;
+        w_note(w_store, W_RETRY);
+    }
+}
+
+int nvn_list_ref(NvnListStore* s, uint64_t handle) { return slot_ref(s, slot_of(s, handle), handle); }
+
+const NvnOpList* nvn_list_find_and_ref(NvnListStore* s, uint64_t handle) {
     NvnListSlot* slot = slot_of(s, handle);
-    if (!slot || slot->refs == UINT32_MAX) return 0;
-    slot->refs++;
-    return 1;
+    return slot_ref(s, slot, handle) ? &slot->list : NULL;
 }
 
 static int free_slot_remember(NvnListStore* s, uint32_t index) {
@@ -815,13 +1351,26 @@ static int free_slot_remember(NvnListStore* s, uint32_t index) {
 
 /* one reference of the handle goes; the CALL targets of a freed list go on the stack, so a deep chain does not recurse */
 void nvn_list_unref(NvnListStore* s, uint64_t handle) {
+    nvn_list_unref_batch(s, handle, NULL);
+}
+
+/* No store access here. The slot may already be occupied by a new generation. */
+void nvn_free_drain(NvnFreeBatch* batch) {
+    const uint64_t start = batch->count ? w_start(w_store) : 0;
+    for (unsigned i = 0; i < batch->count; ++i) nvn_oplist_free(&batch->detached[i]);
+    batch->count = 0;
+    w_end(w_store, W_DRAIN, start, 0);
+}
+
+void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch) {
+    unsigned prev = p2_enter(P2_RELEASE);
     const int fast = g_perf_nvn_unref != 0;
     uint64_t inline_stack[32];
     uint64_t* stack = fast ? inline_stack : NULL;
     size_t depth = 0, cap = fast ? 32u : 0u;
     for (;;) {
         NvnListSlot* slot = slot_of(s, handle);
-        if (slot && --slot->refs == 0) {
+        if (slot && slot_last(s, slot, (uint32_t)(handle >> 32))) {
             size_t pos = 0;
             NvnOpHeader header;
             const void* payload;
@@ -852,9 +1401,39 @@ void nvn_list_unref(NvnListStore* s, uint64_t handle) {
                 }
                 memcpy(&stack[depth++], payload, sizeof(uint64_t));
             }
-            nvn_oplist_free(&slot->list);
+            if (slot->list.data && slot->list.cap >= NVN_LIST_POOL_MIN_BYTES &&
+                slot->list.cap <= NVN_LIST_POOL_MAX_BYTES && s->op_pool_count < NVN_LIST_POOL_MAX) {
+                s->op_pool[s->op_pool_count++] = (NvnRecycledBuf){slot->list.data, slot->list.cap};
+                slot->list.data = NULL;
+                if (p2_current()) p2_current()->pooled++;
+                w_note(w_store, W_POOL);
+                slot->list.cap = 0;
+            }
+            if (slot->list.asagiri_flat.data && slot->list.asagiri_flat.cap >= NVN_LIST_POOL_MIN_BYTES &&
+                slot->list.asagiri_flat.cap <= NVN_LIST_POOL_MAX_BYTES && s->flat_pool_count < NVN_LIST_POOL_MAX) {
+                s->flat_pool[s->flat_pool_count++] =
+                    (NvnRecycledBuf){slot->list.asagiri_flat.data, slot->list.asagiri_flat.cap};
+                slot->list.asagiri_flat.data = NULL;
+                if (p2_current()) p2_current()->pooled++;
+                w_note(w_store, W_POOL);
+                slot->list.asagiri_flat.cap = 0;
+            }
+            NvnOpList* list = &slot->list;
+            if (side_pool_try_return(s, list->side)) list->side = NULL;
+            if (g_nvn_defer_free && batch && batch->count < NVN_FREE_BATCH_MAX &&
+                (list->data || list->side || list->marks || list->asagiri_chunks || list->asagiri_flat.data ||
+                 list->asagiri_flat.tex_bind_offsets || list->asagiri_flat.tex_bind_epochs || list->asagiri_flat.tex_checks)) {
+                batch->detached[batch->count++] = *list;
+                if (p2_current()) p2_current()->detached++;
+                w_note(w_store, W_DETACH);
+                *list = (NvnOpList){0};
+            } else {
+                if (g_nvn_defer_free && batch && batch->count == NVN_FREE_BATCH_MAX) w_note(w_store, W_FALLBACK);
+                if (p2_current()) p2_current()->freed++;
+                nvn_oplist_free(list);
+            }
             if (!free_slot_remember(s, ((uint32_t)handle >> 1) - 1)) {
-                slot->refs = 1; /* the slot cannot be reused: it stays out of use and counts as leaked */
+                slot_publish(s, slot, (uint32_t)(handle >> 32));
                 s->leaked++;
             }
         }
@@ -862,11 +1441,12 @@ void nvn_list_unref(NvnListStore* s, uint64_t handle) {
         handle = stack[--depth];
     }
     if (stack != inline_stack) free(stack);
+    p2_phase(prev);
 }
 
 uint32_t nvn_list_live(const NvnListStore* s) {
     uint32_t live = 0;
-    for (uint32_t i = 0; i < s->count; i++) live += s->slot[i]->refs != 0;
+    for (uint32_t i = 0; i < s->count; i++) live += (uint32_t)nvn_list_slot_state(s, s->slot[i]) != 0u;
     return live;
 }
 
@@ -875,6 +1455,10 @@ void nvn_list_store_free(NvnListStore* s) {
         nvn_oplist_free(&s->slot[i]->list);
         free(s->slot[i]);
     }
+    for (uint32_t i = 0; i < s->op_pool_count; i++) free(s->op_pool[i].data);
+    for (uint32_t i = 0; i < s->flat_pool_count; i++) free(s->flat_pool[i].data);
+    for (uint32_t i = 0; i < s->side_pool_count; i++) nvn_side_free(s->side_pool[i]);
+    free(s->pins);
     free(s->slot);
     free(s->free_index);
     *s = (NvnListStore){0};

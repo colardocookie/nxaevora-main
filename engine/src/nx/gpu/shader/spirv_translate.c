@@ -3886,7 +3886,20 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
             if (B(insn[i], 48, 3) == 5 && d + 1 < 255) used[d + 1] = 1;
             u32 bank = B(insn[i], 36, 5);
             cbuf_used[bank] = 1;
-            cbuf_max[bank] = 65536;
+            if (a == 255) {
+                i32 off = (i32)(i16)B(insn[i], 20, 16);
+                u32 size = B(insn[i], 48, 3);
+                u32 width = size == 5 ? 8u : 4u;
+                if (off >= 0 && (u32)off <= 65536u - width) {
+                    u32 end = ((u32)off + width + 15u) & ~15u;
+                    if (end > 65536u) end = 65536u;
+                    if (end > cbuf_max[bank]) cbuf_max[bank] = end;
+                } else {
+                    cbuf_max[bank] = 65536;
+                }
+            } else {
+                cbuf_max[bank] = 65536;
+            }
         }
         if (op->id == O_LDG || op->id == O_STG) {
             u32 count = B(insn[i], 48, 3) == 5 ? 2 : B(insn[i], 48, 3) >= 6 ? 4 : 1;

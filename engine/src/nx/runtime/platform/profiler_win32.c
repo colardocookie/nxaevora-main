@@ -64,6 +64,7 @@ static ProfRange g_waits[PROF_WAITS];
 static u32 g_nwaits;
 /* the runtime's own functions, from its exception directory, and its image size */
 static const void* g_pdata;
+static ProfName* g_runtime_names; /* sampler lifetime, like g_fns */
 static u32 g_npdata, g_pdata_stride;
 static u64 g_image_size = 0x10000000u;
 /* the host modules seen at write time */
@@ -168,6 +169,27 @@ static void pdata_index(void) {
     g_pdata = base + d->VirtualAddress;
     g_pdata_stride = sizeof(RUNTIME_FUNCTION);
     g_npdata = d->Size / sizeof(RUNTIME_FUNCTION);
+    const IMAGE_FILE_HEADER* file = &nt->FileHeader;
+    if (!file->PointerToSymbolTable || !file->NumberOfSymbols || file->NumberOfSections > 96) return;
+    static wchar_t path[32768];
+    DWORD length = GetModuleFileNameW(NULL, path, 32768);
+    if (!length || length >= 32768) return;
+    FILE* exe = _wfopen(path, L"rb");
+    if (!exe) return;
+    IMAGE_FILE_HEADER disk;
+    if (!fseek(exe, dos->e_lfanew + 4, SEEK_SET) && fread(&disk, sizeof disk, 1, exe) == 1 &&
+        !memcmp(file, &disk, sizeof disk)) {
+        ProfRange ranges[96] = {0};
+        const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+        for (unsigned i = 0; i < file->NumberOfSections; ++i) {
+            if (!(section[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+            ranges[i].lo = section[i].VirtualAddress;
+            ranges[i].hi = ranges[i].lo + section[i].Misc.VirtualSize;
+        }
+        g_runtime_names = prof_coff_names(exe, file->PointerToSymbolTable, file->NumberOfSymbols,
+                                          ranges, file->NumberOfSections, g_pdata, g_npdata, g_pdata_stride);
+    }
+    fclose(exe);
 #endif
 }
 /* the game function pc is in: the closest start at or below it, within 1 MiB */
@@ -344,6 +366,7 @@ static void write_window(FILE* f, const ProfStat* const* order, int n, u64 from_
                 100.0 * (double)c[PROF_GAME] / ticks, 100.0 * (double)c[PROF_RUNTIME] / ticks,
                 100.0 * (double)c[PROF_HOST] / ticks, 100.0 * (double)c[PROF_WAIT] / ticks,
                 s->live ? "" : ", ended");
+        fprintf(f, "  Windows TID %lu\n", (unsigned long)s->tid);
         host_modules(f, s, ticks);
         const u32 found = prof_top(&g_table, s->slot, s->gen, top, PROF_TOP);
         for (u32 i = 0; i < found; i++) {
@@ -351,10 +374,12 @@ static void write_window(FILE* f, const ProfStat* const* order, int n, u64 from_
             const double pct = 100.0 * top[i].count / ticks;
             if (fn && fn->host == top[i].key)
                 fprintf(f, "  %6.2f%% %8u  game function %llx\n", pct, top[i].count, (unsigned long long)fn->guest);
-            else if (top[i].key >= image && top[i].key - image < g_image_size)
-                fprintf(f, "  %6.2f%% %8u  runtime +%llx\n", pct, top[i].count,
-                        (unsigned long long)(top[i].key - image));
-            else {
+            else if (top[i].key >= image && top[i].key - image < g_image_size) {
+                const u32 rva = (u32)(top[i].key - image);
+                const char* name = prof_runtime_name(g_runtime_names, g_pdata, g_npdata, g_pdata_stride, rva);
+                fprintf(f, "  %6.2f%% %8u  runtime +%llx%s%s\n", pct, top[i].count,
+                        (unsigned long long)rva, name ? " " : "", name ? name : "");
+            } else {
                 const ProfModule* mod = module_at(top[i].key);
                 if (mod)
                     fprintf(f, "  %6.2f%% %8u  host %s+%llx\n", pct, top[i].count, mod->name,
@@ -405,6 +430,13 @@ static DWORD WINAPI sampler(LPVOID unused) {
     fns_index();
     waits_index();
     pdata_index();
+    if (g_runtime_names) {
+        u32 named = 0;
+        for (u32 i = 0; i < g_npdata; i++)
+            if (g_runtime_names[i].name[0]) ++named;
+        LOG("profiler: runtime COFF matches %u/%u unwind entries (includes aliases and ambiguous bins)\n",
+            named, g_npdata);
+    } else LOG("profiler: no runtime COFF index, reporting offsets\n");
     for (;;) {
         int i, used = __atomic_load_n(&g_threads_used, __ATOMIC_ACQUIRE);
         Sleep(1);

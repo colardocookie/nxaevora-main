@@ -12,7 +12,7 @@ src = here.parent / "src"
 native = (src / "nx/gpu/nvn/nvn_native.c").read_text()
 engines = (src / "nx/gpu/maxwell/engines.c").read_text()
 callbacks = native[native.index("static void replay_vk_enter"):native.index("void nvn_native_replay_env")]
-for match in re.finditer(r"objs_lock_take(?:_shared)?\(\);|pm_lock\(&lists_lock\);", callbacks):
+for match in re.finditer(r"objs_lock_take(?:_shared)?\(\);|list_lock_ex\(&lists_lock\);", callbacks):
     assert callbacks[:match.start()].rstrip().endswith("replay_vk_leave(host);")
 code = engines[engines.index("int maxwell3d_plain_same("):engines.index("void maxwell3d_method(")]
 code += callbacks[:callbacks.index("static void replay_host_method")]

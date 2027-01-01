@@ -1258,6 +1258,74 @@ static void invalid_ldc_bank(void) {
     free(code);
 }
 
+static u64 make_ldc(u32 bank, u32 a, int off, u32 size, u32 d) {
+    return 0xef90000000070000ull | ((u64)(size & 7u) << 48) | ((u64)(bank & 31u) << 36) |
+           ((u64)(u16)(i16)off << 20) | ((u64)(a & 0xffu) << 8) | (u64)(d & 0xffu);
+}
+
+static void ldc_const_offset_bounds(void) {
+    /* T1(a): a == 255, off = 0, size = 4 (32-bit) -> cbuf_max == 16. */
+    {
+        const u64 insn[] = {make_ldc(3, 255, 0, 4, 0)};
+        ShaderInfo info;
+        size_t words = 0;
+        u32* code = translate(insn, 1, ST_FS, &info, &words, 1);
+        check_translated(code, &info, "LDC a=RZ off=0 size=4 translates");
+        check(info.cbuf_max[3] == 16u, "LDC a=RZ off=0 size=4 bounds cbuf_max to 16");
+        free(code);
+    }
+    /* T1(b): a == 255, off = 12, size = 5 (64-bit straddling vec4 boundary) -> cbuf_max == 32 (kills M1). */
+    {
+        const u64 insn[] = {make_ldc(3, 255, 12, 5, 0)};
+        ShaderInfo info;
+        size_t words = 0;
+        u32* code = translate(insn, 1, ST_FS, &info, &words, 1);
+        check_translated(code, &info, "LDC a=RZ off=12 size=5 translates");
+        check(info.cbuf_max[3] == 32u, "LDC a=RZ off=12 size=5 bounds cbuf_max to 32");
+        free(code);
+    }
+    /* T1(c): a == 255, negative signed i16 off = -100 (0xff9c, unsigned 65436 != 65536) -> 65536 (kills M2). */
+    {
+        const u64 insn[] = {make_ldc(3, 255, -100, 4, 0)};
+        ShaderInfo info;
+        size_t words = 0;
+        u32* code = translate(insn, 1, ST_FS, &info, &words, 1);
+        check_translated(code, &info, "LDC a=RZ off=-100 size=4 translates");
+        check(info.cbuf_max[3] == 65536u, "LDC a=RZ off=-100 keeps conservative 65536");
+        free(code);
+    }
+    /* T1(d): dynamic register a == 2 -> conservative 65536. */
+    {
+        const u64 insn[] = {mov32i(2, 0), make_ldc(3, 2, 0, 4, 0)};
+        ShaderInfo info;
+        size_t words = 0;
+        u32* code = translate(insn, 2, ST_FS, &info, &words, 1);
+        check_translated(code, &info, "LDC a=R2 dynamic translates");
+        check(info.cbuf_max[3] == 65536u, "LDC a=R2 keeps conservative 65536");
+        free(code);
+    }
+    /* T1(e): multiple constant LDCs on same bank keep the largest bound. */
+    {
+        const u64 insn[] = {make_ldc(4, 255, 0, 4, 0), make_ldc(4, 255, 48, 4, 1), make_ldc(4, 255, 16, 4, 2)};
+        ShaderInfo info;
+        size_t words = 0;
+        u32* code = translate(insn, 3, ST_FS, &info, &words, 1);
+        check_translated(code, &info, "multiple constant LDCs translate");
+        check(info.cbuf_max[4] == 64u, "multiple constant LDCs keep maximum bound 64");
+        free(code);
+    }
+    /* T1(f): a == 255, off = 32764, size = 5 (i16 max aligned) -> 32784. */
+    {
+        const u64 insn[] = {make_ldc(5, 255, 32764, 5, 0)};
+        ShaderInfo info;
+        size_t words = 0;
+        u32* code = translate(insn, 1, ST_FS, &info, &words, 1);
+        check_translated(code, &info, "LDC a=RZ off=32764 size=5 translates");
+        check(info.cbuf_max[5] == 32784u, "LDC a=RZ off=32764 size=5 bounds cbuf_max to 32784");
+        free(code);
+    }
+}
+
 static void nro_shader_modes(void) {
     const u64 raw[] = {0x4c98078800070004ull, mov32i(4, 1), mov32i(5, 3), 0xeb18048600470400ull};
     const u64 ms[] = {0x4c98078800070004ull, mov32i(5, 4), mov32i(0, 3), mov32i(1, 5), 0xdd3c0007a0470000ull};
@@ -3276,6 +3344,7 @@ int main(int argc, char** argv) {
     unfed_fragment_input();
     brx_length();
     invalid_ldc_bank();
+    ldc_const_offset_bounds();
     cbuf_integer_loads();
     unsupported_names_word();
     f2i_modifiers();

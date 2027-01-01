@@ -170,10 +170,16 @@ static void retire_submission(void) {
 
 static int retire_on_unlock;
 
+int pm_trylock_shared(PMutex* m) { (void)m; return 0; }
 void pm_lock_shared(PMutex* m) {
 #ifndef _WIN32
     if (concurrent) CHECK(!pthread_mutex_lock(&m->l));
 #endif
+    if (m == &mock_lists_lock) {
+        CHECK(!mock_inflight_lock_depth);
+        mock_lists_lock_depth++;
+        return;
+    }
     CHECK(m == &g_objs_lock && !mock_inflight_lock_depth);
     shared_calls++;
     shared_depth++;
@@ -181,6 +187,14 @@ void pm_lock_shared(PMutex* m) {
 }
 
 void pm_unlock_shared(PMutex* m) {
+    if (m == &mock_lists_lock) {
+        mock_lists_lock_depth--;
+        CHECK(mock_lists_lock_depth >= 0);
+#ifndef _WIN32
+        if (concurrent) CHECK(!pthread_mutex_unlock(&m->l));
+#endif
+        return;
+    }
     CHECK(m == &g_objs_lock && shared_depth == 1);
     shared_depth--;
     mock_objs_lock_depth--;

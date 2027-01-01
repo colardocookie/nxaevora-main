@@ -16,9 +16,15 @@ static struct { void (*replay_lock)(int); } renderer = {lock}, *g_renderer = &re
 static struct { struct { GpuChannel* ch; } deferred; } g_engines;
 enum { G_ACTS = 0x8000 };
 static const unsigned g_m3d_group[4096] = {[MAXWELL3D_INLINE_DATA] = G_ACTS};
-#define maxwell3d_method(...) (++calls)
-#define pm_lock(p) assert(!held && !(*(p))++)
-#define pm_unlock(p) assert((*(p))-- == 1)
+#define maxwell3d_method(ch, m, v, last) (assert((last) == 1), ++calls)
+static void list_lock_ex(int* p) {
+    assert(!held && !*p);
+    *p = 1;
+}
+static void list_unlock_ex(int* p) {
+    assert(*p == 1);
+    *p = 0;
+}
 static const int* nvn_list_find(int* count, uint64_t handle) {
     assert(lists_lock && handle);
     ++*count;
@@ -61,5 +67,5 @@ int main(void) {
     assert(replay_host_find_list(&host, 1) && lists == 4);
     replay_vk_enter(&host);
     replay_vk_leave(&host);
-    assert(!held && !host.vk_held);
+    assert(!held && !host.vk_held && !lists_lock);
 }

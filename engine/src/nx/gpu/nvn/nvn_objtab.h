@@ -2,6 +2,7 @@
    Copyright 2026 the NXAevora contributors */
 #ifndef SNX_NVN_OBJTAB_H
 #define SNX_NVN_OBJTAB_H
+#include "nx/thread_profile.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -69,8 +70,13 @@ typedef struct {
     uint32_t next_generation;
     uint32_t next_native_epoch; /* native epochs start at 1; 0 never names one */
     uint32_t epoch; /* bumped when record liveness, a generation or indexed data changes */
+    uint64_t tex_epoch; /* atomic counter bumped on every NVN_OBJ_TEXTURE put/remove/reinit/finalize */
     NvnObjTabHooks hooks;
 } NvnObjTab;
+
+static inline uint64_t nvn_objtab_tex_epoch(const NvnObjTab* t) {
+    return t ? __atomic_load_n(&t->tex_epoch, __ATOMIC_ACQUIRE) + 1u : 1u;
+}
 
 void nvn_objtab_free(NvnObjTab* t); /* frees every record's data */
 /* the live record at addr, or NULL (never for a removed one) */
@@ -100,5 +106,63 @@ int nvn_objtab_native_reinit(NvnObjTab* t, uint64_t addr, NvnObjKind kind);
 /* 1 when the live record at addr has this kind and was not finalized yet: marks it native_finalized */
 int nvn_objtab_native_finalize(NvnObjTab* t, uint64_t addr, NvnObjKind kind);
 uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind);
+
+/* Atomic 1 while an Asagiri instance is live and has not fallen back; 0 otherwise (including standalone tests). */
+extern int g_nvn_asagiri_live;
+/* Opt-in game-thread NVN timing counters, gated on SNX_ARCEUS_ASAGIRI_PROFILE=1 (zero-QPC TSC on x86_64). */
+extern int g_nvn_gt_profile_on;
+enum {
+    NVN_GT_CAT_OTHER = 0,
+    NVN_GT_CAT_BUF = 1,
+    NVN_GT_CAT_TEX = 2,
+    NVN_GT_CAT_PROG = 3,
+    NVN_GT_CAT_STATE = 4,
+    NVN_GT_CAT_DRAW = 5,
+    NVN_GT_CAT_CALL = 6,
+    NVN_GT_CAT_COPY = 7,
+    NVN_GT_CAT_CTRL = 8,
+    NVN_GT_CAT_SYNC = 9,
+    NVN_GT_CAT_COUNT = 10,
+};
+typedef struct {
+    ThreadProfile kernel;
+    uint64_t slot_ns[PROF_THREADS][4], one, multi, drop_ns, publish_ns;
+    uint64_t pre_ns, bake_ns, store_ns, borrow_ns;
+    uint64_t nvn_n[PROF_THREADS], nvn_ns[PROF_THREADS], cat_n[NVN_GT_CAT_COUNT], end_n;
+    uint64_t ex_n, ex_ns, sh_ns, tx_n, tx_bytes, tx_ns;
+    uint64_t cmd_ns, end_ns, state_ns, calls;
+    uint64_t cmd_buf_ns, cmd_tex_ns, cmd_prog_ns, cmd_state_ns, cmd_draw_ns;
+    uint64_t cmd_call_ns, cmd_copy_ns, cmd_ctrl_ns, cmd_sync_ns, cmd_other_ns;
+    uint64_t svc_calls, svc_spin_hits, svc_sleeps, svc_unlocks, svc_lock_ns;
+    uint64_t svc_cv_waits, svc_cv_signals, svc_cv_wait_ns;
+    uint64_t svc_sleep_spin_hits, svc_main_cv_waits, svc_main_cv_wait_ns, svc_main_lk_ns;
+    uint64_t svc_addr_waits, svc_addr_signals, svc_addr_ns;
+    uint64_t core_waits, core_spin_hits, core_wait_ns;
+} NvnGtProfile;
+static inline uint64_t nvn_gt_ticks_now(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    return __builtin_ia32_rdtsc();
+#else
+    return 0;
+#endif
+}
+void nvn_gt_profile_register_threads(int (*slot)(void), void (*take)(ThreadProfile*));
+void nvn_gt_handler_ticks(uint64_t ticks);
+enum { GT_EX, GT_SHARED, GT_DROP, GT_PUBLISH };
+enum { GT_CALL, GT_STATE, GT_CTRL, GT_END };
+void nvn_gt_list_ticks(int kind, uint64_t ticks);
+void nvn_gt_register_cached(int (*cached)(void));
+void nvn_gt_reset_threads(void);
+void nvn_gt_count_handles(uint32_t count);
+void nvn_gt_end_parts(uint64_t pre, uint64_t bake, uint64_t store, uint64_t borrow);
+void nvn_gt_texel_ticks(uint64_t count, uint64_t bytes, uint64_t ticks);
+void nvn_gt_profile_register_svc(void (*set_fn)(int), void (*take_fn)(uint64_t out[18]));
+void nvn_gt_profile_set(int on, uint64_t now_ns);
+void nvn_gt_profile_take(NvnGtProfile* out, uint64_t now_ns);
+void nvn_gt_profile_add_cmd_ticks(uint64_t ticks);
+void nvn_gt_profile_add_cmd_cat_ticks(uint8_t cat, uint64_t ticks);
+void nvn_gt_profile_add_end_ticks(uint64_t ticks);
+void nvn_gt_profile_add_state_ticks(uint64_t ticks);
+void nvn_gt_profile_add_call(void);
 
 #endif

@@ -2,6 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 /* guest threads (each on a host thread of its own), the thread table, process exit, and the four cores the threads
    take turns on */
+#include "nx/w23.h"
 #include "nx/hle/kernel/kernel_int.h"
 #include "common/utilities/exit_codes.h"
 #include "common/utilities/progress.h"
@@ -68,12 +69,23 @@ static int core_before(const KThread* a, const KThread* b) {
 }
 /* t holds core k from now on, and the host thread waiting for it (if any) goes on */
 static void core_give_nl(int k, KThread* t) {
-    g_hle.thread.core_owner[k] = kt_ix(t);
+    const u32 ix = kt_ix(t);
+    if (w_cv_only(w_kernel)) {
+        WEvent* e = &w_kernel->rows[ix - 1u].landing;
+        if (e->locked && !e->grant) {
+            e->granted_core = (unsigned)k;
+            e->grant = w_kernel->now();
+        }
+    }
+    g_hle.thread.core_owner[k] = ix;
     t->core = k;
-    t->on_core = k;
+    __atomic_store_n(&t->on_core, k, __ATOMIC_RELEASE);
+    const u32 h = __atomic_load_n(&g_host.thread.self_handle[ix - 1u], __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_host.thread.core_owner_handle[k], h, __ATOMIC_RELEASE);
     __atomic_store_n(&t->cpu.poll, 0u, __ATOMIC_RELAXED);
     core_flag_nl(k);
-    pc_signal(kt_cv(t));
+    if (!ix || ix > KTHREAD_MAX || __atomic_load_n(&g_host.thread.core_sleeping[ix - 1u], __ATOMIC_ACQUIRE))
+        pc_signal(kt_cv(t));
 }
 /* core k has just fallen free: its best waiter takes it. With none, it takes the best thread waiting for another core
    that its mask lets run here, unless that thread is about to preempt its own core's holder, as the console's
@@ -103,16 +115,63 @@ static void core_handoff_nl(int k) {
     if (from != k) core_flag_nl(from);
     core_give_nl(k, best);
 }
+static void core_wait_sample(u32 ix, int preempt, u64 dt) {
+    __atomic_fetch_add(&g_core_wait_ns, dt, __ATOMIC_RELAXED);
+    if (preempt) {
+        __atomic_fetch_add(&g_host.thread.profile.pre_n, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_host.thread.profile.pre_ns, dt, __ATOMIC_RELAXED);
+    }
+    const int slot = kernel_profile_cached(ix - 1u);
+    if (slot >= 0) {
+        ThreadTimes* p = &g_host.thread.profile.threads[slot];
+        __atomic_fetch_add(&p->core_n, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&p->core_ns, dt, __ATOMIC_RELAXED);
+    }
+}
+
 /* t waits on core k's list until a holder hands the core over (it may be another core by then) */
 static void core_wait_nl(KThread* t, int k) {
+    const u32 owner = g_hle.thread.core_owner[k];
+    const int prof = __atomic_load_n(&g_kernel_sync_profile_on, __ATOMIC_RELAXED);
+    const u64 t0 = prof ? plat_ns() : 0;
+    const int preempt = prof && owner && t->prio < kt_at(owner)->prio;
+    if (prof) __atomic_fetch_add(&g_core_wait_calls, 1u, __ATOMIC_RELAXED);
     t->core = k;
-    t->on_core = -2;
+    __atomic_store_n(&t->on_core, -2, __ATOMIC_RELEASE);
     t->core_ticket = ++g_hle.thread.core_ticket;
     t->core_next = g_hle.thread.core_wait[k];
     g_hle.thread.core_wait[k] = kt_ix(t);
     if (t->prio < g_hle.thread.core_best[k]) g_hle.thread.core_best[k] = t->prio;
     core_flag_nl(k);
-    while (t->on_core == -2) pc_wait(kt_cv(t), &g_host.thread.core_lk, -1);
+    const u32 ix = kt_ix(t);
+    if (kernel_spin_on(KSPIN_NO_CORE) &&
+        !__atomic_load_n(&g_hle.thread.hold, __ATOMIC_SEQ_CST) &&
+        !__atomic_load_n(&g_host.thread.retire, __ATOMIC_ACQUIRE)) {
+        pm_unlock(&g_host.thread.core_lk);
+        for (int iter = 0; iter < 1024; iter++) {
+            if (__atomic_load_n(&t->on_core, __ATOMIC_ACQUIRE) != -2 ||
+                __atomic_load_n(&g_hle.thread.hold, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&g_host.thread.retire, __ATOMIC_ACQUIRE))
+                break;
+            kernel_cpu_pause();
+        }
+        pm_lock(&g_host.thread.core_lk);
+        if (__atomic_load_n(&t->on_core, __ATOMIC_ACQUIRE) != -2) {
+            if (prof) {
+                __atomic_fetch_add(&g_core_spin_hits, 1u, __ATOMIC_RELAXED);
+                core_wait_sample(ix, preempt, plat_ns() - t0);
+            }
+            return;
+        }
+    }
+    while (__atomic_load_n(&t->on_core, __ATOMIC_ACQUIRE) == -2) {
+        if (ix >= 1u && ix <= KTHREAD_MAX)
+            __atomic_store_n(&g_host.thread.core_sleeping[ix - 1u], 1u, __ATOMIC_RELEASE);
+        pc_wait(kt_cv(t), &g_host.thread.core_lk, -1);
+        if (ix >= 1u && ix <= KTHREAD_MAX)
+            __atomic_store_n(&g_host.thread.core_sleeping[ix - 1u], 0u, __ATOMIC_RELEASE);
+    }
+    if (prof) core_wait_sample(ix, preempt, plat_ns() - t0);
 }
 /* t (holding no core) takes one: its own if free; with a holder it would preempt, it waits there and flags the holder;
    otherwise an idle core of its mask, or a place in its own core's line */
@@ -130,10 +189,14 @@ static void core_take_nl(KThread* t) {
 }
 /* t lets go of the core it holds, which goes to the next thread */
 static void core_release_nl(KThread* t) {
-    int k = t->on_core;
-    t->on_core = -1;
+    int k = __atomic_load_n(&t->on_core, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->on_core, -1, __ATOMIC_RELEASE);
     __atomic_store_n(&t->cpu.poll, 0u, __ATOMIC_RELAXED);
-    if (g_hle.thread.core_owner[k] == kt_ix(t)) g_hle.thread.core_owner[k] = 0;
+    if (g_hle.thread.core_owner[k] == kt_ix(t)) {
+        g_hle.thread.core_owner[k] = 0;
+        /* GB2: clear core_owner_handle BEFORE core_handoff_nl so core_give_nl overwrites cleanly. */
+        __atomic_store_n(&g_host.thread.core_owner_handle[k], 0u, __ATOMIC_RELEASE);
+    }
     core_handoff_nl(k);
 }
 /* after t took a core: its host thread moves to the core's share of the host CPUs, if it was on another one. Fewer
@@ -159,9 +222,64 @@ static void core_pin(KThread* t) {
 }
 void core_enter(KThread* t) {
     if (!t) return;
+    const int prof = __atomic_load_n(&g_kernel_sync_profile_on, __ATOMIC_RELAXED);
+    const int slot = prof ? kernel_profile_slot(t) : -1;
+    const int diag = w_kernel ? W_LOAD(w_kernel->on) : 0;
+    const u64 start = (diag == 1 || diag == 2) && w_edge ? w_kernel->now() : 0;
+    WRow* cv = diag == W_CV_ONLY ? &w_kernel->rows[kt_ix(t) - 1u] : NULL;
+    WEvent* landing = cv && cv->landing.gen ? &cv->landing : NULL;
+    if (landing) landing->request = w_kernel->now();
+    static _Thread_local unsigned phase;
+    const int sample = start && !((++phase + kt_ix(t)) & 15);
     pm_lock(&g_host.thread.core_lk);
-    if (t->on_core < 0) core_take_nl(t);
+    const u64 acquired = sample ? w_kernel->now() : 0;
+    const int held = t->on_core >= 0;
+    if (landing) {
+        landing->locked = w_kernel->now();
+        const int k = core_of(t);
+        landing->requested_core = (unsigned)k;
+        const u32 owner = g_hle.thread.core_owner[k];
+        if (owner) landing->owner = W_LOAD(w_kernel->rows[owner - 1u].id);
+        if (held) landing->flags |= 16;
+    }
+    if (!held) core_take_nl(t);
+    if (prof) {
+        const u32 i = kt_ix(t) - 1u;
+        const u64 resume = g_host.thread.resume_ns[i];
+        if (resume && slot == PROF_MAIN) {
+            ThreadProfile* p = &g_host.thread.profile;
+            __atomic_fetch_add(&p->wake_n, 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&p->signal_ns, resume - g_host.thread.signal_ns[i], __ATOMIC_RELAXED);
+            __atomic_fetch_add(&p->resume_ns, plat_ns() - resume, __ATOMIC_RELAXED);
+        }
+        g_host.thread.resume_ns[i] = 0;
+    }
     pm_unlock(&g_host.thread.core_lk);
+    if (landing) {
+        landing->end = w_kernel->now();
+        landing->finish_frame = W_LOAD(w_kernel->frame);
+        if (landing->id == t->id) {
+            w_publish(w_kernel, cv, *landing);
+            W_INC(w_kernel->cv_finished);
+        } else {
+            W_INC(w_kernel->incomplete);
+        }
+        *landing = (WEvent){0};
+    }
+    if (start || diag == 1) {
+        const u64 end = w_kernel->now();
+        WRow* row = &w_kernel->rows[kt_ix(t) - 1];
+        if (!W_LOAD(row->id)) __atomic_store_n(&row->id, t->id, __ATOMIC_RELEASE);
+        if (start) w_add(row, held ? W_HELD : W_SLOW, end - start);
+        if (sample) w_add(row, W_CORE_LOCK, acquired - start);
+        WEvent* e = &row->pending;
+        if (e->resume) {
+            e->end = end;
+            w_add(row, W_CV, end - e->start);
+            if (w_trace(e->frame) || w_trace(W_LOAD(w_kernel->frame))) w_publish(w_kernel, row, *e);
+            *e = (WEvent){0};
+        }
+    }
     core_pin(t);
 }
 void core_leave(KThread* t) {
@@ -264,9 +382,51 @@ int kthread_live_count(void) {
    owner, a pause's through its handle), it holds no core and waits on nothing. It may come with g_klock held (a mutex
    waiter's reference to its owner goes as the mutex changes hands), so it takes only the pool's lock */
 void kthread_destroy(KObj* o) {
+    KThread* t = (KThread*)o;
+    const u32 ix = kt_ix(t);
+    w_reset(w_kernel, ix - 1u, 0);
+    if (ix >= 1u && ix <= KTHREAD_MAX) {
+        __atomic_store_n(&g_host.thread.prof_slot[ix - 1u], 0u, __ATOMIC_RELAXED);
+        g_host.thread.resume_ns[ix - 1u] = g_host.thread.signal_ns[ix - 1u] = 0;
+        __atomic_store_n(&g_host.thread.self_handle[ix - 1u], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_host.thread.sleeping[ix - 1u], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_host.thread.core_sleeping[ix - 1u], 0u, __ATOMIC_RELEASE);
+    }
     pm_lock(&g_host.kernel.pool_lk);
-    POOL_PUT((KThread*)o);
+    POOL_PUT(t);
     pm_unlock(&g_host.kernel.pool_lk);
+}
+
+void kthread_set_self_handle(KThread* t, u32 handle) {
+    if (!t) return;
+    const u32 ix = kt_ix(t);
+    if (ix >= 1u && ix <= KTHREAD_MAX) __atomic_store_n(&g_host.thread.self_handle[ix - 1u], handle, __ATOMIC_RELEASE);
+}
+
+/* Rebuild host-only self_handle map from g_hle.kernel.htab after save-state load (GB1). */
+void kthread_rebuild_self_handles(void) {
+    /* Restore runs quiescent. Discard both sets of samples before reusing worker identities. */
+    if (kernel_profile_reset_gpu) kernel_profile_reset_gpu();
+    g_host.thread.profile = (ThreadProfile){0};
+    for (int k = 0; k < NCORES; k++) __atomic_store_n(&g_host.thread.core_owner_handle[k], 0u, __ATOMIC_RELEASE);
+    for (int i = 0; i < KTHREAD_MAX; i++) {
+        w_reset(w_kernel, i, g_hle.thread.threads[i].id);
+        __atomic_store_n(&g_host.thread.prof_slot[i], 0u, __ATOMIC_RELAXED);
+        g_host.thread.resume_ns[i] = g_host.thread.signal_ns[i] = 0;
+        __atomic_store_n(&g_host.thread.self_handle[i], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_host.thread.sleeping[i], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_host.thread.core_sleeping[i], 0u, __ATOMIC_RELEASE);
+    }
+    for (int i = 0; i < g_hle.kernel.htop && i < H_MAX; i++) {
+        const u32 id = g_hle.kernel.htab[i].obj;
+        const u16 lin = g_hle.kernel.htab[i].linear;
+        if (!id || !lin || (id >> 24) != KO_THREAD) continue;
+        const u32 slot = id & 0xFFFFFFu;
+        if (slot < KTHREAD_MAX && !g_host.thread.self_handle[slot]) {
+            const u32 h = ((u32)lin << 15) | (u32)i;
+            __atomic_store_n(&g_host.thread.self_handle[slot], h, __ATOMIC_RELEASE);
+        }
+    }
 }
 
 /* a thread that hasn't started, entering at entry with arg in x0 (r0) and sp at stack_top, its return address 0, from
@@ -275,6 +435,7 @@ KThread* kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core) {
     KThread* t;
     pm_lock(&g_host.kernel.pool_lk);
     t = (KThread*)POOL_TAKE(g_hle.thread.threads, g_hle.thread.thread_next, "threads");
+    __atomic_store_n(&g_host.thread.prof_slot[kt_ix(t) - 1u], 0u, __ATOMIC_RELEASE);
     t->o.type = KO_THREAD;
     pm_unlock(&g_host.kernel.pool_lk);
     kobj_set_name(&t->o, "thread");
@@ -289,6 +450,7 @@ KThread* kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core) {
     pc_init(kt_cv(t));
     pm_lock(&g_host.kernel.klock);
     t->id = g_hle.kernel.next_tid++;
+    w_reset(w_kernel, kt_ix(t) - 1u, t->id);
     t->tls = tls_alloc_nl();
     pm_unlock(&g_host.kernel.klock);
     if (kthread_live_count() > THREAD_MAX)
@@ -375,6 +537,7 @@ void kthread_start(KThread* t) {
 /* svcExitThread: the thread's waiters (joins) are woken, and its core goes to the next thread. Then its host thread
    lets go of it: its last use of the KThread, which may be freed with that reference */
 void svc_exit_thread(KThread* t) {
+    if (w_on(w_kernel) && w_depth) W_INC(w_kernel->exits);
     pm_lock(&g_host.kernel.klock);
     t->state = 2;
     kobj_signal_nl(&t->o);
@@ -400,7 +563,7 @@ int kthread_hold_point(KThread* t, int park) {
     pm_lock(&g_host.kernel.klock);
     t->park = park;
     __atomic_store_n(&t->stopped, 2, __ATOMIC_SEQ_CST);
-    while (g_hle.thread.hold) {
+    while (__atomic_load_n(&g_hle.thread.hold, __ATOMIC_ACQUIRE)) {
         kthread_retire_check(&g_host.kernel.klock);
         pc_wait(kt_cv(t), &g_host.kernel.klock, -1);
     }
@@ -452,6 +615,7 @@ int kthread_wait(PCond* c, PMutex* m, i64 timeout_ns) {
 void kthread_retire_check(PMutex* held) {
     if (!__atomic_load_n(&g_host.thread.retire, __ATOMIC_ACQUIRE)) return;
     if (held) pm_unlock(held);
+    if (w_on(w_kernel) && w_depth) W_INC(w_kernel->restores);
     __atomic_sub_fetch(&g_host.thread.nhost, 1, __ATOMIC_ACQ_REL);
     plat_thread_exit();
 }
@@ -607,6 +771,7 @@ void kernel_run_main(u64 entry, u64 stack_size, int prio, int core) {
     memcpy(t->name, "main", 5);
     g_hle.thread.main_tid = t->id;
     h = h_new(&t->o);
+    kthread_set_self_handle(t, h);
     t->cpu.x[1] = h;
     t->arm.r[1] = h;
     LOG("main thread: entry %llx, stack %llx (%llu KiB), priority %d, core %d\n", (unsigned long long)entry,
