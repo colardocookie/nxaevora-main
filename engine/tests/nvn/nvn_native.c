@@ -106,13 +106,13 @@ static void check_free(u64 gva, u64 size) {
 #include "nx/runtime/cheats.h"
 
 static unsigned submits, drains, increments, legacy, replays, presents, buffer_shows;
-static int accept, final, target_shown, expected_target, replace_pool_on_submit;
+static int accept_cmd, final, target_shown, expected_target, replace_pool_on_submit;
 static u64 expected_handle;
 static int submit_job(const NvnAsagiriSubmitReq* req);
 static void present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt,
                            const i32 crop[4], u32 transform);
 static void stream_run(int on) {
-    assert(!accept);
+    assert(!accept_cmd);
     if (on) {
         if (active) assert(drains == 2 + legacy);
         legacy++;
@@ -771,12 +771,12 @@ static int submit_job(const NvnAsagiriSubmitReq* req) {
         assert(!memcmp(req->present_crop, expected_crop, sizeof expected_crop));
         assert(req->presented && !*req->presented);
         if (replace_pool_on_submit) nvn_objtab_find(&objs, MEMORY)->generation++;
-        if (accept) *req->presented = target_shown;
+        if (accept_cmd) *req->presented = target_shown;
     } else {
         assert(!req->present_texture && !req->present_generation && !req->presented);
     }
     submits++;
-    return accept;
+    return accept_cmd;
 }
 
 static void present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt,
@@ -846,7 +846,7 @@ static void run_present(u64 handle, int stale) {
 static void test_asagiri_jobs(u64 handle) {
     channel.id = 7;
     channel.r3d[0x512] = 0;
-    accept = 1;
+    accept_cmd = 1;
     FrameJob* job = new_job(handle);
     job->init_words = malloc(sizeof(u32));
     job->init_words[0] = 0x80000000u | (42u << 16) | 0x512;
@@ -875,14 +875,14 @@ static void test_asagiri_jobs(u64 handle) {
     texture->builder.format = 0x25;
     assert(submits == 5 && !legacy && !replays && increments == 1 && buffer_shows == 1);
 
-    accept = 0;
+    accept_cmd = 0;
     frame_run(new_job(handle));
     assert(submits == 6 && drains == 2 && legacy == 1 && replays == 1 && increments == 2);
     assert(!asagiri_deferred_init[7].words && !frames_in_flight);
     run_present(handle, CURRENT); /* Rejected commands must also replay and signal once. */
     assert(submits == 7 && drains == 3 && legacy == 2 && replays == 2 && increments == 3 && buffer_shows == 2);
 
-    accept = 1;
+    accept_cmd = 1;
     run_present(handle, STALE_WINDOW);
     run_present(handle, STALE_TEXTURE);
     run_present(handle, STALE_EPOCH);
@@ -893,7 +893,7 @@ static void test_asagiri_jobs(u64 handle) {
     assert(submits == 12 && drains == 3 && legacy == 2 && replays == 2 && increments == 3 && buffer_shows == 2);
     run_present(0, STALE_TEXTURE); /* Nothing to submit. Drain and signal the pending fence exactly once. */
     assert(submits == 12 && drains == 4 && increments == 4 && buffer_shows == 2);
-    active = accept = 0;
+    active = accept_cmd = 0;
     run_present(handle, STALE_EPOCH); /* Legacy display does not depend on a native epoch. */
     assert(submits == 12 && drains == 4 && legacy == 3 && replays == 3 && increments == 5 && buffer_shows == 3);
     active = 1;
