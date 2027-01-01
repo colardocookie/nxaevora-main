@@ -10,7 +10,7 @@
 
 static uint32_t padded(uint32_t bytes) { return (bytes + NVN_OP_ALIGN - 1) & ~(NVN_OP_ALIGN - 1); }
 
-int g_nvn_defer_free;
+int g_nvn_defer_free, g_nvn_op_inline;
 int g_nvn_oplist_marks, g_perf_nvn_unref, g_nvn_asagiri_native;
 /* the op stored at pos is marked. One that cannot be (no memory, or past 32 bits) loses the list's marks, never
    the op */
@@ -57,23 +57,21 @@ int nvn_oplist_side_append(NvnOpList* list, NvnOpCode code, uint32_t op_ordinal,
     return nvn_side_append_valid(&list->side, op_ordinal, block, block_bytes);
 }
 
-int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
-    if (!list || code <= NVN_OP_NONE || code >= NVN_OP_COUNT) return 0;
-    if (bytes > NVN_OP_MAX_PAYLOAD || (bytes && !payload)) return 0;
-    uint32_t body = padded(bytes);
-    size_t need = list->used + sizeof(NvnOpHeader) + body;
-    if (need > list->cap) {
-        size_t cap = list->cap ? list->cap : OPLIST_MIN_CAPACITY;
-        while (cap < need) cap *= 2;
-        uint8_t* fresh = realloc(list->data, cap);
-        if (!fresh) return 0;
-        list->data = fresh;
-        list->cap = cap;
+static int oplist_reserve(NvnOpList* list, size_t need) {
+    if (need <= list->cap) return 1;
+    size_t cap = list->cap ? list->cap : OPLIST_MIN_CAPACITY;
+    while (cap < need) {
+        if (cap > SIZE_MAX / 2) { cap = need; break; }
+        cap *= 2;
     }
-    NvnOpHeader header = {(uint32_t)code, body};
-    memcpy(list->data + list->used, &header, sizeof header);
-    if (bytes) memcpy(list->data + list->used + sizeof header, payload, bytes); /* NULL with 0 bytes */
-    if (body > bytes) memset(list->data + list->used + sizeof header + bytes, 0, body - bytes);
+    uint8_t* fresh = realloc(list->data, cap);
+    if (!fresh) return 0;
+    list->data = fresh;
+    list->cap = cap;
+    return 1;
+}
+
+static inline void oplist_metadata(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
     if (code == NVN_OP_FENCE_SYNC || code == NVN_OP_WAIT_SYNC || code == NVN_OP_CALL) {
         if (g_nvn_oplist_marks)
             mark(list, list->used); /* the offset of the op entry: its header beginning */
@@ -88,8 +86,40 @@ int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint
             memcpy(&list->last_texture_pool, payload, sizeof list->last_texture_pool);
         }
     }
-    list->used = need;
+}
+
+static inline void oplist_write(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
+    const uint32_t body = padded(bytes);
+    const NvnOpHeader header = {(uint32_t)code, body};
+    uint8_t* dst = list->data + list->used;
+    memcpy(dst, &header, sizeof header);
+    if (bytes) memcpy(dst + sizeof header, payload, bytes);
+    if (body > bytes) memset(dst + sizeof header + bytes, 0, body - bytes);
+    oplist_metadata(list, code, payload, bytes);
+    list->used += sizeof header + body;
     list->ops++;
+}
+
+int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
+    if (!list || code <= NVN_OP_NONE || code >= NVN_OP_COUNT) return 0;
+    if (bytes > NVN_OP_MAX_PAYLOAD || (bytes && !payload)) return 0;
+    const size_t extent = sizeof(NvnOpHeader) + padded(bytes);
+    if (extent > SIZE_MAX - list->used) return 0;
+    const size_t need = list->used + extent;
+    /* Keep the exact payload sizes visible to the compiler. A copied BIND_STATE already
+       includes its padding and must take the generic path, preserving those bytes. */
+    if (g_nvn_op_inline && need <= list->cap) {
+        if (code == NVN_OP_CALL && bytes == sizeof(NvnOpCall)) {
+            oplist_write(list, NVN_OP_CALL, payload, sizeof(NvnOpCall));
+            return 1;
+        }
+        if (code == NVN_OP_BIND_STATE && bytes == sizeof(NvnOpBindState)) {
+            oplist_write(list, NVN_OP_BIND_STATE, payload, sizeof(NvnOpBindState));
+            return 1;
+        }
+    }
+    if (!oplist_reserve(list, need)) return 0;
+    oplist_write(list, code, payload, bytes);
     return 1;
 }
 

@@ -1211,6 +1211,9 @@ int snx_main(int argc, char** argv) {
             g_nvn_defer_free = nvn_asagiri_native_parse(getenv("SNX_ARCEUS_LISTS_DEFER_FREE"), &bad);
             if (bad) WARN("SNX_ARCEUS_LISTS_DEFER_FREE expects 0 or 1, keeping off\n");
             if (g_nvn_defer_free) LOG("nvn: deferred list destruction enabled\n");
+            g_nvn_op_inline = nvn_asagiri_native_parse(getenv("SNX_ARCEUS_OP_INLINE"), &bad);
+            if (bad) WARN("SNX_ARCEUS_OP_INLINE expects 0 or 1, keeping off\n");
+            if (g_nvn_op_inline) LOG("nvn: fixed-size CALL and state writes enabled\n");
         }
         if (g_nvn_oplist_marks)
             LOG("perf-scan: EXPERIMENT on, a list's fence, wait and call ops are marked as they are appended and the "

@@ -1989,9 +1989,9 @@ int main(void) {
     test_wave17_cb_stripes_and_profile();
     test_wave18_depth_mode_and_program_cache();
     test_wave19_tex_cache_and_gt_cat();
-    g_nvn_defer_free = 1;
+    g_nvn_defer_free = g_nvn_op_inline = 1;
     test_wave20_lists_state_and_gt_cat();
-    g_nvn_defer_free = 0;
+    g_nvn_defer_free = g_nvn_op_inline = 0;
     test_5090_text_write_and_watch();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);
     nvn_list_store_free(&lists);

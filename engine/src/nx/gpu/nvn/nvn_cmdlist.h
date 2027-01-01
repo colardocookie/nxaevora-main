@@ -685,7 +685,7 @@ typedef struct {
     NvnOpList detached[NVN_FREE_BATCH_MAX];
 } NvnFreeBatch;
 _Static_assert(sizeof(NvnFreeBatch) <= 2048, "bounded list cleanup stack");
-extern int g_nvn_defer_free;
+extern int g_nvn_defer_free, g_nvn_op_inline;
 void nvn_list_unref_batch(NvnListStore* store, uint64_t handle, NvnFreeBatch* batch);
 void nvn_free_drain(NvnFreeBatch* batch);
 int nvn_oplist_copy_batch(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, uint64_t* failed,

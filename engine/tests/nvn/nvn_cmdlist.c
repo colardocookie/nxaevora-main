@@ -1916,7 +1916,49 @@ static void test_owner_claim(void) {
     CHECK(owner == 0);
 }
 
+static void test_fixed_recording(void) {
+    const int native = g_nvn_asagiri_native, marks = g_nvn_oplist_marks;
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        g_nvn_asagiri_native = mode & 1;
+        g_nvn_oplist_marks = (mode >> 1) & 1;
+        NvnOpList l[2] = {0};
+        const NvnOpCall call = {123};
+        const NvnOpBindState state = {.kind = 7, .words = 2, .w = {11, 19}};
+        const NvnOpPool pool = {.pool = 333};
+        for (int i = 0; i < 2; ++i) {
+            NvnOpList* p = &l[i];
+            g_nvn_op_inline = i;
+            p->cap = 128;
+            p->data = malloc(p->cap);
+            memset(p->data, 0xa5, p->cap);
+            p->asagiri_flat_state = NVN_FLAT_READY;
+            CHECK(nvn_oplist_append(p, NVN_OP_BIND_STATE, &state, sizeof state));
+            CHECK(p->used == 40 && p->data[36] == 0 && p->data[37] == 0 && !p->data[38] && !p->data[39]);
+            CHECK(p->asagiri_flat_state == (g_nvn_asagiri_native ? NVN_FLAT_NONE : NVN_FLAT_READY));
+            CHECK(nvn_oplist_append(p, NVN_OP_CALL, &call, sizeof call));
+            CHECK(p->has_call && (g_nvn_oplist_marks ? p->nmarks == 1 && p->marks[0] == 40 : p->marks_lost));
+            CHECK(nvn_oplist_append(p, NVN_OP_SET_TEXTURE_POOL, &pool, sizeof pool));
+            CHECK(!g_nvn_asagiri_native || (p->has_texture_pool && p->last_texture_pool.pool == 333));
+            for (int j = 0; j < 50; ++j) CHECK(nvn_oplist_append(p, NVN_OP_CALL, &call, sizeof call));
+            const size_t used = p->used;
+            CHECK(!nvn_oplist_append(p, NVN_OP_CALL, NULL, 8) && p->used == used);
+            p->used = SIZE_MAX - 8;
+            CHECK(!nvn_oplist_append(p, NVN_OP_CALL, &call, sizeof call) && p->used == SIZE_MAX - 8);
+            p->used = used;
+        }
+        CHECK(l[0].used == l[1].used && !memcmp(l[0].data, l[1].data, l[0].used));
+        CHECK(l[0].ops == l[1].ops && l[0].nmarks == l[1].nmarks && l[0].marks_lost == l[1].marks_lost);
+        if (l[0].nmarks) CHECK(!memcmp(l[0].marks, l[1].marks, l[0].nmarks * sizeof *l[0].marks));
+        nvn_oplist_free(&l[0]);
+        nvn_oplist_free(&l[1]);
+    }
+    g_nvn_op_inline = 0;
+    g_nvn_asagiri_native = native;
+    g_nvn_oplist_marks = marks;
+}
+
 int main(void) {
+    test_fixed_recording();
     test_append_next();
     test_append_refused();
     test_native_block_alignment();
