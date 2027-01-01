@@ -671,10 +671,12 @@ bool NumberField(const char* id, int* value, int lo, int hi, int step) {
     return changed;
 }
 
-void FrameTimeGraph(const char* id, const float* ms, int count, float target_ms, ImVec2 size) {
+void FrameTimeGraph(const char* id, const float* ms, int count, float target_ms, ImVec2 size, float scale) {
     if (id == nullptr || ms == nullptr || size.x <= 0.0f || size.y <= 0.0f) return;
     const Theme& theme = CurrentTheme();
-    const float s = theme.scale;
+    const float s = scale > 0.0f ? scale : theme.scale;
+    const float text_scale = theme.scale > 0.0f ? s / theme.scale : 1.0f;
+    const float body_px = theme.body_medium * text_scale;
     ImGui::PushID(id);
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     // Always submit the box, even with no samples: a caller that moved the cursor here
@@ -719,11 +721,11 @@ void FrameTimeGraph(const char* id, const float* ms, int count, float target_ms,
         }
         char label[32];
         std::snprintf(label, sizeof(label), "%.1f ms", target_ms);
-        const float label_width = TextSize(label, theme.body_medium).x;
+        const float label_width = TextSize(label, body_px).x;
         DrawTextAt(label,
                    ImVec2(origin.x + size.x - label_width,
-                          target_y - theme.body_medium - kFrameGraphLabelGapPx * s),
-                   theme.body_medium, ToImU32(theme.scheme.on_surface_variant));
+                          target_y - body_px - kFrameGraphLabelGapPx * s),
+                   body_px, ToImU32(theme.scheme.on_surface_variant));
     }
 }
 
@@ -929,9 +931,10 @@ void ProgressBar(float fraction, float seconds, float width) {
                         FadeColor(ToImU32(theme.scheme.primary)), radius);
 }
 
-void RingGauge(float fraction, RingGaugeSize size, ImU32 color, const char* percent_text) {
+void RingGauge(float fraction, RingGaugeSize size, ImU32 color, const char* percent_text, float scale) {
     const Theme& theme = CurrentTheme();
-    const float s = theme.scale;
+    const float s = scale > 0.0f ? scale : theme.scale;
+    const float text_scale = theme.scale > 0.0f ? s / theme.scale : 1.0f;
     const float diameter_px = size == RingGaugeSize::kCompact ? kRingGaugeCompactDiameterPx
                                                               : kRingGaugeDiameterPx;
     const float diameter = diameter_px * s;
@@ -954,7 +957,7 @@ void RingGauge(float fraction, RingGaugeSize size, ImU32 color, const char* perc
         draw->AddCircleFilled(ImVec2(arc.end_x, arc.end_y), cap, FadeColor(color));
     }
     if (percent_text != nullptr) {
-        const float text_size = theme.label_medium;
+        const float text_size = theme.label_medium * text_scale;
         const ImVec2 text_extent = TextSize(percent_text, text_size, theme.medium_font);
         const CenteredTextPos pos =
             CenteredTextPosIn(origin.x, origin.y, diameter, diameter, text_extent.x, text_extent.y);
@@ -964,9 +967,9 @@ void RingGauge(float fraction, RingGaugeSize size, ImU32 color, const char* perc
 }
 
 void SegmentedBar(const float* fractions, const ImU32* colors, int count, float width,
-                  float budget_tick) {
+                  float budget_tick, float scale) {
     const Theme& theme = CurrentTheme();
-    const float s = theme.scale;
+    const float s = scale > 0.0f ? scale : theme.scale;
     const float height = kSegmentedBarHeightPx * s;
     if (!(width > 0.0f) || !std::isfinite(width) || !(height > 0.0f) || !std::isfinite(height)) {
         return;
@@ -1017,18 +1020,20 @@ void SegmentedBar(const float* fractions, const ImU32* colors, int count, float 
     }
 }
 
-void SectionHeader(const char* title, const char* meta, ImU32 accent_color) {
+void SectionHeader(const char* title, const char* meta, ImU32 accent_color, float scale) {
     if (title == nullptr) return;
     const Theme& theme = CurrentTheme();
-    const float s = theme.scale;
+    const float s = scale > 0.0f ? scale : theme.scale;
+    const float text_scale = theme.scale > 0.0f ? s / theme.scale : 1.0f;
+    const float title_px = theme.label_large * text_scale;
+    const float meta_px = theme.label_medium * text_scale;
     const float width = ImGui::GetContentRegionAvail().x;
     if (!(width > 0.0f)) return;
     ImDrawList* draw = ImGui::GetWindowDrawList();
     if (draw == nullptr) return;
     const ImVec2 origin = ImGui::GetCursorScreenPos();
-    const ImVec2 title_size = TextSize(title, theme.label_large, theme.medium_font);
-    const ImVec2 meta_size =
-        meta != nullptr ? TextSize(meta, theme.label_medium) : ImVec2(0.0f, 0.0f);
+    const ImVec2 title_size = TextSize(title, title_px, theme.medium_font);
+    const ImVec2 meta_size = meta != nullptr ? TextSize(meta, meta_px) : ImVec2(0.0f, 0.0f);
     float height = kSectionHeaderAccentHeightPx * s;
     if (title_size.y > height) height = title_size.y;
     if (meta_size.y > height) height = meta_size.y;
@@ -1040,12 +1045,12 @@ void SectionHeader(const char* title, const char* meta, ImU32 accent_color) {
                         ImVec2(layout.accent_x + layout.accent_width,
                                layout.accent_y + layout.accent_height),
                         FadeColor(accent_color), kSectionHeaderAccentCornerPx * s);
-    DrawTextAt(title, ImVec2(layout.title_x, layout.title_y), theme.label_large,
+    DrawTextAt(title, ImVec2(layout.title_x, layout.title_y), title_px,
                ToImU32(theme.scheme.on_surface), 1.0f, theme.medium_font);
     if (meta != nullptr && layout.meta_width > 0.0f) {
         draw->PushClipRect(ImVec2(layout.meta_x, origin.y),
                            ImVec2(layout.meta_x + layout.meta_width, origin.y + height), true);
-        DrawTextAt(meta, ImVec2(layout.meta_x, layout.meta_y), theme.label_medium,
+        DrawTextAt(meta, ImVec2(layout.meta_x, layout.meta_y), meta_px,
                    ToImU32(theme.scheme.on_surface_variant));
         draw->PopClipRect();
     }

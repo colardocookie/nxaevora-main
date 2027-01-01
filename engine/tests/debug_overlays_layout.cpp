@@ -165,6 +165,103 @@ void HudPlacement() {
     }
 }
 
+void DetailedPlacement() {
+    const float detailed_w = 600.0f;
+    const float detailed_h = 405.0f;
+    for (int corner = 0; corner < debug_overlay::kCornerCount; ++corner) {
+        debug_overlay::OverlayPlacementInput in = Base();
+        in.perf_shown = true;
+        in.perf_corner = corner;
+        in.perf_w = detailed_w;
+        in.perf_h = detailed_h;
+        const debug_overlay::OverlayPlacement out = debug_overlay::PlaceOverlays(in);
+        assert(Near(out.perf.w, detailed_w));
+        assert(Near(out.perf.x, CornerX(corner, detailed_w)));
+        assert(Near(out.perf.y, CornerY(corner, detailed_h)));
+    }
+    // A narrow viewport clamps the panel to screen_w - 2 * margin.
+    {
+        debug_overlay::OverlayPlacementInput in = Base();
+        in.screen_w = 500.0f;
+        in.perf_shown = true;
+        in.perf_corner = debug_overlay::kCornerTopRight;
+        in.perf_w = detailed_w;
+        in.perf_h = detailed_h;
+        const debug_overlay::OverlayPlacement out = debug_overlay::PlaceOverlays(in);
+        assert(Near(out.perf.w, 500.0f - 2.0f * kMargin));
+        assert(Near(out.perf.x, kMargin));
+        assert(Near(out.perf.y, kMargin));
+    }
+    // HUD X-overlap moves the detailed panel below the HUD.
+    {
+        debug_overlay::OverlayPlacementInput in = Base();
+        in.perf_shown = true;
+        in.hud_shown = true;
+        in.perf_corner = debug_overlay::kCornerTopLeft;
+        in.perf_w = detailed_w;
+        in.perf_h = detailed_h;
+        in.hud_w = 1200.0f;
+        const debug_overlay::OverlayPlacement out = debug_overlay::PlaceOverlays(in);
+        assert(Near(out.perf.y, kMargin + kHudH + kGap));
+    }
+    // The input display stacks below the detailed panel, after the HUD shift.
+    {
+        debug_overlay::OverlayPlacementInput in = Base();
+        in.perf_shown = true;
+        in.input_shown = true;
+        in.hud_shown = true;
+        in.perf_corner = debug_overlay::kCornerTopLeft;
+        in.input_corner = debug_overlay::kCornerTopLeft;
+        in.perf_w = detailed_w;
+        in.perf_h = detailed_h;
+        in.hud_w = 1200.0f;
+        const debug_overlay::OverlayPlacement out = debug_overlay::PlaceOverlays(in);
+        assert(Near(out.perf.y, kMargin + kHudH + kGap));
+        assert(Near(out.input.y, out.perf.y + detailed_h + kGap));
+    }
+}
+
+void FormatFallback() {
+    const char* const dash = "\xE2\x80\x94";
+    char out[64];
+    debug_overlay::FormatDashedInt(out, sizeof out, -1, "%d \xC2\xB0" "C");
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatDashedInt(out, sizeof out, 54, "%d \xC2\xB0" "C");
+    assert(std::strcmp(out, "54 \xC2\xB0" "C") == 0);
+    debug_overlay::FormatDashedInt(out, sizeof out, -1, "%d W");
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatDashedInt(out, sizeof out, 68, "%d W");
+    assert(std::strcmp(out, "68 W") == 0);
+    debug_overlay::FormatDashedInt(out, sizeof out, -1, "%d MHz");
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatGbTenths(out, sizeof out, -1);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatGbTenths(out, sizeof out, 1536);
+    assert(std::strcmp(out, "1.5 GB") == 0);
+    debug_overlay::FormatGbPair(out, sizeof out, -1, 32768);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatGbPair(out, sizeof out, 1536, 32768);
+    assert(std::strcmp(out, "1.5 GB / 32.0 GB") == 0);
+    debug_overlay::FormatDashedTenths(out, sizeof out, -1.0f, "ms");
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatDashedTenths(out, sizeof out, 2.5f, "ms");
+    assert(std::strcmp(out, "2.5 ms") == 0);
+    debug_overlay::FormatUptime(out, sizeof out, -1.0f);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatUptime(out, sizeof out, 494.0f);
+    assert(std::strcmp(out, "00:08:14") == 0);
+    debug_overlay::FormatUptime(out, sizeof out, 0.0f);
+    assert(std::strcmp(out, "00:00:00") == 0);
+}
+
+void BoundBadgeRules() {
+    assert(std::strcmp(debug_overlay::BoundBadge(45, 41), "CPU-bound") == 0);
+    assert(std::strcmp(debug_overlay::BoundBadge(10, 90), "GPU-bound") == 0);
+    assert(debug_overlay::BoundBadge(-1, -1) == nullptr);
+    assert(debug_overlay::BoundBadge(-1, 40) == nullptr);
+    assert(debug_overlay::BoundBadge(40, -1) == nullptr);
+}
+
 void Rows() {
     assert(debug_overlay::PerfRowCount(debug_overlay::kLevelOff, 0) == 0);
     assert(debug_overlay::PerfRowCount(debug_overlay::kLevelMinimal, 0) == 1);
@@ -333,6 +430,9 @@ int main() {
     InputAlone();
     SameCorner();
     HudPlacement();
+    DetailedPlacement();
+    FormatFallback();
+    BoundBadgeRules();
     Rows();
     UpscalerText();
     HudWrap();
