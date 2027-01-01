@@ -553,13 +553,23 @@ static void test_call_commands_pool_summary(CommandBufferRec* cb) {
     nvn_list_unref(&lists, handle);
 }
 
+/* Only the quiescent saturation fixture may synthesize a reference count. */
+static void fixture_refs(NvnListSlot* slot, uint32_t refs) {
+    const uint64_t state = nvn_list_slot_state(&lists, slot);
+    assert((uint32_t)state && refs);
+    if (lists.pins)
+        __atomic_store_n(&slot->pin_state, (state & ~UINT64_C(0xffffffff)) | refs, __ATOMIC_RELEASE);
+    else
+        __atomic_store_n(&slot->refs, refs, __ATOMIC_RELEASE);
+}
+
 static void test_single_call(CommandBufferRec* cb) {
     NvnOpList leaf = {0};
     const NvnOpPool pool = {.pool = POOL_A, .generation = 73, .native_epoch = 81};
     assert(nvn_oplist_append(&leaf, NVN_OP_SET_TEXTURE_POOL, &pool, sizeof pool));
     const uint64_t h = nvn_list_publish(&lists, &leaf);
     NvnListSlot* slot = lists.slot[((uint32_t)h >> 1) - 1];
-    assert(h && slot->refs == 1 && !cb->recording);
+    assert(h && (uint32_t)nvn_list_slot_state(&lists, slot) == 1 && !cb->recording);
     /* Force the recoverable append refusal via the helper. Even a deep walk cannot
        update the destination or lose the acquired ref when no op was recorded. */
     cb->texture_pool = POOL_B;
@@ -568,7 +578,7 @@ static void test_single_call(CommandBufferRec* cb) {
     for (int deep = 0; deep <= 1; ++deep) {
         slot->list.call_depth = deep ? NVN_CALL_DEPTH_MAX : 0;
         command_call_one(cb, CB, "test-refusal", h);
-        assert(slot->refs == 1 && cb->texture_pool == POOL_B && cb->texture_pool_generation == 71 &&
+        assert((uint32_t)nvn_list_slot_state(&lists, slot) == 1 && cb->texture_pool == POOL_B && cb->texture_pool_generation == 71 &&
                cb->texture_pool_native_epoch == 67);
     }
     slot->list.call_depth = 0;
@@ -582,20 +592,20 @@ static void test_single_call(CommandBufferRec* cb) {
         g_nvn_op_inline = (mode >> 1) & 1;
         g_nvn_defer_free = (mode >> 2) & 1;
         invoke("nvnCommandBufferBeginRecording", CB, 0, 0, 0, 0);
-        const uint32_t refs = slot->refs;
+        const uint32_t refs = (uint32_t)nvn_list_slot_state(&lists, slot);
         const uint32_t drops = cb->dropped_ops;
-        slot->refs = UINT32_MAX;
+        fixture_refs(slot, UINT32_MAX);
         invoke("nvnCommandBufferCallCommands", CB, 1, HANDLES, 0, 0);
-        assert(slot->refs == UINT32_MAX && cb->dropped_ops == drops + 1 && !cb->open.ops);
-        slot->refs = refs;
+        assert((uint32_t)nvn_list_slot_state(&lists, slot) == UINT32_MAX && cb->dropped_ops == drops + 1 && !cb->open.ops);
+        fixture_refs(slot, refs);
         gw64(HANDLES, h ^ (1ull << 32));
         invoke("nvnCommandBufferCallCommands", CB, 1, HANDLES, 0, 0);
-        assert(slot->refs == refs && cb->dropped_ops == drops + 2 && !cb->open.ops);
+        assert((uint32_t)nvn_list_slot_state(&lists, slot) == refs && cb->dropped_ops == drops + 2 && !cb->open.ops);
         gw64(HANDLES, h);
         invoke("nvnCommandBufferCallCommands", CB, 1, HANDLES, 0, 0);
         assert(cb->texture_pool == POOL_A && cb->texture_pool_generation == 73 && cb->texture_pool_native_epoch == 81);
         invoke("nvnCommandBufferCallCommands", CB, 2, HANDLES, 0, 0);
-        assert(slot->refs == refs + 3 && cb->open.ops == 3);
+        assert((uint32_t)nvn_list_slot_state(&lists, slot) == refs + 3 && cb->open.ops == 3);
         const uint64_t recorded = invoke("nvnCommandBufferEndRecording", CB, 0, 0, 0, 0);
         const NvnOpList* result = nvn_list_find(&lists, recorded);
         assert(result && result->has_call);
@@ -2034,7 +2044,82 @@ static void test_5090_text_write_and_watch(void) {
     invoke("nvnTextureFinalize", tex_no, 0, 0, 0, 0);
 }
 
-int main(void) {
+/* Each publication has a unique immutable pool value. Readers race the
+   owner's last release and check the value before relinquishing their pin.
+   W20's three actual recorders/serializer above also run in --pin mode. */
+static uint64_t race_handle;
+static unsigned race_ready, race_done;
+#ifdef _WIN32
+static DWORD WINAPI pin_reader(LPVOID arg) {
+#else
+static void* pin_reader(void* arg) {
+#endif
+    (void)arg;
+    int ready = 0;
+    do {
+        const uint64_t handle = __atomic_load_n(&race_handle, __ATOMIC_ACQUIRE);
+        const NvnOpList* list = nvn_list_try_pin(&lists, handle);
+        if (!list) continue;
+        if (!ready) {
+            __atomic_add_fetch(&race_ready, 1, __ATOMIC_RELEASE);
+            ready = 1;
+        }
+        assert(list->has_texture_pool && list->last_texture_pool.pool == (handle >> 32));
+        pm_lock(&lists_lock);
+        assert(nvn_list_find(&lists, handle) == list);
+        nvn_list_unref(&lists, handle);
+        pm_unlock(&lists_lock);
+    } while (!__atomic_load_n(&race_done, __ATOMIC_ACQUIRE));
+    return 0;
+}
+
+static void test_pin_race(void) {
+    g_nvn_asagiri_native = 1;
+    assert(nvn_list_enable_pin(&lists));
+#ifdef _WIN32
+    HANDLE readers[3];
+    for (int i = 0; i < 3; ++i) {
+        readers[i] = CreateThread(NULL, 0, pin_reader, NULL, 0, NULL);
+        assert(readers[i]);
+    }
+#else
+    pthread_t readers[3];
+    for (int i = 0; i < 3; ++i) assert(!pthread_create(&readers[i], NULL, pin_reader, NULL));
+#endif
+    NvnAsagiriBuffer out = {0};
+    const NvnAsagiriSerializer ser = {.store=&lists};
+    for (unsigned i = 1; i <= 4096; ++i) {
+        NvnOpList leaf = {0};
+        const NvnOpPool pool = {.pool=i};
+        assert(nvn_oplist_append(&leaf, NVN_OP_SET_TEXTURE_POOL, &pool, sizeof pool));
+        pm_lock(&lists_lock);
+        if (i > 1) nvn_list_unref(&lists, race_handle);
+        const uint64_t h = nvn_list_publish(&lists, &leaf);
+        assert(h && (h >> 32) == i);
+        __atomic_store_n(&race_handle, h, __ATOMIC_RELEASE);
+        pm_unlock(&lists_lock);
+        if (i == 1) while (__atomic_load_n(&race_ready, __ATOMIC_ACQUIRE) != 3) {}
+        pm_lock_shared(&lists_lock);
+        assert(nvn_asagiri_serialize_list(&out, nvn_list_find(&lists, h), NULL, &ser));
+        pm_unlock_shared(&lists_lock);
+    }
+    __atomic_store_n(&race_done, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 3; ++i) {
+#ifdef _WIN32
+        assert(WaitForSingleObject(readers[i], INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(readers[i]);
+#else
+        assert(!pthread_join(readers[i], NULL));
+#endif
+    }
+    nvn_list_unref(&lists, race_handle);
+    assert(!nvn_list_live(&lists) && !lists.leaked);
+    nvn_asagiri_buffer_free(&out);
+    nvn_list_store_free(&lists);
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && !strcmp(argv[1], "--pin")) assert(nvn_list_enable_pin(&lists));
     g_mem = guest;
     g_as_size = 1ull << 32;
     present_wait();
@@ -2081,7 +2166,9 @@ int main(void) {
     g_nvn_defer_free = g_nvn_op_inline = g_nvn_call_one = 0;
     test_5090_text_write_and_watch();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);
+    const int pin = lists.pins != NULL;
     nvn_list_store_free(&lists);
+    if (pin) test_pin_race();
     nvn_objtab_free(&objs);
     state_stripes_free();
     cb_stripes_free();

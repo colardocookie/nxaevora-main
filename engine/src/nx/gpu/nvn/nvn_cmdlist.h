@@ -610,7 +610,10 @@ typedef struct {
 
 typedef struct {
     NvnOpList list;
-    uint32_t generation, refs; /* refs 0: the slot is free */
+    /* Mutually exclusive store modes, never aliases. Legacy slots retain
+       W22's locked generation and 32-bit atomic reference count. */
+    uint32_t generation, refs;
+    uint64_t pin_state;
 } NvnListSlot;
 typedef struct {
     NvnListSlot** slot; /* each slot is its own allocation, so a pointer from nvn_list_find stays valid while the list lives */
@@ -618,6 +621,7 @@ typedef struct {
     uint32_t* free_index;
     uint32_t free_count, free_cap;
     uint32_t next_generation;
+    NvnListSlot** pins; /* immutable directory address until quiescent teardown */
     uint32_t leaked; /* references that an out of memory stopped from going (the lists stay) */
     NvnRecycledBuf op_pool[NVN_LIST_POOL_MAX];
     uint32_t op_pool_count;
@@ -663,6 +667,11 @@ typedef int (*NvnTexGenLookupFn)(const void* ctx, uint64_t texture, uint32_t epo
 void nvn_oplist_bake_tex_gens(NvnOpList* list, NvnTexGenLookupFn lookup, const void* ctx, uint64_t tex_epoch);
 /* Takes the memory of *list (it is empty after) and makes the handle, with one reference. 0 when memory is out of; *list
    is unchanged then. A handle is never 0, has bit 0 clear, and names the slot and a generation. */
+/* Enable only on a private empty store. Only try_pin may bypass lists_lock. */
+#define NVN_PIN_CAP 65536u
+int nvn_list_enable_pin(NvnListStore* s);
+const NvnOpList* nvn_list_try_pin(const NvnListStore* s, uint64_t handle);
+uint64_t nvn_list_slot_state(const NvnListStore* s, const NvnListSlot* slot);
 uint64_t nvn_list_publish(NvnListStore* store, NvnOpList* list);
 /* Borrows a warm recycled op or flat buffer from store (caller holds lists_lock). Zeros metadata first. */
 void nvn_list_borrow_open(NvnListStore* store, NvnOpList* list);

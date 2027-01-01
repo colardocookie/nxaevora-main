@@ -1112,13 +1112,80 @@ static uint64_t make_handle(uint32_t index, uint32_t generation) {
     return (uint64_t)generation << 32 | (uint64_t)(index + 1) << 1;
 }
 
+int nvn_list_enable_pin(NvnListStore* s) {
+    if (s->pins) return 1;
+    if (s->count || !__atomic_always_lock_free(sizeof(uint64_t), 0) ||
+        !__atomic_always_lock_free(sizeof(NvnListSlot*), 0) ||
+        _Alignof(NvnListSlot) < 8 || offsetof(NvnListSlot, pin_state) % 8) return 0;
+    s->pins = calloc(NVN_PIN_CAP, sizeof *s->pins);
+    return s->pins != NULL;
+}
+
+/* Locked or quiescent. The mode never changes while slots exist. */
+uint64_t nvn_list_slot_state(const NvnListStore* s, const NvnListSlot* slot) {
+    if (s->pins) return __atomic_load_n(&slot->pin_state, __ATOMIC_ACQUIRE);
+    return ((uint64_t)slot->generation << 32) | __atomic_load_n(&slot->refs, __ATOMIC_ACQUIRE);
+}
+
+static void slot_publish(NvnListStore* s, NvnListSlot* slot, uint32_t generation) {
+    if (s->pins) {
+        __atomic_store_n(&slot->pin_state, ((uint64_t)generation << 32) | 1u, __ATOMIC_RELEASE);
+    } else {
+        slot->generation = generation;
+        __atomic_store_n(&slot->refs, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+/* CAS is the lookup linearization point. Even across a full generation
+   wrap no list bytes or metadata are read before success. A delayed CAS
+   matching a republished handle acquires that current list, exactly like
+   a delayed locked lookup of the same 64-bit handle. An acquired reference
+   prevents reuse. The directory and individual slots never move or retire
+   until all callers have stopped. */
+static int packed_ref(NvnListSlot* slot, uint32_t generation, int bounded) {
+    uint64_t state = __atomic_load_n(&slot->pin_state, __ATOMIC_ACQUIRE);
+    unsigned remaining = 2;
+    for (;;) {
+        const uint32_t refs = (uint32_t)state;
+        if (!refs || refs == UINT32_MAX || (uint32_t)(state >> 32) != generation) return 0;
+        if (__atomic_compare_exchange_n(&slot->pin_state, &state, state + 1, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
+        w_note(w_store, W_RETRY);
+        if (bounded && !--remaining) return 0;
+    }
+}
+
+const NvnOpList* nvn_list_try_pin(const NvnListStore* s, uint64_t handle) {
+    const uint32_t low = (uint32_t)handle, generation = (uint32_t)(handle >> 32);
+    const uint32_t index = (low >> 1) - 1u;
+    if (!s->pins || !generation || (low & 1) || index >= NVN_PIN_CAP) return NULL;
+    NvnListSlot* slot = __atomic_load_n(&s->pins[index], __ATOMIC_ACQUIRE);
+    if (!slot || !packed_ref(slot, generation, 1)) return NULL;
+    return &slot->list;
+}
+
+/* The exclusive owner is the only decrementer. New pins can race the
+   last release until the CAS to zero, never during the subsequent cascade. */
+static int slot_last(NvnListStore* s, NvnListSlot* slot, uint32_t generation) {
+    if (!s->pins) return __atomic_sub_fetch(&slot->refs, 1u, __ATOMIC_ACQ_REL) == 0u;
+    uint64_t state = __atomic_load_n(&slot->pin_state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint32_t refs = (uint32_t)state;
+        if (!refs || (uint32_t)(state >> 32) != generation) return 0;
+        if (__atomic_compare_exchange_n(&slot->pin_state, &state, state - 1, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return refs == 1;
+        w_note(w_store, W_RETRY);
+    }
+}
+
 static NvnListSlot* slot_of(const NvnListStore* s, uint64_t handle) {
     uint32_t low = (uint32_t)handle, generation = (uint32_t)(handle >> 32);
     if (!generation || (low & 1) || !low) return NULL;
     uint32_t index = (low >> 1) - 1;
     if (index >= s->count) return NULL;
     NvnListSlot* slot = s->slot[index];
-    return __atomic_load_n(&slot->refs, __ATOMIC_ACQUIRE) && slot->generation == generation ? slot : NULL;
+    const uint64_t state = nvn_list_slot_state(s, slot);
+    return (uint32_t)state && (uint32_t)(state >> 32) == generation ? slot : NULL;
 }
 
 /* Fold the already published children in replay order. A caller whose
@@ -1177,11 +1244,19 @@ uint64_t nvn_list_publish(NvnListStore* s, NvnOpList* list) {
         if (!fresh) return 0;
         index = s->count++;
         s->slot[index] = fresh;
+        /* A new directory entry exposes only an empty, unpinnable word. */
+        if (s->pins && index < NVN_PIN_CAP)
+            __atomic_store_n(&s->pins[index], fresh, __ATOMIC_RELEASE);
     }
     NvnListSlot* slot = s->slot[index];
     if (++s->next_generation == 0) s->next_generation = 1; /* generation 0 never names a list */
-    slot->generation = s->next_generation;
-    __atomic_store_n(&slot->refs, 1u, __ATOMIC_RELEASE);
+    /* Legacy construction stays unchanged. Summaries fold only children
+       already owned by CALL ops, never the unpublished parent. */
+    if (!s->pins) slot_publish(s, slot, s->next_generation);
+#ifdef SNX_LIST_TEST
+    extern void before_list_init(NvnListStore*, uint64_t);
+    if (s->pins) before_list_init(s, make_handle(index, s->next_generation));
+#endif
     slot->list = *list;
     /* GB2: return empty recycled side buffer to side_pool before validate_side so records==0 never marks malformed. */
     if (side_is_empty_recycled(slot->list.side)) {
@@ -1194,7 +1269,8 @@ uint64_t nvn_list_publish(NvnListStore* s, NvnOpList* list) {
         else nvn_oplist_preserialize(&slot->list);
     }
     *list = (NvnOpList){0};
-    return make_handle(index, slot->generation);
+    if (s->pins) slot_publish(s, slot, s->next_generation);
+    return make_handle(index, s->next_generation);
 }
 
 void nvn_list_borrow_open(NvnListStore* s, NvnOpList* list) {
@@ -1227,8 +1303,9 @@ const NvnOpList* nvn_list_find(const NvnListStore* s, uint64_t handle) {
     return slot ? &slot->list : NULL;
 }
 
-static int slot_ref(NvnListSlot* slot) {
+static int slot_ref(NvnListStore* s, NvnListSlot* slot, uint64_t handle) {
     if (!slot) return 0;
+    if (s->pins) return packed_ref(slot, (uint32_t)(handle >> 32), 0);
     uint32_t cur = __atomic_load_n(&slot->refs, __ATOMIC_ACQUIRE);
     for (;;) {
         if (!cur || cur == UINT32_MAX) return 0;
@@ -1237,11 +1314,11 @@ static int slot_ref(NvnListSlot* slot) {
     }
 }
 
-int nvn_list_ref(NvnListStore* s, uint64_t handle) { return slot_ref(slot_of(s, handle)); }
+int nvn_list_ref(NvnListStore* s, uint64_t handle) { return slot_ref(s, slot_of(s, handle), handle); }
 
 const NvnOpList* nvn_list_find_and_ref(NvnListStore* s, uint64_t handle) {
     NvnListSlot* slot = slot_of(s, handle);
-    return slot_ref(slot) ? &slot->list : NULL;
+    return slot_ref(s, slot, handle) ? &slot->list : NULL;
 }
 
 static int free_slot_remember(NvnListStore* s, uint32_t index) {
@@ -1276,7 +1353,7 @@ void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch)
     size_t depth = 0, cap = fast ? 32u : 0u;
     for (;;) {
         NvnListSlot* slot = slot_of(s, handle);
-        if (slot && __atomic_sub_fetch(&slot->refs, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        if (slot && slot_last(s, slot, (uint32_t)(handle >> 32))) {
             size_t pos = 0;
             NvnOpHeader header;
             const void* payload;
@@ -1335,7 +1412,7 @@ void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch)
                 nvn_oplist_free(list);
             }
             if (!free_slot_remember(s, ((uint32_t)handle >> 1) - 1)) {
-                __atomic_store_n(&slot->refs, 1u, __ATOMIC_RELEASE);
+                slot_publish(s, slot, (uint32_t)(handle >> 32));
                 s->leaked++;
             }
         }
@@ -1347,7 +1424,7 @@ void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch)
 
 uint32_t nvn_list_live(const NvnListStore* s) {
     uint32_t live = 0;
-    for (uint32_t i = 0; i < s->count; i++) live += __atomic_load_n(&s->slot[i]->refs, __ATOMIC_ACQUIRE) != 0u;
+    for (uint32_t i = 0; i < s->count; i++) live += (uint32_t)nvn_list_slot_state(s, s->slot[i]) != 0u;
     return live;
 }
 
@@ -1359,6 +1436,7 @@ void nvn_list_store_free(NvnListStore* s) {
     for (uint32_t i = 0; i < s->op_pool_count; i++) free(s->op_pool[i].data);
     for (uint32_t i = 0; i < s->flat_pool_count; i++) free(s->flat_pool[i].data);
     for (uint32_t i = 0; i < s->side_pool_count; i++) nvn_side_free(s->side_pool[i]);
+    free(s->pins);
     free(s->slot);
     free(s->free_index);
     *s = (NvnListStore){0};

@@ -558,7 +558,7 @@ static void test_oplist_copy_atomic_rollback(void) {
         CHECK(dst.used == used && dst.ops == 1 && !dst.nmarks && !dst.marks_lost);
         CHECK(!dst.has_call && !dst.has_texture_pool);
         CHECK(!dst.last_texture_pool.pool);
-        CHECK(store.slot[0]->refs == 1);
+        CHECK((uint32_t)nvn_list_slot_state(&store, store.slot[0]) == 1);
         if (had_side) {
             CHECK(nvn_side_valid(dst.side) && dst.side->bytes == bytes && dst.side->records == 1);
             CHECK(dst.side->last_ordinal == 0);

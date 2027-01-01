@@ -35,12 +35,12 @@ static void test_add_lists(void) {
     uint64_t two[2] = {a, b};
     CHECK(nvn_frame_add_lists(&f, &s, two, 2, &skipped) == NVN_FRAME_ADDED);
     CHECK(skipped == 0 && f.handle_count == 2 && !nvn_frame_is_empty(&f));
-    CHECK(s.slot[0]->refs == 2 && s.slot[1]->refs == 2); /* one from publish, one from the frame */
+    CHECK((uint32_t)nvn_list_slot_state(&s, s.slot[0]) == 2 && (uint32_t)nvn_list_slot_state(&s, s.slot[1]) == 2); /* one from publish, one from the frame */
     uint64_t one[1] = {a};
     CHECK(nvn_frame_add_lists(&f, &s, one, 1, &skipped) == NVN_FRAME_ADDED);
-    CHECK(skipped == 0 && f.handle_count == 3 && s.slot[0]->refs == 3);
+    CHECK(skipped == 0 && f.handle_count == 3 && (uint32_t)nvn_list_slot_state(&s, s.slot[0]) == 3);
     nvn_frame_release(&f, &s);
-    CHECK(s.slot[0]->refs == 1 && s.slot[1]->refs == 1 && nvn_frame_is_empty(&f));
+    CHECK((uint32_t)nvn_list_slot_state(&s, s.slot[0]) == 1 && (uint32_t)nvn_list_slot_state(&s, s.slot[1]) == 1 && nvn_frame_is_empty(&f));
     nvn_list_store_free(&s);
 }
 
@@ -71,7 +71,7 @@ static void test_limit(void) {
     uint64_t two[2] = {live, live};
     uint32_t skipped = 7;
     CHECK(nvn_frame_add_lists(&f, &s, two, 2, &skipped) == NVN_FRAME_LIMIT);
-    CHECK(f.handle_count == NVN_FRAME_LISTS_MAX - 1 && skipped == 7 && s.slot[0]->refs == 1);
+    CHECK(f.handle_count == NVN_FRAME_LISTS_MAX - 1 && skipped == 7 && (uint32_t)nvn_list_slot_state(&s, s.slot[0]) == 1);
     nvn_frame_release(&f, &s);
     CHECK(nvn_list_live(&s) == 1);
     nvn_list_store_free(&s);

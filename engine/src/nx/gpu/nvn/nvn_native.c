@@ -5671,8 +5671,14 @@ static void command_rollback_calls(const uint64_t* handles, uint32_t count) {
 static void command_call_one(CommandBufferRec* cb, u64 addr, const char* name, uint64_t handle) {
     NvnOpPool pool;
     int seen;
-    list_lock_shared(&lists_lock, W_CALL);
-    const NvnOpList* target = nvn_list_find_and_ref(&lists, handle);
+    /* Only command_call_one reaches here after the native, count and
+       CALL_ONE checks. The caller has already read the handle once. */
+    const NvnOpList* target = lists.pins ? nvn_list_try_pin(&lists, handle) : NULL;
+    const int locked = !target;
+    if (locked) {
+        list_lock_shared(&lists_lock, W_CALL);
+        target = nvn_list_find_and_ref(&lists, handle);
+    }
     if (!target) {
         pm_unlock_shared(&lists_lock);
         command_dropped(cb, name, "handle is not a live list", handle);
@@ -5682,9 +5688,13 @@ static void command_call_one(CommandBufferRec* cb, u64 addr, const char* name, u
         seen = target->has_texture_pool;
         if (seen) pool = target->last_texture_pool;
     } else {
+        /* Only the three summary fields are immutable under a pin.
+           The deep walk also needs the movable store directory. */
+        if (!locked) list_lock_shared(&lists_lock, W_CALL);
         seen = command_pool_snapshot(target, 0, 1u, &pool);
+        if (!locked) pm_unlock_shared(&lists_lock);
     }
-    pm_unlock_shared(&lists_lock);
+    if (locked) pm_unlock_shared(&lists_lock);
     const NvnOpCall op = {handle};
     if (!command_record(cb, addr, name, NVN_OP_CALL, &op, sizeof op))
         command_rollback_calls(&handle, 1);
@@ -10242,6 +10252,15 @@ void nvn_native_init(void) {
     if (!*slot) {
         WARN("nvn-native: bootstrap loader has no recompiled entry\n");
         return;
+    }
+    const char* pin = getenv("SNX_ARCEUS_CALL_PIN");
+    if (pin && !strcmp(pin, "1")) {
+        if (!g_nvn_asagiri_native || !g_nvn_call_one)
+            WARN("nvn: CALL_PIN requires native recording and CALL_ONE=1, disabled\n");
+        else if (nvn_list_enable_pin(&lists))
+            LOG("nvn: bounded single CALL pin enabled\n");
+        else
+            WARN("nvn: CALL_PIN directory unavailable, using locked lookup\n");
     }
     *slot = bootstrap_native; /* before any guest thread runs */
     active = 1;

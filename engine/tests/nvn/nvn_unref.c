@@ -211,22 +211,67 @@ static void test_detach(void) {
     g_nvn_defer_free = 0;
 }
 
-static void test_differential(void) {
+/* Called after reserving the index, before writing any list metadata. */
+void before_list_init(NvnListStore* s, uint64_t handle) {
+    assert(!nvn_list_try_pin(s, handle));
+}
+
+static void test_pin_lifetime(void) {
+    NvnListStore s = {0};
+    NvnOpList list = {0};
+    assert(!nvn_list_try_pin(&s, 0));
+    assert(nvn_list_enable_pin(&s));
+    assert(!nvn_list_try_pin(&s, 0x100000002ull));
+    g_nvn_asagiri_native = 1;
+    const uint64_t h = nvn_list_publish(&s, &list);
+    assert(h == 0x100000002ull && nvn_list_live(&s) == 1);
+    assert(!nvn_list_try_pin(&s, h|1) && !nvn_list_try_pin(&s, 2) &&
+           !nvn_list_try_pin(&s, h + 2ull*NVN_PIN_CAP));
+    assert(nvn_list_try_pin(&s, h) == nvn_list_find(&s, h));
+    nvn_list_unref(&s, h); /* pin before owner release */
+    assert(nvn_list_slot_state(&s, s.slot[0]) == 0x100000001ull);
+    nvn_list_unref(&s, h); /* last release before pin */
+    assert(!nvn_list_try_pin(&s, h) && !nvn_list_live(&s));
+    uint64_t stale = h;
+    for (unsigned i = 0; i < 4096; ++i) {
+        const uint64_t current = nvn_list_publish(&s, &list);
+        assert((uint32_t)current == 2 && !nvn_list_try_pin(&s, stale));
+        assert(nvn_list_try_pin(&s, current));
+        nvn_list_unref(&s, current);
+        nvn_list_unref(&s, current);
+        stale = current;
+    }
+    s.next_generation = UINT32_MAX;
+    NvnOpPool pool = {.pool=12345, .generation=6, .native_epoch=7};
+    assert(nvn_oplist_append(&list, NVN_OP_SET_TEXTURE_POOL, &pool, sizeof pool));
+    assert(nvn_list_publish(&s, &list) == h);
+    const NvnOpList* wrapped = nvn_list_try_pin(&s, h);
+    assert(wrapped && wrapped == nvn_list_find(&s, h) && wrapped->last_texture_pool.pool == 12345);
+    assert(!nvn_list_try_pin(&s, stale));
+    nvn_list_unref(&s, h);
+    nvn_list_unref(&s, h);
+    nvn_list_store_free(&s);
+    assert(!s.pins && !nvn_list_try_pin(&s, h));
+    g_nvn_asagiri_native = 0;
+}
+
+static void test_differential(int pin) {
     NvnListStore s[2] = {0};
     NvnFreeBatch batch = {0};
     uint64_t live[32] = {0};
     uint32_t seed = 0x22b1;
+    if (pin) assert(nvn_list_enable_pin(&s[1]));
     g_nvn_oplist_marks = g_perf_nvn_unref = g_nvn_asagiri_native = 1;
-    for (unsigned step = 0; step < 10032; ++step) {
+    for (unsigned step = 0; step < 100032; ++step) {
         seed = seed * 1664525u + 1013904223u;
-        const unsigned idx = step < 10000 ? (seed >> 16) % 32 : step - 10000;
+        const unsigned idx = step < 100000 ? (seed >> 16) % 32 : step - 100000;
         const uint64_t target = live[(seed >> 8) % 32];
         uint64_t next[2] = {0};
         for (int mode = 0; mode < 2; ++mode) {
             NvnListStore* store = s + mode;
             g_nvn_defer_free = mode;
             if (live[idx]) nvn_list_unref_batch(store, live[idx], &batch);
-            if (step >= 10000 || (seed & 7) == 0) continue;
+            if (step >= 100000 || (seed & 7) == 0) continue;
             NvnOpList l = {0};
             nvn_list_borrow_open(store, &l);
             nvn_list_borrow_flat(store, &l.asagiri_flat);
@@ -234,7 +279,8 @@ static void test_differential(void) {
             const NvnOpList* child = nvn_list_find(store, target);
             if (child && child->ops < 8 && child->call_depth < 4) {
                 if (seed & 1) {
-                    assert(nvn_list_ref(store, target));
+                    if (store->pins) assert(nvn_list_try_pin(store, target) == child);
+                    else assert(nvn_list_ref(store, target));
                     assert(nvn_oplist_append(&l, NVN_OP_CALL, &target, sizeof target));
                 } else {
                     uint64_t failed;
@@ -249,10 +295,16 @@ static void test_differential(void) {
         assert(s[0].count == s[1].count && s[0].leaked == s[1].leaked && !s[0].leaked);
         assert(s[0].free_count == s[1].free_count && s[0].op_pool_count == s[1].op_pool_count &&
                s[0].side_pool_count == s[1].side_pool_count && s[0].flat_pool_count == s[1].flat_pool_count);
+        for (unsigned i = 0; i < s[0].op_pool_count; ++i)
+            assert(s[0].op_pool[i].cap == s[1].op_pool[i].cap);
+        for (unsigned i = 0; i < s[0].flat_pool_count; ++i)
+            assert(s[0].flat_pool[i].cap == s[1].flat_pool[i].cap);
+        for (unsigned i = 0; i < s[0].side_pool_count; ++i)
+            assert(s[0].side_pool[i]->cap == s[1].side_pool[i]->cap);
         for (unsigned i = 0; i < s[0].free_count; ++i) assert(s[0].free_index[i] == s[1].free_index[i]);
         for (unsigned i = 0; i < s[0].count; ++i) {
             NvnListSlot *a = s[0].slot[i], *b = s[1].slot[i];
-            assert(a->refs == b->refs && a->generation == b->generation && a->list.used == b->list.used);
+            assert(nvn_list_slot_state(s, a) == nvn_list_slot_state(s+1, b) && a->list.used == b->list.used);
             if (a->list.used) assert(!memcmp(a->list.data, b->list.data, a->list.used));
         }
         if (live[idx]) {
@@ -275,7 +327,9 @@ static void test_differential(void) {
 
 int main(void) {
     test_detach();
-    test_differential();
+    test_pin_lifetime();
+    test_differential(0);
+    test_differential(1);
     test_parse();
     test_marks_toggle_no_leak();
     test_inline_stack_spill_and_mixed_marks(0);
