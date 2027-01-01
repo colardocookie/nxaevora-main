@@ -1598,6 +1598,10 @@ int snx_main(int argc, char** argv) {
         g_w27_svc_fast = w27_svc_fast_parse(w27_svc, &w27_bad);
         if (w27_bad) WARN("w27-svc-fast: '%s' is not 0 or 1, keeping off\n", w27_svc ? w27_svc : "");
         else if (g_w27_svc_fast) LOG("w27-svc-fast: on (lock-free core_enter, quiet sync SVC ring 0x1a..0x1d)\n");
+        const char* w27_sync = getenv("SNX_ARCEUS_W27_SYNC_FLAG");
+        g_nvn_w27_sync_flag = nvn_w27_flag_parse(w27_sync, &w27_bad);
+        if (w27_bad) WARN("w27-sync-flag: '%s' is not 0 or 1, keeping off\n", w27_sync ? w27_sync : "");
+        else if (g_nvn_w27_sync_flag) LOG("w27-sync-flag: on (O(1) queue_scan_list subtree skip)\n");
     }
     kernel_profile_name = kernel_sdk_name;
     kernel_profile_current = kthread_cur;

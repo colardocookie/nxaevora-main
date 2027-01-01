@@ -504,7 +504,7 @@ typedef struct {
     int marks_lost;
     uint8_t side_state; /* validation is final once the list is published */
     NvnNativeSide* side; /* native side records by raw-op ordinal; NULL when off or empty */
-    uint8_t has_call, has_texture_pool, call_depth, asagiri_flat_state;
+    uint8_t has_call, has_texture_pool, has_sync, call_depth, asagiri_flat_state;
     NvnOpPool last_texture_pool;
     NvnAsagiriBuffer asagiri_flat; /* immutable wire bytes for a published leaf or chunked list */
     NvnAsagiriFlatChunk* asagiri_chunks;
@@ -561,6 +561,17 @@ static inline int nvn_asagiri_ww_buffers_parse(const char* text, int* bad) {
     if (!text || !*text) return 0;
     if (text[0] == '0' && text[1] == '\0') return 0;
     if (text[0] == '1' && text[1] == '\0') return 1;
+    if (bad) *bad = 1;
+    return 0;
+}
+/* Opt-in W27-R3a: skip queue_scan_list subtrees whose published has_sync summary is 0. */
+extern int g_nvn_w27_sync_flag;
+/* Strict fail-closed parser for opt-in W27 switches: NULL or "0" -> 0, "1" -> 1, else *bad = 1. */
+static inline int nvn_w27_flag_parse(const char* text, int* bad) {
+    if (bad) *bad = 0;
+    if (!text) return 0;
+    if (text[0] == '0' && !text[1]) return 0;
+    if (text[0] == '1' && !text[1]) return 1;
     if (bad) *bad = 1;
     return 0;
 }

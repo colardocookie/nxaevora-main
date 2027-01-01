@@ -17,6 +17,7 @@ static uint32_t padded(uint32_t bytes) { return (bytes + NVN_OP_ALIGN - 1) & ~(N
 
 int g_nvn_defer_free, g_nvn_op_inline;
 int g_nvn_oplist_marks, g_perf_nvn_unref, g_nvn_asagiri_native;
+int g_nvn_w27_sync_flag;
 /* the op stored at pos is marked. One that cannot be (no memory, or past 32 bits) loses the list's marks, never
    the op */
 static void mark(NvnOpList* list, size_t pos) {
@@ -83,6 +84,7 @@ static inline void oplist_metadata(NvnOpList* list, NvnOpCode code, const void* 
         else
             list->marks_lost = 1;
     }
+    if (code == NVN_OP_FENCE_SYNC || code == NVN_OP_WAIT_SYNC) list->has_sync = 1;
     if (code == NVN_OP_CALL) list->has_call = 1;
     if (g_nvn_asagiri_native) {
         list->asagiri_flat_state = NVN_FLAT_NONE;
@@ -326,7 +328,7 @@ int nvn_oplist_copy_batch(NvnOpList* dst, const NvnOpList* src, NvnListStore* st
     const int lost = dst->marks_lost;
     const uint8_t state = dst->side_state;
     const uint8_t flat_state = dst->asagiri_flat_state;
-    const uint8_t had_call = dst->has_call, had_pool = dst->has_texture_pool;
+    const uint8_t had_call = dst->has_call, had_pool = dst->has_texture_pool, had_sync = dst->has_sync;
     const NvnOpPool pool = dst->last_texture_pool;
     const int had_side = dst->side != NULL;
     const uint32_t side_bytes_before = had_side ? dst->side->bytes : 0;
@@ -357,6 +359,7 @@ int nvn_oplist_copy_batch(NvnOpList* dst, const NvnOpList* src, NvnListStore* st
         dst->used = old_used + src->used;
         dst->ops = base + src->ops;
         dst->marks_lost |= src->marks_lost;
+        dst->has_sync |= src->has_sync;
         if (g_nvn_asagiri_native) {
             dst->asagiri_flat_state = NVN_FLAT_NONE;
             if (src->has_texture_pool) {
@@ -427,6 +430,7 @@ fail:
     dst->asagiri_flat_state = flat_state;
     dst->has_call = had_call;
     dst->has_texture_pool = had_pool;
+    dst->has_sync = had_sync;
     dst->last_texture_pool = pool;
     if (!had_side) {
         nvn_side_free(dst->side);
@@ -1268,9 +1272,12 @@ static void summarize_calls(NvnListStore* store, NvnOpList* list) {
     size_t pos = 0;
     NvnOpHeader header;
     const void* payload;
-    list->has_texture_pool = 0;
+    if (g_nvn_asagiri_native) list->has_texture_pool = 0;
     while (nvn_oplist_next(list, &pos, &header, &payload)) {
-        if (header.code == NVN_OP_SET_TEXTURE_POOL && header.bytes == sizeof(NvnOpPool)) {
+        if (header.code == NVN_OP_FENCE_SYNC || header.code == NVN_OP_WAIT_SYNC) {
+            list->has_sync = 1;
+        } else if (g_nvn_asagiri_native && header.code == NVN_OP_SET_TEXTURE_POOL &&
+                   header.bytes == sizeof(NvnOpPool)) {
             memcpy(&list->last_texture_pool, payload, sizeof list->last_texture_pool);
             list->has_texture_pool = 1;
         } else if (header.code == NVN_OP_CALL && header.bytes == sizeof(NvnOpCall)) {
@@ -1280,10 +1287,12 @@ static void summarize_calls(NvnListStore* store, NvnOpList* list) {
             if (!child) continue;
             if (child->call_depth >= NVN_CALL_DEPTH_MAX) {
                 list->call_depth = NVN_CALL_DEPTH_MAX;
+                list->has_sync = 1;
                 continue;
             }
             if (child->call_depth >= list->call_depth) list->call_depth = child->call_depth + 1;
-            if (child->has_texture_pool) {
+            if (child->has_sync || list->call_depth >= NVN_CALL_DEPTH_MAX) list->has_sync = 1;
+            if (g_nvn_asagiri_native && child->has_texture_pool) {
                 list->has_texture_pool = 1;
                 list->last_texture_pool = child->last_texture_pool;
             }
@@ -1338,10 +1347,8 @@ uint64_t nvn_list_publish(NvnListStore* s, NvnOpList* list) {
         slot->list.side = NULL;
     }
     validate_side(&slot->list);
-    if (g_nvn_asagiri_native) {
-        if (slot->list.has_call) summarize_calls(s, &slot->list);
-        else nvn_oplist_preserialize(&slot->list);
-    }
+    if (slot->list.has_call) summarize_calls(s, &slot->list);
+    else if (g_nvn_asagiri_native) nvn_oplist_preserialize(&slot->list);
     *list = (NvnOpList){0};
     if (s->pins) slot_publish(s, slot, s->next_generation);
     return make_handle(index, s->next_generation);

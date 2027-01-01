@@ -9102,6 +9102,7 @@ static void queue_scan_op(u64 queue_addr, QueueRec* q, const char* name, uint64_
    reach them. Any other list, and a call's target without its marks, is walked whole as before */
 static void queue_scan_list(u64 queue_addr, QueueRec* q, const char* name, const NvnOpList* list, uint64_t list_handle,
                             uint32_t depth, int* flush, SyncNotifyBatch* notify) {
+    if (__atomic_load_n(&g_nvn_w27_sync_flag, __ATOMIC_RELAXED) && !list->has_sync) return;
     size_t pos = 0;
     NvnOpHeader header;
     const void* payload;

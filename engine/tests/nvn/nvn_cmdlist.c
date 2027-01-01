@@ -1988,6 +1988,63 @@ static void test_fixed_recording(void) {
     g_nvn_oplist_marks = marks;
 }
 
+static void test_w27_sync_flag_summary(void) {
+    int bad = 0;
+    CHECK(nvn_w27_flag_parse(NULL, &bad) == 0 && !bad);
+    CHECK(nvn_w27_flag_parse("0", &bad) == 0 && !bad);
+    CHECK(nvn_w27_flag_parse("1", &bad) == 1 && !bad);
+    CHECK(nvn_w27_flag_parse("", &bad) == 0 && bad == 1);
+    CHECK(nvn_w27_flag_parse("2", &bad) == 0 && bad == 1);
+    CHECK(nvn_w27_flag_parse("01", &bad) == 0 && bad == 1);
+
+    NvnListStore store = {0};
+    NvnOpList l = {0};
+    const NvnOpViewport vp = {0};
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &vp, sizeof vp));
+    const uint64_t h_clean = nvn_list_publish(&store, &l);
+    CHECK(h_clean && nvn_list_find(&store, h_clean)->has_sync == 0);
+
+    const NvnOpFenceSync fs = {.sync = 0x1000, .generation = 1, .condition = 0, .flags = 1};
+    CHECK(nvn_oplist_append(&l, NVN_OP_FENCE_SYNC, &fs, sizeof fs));
+    const uint64_t h_fence = nvn_list_publish(&store, &l);
+    CHECK(h_fence && nvn_list_find(&store, h_fence)->has_sync == 1);
+
+    const NvnOpWaitSync ws = {.sync = 0x1000, .generation = 1};
+    CHECK(nvn_oplist_append(&l, NVN_OP_WAIT_SYNC, &ws, sizeof ws));
+    const uint64_t h_wait = nvn_list_publish(&store, &l);
+    CHECK(h_wait && nvn_list_find(&store, h_wait)->has_sync == 1);
+
+    /* Nested CALL of clean leaf stays has_sync == 0; CALL of sync child propagates has_sync == 1. */
+    const NvnOpCall call_clean = {h_clean};
+    CHECK(nvn_oplist_append(&l, NVN_OP_CALL, &call_clean, sizeof call_clean));
+    const uint64_t h_parent_clean = nvn_list_publish(&store, &l);
+    CHECK(h_parent_clean && nvn_list_find(&store, h_parent_clean)->has_sync == 0);
+
+    const NvnOpCall call_fence = {h_fence};
+    CHECK(nvn_oplist_append(&l, NVN_OP_CALL, &call_clean, sizeof call_clean));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CALL, &call_fence, sizeof call_fence));
+    const uint64_t h_parent_sync = nvn_list_publish(&store, &l);
+    CHECK(h_parent_sync && nvn_list_find(&store, h_parent_sync)->has_sync == 1);
+
+    /* Deep chain of clean lists becomes conservative has_sync == 1 at NVN_CALL_DEPTH_MAX. */
+    uint64_t cur = h_clean;
+    for (uint32_t d = 1; d <= NVN_CALL_DEPTH_MAX; d++) {
+        const NvnOpCall c = {cur};
+        CHECK(nvn_oplist_append(&l, NVN_OP_CALL, &c, sizeof c));
+        cur = nvn_list_publish(&store, &l);
+        const NvnOpList* pl = nvn_list_find(&store, cur);
+        CHECK(pl != NULL);
+        if (d < NVN_CALL_DEPTH_MAX) CHECK(pl->has_sync == 0 && pl->call_depth == d);
+        else CHECK(pl->has_sync == 1 && pl->call_depth == NVN_CALL_DEPTH_MAX);
+    }
+    const NvnOpCall over = {cur};
+    CHECK(nvn_oplist_append(&l, NVN_OP_CALL, &over, sizeof over));
+    const uint64_t h_over = nvn_list_publish(&store, &l);
+    CHECK(h_over && nvn_list_find(&store, h_over)->has_sync == 1);
+
+    nvn_list_store_free(&store);
+}
+
 int main(void) {
     test_fixed_recording();
     test_append_next();
@@ -2027,6 +2084,7 @@ int main(void) {
     test_wave16_list_pool();
     test_wave18_side_pool_and_gb2();
     test_owner_claim();
+    test_w27_sync_flag_summary();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

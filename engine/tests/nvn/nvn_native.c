@@ -2176,6 +2176,71 @@ static void test_pin_race(void) {
     nvn_list_store_free(&lists);
 }
 
+static void test_w27_sync_flag_scan(void) {
+    const int saved_flag = g_nvn_w27_sync_flag, saved_probes = g_perf_probes, saved_marks = g_nvn_oplist_marks;
+    g_nvn_oplist_marks = 1;
+    g_perf_probes = 1;
+
+    NvnObj* so = nvn_objtab_put(&objs, 0x99000, NVN_OBJ_SYNC, sizeof(SyncRec));
+    assert(so && so->data);
+    SyncRec* sync = so->data;
+    sync->state = NVN_SYNC_UNSIGNALED;
+
+    NvnOpList l = {0};
+    const NvnOpViewport vp = {0};
+    assert(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &vp, sizeof vp));
+    const uint64_t h_leaf = nvn_list_publish(&lists, &l);
+    const NvnOpCall c_leaf = {h_leaf};
+    assert(nvn_oplist_append(&l, NVN_OP_CALL, &c_leaf, sizeof c_leaf));
+    const uint64_t h_clean_tree = nvn_list_publish(&lists, &l);
+
+    const NvnOpFenceSync fs = {.sync = 0x99000, .generation = so->generation, .condition = 0,
+                               .flags = NVN_QUEUE_FENCE_FLUSH_FOR_CPU};
+    assert(nvn_oplist_append(&l, NVN_OP_FENCE_SYNC, &fs, sizeof fs));
+    const uint64_t h_sync_leaf = nvn_list_publish(&lists, &l);
+    const NvnOpCall c_sync = {h_sync_leaf};
+    assert(nvn_oplist_append(&l, NVN_OP_CALL, &c_leaf, sizeof c_leaf));
+    assert(nvn_oplist_append(&l, NVN_OP_CALL, &c_sync, sizeof c_sync));
+    const uint64_t h_sync_tree = nvn_list_publish(&lists, &l);
+
+    QueueRec q = {0};
+    q.channel_id = 7;
+    SyncNotifyBatch notify;
+
+    /* With W27_SYNC_FLAG=0, clean subtree is walked (scan_marked increments). */
+    g_nvn_w27_sync_flag = 0;
+    scan_ops = scan_marked = 0;
+    int flush = 0;
+    sync_notify_init(&notify);
+    queue_scan_list(0x88000, &q, "w27-off", nvn_list_find(&lists, h_clean_tree), h_clean_tree, 0, &flush, &notify);
+    assert(scan_marked > 0 && !flush);
+
+    /* With W27_SYNC_FLAG=1, clean subtree skips in O(1) with zero ops/marks touched. */
+    g_nvn_w27_sync_flag = 1;
+    scan_ops = scan_marked = 0;
+    flush = 0;
+    sync_notify_init(&notify);
+    queue_scan_list(0x88000, &q, "w27-clean", nvn_list_find(&lists, h_clean_tree), h_clean_tree, 0, &flush, &notify);
+    assert(scan_ops == 0 && scan_marked == 0 && !flush);
+
+    /* With W27_SYNC_FLAG=1, subtree containing a nested FENCE_SYNC still triggers flush and marks sync pending. */
+    scan_ops = scan_marked = 0;
+    flush = 0;
+    sync_notify_init(&notify);
+    queue_scan_list(0x88000, &q, "w27-sync", nvn_list_find(&lists, h_sync_tree), h_sync_tree, 0, &flush, &notify);
+    assert(flush == 1 && sync->state == NVN_SYNC_PENDING && q.pending.token_count == 1);
+
+    nvn_frame_release(&q.pending, &lists);
+    nvn_list_unref(&lists, h_sync_tree);
+    nvn_list_unref(&lists, h_sync_leaf);
+    nvn_list_unref(&lists, h_clean_tree);
+    nvn_list_unref(&lists, h_leaf);
+    nvn_objtab_remove(&objs, 0x99000);
+    g_nvn_w27_sync_flag = saved_flag;
+    g_perf_probes = saved_probes;
+    g_nvn_oplist_marks = saved_marks;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--pin")) assert(nvn_list_enable_pin(&lists));
     g_mem = guest;
@@ -2223,6 +2288,7 @@ int main(int argc, char** argv) {
     test_wave20_lists_state_and_gt_cat();
     g_nvn_defer_free = g_nvn_op_inline = g_nvn_call_one = 0;
     test_5090_text_write_and_watch();
+    test_w27_sync_flag_scan();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);
     const int pin = lists.pins != NULL;
     nvn_list_store_free(&lists);
