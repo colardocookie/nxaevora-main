@@ -232,7 +232,7 @@ int sleep_nl(KThread* t, i64 timeout) {
     if (already_woken || !timeout) return already_woken;
     core_leave(t);
     t->park = PARK_WAIT;
-    if (__atomic_load_n(&g_kernel_spin, __ATOMIC_RELAXED) &&
+    if (kernel_spin_on(KSPIN_NO_SLEEP) &&
         (t->wait_svc == WAIT_SVC_LOCK || t->wait_svc == WAIT_SVC_CV || t->wait_svc == WAIT_SVC_ADDR) &&
         !__atomic_load_n(&g_hle.thread.hold, __ATOMIC_SEQ_CST) &&
         !__atomic_load_n(&g_host.thread.retire, __ATOMIC_ACQUIRE)) {

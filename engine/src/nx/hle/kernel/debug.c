@@ -252,7 +252,7 @@ void kernel_dump_regs(CPU* c) {
 /* the name the SDK gave the thread, from the nn::os::ThreadType its TLS points at (Eden's GetNameFromThreadType64 and
    GetNameFromThreadType32): only when that is the thread's argument too, or it has none, so a thread the SDK didn't
    make isn't misread */
-static int sdk_name(const KThread* t, char* out, int n) {
+int kernel_sdk_name(const KThread* t, char* out, int n) {
     int wide = !g_arm_mod, len;
     u64 type, name;
     out[0] = 0;
@@ -350,7 +350,7 @@ void kernel_dump_threads(void) {
         int wide = !g_arm_mod, k, nf;
         u64 pc, lr, sp, fp, f[10];
         if (t->o.type != KO_THREAD || t->state == 2) continue;
-        if (!sdk_name(t, name, sizeof name)) snprintf(name, sizeof name, "%s", t->name);
+        if (!kernel_sdk_name(t, name, sizeof name)) snprintf(name, sizeof name, "%s", t->name);
         mask[0] = 0;
         if (t->affinity != 1ull << t->core)
             snprintf(mask, sizeof mask, " (ideal %d, mask %llx)", t->ideal_core, (unsigned long long)t->affinity);

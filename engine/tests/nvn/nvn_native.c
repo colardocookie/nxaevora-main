@@ -144,6 +144,15 @@ static void note_tex_watch_set(u64 tex, u64 pool, u64 gva, u64 alias, u64 size, 
 static void note_tex_watch_remove(u64 tex);
 #define nvn_asagiri_object_changed(k, a, g) note_event(k, a, g, 0)
 #define nvn_asagiri_object_removed(k, a, g) note_event(k, a, g, 1)
+static int mock_owned;
+static unsigned tick_reads;
+static u64 test_ticks(void) {
+    __atomic_fetch_add(&tick_reads, 1u, __ATOMIC_RELAXED);
+    return nvn_gt_ticks_now();
+}
+#define nvn_gt_ticks_now() test_ticks()
+#define nvn_asagiri_texel_push(a, l) note_write_range(a, l)
+#define nvn_asagiri_texel_owned(c, s, a) ((void)(c), mock_owned)
 #define nvn_asagiri_range_need_write(a, l) note_write_range(a, l)
 #define nvn_asagiri_tex_watch_set(t, p, g, al, s, gn, at) note_tex_watch_set(t, p, g, al, s, gn, at)
 #define nvn_asagiri_tex_watch_remove(t) note_tex_watch_remove(t)
@@ -170,6 +179,9 @@ static void* count_malloc(size_t size) {
 #undef malloc
 #undef nvn_asagiri_object_changed
 #undef nvn_asagiri_object_removed
+#undef nvn_gt_ticks_now
+#undef nvn_asagiri_texel_push
+#undef nvn_asagiri_texel_owned
 #undef nvn_asagiri_range_need_write
 #undef nvn_asagiri_tex_watch_set
 #undef nvn_asagiri_tex_watch_remove
@@ -971,7 +983,9 @@ static CommandBufferRec* test_find_cb(u64 addr) {
     return cb;
 }
 
+static int test_job_slot(void) { return PROF_JOB2; }
 static void test_wave16_tls_caches(void) {
+    nvn_gt_profile_register_threads(test_job_slot, NULL);
     /* T3: command_hold TLS cache hit + stripe.tab.epoch invalidation (kills M3) + GB1 g_cb_reset_gen + native_call TLS. */
     const u64 cb_addr = 0x2B00u;
     nvn_gt_profile_set(1, plat_ns());
@@ -1020,6 +1034,8 @@ static void test_wave16_tls_caches(void) {
 
     nvn_gt_profile_take(&gt, plat_ns());
     assert(gt.calls >= 3u);
+    assert(gt.nvn_n[PROF_JOB2] == gt.calls && gt.nvn_ns[PROF_JOB2] > 0);
+    nvn_gt_profile_register_threads(NULL, NULL);
     nvn_gt_profile_set(0, plat_ns());
 }
 
@@ -1750,6 +1766,8 @@ static void test_wave20_lists_state_and_gt_cat(void) {
     assert(gt.cmd_buf_ns > 0u && gt.cmd_tex_ns > 0u && gt.cmd_prog_ns > 0u && gt.cmd_state_ns > 0u &&
            gt.cmd_draw_ns > 0u && gt.cmd_call_ns > 0u && gt.cmd_copy_ns > 0u && gt.cmd_ctrl_ns > 0u &&
            gt.cmd_sync_ns > 0u);
+    assert(gt.cat_n[NVN_GT_CAT_CALL] && gt.cat_n[NVN_GT_CAT_COPY] && gt.cat_n[NVN_GT_CAT_CTRL] &&
+           gt.cat_n[NVN_GT_CAT_STATE] && gt.end_n && gt.ex_n && gt.ex_ns);
     assert(gt.cmd_buf_ns + gt.cmd_tex_ns + gt.cmd_prog_ns + gt.cmd_state_ns + gt.cmd_draw_ns +
            gt.cmd_call_ns + gt.cmd_copy_ns + gt.cmd_ctrl_ns + gt.cmd_sync_ns + gt.cmd_other_ns <= gt.cmd_ns + 10u);
     nvn_gt_profile_set(0, plat_ns());
@@ -1840,6 +1858,27 @@ static void test_5090_text_write_and_watch(void) {
     assert(write_range_count == 2u);
     assert(write_ranges[0].addr == 0x900000u && write_ranges[0].len == r8_size);
     assert(write_ranges[1].addr == 0x800000u && write_ranges[1].len == r8_size);
+
+    g_nvn_texel_defer = 1;
+    tick_reads = write_range_count = 0;
+    invoke("nvnTextureWriteTexels", tex_uc, 0, region_va, src_buf, 0);
+    assert(write_range_count == 0 && tick_reads == 0);
+    /* Linear rows all match. The final block-linear row lies beyond those 128 bytes. */
+    memset(guest + 0x1000u, 0x5a, 128);
+    guest[0x1000u + 0xd0u] ^= 1;
+    invoke("nvnTextureWriteTexelsStrided", tex_uc, 0, region_va, src_buf, 16u);
+    assert(write_range_count == 2 && guest[0x1000u + 0xd0u] == 0x5a);
+    write_range_count = 0;
+    mock_owned = 1;
+    nvn_gt_profile_set(1, plat_ns());
+    invoke("nvnTextureWriteTexels", tex_uc, 0, region_va, src_buf, 0);
+    assert(write_range_count == 2);
+    mock_owned = 0;
+    NvnGtProfile sample = {0};
+    nvn_gt_profile_take(&sample, plat_ns());
+    assert(sample.tx_n == 2 && sample.tx_bytes == 2 * r8_size && sample.tx_ns && tick_reads);
+    nvn_gt_profile_set(0, plat_ns());
+    g_nvn_texel_defer = 0;
 
     /* CPU_CACHED R8_UNORM 2D 1-level -> watched (uncompressed glyph atlas). */
     tex_watch_count = 0;

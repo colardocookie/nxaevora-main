@@ -18,6 +18,7 @@
 #include "nx/gpu/nvn/diag/nvn_measure.h"
 #include "nx/gpu/nvn/diag/nvn_measure_calc.h"
 #include "nx/gpu/nvn/nvn_objtab.h"
+#include "nx/gpu/nvn/nvn_list_profile.h"
 #include "nx/gpu/nvn/nvn_resolve.h"
 #include "nx/gpu/nvn/nvn_params.h"
 #include "nx/gpu/nvn/nvn_rt.h"
@@ -71,13 +72,6 @@ static void nvn_native_reset_caches(void) {
     __atomic_fetch_add(&g_tex_resolve_gen, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_depth_mode_device, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_depth_mode_val, 0u, __ATOMIC_RELEASE);
-}
-static inline u64 gt_now_ticks(void) {
-#if defined(__x86_64__) || defined(_M_X64)
-    return nvn_gt_ticks_now();
-#else
-    return plat_ns();
-#endif
 }
 /* 64-stripe lock-striped table for the 8 NVN value state kinds, decoupled from global objs_lock.
    Lock order when both are taken: cb_stripes / objs_lock -> state_stripes[idx].lock. */
@@ -896,9 +890,9 @@ static void h_queue_initialize(CPU* c, u64 entry) {
     if (old) { /* initialized again without Finalize */
         if (g_perf_overlap) nvn_overlap_queue_drop(&overlap_table, queue_addr);
         queue_drop_frame_syncs(queue_addr, &old->pending);
-        pm_lock(&lists_lock);
+        list_lock_ex(&lists_lock);
         nvn_frame_release(&old->pending, &lists);
-        pm_unlock(&lists_lock);
+        list_unlock_ex(&lists_lock);
         pc_broadcast(&frame_done_cv); /* a waiter of a dropped fence must see its state */
         channel_id = old->channel_id;
         channel = old->channel;
@@ -3402,13 +3396,33 @@ static void h_texture_finalize(CPU* c, u64 entry) {
     (void)entry;
     descriptor_finalize(c->x[0], NVN_OBJ_TEXTURE);
 }
+static void texture_notify(u64 handle, u32 generation, u64 cpu, u64 size, u64 tex, u64 gpu, u64 bl,
+                           int defer, int changed) {
+    const u64 start = gt_start();
+    const u64 addresses[3] = {tex, gpu != tex ? gpu : 0, bl != tex && bl != gpu ? bl : 0};
+    u64 count = 0;
+    if (defer && handle && nvn_asagiri_texel_flush(handle, generation, size, addresses)) goto done;
+    if (defer && !changed && !nvn_asagiri_texel_owned(cpu, size, addresses)) goto done;
+    for (int i = 0; i < 3; i++) {
+        if (!addresses[i]) continue;
+        if (defer) nvn_asagiri_texel_push(addresses[i], size);
+        else nvn_asagiri_range_need_write(addresses[i], size);
+        count++;
+    }
+done:
+    if (start) nvn_gt_texel_ticks(count, count * size, gt_now_ticks() - start);
+}
+
 static void h_texture_flush_texels(CPU* c, u64 entry) {
     (void)entry;
+    const int defer = __atomic_load_n(&g_nvn_texel_defer, __ATOMIC_RELAXED);
+    u32 generation = 0;
     /* The view/region can be absent. Bound the notice to the backing allocation of this texture. */
     u64 cpu = 0, size = 0, tex_gva = 0, gpu_addr = 0, bl_addr = 0;
     objs_lock_take();
     const TextureRec* t = known_record(c->x[0], NVN_OBJ_TEXTURE);
     if (t && t->layout.size) {
+        if (defer) generation = nvn_objtab_find(&objs, c->x[0])->generation;
         size = t->layout.size;
         const MemoryPoolRec* pool = known_record(t->builder.pool, NVN_OBJ_MEMORY_POOL);
         if (pool && nvn_pool_range_fits(pool->size, t->builder.offset, size)) {
@@ -3424,9 +3438,7 @@ static void h_texture_flush_texels(CPU* c, u64 entry) {
     pm_unlock(&objs_lock);
     if (cpu) gpu_mem_written_cpu(cpu, size);
     if (size) {
-        if (tex_gva) nvn_asagiri_range_need_write(tex_gva, size);
-        if (gpu_addr && gpu_addr != tex_gva) nvn_asagiri_range_need_write(gpu_addr, size);
-        if (bl_addr && bl_addr != tex_gva && bl_addr != gpu_addr) nvn_asagiri_range_need_write(bl_addr, size);
+        texture_notify(c->x[0], generation, cpu, size, tex_gva, gpu_addr, bl_addr, defer, 1);
     }
 }
 static void h_texture_invalidate_texels(CPU* c, u64 entry) {
@@ -3661,7 +3673,7 @@ static int texture_write_check(CPU* c, TextureWriteCall* call, const char* opera
 }
 /* Caller holds objs_lock and texture_write_check accepted the whole call. Copies one slice: slice z of a 3D level
    at the level base, layer i of a 2D level at its layer stride. */
-static void texture_write_slice(const TextureWriteCall* call, uint32_t index, int to_texture) {
+static void texture_write_slice(const TextureWriteCall* call, uint32_t index, int to_texture, int* changed) {
     uint64_t layer = call->layer_first + index;
     int is_3d = call->texture->layout.dim == 3;
     uint64_t level_base = call->pool->storage + call->texture->builder.offset + call->level.offset +
@@ -3670,7 +3682,7 @@ static void texture_write_slice(const TextureWriteCall* call, uint32_t index, in
     uint32_t z = is_3d ? (uint32_t)layer : 0;
     if (to_texture)
         nvn_texture_write_rows(GP(level_base), &call->level, call->x_start, call->x_end, call->row_start,
-                               call->row_end, buffer, call->src_row_bytes, z);
+                               call->row_end, buffer, call->src_row_bytes, z, changed);
     else
         nvn_texture_read_rows(GP(level_base), &call->level, call->x_start, call->x_end, call->row_start,
                               call->row_end, buffer, call->src_row_bytes, z);
@@ -3679,9 +3691,12 @@ static void texture_transfer(CPU* c, const char* operation, int to_texture, uint
                              uint32_t image_stride) {
     objs_lock_take();
     TextureWriteCall call;
+    const int defer = to_texture && __atomic_load_n(&g_nvn_texel_defer, __ATOMIC_RELAXED);
+    int changed = 0;
     u64 cpu = 0, size = 0, tex_gva = 0, gpu_addr = 0, bl_addr = 0;
     if (texture_write_check(c, &call, operation, to_texture, row_stride, image_stride)) {
-        for (uint32_t i = 0; i < call.layer_count; i++) texture_write_slice(&call, i, to_texture);
+        for (uint32_t i = 0; i < call.layer_count; i++)
+            texture_write_slice(&call, i, to_texture, defer ? &changed : NULL);
         if (to_texture) {
             /* One notice enclosing the validated levels, even for a multi-slice write. */
             const u64 stride = call.texture->layout.dim == 3 ? 0 : call.texture->layout.layer_stride;
@@ -3700,9 +3715,7 @@ static void texture_transfer(CPU* c, const char* operation, int to_texture, uint
     pm_unlock(&objs_lock);
     if (size) {
         gpu_mem_written_cpu(cpu, size);
-        if (tex_gva) nvn_asagiri_range_need_write(tex_gva, size);
-        if (gpu_addr && gpu_addr != tex_gva) nvn_asagiri_range_need_write(gpu_addr, size);
-        if (bl_addr && bl_addr != tex_gva && bl_addr != gpu_addr) nvn_asagiri_range_need_write(bl_addr, size);
+        texture_notify(0, 0, cpu, size, tex_gva, gpu_addr, bl_addr, defer, changed);
     }
 }
 static void h_texture_write_texels(CPU* c, u64 entry) {
@@ -3845,14 +3858,14 @@ static void command_buffer_drop_owned(CommandBufferRec* cb, int (*test)(const Ow
     }
     if (first_drop == cb->owned_count) return;
     uint32_t kept = first_drop;
-    pm_lock(&lists_lock);
+    list_lock_ex(&lists_lock);
     for (uint32_t i = first_drop; i < cb->owned_count; i++) {
         if (test(&cb->owned[i], begin, end))
             nvn_list_unref(&lists, cb->owned[i].handle);
         else
             cb->owned[kept++] = cb->owned[i];
     }
-    pm_unlock(&lists_lock);
+    list_unlock_ex(&lists_lock);
     cb->owned_count = kept;
 }
 static int owned_any(const OwnedList* l, uint64_t begin, uint64_t end) { (void)l; (void)begin; (void)end; return 1; }
@@ -4034,12 +4047,12 @@ static void h_command_buffer_end_recording(CPU* c, u64 entry) {
                 pm_unlock_shared(&objs_lock);
             }
         }
-        pm_lock(&lists_lock);
+        list_lock_ex(&lists_lock);
         handle = nvn_list_publish(&lists, &cb->open);
         if (!handle) fatal("nvn-native: out of memory for a command list\n");
         nvn_list_borrow_open(&lists, &cb->open);
         if (g_nvn_asagiri_native) nvn_list_borrow_flat(&lists, &cb->open.asagiri_flat);
-        pm_unlock(&lists_lock);
+        list_unlock_ex(&lists_lock);
         if (!command_buffer_own(cb, handle)) fatal("nvn-native: out of memory for the lists of a command buffer\n");
     }
     c->x[0] = handle; /* 0 outside a recording, as in the library */
@@ -5640,7 +5653,7 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
             uint64_t unref_stack[16];
             uint64_t* unrefs = unref_stack;
             uint32_t unref_count = 0, unref_cap = 16u;
-            pm_lock_shared(&lists_lock);
+            list_lock_shared(&lists_lock);
             for (u32 i = 0; i < count; i++) {
                 NvnOpCall op = {handles[i]};
                 const NvnOpList* target = nvn_list_find_and_ref(&lists, op.handle);
@@ -5673,9 +5686,9 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
             }
             pm_unlock_shared(&lists_lock);
             if (unref_count) {
-                pm_lock(&lists_lock);
+                list_lock_ex(&lists_lock);
                 for (uint32_t i = 0; i < unref_count; i++) nvn_list_unref(&lists, unrefs[i]);
-                pm_unlock(&lists_lock);
+                list_unlock_ex(&lists_lock);
             }
             if (unrefs != unref_stack) free(unrefs);
             if (handles != stack_handles) free(handles);
@@ -5725,7 +5738,7 @@ static void h_command_buffer_copy_commands(CPU* c, u64 entry) {
             uint64_t* handles = count <= 64u ? stack_handles : malloc((size_t)count * sizeof *handles);
             if (!handles) fatal("nvn-native: out of memory for CopyCommands handles\n");
             for (u32 i = 0; i < count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
-            pm_lock_shared(&lists_lock);
+            list_lock_shared(&lists_lock);
             for (u32 i = 0; i < count; i++) {
                 const uint64_t handle = handles[i];
                 const NvnOpList* src = nvn_list_find(&lists, handle);
@@ -5736,14 +5749,14 @@ static void h_command_buffer_copy_commands(CPU* c, u64 entry) {
                 if (src->has_call) {
                     /* GB1: upgrade to exclusive lists_lock for CALL-bearing copies so OOM rollback can unref safely. */
                     pm_unlock_shared(&lists_lock);
-                    pm_lock(&lists_lock);
+                    list_lock_ex(&lists_lock);
                     src = nvn_list_find(&lists, handle);
                     if (!src)
                         command_dropped(cb, name, "handle is not a live list", handle);
                     else
                         command_copy_commands(cb, src, name);
-                    pm_unlock(&lists_lock);
-                    pm_lock_shared(&lists_lock);
+                    list_unlock_ex(&lists_lock);
+                    list_lock_shared(&lists_lock);
                 } else {
                     command_copy_commands(cb, src, name);
                 }
@@ -6415,9 +6428,9 @@ static const NvnOpList* replay_host_find_list(void* ctx, uint64_t handle) {
     if (cache && host->list_cache[slot].handle == handle && host->list_cache[slot].list)
         return host->list_cache[slot].list;
     replay_vk_leave(host);
-    pm_lock(&lists_lock);
+    list_lock_ex(&lists_lock);
     const NvnOpList* list = nvn_list_find(&lists, handle);
-    pm_unlock(&lists_lock);
+    list_unlock_ex(&lists_lock);
     if (cache && list) {
         host->list_cache[slot].handle = handle;
         host->list_cache[slot].list = list;
@@ -8354,9 +8367,9 @@ int nvn_native_selftest_replay(GpuChannel* ch, uint64_t handle, int window_origi
     host->clip_limit = NVN_REPLAY_CLIP_LIMIT;
     NvnReplayEnv env;
     nvn_native_replay_env(host, window_origin_flip, &env);
-    pm_lock(&lists_lock);
+    list_lock_ex(&lists_lock);
     const NvnOpList* list = nvn_list_find(&lists, handle);
-    pm_unlock(&lists_lock);
+    list_unlock_ex(&lists_lock);
     if (!list) {
         LOG("nvn-native: selftest replay: handle=%llx is not a live list\n", (unsigned long long)handle);
         free(host);
@@ -8401,11 +8414,11 @@ static int frame_show(const FrameJob* job, const FrameParts* parts) {
 }
 static void frame_finish(FrameJob* job) {
     if (g_perf_nvn_unref) {
-        pm_lock(&lists_lock);
+        list_lock_ex(&lists_lock);
         const uint64_t u0 = g_perf_probes ? plat_ns() : 0; /* PERF-34: the lists' unref walk, on this thread */
         nvn_frame_release(&job->frame, &lists);
         if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
-        pm_unlock(&lists_lock);
+        list_unlock_ex(&lists_lock);
     }
     objs_lock_take();
     if (job->kind == NVN_FRAME_PRESENT) {
@@ -8416,11 +8429,11 @@ static void frame_finish(FrameJob* job) {
             window->states[job->index] = NVN_IMAGE_FREE;
     }
     if (!g_perf_nvn_unref) {
-        pm_lock(&lists_lock);
+        list_lock_ex(&lists_lock);
         const uint64_t u0 = g_perf_probes ? plat_ns() : 0; /* PERF-34: the lists' unref walk, on this thread */
         nvn_frame_release(&job->frame, &lists);
         if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
-        pm_unlock(&lists_lock);
+        list_unlock_ex(&lists_lock);
     }
     frames_in_flight--;
     uint32_t waits = 0, early = 0, peak = 0;
@@ -8489,9 +8502,9 @@ static void frame_line(const FrameJob* job, const NvnReplayStats* stats, int sho
     objs_lock_take();
     uint32_t submitted = frame_submitted_lists, skipped = frame_skipped_lists, acquires = frame_acquires;
     uint32_t unmet_event_waits = frame_unmet_event_waits;
-    pm_lock(&lists_lock);
+    list_lock_ex(&lists_lock);
     uint32_t live = nvn_list_live(&lists);
-    pm_unlock(&lists_lock);
+    list_unlock_ex(&lists_lock);
     pm_unlock(&objs_lock);
     uint32_t gops = stats->replayed[NVN_OP_CLEAR_DEPTH_STENCIL] + stats->replayed[NVN_OP_CLEAR_TEXTURE] +
                     stats->replayed[NVN_OP_COPY_TEXTURE] + stats->replayed[NVN_OP_REPORT_COUNTER] +
@@ -9026,7 +9039,7 @@ static void queue_submit_commands(CPU* c, u64 entry) {
     for (uint32_t i = 0; i < handle_count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
     uint32_t skipped = 0;
     int flush = 0;
-    pm_lock_shared(&lists_lock);
+    list_lock_shared(&lists_lock);
     const uint64_t t2 = t0 ? plat_ns() : 0;
     int result = nvn_frame_add_lists(&q->pending, &lists, handles, handle_count, &skipped);
     const uint64_t t3 = t0 ? plat_ns() : 0;
@@ -9992,7 +10005,8 @@ static void native_call(CPU* c, u64 entry) {
         tc->slot = s;
         tc->gen = gen;
     }
-    if (__atomic_load_n(&g_nvn_gt_profile_on, __ATOMIC_RELAXED)) nvn_gt_profile_add_call();
+    const u64 handler_start = gt_start();
+    if (handler_start) nvn_gt_profile_add_call();
     u64 lr = c->x[30];
     const int measure = g_settings.nvn_measure;
     u64 measure_t0 = measure ? plat_ns() : 0;
@@ -10008,6 +10022,7 @@ static void native_call(CPU* c, u64 entry) {
         }
     }
     s->handler(c, entry);
+    if (handler_start) nvn_gt_handler_ticks(gt_now_ticks() - handler_start);
     if (measure) {
         const u64 wall_ns = plat_ns() - measure_t0;
         const u64 lock_ns = t_handler_lock_ns;

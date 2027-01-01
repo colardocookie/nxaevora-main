@@ -727,16 +727,16 @@ static void test_texture_write_rows(void) {
         for (uint32_t x = x_start; x < x_end; x++)
             expected[reference_level_offset(lv.gobs_x, lv.block_height_log2, x, r)] =
                 source[(r - row_start) * row_bytes + (x - x_start)];
-    CHECK(nvn_texture_write_rows(level, &lv, x_start, x_end, row_start, row_end, source, row_bytes, 0));
+    CHECK(nvn_texture_write_rows(level, &lv, x_start, x_end, row_start, row_end, source, row_bytes, 0, NULL));
     CHECK(memcmp(level, expected, sizeof level) == 0);
     /* refusals write nothing */
     memset(level, 0xa5, sizeof level);
-    CHECK(!nvn_texture_write_rows(level, &lv, 0, 129, 0, 1, source, 129, 0));
-    CHECK(!nvn_texture_write_rows(level, &lv, 0, 1, 0, 33, source, 1, 0));
+    CHECK(!nvn_texture_write_rows(level, &lv, 0, 129, 0, 1, source, 129, 0, NULL));
+    CHECK(!nvn_texture_write_rows(level, &lv, 0, 1, 0, 33, source, 1, 0, NULL));
     for (size_t i = 0; i < sizeof level; i++) CHECK(level[i] == 0xa5);
     NvnTextureLevel small = lv;
     small.size = 100;
-    CHECK(!nvn_texture_write_rows(level, &small, 0, 64, 0, 1, source, 64, 0));
+    CHECK(!nvn_texture_write_rows(level, &small, 0, 64, 0, 1, source, 64, 0, NULL));
     for (size_t i = 0; i < sizeof level; i++) CHECK(level[i] == 0xa5);
 }
 
@@ -764,8 +764,8 @@ static void test_texture_write_rows_3d(void) {
                 expected[reference_level_offset_3d(lv.gobs_x, lv.rows, lv.block_height_log2, lv.depth_log2,
                                                    x, y, z)] = source[z * 64 * 16 + y * 64 + x];
     memset(level, 0xa5, sizeof level);
-    CHECK(nvn_texture_write_rows(level, &lv, 0, 64, 0, 16, source, 64, 0));
-    CHECK(nvn_texture_write_rows(level, &lv, 0, 64, 0, 16, source + 64 * 16, 64, 1));
+    CHECK(nvn_texture_write_rows(level, &lv, 0, 64, 0, 16, source, 64, 0, NULL));
+    CHECK(nvn_texture_write_rows(level, &lv, 0, 64, 0, 16, source + 64 * 16, 64, 1, NULL));
     CHECK(memcmp(level, expected, sizeof level) == 0);
     /* hand computed: z = 1's first slice half at 512, z = 0's second block row at 1024, the last byte at 2047 */
     CHECK(reference_level_offset_3d(1, 16, 0, 1, 0, 0, 1) == 512);
@@ -782,8 +782,8 @@ static void test_texture_write_rows_3d(void) {
                 expected[reference_level_offset_3d(flat.gobs_x, flat.rows, flat.block_height_log2,
                                                    flat.depth_log2, x, y, z)] = source[z * 64 * 16 + y * 64 + x];
     memset(level, 0xa5, sizeof level);
-    CHECK(nvn_texture_write_rows(level, &flat, 0, 64, 0, 16, source, 64, 0));
-    CHECK(nvn_texture_write_rows(level, &flat, 0, 64, 0, 16, source + 64 * 16, 64, 1));
+    CHECK(nvn_texture_write_rows(level, &flat, 0, 64, 0, 16, source, 64, 0, NULL));
+    CHECK(nvn_texture_write_rows(level, &flat, 0, 64, 0, 16, source + 64 * 16, 64, 1, NULL));
     CHECK(memcmp(level, expected, sizeof level) == 0);
     /* bh = 1 and bd = 1 together: 128 bytes by 32 rows, blocks 2 GOBs high and 2 slices deep, 3 slices (two slabs) */
     NvnTextureLevel deep = {.offset = 0, .size = 16384, .gobs_x = 2, .rows = 32, .depth = 3,
@@ -798,7 +798,7 @@ static void test_texture_write_rows_3d(void) {
                 deep_expected[reference_level_offset_3d(deep.gobs_x, deep.rows, deep.block_height_log2,
                                                         deep.depth_log2, x, y, z)] =
                     deep_source[z * 128 * 32 + y * 128 + x];
-        CHECK(nvn_texture_write_rows(deep_level, &deep, 0, 128, 0, 32, deep_source + z * 128 * 32, 128, z));
+        CHECK(nvn_texture_write_rows(deep_level, &deep, 0, 128, 0, 32, deep_source + z * 128 * 32, 128, z, NULL));
     }
     CHECK(memcmp(deep_level, deep_expected, sizeof deep_level) == 0);
     /* hand computed: slice 1 of block (0, 0) starts 2 GOBs in, slice 2 starts the second slab (2 block rows of 2 blocks) */
@@ -807,7 +807,7 @@ static void test_texture_write_rows_3d(void) {
     CHECK(reference_level_offset_3d(2, 32, 1, 1, 0, 0, 2) == 8192);
     /* a slice outside the level depth is refused and writes nothing */
     memset(level, 0xa5, sizeof level);
-    CHECK(!nvn_texture_write_rows(level, &lv, 0, 64, 0, 16, source, 64, 2));
+    CHECK(!nvn_texture_write_rows(level, &lv, 0, 64, 0, 16, source, 64, 2, NULL));
     for (size_t i = 0; i < sizeof level; i++) CHECK(level[i] == 0xa5);
 }
 
@@ -820,7 +820,7 @@ static void test_texture_read_rows(void) {
     const uint32_t row_bytes = x_end - x_start, rows = row_end - row_start;
     for (size_t i = 0; i < sizeof source; i++) source[i] = (uint8_t)(i * 37u + 11u);
     memset(level, 0xa5, sizeof level);
-    CHECK(nvn_texture_write_rows(level, &lv, x_start, x_end, row_start, row_end, source, row_bytes, 0));
+    CHECK(nvn_texture_write_rows(level, &lv, x_start, x_end, row_start, row_end, source, row_bytes, 0, NULL));
     memset(back, 0, sizeof back);
     CHECK(nvn_texture_read_rows(level, &lv, x_start, x_end, row_start, row_end, back, row_bytes, 0));
     CHECK(memcmp(back, source, rows * row_bytes) == 0);

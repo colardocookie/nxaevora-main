@@ -285,6 +285,7 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
 }
 
 static int mock_objs_shared_locks;
+int pm_trylock_shared(PMutex* m) { (void)m; return 0; }
 void pm_lock_shared(PMutex* m) {
     if (m == nvn_asagiri_objs_lock()) mock_objs_shared_locks++;
     if (m == &mock_lists_lock) mock_lists_shared_depth++, shared_lock_calls++;
@@ -293,11 +294,25 @@ void pm_unlock_shared(PMutex* m) {
     if (m == &mock_lists_lock) mock_lists_shared_depth--;
 }
 void pm_lock(PMutex* m) {
+    if (m == &g_texel_drain_lock) {
+#ifdef _WIN32
+        AcquireSRWLockExclusive(&m->l);
+#else
+        pthread_mutex_lock(&m->l);
+#endif
+    }
     if (m == &mock_lists_lock) mock_lists_lock_depth++, lock_calls++;
 }
 
 static uint64_t ready_on_unlock;
 void pm_unlock(PMutex* m) {
+    if (m == &g_texel_drain_lock) {
+#ifdef _WIN32
+        ReleaseSRWLockExclusive(&m->l);
+#else
+        pthread_mutex_unlock(&m->l);
+#endif
+    }
     if (m == &mock_lists_lock) mock_lists_lock_depth--;
     if (m == &g_asagiri_in_flight_lock && ready_on_unlock) {
         const uint64_t token = ready_on_unlock;
@@ -770,9 +785,10 @@ void gmmu_aliases_batch(const u64* cpu, const u64* size, u32 count,
 static asagiri_result mock_range_read_result = ASAGIRI_RESULT_OK;
 static asagiri_range mock_range_read_last;
 static asagiri* mock_range_read_instance;
-static int mock_range_read_fallen_back;
+static int mock_range_read_fallen_back, mock_range_write_calls, writes_before_read;
 
 asagiri_result asagiri_range_need_read(asagiri* instance, const asagiri_range* range) {
+    writes_before_read = mock_range_write_calls;
     mock_range_read_calls++;
     mock_range_read_instance = instance;
     if (range) mock_range_read_last = *range;
@@ -780,11 +796,17 @@ asagiri_result asagiri_range_need_read(asagiri* instance, const asagiri_range* r
     return mock_range_read_result;
 }
 
-static int mock_range_write_calls;
+static int ring_stress;
+static u64 next_seq[3];
 static asagiri_range mock_range_write_last;
 static asagiri_range mock_range_write_log[16];
 
 asagiri_result asagiri_range_need_write(asagiri* instance, const asagiri_range* range) {
+    if (ring_stress) {
+        const u64 id = range->length - 1;
+        CHECK(id < 3 && range->address == ++next_seq[id]);
+        return ASAGIRI_RESULT_OK;
+    }
     (void)instance;
     if (range) {
         mock_range_write_last = *range;
@@ -2456,7 +2478,81 @@ static void test_wave14_bridge(void) {
     __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
 }
 
-static void test_5090_tex_watch(void) {
+static int producers_done;
+#ifdef _WIN32
+static DWORD WINAPI ring_worker(void* arg) {
+#else
+static void* ring_worker(void* arg) {
+#endif
+    const uintptr_t id = (uintptr_t)arg;
+    if (id < 3) {
+        for (u64 i = 1; i <= 34000; i++) nvn_asagiri_texel_push(i, id + 1);
+        __atomic_fetch_add(&producers_done, 1, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&producers_done, __ATOMIC_ACQUIRE) < 3) texel_drain(asagiri_instance_load());
+    }
+    return 0;
+}
+
+static void test_texel_ring(void) {
+    start_asagiri();
+    texel_init(1);
+    nvn_gt_profile_set(1, asagiri_mono_ns());
+    const u64 h = 1;
+    mock_range_write_calls = 0;
+    nvn_asagiri_texel_push(0x100000u, 16);
+    CHECK(mock_range_write_calls == 0);
+    CHECK(nvn_asagiri_submit_frame(&h, 1, 1));
+    CHECK(mock_range_write_calls == 1 && mock_range_write_last.address == 0x100000u);
+    NvnGtProfile profile = {0};
+    nvn_gt_profile_take(&profile, asagiri_mono_ns());
+    CHECK(profile.sh_ns > 0); /* pm_trylock_shared always fails in this fixture */
+    nvn_gt_profile_set(0, 0);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    mock_range_write_calls = 0;
+    for (int i = 1; i <= 4096; i++) nvn_asagiri_texel_push((u64)i, 1);
+    CHECK(mock_range_write_calls == 15 * 257 && mock_range_write_last.address == 15 * 257);
+    nvn_asagiri_range_need_read(0x100000u, 16);
+    CHECK(writes_before_read == 4096 && mock_range_write_calls == 4096 && mock_range_write_last.address == 4096);
+    const u64 aliases[3] = {0x100000u, 0, 0};
+    CHECK(!nvn_asagiri_texel_owned(0x500000u, 16, aliases));
+    own_watch_begin();
+    asagiri_cb_range_gpu_written(NULL, 0x100008u, 4u);
+    CHECK(nvn_asagiri_texel_owned(0x500000u, 16, aliases));
+    own_watch_cancel();
+    own_watch_begin();
+    own_watch_write(0x500000u, 16, 0x500000u, asagiri_land, asagiri_instance_load());
+    own_watch_publish(1, NULL, NULL);
+    const u64 plain[3] = {0x500000u, 0, 0};
+    CHECK(nvn_asagiri_texel_owned(0x500000u, 16, plain));
+    nvn_asagiri_texel_push(0x500000u, 16);
+    own_watch_acquire(0x500000u, 16);
+    CHECK(writes_before_read == 4097 && !g_own_watch_any);
+    ring_stress = 1;
+#ifdef _WIN32
+    HANDLE workers[5];
+    for (uintptr_t i = 0; i < 5; i++) {
+        workers[i] = CreateThread(NULL, 0, ring_worker, (void*)i, 0, NULL);
+        CHECK(workers[i] != NULL);
+    }
+    WaitForMultipleObjects(5, workers, TRUE, INFINITE);
+    for (int i = 0; i < 5; i++) CloseHandle(workers[i]);
+#else
+    pthread_t workers[5];
+    for (uintptr_t i = 0; i < 5; i++) CHECK(!pthread_create(&workers[i], NULL, ring_worker, (void*)i));
+    for (int i = 0; i < 5; i++) pthread_join(workers[i], NULL);
+#endif
+    texel_drain(asagiri_instance_load());
+    ring_stress = 0;
+    for (int i = 0; i < 3; i++) CHECK(next_seq[i] == 34000);
+    nvn_asagiri_texel_push(0x510000u, 4);
+    nvn_asagiri_tex_watch_set(0x1234, 0x2345, 0x500000u, 0, 16, 1, 0);
+    CHECK(nvn_asagiri_texel_flush(0x1234, 1, 16, plain));
+    nvn_asagiri_shutdown();
+    CHECK(writes_before_read == 4099 && !g_nvn_texel_defer);
+}
+
+static void test_5090_tex_watch(int defer) {
     /* T3: WW direct CPU write detection + hash FP suppression + GT1/GT2 (with g_own_watch_any == 0!). */
     start_asagiri();
     g_nvn_asagiri_lazy_watch = 2;
@@ -2473,6 +2569,7 @@ static void test_5090_tex_watch(void) {
     mock_submit_result = ASAGIRI_RESULT_OK;
     CHECK(!__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE));
 
+    texel_init(defer);
     /* Register Tex A (0x100000, alias 0x700000, atlas=1) and Tex B (0x101000, atlas=0). */
     nvn_asagiri_tex_watch_set(0x51000u, 0x71000u, 0x100000u, 0x700000u, 0x1000u, 1u, 1);
     nvn_asagiri_tex_watch_set(0x51020u, 0x71000u, 0x101000u, 0u, 0x1000u, 1u, 0);
@@ -2585,6 +2682,22 @@ static void test_5090_tex_watch(void) {
 
     g_asagiri_profile_on = 0;
     g_nvn_asagiri_lazy_watch = 0;
+    if (defer) {
+        const u64 addresses[3] = {0x101000u, 0, 0};
+        for (int buffers = 0; buffers <= 1; buffers++) {
+            g_nvn_asagiri_ww_buffers = buffers;
+            mock_gmem_ptr_buffer[0x1003] ^= 1;
+            mock_range_write_calls = 0;
+            CHECK(nvn_asagiri_texel_flush(0x52020u, 1, 4096, addresses));
+            CHECK(mock_range_write_calls == 0);
+            asagiri_tex_watch_prepare(asagiri_instance_load(), 0);
+            CHECK(mock_range_write_calls == 1 && mock_range_write_last.address == addresses[0]);
+            CHECK(nvn_asagiri_texel_flush(0x52020u, 1, 4096, addresses));
+            asagiri_tex_watch_prepare(asagiri_instance_load(), 0);
+            CHECK(mock_range_write_calls == 1 && !g_tex_watch[1].flush_dirty);
+        }
+        g_nvn_asagiri_ww_buffers = 0;
+    }
     /* GT2: Shutdown frees both g_tex_watch and g_tex_watch_snap cleanly (zero leaks under ASan). */
     nvn_asagiri_shutdown();
     CHECK(g_tex_watch == NULL && g_tex_watch_snap == NULL && g_tex_watch_count == 0u);
@@ -2621,7 +2734,9 @@ int main(void) {
     test_wave14_bridge();
     start_asagiri();
     test_present();
-    test_5090_tex_watch();
+    test_5090_tex_watch(0);
+    test_5090_tex_watch(1);
+    test_texel_ring();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

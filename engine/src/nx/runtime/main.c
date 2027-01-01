@@ -1349,10 +1349,16 @@ int snx_main(int argc, char** argv) {
         int spin_bad = 0;
         const char* kspin = getenv("SNX_ARCEUS_KERNEL_SPIN");
         g_kernel_spin = kernel_spin_parse(kspin, &spin_bad);
-        if (spin_bad) WARN("kernel-spin: '%s' is not 0 or 1, off\n", kspin ? kspin : "");
-        else if (g_kernel_spin) LOG("kernel-spin: 1 (bounded cross-core pause spin in svcArbitrateLock)\n");
+        if (spin_bad) WARN("kernel-spin: '%s' is not 0 or an odd mask up to 31, off\n", kspin ? kspin : "");
+        else if (kspin && *kspin)
+            LOG("kernel-spin: mask=%d core_wait=%d sleep=%d lock=%d addr_fast=%d\n", g_kernel_spin,
+                kernel_spin_on(KSPIN_NO_CORE), kernel_spin_on(KSPIN_NO_SLEEP), kernel_spin_on(KSPIN_NO_LOCK),
+                kernel_spin_on(KSPIN_NO_ADDR));
     }
     kernel_init();
+    kernel_profile_name = kernel_sdk_name;
+    kernel_profile_current = kthread_cur;
+    nvn_gt_profile_register_threads(kernel_profile_tls_slot, kernel_profile_take);
     nvn_gt_profile_register_svc(kernel_sync_profile_set, kernel_sync_profile_take);
     dispatch_init();
     if (g_arm_mod) arm_dispatch_init();

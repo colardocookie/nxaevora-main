@@ -18,6 +18,7 @@
 u8* g_mem;
 u64 g_as_size = AS_MAX; /* the reservation's size, mem.c's, which this test does not link */
 static int g_real_klock;
+static unsigned g_klock_calls; /* W21-B2: counts pm_lock calls, so the svc_wait_addr fast path is observable */
 #ifdef _WIN32
 static CRITICAL_SECTION g_test_klock;
 static CONDITION_VARIABLE g_test_kcv;
@@ -27,6 +28,7 @@ static pthread_cond_t g_test_kcv = PTHREAD_COND_INITIALIZER;
 #endif
 void pm_lock(PMutex* m) {
     (void)m;
+    __atomic_fetch_add(&g_klock_calls, 1u, __ATOMIC_RELAXED);
     if (!g_real_klock) return;
 #ifdef _WIN32
     EnterCriticalSection(&g_test_klock);
@@ -47,7 +49,9 @@ void logf_(int lvl, const char* fmt, ...) {
     (void)lvl;
     (void)fmt;
 }
+static unsigned timer_reads;
 u64 plat_ns(void) {
+    __atomic_fetch_add(&timer_reads, 1u, __ATOMIC_RELAXED);
 #ifdef _WIN32
     LARGE_INTEGER f, c;
     QueryPerformanceFrequency(&f);
@@ -235,6 +239,25 @@ static void test_wave17_kernel_spin(void) {
     CHECK(kernel_spin_parse("1", &bad) == 1 && !bad, "parse 1");
     CHECK(kernel_spin_parse("2", &bad) == 0 && bad, "parse invalid 2");
     CHECK(kernel_spin_parse("yes", &bad) == 0 && bad, "parse invalid yes");
+    /* W21-B2 (GW4): every value 0..64, plus garbage and overflow. Only 0 and odd values up to 31 are accepted. */
+    for (int v = 0; v <= 64; v++) {
+        char text[8];
+        snprintf(text, sizeof text, "%d", v);
+        const int got = kernel_spin_parse(text, &bad);
+        const int ok = v == 0 || ((v & 1) && v <= 31);
+        CHECK(ok ? (got == v && !bad) : (got == 0 && bad), "W21 parse %d -> %d bad=%d", v, got, bad);
+        __atomic_store_n(&g_kernel_spin, ok ? v : 0, __ATOMIC_RELEASE);
+        const int m = ok ? v : 0;
+        CHECK(kernel_spin_on(KSPIN_NO_CORE) == ((m & 1) && !(m & 2)) &&
+                  kernel_spin_on(KSPIN_NO_SLEEP) == ((m & 1) && !(m & 4)) &&
+                  kernel_spin_on(KSPIN_NO_LOCK) == ((m & 1) && !(m & 8)) &&
+                  kernel_spin_on(KSPIN_NO_ADDR) == ((m & 1) && !(m & 16)),
+              "W21 site decode mask %d", m);
+    }
+    CHECK(kernel_spin_parse("1x", &bad) == 0 && bad, "parse invalid 1x");
+    CHECK(kernel_spin_parse("-1", &bad) == 0 && bad, "parse invalid -1");
+    CHECK(kernel_spin_parse("99999999999999999999", &bad) == 0 && bad, "parse overflow");
+    __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);
 
     /* T1(c) (kills M1): g_kernel_spin == 0 MUST disable lockless spin fast-path completely. */
     KThread* t = reset(start_prio);
@@ -244,7 +267,12 @@ static void test_wave17_kernel_spin(void) {
     __atomic_store_n(&b->on_core, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g_host.thread.core_owner_handle[0], handle(a), __ATOMIC_RELEASE);
     __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);
+    kernel_sync_profile_set(0);
+    timer_reads = 0;
+    CHECK(svc_wait_addr(b, SNX_KMT_SPIN_M, 0, 0, 0) == R_BADSTATE && !timer_reads, "GW5 profile off");
     kernel_sync_profile_set(1);
+    CHECK(kernel_profile_slot(b) < 0, "unnamed thread");
+    strcpy(b->name, "JobThread1");
     u64 prof[18] = {0};
     kernel_sync_profile_take(prof);
     snx_st_le32(g_mem + SNX_KMT_SPIN_M, handle(a)); /* unlocked/no waiters bit */
@@ -253,6 +281,21 @@ static void test_wave17_kernel_spin(void) {
     CHECK(prof[0] == 1 && prof[1] == 0 && prof[2] == 0,
           "T1(c) M1 guard: calls=%llu spin_hits=%llu sleeps=%llu", (unsigned long long)prof[0],
           (unsigned long long)prof[1], (unsigned long long)prof[2]);
+    ThreadProfile extra;
+    kernel_profile_take(&extra);
+    CHECK(extra.threads[PROF_JOB1].svc_n == 1 && extra.threads[PROF_JOB1].svc_ns, "late job attribution");
+    /* W21-B2 (GW4): mask 9 turns only the lock spin off, mask 23 keeps it on with every other site off. */
+    for (int mask = 0; mask <= 31; mask += mask ? 2 : 1) {
+        const int expected = mask && !(mask & 8);
+        __atomic_store_n(&g_kernel_spin, mask, __ATOMIC_RELEASE);
+        snx_st_le32(g_mem + SNX_KMT_SPIN_M, handle(a));
+        kernel_sync_profile_take(prof);
+        CHECK(svc_arbitrate_lock(b, handle(a), SNX_KMT_SPIN_M, handle(b)) == 0, "W21 lock mask %d", mask);
+        kernel_sync_profile_take(prof);
+        CHECK(prof[1] == (u64)expected, "W21 lock mask %d spin_hits=%llu", mask,
+              (unsigned long long)prof[1]);
+    }
+    __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);
 
     /* T1(b) (kills M2): owner parked or on same core MUST NOT spin and must enter sleep_nl + PI cleanly. */
     __atomic_store_n(&g_kernel_spin, 1, __ATOMIC_RELEASE);
@@ -391,6 +434,17 @@ static void test_wave17_kernel_spin(void) {
     kernel_sync_profile_take(prof);
     CHECK(prof[12] == 2u && prof[13] == 1u, "T4 addr telemetry: waits=%llu signals=%llu",
           (unsigned long long)prof[12], (unsigned long long)prof[13]);
+    /* W21-B2 (GW4): the lockless fast path takes no klock, mask 17 forces the locked path. */
+    for (int mask = 0; mask <= 31; mask += mask ? 2 : 1) {
+        const int expected = mask && !(mask & 16) ? 0 : 2;
+        __atomic_store_n(&g_kernel_spin, mask, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_klock_calls, 0u, __ATOMIC_RELAXED);
+        CHECK(svc_wait_addr(b, SNX_KMT_SPIN_M, 2u, 1, -1) == R_BADSTATE, "W21 addr eq mask %d", mask);
+        CHECK(svc_wait_addr(b, SNX_KMT_SPIN_M, 0u, 0, -1) == R_BADSTATE, "W21 addr lt mask %d", mask);
+        CHECK(__atomic_load_n(&g_klock_calls, __ATOMIC_RELAXED) == (unsigned)expected,
+              "W21 addr mask %d klock=%u", mask, __atomic_load_n(&g_klock_calls, __ATOMIC_RELAXED));
+    }
+    __atomic_store_n(&g_kernel_spin, 1, __ATOMIC_RELEASE);
     kernel_sync_profile_set(0);
 
     __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);

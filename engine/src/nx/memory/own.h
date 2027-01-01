@@ -86,6 +86,7 @@ typedef struct {
 } OwnWatchLiveSpan;
 typedef int (*OwnWatchBulkFn)(void* ctx, const OwnWatchSpan* spans, size_t count);
 typedef int (*OwnWatchAcquireBulkFn)(void* ctx, const OwnWatchSpan* spans, size_t count, u64 range_gva, u64 range_len);
+int own_watch_overlaps(u64 cpu, u64 size);
 void own_watch_begin(void);
 void own_watch_write(u64 cpu, u64 size, u64 gva, OwnWatchLand land, void* ctx);
 void own_watch_flush(void);

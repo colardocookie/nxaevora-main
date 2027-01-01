@@ -58,7 +58,10 @@ void pm_lock(PMutex* m) {
     pthread_mutex_lock(&g_real_klock);
 #endif
 }
+static _Thread_local unsigned unlocks;
+static unsigned sleep_spin_attempts;
 void pm_unlock(PMutex* m) {
+    unlocks++;
     (void)m;
     if (!g_real_sync) return;
 #ifdef _WIN32
@@ -214,7 +217,9 @@ static void* w19_wait_thread(void* p) {
     W19WaitCtx* ctx = (W19WaitCtx*)p;
     for (int r = 1; r <= ctx->rounds; r++) {
         while (__atomic_load_n(ctx->ready, __ATOMIC_ACQUIRE) < r * 2 - 1) kernel_cpu_pause();
+        unlocks = 0;
         ctx->result = svc_wait_cv(ctx->t, ctx->maddr, ctx->key, ctx->handle, ctx->timeout);
+        sleep_spin_attempts += unlocks - 1;
         CHECK(ctx->result == 0);
         __atomic_store_n(ctx->ready, r * 2, __ATOMIC_RELEASE);
     }
@@ -298,6 +303,7 @@ static void test_wave19_sleep_spin(void) {
         __atomic_store_n(&g_host.thread.core_owner_handle[i], hs[i], __ATOMIC_RELEASE);
         __atomic_store_n(&g_host.thread.sleeping[i], 0u, __ATOMIC_RELEASE);
     }
+    strcpy(th[0]->name, "MainThread");
     kernel_sync_profile_set(1);
     u64 prof[18] = {0};
 
@@ -331,6 +337,10 @@ static void test_wave19_sleep_spin(void) {
     pthread_join(wt, NULL);
 #endif
     kernel_sync_profile_take(prof);
+    ThreadProfile times;
+    kernel_profile_take(&times);
+    CHECK(times.threads[PROF_MAIN].cv_n == 64 && times.threads[PROF_MAIN].cv_ns);
+    CHECK(g_host.thread.signal_ns[0] && g_host.thread.resume_ns[0] >= g_host.thread.signal_ns[0]);
     const u64 bcasts_a = __atomic_load_n(&g_real_pc_broadcast_calls, __ATOMIC_RELAXED);
     if (!(prof[5] == 64 && prof[6] == 64 && prof[8] >= 1 && prof[9] == 64 && bcasts_a < 64))
         fprintf(stderr, "T1(a) detail: cv_w=%llu cv_s=%llu sspin=%llu main_w=%llu bcasts=%llu\n",
@@ -366,34 +376,39 @@ static void test_wave19_sleep_spin(void) {
           __atomic_load_n(&g_real_pc_broadcast_calls, __ATOMIC_RELAXED) >= 1u &&
           __atomic_load_n(&g_host.thread.sleeping[0], __ATOMIC_ACQUIRE) == 0u);
 
-    /* T1(c) (kills M3): g_kernel_spin=0 MUST never spin in sleep_nl (sleep_spin_hits == 0). */
-    __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_real_pc_wait_calls, 0u, __ATOMIC_RELAXED);
-    kernel_sync_profile_take(prof);
-    ready = 0;
-    wctx = (W19WaitCtx){th[0], hs[0], W19_M, W19_CV, -1, 8, &ready, 99u};
+    /* T1(c) and GW4. Only the spin releases klock before the final unlock. */
+    for (int mask = 0; mask <= 31; mask += mask ? 2 : 1) {
+        sleep_spin_attempts = 0;
+        __atomic_store_n(&g_kernel_spin, mask, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_real_pc_wait_calls, 0u, __ATOMIC_RELAXED);
+        kernel_sync_profile_take(prof);
+        ready = 0;
+        wctx = (W19WaitCtx){th[0], hs[0], W19_M, W19_CV, -1, 8, &ready, 99u};
 #ifdef _WIN32
-    wt = CreateThread(NULL, 0, w19_wait_thread, &wctx, 0, NULL);
-    CHECK(wt != NULL);
+        wt = CreateThread(NULL, 0, w19_wait_thread, &wctx, 0, NULL);
+        CHECK(wt != NULL);
 #else
-    CHECK(!pthread_create(&wt, NULL, w19_wait_thread, &wctx));
+        CHECK(!pthread_create(&wt, NULL, w19_wait_thread, &wctx));
 #endif
-    for (int r = 1; r <= wctx.rounds; r++) {
-        __atomic_store_n(&g_w19_entered, 0, __ATOMIC_RELEASE);
-        snx_st_le32(g_mem + W19_M, hs[0]);
-        __atomic_store_n(&ready, r * 2 - 1, __ATOMIC_RELEASE);
-        while (!__atomic_load_n(&g_w19_entered, __ATOMIC_ACQUIRE)) kernel_cpu_pause();
-        CHECK(svc_signal_cv(W19_CV, 1) == 0);
-        while (__atomic_load_n(&ready, __ATOMIC_ACQUIRE) < r * 2) kernel_cpu_pause();
+        for (int r = 1; r <= wctx.rounds; r++) {
+            __atomic_store_n(&g_w19_entered, 0, __ATOMIC_RELEASE);
+            snx_st_le32(g_mem + W19_M, hs[0]);
+            __atomic_store_n(&ready, r * 2 - 1, __ATOMIC_RELEASE);
+            while (!__atomic_load_n(&g_w19_entered, __ATOMIC_ACQUIRE)) kernel_cpu_pause();
+            CHECK(svc_signal_cv(W19_CV, 1) == 0);
+            while (__atomic_load_n(&ready, __ATOMIC_ACQUIRE) < r * 2) kernel_cpu_pause();
+        }
+#ifdef _WIN32
+        WaitForSingleObject(wt, INFINITE);
+        CloseHandle(wt);
+#else
+        pthread_join(wt, NULL);
+#endif
+        kernel_sync_profile_take(prof);
+        CHECK(sleep_spin_attempts == (mask && !(mask & 4) ? 8u : 0u));
+        if (!sleep_spin_attempts)
+            CHECK(prof[8] == 0u && __atomic_load_n(&g_real_pc_wait_calls, __ATOMIC_RELAXED) >= 1u);
     }
-#ifdef _WIN32
-    WaitForSingleObject(wt, INFINITE);
-    CloseHandle(wt);
-#else
-    pthread_join(wt, NULL);
-#endif
-    kernel_sync_profile_take(prof);
-    CHECK(prof[8] == 0u && __atomic_load_n(&g_real_pc_wait_calls, __ATOMIC_RELAXED) >= 1u);
 
     /* T1(d): Game pause safety during spin (hold=1 exits spin, sets stopped=1, stays parked until hold=0). */
     __atomic_store_n(&g_kernel_spin, 1, __ATOMIC_RELEASE);

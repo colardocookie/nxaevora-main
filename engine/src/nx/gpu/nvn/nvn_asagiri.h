@@ -109,6 +109,10 @@ typedef enum {
 void nvn_asagiri_range_need_read(uint64_t address, uint64_t length);
 void nvn_asagiri_range_need_read_tagged(uint64_t address, uint64_t length, NvnAsagiriReadCaller caller);
 void nvn_asagiri_profile_note_inv_skip(int is_buf);
+extern int g_nvn_texel_defer;
+int nvn_asagiri_texel_owned(uint64_t cpu, uint64_t size, const uint64_t addresses[3]);
+int nvn_asagiri_texel_flush(uint64_t handle, uint32_t generation, uint64_t size, const uint64_t addresses[3]);
+void nvn_asagiri_texel_push(uint64_t address, uint64_t size);
 void nvn_asagiri_range_need_write(uint64_t address, uint64_t length);
 /* Reports a guest CPU span to Asagiri once for each GPU alias of the span, after gmmu_aliases returns. */
 void nvn_asagiri_range_need_read_cpu(uint64_t cpu_address, uint64_t length);

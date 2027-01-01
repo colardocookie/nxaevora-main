@@ -4,6 +4,7 @@
    guest cores they run on, events, shared memory. The kernel's own files share kernel_int.h */
 #ifndef SNX_KERNEL_H
 #define SNX_KERNEL_H
+#include "nx/thread_profile.h"
 #include "common/cpu/aarch64/cpu.h"
 #include "common/cpu/arm/arm.h"
 #include "nx/runtime/platform/plat.h"
@@ -209,21 +210,44 @@ void mem_report(char* out, int n);
    have changed */
 int svc_code_line(u64 addr, u64* code);
 
-/* Opt-in SNX_ARCEUS_KERNEL_SPIN: bounded cross-core pause spin in svcArbitrateLock (default 0). */
+/* Opt-in SNX_ARCEUS_KERNEL_SPIN mask (default 0). Bit 0 turns the set on, the other bits turn one site off:
+   2 core_wait_nl spin, 4 sleep_nl spin, 8 svcArbitrateLock spin, 16 svcWaitForAddress lockless fast path. */
 extern int g_kernel_spin;
+enum { KSPIN_ON = 1, KSPIN_NO_CORE = 2, KSPIN_NO_SLEEP = 4, KSPIN_NO_LOCK = 8, KSPIN_NO_ADDR = 16, KSPIN_MASK = 31 };
+/* 1 when the mask enables the site whose disable bit is off_bit. */
+static inline int kernel_spin_on(int off_bit) {
+    const int m = __atomic_load_n(&g_kernel_spin, __ATOMIC_RELAXED);
+    return (m & KSPIN_ON) != 0 && (m & off_bit) == 0;
+}
 static inline int kernel_spin_parse(const char* text, int* bad) {
     if (bad) *bad = 0;
     if (!text || !*text) return 0;
-    if (text[0] == '0' && text[1] == '\0') return 0;
-    if (text[0] == '1' && text[1] == '\0') return 1;
-    if (bad) *bad = 1;
-    return 0;
+    int v = 0;
+    for (const char* p = text; *p; p++) {
+        if (*p < '0' || *p > '9' || v > KSPIN_MASK) {
+            if (bad) *bad = 1;
+            return 0;
+        }
+        v = v * 10 + (*p - '0');
+    }
+    if (v == 0) return 0;
+    if (!(v & KSPIN_ON) || (v & ~KSPIN_MASK)) {
+        if (bad) *bad = 1;
+        return 0;
+    }
+    return v;
 }
 /* Host-only thread handle table helpers (GB1: never stored inside serialized struct KThread). */
 void kthread_set_self_handle(KThread* t, u32 handle);
 void kthread_rebuild_self_handles(void);
 /* Opt-in SVC/core counters (out[18]: lock[0..4], cv[5..7], sleep_spin/main[8..11], addr[12..14], core[15..17]). */
 void kernel_sync_profile_set(int on);
+int kernel_sdk_name(const KThread* t, char* out, int n);
+extern int (*kernel_profile_name)(const KThread*, char*, int);
+extern KThread* (*kernel_profile_current)(void);
+int kernel_profile_slot(const KThread* t);
+int kernel_profile_tls_slot(void);
+void kernel_profile_take(ThreadProfile* out);
 void kernel_sync_profile_take(u64 out[18]);
 
 #endif

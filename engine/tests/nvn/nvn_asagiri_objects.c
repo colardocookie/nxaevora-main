@@ -170,6 +170,7 @@ static void retire_submission(void) {
 
 static int retire_on_unlock;
 
+int pm_trylock_shared(PMutex* m) { (void)m; return 0; }
 void pm_lock_shared(PMutex* m) {
 #ifndef _WIN32
     if (concurrent) CHECK(!pthread_mutex_lock(&m->l));

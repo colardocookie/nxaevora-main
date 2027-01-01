@@ -753,9 +753,10 @@ int nvn_texture_level(const NvnTexture* t, uint32_t level, NvnTextureLevel* out)
 /* Copies the bytes [x_start, x_end) of the source rows [row_start, row_end) of slice z into the block linear bytes
    of one level (z = 0 for a 2D level). 0 with no write when z is outside the level depth, the region leaves the level
    or an offset would pass the size of the level. */
+/* Optional changed accumulates differences across slices. Initialize it to zero before the first slice. */
 int nvn_texture_write_rows(uint8_t* level_base, const NvnTextureLevel* lv, uint32_t x_start, uint32_t x_end,
                            uint32_t row_start, uint32_t row_end, const uint8_t* src, uint64_t src_stride,
-                           uint32_t z);
+                           uint32_t z, int* changed);
 /* The reverse of nvn_texture_write_rows: the bytes [x_start, x_end) of the block linear rows [row_start, row_end) of
    slice z of one level go to the linear rows of dst at dst_stride. 0 with no write when z is outside the level depth,
    the region leaves the level or an offset would pass the size of the level. */

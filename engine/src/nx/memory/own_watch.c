@@ -821,6 +821,15 @@ static int live_overlaps_locked(u64 lo, u64 hi) {
     return 0;
 }
 
+int own_watch_overlaps(u64 cpu, u64 size) {
+    if (!size || cpu > UINT64_MAX - size) return 1;
+    if (!__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return 0;
+    pm_lock(&ranges);
+    const int hit = landing_overlaps_locked(cpu, cpu + size) || live_overlaps_locked(cpu, cpu + size);
+    pm_unlock(&ranges);
+    return hit;
+}
+
 /* Caller holds ranges on entry; ranges is unlocked on return. Disjoint ranges
    land concurrently via landing_slots, while overlapping ranges and alias writes
    serialize on landing_cv. */

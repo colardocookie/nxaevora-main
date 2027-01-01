@@ -160,6 +160,8 @@ void kernel_sync_note_sleep_spin(void) {
 void kernel_sync_profile_set(int on) {
     __atomic_store_n(&g_kernel_sync_profile_on, on ? 1 : 0, __ATOMIC_RELEASE);
     if (!on) {
+        ThreadProfile discard;
+        kernel_profile_take(&discard);
         __atomic_store_n(&g_svc_lock_calls, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_svc_lock_spin_hits, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_svc_lock_sleeps, 0, __ATOMIC_RELAXED);
@@ -202,9 +204,27 @@ void kernel_sync_profile_take(u64 out[18]) {
     out[17] = __atomic_exchange_n(&g_core_wait_ns, 0, __ATOMIC_RELAXED);
 }
 
+static void sync_sample(int slot, u64 dt, int cv) {
+    if (slot < 0) return;
+    ThreadTimes* p = &g_host.thread.profile.threads[slot];
+    __atomic_fetch_add(&p->svc_n, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&p->svc_ns, dt, __ATOMIC_RELAXED);
+    if (cv) {
+        __atomic_fetch_add(&p->cv_n, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&p->cv_ns, dt, __ATOMIC_RELAXED);
+    }
+}
+
+static void sync_note_addr(const KThread* t, u64 t0) {
+    const u64 dt = plat_ns() - t0;
+    sync_sample(kernel_profile_slot(t), dt, 0);
+    __atomic_fetch_add(&g_svc_addr_ns, dt, __ATOMIC_RELAXED);
+}
+
 static inline void sync_note_lock_ns(const KThread* t, int prof, u64 t0) {
     if (!prof) return;
     const u64 dt = plat_ns() - t0;
+    sync_sample(kernel_profile_slot(t), dt, 0);
     __atomic_fetch_add(&g_svc_lock_ns, dt, __ATOMIC_RELAXED);
     if (kt_ix(t) == 1u) __atomic_fetch_add(&g_svc_main_lk_ns, dt, __ATOMIC_RELAXED);
 }
@@ -212,6 +232,7 @@ static inline void sync_note_lock_ns(const KThread* t, int prof, u64 t0) {
 static inline void sync_note_cv_ns(const KThread* t, int prof, u64 t0) {
     if (!prof) return;
     const u64 dt = plat_ns() - t0;
+    sync_sample(kernel_profile_slot(t), dt, 1);
     __atomic_fetch_add(&g_svc_cv_wait_ns, dt, __ATOMIC_RELAXED);
     if (kt_ix(t) == 1u) __atomic_fetch_add(&g_svc_main_cv_wait_ns, dt, __ATOMIC_RELAXED);
 }
@@ -235,7 +256,7 @@ u32 svc_arbitrate_lock(KThread* t, u32 owner, u64 addr, u32 tag) {
     const int prof = __atomic_load_n(&g_kernel_sync_profile_on, __ATOMIC_RELAXED);
     const u64 t0 = prof ? plat_ns() : 0;
     if (prof) __atomic_fetch_add(&g_svc_lock_calls, 1u, __ATOMIC_RELAXED);
-    if (__atomic_load_n(&g_kernel_spin, __ATOMIC_RELAXED)) {
+    if (kernel_spin_on(KSPIN_NO_LOCK)) {
         const u32 expected = owner | HANDLE_WAIT;
         const u32* wp = uword(addr);
         if (word_load(wp) != expected) {
@@ -288,13 +309,16 @@ u32 svc_arbitrate_unlock(u64 addr) {
     KThread* n;
     int more;
     R_TRY(check_word(addr));
-    if (__atomic_load_n(&g_kernel_sync_profile_on, __ATOMIC_RELAXED))
+    const int prof = __atomic_load_n(&g_kernel_sync_profile_on, __ATOMIC_RELAXED);
+    const u64 t0 = prof ? plat_ns() : 0;
+    if (prof)
         __atomic_fetch_add(&g_svc_unlock_calls, 1u, __ATOMIC_RELAXED);
     pm_lock(&g_host.kernel.klock);
     n = mutex_next_nl(addr, &more);
     word_store(uword(addr), mutex_tag(n, more));
     if (n) wake(n, 0);
     pm_unlock(&g_host.kernel.klock);
+    if (prof) sync_sample(kernel_profile_tls_slot(), plat_ns() - t0, 0);
     R_SUCCEED();
 }
 
@@ -361,7 +385,14 @@ u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout) {
     t->wait_tag = tag;
     t->wait_svc = WAIT_SVC_CV;
     list_add(wait_list(t), t);
-    r = cv_finish_nl(t, sleep_nl(t, timeout));
+    const u32 ix = kt_ix(t) - 1u;
+    if (prof) g_host.thread.signal_ns[ix] = 0;
+    const int woke = sleep_nl(t, timeout);
+    /* Both spin and parked returns still hold klock here. */
+    if (prof && woke && g_host.thread.signal_ns[ix]) {
+        g_host.thread.resume_ns[ix] = plat_ns();
+    }
+    r = cv_finish_nl(t, woke);
     pm_unlock(&g_host.kernel.klock);
     sync_note_cv_ns(t, prof, t0);
     return r;
@@ -372,7 +403,9 @@ u32 svc_signal_cv(u64 key, i32 count) {
     KThread* w;
     u32* l;
     i32 n = 0;
-    if (__atomic_load_n(&g_kernel_sync_profile_on, __ATOMIC_RELAXED))
+    const int prof = __atomic_load_n(&g_kernel_sync_profile_on, __ATOMIC_RELAXED);
+    const u64 t0 = prof ? plat_ns() : 0;
+    if (prof)
         __atomic_fetch_add(&g_svc_cv_signals, 1u, __ATOMIC_RELAXED);
     key &= ~3ull;
     l = wait_list_for(3, key);
@@ -380,11 +413,13 @@ u32 svc_signal_cv(u64 key, i32 count) {
     while ((count <= 0 || n < count) && (w = list_best(*l, 1, key)) != NULL) {
         list_del(l, w);
         w->wait_kind = 0;
+        if (prof) g_host.thread.signal_ns[kt_ix(w) - 1u] = plat_ns();
         cv_take_mutex_nl(w);
         n++;
     }
     if (!list_best(*l, 1, key) && key <= AS_SIZE - 4) word_store(uword(key), 0u);
     pm_unlock(&g_host.kernel.klock);
+    if (prof) sync_sample(kernel_profile_tls_slot(), plat_ns() - t0, 0);
     R_SUCCEED();
 }
 
@@ -409,10 +444,10 @@ u32 svc_wait_addr(KThread* t, u64 addr, u32 type, i32 value, i64 timeout) {
     const u64 t0 = prof ? plat_ns() : 0;
     if (prof) __atomic_fetch_add(&g_svc_addr_waits, 1u, __ATOMIC_RELAXED);
     p = uword(addr);
-    if (__atomic_load_n(&g_kernel_spin, __ATOMIC_RELAXED) && type != 1u) {
+    if (kernel_spin_on(KSPIN_NO_ADDR) && type != 1u) {
         const u32 fast_cur = word_load(p);
         if (type == 2u ? (i32)fast_cur != value : (i32)fast_cur >= value) {
-            if (prof) __atomic_fetch_add(&g_svc_addr_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+            if (prof) sync_note_addr(t, t0);
             R_THROW(R_BADSTATE);
         }
     }
@@ -422,12 +457,12 @@ u32 svc_wait_addr(KThread* t, u64 addr, u32 type, i32 value, i64 timeout) {
         while ((i32)cur < value && !word_cas(p, &cur, cur - 1u, 1)) {}
     if (type == 2 ? (i32)cur != value : (i32)cur >= value) {
         pm_unlock(&g_host.kernel.klock);
-        if (prof) __atomic_fetch_add(&g_svc_addr_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+        if (prof) sync_note_addr(t, t0);
         R_THROW(R_BADSTATE);
     }
     if (!timeout) {
         pm_unlock(&g_host.kernel.klock);
-        if (prof) __atomic_fetch_add(&g_svc_addr_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+        if (prof) sync_note_addr(t, t0);
         R_THROW(R_TIMEOUT);
     }
     __atomic_store_n(&t->woken, 0, __ATOMIC_RELEASE);
@@ -437,7 +472,7 @@ u32 svc_wait_addr(KThread* t, u64 addr, u32 type, i32 value, i64 timeout) {
     list_add(wait_list(t), t);
     r = addr_finish_nl(t, sleep_nl(t, timeout));
     pm_unlock(&g_host.kernel.klock);
-    if (prof) __atomic_fetch_add(&g_svc_addr_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+    if (prof) sync_note_addr(t, t0);
     return r;
 }
 /* svcSignalToAddress (Eden's KAddressArbiter::Signal, SignalAndIncrementIfEqual and
@@ -451,7 +486,9 @@ u32 svc_signal_addr(u64 addr, u32 type, i32 value, i32 count) {
     u32* p;
     R_TRY(check_word(addr));
     R_UNLESS(type <= 2, R_BADENUM);
-    if (__atomic_load_n(&g_kernel_sync_profile_on, __ATOMIC_RELAXED))
+    const int prof = __atomic_load_n(&g_kernel_sync_profile_on, __ATOMIC_RELAXED);
+    const u64 t0 = prof ? plat_ns() : 0;
+    if (prof)
         __atomic_fetch_add(&g_svc_addr_signals, 1u, __ATOMIC_RELAXED);
     p = uword(addr);
     l = wait_list_for(4, addr);
@@ -475,6 +512,7 @@ u32 svc_signal_addr(u64 addr, u32 type, i32 value, i32 count) {
             cur = word_load(p);
         if (cur != (u32)value) {
             pm_unlock(&g_host.kernel.klock);
+            if (prof) sync_sample(kernel_profile_tls_slot(), plat_ns() - t0, 0);
             R_THROW(R_BADSTATE);
         }
     }
@@ -485,6 +523,7 @@ u32 svc_signal_addr(u64 addr, u32 type, i32 value, i32 count) {
         n++;
     }
     pm_unlock(&g_host.kernel.klock);
+    if (prof) sync_sample(kernel_profile_tls_slot(), plat_ns() - t0, 0);
     R_SUCCEED();
 }
 

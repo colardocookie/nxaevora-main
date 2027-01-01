@@ -117,7 +117,11 @@ void snx_save_before_exit(void) {}
 void snx_fpcr_apply(CPU* c) { (void)c; }
 void pm_init(PMutex* m) { pthread_mutex_init(&m->l, NULL); }
 void pm_lock(PMutex* m) { pthread_mutex_lock(&m->l); }
-void pm_unlock(PMutex* m) { pthread_mutex_unlock(&m->l); }
+static _Thread_local int unlocks;
+void pm_unlock(PMutex* m) {
+    if (m == &g_host.thread.core_lk) unlocks++;
+    pthread_mutex_unlock(&m->l);
+}
 void pc_init(PCond* c) { pthread_cond_init(&c->c, NULL); }
 void pc_signal(PCond* c) { pthread_cond_signal(&c->c); }
 void pc_broadcast(PCond* c) { pthread_cond_broadcast(&c->c); }
@@ -278,11 +282,14 @@ typedef struct {
     int* phase;
 } W20CoreWaitCtx;
 
+static int core_spin_attempts;
 static void* w20_core_waiter(void* p) {
     W20CoreWaitCtx* ctx = (W20CoreWaitCtx*)p;
     for (int r = 1; r <= ctx->rounds; r++) {
         while (__atomic_load_n(ctx->phase, __ATOMIC_ACQUIRE) < r * 2 - 1) kernel_cpu_pause();
+        unlocks = 0;
         core_enter(ctx->t);
+        core_spin_attempts += unlocks - 1;
         core_leave(ctx->t);
         __atomic_store_n(ctx->phase, r * 2, __ATOMIC_RELEASE);
     }
@@ -543,8 +550,10 @@ int main(void) {
         while (!__atomic_load_n(&g[2].t->stopped, __ATOMIC_SEQ_CST)) sched_yield();
         g[3].t->state = 0; /* the fourth isn't started yet */
         CHECK(kernel_hold(2000) == 0, "the pause holds");
-        CHECK(g[0].t->stopped == 2 && g[1].t->stopped == 2 && g[2].t->stopped == 1,
-              "stopped at a poll, at a poll, blocked: %d %d %d", g[0].t->stopped, g[1].t->stopped, g[2].t->stopped);
+#define STOPPED(i) __atomic_load_n(&g[i].t->stopped, __ATOMIC_SEQ_CST)
+#define STEPS(i) __atomic_load_n(&g[i].steps, __ATOMIC_SEQ_CST)
+        CHECK(STOPPED(0) == 2 && STOPPED(1) == 2 && STOPPED(2) == 1,
+              "stopped at a poll, at a poll, blocked: %d %d %d", STOPPED(0), STOPPED(1), STOPPED(2));
         for (int i = 0; i < 3; i++) seen[i] = __atomic_load_n(&g[i].steps, __ATOMIC_SEQ_CST);
         pm_lock(&g[2].m); /* the blocked one's wait ends */
         g[2].signaled = 1;
@@ -554,20 +563,19 @@ int main(void) {
             struct timespec pause = {0, 30000000};
             nanosleep(&pause, NULL);
         }
-        CHECK(seen[0] && seen[1] && seen[0] == g[0].steps && seen[1] == g[1].steps && !g[2].steps,
-              "nothing ran while paused: %llu %llu %llu", (unsigned long long)g[0].steps,
-              (unsigned long long)g[1].steps, (unsigned long long)g[2].steps);
-        CHECK(g[2].t->stopped == 2, "the woken one waits at a hold point: %d", g[2].t->stopped);
+        CHECK(seen[0] && seen[1] && seen[0] == STEPS(0) && seen[1] == STEPS(1) && !STEPS(2),
+              "nothing ran while paused: %llu %llu %llu", (unsigned long long)STEPS(0),
+              (unsigned long long)STEPS(1), (unsigned long long)STEPS(2));
+        CHECK(STOPPED(2) == 2, "the woken one waits at a hold point: %d", STOPPED(2));
         kernel_release();
-        for (int i = 0; i < 2000 && !(__atomic_load_n(&g[2].steps, __ATOMIC_SEQ_CST) &&
-                                      __atomic_load_n(&g[0].steps, __ATOMIC_SEQ_CST) +
-                                              __atomic_load_n(&g[1].steps, __ATOMIC_SEQ_CST) >
-                                          seen[0] + seen[1]);
-             i++) {
+        for (int i = 0; i < 2000 && !(STEPS(2) &&
+                                      STEPS(0) + STEPS(1) > seen[0] + seen[1]); i++) {
             struct timespec pause = {0, 1000000};
             nanosleep(&pause, NULL);
         }
-        CHECK(g[2].steps == 1 && g[0].steps + g[1].steps > seen[0] + seen[1], "everything goes on after the pause");
+        CHECK(STEPS(2) == 1 && STEPS(0) + STEPS(1) > seen[0] + seen[1], "everything goes on after the pause");
+#undef STEPS
+#undef STOPPED
         for (int i = 0; i < 3; i++) __atomic_store_n(&g[i].stop, 1, __ATOMIC_SEQ_CST);
         for (int i = 0; i < 3; i++) pthread_join(gh[i], NULL);
         for (int i = 0; i < 3; i++) g[i].t->state = 2;
@@ -620,6 +628,10 @@ int main(void) {
         __atomic_store_n(&g_core_spin_hits, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&g_core_wait_ns, 0u, __ATOMIC_RELAXED);
 
+        strcpy(t1->name, "MainThread");
+        t1->prio = 43;
+        g_host.thread.signal_ns[1] = plat_ns() - 100;
+        g_host.thread.resume_ns[1] = g_host.thread.signal_ns[1] + 50;
         /* T3(a) (kills M4): short core handoff with g_kernel_spin=1 wakes via spin. */
         __atomic_store_n(&g_kernel_spin, 1, __ATOMIC_RELEASE);
         int phase = 0;
@@ -634,6 +646,12 @@ int main(void) {
             while (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) < r * 2) kernel_cpu_pause();
         }
         pthread_join(wth, NULL);
+        ThreadProfile sample;
+        kernel_profile_take(&sample);
+        CHECK(sample.threads[PROF_MAIN].core_n == 64 && sample.threads[PROF_MAIN].core_ns &&
+              sample.pre_n == 64 && sample.pre_ns && sample.wake_n == 1 && sample.signal_ns == 50 && sample.resume_ns,
+              "GW5 core and wake attribution");
+        t1->prio = 44;
         const u64 spin_a = __atomic_load_n(&g_core_spin_hits, __ATOMIC_RELAXED);
         const u64 waits_a = __atomic_load_n(&g_core_wait_calls, __ATOMIC_RELAXED);
         CHECK(waits_a == 64u && spin_a >= 1u, "T3(a) core_wait spin: waits=%llu spin_hits=%llu",
@@ -654,26 +672,32 @@ int main(void) {
               "T3(b) core_sleeping: saw=%u after=%u", (unsigned)saw_sleep,
               (unsigned)__atomic_load_n(&g_host.thread.core_sleeping[1], __ATOMIC_ACQUIRE));
 
-        /* T3(c): g_kernel_spin=0 MUST never spin in core_wait_nl (core_spin_hits == 0). */
-        __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_core_wait_calls, 0u, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_core_spin_hits, 0u, __ATOMIC_RELAXED);
-        phase = 0;
-        wctx = (W20CoreWaitCtx){t1, 8, &phase};
-        CHECK(!pthread_create(&wth, NULL, w20_core_waiter, &wctx), "T3(c) spawn waiter");
-        for (int r = 1; r <= wctx.rounds; r++) {
-            core_enter(t0);
-            __atomic_store_n(&phase, r * 2 - 1, __ATOMIC_RELEASE);
-            while (__atomic_load_n(&t1->on_core, __ATOMIC_ACQUIRE) != -2) kernel_cpu_pause();
-            core_leave(t0);
-            while (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) < r * 2) kernel_cpu_pause();
+        /* The extra core_lk release observes spin attempts even when the handoff misses the budget. */
+        for (int mask = 0; mask <= 31; mask += mask ? 2 : 1) {
+            core_spin_attempts = 0;
+            __atomic_store_n(&g_kernel_spin, mask, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_core_wait_calls, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_core_spin_hits, 0u, __ATOMIC_RELAXED);
+            phase = 0;
+            wctx = (W20CoreWaitCtx){t1, 8, &phase};
+            CHECK(!pthread_create(&wth, NULL, w20_core_waiter, &wctx), "T3(c) spawn waiter");
+            for (int r = 1; r <= wctx.rounds; r++) {
+                core_enter(t0);
+                __atomic_store_n(&phase, r * 2 - 1, __ATOMIC_RELEASE);
+                while (__atomic_load_n(&t1->on_core, __ATOMIC_ACQUIRE) != -2) kernel_cpu_pause();
+                core_leave(t0);
+                while (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) < r * 2) kernel_cpu_pause();
+            }
+            pthread_join(wth, NULL);
+            CHECK(core_spin_attempts == (mask && !(mask & 2) ? 8 : 0), "core attempts for mask %d", mask);
+            if (core_spin_attempts) continue;
+            CHECK(__atomic_load_n(&g_core_wait_calls, __ATOMIC_RELAXED) == 8u &&
+                      __atomic_load_n(&g_core_spin_hits, __ATOMIC_RELAXED) == 0u,
+                  "T3(c) spin off: waits=%llu spin_hits=%llu",
+                  (unsigned long long)__atomic_load_n(&g_core_wait_calls, __ATOMIC_RELAXED),
+                  (unsigned long long)__atomic_load_n(&g_core_spin_hits, __ATOMIC_RELAXED));
         }
-        pthread_join(wth, NULL);
-        CHECK(__atomic_load_n(&g_core_wait_calls, __ATOMIC_RELAXED) == 8u &&
-                  __atomic_load_n(&g_core_spin_hits, __ATOMIC_RELAXED) == 0u,
-              "T3(c) spin off: waits=%llu spin_hits=%llu",
-              (unsigned long long)__atomic_load_n(&g_core_wait_calls, __ATOMIC_RELAXED),
-              (unsigned long long)__atomic_load_n(&g_core_spin_hits, __ATOMIC_RELAXED));
+        __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_kernel_sync_profile_on, 0, __ATOMIC_RELEASE);
     }
 

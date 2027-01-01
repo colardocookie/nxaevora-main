@@ -4,8 +4,11 @@
    frame submission path. The remaining callbacks are stubs until later units. */
 #include "nx/gpu/nvn/nvn_asagiri.h"
 
+int g_nvn_texel_defer;
+
 #if defined(SNX_HAVE_ASAGIRI) && SNX_HAVE_ASAGIRI
 #include <asagiri/asagiri.h>
+#include "nx/gpu/nvn/nvn_list_profile.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1566,6 +1569,7 @@ static void asagiri_cb_command_buffers_ready(void* user_data, uint64_t sync_toke
     if (result != VK_SUCCESS) fatal("vulkan: Asagiri's command buffer submission failed (result %d)", (int)result);
 }
 
+static void texel_drain(asagiri* instance);
 static asagiri_result asagiri_cb_submit_readback(void* user_data, asagiri_vulkan_handle command_buffer,
                                                  asagiri_vulkan_handle fence) {
     (void)user_data;
@@ -1577,6 +1581,8 @@ static asagiri_result asagiri_cb_submit_readback(void* user_data, asagiri_vulkan
         WARN("asagiri: submit_readback refused: Vulkan device or graphics queue is missing\n");
         return ASAGIRI_RESULT_UNSUPPORTED;
     }
+    asagiri* instance = asagiri_instance_load();
+    if (instance) texel_drain(instance);
     const VkCommandBuffer cbs[1] = {(VkCommandBuffer)(uintptr_t)command_buffer};
     const VkResult result = vk_submit_external_cbs(cbs, 1u, (VkFence)(uintptr_t)fence);
     if (result == VK_SUCCESS) return ASAGIRI_RESULT_OK;
@@ -1634,7 +1640,7 @@ typedef struct {
     uint32_t generation;
     uint32_t wseen;
     uint8_t has_hash;
-    uint8_t is_atlas_candidate;
+    uint8_t is_atlas_candidate, flush_dirty;
 } AsagiriTexWatchEntry;
 
 /* Leaf-only lock: never acquired while holding objs_lock or vk_lock, and never held across
@@ -1649,6 +1655,140 @@ static const u8** g_tex_watch_hosts;
 static u64* g_tex_watch_lens;
 static uint8_t* g_tex_watch_dirty;
 static size_t g_tex_watch_snap_cap;
+
+static asagiri* asagiri_range_admit(void);
+static void asagiri_range_leave(void);
+static void asagiri_range_send_admitted(asagiri*, uint64_t, uint64_t, int);
+
+enum { TEXEL_CAP = 256 };
+typedef struct { u64 address, size; } TexelRange;
+typedef struct { u64 sequence; TexelRange range; } TexelSlot;
+static TexelSlot g_texel_ring[TEXEL_CAP];
+static PMutex g_texel_drain_lock = PMUTEX_INIT;
+static u64 g_texel_head, g_texel_tail, g_texel_ticket, g_texel_done;
+
+/* A sticky bit per 64 KiB region, folded for large address spaces. Collisions and stale GPU reports
+   only force extra notices. Track CPU aliases as well as the reported GPU address until teardown. */
+static u64 g_texel_gpu[1u << 16];
+static int texel_gpu_pages(u64 address, u64 size, int mark) {
+    if (!size || address > UINT64_MAX - size) return 1;
+    const u64 last = (address + size - 1) >> 16;
+    for (u64 page = address >> 16; page <= last; page++) {
+        u64* word = &g_texel_gpu[(page >> 6) & 65535u];
+        const u64 bit = UINT64_C(1) << (page & 63u);
+        if (mark) __atomic_fetch_or(word, bit, __ATOMIC_RELEASE);
+        else if (__atomic_load_n(word, __ATOMIC_ACQUIRE) & bit) return 1;
+    }
+    return 0;
+}
+
+int nvn_asagiri_texel_owned(u64 cpu, u64 size, const u64 addresses[3]) {
+    if (!cpu || own_watch_overlaps(cpu, size) || texel_gpu_pages(cpu, size, 0)) return 1;
+    for (int i = 0; i < 3; i++)
+        if (addresses[i] && texel_gpu_pages(addresses[i], size, 0)) return 1;
+    return 0;
+}
+
+static void texel_init(int enabled) {
+    if (enabled) {
+        for (u64 i = 0; i < TEXEL_CAP; i++) g_texel_ring[i].sequence = i;
+        g_texel_head = g_texel_tail = g_texel_ticket = g_texel_done = 0;
+        for (size_t i = 0; i < sizeof g_texel_gpu / sizeof *g_texel_gpu; i++)
+            __atomic_store_n(&g_texel_gpu[i], 0, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_nvn_texel_defer, enabled, __ATOMIC_RELEASE);
+}
+
+/* Snapshot a finite prefix. Never skip a publication hole. Tickets order delivery after unlocking
+   and make even an empty reader wait for ranges another consumer has already copied out. */
+static void texel_drain_to(asagiri* instance, const TexelRange* overflow) {
+    const u64 target = __atomic_load_n(&g_texel_tail, __ATOMIC_ACQUIRE);
+    for (;;) {
+        TexelRange batch[64];
+        unsigned n = 0;
+        pm_lock(&g_texel_drain_lock);
+        while (g_texel_head < target && n < 64) {
+            TexelSlot* slot = &g_texel_ring[g_texel_head % TEXEL_CAP];
+            if (__atomic_load_n(&slot->sequence, __ATOMIC_ACQUIRE) != g_texel_head + 1) break;
+            batch[n++] = slot->range;
+            __atomic_store_n(&slot->sequence, g_texel_head + TEXEL_CAP, __ATOMIC_RELEASE);
+            g_texel_head++;
+        }
+        const int complete = g_texel_head >= target;
+        const u64 ticket = g_texel_ticket++;
+        pm_unlock(&g_texel_drain_lock);
+        while (__atomic_load_n(&g_texel_done, __ATOMIC_ACQUIRE) != ticket) asagiri_wait_step();
+        for (unsigned i = 0; i < n; i++)
+            asagiri_range_send_admitted(instance, batch[i].address, batch[i].size, 1);
+        if (complete && overflow)
+            asagiri_range_send_admitted(instance, overflow->address, overflow->size, 1);
+        __atomic_store_n(&g_texel_done, ticket + 1, __ATOMIC_RELEASE);
+        if (complete) return;
+        if (!n) asagiri_wait_step();
+    }
+}
+
+static void texel_drain(asagiri* instance) {
+    if (__atomic_load_n(&g_nvn_texel_defer, __ATOMIC_RELAXED)) texel_drain_to(instance, NULL);
+}
+
+void nvn_asagiri_texel_push(u64 address, u64 size) {
+    asagiri* instance = asagiri_range_admit();
+    if (!instance) return;
+    const TexelRange range = {address, size};
+    u64 pos = __atomic_load_n(&g_texel_tail, __ATOMIC_RELAXED);
+    for (;;) {
+        TexelSlot* slot = &g_texel_ring[pos % TEXEL_CAP];
+        const u64 seq = __atomic_load_n(&slot->sequence, __ATOMIC_ACQUIRE);
+        if (seq < pos) {
+            texel_drain_to(instance, &range);
+            break;
+        }
+        if (seq > pos) {
+            pos = __atomic_load_n(&g_texel_tail, __ATOMIC_RELAXED);
+            continue;
+        }
+        if (!__atomic_compare_exchange_n(&g_texel_tail, &pos, pos + 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+        slot->range = range;
+        __atomic_store_n(&slot->sequence, pos + 1, __ATOMIC_RELEASE);
+        break;
+    }
+    asagiri_range_leave();
+}
+
+int nvn_asagiri_texel_flush(u64 handle, u32 generation, u64 size, const u64 addresses[3]) {
+    int found = 0;
+    pm_lock(&g_tex_watch_lock);
+    for (size_t i = 0; i < g_tex_watch_len; i++) {
+        AsagiriTexWatchEntry* w = &g_tex_watch[i];
+        if (w->tex_handle != handle || w->generation != generation || w->size != size) continue;
+        found = 1;
+        for (int j = 0; j < 3; j++)
+            if (addresses[j] && addresses[j] != w->gva && addresses[j] != w->alias_gva) found = 0;
+        if (found) __atomic_store_n(&w->flush_dirty, 1, __ATOMIC_RELEASE);
+        break;
+    }
+    pm_unlock(&g_tex_watch_lock);
+    return found;
+}
+
+/* Teardown and snapshot allocation failure cannot rely on another prepare. Copy each explicit
+   flush out of the leaf lock before issuing its bounded notices. */
+static void texel_flush_remaining(asagiri* instance) {
+    if (!__atomic_load_n(&g_nvn_texel_defer, __ATOMIC_RELAXED)) return;
+    const size_t limit = __atomic_load_n(&g_tex_watch_count, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; i < limit; i++) {
+        AsagiriTexWatchEntry item = {0};
+        pm_lock(&g_tex_watch_lock);
+        if (i < g_tex_watch_len && __atomic_exchange_n(&g_tex_watch[i].flush_dirty, 0, __ATOMIC_ACQ_REL)) {
+            item = g_tex_watch[i];
+            g_tex_watch[i].has_hash = 0;
+        }
+        pm_unlock(&g_tex_watch_lock);
+        if (item.gva) asagiri_range_send_admitted(instance, item.gva, item.size, 1);
+        if (item.alias_gva) asagiri_range_send_admitted(instance, item.alias_gva, item.size, 1);
+    }
+}
 
 static void asagiri_tex_watch_free_all(void) {
     pm_lock(&g_tex_watch_lock);
@@ -1863,6 +2003,11 @@ static void asagiri_rb_profile_frame_tick(void) {
     NvnGtProfile gt = {0};
     nvn_gt_profile_take(&gt, asagiri_mono_ns());
     const double inv_f = frames ? 1.0 / (double)frames : 1.0;
+    const ThreadProfile* kp = &gt.kernel;
+#define THR_FMT "nvn_n=%.1f nvn_us=%.1f svc_n=%.1f svc_us=%.1f core_n=%.1f core_us=%.1f cv_n=%.1f cv_us=%.1f"
+#define THR(i) gt.nvn_n[i] * inv_f, gt.nvn_ns[i] * inv_f / 1000., kp->threads[i].svc_n * inv_f, \
+    kp->threads[i].svc_ns * inv_f / 1000., kp->threads[i].core_n * inv_f, kp->threads[i].core_ns * inv_f / 1000., \
+    kp->threads[i].cv_n * inv_f, kp->threads[i].cv_ns * inv_f / 1000.
     LOG("asagiri-rb-profile: frames=%llu rb_calls=%llu all=%llu flush_bulk=%llu mempool_inv=%llu "
         "buf_inv=%llu own_watch_acq=%llu gmem_read=%llu other=%llu total_entries=%llu inv_skip=%llu/%llu "
         "lazy_sync_us=%.1f(ww=%.1f inv=%.1f sub=%.1f dirty=%.1f inv_c=%.1f) lazy_pub_us=%.1f(ow=%.1f ww=%.1f) "
@@ -1873,8 +2018,12 @@ static void asagiri_rb_profile_frame_tick(void) {
         "gt_cat(buf=%.1f tex=%.1f prog=%.1f st=%.1f draw=%.1f call=%.1f copy=%.1f ctrl=%.1f sync=%.1f oth=%.1f) "
         "svc_lk(calls=%.1f spin=%.1f sleep=%.1f unlk=%.1f us=%.1f main_us=%.1f) "
         "svc_cv(w=%.1f s=%.1f us=%.1f main_w=%.1f main_us=%.1f sspin=%.1f) "
-        "svc_addr(w=%.1f s=%.1f us=%.1f) core_w(n=%.1f spin=%.1f us=%.1f) "
-        "tex_w(n=%llu inv=%.1f fp=%.1f us=%.1f)\n",
+        "svc_addr(w=%.1f s=%.1f us=%.1f) core_w(n=%.1f spin=%.1f us=%.1f "
+        "main_n=%.1f main_us=%.1f pre_n=%.1f pre_us=%.1f) "
+        "tex_w(n=%llu inv=%.1f fp=%.1f us=%.1f tx_n=%.1f tx_kb=%.1f tx_us=%.1f) "
+        "gt_n(call=%.1f copy=%.1f ctrl=%.1f st=%.1f end=%.1f) ll(ex_n=%.1f ex_hold_us=%.1f sh_wait_us=%.1f) "
+        "cv_lat(main_n=%.1f main_sig_us=%.1f main_core_us=%.1f) "
+        "thr(MainThread " THR_FMT ") thr(JobThread1 " THR_FMT ") thr(JobThread2 " THR_FMT ")\n",
         (unsigned long long)frames, (unsigned long long)total, (unsigned long long)all, (unsigned long long)c_flush,
         (unsigned long long)c_mp, (unsigned long long)c_buf, (unsigned long long)c_acq, (unsigned long long)c_gmem,
         (unsigned long long)c_other, (unsigned long long)entries, (unsigned long long)skip_mp,
@@ -1902,8 +2051,17 @@ static void asagiri_rb_profile_frame_tick(void) {
         (double)gt.svc_main_cv_waits * inv_f, (double)gt.svc_main_cv_wait_ns * inv_f / 1000.0,
         (double)gt.svc_sleep_spin_hits * inv_f, (double)gt.svc_addr_waits * inv_f, (double)gt.svc_addr_signals * inv_f,
         (double)gt.svc_addr_ns * inv_f / 1000.0, (double)gt.core_waits * inv_f, (double)gt.core_spin_hits * inv_f,
-        (double)gt.core_wait_ns * inv_f / 1000.0, (unsigned long long)tex_w_n, (double)tex_w_inv * inv_f,
-        (double)tex_w_fp * inv_f, (double)tex_w_ns * inv_f / 1000.0);
+        (double)gt.core_wait_ns * inv_f / 1000.0, kp->threads[PROF_MAIN].core_n * inv_f,
+        kp->threads[PROF_MAIN].core_ns * inv_f / 1000., kp->pre_n * inv_f, kp->pre_ns * inv_f / 1000.,
+        (unsigned long long)tex_w_n, (double)tex_w_inv * inv_f,
+        (double)tex_w_fp * inv_f, (double)tex_w_ns * inv_f / 1000.0,
+        gt.tx_n * inv_f, gt.tx_bytes * inv_f / 1024., gt.tx_ns * inv_f / 1000.,
+        gt.cat_n[NVN_GT_CAT_CALL] * inv_f, gt.cat_n[NVN_GT_CAT_COPY] * inv_f, gt.cat_n[NVN_GT_CAT_CTRL] * inv_f,
+        gt.cat_n[NVN_GT_CAT_STATE] * inv_f, gt.end_n * inv_f, gt.ex_n * inv_f, gt.ex_ns * inv_f / 1000.,
+        gt.sh_ns * inv_f / 1000., kp->wake_n * inv_f, kp->signal_ns * inv_f / 1000., kp->resume_ns * inv_f / 1000.,
+        THR(PROF_MAIN), THR(PROF_JOB1), THR(PROF_JOB2));
+#undef THR
+#undef THR_FMT
 }
 
 /* Legacy Vulkan dirty-page tables are unused while Asagiri owns GPU replay; defer to one
@@ -1924,6 +2082,7 @@ static void asagiri_flush_skipped_gmem(void) {
 /* The submitter retains the instance until every watch has landed. Direct host memory access here must
    bypass own_acquire, including when the guest read that called us already holds a renderer lock. */
 static int asagiri_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    texel_drain(ctx);
     const asagiri_range range = {.size = sizeof range, .version = ASAGIRI_INTERFACE_VERSION,
                                  .address = gva, .length = size};
     u64 current = 0;
@@ -1937,6 +2096,7 @@ static int asagiri_land(void* ctx, u64 gva, u64 cpu, u64 size) {
 }
 
 static int asagiri_land_all(void* ctx, const OwnWatchSpan* spans, size_t count) {
+    texel_drain(ctx);
     const asagiri_range range = {.size = (uint32_t)sizeof range,
                                  .version = ASAGIRI_INTERFACE_VERSION,
                                  .address = ASAGIRI_RANGE_ALL_ADDRESS,
@@ -1954,6 +2114,7 @@ typedef struct {
 
 static int asagiri_land_bulk_common(asagiri* instance, NvnAsagiriReadCaller caller, const OwnWatchSpan* spans,
                                     size_t count, u64 range_gva, u64 range_len) {
+    texel_drain(instance);
     if (!instance || !spans || !count) return 0;
     const int is_all = range_gva == ASAGIRI_RANGE_ALL_ADDRESS && range_len == ASAGIRI_RANGE_ALL_LENGTH;
     int contiguous = is_all;
@@ -1996,10 +2157,13 @@ static void asagiri_cb_range_gpu_written(void* user_data, uint64_t address, uint
     asagiri* instance = asagiri_instance_load();
     if (!instance || !address || !length || address > UINT64_MAX - length ||
         length > (UINT64_C(1) << GMMU_ADDRESS_SPACE_BITS)) return;
+    const int defer = __atomic_load_n(&g_nvn_texel_defer, __ATOMIC_RELAXED);
+    if (defer) texel_gpu_pages(address, length, 1);
     while (length) {
         u64 cpu = 0;
         u64 n = gmmu_run(address, length, &cpu);
         if (n) {
+            if (defer) texel_gpu_pages(cpu, n, 1);
             own_watch_write(cpu, n, address, asagiri_land, instance);
         } else {
             n = GMMU_PAGE_SIZE - (address & GMMU_PAGE_MASK);
@@ -2104,9 +2268,11 @@ int nvn_asagiri_start(void) {
         pc_init(&g_asagiri_present_done);
         cond_initialized = 1;
     }
+    const char* defer = getenv("SNX_ARCEUS_ASAGIRI_TEXEL_DEFER");
+    texel_init(defer && !strcmp(defer, "1"));
     g_asagiri_profile_on = asagiri_profile_env_on();
     own_watch_profile_set(g_asagiri_profile_on);
-    nvn_gt_profile_set(g_asagiri_profile_on, asagiri_mono_ns());
+    nvn_gt_profile_set(g_asagiri_profile_on, g_asagiri_profile_on ? asagiri_mono_ns() : 0);
     g_asagiri_rb_last_ms = 0;
     g_asagiri_rb_frames = 0;
     g_asagiri_ww_buf_clock = 0;
@@ -2144,6 +2310,8 @@ static void asagiri_async_present_drain(asagiri* instance) {
 /* Drains pending GPU writes to host memory before the bridge stops admitting range reads. A failure is logged once
    and does not stop the caller. */
 static void asagiri_drain_pending_writes(asagiri* instance) {
+    texel_drain(instance);
+    texel_flush_remaining(instance);
     asagiri_async_present_drain(instance);
     own_watch_flush();
     const asagiri_range range = {.size = (uint32_t)sizeof range,
@@ -2174,7 +2342,7 @@ void nvn_asagiri_shutdown(void) {
     if (instance) {
         asagiri_drain_pending_writes(instance);
         own_watch_profile_set(0);
-        nvn_gt_profile_set(0, asagiri_mono_ns());
+        nvn_gt_profile_set(0, 0);
         const asagiri_result result = asagiri_destroy(instance);
         if (result != ASAGIRI_RESULT_OK)
             WARN("asagiri: asagiri_destroy failed (result %d)\n", (int)result);
@@ -2237,6 +2405,7 @@ void nvn_asagiri_shutdown(void) {
     free(g_asagiri_clean_lazy);
     g_asagiri_clean_lazy = NULL;
     g_asagiri_clean_lazy_cap = 0;
+    texel_init(0);
     asagiri_tex_watch_free_all();
     g_asagiri_ww_buf_clock = 0;
     g_asagiri_ww_buf_has_clock = 0;
@@ -2354,9 +2523,6 @@ static int asagiri_object_event_init(NvnObjKind nvn_kind, uint64_t address, uint
     return 1;
 }
 
-static asagiri* asagiri_range_admit(void);
-static void asagiri_range_leave(void);
-
 void nvn_asagiri_drain_async_present(void) {
     asagiri* instance = asagiri_range_admit();
     if (!instance) return;
@@ -2408,13 +2574,13 @@ static void asagiri_unpin_all(NvnListStore* store, PMutex* lock, NvnAsagiriSegSi
     for (uint32_t i = 0; i < sink->validate_count && !any; i++)
         if (sink->validate_items[i].owned_ref && sink->validate_items[i].handle) any = 1;
     if (any) {
-        pm_lock(lock);
+        list_lock_ex(lock);
         for (uint32_t i = 0; i < sink->count; i++)
             if (sink->items[i].handle) nvn_list_unref(store, sink->items[i].handle);
         for (uint32_t i = 0; i < sink->validate_count; i++)
             if (sink->validate_items[i].owned_ref && sink->validate_items[i].handle)
                 nvn_list_unref(store, sink->validate_items[i].handle);
-        pm_unlock(lock);
+        list_unlock_ex(lock);
     }
     if (sink->items && sink->items != sink->stack_items) free(sink->items);
     if (sink->validate_items && sink->validate_items != sink->stack_validate_items) free(sink->validate_items);
@@ -2511,6 +2677,7 @@ int nvn_asagiri_target_acquire(const char* name, NvnAsagiriTarget* out) {
     }
     asagiri* instance = asagiri_range_admit();
     if (!instance) return 0;
+    texel_drain(instance);
     asagiri_target target = {
         .size = (uint32_t)sizeof target,
         .version = ASAGIRI_INTERFACE_VERSION,
@@ -2565,6 +2732,7 @@ void nvn_asagiri_target_release(NvnAsagiriTarget* target) {
    display target. Never present from a renderer callback or keep a borrowed image for screenshots. */
 static int asagiri_present(asagiri* instance, uint64_t wait_frame, const char* name, VkSemaphore ready,
                            const i32 crop[4], int sync_rec) {
+    texel_drain(instance);
     const uint64_t pw_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     pm_lock(&g_asagiri_in_flight_lock);
     while (g_asagiri_present_ready_frame < wait_frame)
@@ -3201,9 +3369,10 @@ static void asagiri_tex_watch_emit(asagiri* instance, uint64_t gva, uint64_t ali
 }
 
 /* Sweep CPU-accessible watched textures (e.g. glyph atlases) for direct CPU writes without FlushTexels.
-   WW_BUFFERS=1 already sweeps all dirty leaves across every pool, so skip when it is active. */
+   WW_BUFFERS covers ordinary dirty leaves. Explicit flushes still require a hash even in that mode. */
 static void asagiri_tex_watch_prepare(asagiri* instance, int present) {
-    if (g_nvn_asagiri_ww_buffers) return;
+    const int defer = __atomic_load_n(&g_nvn_texel_defer, __ATOMIC_RELAXED);
+    if (g_nvn_asagiri_ww_buffers && !defer) return;
     if (!__atomic_load_n(&g_tex_watch_count, __ATOMIC_ACQUIRE)) {
         if (g_asagiri_profile_on) __atomic_store_n(&g_asagiri_rb_tex_w_n, 0u, __ATOMIC_RELAXED);
         return;
@@ -3213,17 +3382,28 @@ static void asagiri_tex_watch_prepare(asagiri* instance, int present) {
     const size_t n = g_tex_watch_len;
     if (!n || !asagiri_tex_watch_snap_reserve(n)) {
         pm_unlock(&g_tex_watch_lock);
+        if (n) texel_flush_remaining(instance);
         return;
     }
     memcpy(g_tex_watch_snap, g_tex_watch, n * sizeof *g_tex_watch_snap);
+    if (defer) {
+        for (size_t i = 0; i < n; i++)
+            g_tex_watch_snap[i].flush_dirty = __atomic_exchange_n(&g_tex_watch[i].flush_dirty, 0, __ATOMIC_ACQ_REL);
+    }
     pm_unlock(&g_tex_watch_lock);
     if (g_asagiri_profile_on) __atomic_store_n(&g_asagiri_rb_tex_w_n, (uint64_t)n, __ATOMIC_RELAXED);
 
     size_t valid_n = 0;
     for (size_t i = 0; i < n; i++) {
+        g_tex_watch_dirty[i] = g_tex_watch_snap[i].flush_dirty;
+        if (g_nvn_asagiri_ww_buffers && !g_tex_watch_dirty[i]) continue;
         g_tex_watch_hosts[i] = gmem_host(g_tex_watch_snap[i].gva, g_tex_watch_snap[i].size);
         g_tex_watch_lens[i] = g_tex_watch_snap[i].size;
-        g_tex_watch_dirty[i] = 0;
+        if (!g_tex_watch_hosts[i] && g_tex_watch_dirty[i]) {
+            const AsagiriTexWatchEntry* s = &g_tex_watch_snap[i];
+            asagiri_tex_watch_emit(instance, s->gva, s->alias_gva, s->size);
+            g_tex_watch_dirty[i] = 0;
+        }
         if (g_tex_watch_hosts[i]) valid_n++;
     }
     if (!valid_n) {
@@ -3233,8 +3413,8 @@ static void asagiri_tex_watch_prepare(asagiri* instance, int present) {
 
     u32 wnow = 0;
     int advance_wseen = 0;
-    vk_lock();
-    const int ww_ok = vk_ww_ensure_active();
+    if (!g_nvn_asagiri_ww_buffers) vk_lock();
+    const int ww_ok = !g_nvn_asagiri_ww_buffers && vk_ww_ensure_active();
     if (ww_ok) {
         const int sweep_ok = vk_ww_sweep_hosts_sub(g_tex_watch_hosts, g_tex_watch_lens, n);
         if (sweep_ok) {
@@ -3253,8 +3433,8 @@ static void asagiri_tex_watch_prepare(asagiri* instance, int present) {
                 if (g_tex_watch_hosts[i]) g_tex_watch_dirty[i] = 1;
         }
     }
-    vk_unlock();
-    if (!ww_ok) {
+    if (!g_nvn_asagiri_ww_buffers) vk_unlock();
+    if (!ww_ok && !g_nvn_asagiri_ww_buffers) {
         for (size_t i = 0; i < n; i++) {
             if (g_tex_watch_hosts[i] && g_tex_watch_snap[i].is_atlas_candidate &&
                 (present || !g_tex_watch_snap[i].has_hash))
@@ -3501,6 +3681,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     const uint32_t count = req->count;
     asagiri* instance = asagiri_instance_load();
     if (!instance || !nvn_asagiri_active() || nvn_asagiri_fallen_back()) return 0;
+    texel_drain(instance);
     const int present = req->present_texture != 0;
     if (present && (!req->is_frame_last || !req->present_generation || req->signal_semaphore)) {
         asagiri_deferred_present_flush(instance, 1, 1);
@@ -3573,7 +3754,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (count && (allow_split ? (root_pinned != NULL) : (metas != NULL))) {
         /* Per-root shared lists_lock: lets RenderWorker shared readers run concurrently and yields between roots. */
         for (; i < count; i++) {
-            pm_lock_shared(lists_lock);
+            list_lock_shared(lists_lock);
             const NvnOpList* list = nvn_list_find(store, handles[i]);
             int step_ok = 0;
             if (!list) {
@@ -4061,6 +4242,7 @@ static void asagiri_range_send_admitted(asagiri* instance, uint64_t address, uin
 static void asagiri_range_send(uint64_t address, uint64_t length, int is_write) {
     asagiri* instance = asagiri_range_admit();
     if (!instance) return;
+    if (!is_write) texel_drain(instance);
     asagiri_range_send_admitted(instance, address, length, is_write);
     asagiri_range_leave();
 }
@@ -4069,6 +4251,7 @@ void nvn_asagiri_range_need_read_tagged(uint64_t address, uint64_t length, NvnAs
     if (!address || !length) return;
     asagiri* instance = asagiri_range_admit();
     if (!instance) return;
+    texel_drain(instance);
     AsagiriRangeBulkCtx bulk_ctx = {.instance = instance, .caller = caller};
     uint64_t offset = 0;
     while (offset < length) {
@@ -4112,6 +4295,7 @@ static void asagiri_range_send_cpu(uint64_t cpu_address, uint64_t length, int is
     if (!cpu_address || !length) return;
     asagiri* instance = asagiri_range_admit();
     if (!instance) return;
+    if (!is_write) texel_drain(instance);
     own_watch_acquire(cpu_address, length);
     AsagiriAliasCollector collector = {0};
     collector.spans = collector.stack;
@@ -4203,6 +4387,15 @@ void nvn_asagiri_range_flush_deferred(void) {
 }
 #else
 int nvn_asagiri_start(void) { return 1; }
+int nvn_asagiri_texel_owned(uint64_t cpu, uint64_t size, const uint64_t addresses[3]) {
+    (void)cpu; (void)size; (void)addresses;
+    return 1;
+}
+int nvn_asagiri_texel_flush(uint64_t handle, uint32_t generation, uint64_t size, const uint64_t addresses[3]) {
+    (void)handle; (void)generation; (void)size; (void)addresses;
+    return 0;
+}
+void nvn_asagiri_texel_push(uint64_t address, uint64_t size) { (void)address; (void)size; }
 void nvn_asagiri_shutdown(void) {}
 void nvn_asagiri_drain_submitted(void) {}
 void nvn_asagiri_drain_queue(void) {}

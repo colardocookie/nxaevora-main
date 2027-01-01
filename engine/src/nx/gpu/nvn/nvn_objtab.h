@@ -2,6 +2,7 @@
    Copyright 2026 the NXAevora contributors */
 #ifndef SNX_NVN_OBJTAB_H
 #define SNX_NVN_OBJTAB_H
+#include "nx/thread_profile.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -124,6 +125,9 @@ enum {
     NVN_GT_CAT_COUNT = 10,
 };
 typedef struct {
+    ThreadProfile kernel;
+    uint64_t nvn_n[PROF_THREADS], nvn_ns[PROF_THREADS], cat_n[NVN_GT_CAT_COUNT], end_n;
+    uint64_t ex_n, ex_ns, sh_ns, tx_n, tx_bytes, tx_ns;
     uint64_t cmd_ns, end_ns, state_ns, calls;
     uint64_t cmd_buf_ns, cmd_tex_ns, cmd_prog_ns, cmd_state_ns, cmd_draw_ns;
     uint64_t cmd_call_ns, cmd_copy_ns, cmd_ctrl_ns, cmd_sync_ns, cmd_other_ns;
@@ -140,6 +144,10 @@ static inline uint64_t nvn_gt_ticks_now(void) {
     return 0;
 #endif
 }
+void nvn_gt_profile_register_threads(int (*slot)(void), void (*take)(ThreadProfile*));
+void nvn_gt_handler_ticks(uint64_t ticks);
+void nvn_gt_list_ticks(int shared, uint64_t ticks);
+void nvn_gt_texel_ticks(uint64_t count, uint64_t bytes, uint64_t ticks);
 void nvn_gt_profile_register_svc(void (*set_fn)(int), void (*take_fn)(uint64_t out[18]));
 void nvn_gt_profile_set(int on, uint64_t now_ns);
 void nvn_gt_profile_take(NvnGtProfile* out, uint64_t now_ns);

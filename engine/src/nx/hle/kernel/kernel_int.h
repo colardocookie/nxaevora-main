@@ -241,6 +241,9 @@ typedef struct {
     u32 core_owner_handle[NCORES];
     u8 sleeping[KTHREAD_MAX];
     u8 core_sleeping[KTHREAD_MAX];
+    u8 prof_slot[KTHREAD_MAX]; /* index + 1, zero until named */
+    u64 signal_ns[KTHREAD_MAX], resume_ns[KTHREAD_MAX];
+    ThreadProfile profile;
 } HostThread;
 /* sync.c: the threads blocked in each kind of wait, in arrival order, linked by next_waiter (sync.c says how the
    lists are kept: one for mutexes, one per bucket of the word for the others). Under g_host.kernel.klock */

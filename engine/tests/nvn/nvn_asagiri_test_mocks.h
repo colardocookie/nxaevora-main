@@ -253,6 +253,7 @@ static int mock_pm_lock_depth, mock_pm_shared_depth;
 static PMutex* mock_pm_lock_pointers[MOCK_PM_LOCK_POINTERS_MAX];
 static int mock_pm_lock_pointer_count, mock_pm_shared_calls, mock_pm_exclusive_calls;
 #endif
+int pm_trylock_shared(PMutex* m) { (void)m; return 0; }
 void pm_lock_shared(PMutex* m) {
     (void)m;
 #ifdef ASAGIRI_EFFECTS_TEST

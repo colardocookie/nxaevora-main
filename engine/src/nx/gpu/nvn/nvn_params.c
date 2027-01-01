@@ -1289,7 +1289,7 @@ int nvn_texture_view_offset(const NvnTexture* t, const NvnTextureView* v, uint64
 }
 int nvn_texture_write_rows(uint8_t* level_base, const NvnTextureLevel* lv, uint32_t x_start, uint32_t x_end,
                            uint32_t row_start, uint32_t row_end, const uint8_t* src, uint64_t src_stride,
-                           uint32_t z) {
+                           uint32_t z, int* changed) {
     if (!level_base || !lv || !src) return 0;
     /* A level without a 3D depth holds one slice. */
     uint32_t depth = lv->depth ? lv->depth : 1;
@@ -1303,8 +1303,12 @@ int nvn_texture_write_rows(uint8_t* level_base, const NvnTextureLevel* lv, uint3
     if (texture_level_offset(lv, x_end - 1, row_end - 1, z) >= lv->size) return 0;
     for (uint32_t r = row_start; r < row_end; r++) {
         const uint8_t* from = src + (uint64_t)(r - row_start) * src_stride;
-        for (uint32_t x = x_start; x < x_end; x++)
-            level_base[texture_level_offset(lv, x, r, z)] = from[x - x_start];
+        for (uint32_t x = x_start; x < x_end; x++) {
+            uint8_t* dst = level_base + texture_level_offset(lv, x, r, z);
+            const uint8_t value = from[x - x_start];
+            if (changed && *dst != value) *changed = 1;
+            *dst = value;
+        }
     }
     return 1;
 }

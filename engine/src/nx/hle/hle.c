@@ -3,6 +3,50 @@
 /* g_hle, the HLE's state, its initialization, and its pools (hle.h) */
 #include "nx/hle/hle.h"
 #include <assert.h>
+#include <string.h>
+
+int (*kernel_profile_name)(const KThread*, char*, int);
+KThread* (*kernel_profile_current)(void);
+
+int kernel_profile_slot(const KThread* t) {
+    if (!t) return -1;
+    const u32 ix = kt_ix(t) - 1u;
+    if (ix >= KTHREAD_MAX) return -1;
+    const int cached = __atomic_load_n(&g_host.thread.prof_slot[ix], __ATOMIC_RELAXED);
+    if (cached) return cached - 1;
+    char sdk[32];
+    const char* name = t->name;
+    if (kernel_profile_name && kernel_profile_name(t, sdk, sizeof sdk)) name = sdk;
+    int slot = -1;
+    if (!strcmp(name, "MainThread") || (ix == 0 && !strcmp(name, "main"))) slot = PROF_MAIN;
+    else if (!strcmp(name, "JobThread1")) slot = PROF_JOB1;
+    else if (!strcmp(name, "JobThread2")) slot = PROF_JOB2;
+    if (slot >= 0) __atomic_store_n(&g_host.thread.prof_slot[ix], (u8)(slot + 1), __ATOMIC_RELAXED);
+    return slot;
+}
+
+int kernel_profile_tls_slot(void) {
+    return kernel_profile_current ? kernel_profile_slot(kernel_profile_current()) : -1;
+}
+
+void kernel_profile_take(ThreadProfile* out) {
+#define TAKE(field) out->field = __atomic_exchange_n(&g_host.thread.profile.field, 0, __ATOMIC_RELAXED)
+    for (int i = 0; i < PROF_THREADS; i++) {
+        TAKE(threads[i].svc_n);
+        TAKE(threads[i].svc_ns);
+        TAKE(threads[i].core_n);
+        TAKE(threads[i].core_ns);
+        TAKE(threads[i].cv_n);
+        TAKE(threads[i].cv_ns);
+    }
+    TAKE(pre_n);
+    TAKE(pre_ns);
+    TAKE(wake_n);
+    TAKE(signal_ns);
+    TAKE(resume_ns);
+#undef TAKE
+}
+
 
 /* zero, in .bss: hle_init sets what starts out non-zero */
 Hle g_hle;

@@ -177,6 +177,34 @@ uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind) {
 int g_nvn_asagiri_live, g_nvn_gt_profile_on;
 static uint64_t g_nvn_gt_cmd_ticks, g_nvn_gt_end_ticks, g_nvn_gt_state_ticks, g_nvn_gt_calls;
 static uint64_t g_nvn_gt_cmd_cat_ticks[NVN_GT_CAT_COUNT];
+static uint64_t nvn_n[PROF_THREADS], nvn_ticks[PROF_THREADS], cat_n[NVN_GT_CAT_COUNT], end_n;
+static uint64_t ex_n, ex_ticks, sh_ticks, tx_n, tx_bytes, tx_ticks;
+static int (*thread_slot)(void);
+static void (*take_threads)(ThreadProfile*);
+
+void nvn_gt_profile_register_threads(int (*slot)(void), void (*take)(ThreadProfile*)) {
+    thread_slot = slot;
+    take_threads = take;
+}
+
+void nvn_gt_handler_ticks(uint64_t ticks) {
+    const int i = thread_slot ? thread_slot() : -1;
+    if (i < 0 || i >= PROF_THREADS) return;
+    __atomic_fetch_add(&nvn_n[i], 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&nvn_ticks[i], ticks, __ATOMIC_RELAXED);
+}
+
+void nvn_gt_list_ticks(int shared, uint64_t ticks) {
+    if (!shared) __atomic_fetch_add(&ex_n, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(shared ? &sh_ticks : &ex_ticks, ticks, __ATOMIC_RELAXED);
+}
+
+void nvn_gt_texel_ticks(uint64_t count, uint64_t bytes, uint64_t ticks) {
+    __atomic_fetch_add(&tx_n, count, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&tx_bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&tx_ticks, ticks, __ATOMIC_RELAXED);
+}
+
 static uint64_t g_nvn_gt_cal_ns, g_nvn_gt_cal_tsc;
 static void (*g_nvn_svc_profile_set)(int);
 static void (*g_nvn_svc_profile_take)(uint64_t out[18]);
@@ -201,12 +229,33 @@ static uint64_t gt_ticks_to_ns(uint64_t ticks, uint64_t dt_ns, uint64_t dt_tsc) 
 #endif
 }
 
+static void gt_take_extra(NvnGtProfile* out, uint64_t dt_ns, uint64_t dt_tsc) {
+#define TAKE(x) __atomic_exchange_n(&(x), 0, __ATOMIC_RELAXED)
+#define TIME(x) gt_ticks_to_ns(TAKE(x), dt_ns, dt_tsc)
+    for (int i = 0; i < PROF_THREADS; i++) {
+        out->nvn_n[i] = TAKE(nvn_n[i]);
+        out->nvn_ns[i] = TIME(nvn_ticks[i]);
+    }
+    for (int i = 0; i < NVN_GT_CAT_COUNT; i++) out->cat_n[i] = TAKE(cat_n[i]);
+    out->end_n = TAKE(end_n);
+    out->ex_n = TAKE(ex_n);
+    out->ex_ns = TIME(ex_ticks);
+    out->sh_ns = TIME(sh_ticks);
+    out->tx_n = TAKE(tx_n);
+    out->tx_bytes = TAKE(tx_bytes);
+    out->tx_ns = TIME(tx_ticks);
+#undef TIME
+#undef TAKE
+}
+
 void nvn_gt_profile_set(int on, uint64_t now_ns) {
     __atomic_store_n(&g_nvn_gt_profile_on, on ? 1 : 0, __ATOMIC_RELEASE);
     if (g_nvn_svc_profile_set) g_nvn_svc_profile_set(on ? 1 : 0);
     g_nvn_gt_cal_ns = now_ns;
-    g_nvn_gt_cal_tsc = nvn_gt_ticks_now();
+    g_nvn_gt_cal_tsc = on ? nvn_gt_ticks_now() : 0;
     if (!on) {
+        NvnGtProfile discard;
+        gt_take_extra(&discard, 0, 0);
         __atomic_store_n(&g_nvn_gt_cmd_ticks, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_nvn_gt_end_ticks, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_nvn_gt_state_ticks, 0, __ATOMIC_RELAXED);
@@ -217,11 +266,14 @@ void nvn_gt_profile_set(int on, uint64_t now_ns) {
 }
 void nvn_gt_profile_take(NvnGtProfile* out, uint64_t now_ns) {
     if (!out) return;
-    const uint64_t now_tsc = nvn_gt_ticks_now();
+    const uint64_t now_tsc = __atomic_load_n(&g_nvn_gt_profile_on, __ATOMIC_RELAXED) ? nvn_gt_ticks_now() : 0;
     const uint64_t dt_ns = now_ns > g_nvn_gt_cal_ns ? now_ns - g_nvn_gt_cal_ns : 0;
     const uint64_t dt_tsc = now_tsc > g_nvn_gt_cal_tsc ? now_tsc - g_nvn_gt_cal_tsc : 0;
     g_nvn_gt_cal_ns = now_ns;
     g_nvn_gt_cal_tsc = now_tsc;
+    gt_take_extra(out, dt_ns, dt_tsc);
+    if (take_threads) take_threads(&out->kernel);
+    else out->kernel = (ThreadProfile){0};
     out->cmd_ns = gt_ticks_to_ns(__atomic_exchange_n(&g_nvn_gt_cmd_ticks, 0, __ATOMIC_RELAXED), dt_ns, dt_tsc);
     out->end_ns = gt_ticks_to_ns(__atomic_exchange_n(&g_nvn_gt_end_ticks, 0, __ATOMIC_RELAXED), dt_ns, dt_tsc);
     out->state_ns = gt_ticks_to_ns(__atomic_exchange_n(&g_nvn_gt_state_ticks, 0, __ATOMIC_RELAXED), dt_ns, dt_tsc);
@@ -273,9 +325,13 @@ void nvn_gt_profile_add_cmd_ticks(uint64_t ticks) {
 }
 void nvn_gt_profile_add_cmd_cat_ticks(uint8_t cat, uint64_t ticks) {
     __atomic_fetch_add(&g_nvn_gt_cmd_ticks, ticks, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&cat_n[cat < NVN_GT_CAT_COUNT ? cat : 0u], 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_nvn_gt_cmd_cat_ticks[cat < NVN_GT_CAT_COUNT ? cat : 0u], ticks, __ATOMIC_RELAXED);
 }
-void nvn_gt_profile_add_end_ticks(uint64_t ticks) { __atomic_fetch_add(&g_nvn_gt_end_ticks, ticks, __ATOMIC_RELAXED); }
+void nvn_gt_profile_add_end_ticks(uint64_t ticks) {
+    __atomic_fetch_add(&end_n, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_nvn_gt_end_ticks, ticks, __ATOMIC_RELAXED);
+}
 void nvn_gt_profile_add_state_ticks(uint64_t ticks) {
     __atomic_fetch_add(&g_nvn_gt_state_ticks, ticks, __ATOMIC_RELAXED);
 }
