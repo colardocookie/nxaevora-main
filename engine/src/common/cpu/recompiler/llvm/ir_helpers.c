@@ -528,6 +528,22 @@ static void build_stxp(SnxIr* ir, LLVMValueRef function) {
     LLVMBuildRet(
         B, LLVMBuildSelect(B, LLVMBuildICmp(B, LLVMIntNE, ok, ir_i32(ir, 0), ""), ir_i32(ir, 0), ir_i32(ir, 1), ""));
 }
+/* Both EL0 counters read the same clock. A CPU without a clock reads zero. */
+static void build_ticks(SnxIr* ir, LLVMValueRef function) {
+    LLVMBasicBlockRef lookup = ir_block(ir, "clock"), call = ir_block(ir, "ticks"), none = ir_block(ir, "none");
+    ir->c = P(0);
+    LLVMValueRef rt = ir_cpu_load(ir, ir->t_ptr, offsetof(CPU, rt));
+    ir_likely(ir, LLVMBuildCondBr(B, LLVMBuildIsNotNull(B, rt, ""), lookup, none));
+    LLVMPositionBuilderAtEnd(B, lookup);
+    LLVMValueRef offset = ir_i64(ir, offsetof(RtAPI, ticks));
+    LLVMValueRef ticks = ir_load(ir, ir->t_ptr, LLVMBuildInBoundsGEP2(B, ir->t_i8, rt, &offset, 1, ""));
+    ir_likely(ir, LLVMBuildCondBr(B, LLVMBuildIsNotNull(B, ticks, ""), call, none));
+    LLVMPositionBuilderAtEnd(B, call);
+    LLVMBuildRet(B, LLVMBuildCall2(B, LLVMFunctionType(ir->t_i64, NULL, 0, 0), ticks, NULL, 0, ""));
+    LLVMPositionBuilderAtEnd(B, none);
+    LLVMBuildRet(B, ir_i64(ir, 0));
+}
+
 /* snx_lookup(c,pc) */
 static void build_lookup(SnxIr* ir, LLVMValueRef function) {
     LLVMValueRef pc = P(1);
@@ -793,6 +809,12 @@ LLVMValueRef ir_helper(SnxIr* ir, int id) {
             BEGIN("stxp", i32, 6);
             ir_noregs(ir, function); /* the exclusive monitor alone */
             build_stxp(ir, function);
+            break;
+        case SNX_IR_TICKS:
+            p[0] = ptr;
+            BEGIN("snx_ticks", i64, 1);
+            ir_noregs(ir, function);
+            build_ticks(ir, function);
             break;
         case SNX_IR_LOOKUP:
             p[0] = ptr, p[1] = i64;

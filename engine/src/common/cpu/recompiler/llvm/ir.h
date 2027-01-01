@@ -53,6 +53,7 @@ enum {
     SNX_IR_STX,
     SNX_IR_LDXP,
     SNX_IR_STXP,
+    SNX_IR_TICKS,
     SNX_IR_LOOKUP,
     SNX_IR_DC_ZVA,
     SNX_IR_VFP_IMM32,

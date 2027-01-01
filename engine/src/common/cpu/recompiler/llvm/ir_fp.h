@@ -6,7 +6,7 @@
 #ifndef SNX_RECOMPILER_LLVM_IR_FP_H
 #define SNX_RECOMPILER_LLVM_IR_FP_H
 
-#include "common/cpu/recompiler/llvm/ir.h"
+#include "common/cpu/recompiler/llvm/ir_vec.h"
 #include "common/cpu/aarch64/cpu.h"
 #include <stddef.h>
 
@@ -43,6 +43,24 @@ static inline int host_round(SnxIr* ir) {
 /* an encoding (or a vector of them) as the helpers' u64 operand */
 static inline LLVMValueRef u64_of(SnxIr* ir, LLVMValueRef bits) { return ir_cast(ir, bits, ir->t_i64, 0); }
 static inline SnxU64 sign_mask(unsigned width) { return (SnxU64)1 << (width - 1); }
+
+/* A product near an addend >= 2^(emin+f+2) has at most 2f+2 significant bits,
+   so its lowest bit is at least one subnormal step. Near the smallest normal
+   we require f+2 trailing zeros in the product instead. In either case a
+   nonzero residual cannot round to zero and lose the underflow flag. */
+static inline LLVMValueRef fma_cancel(SnxIr* ir, unsigned width, LLVMValueRef magnitude,
+                                      LLVMValueRef n, LLVMValueRef m) {
+    LLVMBuilderRef b = ir->b;
+    unsigned f = width == 32 ? 23 : 52;
+    SnxU64 normal = (SnxU64)1 << f;
+    LLVMValueRef unit = ir_vec_like(ir, n, normal), floor = ir_vec_like(ir, n, normal * (f + 3));
+    LLVMValueRef mask = ir_vec_like(ir, n, (1u << ((f + 3) / 2)) - 1);
+    LLVMValueRef bits = LLVMBuildAnd(b, LLVMBuildOr(b, n, m, ""), mask, "");
+    return either(ir, LLVMBuildICmp(b, LLVMIntUGE, magnitude, floor, ""),
+                  both(ir, LLVMBuildICmp(b, LLVMIntUGE, magnitude, unit, ""),
+                       LLVMBuildICmp(b, LLVMIntEQ, bits, LLVMConstNull(LLVMTypeOf(bits)), "")));
+}
+
 static inline LLVMValueRef fma3(SnxIr* ir, LLVMValueRef a, LLVMValueRef b, LLVMValueRef c) {
     LLVMValueRef args[3] = {a, b, c};
     return ir_intrinsic(ir, "llvm.fma", LLVMTypeOf(a), args, 3);
