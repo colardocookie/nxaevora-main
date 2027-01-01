@@ -2001,17 +2001,20 @@ static struct {
     B26Window windows[2];
 } bridge_diag;
 
-static int bridge_requested(int scratch) {
-    const int diag = w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_BRIDGE_DIAG"));
-    const int reuse = w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_SCRATCH_KEEP"));
-    const int flag = scratch ? reuse : diag;
+static OwnWatchRadix* g_pending_radix;
+enum BridgeMode { BRIDGE_DIAG, BRIDGE_KEEP, BRIDGE_RADIX };
+
+static int bridge_requested(enum BridgeMode mode, const int flags[3]) {
+    const int flag = flags[mode];
     if (flag != 1) return flag;
+    for (unsigned i = 0; i < 3; ++i)
+        if (i != (unsigned)mode && flags[i]) return -1;
     const char* lazy = getenv("SNX_ARCEUS_ASAGIRI_LAZY_WATCH");
     const char* alias = getenv("ASAGIRI_PROFILE");
-    if (ASAGIRI_INTERFACE_VERSION < 5u || SNX_ASAGIRI_TYPED_BINDS || (scratch ? diag : reuse) ||
+    if (ASAGIRI_INTERFACE_VERSION < 5u || SNX_ASAGIRI_TYPED_BINDS ||
         g_nvn_asagiri_lazy_watch != 2 || g_nvn_asagiri_ww_buffers || asagiri_effects_enabled() ||
         (lazy && strcmp(lazy, "2"))) return -1;
-    if (!scratch && (!g_asagiri_profile_on || (alias && w26_flag(alias) != 1) ||
+    if (mode == BRIDGE_DIAG && (!g_asagiri_profile_on || (alias && w26_flag(alias) != 1) ||
         w26_flag(getenv("SNX_ARCEUS_ASAGIRI_PROFILE")) != 1 ||
         w26_flag(getenv("SNX_ARCEUS_PERF_TIMES")) != 1)) return -1;
     static const char* const conflicts[] = {
@@ -2455,8 +2458,18 @@ int nvn_asagiri_start(void) {
     texel_init(nvn_default_on_parse(defer, NULL));
     g_asagiri_profile_on = asagiri_profile_env_on();
     memset(&bridge_diag, 0, sizeof bridge_diag);
-    const int bridge = bridge_requested(0);
-    const int scratch_keep = bridge_requested(1);
+    const int flags[] = {
+        [BRIDGE_DIAG] = w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_BRIDGE_DIAG")),
+        [BRIDGE_KEEP] = w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_SCRATCH_KEEP")),
+        [BRIDGE_RADIX] = w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_PENDING_RADIX")),
+    };
+    const int bridge = bridge_requested(BRIDGE_DIAG, flags);
+    const int scratch_keep = bridge_requested(BRIDGE_KEEP, flags);
+    const int radix = bridge_requested(BRIDGE_RADIX, flags);
+    g_pending_radix = radix == 1 ? own_watch_radix_create() : NULL;
+    if (radix < 0) WARN("w26-pending-radix disabled, requires literal 1, V5 split lists, lazy=2, WW buffers off and isolated mode\n");
+    if (radix == 1 && !g_pending_radix) WARN("w26-pending-radix allocation failed, using ordinary sort\n");
+    if (g_pending_radix) LOG("w26-pending-radix enabled limit=2048\n");
     g_asagiri_scratch_keep = scratch_keep == 1;
     if (scratch_keep < 0) WARN("w26-scratch disabled, requires literal 1, V5 split lists, lazy=2, WW buffers off and isolated mode\n");
     if (g_asagiri_scratch_keep) LOG("w26-scratch enabled slots=128 budget=8388608\n");
@@ -2591,6 +2604,8 @@ void nvn_asagiri_shutdown(void) {
     if (bridge_diag.on) bridge_flush();
     bridge_diag.on = 0;
     g_asagiri_scratch_keep = 0;
+    free(g_pending_radix);
+    g_pending_radix = NULL;
     /* Destroy has joined the renderer. Release any submissions it did not complete. */
     pm_lock(&g_asagiri_in_flight_lock);
     g_asagiri_current_submission = NULL;
@@ -4350,6 +4365,7 @@ B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
         if (lazy_ww_ok) {
             const uint64_t pub_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
             B26_START(b);
+            if (!b && g_pending_radix) (void)own_watch_pending_try_radix(g_pending_radix);
             const size_t pend_n = b ? own_watch_pending_prepare_merged_diag(&g_asagiri_new_spans, &g_asagiri_new_spans_cap, b)
                                     : own_watch_pending_prepare_merged(&g_asagiri_new_spans, &g_asagiri_new_spans_cap);
             B26_END(b, merge_ns);

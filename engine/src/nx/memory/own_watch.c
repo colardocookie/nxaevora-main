@@ -121,7 +121,7 @@ static _Thread_local PendingBuf pending;
 static _Thread_local int submitting, reading, pending_merged;
 
 void own_watch_begin(void) {
-    submitting = 1;
+    submitting = submitting ? 2 : 1; /* Nested begin cannot use private radix scratch. */
     pending_merged = 0;
 }
 
@@ -1508,6 +1508,90 @@ size_t own_watch_pending_snapshot(OwnWatchSpan** out_spans, size_t* out_cap) {
         (*out_spans)[i] = (OwnWatchSpan){s->cpu, s->end - s->cpu, s->gva};
     }
     return n;
+}
+
+enum { RADIX_LIMIT = 2048 };
+struct OwnWatchRadix {
+    int busy;
+    uint16_t ids[2][RADIX_LIMIT];
+    unsigned histogram[256];
+    WatchSpan merged[RADIX_LIMIT];
+};
+
+OwnWatchRadix* own_watch_radix_create(void) {
+    OwnWatchRadix* r = malloc(sizeof *r);
+    if (r) r->busy = 0;
+    return r;
+}
+
+/* Strictly increasing seq makes a stable CPU sort equivalent to watch_span_cmp_cpu.
+   Keep even the sorted permutation private until every alias has been checked. */
+static size_t pending_radix_merge(OwnWatchRadix* r, const WatchSpan* items, size_t n) {
+    const WatchSpan* first = items;
+    u64 varying = 0;
+    int sorted = 1;
+    uint16_t* src = r->ids[0];
+    uint16_t* dst = r->ids[1];
+    for (size_t i = 0; i < n; ++i) {
+        const WatchSpan* s = &items[i];
+        if (!s->cpu || !s->gva || s->end <= s->cpu || s->end - s->cpu > UINT64_MAX - s->gva ||
+            !s->land || s->land != first->land || s->ctx != first->ctx ||
+            (i && items[i - 1].seq >= s->seq)) return 0;
+        if (i && s->cpu < items[i - 1].cpu) sorted = 0;
+        varying |= s->cpu ^ first->cpu;
+        src[i] = (uint16_t)i;
+    }
+    if (sorted) return 0;
+    for (unsigned shift = 0; shift < 64; shift += 8) {
+        if (!((varying >> shift) & 255u)) continue;
+        unsigned* hist = r->histogram;
+        memset(hist, 0, sizeof r->histogram);
+        for (size_t i = 0; i < n; ++i) ++hist[(items[i].cpu >> shift) & 255u];
+        unsigned pos = 0;
+        for (unsigned j = 0; j < 256; ++j) {
+            unsigned count = hist[j];
+            hist[j] = pos;
+            pos += count;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t id = src[i];
+            dst[hist[(items[id].cpu >> shift) & 255u]++] = id;
+        }
+        uint16_t* swap = src;
+        src = dst;
+        dst = swap;
+    }
+
+    size_t count = 0;
+    WatchSpan run = items[src[0]];
+    for (size_t i = 1; i < n; ++i) {
+        const WatchSpan* s = &items[src[i]];
+        const int same = s->gva - s->cpu == run.gva - run.cpu;
+        if (s->cpu < run.end && !same) return 0;
+        if (s->cpu <= run.end && same) {
+            if (s->end > run.end) run.end = s->end;
+        } else {
+            run.seq = count;
+            r->merged[count++] = run;
+            run = *s;
+        }
+    }
+    run.seq = count;
+    r->merged[count++] = run;
+    return count;
+}
+
+int own_watch_pending_try_radix(OwnWatchRadix* r) {
+    if (!r || submitting != 1 || reading || pending_merged || pending.count < 2 || pending.count > RADIX_LIMIT ||
+        __atomic_exchange_n(&r->busy, 1, __ATOMIC_ACQUIRE)) return 0;
+    const size_t n = pending_radix_merge(r, pending.items, pending.count);
+    if (n) {
+        memcpy(pending.items, r->merged, n * sizeof *pending.items);
+        pending.count = n;
+        pending_merged = 1;
+    }
+    __atomic_store_n(&r->busy, 0, __ATOMIC_RELEASE);
+    return n != 0;
 }
 
 /* Sort and merge uniform non-aliased pending spans in place before write-watch sweep so

@@ -104,6 +104,7 @@ static char* fixture_env(const char* key) {
     if (p2_test_mode == 2) return !strcmp(key, "SNX_ARCEUS_ASAGIRI_TEXEL_DEFER") ? (char*)p2_value : NULL;
     if (!p2_test_mode) return getenv(key);
     if (p2_switch && !strcmp(key, p2_switch)) return (char*)p2_value;
+    if (p2_test_mode == 6) return !strcmp(key, "SNX_ARCEUS_ASAGIRI_W26_PENDING_RADIX") ? "1" : NULL;
     if (p2_test_mode == 5) return !strcmp(key, "SNX_ARCEUS_ASAGIRI_W26_SCRATCH_KEEP") ? "1" : NULL;
     if (p2_test_mode == 4 && !strcmp(key, "SNX_ARCEUS_ASAGIRI_W26_BRIDGE_DIAG")) return "1";
     if (p2_test_mode == 4 && !strcmp(key, "SNX_ARCEUS_W25_COUNT")) return NULL;
@@ -681,6 +682,28 @@ static void test_bridge_start(void) {
         CHECK(g_asagiri_scratch.cap == (ASAGIRI_INTERFACE_VERSION >= 5u ? 77u : 0u));
         nvn_asagiri_shutdown();
         CHECK(!g_asagiri_scratch_keep && !g_asagiri_scratch.cap);
+    }
+    p2_test_mode = 6;
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; ++i) {
+        p2_switch = "SNX_ARCEUS_ASAGIRI_W26_PENDING_RADIX";
+        p2_value = bad[i];
+        setup_start_mocks();
+        CHECK(nvn_asagiri_start() && !g_pending_radix);
+        nvn_asagiri_shutdown();
+    }
+    for (unsigned i = 0; i <= sizeof conflicts / sizeof *conflicts; ++i) {
+        p2_switch = i ? conflicts[i - 1] : scratch;
+        p2_value = "1";
+        setup_start_mocks();
+        CHECK(nvn_asagiri_start() && !g_pending_radix && !g_asagiri_scratch_keep && !bridge_diag.on);
+        nvn_asagiri_shutdown();
+    }
+    for (int i = 0; i < 2; ++i) {
+        p2_switch = i ? "SNX_ARCEUS_ASAGIRI_PROFILE" : NULL;
+        setup_start_mocks();
+        CHECK(nvn_asagiri_start() && !!g_pending_radix == (ASAGIRI_INTERFACE_VERSION >= 5u));
+        nvn_asagiri_shutdown();
+        CHECK(!g_pending_radix);
     }
     p2_switch = NULL;
     g_nvn_asagiri_lazy_watch = 0;
