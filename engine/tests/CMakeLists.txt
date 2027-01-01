@@ -608,6 +608,15 @@ set_target_properties(snx-test-md3-layout PROPERTIES CXX_STANDARD 17 CXX_STANDAR
 snx_test_target(snx-test-md3-layout 11)
 add_test(NAME md3_layout COMMAND snx-test-md3-layout)
 
+# The pure layout rules of the overlay draw helpers (src/nx/gpu/vk/md3/md3_widgets.h): the ring gauge arc,
+# the segmented bar widths and tick, and the section header offsets.
+add_executable(snx-test-md3-widgets md3_widgets.cpp
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/md3/md3_layout.cpp")
+set_target_properties(snx-test-md3-widgets PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_include_directories(snx-test-md3-widgets PRIVATE "${imgui_SOURCE_DIR}")
+snx_test_target(snx-test-md3-widgets 11)
+add_test(NAME md3_widgets COMMAND snx-test-md3-widgets)
+
 # The engine menu's column rules (src/nx/gpu/vk/menu_layout.cpp), with no ImGui. It also links the menu scale for the
 # width-class check of the 1280 x 800 window rule.
 add_executable(snx-test-menu-layout menu_layout.cpp "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_layout.cpp"
