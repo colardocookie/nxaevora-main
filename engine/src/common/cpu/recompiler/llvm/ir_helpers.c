@@ -466,6 +466,20 @@ static void build_ldxp(SnxIr* ir, LLVMValueRef function) {
     ir_cpu_store(ir, ir_i32(ir, 1), offsetof(CPU, excl_on));
     LLVMBuildRetVoid(B);
 }
+static LLVMValueRef pack_pair(SnxIr* ir, LLVMValueRef low, LLVMValueRef high) {
+    LLVMValueRef top = LLVMBuildShl(B, LLVMBuildZExt(B, high, ir->t_i128, ""), LLVMConstInt(ir->t_i128, 64, 0), "");
+    return LLVMBuildOr(B, top, LLVMBuildZExt(B, low, ir->t_i128, ""), "");
+}
+
+LLVMValueRef ir_cmpxchg128(SnxIr* ir, LLVMValueRef address, LLVMValueRef o0, LLVMValueRef o1,
+                           LLVMValueRef n0, LLVMValueRef n1) {
+    LLVMValueRef pair = LLVMBuildAtomicCmpXchg(B, ir_mp(ir, address), pack_pair(ir, o0, o1), pack_pair(ir, n0, n1),
+                                               LLVMAtomicOrderingSequentiallyConsistent,
+                                               LLVMAtomicOrderingSequentiallyConsistent, 0);
+    LLVMSetAlignment(pair, 16);
+    return pair;
+}
+
 /* stxp(c,M,a,sz,v1,v2) */
 static void build_stxp(SnxIr* ir, LLVMValueRef function) {
     LLVMValueRef a = P(2), sz = P(3), v1 = P(4), v2 = P(5), values[3], args[6];
@@ -483,15 +497,23 @@ static void build_stxp(SnxIr* ir, LLVMValueRef function) {
     LLVMValueRef ok32 = cas(ir, a, 64, ir_cpu_load(ir, ir->t_i64, offsetof(CPU, excl_val)), packed);
     LLVMBuildBr(B, finish);
     LLVMPositionBuilderAtEnd(B, pair64);
-    params[0] = params[1] = ir->t_ptr;
-    params[2] = params[3] = params[4] = params[5] = ir->t_i64;
-    args[0] = ir->c; /* RISC-V and LoongArch reach the runtime's compare-and-swap through it (cpu.h) */
-    args[1] = ir_mp(ir, a);
-    args[2] = ir_cpu_load(ir, ir->t_i64, offsetof(CPU, excl_val));
-    args[3] = ir_cpu_load(ir, ir->t_i64, offsetof(CPU, excl_val2));
-    args[4] = v1;
-    args[5] = v2;
-    LLVMValueRef ok128 = ir_call(ir, ir_extern(ir, "snx_cas128", ir->t_i32, params, 6), args, 6);
+    LLVMValueRef o0 = ir_cpu_load(ir, ir->t_i64, offsetof(CPU, excl_val));
+    LLVMValueRef o1 = ir_cpu_load(ir, ir->t_i64, offsetof(CPU, excl_val2));
+    LLVMValueRef ok128;
+    if (ir->inline_cas128) {
+        LLVMValueRef pair = ir_cmpxchg128(ir, a, o0, o1, v1, v2);
+        ok128 = ir_u32(ir, LLVMBuildExtractValue(B, pair, 1, ""));
+    } else {
+        params[0] = params[1] = ir->t_ptr;
+        params[2] = params[3] = params[4] = params[5] = ir->t_i64;
+        args[0] = ir->c;
+        args[1] = ir_mp(ir, a);
+        args[2] = o0;
+        args[3] = o1;
+        args[4] = v1;
+        args[5] = v2;
+        ok128 = ir_call(ir, ir_extern(ir, "snx_cas128", ir->t_i32, params, 6), args, 6);
+    }
     LLVMBuildBr(B, finish);
     LLVMPositionBuilderAtEnd(B, finish);
     LLVMValueRef ok = LLVMBuildPhi(B, ir->t_i32, "");

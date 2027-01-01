@@ -243,6 +243,8 @@ static SnxIr* new_ir(const char* name, char opt, const char* target_triple, int 
     LLVMSetTarget(ir->mod, triple);
     LLVMTargetDataRef data = LLVMCreateTargetDataLayout(ir->tm);
     ir->big_endian = LLVMByteOrder(data) == LLVMBigEndian;
+    ir->inline_cas128 = !ir->big_endian && ((!strncmp(triple, "x86_64", 6) && has_feature(features, "cx16")) ||
+                                           !strncmp(triple, "aarch64", 7) || !strncmp(triple, "arm64-", 6));
     char* layout = LLVMCopyStringRepOfTargetData(data);
     LLVMSetDataLayout(ir->mod, layout);
     LLVMDisposeMessage(layout);

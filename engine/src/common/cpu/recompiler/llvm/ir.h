@@ -146,6 +146,7 @@ typedef struct SnxIr {
     /* the target stores values big-endian (ppc64): guest memory and the vector registers hold the guest's
        little-endian bytes, so the accesses that read them as numbers swap (ir_rd, ir_vd and their siblings) */
     int big_endian;
+    int inline_cas128; /* the target lowers i128 cmpxchg without a runtime call */
     /* PowerPC64's ABI is ELFv2, else ELFv1 (new_ir): what a function pointer is, where the TOC is saved */
     int elfv2;
     /* the guest's features (snx_a64_features) for the function being emitted: what its system registers keep */
@@ -275,6 +276,9 @@ void ir_wr(SnxIr* ir, LLVMValueRef address, unsigned bits, LLVMValueRef value);
 /* n bytes as <n x i8> */
 LLVMValueRef ir_rd_bytes(SnxIr* ir, LLVMValueRef address, unsigned bytes);
 void ir_wr_bytes(SnxIr* ir, LLVMValueRef address, LLVMValueRef value);
+/* Aligned pair of guest doublewords. Returns LLVM's {i128, i1} on inline_cas128 targets. */
+LLVMValueRef ir_cmpxchg128(SnxIr* ir, LLVMValueRef address, LLVMValueRef o0, LLVMValueRef o1,
+                           LLVMValueRef n0, LLVMValueRef n1);
 LLVMValueRef ir_ldacq(SnxIr* ir, LLVMValueRef address, unsigned bits);  /* LDACQ(uN,a) */
 void ir_strel(SnxIr* ir, LLVMValueRef address, unsigned bits, LLVMValueRef value);
 
