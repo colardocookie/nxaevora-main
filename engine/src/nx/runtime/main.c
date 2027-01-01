@@ -680,15 +680,18 @@ static void diag_report(int frames) {
             "overflow=%llu incomplete=%llu\n", frames, WU(W_LOAD(w_diag.frame)), WU(w_diag.now()),
             WU(W_LOAD(w_diag.cv_started)), WU(W_LOAD(w_diag.cv_finished)),
             WU(W_LOAD(w_diag.overflow)), WU(W_LOAD(w_diag.incomplete)));
-        for (unsigned i = 0; i <= W_HOST; ++i) {
+        const unsigned rows = W_HOST + 1;
+        for (unsigned i = 0; i < rows + (host ? W26_LANES : 0); ++i) {
+            W26HostLane* lane = i >= rows ? &p2->host.lanes[i - rows] : NULL;
             WEvent e;
-            for (unsigned j = 0; j < W_RING && w_pop(&w_diag.rows[i], &e); ++j) {
+            for (unsigned j = 0; j < (lane ? W26_HOST_CAP : W_RING); ++j) {
+                if (!(lane ? w26_host_pop(lane, &e) : w_pop(&w_diag.rows[i], &e))) break;
                 if (e.op == W26_HOST_EVENT) {
                     ++edges;
                     posts += e.flags == W26_HOST_POST;
                     LOG("w26-edge: f=%llu at=%llu ns=%llu slot=%u role=%u id=%llu life=%llu core=%u "
                         "seq=%llu edge=%u key=%llx group=%llu value=%llu lr=%llx\n",
-                        WU(e.frame), WU(e.finish_frame), WU(e.start), i, e.requested_core,
+                        WU(e.frame), WU(e.finish_frame), WU(e.start), (unsigned)e.owner, e.requested_core,
                         WU(e.id), WU(e.gen), e.granted_core, WU(e.jobs), e.flags, WU(e.key),
                         WU(e.group), WU(e.size), WU(e.mutex));
                     continue;
@@ -719,6 +722,16 @@ static void diag_report(int frames) {
         }
         if (host) {
             W26Host* h = &p2->host;
+            unsigned cold = 0;
+            for (unsigned i = 0; i < W_HOST; ++i) {
+                unsigned peak = W_LOAD(h->cold_peak[i]);
+                if (peak > cold) cold = peak;
+            }
+            LOG("w26-ring: cap=%u full=%llu busy=%llu main=%u job1=%u job2=%u rw0=%u rw1=%u rw2=%u "
+                "other_cap=%u other_peak=%u\n", (unsigned)W26_HOST_CAP, WU(W_LOAD(h->full)), WU(W_LOAD(h->busy)),
+                W_LOAD(h->lanes[PROF_MAIN].peak), W_LOAD(h->lanes[PROF_JOB1].peak), W_LOAD(h->lanes[PROF_JOB2].peak),
+                W_LOAD(h->lanes[PROF_RW0].peak), W_LOAD(h->lanes[PROF_RW1].peak), W_LOAD(h->lanes[PROF_RW2].peak),
+                (unsigned)W_RING, cold);
             LOG("w26-drain: edges=%u posts=%u bracket_ns=%llu id_bad=%llu clock=%llu order=%llu "
                 "ambiguous=%llu gap=%llu overflow=%llu incomplete=%llu verified=0\n",
                 edges, posts, WU(h->resolution), WU(W_LOAD(h->rejected[W26_H_ID])),

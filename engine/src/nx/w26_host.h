@@ -5,6 +5,7 @@
 
 #include "w23.h"
 #include "thread_profile.h"
+#include <stddef.h>
 
 /* Host evidence only. Do not infer callback identity, an unobserved fast
    barrier, completion, retirement or a winner from a condition variable. */
@@ -13,13 +14,76 @@ enum { W26_H_ID, W26_H_CLOCK, W26_H_ORDER, W26_H_AMBIG, W26_H_GAP, W26_H_REASONS
 
 typedef struct {
     uint64_t id, life, last_ns, waiting, key, frame, sequence;
-    unsigned core;
+    unsigned core, lane; /* one-based authenticated role, zero until first edge */
 } W26Track;
+
+enum { W26_HOST_CAP = 1024, W26_LANES = PROF_RW_OVERFLOW };
+typedef struct {
+    unsigned wr, rd, busy, peak;
+    unsigned slot;
+    uint64_t life; /* producer only, under busy */
+    WEvent events[W26_HOST_CAP];
+} W26HostLane;
 
 typedef struct {
     W26Track track[W_HOST];
-    uint64_t rejected[W26_H_REASONS], resolution;
+    uint64_t rejected[W26_H_REASONS], resolution, full, busy;
+    unsigned cold_peak[W_HOST];
+    W26HostLane lanes[W26_LANES];
 } W26Host;
+
+/* VI is the sole consumer. Retain the actual slot in HOST records, never
+   recover it from the current role owner. CV records keep their own owner field. */
+static inline int w26_host_pop(W26HostLane* q, WEvent* e) {
+    unsigned pos = W_LOAD(q->rd);
+    if (pos == __atomic_load_n(&q->wr, __ATOMIC_ACQUIRE)) return 0;
+    *e = q->events[pos % W26_HOST_CAP];
+    __atomic_store_n(&q->rd, pos + 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
+/* Only the authenticated actor writes a hot lane. Other W24 landings
+   stay in the original slot ring. Serialise even unexpected re-entry
+   without waiting. High water is the writer's cumulative observed peak. */
+static inline void w26_publish(W26Host* h, WDiag* d, unsigned ix, WEvent e) {
+    WRow* r = &d->rows[ix];
+    const W26Track* t = &h->track[ix];
+    const unsigned lane = t->sequence && t->id == e.id && e.id == W_LOAD(r->id) &&
+                          t->life == W_LOAD(r->life) ? t->lane : 0;
+    W26HostLane* q = lane ? &h->lanes[lane - 1] : NULL;
+    unsigned* busy = q ? &q->busy : &r->busy;
+    if (__atomic_exchange_n(busy, 1, __ATOMIC_ACQUIRE)) {
+        W_INC(h->busy);
+        W_INC(d->overflow);
+        return;
+    }
+    if (q && q->life && q->slot != ix && W_LOAD(d->rows[q->slot].life) == q->life) {
+        /* A second live slot cannot take over a role by matching its name. */
+        W_INC(h->rejected[W26_H_ID]);
+        W_INC(d->incomplete);
+        __atomic_store_n(busy, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    if (q) {
+        q->slot = ix;
+        q->life = t->life;
+    }
+    unsigned* wr = q ? &q->wr : &r->wr;
+    unsigned* rd = q ? &q->rd : &r->rd;
+    unsigned* peak = q ? &q->peak : &h->cold_peak[ix];
+    const unsigned cap = q ? W26_HOST_CAP : W_RING;
+    const unsigned pos = W_LOAD(*wr);
+    const unsigned used = pos - __atomic_load_n(rd, __ATOMIC_ACQUIRE);
+    if (used >= cap) {
+        W_INC(h->full);
+        W_INC(d->overflow);
+    } else {
+        (q ? q->events : r->events)[pos % cap] = e;
+        if (used + 1 > W_LOAD(*peak)) __atomic_store_n(peak, used + 1, __ATOMIC_RELAXED);
+        __atomic_store_n(wr, pos + 1, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(busy, 0, __ATOMIC_RELEASE);
+}
 
 /* plat_ns is shared with PERF_TIMES. The observed bracket is a lower
    bound on uncertainty, never proof of cross-core clock agreement. */
@@ -61,7 +125,11 @@ static inline void w26_host_edge(W26Host* h, WDiag* d, unsigned ix, int role, ui
         }
         life = W_INC(r->life); /* already running when diagnostics started */
     }
-    if (t->life != life) *t = (W26Track){.id = id, .life = life};
+    if (t->life != life) {
+        /* A slot changing roles must not overtake its unread prior life.
+           Keep the previous route until a valid new edge chooses a lane. */
+        *t = (W26Track){.id = id, .life = life, .lane = t->lane};
+    }
     if (edge == P2_RETURN && !t->waiting) return;
     const uint64_t waiting = t->waiting;
     if (edge == P2_WAIT || edge == P2_RETURN) t->waiting = 0;
@@ -108,6 +176,16 @@ static inline void w26_host_edge(W26Host* h, WDiag* d, unsigned ix, int role, ui
         W_INC(h->rejected[W26_H_AMBIG]);
         return;
     }
+    const unsigned lane = (unsigned)role + 1;
+    if (t->lane && t->lane != lane) {
+        W26HostLane* prior = &h->lanes[t->lane - 1];
+        if (t->sequence || W_LOAD(prior->wr) != __atomic_load_n(&prior->rd, __ATOMIC_ACQUIRE)) {
+            W_INC(h->rejected[W26_H_ID]);
+            W_INC(d->incomplete);
+            return;
+        }
+    }
+    t->lane = lane;
     t->last_ns = ns;
     if (edge == P2_WAIT) {
         t->waiting = group;
@@ -117,7 +195,7 @@ static inline void w26_host_edge(W26Host* h, WDiag* d, unsigned ix, int role, ui
     }
     /* The VI consumer only sees committed slots. Keep the existing W24
        overflow counter and expose sequence gaps even if a record is lost. */
-    w_publish(d, r, (WEvent){.op=W26_HOST_EVENT, .id=id, .gen=life, .start=ns,
+    w26_publish(h, d, ix, (WEvent){.op=W26_HOST_EVENT, .owner=ix, .id=id, .gen=life, .start=ns,
               .frame=f, .finish_frame=W_LOAD(d->frame), .key=key, .group=group, .flags=edge,
               .size=value, .granted_core=core, .requested_core=(unsigned)role,
               .mutex=lr, .jobs=++t->sequence});

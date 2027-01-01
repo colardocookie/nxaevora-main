@@ -64,6 +64,9 @@ typedef struct P2 {
     uint64_t started, closed, lost, unknown;
     union { P2Block blocks[P2_SLOTS]; W26Host host; };
 } P2;
+/* JOIN-only storage uses the already exclusive, process-lifetime allocation.
+   Neither WDiag nor W25 needs additional storage. */
+_Static_assert(sizeof(W26Host) <= sizeof(P2Block) * P2_SLOTS, "W26 fits the W25 allocation");
 typedef struct {
     P2Block* block;
     uint64_t (*now)(void);

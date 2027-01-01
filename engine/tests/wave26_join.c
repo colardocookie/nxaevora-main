@@ -344,7 +344,8 @@ static uint64_t bad_now(void) { return --tick; }
 
 static void test_host(void) {
     static WDiag d;
-    W26Host h = {0};
+    static W26Host h;
+    W26HostLane* lane = &h.lanes[PROF_JOB2];
     WEvent e;
     d.now = host_now;
     CHECK(!w26_bracket(NULL));
@@ -355,43 +356,136 @@ static void test_host(void) {
     r->id = 11;
 #define EDGE(k, n, a, b, v) w26_host_edge(&h, &d, 7, PROF_JOB2, 11, 2, 99, k, n, a, b, v)
     EDGE(P2_WAIT, 8, 16, 12, 0);
-    CHECK(w_pop(r, &e) && e.op == W26_HOST_EVENT && e.flags == P2_WAIT && e.jobs == 1 &&
+    CHECK(w26_host_pop(lane, &e) && e.op == W26_HOST_EVENT && e.flags == P2_WAIT && e.jobs == 1 &&
           e.id == 11 && e.gen == 1 && e.key == 16 && e.group == 12 && e.mutex == 99);
     d.frame = 130;
     EDGE(P2_RETURN, 0, 77, 17, 0);
-    CHECK(w_pop(r, &e) && e.flags == P2_RETURN && e.group == 12 && e.frame == 128 &&
+    CHECK(w26_host_pop(lane, &e) && e.flags == P2_RETURN && e.group == 12 && e.frame == 128 &&
           e.finish_frame == 130 && e.mutex == 77 && e.jobs == 2 && e.start == tick);
     EDGE(P2_RETURN, 0, 77, 17, 0);
     EDGE(P2_SIGNAL, 0, 16, 0, 0);
-    CHECK(!w_pop(r, &e));
+    CHECK(!w26_host_pop(lane, &e));
     EDGE(W26_HOST_POST, 80, 130, 0, 1);
-    CHECK(w_pop(r, &e) && e.flags == W26_HOST_POST && e.size == 1 && e.frame == 130);
+    CHECK(w26_host_pop(lane, &e) && e.flags == W26_HOST_POST && e.size == 1 && e.frame == 130);
     d.frame = 129;
     EDGE(P2_SIGNAL, 79, 16, 0, 0);
     EDGE(P2_SIGNAL, 81, 16, 0, 0);
     EDGE(P2_SIGNAL, 0, 16, 0, 0);
     EDGE(P2_WAIT, 90, 0, 1, 0);
-    CHECK(!w_pop(r, &e) && h.rejected[W26_H_ORDER] == 1 && h.rejected[W26_H_AMBIG] == 1 &&
+    CHECK(!w26_host_pop(lane, &e) && h.rejected[W26_H_ORDER] == 1 && h.rejected[W26_H_AMBIG] == 1 &&
           h.rejected[W26_H_CLOCK] == 1 && h.rejected[W26_H_GAP] == 1);
     EDGE(P2_SIGNAL, 100, 16, 28, 2);
-    CHECK(w_pop(r, &e) && e.flags == P2_SIGNAL && e.size == 2 && e.group == 28 && e.jobs == 4);
+    CHECK(w26_host_pop(lane, &e) && e.flags == P2_SIGNAL && e.size == 2 && e.group == 28 && e.jobs == 4);
     r->id = 0;
     EDGE(P2_SIGNAL, 110, 16, 0, 0);
-    CHECK(h.rejected[W26_H_ID] == 1 && !w_pop(r, &e));
+    CHECK(h.rejected[W26_H_ID] == 1 && !w26_host_pop(lane, &e));
     r->id = 11;
     EDGE(P2_WAIT, 120, 16, 30, 0);
     ++r->life;
     EDGE(P2_RETURN, 0, 77, 17, 0);
     EDGE(P2_SIGNAL, 150, 16, 0, 0);
-    CHECK(w_pop(r, &e) && e.gen == 1 && w_pop(r, &e) && e.gen == 2 && e.jobs == 1 && !w_pop(r, &e));
-    r->wr = r->rd + W_RING;
+    CHECK(w26_host_pop(lane, &e) && e.gen == 1 && w26_host_pop(lane, &e) && e.gen == 2 && e.jobs == 1 && !w26_host_pop(lane, &e));
+    lane->wr = lane->rd + W26_HOST_CAP;
     EDGE(P2_SIGNAL, 160, 16, 0, 0);
     CHECK(d.overflow == 1 && h.track[7].sequence == 2);
 #undef EDGE
 }
 
+static void test_host_capacity(void) {
+    static WDiag d;
+    static W26Host h;
+    WEvent e;
+    h.resolution = 1;
+    d.frame = 128;
+    CHECK(W26_HOST_CAP == 1024 && W26_LANES == 6 && W_RING == 256);
+    for (unsigned role = 0; role < W26_LANES; ++role) {
+        const unsigned ix = role + 20;
+        WRow* r = &d.rows[ix];
+        W26HostLane* q = &h.lanes[role];
+        r->id = ix;
+        q->wr = q->rd = UINT32_MAX - 513u;
+        for (unsigned i = 0; i < 512; ++i) {
+            w26_host_edge(&h, &d, ix, (int)role, ix, 0, 99, P2_SIGNAL, i * 5u + 10, 16, 0, 0);
+            w26_publish(&h, &d, ix, (WEvent){.op=W_CV, .id=ix, .gen=i+1, .owner=777});
+        }
+        CHECK(q->peak == 1024 && q->wr - q->rd == 1024 && !r->wr && !r->busy);
+    }
+    CHECK(!d.overflow && !h.busy && !h.full);
+    for (unsigned role = 0; role < W26_LANES; ++role) {
+        const unsigned ix = role + 20;
+        W26HostLane* q = &h.lanes[role];
+        w26_host_edge(&h, &d, ix, (int)role, ix, 0, 99, P2_SIGNAL, 3000, 16, 0, 0);
+        CHECK(h.full == role + 1 && d.overflow == role + 1 && !q->busy);
+        for (unsigned i = 1; i <= 512; ++i) {
+            CHECK(w26_host_pop(q, &e) && e.op == W26_HOST_EVENT && e.owner == ix && e.jobs == i &&
+                  e.requested_core == role && e.id == ix);
+            CHECK(w26_host_pop(q, &e) && e.op == W_CV && e.gen == i && e.owner == 777);
+        }
+        CHECK(!w26_host_pop(q, &e));
+        w26_host_edge(&h, &d, ix, (int)role, ix, 0, 99, P2_SIGNAL, 3010, 16, 0, 0);
+        CHECK(w26_host_pop(q, &e) && e.jobs == 514 && q->peak == 1024);
+    }
+    W26HostLane* main = &h.lanes[PROF_MAIN];
+    main->busy = 1;
+    w26_publish(&h, &d, 20, (WEvent){.op=W_CV, .id=20});
+    CHECK(h.full == 6 && h.busy == 1 && d.overflow == 7 && main->busy && !w26_host_pop(main, &e));
+    main->busy = 0;
+
+    /* Another live slot cannot steal the role. Once retired, retained
+       records keep their original owner even if the next actor moves. */
+    d.rows[55].id = 101;
+    w26_host_edge(&h, &d, 55, PROF_MAIN, 101, 1, 22, P2_SIGNAL, 10, 16, 0, 0);
+    CHECK(!w26_host_pop(main, &e) && h.rejected[W26_H_ID] == 1 && d.incomplete == 1);
+    w26_host_edge(&h, &d, 20, PROF_MAIN, 20, 1, 22, P2_SIGNAL, 3020, 16, 0, 0);
+    ++d.rows[20].life;
+    d.rows[20].id = 120;
+    w26_host_edge(&h, &d, 20, PROF_JOB1, 120, 1, 22, P2_SIGNAL, 3030, 16, 0, 0);
+    CHECK(d.incomplete == 2 && h.rejected[W26_H_ID] == 2);
+    w26_host_edge(&h, &d, 55, PROF_MAIN, 101, 1, 22, P2_SIGNAL, 3040, 16, 0, 0);
+    CHECK(w26_host_pop(main, &e) && e.owner == 20 && e.id == 20 && e.gen == 1);
+    CHECK(w26_host_pop(main, &e) && e.owner == 55 && e.id == 101 && e.gen == 1);
+    for (unsigned i = 0; i <= W_RING; ++i)
+        w26_publish(&h, &d, 20, (WEvent){.op=W_CV, .id=120, .gen=i+1});
+    CHECK(h.cold_peak[20] == W_RING && h.full == 7 && h.busy == 1 && d.overflow == 8);
+    CHECK(!w26_host_pop(main, &e));
+    for (unsigned i = 1; i <= W_RING; ++i)
+        CHECK(w_pop(&d.rows[20], &e) && e.gen == i && e.id == 120);
+}
+
+#ifndef _WIN32
+static WDiag stream_diag;
+static W26Host stream_host;
+static void* host_writer(void* arg) {
+    W26HostLane* q = arg;
+    for (unsigned i = 0; i < 8192; ++i) {
+        /* Test backpressure only. The producer under test never waits. */
+        while (i - __atomic_load_n(&q->rd, __ATOMIC_ACQUIRE) >= 900) {}
+        w26_host_edge(&stream_host, &stream_diag, 39, PROF_RW1, 91, 1, 12, P2_SIGNAL, 4u*i+4, 16, 0, 1);
+    }
+    return NULL;
+}
+static void test_host_concurrent(void) {
+    pthread_t actor;
+    W26HostLane* q = &stream_host.lanes[PROF_RW1];
+    stream_host.resolution = 1;
+    stream_diag.frame = 128;
+    stream_diag.rows[39].id = 91;
+    CHECK(!pthread_create(&actor, NULL, host_writer, q));
+    for (unsigned i = 1; i <= 8192; ++i) {
+        WEvent e;
+        while (!w26_host_pop(q, &e)) {}
+        CHECK(e.id == 91 && e.owner == 39 && e.jobs == i && e.start == 4u*i);
+    }
+    CHECK(!pthread_join(actor, NULL) && !stream_diag.overflow && q->peak && q->peak <= 900);
+}
+#endif
+
 int main(void) {
     test_host();
+    test_host_capacity();
+#ifndef _WIN32
+    test_host_concurrent();
+#endif
     test_mode();
     test_ring();
     test_replay();
