@@ -402,6 +402,8 @@ u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout) {
             W_INC(w_kernel->cv_started);
         }
     }
+    if (row && __atomic_load_n(&w_kernel->p2, __ATOMIC_ACQUIRE))
+        w_kernel->edge(P2_WAIT, e ? e->start : 0, key, e ? e->gen : 0, 0);
     if (prof) g_host.thread.signal_ns[ix] = 0;
     const int woke = sleep_nl(t, timeout);
     /* Both spin and parked returns still hold klock here. */
@@ -434,6 +436,8 @@ u32 svc_signal_cv(u64 key, i32 count) {
     key &= ~3ull;
     l = wait_list_for(3, key);
     pm_lock(&g_host.kernel.klock);
+    const int p2 = w_cv_only(w_kernel) && __atomic_load_n(&w_kernel->p2, __ATOMIC_ACQUIRE);
+    const uint64_t selection = p2 && w_cv_frame(W_LOAD(w_kernel->frame)) ? w_kernel->now() : 0;
     uint64_t group = 0;
     while ((count <= 0 || n < count) && (w = list_best(*l, 1, key)) != NULL) {
         list_del(l, w);
@@ -454,6 +458,7 @@ u32 svc_signal_cv(u64 key, i32 count) {
         if (e && e->gen && w->wait_kind == 2) e->flags |= 2;
         n++;
     }
+    if (p2) w_kernel->edge(P2_SIGNAL, selection, key, group, (unsigned)n);
     if (!list_best(*l, 1, key) && key <= AS_SIZE - 4) word_store(uword(key), 0u);
     pm_unlock(&g_host.kernel.klock);
     if (prof) sync_sample(kernel_profile_tls_slot(), plat_ns() - t0, 0);

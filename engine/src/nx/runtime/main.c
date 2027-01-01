@@ -6,7 +6,7 @@
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #endif
-#include "nx/w23.h"
+#include "nx/w25.h"
 #include "nx/gpu/maxwell/macro_instances.h"
 #include "nx/gpu/vk/perf_small.h"
 #include "nx/runtime/main.h"
@@ -580,6 +580,77 @@ static unsigned diag_current(void) {
     return i;
 }
 
+/* Called by the actor itself. The KThread slot is pinned by the running
+   thread. Never ask for an SDK name, or consult another core's owner. */
+static void diag_worker_edge(unsigned edge, uint64_t stamp, uint64_t key, uint64_t group, unsigned selected) {
+    P2* p = p2_active(&w_diag);
+    uint64_t frame = W_LOAD(w_diag.frame);
+    if (!p || (!w_cv_frame(frame) && !p2_local.block)) return;
+    const KThread* t = kthread_cur();
+    unsigned ix = diag_current();
+    WRow* r = &w_diag.rows[ix < W_HOST ? ix : W_HOST];
+    int slot = kernel_profile_cached(ix);
+    int worker = slot < 0 || slot == PROF_RW_OVERFLOW ? -1 : 0;
+    uint64_t id = W_LOAD(r->id), life = W_LOAD(r->life);
+    if (slot >= PROF_RW0 && slot < PROF_RW_OVERFLOW) {
+        uint64_t owner = __atomic_load_n(&g_host.thread.profile.worker_id[slot-PROF_RW0], __ATOMIC_ACQUIRE);
+        worker = t && id && id == t->id && owner == id ? 1 : -1;
+    }
+    if (!worker && !p2_local.block) return;
+    if (!stamp) stamp = w_diag.now();
+    unsigned core = t ? (unsigned)t->core : UINT32_MAX;
+    if (worker == 1 && w_cv_frame(frame)) {
+        w_publish(&w_diag, r, (WEvent){.op=P2_SIGNAL_EVENT, .id=id, .gen=life, .start=stamp,
+                  .frame=frame, .key=key, .group=group, .flags=edge, .size=selected, .granted_core=core});
+    }
+    p2_boundary(p, &p2_local, w_diag.now, worker, id, life, core, frame, edge, stamp, key, group, selected);
+}
+
+#define PU(x) ((unsigned long long)(x))
+/* VI only. Each output group is self-delimiting. A short or interrupted
+   group is unusable, as is a missing interval in a burst. */
+static void diag_worker_report(P2* p) {
+    LOG("w25-summary: v=1 mode=%d started=%llu closed=%llu lost=%llu unknown=%llu\n",
+        p->mode, PU(W_LOAD(p->started)), PU(W_LOAD(p->closed)), PU(W_LOAD(p->lost)), PU(W_LOAD(p->unknown)));
+    for (unsigned i=0; i<P2_SLOTS; ++i) {
+        P2Block* b = &p->blocks[i];
+        if (__atomic_load_n(&b->state, __ATOMIC_ACQUIRE) != 2) continue;
+        const P2Summary* v = &b->v;
+        LOG("w25-span: f=%llu id=%llu life=%llu start=%llu end=%llu from=%u to=%u core=%u last_core=%u "
+            "key=%llx group=%llu selected=%u epoch=%llu calls=%u hit=%u conflict=%u probes=%u "
+            "stripe=%u obj=%u lookup=%u append=%u release=%u bytes=%u detached=%u pool=%u freed=%u "
+            "failed=%u retries=%u nested=%u bad=%u phase=%u calibration=%llu first=%llu last=%llu\n",
+            PU(v->frame), PU(v->id), PU(v->life), PU(v->begin), PU(v->end), v->start_edge, v->end_edge,
+            v->core, v->last_core, PU(v->key), PU(v->group), v->selected, PU(v->epoch), v->calls, v->hit,
+            v->conflict, v->probes, v->operations[P2_STRIPE], v->operations[P2_OBJECT], v->operations[P2_LOOKUP],
+            v->operations[P2_APPEND], v->operations[P2_RELEASE], v->bytes, v->detached, v->pooled, v->freed,
+            v->failed, v->retries, v->nested, v->bad, v->phase, PU(v->calibration), PU(v->first), PU(v->last));
+        for (unsigned j=0; j<P2_FAMILIES; ++j) {
+            const P2Cost* c = &v->family[j];
+            if (!c->count) continue;
+            LOG("w25-cost: family=%u n=%llu samples=%llu ns=%llu native=%llu stripe=%llu obj=%llu "
+                "lookup=%llu append=%llu release=%llu rest=%llu\n", j, PU(c->count), PU(c->samples),
+                PU(c->elapsed), PU(c->ns[0]), PU(c->ns[1]), PU(c->ns[2]), PU(c->ns[3]), PU(c->ns[4]),
+                PU(c->ns[5]), PU(c->ns[6]));
+        }
+        if (p->mode == P2_COUNT) {
+            for (unsigned j=0; j<v->calls;) {
+                char buf[64*8+1];
+                unsigned n = 0, at = j;
+                while (n < sizeof buf-1 && j < v->calls) {
+                    uint32_t word = b->sequence[j++];
+                    for (int bit=28; bit>=0; bit-=4) buf[n++] = "0123456789abcdef"[(word>>bit)&15];
+                }
+                buf[n] = 0;
+                LOG("w25-seq: at=%u data=%s\n", at, buf);
+            }
+        }
+        LOG("w25-end: id=%llu start=%llu calls=%u\n", PU(v->id), PU(v->begin), v->calls);
+        __atomic_store_n(&b->state, 0, __ATOMIC_RELEASE);
+    }
+}
+#undef PU
+
 /* VI thread only, outside all kernel, watch and renderer locks. Counts and
    durations are independent interval totals, exact only across a quiet boundary. */
 static void diag_report(int frames) {
@@ -592,6 +663,9 @@ static void diag_report(int frames) {
     };
 #define WU(x) ((unsigned long long)(x))
     if (w_cv_only(&w_diag)) {
+        P2* p2 = p2_active(&w_diag);
+        unsigned edges = 0, posts = 0;
+        if (p2) diag_worker_report(p2);
         /* Snapshot totals are cumulative. Completed CVs can span reports.
            Never read a producer's pending or landing record here. */
         LOG("w24: frames=%d serial=%llu ns=%llu burst=2/512 started=%llu finished=%llu "
@@ -601,7 +675,17 @@ static void diag_report(int frames) {
         for (unsigned i = 0; i <= W_HOST; ++i) {
             WEvent e;
             for (unsigned j = 0; j < W_RING && w_pop(&w_diag.rows[i], &e); ++j) {
+                if (e.op == P2_SIGNAL_EVENT) {
+                    ++edges;
+                    LOG("w25-edge: f=%llu id=%llu life=%llu core=%u ns=%llu edge=%u key=%llx group=%llu value=%llu\n",
+                        WU(e.frame), WU(e.id), WU(e.gen), e.granted_core, WU(e.start), e.flags,
+                        WU(e.key), WU(e.group), WU(e.size));
+                    continue;
+                }
                 if (e.op == W_POST) {
+                    if (p2) ++posts;
+                    if (p2) LOG("w25-post: f=%llu ns=%llu kind=%u id=%llu life=%llu\n",
+                                WU(e.frame), WU(e.size), e.flags, WU(e.id), WU(e.gen));
                     LOG("w24-post: f=%llu ns=%llu\n", WU(e.frame), WU(e.start));
                     continue;
                 }
@@ -615,6 +699,7 @@ static void diag_report(int frames) {
                     e.requested_core, WU(e.owner), WU(e.grant), e.granted_core, WU(e.end));
             }
         }
+        if (p2) LOG("w25-drain: edges=%u posts=%u\n", edges, posts);
         return;
     }
     const int full = w_full(&w_diag);
@@ -933,6 +1018,7 @@ static const char* default_perf_env(const char* name, const char* fallback) {
 int snx_main(int argc, char** argv) {
     w_diag.now = perf_hook_now;
     w_diag.current = diag_current;
+    w_diag.edge = diag_worker_edge;
     w_kernel = w_gpu = w_store = &w_diag;
 #if SNX_ASAGIRI_WATCH
     w_watch = &w_diag;

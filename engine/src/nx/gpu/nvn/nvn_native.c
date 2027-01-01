@@ -19,6 +19,7 @@
 #include "nx/gpu/nvn/diag/nvn_measure_calc.h"
 #include "nx/gpu/nvn/nvn_objtab.h"
 #include "nx/gpu/nvn/nvn_list_profile.h"
+#include "nx/w25.h"
 #include "nx/gpu/nvn/nvn_resolve.h"
 #include "nx/gpu/nvn/nvn_params.h"
 #include "nx/gpu/nvn/nvn_rt.h"
@@ -116,7 +117,9 @@ static inline uint32_t state_stripe_idx(u64 addr) {
 static inline StateStripe* state_stripe_lock(u64 addr, u64* prof_t0) {
     if (prof_t0) *prof_t0 = __atomic_load_n(&g_nvn_gt_profile_on, __ATOMIC_RELAXED) ? gt_now_ticks() : 0;
     StateStripe* st = &state_stripes[state_stripe_idx(addr)];
+    unsigned prev = p2_enter(P2_STRIPE);
     pm_lock(&st->lock);
+    p2_phase(prev);
     return st;
 }
 static inline void state_stripe_unlock(StateStripe* st, u64 prof_t0) {
@@ -162,7 +165,7 @@ static void objs_holder_set(void);
 static void lock_wait_record(uint32_t mode, uint32_t holder_code, u64 wait_ns);
 
 /* Takes objs_lock exclusive for a handler. Under nvn_measure a blocked take adds its wait to t_handler_lock_ns. */
-static void objs_lock_take(void) {
+static void objs_lock_take_impl(void) {
     if (!g_settings.nvn_measure) {
         pm_lock(&objs_lock);
         return;
@@ -182,7 +185,7 @@ static void objs_lock_take(void) {
 }
 /* Takes objs_lock in the shared mode for a handler that changes no record except its command buffer. Under nvn_measure
    the holder code stays 0 (unknown): shared holders overlap, so a waiter cannot attribute its wait to one holder. */
-static void objs_lock_take_shared(void) {
+static void objs_lock_take_shared_impl(void) {
     if (!g_settings.nvn_measure) {
         pm_lock_shared(&objs_lock);
         return;
@@ -199,6 +202,16 @@ static void objs_lock_take_shared(void) {
     t_handler_lock_ns += wait_ns;
     __atomic_store_n(&objs_holder, 0, __ATOMIC_RELAXED);
     lock_wait_record(LOCK_MODE_SHARED, holder_code, wait_ns);
+}
+static inline void objs_lock_take(void) {
+    unsigned prev = p2_enter(P2_OBJECT);
+    objs_lock_take_impl();
+    p2_phase(prev);
+}
+static inline void objs_lock_take_shared(void) {
+    unsigned prev = p2_enter(P2_OBJECT);
+    objs_lock_take_shared_impl();
+    p2_phase(prev);
 }
 /* The frame job tells the guest waits that it freed an image and updated the syncs. */
 static PCond frame_done_cv;
@@ -1700,12 +1713,16 @@ static void buffer_lost(const char* operation, u64 buffer) {
 }
 /* the pool of the buffer at addr, with the buffer in *out; NULL (and a log line) when either is gone */
 static MemoryPoolRec* buffer_pool(u64 addr, const char* operation, const BufferRec** out) {
+    unsigned prev = p2_enter(P2_LOOKUP);
     const BufferRec* b = known_record(addr, NVN_OBJ_BUFFER);
     NvnObj* o = b ? nvn_objtab_find(&objs, b->pool) : NULL;
     if (!o || o->kind != NVN_OBJ_MEMORY_POOL || o->generation != b->pool_generation) {
+        if (p2_current()) p2_current()->failed++;
+        p2_phase(prev);
         buffer_lost(operation, addr);
         return NULL;
     }
+    p2_phase(prev);
     *out = b;
     return o->data;
 }
@@ -3803,7 +3820,11 @@ static CommandBufferRec* command_hold_ex(CommandHold* h, u64 addr, const char* o
     h->stripe = &cb_stripes[cb_stripe_idx(addr)];
     static _Thread_local unsigned phase;
     h->stripe_start = w_full(w_gpu) && !((++phase + 13u) & 31) ? w_gpu->now() : 0;
+    p2_family(is_end ? P2_END : cat == NVN_GT_CAT_CALL ? P2_CALL :
+              cat == NVN_GT_CAT_STATE ? P2_STATE : cat == NVN_GT_CAT_CTRL ? P2_CTRL : P2_OTHER);
+    unsigned prev = p2_enter(P2_STRIPE);
     pm_lock(&h->stripe->lock);
+    p2_enter(P2_LOOKUP);
     const uint32_t ep = __atomic_load_n(&h->stripe->tab.epoch, __ATOMIC_RELAXED);
     const uint64_t rgen = __atomic_load_n(&g_cb_reset_gen, __ATOMIC_ACQUIRE);
     CommandBufferRec* cb = NULL;
@@ -3828,6 +3849,8 @@ static CommandBufferRec* command_hold_ex(CommandHold* h, u64 addr, const char* o
             t_cmd_hold_tls[0] = (CmdHoldTlsEntry){addr, cb, ep, rgen};
         }
     }
+    if (!cb && p2_current()) p2_current()->failed++;
+    p2_phase(prev);
     h->cb = cb;
     if (need_objs) objs_lock_take_shared();
     return h->cb;
@@ -3848,8 +3871,10 @@ static inline CommandBufferRec* command_hold_end(CommandHold* h, u64 addr, const
     return command_hold_ex(h, addr, operation, 0, 1, NVN_GT_CAT_OTHER);
 }
 static void command_unhold(CommandHold* h) {
+    unsigned prev = p2_enter(P2_RELEASE);
     if (h->has_objs) pm_unlock_shared(&objs_lock);
     pm_unlock(&h->stripe->lock);
+    p2_phase(prev);
     w_end(w_gpu, W_STRIPE, h->stripe_start, h->cat);
     if (h->prof_t0) {
         const u64 dt = gt_now_ticks() - h->prof_t0;
@@ -8930,7 +8955,7 @@ static void sync_notify_flush(SyncNotifyBatch* b) {
    its job enter the GPU queue in that order. Lock order: objs_lock, then lists_lock, then g_qlk; never take objs_lock
    with lists_lock or g_qlk held. */
 static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget* target,
-                                  SyncNotifyBatch* notify) {
+                                  SyncNotifyBatch* notify, int finish) {
     FrameJob* job = malloc(sizeof *job);
     if (!job) fatal("nvn-native: out of memory for the frame job of a queue\n");
     *job = (FrameJob){0};
@@ -8945,8 +8970,11 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
     job->index = target->index;
     job->window_origin_flip = target->kind == NVN_FRAME_PRESENT ? target->window_origin_flip : queue_origin_flip(q);
     job->channel = q->channel;
-    if (g_perf_times) /* a 32-bit stamp: the post to start interval is far below its 4 s wrap */
-        job->post_ns = (uint32_t)(target->kind == NVN_FRAME_PRESENT ? perf_present_posted() : plat_ns());
+    u64 post_stamp = 0;
+    if (g_perf_times) { /* Reuse this exact sample, including the high bits for P2. */
+        post_stamp = target->kind == NVN_FRAME_PRESENT ? perf_present_posted() : plat_ns();
+        job->post_ns = (uint32_t)post_stamp;
+    }
     if (target->kind == NVN_FRAME_PRESENT) perf_thread_sample(PTH_GUEST); /* PERF-31, the presenting guest thread */
     if ((g_frame_log || g_latency_probe) && target->kind == NVN_FRAME_PRESENT) daily_present_posted(job);
     if (!q->init_replayed) {
@@ -8987,7 +9015,9 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
         if (diag_mode == 1) {
             w_end(w_gpu, W_POST, w_gpu->now(), 0);
         } else if (w_cv_frame(f) || w_cv_frame(f - 1)) {
-            w_publish(w_gpu, &w_gpu->rows[W_HOST], (WEvent){.op=W_POST, .frame=f, .start=w_gpu->now()});
+            unsigned kind = target->kind == NVN_FRAME_PRESENT ? P2_PRESENT : finish ? P2_FINISH : P2_FLUSH;
+            WEvent post = p2_marker(w_gpu, f, post_stamp, kind);
+            w_publish(w_gpu, &w_gpu->rows[W_HOST], post);
         }
     }
     if (g_perf_overlap && frames_in_flight > overlap_in_flight) overlap_in_flight = frames_in_flight;
@@ -9155,7 +9185,7 @@ static void queue_submit_commands(CPU* c, u64 entry) {
     pm_unlock_shared(&lists_lock);
     if (flush && !nvn_frame_is_empty(&q->pending)) {
         const FrameTarget target = {.kind = NVN_FRAME_FLUSH};
-        job = queue_post_frame(c->x[0], q, &target, &notify);
+        job = queue_post_frame(c->x[0], q, &target, &notify, 0);
     }
     if (handles != stack_handles) free(handles);
     if (job) gpu_call(frame_run, job, NULL, 0);
@@ -9207,7 +9237,7 @@ static void queue_fence_sync(CPU* c, u64 entry) {
         sync_notify_add(&notify, c->x[1], so->generation);
         if (flags & NVN_QUEUE_FENCE_FLUSH_FOR_CPU) {
             const FrameTarget target = {.kind = NVN_FRAME_FLUSH};
-            job = queue_post_frame(c->x[0], q, &target, &notify);
+            job = queue_post_frame(c->x[0], q, &target, &notify, 0);
         }
     } else {
         sync->serial = fence_serial_next(sync); /* a newer fence replaces a token that another frame still holds */
@@ -9270,7 +9300,7 @@ static void h_queue_flush(CPU* c, u64 entry) {
     QueueRec* q = queue_rec(c->x[0], name);
     if (q && !nvn_frame_is_empty(&q->pending)) {
         const FrameTarget target = {.kind = NVN_FRAME_FLUSH};
-        job = queue_post_frame(c->x[0], q, &target, &notify);
+        job = queue_post_frame(c->x[0], q, &target, &notify, 0);
     }
     if (job) gpu_call(frame_run, job, NULL, 0);
     pm_unlock(&objs_lock);
@@ -9290,7 +9320,7 @@ static void h_queue_finish(CPU* c, u64 entry) {
     QueueRec* q = queue_rec(c->x[0], name);
     if (q && !nvn_frame_is_empty(&q->pending)) {
         const FrameTarget target = {.kind = NVN_FRAME_FLUSH};
-        job = queue_post_frame(c->x[0], q, &target, &notify);
+        job = queue_post_frame(c->x[0], q, &target, &notify, 1);
     }
     if (q && q->has_posted) {
         id = q->channel_id;
@@ -9375,7 +9405,7 @@ static void queue_present_texture(CPU* c, u64 entry) {
     target.index = (uint32_t)index;
     const DeviceRec* device = known_record(window->device, NVN_OBJ_DEVICE);
     target.window_origin_flip = device && device->window_origin == 1;
-    FrameJob* job = queue_post_frame(queue_addr, q, &target, &notify);
+    FrameJob* job = queue_post_frame(queue_addr, q, &target, &notify, 0);
     gpu_call(frame_run, job, NULL, 0);
     pm_unlock(&objs_lock);
     sync_notify_flush(&notify);
@@ -10080,9 +10110,13 @@ static _Thread_local NativeSlotTlsEntry t_native_slot_tls[NATIVE_SLOT_TLS_SLOTS]
    the caller's check_return compares c->pc with its return address. A handler leaves c->pc at the caller's last block
    entry, so without this step the caller runs that block again. The handlers do not change x30. */
 static void native_call(CPU* c, u64 entry) {
+    _Static_assert(NATIVE_SLOTS == 1024, "P2 packed dispatch width");
+    if (p2_local.block) p2_begin(&p2_local);
     const uint64_t gen = __atomic_load_n(&g_native_slots_gen, __ATOMIC_ACQUIRE);
     NativeSlotTlsEntry* tc = &t_native_slot_tls[(entry >> 2) & (NATIVE_SLOT_TLS_SLOTS - 1u)];
     NativeSlot* s = (tc->entry == entry && tc->gen == gen) ? tc->slot : NULL;
+    const unsigned p2_hit = s != NULL;
+    const unsigned p2_conflict = p2_local.block && !s && tc->entry && tc->gen == gen && tc->entry != entry;
     if (!s) {
         s = slot_find(entry);
         if (!s)
@@ -10091,6 +10125,11 @@ static void native_call(CPU* c, u64 entry) {
         tc->entry = entry;
         tc->slot = s;
         tc->gen = gen;
+    }
+    if (p2_current()) {
+        p2_phase(P2_REST);
+        if (s->handler == h_buffer_map) p2_family(P2_MAP);
+        if (s->handler == h_buffer_get_address) p2_family(P2_ADDRESS);
     }
     static _Thread_local unsigned sample_phase;
     const u64 outer = w_full(w_gpu) && !((++sample_phase + w_gpu->current()) & 31) ? w_gpu->now() : 0;
@@ -10125,6 +10164,13 @@ static void native_call(CPU* c, u64 entry) {
         __atomic_fetch_add(&s->lock_ns, lock_ns, __ATOMIC_RELAXED);
         __atomic_fetch_add(&s->gpu_wait_ns, gpu_ns, __ATOMIC_RELAXED);
         __atomic_fetch_add(&s->measure_calls, 1, __ATOMIC_RELAXED);
+    }
+    if (p2_local.block) {
+        const unsigned slot = (unsigned)(s - slots), hash = slot_hash(entry);
+        /* slot_find advances linearly and never wraps more than once. */
+        p2_end(&p2_local, gen, slot, hash, p2_hit, p2_conflict,
+               p2_hit ? 0 : 1 + ((slot - hash) & (NATIVE_SLOTS - 1)),
+               (unsigned)((entry >> 2) ^ (entry >> 11) ^ (entry >> 19)) & 15u);
     }
     c->pc = lr;
 }

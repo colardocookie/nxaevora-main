@@ -558,6 +558,8 @@ static u32 svc_begin32(KThread* t, SvcRec* in, u32 imm, const SnxArmCPU* a, int 
 /* the SVC's exit, with its first two output registers: the invalid-handle warning, and the result in its record */
 static void svc_end(KThread* t, const SvcRec* in, u32 n, int flags, u64 res, u64 o1) {
     svc_leave(t);
+    if (in->imm == 0x1c && w_cv_only(w_kernel) && __atomic_load_n(&w_kernel->p2, __ATOMIC_ACQUIRE))
+        w_kernel->edge(P2_RETURN, 0, 0, 0, (unsigned)res);
     if (!(flags & SVC_NOWARN) && (u32)res == R_BADHANDLE)
         WARN_LIMIT(20, "svc %02x with an invalid handle (x0=%llx x1=%llx x2=%llx x3=%llx), lr %llx\n", in->imm,
                    (unsigned long long)in->a[0], (unsigned long long)in->a[1], (unsigned long long)in->a[2],

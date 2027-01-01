@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
 #include "nx/w23.h"
+#include "nx/w25.h"
 WDiag* w_store;
+_Thread_local P2Local p2_local;
 #include "nx/gpu/nvn/nvn_cmdlist.h"
 #include <stdlib.h>
 #include <string.h>
@@ -102,7 +104,7 @@ static inline void oplist_write(NvnOpList* list, NvnOpCode code, const void* pay
     list->ops++;
 }
 
-int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
+static int oplist_append_impl(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
     if (!list || code <= NVN_OP_NONE || code >= NVN_OP_COUNT) return 0;
     if (bytes > NVN_OP_MAX_PAYLOAD || (bytes && !payload)) return 0;
     const size_t extent = sizeof(NvnOpHeader) + padded(bytes);
@@ -123,6 +125,17 @@ int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint
     if (!oplist_reserve(list, need)) return 0;
     oplist_write(list, code, payload, bytes);
     return 1;
+}
+
+int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
+    if (!p2_current()) return oplist_append_impl(list, code, payload, bytes);
+    unsigned prev = p2_enter(P2_APPEND);
+    int ok = oplist_append_impl(list, code, payload, bytes);
+    p2_phase(prev);
+    if (!ok) p2_current()->failed++;
+    else if (UINT32_MAX - p2_current()->bytes < bytes) p2_current()->bad++;
+    else p2_current()->bytes += bytes;
+    return ok;
 }
 
 int nvn_oplist_next(const NvnOpList* list, size_t* pos, NvnOpHeader* header, const void** payload) {
@@ -1150,6 +1163,7 @@ static int packed_ref(NvnListSlot* slot, uint32_t generation, int bounded) {
         if (!refs || refs == UINT32_MAX || (uint32_t)(state >> 32) != generation) return 0;
         if (__atomic_compare_exchange_n(&slot->pin_state, &state, state + 1, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
+        if (p2_current()) p2_current()->retries++;
         w_note(w_store, W_RETRY);
         if (bounded && !--remaining) return 0;
     }
@@ -1174,6 +1188,7 @@ static int slot_last(NvnListStore* s, NvnListSlot* slot, uint32_t generation) {
         if (!refs || (uint32_t)(state >> 32) != generation) return 0;
         if (__atomic_compare_exchange_n(&slot->pin_state, &state, state - 1, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return refs == 1;
+        if (p2_current()) p2_current()->retries++;
         w_note(w_store, W_RETRY);
     }
 }
@@ -1310,6 +1325,7 @@ static int slot_ref(NvnListStore* s, NvnListSlot* slot, uint64_t handle) {
     for (;;) {
         if (!cur || cur == UINT32_MAX) return 0;
         if (__atomic_compare_exchange_n(&slot->refs, &cur, cur + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
+        if (p2_current()) p2_current()->retries++;
         w_note(w_store, W_RETRY);
     }
 }
@@ -1347,6 +1363,7 @@ void nvn_free_drain(NvnFreeBatch* batch) {
 }
 
 void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch) {
+    unsigned prev = p2_enter(P2_RELEASE);
     const int fast = g_perf_nvn_unref != 0;
     uint64_t inline_stack[32];
     uint64_t* stack = fast ? inline_stack : NULL;
@@ -1388,6 +1405,7 @@ void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch)
                 slot->list.cap <= NVN_LIST_POOL_MAX_BYTES && s->op_pool_count < NVN_LIST_POOL_MAX) {
                 s->op_pool[s->op_pool_count++] = (NvnRecycledBuf){slot->list.data, slot->list.cap};
                 slot->list.data = NULL;
+                if (p2_current()) p2_current()->pooled++;
                 w_note(w_store, W_POOL);
                 slot->list.cap = 0;
             }
@@ -1396,6 +1414,7 @@ void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch)
                 s->flat_pool[s->flat_pool_count++] =
                     (NvnRecycledBuf){slot->list.asagiri_flat.data, slot->list.asagiri_flat.cap};
                 slot->list.asagiri_flat.data = NULL;
+                if (p2_current()) p2_current()->pooled++;
                 w_note(w_store, W_POOL);
                 slot->list.asagiri_flat.cap = 0;
             }
@@ -1405,10 +1424,12 @@ void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch)
                 (list->data || list->side || list->marks || list->asagiri_chunks || list->asagiri_flat.data ||
                  list->asagiri_flat.tex_bind_offsets || list->asagiri_flat.tex_bind_epochs || list->asagiri_flat.tex_checks)) {
                 batch->detached[batch->count++] = *list;
+                if (p2_current()) p2_current()->detached++;
                 w_note(w_store, W_DETACH);
                 *list = (NvnOpList){0};
             } else {
                 if (g_nvn_defer_free && batch && batch->count == NVN_FREE_BATCH_MAX) w_note(w_store, W_FALLBACK);
+                if (p2_current()) p2_current()->freed++;
                 nvn_oplist_free(list);
             }
             if (!free_slot_remember(s, ((uint32_t)handle >> 1) - 1)) {
@@ -1420,6 +1441,7 @@ void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch)
         handle = stack[--depth];
     }
     if (stack != inline_stack) free(stack);
+    p2_phase(prev);
 }
 
 uint32_t nvn_list_live(const NvnListStore* s) {

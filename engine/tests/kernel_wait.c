@@ -483,7 +483,13 @@ static void test_wave19_sleep_spin(void) {
 #endif
 }
 
+#include "nx/w25.h"
 static WDiag trace;
+static unsigned p2_signals;
+static void check_signal(unsigned edge, uint64_t stamp, uint64_t key, uint64_t group, unsigned selected) {
+    CHECK(edge == P2_SIGNAL && stamp && key == 0x404 && !group && !selected);
+    ++p2_signals;
+}
 static uint64_t ticks;
 static unsigned actor;
 static uint64_t trace_clock(void) { return ++ticks; }
@@ -563,6 +569,23 @@ static void test_cv_trace(void) {
     e = row->landing;
     CHECK(!signal_on_spin && e.flags == 4 && e.waker == 91 && e.releaser == 91 && e.frame == 641);
     CHECK(e.start < e.signal && e.signal < e.eligible && e.eligible < e.resume);
+    static P2 p;
+    trace.p2 = &p;
+    trace.edge = check_signal;
+    CHECK(!svc_signal_cv(0x405, 1) && p2_signals == 1);
+    actor = 1;
+    w_reset(&trace, actor, 1234);
+    for (unsigned kind=P2_PRESENT; kind<=P2_OTHER_POST; ++kind) {
+        const uint64_t stamp = UINT64_C(0x100000001) + kind;
+        WEvent post = p2_marker(&trace, 641, stamp, kind);
+        CHECK(post.id == 1234 && post.gen == 1 && post.flags == kind && post.size == stamp && post.frame == 641);
+    }
+    w_reset(&trace, actor, 4567);
+    CHECK(p2_marker(&trace, 642, 2, P2_PRESENT).gen == 2);
+    actor = W_HOST;
+    CHECK(!p2_marker(&trace, 642, 2, P2_PRESENT).id);
+    trace.p2 = NULL;
+    CHECK(!p2_marker(&trace, 642, 2, P2_PRESENT).size);
     w_kernel = NULL;
     CHECK(!h_close(test_owner));
 }

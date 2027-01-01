@@ -19,7 +19,7 @@ typedef struct {
     unsigned requested_core, granted_core;
 } WEvent;
 typedef struct {
-    uint64_t id, count[W_COUNT], ns[W_COUNT], fast[4];
+    uint64_t life, id, count[W_COUNT], ns[W_COUNT], fast[4];
     /* Pending belongs to the waiter, shared with signalers only under klock. */
     WEvent pending;
     uint64_t last_cv; /* klock, zero after an unsampled enqueue */
@@ -27,7 +27,12 @@ typedef struct {
     unsigned wr, rd, busy;
     WEvent events[W_RING];
 } WRow;
+enum { P2_SIGNAL_EVENT = W_COUNT };
+enum { P2_WAIT = 1, P2_RETURN, P2_SIGNAL };
+struct P2;
 typedef struct {
+    struct P2* p2;
+    void (*edge)(unsigned, uint64_t, uint64_t, uint64_t, unsigned);
     int on;
     uint64_t (*now)(void);
     unsigned (*current)(void);
@@ -114,6 +119,7 @@ static inline void w_reset(WDiag* d, unsigned ix, uint64_t id) {
     WRow* r = &d->rows[ix];
     if (r->pending.gen) W_INC(d->incomplete);
     if (r->landing.gen) W_INC(d->incomplete);
+    if (__atomic_load_n(&d->p2, __ATOMIC_ACQUIRE)) W_INC(r->life);
     r->last_cv = 0;
     r->landing = (WEvent){0};
     r->pending = (WEvent){0};
