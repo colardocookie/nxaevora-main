@@ -438,6 +438,27 @@ static void test_native_descriptor_pool_valid(void) {
     test_descriptor_pool_lifecycle(NVN_OBJ_SAMPLER_POOL, NVN_OBJ_TEXTURE_POOL, 0xB0000, 0xC0000, 0xD0000);
 }
 
+static void test_tex_epoch(void) {
+    NvnObjTab t = {0};
+    CHECK(nvn_objtab_tex_epoch(&t) == 1u);
+    /* Buffer mutations must NOT bump tex_epoch. */
+    NvnObj* buf = nvn_objtab_put(&t, 0x1000, NVN_OBJ_BUFFER, 8);
+    CHECK(buf && nvn_objtab_tex_epoch(&t) == 1u);
+    CHECK(nvn_objtab_native_reinit(&t, 0x1000, NVN_OBJ_BUFFER) && nvn_objtab_tex_epoch(&t) == 1u);
+    CHECK(nvn_objtab_native_finalize(&t, 0x1000, NVN_OBJ_BUFFER) && nvn_objtab_tex_epoch(&t) == 1u);
+    CHECK(nvn_objtab_remove(&t, 0x1000) && nvn_objtab_tex_epoch(&t) == 1u);
+    /* Texture put, finalize, reinit, remove, and kind-replacement MUST bump tex_epoch (kills M4). */
+    NvnObj* tex = nvn_objtab_put(&t, 0x2000, NVN_OBJ_TEXTURE, 8);
+    CHECK(tex && nvn_objtab_tex_epoch(&t) == 2u);
+    CHECK(nvn_objtab_native_finalize(&t, 0x2000, NVN_OBJ_TEXTURE) && nvn_objtab_tex_epoch(&t) == 3u);
+    CHECK(!nvn_objtab_native_finalize(&t, 0x2000, NVN_OBJ_TEXTURE) && nvn_objtab_tex_epoch(&t) == 3u);
+    CHECK(nvn_objtab_native_reinit(&t, 0x2000, NVN_OBJ_TEXTURE) && nvn_objtab_tex_epoch(&t) == 4u);
+    CHECK(nvn_objtab_put(&t, 0x2000, NVN_OBJ_BUFFER, 8) && nvn_objtab_tex_epoch(&t) == 5u);
+    CHECK(nvn_objtab_put(&t, 0x3000, NVN_OBJ_TEXTURE, 8) && nvn_objtab_tex_epoch(&t) == 6u);
+    CHECK(nvn_objtab_remove(&t, 0x3000) && nvn_objtab_tex_epoch(&t) == 7u);
+    nvn_objtab_free(&t);
+}
+
 int main(void) {
     test_put_find();
     test_replace();
@@ -452,6 +473,7 @@ int main(void) {
     test_native_bind_buffer_valid();
     test_native_bind_texture_valid();
     test_native_descriptor_pool_valid();
+    test_tex_epoch();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

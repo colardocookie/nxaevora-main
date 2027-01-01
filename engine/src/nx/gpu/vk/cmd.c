@@ -388,11 +388,15 @@ static void frame_recycle(Frame* f) {
     f->ipool = 0;
     memset(f->spare, 0, sizeof f->spare);
     {
-        VmaBudget budget[VK_MAX_MEMORY_HEAPS];
         vmaSetCurrentFrameIndex(g_vk.vma, (u32)g_frame_id); /* VMA asks the driver for its budgets again */
-        vmaGetHeapBudgets(g_vk.vma, budget);
         ring_reset(&f->stage, NULL);
-        ring_reset(&f->output, budget);
+        if (f->output.buf) {
+            VmaBudget budget[VK_MAX_MEMORY_HEAPS];
+            vmaGetHeapBudgets(g_vk.vma, budget);
+            ring_reset(&f->output, budget);
+        } else {
+            ring_reset(&f->output, NULL);
+        }
         for (u32 i = 0; i < f->nstage; i++) ring_reset(&f->stage_spare[i], NULL);
         f->istage = 0;
     }

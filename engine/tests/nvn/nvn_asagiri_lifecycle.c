@@ -96,7 +96,21 @@ static void lifecycle_vk_destroy_fence(VkDevice device, VkFence fence, const VkA
 static void test_note_atomic_store(const void* ptr);
 #define __atomic_store_n(ptr, val, order) \
     (test_note_atomic_store((const void*)(ptr)), __atomic_store_n((ptr), (val), (order)))
+#include <stdlib.h>
+static const char* p2_switch;
+static const char* p2_value;
+static int p2_test_mode;
+static char* fixture_env(const char* key) {
+    if (p2_test_mode == 2) return !strcmp(key, "SNX_ARCEUS_ASAGIRI_TEXEL_DEFER") ? (char*)p2_value : NULL;
+    if (!p2_test_mode) return getenv(key);
+    if (p2_switch && !strcmp(key, p2_switch)) return (char*)p2_value;
+    if (!strcmp(key, "SNX_ARCEUS_ASAGIRI_PROFILE") || !strcmp(key, "SNX_ARCEUS_PERF_TIMES") ||
+        !strcmp(key, "SNX_ARCEUS_W25_COUNT")) return "1";
+    return NULL;
+}
+#define getenv fixture_env
 #include "nx/gpu/nvn/nvn_asagiri.c"
+#undef getenv
 #undef __atomic_store_n
 
 static int mock_instance_store_calls, mock_active_store_calls, mock_instance_stores_before_active;
@@ -471,6 +485,67 @@ static void test_shutdown_timeout(void) {
     CHECK(mock_object_changed_calls == 0 && mock_object_removed_calls == 0);
 }
 
+static void fixture_edge(unsigned a, uint64_t b, uint64_t c, uint64_t d, unsigned e) {
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+}
+static void test_native_defaults(void) {
+    const char* values[] = {NULL, "", "0", "1", "2", "01", "yes"};
+    p2_test_mode = 2;
+    for (unsigned i = 0; i < sizeof values / sizeof *values; ++i) {
+        const int on = i == 0 || i == 3;
+        int bad = -1;
+        CHECK(nvn_asagiri_native_parse(values[i], 0, &bad) == on && bad == (i > 3));
+        CHECK(!nvn_asagiri_native_parse(values[i], 1, &bad) && bad == (i > 3));
+        p2_value = values[i];
+        setup_start_mocks();
+        CHECK(nvn_asagiri_start() == 1 && nvn_asagiri_active());
+        CHECK(g_nvn_texel_defer == on && !g_asagiri_profile_on && !p2_mode(0));
+        nvn_asagiri_shutdown();
+        CHECK(!g_nvn_texel_defer);
+    }
+    p2_test_mode = 0;
+    p2_value = NULL;
+}
+
+static void test_p2_start(void) {
+    static WDiag diag;
+    WDiag* saved = w_gpu;
+    w_gpu = &diag;
+    diag.edge = fixture_edge;
+    p2_test_mode = 1;
+    const char* conflicts[] = {"W25_JOIN","W25_SPARSE","W25_CV","W23_GATES_ONLY","W23_DIAG","W24_CV","PROFILE"};
+    char env[80];
+    for (unsigned i=0; i<sizeof conflicts/sizeof *conflicts; ++i) {
+        snprintf(env, sizeof env, "SNX_ARCEUS_%s", conflicts[i]);
+        p2_switch = env;
+        p2_value = "1";
+        CHECK(p2_mode(1) < 0);
+        p2_value = "";
+        CHECK(p2_mode(1) < 0);
+        p2_value = "0";
+        CHECK(p2_mode(1) == P2_COUNT);
+    }
+    p2_switch = "SNX_ARCEUS_W25_COUNT";
+    p2_value = "0";
+    CHECK(!p2_mode(1));
+    p2_value = "1 ";
+    setup_start_mocks();
+    CHECK(nvn_asagiri_start() == 1 && !diag.on && !diag.p2);
+    nvn_asagiri_shutdown();
+    p2_switch = "SNX_ARCEUS_PERF_TIMES";
+    p2_value = "0";
+    CHECK(p2_mode(1) < 0);
+    p2_switch = NULL;
+    CHECK(p2_mode(0) < 0);
+    setup_start_mocks();
+    CHECK(nvn_asagiri_start() == 1 && diag.on == W_CV_ONLY && diag.p2 && diag.p2->mode == P2_COUNT);
+    nvn_asagiri_shutdown();
+    free(diag.p2);
+    diag.p2 = NULL;
+    w_gpu = saved;
+    p2_test_mode = 0;
+}
+
 int main(void) {
     set_vulkan_handles();
     test_native_off();
@@ -480,6 +555,8 @@ int main(void) {
     test_host_memory_selection();
     test_submit_readback();
     test_range_gpu_written();
+    test_native_defaults();
+    test_p2_start();
     test_shutdown_timeout();
     if (failures) {
         printf("%d failures\n", failures);

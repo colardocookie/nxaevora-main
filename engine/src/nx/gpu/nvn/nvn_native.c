@@ -18,6 +18,8 @@
 #include "nx/gpu/nvn/diag/nvn_measure.h"
 #include "nx/gpu/nvn/diag/nvn_measure_calc.h"
 #include "nx/gpu/nvn/nvn_objtab.h"
+#include "nx/gpu/nvn/nvn_list_profile.h"
+#include "nx/w25.h"
 #include "nx/gpu/nvn/nvn_resolve.h"
 #include "nx/gpu/nvn/nvn_params.h"
 #include "nx/gpu/nvn/nvn_rt.h"
@@ -56,6 +58,83 @@ static void buffer_index_release(void* ctx);
 static NvnObjTab objs = {
     .hooks = {.ctx = &buffer_index_map, .forget = buffer_index_forget, .release = buffer_index_release}};
 SNX_CACHELINE_ALIGN static PMutex objs_lock = PMUTEX_INIT;
+/* Monotonic reset generations so thread-local caches never alias across objs or slots resets. */
+static uint64_t g_objs_reset_gen = 1;
+static uint64_t g_cb_reset_gen = 1;
+static uint64_t g_native_slots_gen = 1;
+static uint64_t g_tex_resolve_gen = 1;
+/* Single-device depth_mode fast cache: 0=unset, device addr=single, UINT64_MAX=multi-device fallback. */
+static uint64_t g_depth_mode_device;
+static uint32_t g_depth_mode_val;
+static void nvn_native_reset_caches(void) {
+    __atomic_fetch_add(&g_objs_reset_gen, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_cb_reset_gen, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_native_slots_gen, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_tex_resolve_gen, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_depth_mode_device, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_depth_mode_val, 0u, __ATOMIC_RELEASE);
+}
+/* 64-stripe lock-striped table for the 8 NVN value state kinds, decoupled from global objs_lock.
+   Lock order when both are taken: cb_stripes / objs_lock -> state_stripes[idx].lock. */
+#define STATE_STRIPES 64u
+typedef struct {
+    SNX_CACHELINE_ALIGN PMutex lock;
+    NvnObjTab tab;
+    uint64_t val_gen; /* monotonic >= 1, bumped under lock on every state mutation and free (GB2) */
+} StateStripe;
+#define STATE_STRIPE_INIT_1 { .lock = PMUTEX_INIT, .val_gen = 1u }
+#define STATE_STRIPE_INIT_4 STATE_STRIPE_INIT_1, STATE_STRIPE_INIT_1, STATE_STRIPE_INIT_1, STATE_STRIPE_INIT_1
+#define STATE_STRIPE_INIT_16 STATE_STRIPE_INIT_4, STATE_STRIPE_INIT_4, STATE_STRIPE_INIT_4, STATE_STRIPE_INIT_4
+static StateStripe state_stripes[STATE_STRIPES] = {
+    STATE_STRIPE_INIT_16, STATE_STRIPE_INIT_16, STATE_STRIPE_INIT_16, STATE_STRIPE_INIT_16
+};
+/* 64-stripe lock-striped table for NVN_OBJ_COMMAND_BUFFER, decoupled from global objs_lock.
+   Strict acyclic lock order: cb_stripes -> { objs_lock (shared), state_stripes, lists_lock }. */
+#define CB_STRIPES 64u
+typedef struct {
+    SNX_CACHELINE_ALIGN PMutex lock;
+    NvnObjTab tab;
+} CbStripe;
+#define CB_STRIPE_INIT_1 { .lock = PMUTEX_INIT }
+#define CB_STRIPE_INIT_4 CB_STRIPE_INIT_1, CB_STRIPE_INIT_1, CB_STRIPE_INIT_1, CB_STRIPE_INIT_1
+#define CB_STRIPE_INIT_16 CB_STRIPE_INIT_4, CB_STRIPE_INIT_4, CB_STRIPE_INIT_4, CB_STRIPE_INIT_4
+static CbStripe cb_stripes[CB_STRIPES] = {
+    CB_STRIPE_INIT_16, CB_STRIPE_INIT_16, CB_STRIPE_INIT_16, CB_STRIPE_INIT_16
+};
+static inline uint32_t cb_stripe_idx(u64 addr) {
+    return (uint32_t)(((addr >> 2) * 2654435761u) >> 26) & (CB_STRIPES - 1u);
+}
+static void cb_stripes_free(void) {
+    for (uint32_t i = 0; i < CB_STRIPES; i++) {
+        pm_lock(&cb_stripes[i].lock);
+        nvn_objtab_free(&cb_stripes[i].tab);
+        pm_unlock(&cb_stripes[i].lock);
+    }
+}
+static inline uint32_t state_stripe_idx(u64 addr) {
+    return (uint32_t)(((addr >> 2) * 2654435761u) >> 26) & (STATE_STRIPES - 1u);
+}
+static inline StateStripe* state_stripe_lock(u64 addr, u64* prof_t0) {
+    if (prof_t0) *prof_t0 = __atomic_load_n(&g_nvn_gt_profile_on, __ATOMIC_RELAXED) ? gt_now_ticks() : 0;
+    StateStripe* st = &state_stripes[state_stripe_idx(addr)];
+    unsigned prev = p2_enter(P2_STRIPE);
+    pm_lock(&st->lock);
+    p2_phase(prev);
+    return st;
+}
+static inline void state_stripe_unlock(StateStripe* st, u64 prof_t0) {
+    __atomic_fetch_add(&st->val_gen, 1u, __ATOMIC_RELEASE);
+    pm_unlock(&st->lock);
+    if (prof_t0) nvn_gt_profile_add_state_ticks(gt_now_ticks() - prof_t0);
+}
+static void state_stripes_free(void) {
+    for (uint32_t i = 0; i < STATE_STRIPES; i++) {
+        pm_lock(&state_stripes[i].lock);
+        nvn_objtab_free(&state_stripes[i].tab);
+        __atomic_fetch_add(&state_stripes[i].val_gen, 1u, __ATOMIC_RELEASE);
+        pm_unlock(&state_stripes[i].lock);
+    }
+}
 /* Lock order: virtual_map_lock -> objs_lock. virtual_map_lock keeps a virtual pool's page table alive while
    apply_virtual_range releases objs_lock around GPU map and unmap calls. */
 static PMutex virtual_map_lock = PMUTEX_INIT;
@@ -86,7 +165,7 @@ static void objs_holder_set(void);
 static void lock_wait_record(uint32_t mode, uint32_t holder_code, u64 wait_ns);
 
 /* Takes objs_lock exclusive for a handler. Under nvn_measure a blocked take adds its wait to t_handler_lock_ns. */
-static void objs_lock_take(void) {
+static void objs_lock_take_impl(void) {
     if (!g_settings.nvn_measure) {
         pm_lock(&objs_lock);
         return;
@@ -106,7 +185,7 @@ static void objs_lock_take(void) {
 }
 /* Takes objs_lock in the shared mode for a handler that changes no record except its command buffer. Under nvn_measure
    the holder code stays 0 (unknown): shared holders overlap, so a waiter cannot attribute its wait to one holder. */
-static void objs_lock_take_shared(void) {
+static void objs_lock_take_shared_impl(void) {
     if (!g_settings.nvn_measure) {
         pm_lock_shared(&objs_lock);
         return;
@@ -123,6 +202,16 @@ static void objs_lock_take_shared(void) {
     t_handler_lock_ns += wait_ns;
     __atomic_store_n(&objs_holder, 0, __ATOMIC_RELAXED);
     lock_wait_record(LOCK_MODE_SHARED, holder_code, wait_ns);
+}
+static inline void objs_lock_take(void) {
+    unsigned prev = p2_enter(P2_OBJECT);
+    objs_lock_take_impl();
+    p2_phase(prev);
+}
+static inline void objs_lock_take_shared(void) {
+    unsigned prev = p2_enter(P2_OBJECT);
+    objs_lock_take_shared_impl();
+    p2_phase(prev);
 }
 /* The frame job tells the guest waits that it freed an image and updated the syncs. */
 static PCond frame_done_cv;
@@ -141,6 +230,7 @@ static uint32_t frames_in_flight; /* frame jobs that a post made and frame_finis
 
 /* A fence serial only shortens a CPU wait. Queue ordering and image ownership stay unchanged. */
 int g_perf_overlap;
+int g_nvn_call_one;
 static NvnOverlapTable overlap_table; /* under objs_lock */
 static uint32_t overlap_presents, overlap_waits, overlap_early, overlap_in_flight;
 
@@ -220,6 +310,55 @@ static NvnObj* rec_obj(u64 addr, NvnObjKind kind, size_t size, int* out_created,
     return o;
 }
 static void* rec_get(u64 addr, NvnObjKind kind, size_t size) { return rec_obj(addr, kind, size, NULL, NULL, NULL)->data; }
+static void* state_stripe_rec_get(StateStripe* st, u64 addr, NvnObjKind kind, size_t size) {
+    NvnObj* o = nvn_objtab_find(&st->tab, addr);
+    if (o && o->kind == (uint32_t)kind) return o->data;
+    o = nvn_objtab_put(&st->tab, addr, kind, size);
+    if (!o) fatal("nvn-native: out of memory for the record of an NVN state object (%llx)\n",
+                  (unsigned long long)addr);
+    record_defaults(kind, o->data);
+    return o->data;
+}
+#define STATE_RECORD_WORDS_MAX 6u /* largest record_words across state_kinds (NVN_OBJ_MULTISAMPLE_STATE = 6) */
+#define STATE_VAL_TLS_SLOTS 256u
+typedef struct {
+    u64 addr;
+    uint64_t val_gen;
+    uint32_t kind;
+    uint32_t count;
+    uint32_t words[STATE_RECORD_WORDS_MAX];
+} StateValTlsEntry;
+static _Thread_local StateValTlsEntry t_state_val_tls[STATE_VAL_TLS_SLOTS];
+
+static void state_stripe_read_words(u64 addr, NvnObjKind kind, uint32_t* out, uint32_t count) {
+    if (!count) return;
+    if (count > STATE_RECORD_WORDS_MAX)
+        fatal("nvn-native: state_stripe_read_words count=%u exceeds %u\n", count, STATE_RECORD_WORDS_MAX);
+    StateStripe* st = &state_stripes[state_stripe_idx(addr)];
+    const uint64_t g = __atomic_load_n(&st->val_gen, __ATOMIC_ACQUIRE);
+    const uint32_t slot = ((uint32_t)(addr >> 2) ^ ((uint32_t)kind * 37u)) & (STATE_VAL_TLS_SLOTS - 1u);
+    StateValTlsEntry* e = &t_state_val_tls[slot];
+    if (e->val_gen != 0u && e->val_gen == g && e->addr == addr && e->kind == (uint32_t)kind && e->count >= count) {
+        memcpy(out, e->words, (size_t)count * sizeof(uint32_t));
+        return;
+    }
+    pm_lock(&st->lock);
+    const uint64_t g_locked = __atomic_load_n(&st->val_gen, __ATOMIC_ACQUIRE);
+    const NvnObj* o = nvn_objtab_find(&st->tab, addr);
+    if (o && o->kind == (uint32_t)kind && o->data) {
+        memcpy(out, o->data, (size_t)count * sizeof(uint32_t));
+        pm_unlock(&st->lock);
+    } else {
+        pm_unlock(&st->lock);
+        memset(out, 0, (size_t)count * sizeof(uint32_t));
+        record_defaults(kind, out);
+    }
+    e->addr = addr;
+    e->val_gen = g_locked;
+    e->kind = (uint32_t)kind;
+    e->count = count;
+    memcpy(e->words, out, (size_t)count * sizeof(uint32_t));
+}
 /* Caller holds objs_lock. Removes the live record at addr when it has kind, or any kind for NVN_OBJ_NONE. Copies its
    kind and generation before the removal. 1 when a record was removed. */
 static int rec_remove(u64 addr, NvnObjKind kind, NvnObjKind* out_kind, uint32_t* out_generation) {
@@ -265,6 +404,13 @@ static void h_device_initialize(CPU* c, u64 entry) {
     NvnObj* o = nvn_objtab_put(&objs, c->x[0], NVN_OBJ_DEVICE, sizeof(DeviceRec));
     if (!o) fatal("nvn-native: out of memory for the record of the device\n");
     ((DeviceRec*)o->data)->flags = b->flags;
+    const uint64_t cur_dev = __atomic_load_n(&g_depth_mode_device, __ATOMIC_RELAXED);
+    if (cur_dev == 0u || cur_dev == c->x[0]) {
+        __atomic_store_n(&g_depth_mode_val, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_depth_mode_device, c->x[0], __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g_depth_mode_device, UINT64_MAX, __ATOMIC_RELEASE);
+    }
     pm_unlock(&objs_lock);
     c->x[0] = 1;
 }
@@ -272,6 +418,7 @@ static DeviceRec* device_rec(u64 addr) { return rec_get(addr, NVN_OBJ_DEVICE, si
 /* DeviceFinalize would destroy the device, its queues, pools and programs; the host keeps them to the process end. */
 static void h_device_finalize(CPU* c, u64 entry) {
     (void)entry;
+    __atomic_store_n(&g_depth_mode_device, UINT64_MAX, __ATOMIC_RELEASE);
     LOG_LIMIT(8, "nvn-native: nvnDeviceFinalize device=%llx is not supported, the records stay\n",
               (unsigned long long)c->x[0]);
 }
@@ -300,6 +447,8 @@ static void h_device_set_depth_mode(CPU* c, u64 entry) {
     (void)entry;
     objs_lock_take();
     device_rec(c->x[0])->depth_mode = (u32)c->x[1];
+    if (__atomic_load_n(&g_depth_mode_device, __ATOMIC_RELAXED) == c->x[0])
+        __atomic_store_n(&g_depth_mode_val, (u32)c->x[1], __ATOMIC_RELEASE);
     pm_unlock(&objs_lock);
 }
 static void h_device_get_depth_mode(CPU* c, u64 entry) {
@@ -755,9 +904,12 @@ static void h_queue_initialize(CPU* c, u64 entry) {
     if (old) { /* initialized again without Finalize */
         if (g_perf_overlap) nvn_overlap_queue_drop(&overlap_table, queue_addr);
         queue_drop_frame_syncs(queue_addr, &old->pending);
-        pm_lock(&lists_lock);
-        nvn_frame_release(&old->pending, &lists);
-        pm_unlock(&lists_lock);
+        NvnFreeBatch batch;
+        batch.count = 0;
+        list_lock_ex(&lists_lock);
+        nvn_frame_release_batch(&old->pending, &lists, &batch);
+        list_unlock_ex(&lists_lock);
+        nvn_free_drain(&batch);
         pc_broadcast(&frame_done_cv); /* a waiter of a dropped fence must see its state */
         channel_id = old->channel_id;
         channel = old->channel;
@@ -1391,14 +1543,6 @@ static void h_event_signal(CPU* c, u64 entry) {
 static void host_cache_range_noop(const char* name) {
     LOG_LIMIT(1, "nvn-native: %s is a no-op (the renderer reads the same host memory)\n", name);
 }
-/* Caller holds objs_lock. A mapped flush moves no bytes, but cached images can still contain old data.
-   Snapshot the CPU address here and publish to its GPU aliases after releasing the lock. */
-static u64 mapped_flush_address(u64 handle, u64 offset, u64 size) {
-    const MemoryPoolRec* pool = known_record(handle, NVN_OBJ_MEMORY_POOL);
-    if (!pool || !size || !nvn_pool_range_fits(pool->size, offset, size)) return 0;
-    const u64 base = nvn_memory_pool_map(pool->flags, pool->storage);
-    return base ? base + offset : 0;
-}
 static void h_memory_pool_flush_mapped_range(CPU* c, u64 entry) {
     (void)entry;
     const u64 handle = c->x[0], offset = c->x[1], size = c->x[2];
@@ -1460,6 +1604,7 @@ static void descriptor_pool_initialize(CPU* c, NvnObjKind kind) {
     if (kind == NVN_OBJ_TEXTURE_POOL) {
         LOG("nvn-native: texture pool initialize pool=%llx\n", (unsigned long long)c->x[0]);
         nvn_texture_index_pool_remove(&texture_index_map, c->x[0]);
+        __atomic_fetch_add(&g_tex_resolve_gen, 1u, __ATOMIC_RELEASE);
     }
     c->x[0] = 1;
     pm_unlock(&objs_lock);
@@ -1477,6 +1622,7 @@ static void descriptor_finalize(u64 addr, NvnObjKind kind) {
         if (finalized) {
             LOG("nvn-native: texture pool finalize pool=%llx\n", (unsigned long long)addr);
             nvn_texture_index_pool_remove(&texture_index_map, addr);
+            __atomic_fetch_add(&g_tex_resolve_gen, 1u, __ATOMIC_RELEASE);
         } else {
             LOG("nvn-native: texture pool finalize refused pool=%llx: unknown, wrong kind or already finalized\n",
                 (unsigned long long)addr);
@@ -1546,11 +1692,13 @@ static void buffer_index_forget(void* ctx, uint64_t addr, uint32_t kind, void* d
         nvn_buffer_index_pool_remove(map, addr);
     } else if (kind == (uint32_t)NVN_OBJ_TEXTURE_POOL) {
         nvn_texture_index_pool_remove(&texture_index_map, addr);
+        __atomic_fetch_add(&g_tex_resolve_gen, 1u, __ATOMIC_RELEASE);
     }
 }
 static void buffer_index_release(void* ctx) {
     nvn_buffer_index_free((NvnBufferIndexMap*)ctx);
     nvn_texture_index_free(&texture_index_map);
+    __atomic_fetch_add(&g_tex_resolve_gen, 1u, __ATOMIC_RELEASE);
 }
 #define BUFFER_LOSS_LOG_LIMIT 8u /* a buffer used after its pool or itself ended is a game fault: log the first calls */
 static uint32_t buffer_losses;
@@ -1565,12 +1713,16 @@ static void buffer_lost(const char* operation, u64 buffer) {
 }
 /* the pool of the buffer at addr, with the buffer in *out; NULL (and a log line) when either is gone */
 static MemoryPoolRec* buffer_pool(u64 addr, const char* operation, const BufferRec** out) {
+    unsigned prev = p2_enter(P2_LOOKUP);
     const BufferRec* b = known_record(addr, NVN_OBJ_BUFFER);
     NvnObj* o = b ? nvn_objtab_find(&objs, b->pool) : NULL;
     if (!o || o->kind != NVN_OBJ_MEMORY_POOL || o->generation != b->pool_generation) {
+        if (p2_current()) p2_current()->failed++;
+        p2_phase(prev);
         buffer_lost(operation, addr);
         return NULL;
     }
+    p2_phase(prev);
     *out = b;
     return o->data;
 }
@@ -1856,6 +2008,9 @@ static NvnTextureView* texture_view(u64 addr) {
 }
 /* Check each memory region for the permission before using the guest access helpers. */
 static int native_guest_access(u64 addr, u64 size, int perm) {
+#ifndef mem_query
+    return mem_perm_check(addr, size, perm);
+#else
     if (!addr || addr >= AS_SIZE || size > AS_SIZE - addr) return 0;
     u64 end = addr + size;
     while (addr < end) {
@@ -1866,6 +2021,7 @@ static int native_guest_access(u64 addr, u64 size, int perm) {
         addr = block.addr + block.size;
     }
     return 1;
+#endif
 }
 static int native_guest_readable(u64 addr, u64 size) { return native_guest_access(addr, size, PERM_R); }
 static int native_guest_writable(u64 addr, u64 size) { return native_guest_access(addr, size, PERM_W); }
@@ -2617,6 +2773,20 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
     if (ok) {
         next.set_ns = plat_ns();
         next.shader_revision = r->shader_revision + 1u;
+        /* GB3: pre-build bind words & native block strictly on the committed ok path. */
+        next.bind_word_count =
+            nvn_bind_program_words(next.stage_mask, next.words, next.word_count, next.bind_words);
+        NvnOpBindProgram cached_op = {
+            .program = addr,
+            .set_ns = next.set_ns,
+            .stage_mask = next.stage_mask,
+            .program_mask = next.stage_mask,
+            .word_count = next.bind_word_count,
+        };
+        if (next.bind_word_count)
+            memcpy(cached_op.words, next.bind_words, (size_t)next.bind_word_count * sizeof(uint32_t));
+        program_native_build(&cached_op, generation, &next.cached_native);
+        next.cached_native_gen = generation;
         *r = next;
         /* The first set of each stage mask is logged in full, the rest only counts in the summary. */
         if (program_sets_by_mask[next.stage_mask]++ == 0)
@@ -2819,8 +2989,10 @@ static uint32_t copy_format_word_cb(void* ctx, uint32_t format) {
 /* Caller holds objs_lock. */
 static int texture_index_remember(u64 pool, uint32_t pool_generation, uint32_t mode, uint32_t index, u64 texture,
                                   uint32_t texture_generation) {
-    return nvn_texture_index_remember(&texture_index_map, pool, pool_generation, mode, index, texture,
-                                      texture_generation);
+    const int ok = nvn_texture_index_remember(&texture_index_map, pool, pool_generation, mode, index, texture,
+                                              texture_generation);
+    if (ok) __atomic_fetch_add(&g_tex_resolve_gen, 1u, __ATOMIC_RELEASE);
+    return ok;
 }
 static int texture_index_live(void* ctx, u64 pool, uint32_t pool_generation) {
     return nvn_objtab_native_valid(ctx, pool, NVN_OBJ_TEXTURE_POOL, pool_generation);
@@ -3201,13 +3373,40 @@ static void h_texture_initialize(CPU* c, u64 entry) {
     memset(t, 0, sizeof *t);
     const int ok = texture_initialize(t, &b);
     int removed = 0;
-    if (ok)
+    int watch_tex = 0, atlas_cand = 0;
+    u64 watch_gva = 0, watch_alias = 0, watch_size = 0;
+    if (ok) {
         nvn_objtab_native_reinit(&objs, addr, NVN_OBJ_TEXTURE);
-    else
+        const MemoryPoolRec* pool = known_record(b.pool, NVN_OBJ_MEMORY_POOL);
+        if (pool && t->layout.size && nvn_memory_pool_map(pool->flags, pool->storage) != 0) {
+            const int is_uncached = (pool->flags & NVN_POOL_CPU_UNCACHED) != 0;
+            const int is_2d_single = b.target == 1 && b.levels <= 1 && b.depth <= 1;
+            const int is_uncomp_2d =
+                t->layout.block_width == 1 && t->layout.block_height == 1 && is_2d_single &&
+                t->layout.size <= (16u << 20);
+            if (is_uncached || is_uncomp_2d) {
+                watch_tex = 1;
+                watch_gva = t->address;
+                watch_size = t->layout.size;
+                const u64 gpu_a =
+                    pool->gpu_address && b.offset <= UINT64_MAX - pool->gpu_address ? pool->gpu_address + b.offset : 0;
+                const u64 bl_a = pool->block_linear_address && b.offset <= UINT64_MAX - pool->block_linear_address
+                                     ? pool->block_linear_address + b.offset
+                                     : 0;
+                if (gpu_a && gpu_a != watch_gva) watch_alias = gpu_a;
+                else if (bl_a && bl_a != watch_gva) watch_alias = bl_a;
+                atlas_cand = (b.format == 0x01u || b.format == 0x0du) && is_2d_single && t->layout.size <= (4u << 20);
+            }
+        }
+    } else
         removed = nvn_objtab_remove(&objs, addr); /* later calls must not find a half-made texture */
     c->x[0] = ok;
     pm_unlock(&objs_lock);
     notify_replaced(addr, old);
+    if (ok && watch_tex)
+        nvn_asagiri_tex_watch_set(addr, b.pool, watch_gva, watch_alias, watch_size, generation, atlas_cand);
+    else
+        nvn_asagiri_tex_watch_remove(addr);
     if (ok) nvn_asagiri_object_changed(NVN_OBJ_TEXTURE, addr, generation);
     else if (removed && !created) nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, addr, generation);
 }
@@ -3218,15 +3417,50 @@ static void h_texture_finalize(CPU* c, u64 entry) {
     (void)entry;
     descriptor_finalize(c->x[0], NVN_OBJ_TEXTURE);
 }
+static void texture_notify(u64 handle, u32 generation, u64 cpu, u64 size, u64 tex, u64 gpu, u64 bl,
+                           int defer, int changed) {
+    const u64 start = gt_start();
+    const u64 addresses[3] = {tex, gpu != tex ? gpu : 0, bl != tex && bl != gpu ? bl : 0};
+    u64 count = 0;
+    if (defer && handle && nvn_asagiri_texel_flush(handle, generation, size, addresses)) goto done;
+    if (defer && !changed && !nvn_asagiri_texel_owned(cpu, size, addresses)) goto done;
+    for (int i = 0; i < 3; i++) {
+        if (!addresses[i]) continue;
+        if (defer) nvn_asagiri_texel_push(addresses[i], size);
+        else nvn_asagiri_range_need_write(addresses[i], size);
+        count++;
+    }
+done:
+    if (start) nvn_gt_texel_ticks(count, count * size, gt_now_ticks() - start);
+}
+
 static void h_texture_flush_texels(CPU* c, u64 entry) {
     (void)entry;
+    const int defer = __atomic_load_n(&g_nvn_texel_defer, __ATOMIC_RELAXED);
+    u32 generation = 0;
     /* The view/region can be absent. Bound the notice to the backing allocation of this texture. */
+    u64 cpu = 0, size = 0, tex_gva = 0, gpu_addr = 0, bl_addr = 0;
     objs_lock_take();
     const TextureRec* t = known_record(c->x[0], NVN_OBJ_TEXTURE);
-    const u64 size = t ? t->layout.size : 0;
-    const u64 cpu = t ? mapped_flush_address(t->builder.pool, t->builder.offset, size) : 0;
+    if (t && t->layout.size) {
+        if (defer) generation = nvn_objtab_find(&objs, c->x[0])->generation;
+        size = t->layout.size;
+        const MemoryPoolRec* pool = known_record(t->builder.pool, NVN_OBJ_MEMORY_POOL);
+        if (pool && nvn_pool_range_fits(pool->size, t->builder.offset, size)) {
+            const u64 base = nvn_memory_pool_map(pool->flags, pool->storage);
+            if (base) cpu = base + t->builder.offset;
+            if (pool->gpu_address && t->builder.offset <= UINT64_MAX - pool->gpu_address)
+                gpu_addr = pool->gpu_address + t->builder.offset;
+            if (pool->block_linear_address && t->builder.offset <= UINT64_MAX - pool->block_linear_address)
+                bl_addr = pool->block_linear_address + t->builder.offset;
+        }
+        tex_gva = t->address;
+    }
     pm_unlock(&objs_lock);
     if (cpu) gpu_mem_written_cpu(cpu, size);
+    if (size) {
+        texture_notify(c->x[0], generation, cpu, size, tex_gva, gpu_addr, bl_addr, defer, 1);
+    }
 }
 static void h_texture_invalidate_texels(CPU* c, u64 entry) {
     (void)entry;
@@ -3460,7 +3694,7 @@ static int texture_write_check(CPU* c, TextureWriteCall* call, const char* opera
 }
 /* Caller holds objs_lock and texture_write_check accepted the whole call. Copies one slice: slice z of a 3D level
    at the level base, layer i of a 2D level at its layer stride. */
-static void texture_write_slice(const TextureWriteCall* call, uint32_t index, int to_texture) {
+static void texture_write_slice(const TextureWriteCall* call, uint32_t index, int to_texture, int* changed) {
     uint64_t layer = call->layer_first + index;
     int is_3d = call->texture->layout.dim == 3;
     uint64_t level_base = call->pool->storage + call->texture->builder.offset + call->level.offset +
@@ -3469,7 +3703,7 @@ static void texture_write_slice(const TextureWriteCall* call, uint32_t index, in
     uint32_t z = is_3d ? (uint32_t)layer : 0;
     if (to_texture)
         nvn_texture_write_rows(GP(level_base), &call->level, call->x_start, call->x_end, call->row_start,
-                               call->row_end, buffer, call->src_row_bytes, z);
+                               call->row_end, buffer, call->src_row_bytes, z, changed);
     else
         nvn_texture_read_rows(GP(level_base), &call->level, call->x_start, call->x_end, call->row_start,
                               call->row_end, buffer, call->src_row_bytes, z);
@@ -3478,18 +3712,32 @@ static void texture_transfer(CPU* c, const char* operation, int to_texture, uint
                              uint32_t image_stride) {
     objs_lock_take();
     TextureWriteCall call;
-    u64 cpu = 0, size = 0;
+    const int defer = to_texture && __atomic_load_n(&g_nvn_texel_defer, __ATOMIC_RELAXED);
+    int changed = 0;
+    u64 cpu = 0, size = 0, tex_gva = 0, gpu_addr = 0, bl_addr = 0;
     if (texture_write_check(c, &call, operation, to_texture, row_stride, image_stride)) {
-        for (uint32_t i = 0; i < call.layer_count; i++) texture_write_slice(&call, i, to_texture);
+        for (uint32_t i = 0; i < call.layer_count; i++)
+            texture_write_slice(&call, i, to_texture, defer ? &changed : NULL);
         if (to_texture) {
             /* One notice enclosing the validated levels, even for a multi-slice write. */
             const u64 stride = call.texture->layout.dim == 3 ? 0 : call.texture->layout.layer_stride;
-            cpu = call.pool->storage + call.texture->builder.offset + call.level.offset + call.layer_first * stride;
+            const u64 rel = call.level.offset + call.layer_first * stride;
+            const u64 pool_off = call.texture->builder.offset + rel;
+            cpu = call.pool->storage + pool_off;
             size = call.level.size + (call.layer_count - 1) * stride;
+            if (call.texture->address && rel <= UINT64_MAX - call.texture->address)
+                tex_gva = call.texture->address + rel;
+            if (call.pool->gpu_address && pool_off <= UINT64_MAX - call.pool->gpu_address)
+                gpu_addr = call.pool->gpu_address + pool_off;
+            if (call.pool->block_linear_address && pool_off <= UINT64_MAX - call.pool->block_linear_address)
+                bl_addr = call.pool->block_linear_address + pool_off;
         }
     }
     pm_unlock(&objs_lock);
-    if (size) gpu_mem_written_cpu(cpu, size);
+    if (size) {
+        gpu_mem_written_cpu(cpu, size);
+        texture_notify(0, 0, cpu, size, tex_gva, gpu_addr, bl_addr, defer, changed);
+    }
 }
 static void h_texture_write_texels(CPU* c, u64 entry) {
     (void)entry;
@@ -3535,63 +3783,127 @@ static uint32_t command_log_count;
         if (__atomic_fetch_add(&command_log_count, 1, __ATOMIC_RELAXED) < COMMAND_LOG_LIMIT) LOG(__VA_ARGS__); \
     } while (0)
 
-static CommandBufferRec* command_buffer(u64 addr, const char* operation) {
-    CommandBufferRec* cb = known_record(addr, NVN_OBJ_COMMAND_BUFFER);
-    if (!cb) COMMAND_LOG("nvn-native: %s unknown command buffer=%llx\n", operation, (unsigned long long)addr);
+static CommandBufferRec* cb_stripe_find_locked(CbStripe* st, u64 addr, const char* operation) {
+    const NvnObj* o = nvn_objtab_find(&st->tab, addr);
+    CommandBufferRec* cb = (o && o->kind == (uint32_t)NVN_OBJ_COMMAND_BUFFER) ? o->data : NULL;
+    if (!cb && operation) COMMAND_LOG("nvn-native: %s unknown command buffer=%llx\n", operation, (unsigned long long)addr);
     return cb;
 }
 
-/* The command buffer of a shared handler and its claim of the owner. The record changes only under its owner. */
-#define COMMAND_CONFLICT_LOG_LIMIT 8u /* log lines for two threads that use one command buffer at the same time */
-typedef struct { CommandBufferRec* cb; int shared; } CommandHold;
+typedef struct {
+    CbStripe* stripe;
+    CommandBufferRec* cb;
+    int has_objs, is_end;
+    uint8_t cat;
+    u64 prof_t0, stripe_start;
+} CommandHold;
 static uint32_t command_conflicts;
-static _Thread_local uint32_t t_owner_id;
-static uint32_t command_owner_ids = 1; /* the next thread id that a command handler takes; it starts at 1, never 0 */
+static _Thread_local unsigned handler_category;
+#define CMD_HOLD_TLS_SLOTS 4u
+typedef struct {
+    u64 addr;
+    CommandBufferRec* cb;
+    uint32_t epoch;
+    uint64_t reset_gen;
+} CmdHoldTlsEntry;
+static _Thread_local CmdHoldTlsEntry t_cmd_hold_tls[CMD_HOLD_TLS_SLOTS];
 
-static uint32_t command_owner_id(void) {
-    if (!t_owner_id) {
-        const uint32_t id = __atomic_fetch_add(&command_owner_ids, 1, __ATOMIC_RELAXED);
-        t_owner_id = id ? id : 1; /* a wrapped counter skips 0 */
+/* Holds the command buffer's stripe lock exclusively, taking shared objs_lock only when need_objs != 0. */
+static CommandBufferRec* command_hold_ex(CommandHold* h, u64 addr, const char* operation, int need_objs, int is_end,
+                                         uint8_t cat) {
+    h->prof_t0 = __atomic_load_n(&g_nvn_gt_profile_on, __ATOMIC_RELAXED) ? gt_now_ticks() : 0;
+    h->has_objs = need_objs;
+    h->is_end = is_end;
+    h->cat = cat;
+    if (w_full(w_gpu)) handler_category = is_end ? W_HEND : cat == NVN_GT_CAT_CALL ? W_HCALL :
+        cat == NVN_GT_CAT_STATE ? W_HSTATE : cat == NVN_GT_CAT_CTRL ? W_HCTRL : W_HOTHER;
+    h->stripe = &cb_stripes[cb_stripe_idx(addr)];
+    static _Thread_local unsigned phase;
+    h->stripe_start = w_full(w_gpu) && !((++phase + 13u) & 31) ? w_gpu->now() : 0;
+    p2_family(is_end ? P2_END : cat == NVN_GT_CAT_CALL ? P2_CALL :
+              cat == NVN_GT_CAT_STATE ? P2_STATE : cat == NVN_GT_CAT_CTRL ? P2_CTRL : P2_OTHER);
+    unsigned prev = p2_enter(P2_STRIPE);
+    pm_lock(&h->stripe->lock);
+    p2_enter(P2_LOOKUP);
+    const uint32_t ep = __atomic_load_n(&h->stripe->tab.epoch, __ATOMIC_RELAXED);
+    const uint64_t rgen = __atomic_load_n(&g_cb_reset_gen, __ATOMIC_ACQUIRE);
+    CommandBufferRec* cb = NULL;
+    if (ep != 0) {
+        for (uint32_t i = 0; i < CMD_HOLD_TLS_SLOTS; i++) {
+            if (t_cmd_hold_tls[i].addr == addr && t_cmd_hold_tls[i].epoch == ep &&
+                t_cmd_hold_tls[i].reset_gen == rgen) {
+                cb = t_cmd_hold_tls[i].cb;
+                if (i != 0) {
+                    const CmdHoldTlsEntry hit = t_cmd_hold_tls[i];
+                    for (uint32_t j = i; j > 0; j--) t_cmd_hold_tls[j] = t_cmd_hold_tls[j - 1];
+                    t_cmd_hold_tls[0] = hit;
+                }
+                break;
+            }
+        }
     }
-    return t_owner_id;
-}
-/* Takes the record under the shared objs_lock and claims it. A record that another thread owns falls back to the
-   exclusive lock, which waits for all shared holders. NULL for an unknown command buffer. */
-static CommandBufferRec* command_hold(CommandHold* h, u64 addr, const char* operation) {
-    h->shared = 1;
-    objs_lock_take_shared();
-    h->cb = command_buffer(addr, operation);
-    if (!h->cb || nvn_owner_claim(&h->cb->owner, command_owner_id())) return h->cb;
-    const uint32_t other = __atomic_load_n(&h->cb->owner, __ATOMIC_RELAXED);
-    const uint32_t count = __atomic_fetch_add(&command_conflicts, 1, __ATOMIC_RELAXED) + 1;
-    if (count <= COMMAND_CONFLICT_LOG_LIMIT)
-        LOG("nvn-native: %s command buffer=%llx owner=%u conflict=%u: the call waits for the exclusive objs_lock\n",
-            operation, (unsigned long long)addr, other, count);
-    pm_unlock_shared(&objs_lock);
-    objs_lock_take();
-    h->shared = 0;
-    h->cb = command_buffer(addr, operation);
+    if (!cb) {
+        cb = cb_stripe_find_locked(h->stripe, addr, operation);
+        if (cb && ep != 0) {
+            for (uint32_t j = CMD_HOLD_TLS_SLOTS - 1; j > 0; j--) t_cmd_hold_tls[j] = t_cmd_hold_tls[j - 1];
+            t_cmd_hold_tls[0] = (CmdHoldTlsEntry){addr, cb, ep, rgen};
+        }
+    }
+    if (!cb && p2_current()) p2_current()->failed++;
+    p2_phase(prev);
+    h->cb = cb;
+    if (need_objs) objs_lock_take_shared();
     return h->cb;
 }
+static inline CommandBufferRec* command_hold(CommandHold* h, u64 addr, const char* operation) {
+    return command_hold_ex(h, addr, operation, 0, 0, NVN_GT_CAT_OTHER);
+}
+static inline CommandBufferRec* command_hold_cat(CommandHold* h, u64 addr, const char* operation, uint8_t cat) {
+    return command_hold_ex(h, addr, operation, 0, 0, cat);
+}
+static inline CommandBufferRec* command_hold_objs(CommandHold* h, u64 addr, const char* operation) {
+    return command_hold_ex(h, addr, operation, 1, 0, NVN_GT_CAT_OTHER);
+}
+static inline CommandBufferRec* command_hold_objs_cat(CommandHold* h, u64 addr, const char* operation, uint8_t cat) {
+    return command_hold_ex(h, addr, operation, 1, 0, cat);
+}
+static inline CommandBufferRec* command_hold_end(CommandHold* h, u64 addr, const char* operation) {
+    return command_hold_ex(h, addr, operation, 0, 1, NVN_GT_CAT_OTHER);
+}
 static void command_unhold(CommandHold* h) {
-    if (!h->shared) {
-        pm_unlock(&objs_lock);
-        return;
+    unsigned prev = p2_enter(P2_RELEASE);
+    if (h->has_objs) pm_unlock_shared(&objs_lock);
+    pm_unlock(&h->stripe->lock);
+    p2_phase(prev);
+    w_end(w_gpu, W_STRIPE, h->stripe_start, h->cat);
+    if (h->prof_t0) {
+        const u64 dt = gt_now_ticks() - h->prof_t0;
+        if (h->is_end) nvn_gt_profile_add_end_ticks(dt);
+        else nvn_gt_profile_add_cmd_cat_ticks(h->cat, dt);
     }
-    if (h->cb) nvn_owner_release(&h->cb->owner);
-    pm_unlock_shared(&objs_lock);
 }
 static void command_buffer_drop_owned(CommandBufferRec* cb, int (*test)(const OwnedList*, uint64_t, uint64_t),
                                       uint64_t begin, uint64_t end) {
-    uint32_t kept = 0;
-    pm_lock(&lists_lock);
+    uint32_t first_drop = cb->owned_count;
     for (uint32_t i = 0; i < cb->owned_count; i++) {
+        if (test(&cb->owned[i], begin, end)) {
+            first_drop = i;
+            break;
+        }
+    }
+    if (first_drop == cb->owned_count) return;
+    uint32_t kept = first_drop;
+    NvnFreeBatch batch;
+    batch.count = 0;
+    list_lock_ex(&lists_lock);
+    for (uint32_t i = first_drop; i < cb->owned_count; i++) {
         if (test(&cb->owned[i], begin, end))
-            nvn_list_unref(&lists, cb->owned[i].handle);
+            nvn_list_unref_batch(&lists, cb->owned[i].handle, &batch);
         else
             cb->owned[kept++] = cb->owned[i];
     }
-    pm_unlock(&lists_lock);
+    list_unlock_kind(&lists_lock, GT_DROP);
+    nvn_free_drain(&batch);
     cb->owned_count = kept;
 }
 static int owned_any(const OwnedList* l, uint64_t begin, uint64_t end) { (void)l; (void)begin; (void)end; return 1; }
@@ -3607,24 +3919,31 @@ static void command_buffer_release(CommandBufferRec* cb) {
 }
 static void h_command_buffer_initialize(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    CommandBufferRec* old = known_record(c->x[0], NVN_OBJ_COMMAND_BUFFER);
+    CbStripe* st = &cb_stripes[cb_stripe_idx(c->x[0])];
+    pm_lock(&st->lock);
+    CommandBufferRec* old = cb_stripe_find_locked(st, c->x[0], NULL);
     if (old) command_buffer_release(old); /* initialized again without Finalize */
-    CommandBufferRec* cb = rec_get(c->x[0], NVN_OBJ_COMMAND_BUFFER, sizeof *cb);
+    NvnObj* o = nvn_objtab_find(&st->tab, c->x[0]);
+    if (!o || o->kind != (uint32_t)NVN_OBJ_COMMAND_BUFFER) {
+        o = nvn_objtab_put(&st->tab, c->x[0], NVN_OBJ_COMMAND_BUFFER, sizeof(CommandBufferRec));
+        if (!o) fatal("nvn-native: out of memory for a command buffer record (%llx)\n", (unsigned long long)c->x[0]);
+    }
+    CommandBufferRec* cb = o->data;
     memset(cb, 0, sizeof *cb);
     cb->device = c->x[1];
     c->x[0] = 1;
-    pm_unlock(&objs_lock);
+    pm_unlock(&st->lock);
 }
 static void h_command_buffer_finalize(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    CommandBufferRec* cb = known_record(c->x[0], NVN_OBJ_COMMAND_BUFFER);
+    CbStripe* st = &cb_stripes[cb_stripe_idx(c->x[0])];
+    pm_lock(&st->lock);
+    CommandBufferRec* cb = cb_stripe_find_locked(st, c->x[0], NULL);
     if (cb) {
         command_buffer_release(cb);
-        nvn_objtab_remove(&objs, c->x[0]);
+        nvn_objtab_remove(&st->tab, c->x[0]);
     }
-    pm_unlock(&objs_lock);
+    pm_unlock(&st->lock);
 }
 static void h_command_buffer_set_memory_callback(CPU* c, u64 entry) {
     (void)entry;
@@ -3660,7 +3979,7 @@ COMMAND_GETTER_HANDLER(get_control_memory_size, "nvnCommandBufferGetControlMemor
 static void h_command_buffer_add_command_memory(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], "nvnCommandBufferAddCommandMemory");
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], "nvnCommandBufferAddCommandMemory", NVN_GT_CAT_CTRL);
     if (cb) {
         cb->command_pool = c->x[1];
         cb->command_offset = c->x[2];
@@ -3672,7 +3991,7 @@ static void h_command_buffer_add_command_memory(CPU* c, u64 entry) {
 static void h_command_buffer_add_control_memory(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], "nvnCommandBufferAddControlMemory");
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], "nvnCommandBufferAddControlMemory", NVN_GT_CAT_CTRL);
     if (cb) {
         cb->control_begin = c->x[1];
         cb->control_end = c->x[1] <= UINT64_MAX - c->x[2] ? c->x[1] + c->x[2] : UINT64_MAX;
@@ -3716,7 +4035,7 @@ static void h_command_buffer_get_copy_image_stride(CPU* c, u64 entry) {
 static void h_command_buffer_begin_recording(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], "nvnCommandBufferBeginRecording");
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], "nvnCommandBufferBeginRecording", NVN_GT_CAT_CTRL);
     if (cb) {
         if (cb->recording) {
             COMMAND_LOG("nvn-native: BeginRecording during a recording, command buffer=%llx drops %u ops\n",
@@ -3741,18 +4060,44 @@ static int command_buffer_own(CommandBufferRec* cb, uint64_t handle) {
     cb->owned[cb->owned_count++] = (OwnedList){handle, cb->control_begin, cb->control_end};
     return 1;
 }
+static int native_tex_gen_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen) {
+    if (!epoch) return 0;
+    const NvnObj* o = nvn_objtab_find((const NvnObjTab*)ctx, texture);
+    if (!o || o->kind != NVN_OBJ_TEXTURE || !o->data || o->native_finalized || o->native_epoch != epoch ||
+        !o->generation)
+        return 0;
+    *out_gen = o->generation;
+    return 1;
+}
 static void h_command_buffer_end_recording(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], "nvnCommandBufferEndRecording");
+    CommandBufferRec* cb = command_hold_end(&hold, c->x[0], "nvnCommandBufferEndRecording");
     uint64_t handle = 0;
     if (cb && cb->recording) {
         cb->recording = 0;
-        if (g_nvn_asagiri_native && !cb->open.has_call) nvn_oplist_preserialize(&cb->open);
-        pm_lock(&lists_lock);
+        const u64 start = hold.prof_t0 ? gt_now_ticks() : 0;
+        u64 pre = 0, bake = 0;
+        if (g_nvn_asagiri_native) {
+            if (!cb->open.has_call) nvn_oplist_preserialize(&cb->open);
+            else nvn_oplist_preserialize_calls(&cb->open);
+            if (start) pre = gt_now_ticks() - start;
+            if (cb->open.asagiri_flat.has_texture_binds) {
+                objs_lock_take_shared();
+                nvn_oplist_bake_tex_gens(&cb->open, native_tex_gen_lookup, &objs, nvn_objtab_tex_epoch(&objs));
+                pm_unlock_shared(&objs_lock);
+                if (start) bake = gt_now_ticks() - start - pre;
+            }
+        }
+        list_lock_ex(&lists_lock);
         handle = nvn_list_publish(&lists, &cb->open);
         if (!handle) fatal("nvn-native: out of memory for a command list\n");
-        pm_unlock(&lists_lock);
+        const u64 published = list_begin ? gt_now_ticks() : 0;
+        nvn_list_borrow_open(&lists, &cb->open);
+        if (g_nvn_asagiri_native) nvn_list_borrow_flat(&lists, &cb->open.asagiri_flat);
+        const u64 borrowed = published ? gt_now_ticks() : 0;
+        list_unlock_kind(&lists_lock, GT_PUBLISH);
+        if (published) nvn_gt_end_parts(pre, bake, published - list_begin, borrowed - published);
         if (!command_buffer_own(cb, handle)) fatal("nvn-native: out of memory for the lists of a command buffer\n");
     }
     c->x[0] = handle; /* 0 outside a recording, as in the library */
@@ -3821,17 +4166,42 @@ static void native_header_set(NvnNativeHeader* header, uint32_t bytes) {
 /* The texture handle holds the texture index in the 20 bits below the sampler field. */
 #define COMMAND_TEXTURE_INDEX_MASK ((1u << NVN_HANDLE_SAMPLER_SHIFT) - 1u)
 #define COMMAND_BUFFER_RESOLVE_LOG_LIMIT 8u
+/* 64-entry TLS cache of texture handle resolves, invalidated on objs.epoch or g_tex_resolve_gen change. */
+#define TEX_RESOLVE_TLS_SLOTS 64u
+typedef struct {
+    u64 pool;
+    uint32_t pool_epoch;
+    uint32_t index;
+    uint32_t objs_epoch;
+    uint64_t tex_gen;
+    u64 texture;
+    uint32_t texture_gen;
+} TexResolveTlsEntry;
+static _Thread_local TexResolveTlsEntry t_tex_resolve_cache[TEX_RESOLVE_TLS_SLOTS];
+
 /* Resolves the texture object named by a bind handle. Caller holds objs_lock. 1 with address and native epoch. */
 static int command_resolve_texture(const CommandBufferRec* cb, u64 handle, u64* texture, uint32_t* generation) {
     if (!texture || !generation) return 0;
     const uint32_t index = (uint32_t)handle & COMMAND_TEXTURE_INDEX_MASK;
+    const u64 cur_pool = cb ? cb->texture_pool : 0;
+    const uint32_t cur_pool_epoch = cb ? cb->texture_pool_native_epoch : 0;
+    const uint32_t cur_objs_epoch = __atomic_load_n(&objs.epoch, __ATOMIC_RELAXED);
+    const uint64_t cur_tex_gen = __atomic_load_n(&g_tex_resolve_gen, __ATOMIC_ACQUIRE);
+    const uint32_t slot = (index ^ (uint32_t)(cur_pool >> 6)) & (TEX_RESOLVE_TLS_SLOTS - 1u);
+    TexResolveTlsEntry* e = &t_tex_resolve_cache[slot];
+    if (e->tex_gen != 0 && e->tex_gen == cur_tex_gen && e->objs_epoch == cur_objs_epoch &&
+        e->pool == cur_pool && e->pool_epoch == cur_pool_epoch && e->index == index) {
+        *texture = e->texture;
+        *generation = e->texture_gen;
+        return 1;
+    }
     u64 found = 0;
     uint32_t texture_generation = 0;
     int ok = 0;
-    if (cb && cb->texture_pool) {
-        if (!nvn_objtab_native_valid(&objs, cb->texture_pool, NVN_OBJ_TEXTURE_POOL, cb->texture_pool_native_epoch))
+    if (cur_pool) {
+        if (!nvn_objtab_native_valid(&objs, cur_pool, NVN_OBJ_TEXTURE_POOL, cur_pool_epoch))
             return 0;
-        ok = texture_index_find(cb->texture_pool, cb->texture_pool_native_epoch, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE,
+        ok = texture_index_find(cur_pool, cur_pool_epoch, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE,
                                 index, &found, &texture_generation);
     } else {
         ok = texture_index_find(0, 0, NVN_TEXTURE_DESCRIPTOR_MODE_TEXTURE, index, &found, &texture_generation);
@@ -3843,6 +4213,7 @@ static int command_resolve_texture(const CommandBufferRec* cb, u64 handle, u64* 
         return 0;
     *texture = found;
     *generation = texture_generation;
+    *e = (TexResolveTlsEntry){cur_pool, cur_pool_epoch, index, cur_objs_epoch, cur_tex_gen, found, texture_generation};
     return 1;
 }
 /* The per-thread cache of buffer resolves. The command handlers record under the shared objs_lock on several
@@ -4011,7 +4382,7 @@ static void h_command_buffer_set_texture_pool(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetTexturePool";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
     NvnOpPool op = {c->x[1], 0, 0};
     if (!cb) {
     } else if (!command_object(op.pool, NVN_OBJ_TEXTURE_POOL, &op.generation)) {
@@ -4030,7 +4401,7 @@ static void h_command_buffer_set_sampler_pool(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetSamplerPool";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
     NvnOpPool op = {c->x[1], 0, 0};
     if (!cb) {
     } else if (!command_object(op.pool, NVN_OBJ_SAMPLER_POOL, &op.generation)) {
@@ -4066,7 +4437,7 @@ static void h_command_buffer_set_render_targets(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetRenderTargets";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     u64 textures = c->x[2], views = c->x[3];
     u32 count = (u32)c->x[1];
     NvnOpRenderTargets op;
@@ -4108,7 +4479,7 @@ static void h_command_buffer_set_viewports(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetViewports";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     u32 first = (u32)c->x[1], count = (u32)c->x[2];
     if (cb && (int32_t)count > 0) {
         if (first >= NVN_VIEWPORTS_MAX || count > NVN_VIEWPORTS_MAX - first)
@@ -4131,7 +4502,7 @@ static void h_command_buffer_set_scissors(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetScissors";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     u32 first = (u32)c->x[1], count = (u32)c->x[2];
     if (cb && (int32_t)count > 0) {
         if (first >= NVN_VIEWPORTS_MAX || count > NVN_VIEWPORTS_MAX - first)
@@ -4153,7 +4524,7 @@ static void h_command_buffer_set_viewport(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetViewport";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     if (cb)
         command_viewport(cb, c->x[0], name, 0, (float)(int32_t)c->x[1], (float)(int32_t)c->x[2],
                          (float)(int32_t)c->x[3], (float)(int32_t)c->x[4]);
@@ -4164,7 +4535,7 @@ static void h_command_buffer_set_scissor(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetScissor";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     if (cb)
         command_scissor(cb, c->x[0], name, 0, (int32_t)c->x[1], (int32_t)c->x[2], (int32_t)c->x[3],
                         (int32_t)c->x[4]);
@@ -4229,7 +4600,7 @@ static void h_command_buffer_bind_texture(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindTexture";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
     NvnOpBindTexture op = {.stage = (u32)c->x[1], .slot = (u32)c->x[2], .handle = c->x[3], .plural = 0};
     if (!cb) {
     } else if (op.stage > NVN_BIND_STAGE_MAX)
@@ -4246,7 +4617,7 @@ static void h_command_buffer_bind_textures(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindTextures";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
     uint32_t stage = (u32)c->x[1], first = (u32)c->x[2];
     int32_t count = (int32_t)c->x[3];
     u64 array = c->x[4];
@@ -4273,7 +4644,10 @@ static uint32_t bind_buffer_native_produce(void* ctx, void* block, uint32_t cap)
     native_header_set(&native->header, (uint32_t)sizeof *native);
     u64 buffer = 0;
     uint32_t generation = 0;
-    if (command_resolve_buffer(produce->op->addr, produce->op->size, &buffer, &generation)) {
+    objs_lock_take_shared();
+    const int resolved = command_resolve_buffer(produce->op->addr, produce->op->size, &buffer, &generation);
+    pm_unlock_shared(&objs_lock);
+    if (resolved) {
         native->buffer = buffer;
         native->generation = generation;
         native->resolved = 1;
@@ -4284,9 +4658,14 @@ static uint32_t bind_buffer_native_produce(void* ctx, void* block, uint32_t cap)
     }
     return (uint32_t)sizeof *native;
 }
-/* Resolves the guest address to a live buffer and records the bind with its native object reference. */
+/* Resolves the guest address to a live buffer and records the bind with its native object reference.
+   When Asagiri is live, skip the dead NvnNativeBindBuffer side block (Asagiri ignores it, replay falls back cleanly). */
 static void command_bind_buffer_record(CommandBufferRec* cb, u64 addr, const char* operation,
                                        const NvnOpBindBuffer* op) {
+    if (g_nvn_asagiri_native && __atomic_load_n(&g_nvn_asagiri_live, __ATOMIC_ACQUIRE)) {
+        command_record(cb, addr, operation, NVN_OP_BIND_BUFFER, op, sizeof *op);
+        return;
+    }
     NvnNativeBindBuffer native;
     BindBufferNativeCtx produce = {op, operation};
     command_record_native(cb, addr, operation, NVN_OP_BIND_BUFFER, op, sizeof *op, bind_buffer_native_produce,
@@ -4329,7 +4708,7 @@ static void h_command_buffer_bind_uniform_buffer(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindUniformBuffer";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     if (cb) command_bind_buffer(cb, c->x[0], name, NVN_BIND_UNIFORM, (u32)c->x[1], (u32)c->x[2],
                                 NVN_UNIFORM_SLOT_MAX, c->x[3], (uint32_t)c->x[4], 0);
     command_unhold(&hold);
@@ -4338,7 +4717,7 @@ static void h_command_buffer_bind_storage_buffer(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindStorageBuffer";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     if (cb) command_bind_buffer(cb, c->x[0], name, NVN_BIND_STORAGE, (u32)c->x[1], (u32)c->x[2],
                                 NVN_STORAGE_SLOT_MAX, c->x[3], (uint32_t)c->x[4], 0);
     command_unhold(&hold);
@@ -4347,7 +4726,7 @@ static void h_command_buffer_bind_vertex_buffer(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindVertexBuffer";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     if (cb) command_bind_buffer(cb, c->x[0], name, NVN_BIND_VERTEX, 0, (u32)c->x[1], NVN_VERTEX_SLOT_MAX,
                                 c->x[2], c->x[3], 0);
     command_unhold(&hold);
@@ -4356,7 +4735,7 @@ static void h_command_buffer_bind_transform_feedback_buffer(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindTransformFeedbackBuffer";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     if (cb) command_bind_buffer(cb, c->x[0], name, NVN_BIND_TRANSFORM_FEEDBACK, 0, (u32)c->x[1], NVN_XFB_SLOT_MAX,
                                 c->x[2], c->x[3], 0);
     command_unhold(&hold);
@@ -4365,7 +4744,7 @@ static void h_command_buffer_bind_uniform_buffers(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindUniformBuffers";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     int32_t count = (int32_t)c->x[3];
     if (cb && count > 0)
         command_bind_buffers_sized(cb, c->x[0], name, NVN_BIND_UNIFORM, (u32)c->x[1], (u32)c->x[2], count,
@@ -4376,7 +4755,7 @@ static void h_command_buffer_bind_storage_buffers(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindStorageBuffers";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     int32_t count = (int32_t)c->x[3];
     if (cb && count > 0)
         command_bind_buffers_sized(cb, c->x[0], name, NVN_BIND_STORAGE, (u32)c->x[1], (u32)c->x[2], count,
@@ -4387,7 +4766,7 @@ static void h_command_buffer_bind_vertex_buffers(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindVertexBuffers";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     int32_t count = (int32_t)c->x[2];
     if (cb && count > 0)
         command_bind_buffers_full(cb, c->x[0], name, NVN_BIND_VERTEX, (u32)c->x[1], count, c->x[3],
@@ -4398,7 +4777,7 @@ static void h_command_buffer_bind_transform_feedback_buffers(CPU* c, u64 entry) 
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindTransformFeedbackBuffers";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     int32_t count = (int32_t)c->x[2];
     if (cb && count > 0)
         command_bind_buffers_full(cb, c->x[0], name, NVN_BIND_TRANSFORM_FEEDBACK, (u32)c->x[1], count, c->x[3],
@@ -4418,25 +4797,20 @@ static const StateKindInfo state_kinds[NVN_STATE_OBJECT_COUNT] = {
     {NVN_OBJ_MULTISAMPLE_STATE, 6, 5},
     {NVN_OBJ_CHANNEL_MASK_STATE, 1, 1},
 };
-static uint32_t* state_words(u64 addr, NvnStateKind kind) {
+static uint32_t* state_words(StateStripe* st, u64 addr, NvnStateKind kind) {
     const StateKindInfo* info = &state_kinds[kind];
-    return rec_get(addr, info->obj, (size_t)info->record_words * sizeof(uint32_t));
+    return state_stripe_rec_get(st, addr, info->obj, (size_t)info->record_words * sizeof(uint32_t));
 }
 /* The bind copies the words that the replay stores. A state object without a record reads the defaults, as a new
    record would hold them. The advanced blend path of the library is not decoded. */
-#define COMMAND_STATE_RECORD_WORDS 6u /* the largest record_words of state_kinds (the multisample state) */
+#define COMMAND_STATE_RECORD_WORDS STATE_RECORD_WORDS_MAX /* largest record_words of state_kinds (multisample = 6) */
 static void command_bind_state(CommandBufferRec* cb, u64 addr, u64 state_addr, const char* operation,
                                NvnStateKind kind) {
     const StateKindInfo* info = &state_kinds[kind];
-    uint32_t defaults[COMMAND_STATE_RECORD_WORDS];
-    const uint32_t* state = known_record(state_addr, info->obj);
-    if (!state) {
-        if (info->record_words > COMMAND_STATE_RECORD_WORDS)
-            fatal("nvn-native: the state record of kind %d needs %u words\n", (int)kind, info->record_words);
-        memset(defaults, 0, sizeof defaults);
-        record_defaults(info->obj, defaults);
-        state = defaults;
-    }
+    if (info->record_words > COMMAND_STATE_RECORD_WORDS)
+        fatal("nvn-native: the state record of kind %d needs %u words\n", (int)kind, info->record_words);
+    uint32_t state[COMMAND_STATE_RECORD_WORDS];
+    state_stripe_read_words(state_addr, info->obj, state, info->record_words);
     NvnOpBindState op = {(uint32_t)kind, info->bind_words, {0}};
     for (uint32_t i = 0; i < info->bind_words; i++) op.w[i] = state[i];
     if (kind == NVN_STATE_BLEND && ((op.w[0] >> 8) & 0x3Fu) != 0) {
@@ -4448,13 +4822,13 @@ static void command_bind_state(CommandBufferRec* cb, u64 addr, u64 state_addr, c
                               &produce, &native, (uint32_t)sizeof native);
     }
 }
-#define BIND_STATE_HANDLER(name, operation, kind)                        \
-    static void h_command_buffer_bind_##name(CPU* c, u64 entry) {        \
-        (void)entry;                                                     \
-        CommandHold hold;                                                \
-        CommandBufferRec* cb = command_hold(&hold, c->x[0], operation);  \
-        if (cb) command_bind_state(cb, c->x[0], c->x[1], operation, kind); \
-        command_unhold(&hold);                                           \
+#define BIND_STATE_HANDLER(name, operation, kind)                                    \
+    static void h_command_buffer_bind_##name(CPU* c, u64 entry) {                    \
+        (void)entry;                                                                 \
+        CommandHold hold;                                                            \
+        CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], operation, NVN_GT_CAT_STATE); \
+        if (cb) command_bind_state(cb, c->x[0], c->x[1], operation, kind);           \
+        command_unhold(&hold);                                                       \
     }
 BIND_STATE_HANDLER(color_state, "nvnCommandBufferBindColorState", NVN_STATE_COLOR)
 BIND_STATE_HANDLER(depth_stencil_state, "nvnCommandBufferBindDepthStencilState", NVN_STATE_DEPTH_STENCIL)
@@ -4464,13 +4838,14 @@ BIND_STATE_HANDLER(multisample_state, "nvnCommandBufferBindMultisampleState", NV
 BIND_STATE_HANDLER(channel_mask_state, "nvnCommandBufferBindChannelMaskState", NVN_STATE_CHANNEL_MASK)
 #undef BIND_STATE_HANDLER
 
-#define STATE_INSERT_HANDLER(name, kind, mask, shift)          \
-    static void h_##name(CPU* c, u64 entry) {                  \
-        (void)entry;                                           \
-        objs_lock_take();                                   \
-        uint32_t* w = state_words(c->x[0], kind);              \
+#define STATE_INSERT_HANDLER(name, kind, mask, shift)             \
+    static void h_##name(CPU* c, u64 entry) {                     \
+        (void)entry;                                              \
+        u64 t0;                                                   \
+        StateStripe* st = state_stripe_lock(c->x[0], &t0);        \
+        uint32_t* w = state_words(st, c->x[0], kind);             \
         w[0] = nvn_state_insert(w[0], mask, shift, (u32)c->x[1]); \
-        pm_unlock(&objs_lock);                                 \
+        state_stripe_unlock(st, t0);                              \
     }
 STATE_INSERT_HANDLER(blend_state_set_blend_target, NVN_STATE_BLEND, 0x7u, 0)
 STATE_INSERT_HANDLER(color_state_set_logic_op, NVN_STATE_COLOR, 0x00FF0000u, 16)
@@ -4489,10 +4864,11 @@ STATE_INSERT_HANDLER(multisample_state_set_coverage_to_color_output, NVN_STATE_M
 #define STATE_FLAG_HANDLER(name, kind, bit)                    \
     static void h_##name(CPU* c, u64 entry) {                  \
         (void)entry;                                           \
-        objs_lock_take();                                   \
-        uint32_t* w = state_words(c->x[0], kind);              \
+        u64 t0;                                                \
+        StateStripe* st = state_stripe_lock(c->x[0], &t0);     \
+        uint32_t* w = state_words(st, c->x[0], kind);          \
         w[0] = nvn_state_set_flag(w[0], bit, (u32)c->x[1]);    \
-        pm_unlock(&objs_lock);                                 \
+        state_stripe_unlock(st, t0);                           \
     }
 STATE_FLAG_HANDLER(depth_stencil_state_set_depth_test_enable, NVN_STATE_DEPTH_STENCIL, 0)
 STATE_FLAG_HANDLER(depth_stencil_state_set_depth_write_enable, NVN_STATE_DEPTH_STENCIL, 1)
@@ -4507,110 +4883,125 @@ STATE_FLAG_HANDLER(multisample_state_set_coverage_to_color_enable, NVN_STATE_MUL
 
 static void h_blend_state_set_blend_func(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     w[1] = nvn_blend_state_set_blend_func(w[1], (u32)c->x[1], (u32)c->x[2], (u32)c->x[3], (u32)c->x[4]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_set_blend_equation(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     w[0] = nvn_blend_state_set_blend_equation(w[0], (u32)c->x[1], (u32)c->x[2]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_get_advanced_mode(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     c->x[0] = nvn_blend_state_get_advanced_mode(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_get_advanced_overlap(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     c->x[0] = nvn_blend_state_get_advanced_overlap(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_get_advanced_premultiplied_src(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     c->x[0] = nvn_blend_state_get_advanced_premultiplied_src(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_get_advanced_normalized_dst(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     c->x[0] = nvn_blend_state_get_advanced_normalized_dst(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_set_advanced_mode(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     w[0] = nvn_blend_state_set_advanced_mode(w[0], (u32)c->x[1]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_set_advanced_overlap(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     w[0] = nvn_blend_state_set_advanced_overlap(w[0], (u32)c->x[1]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_set_advanced_premultiplied_src(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     w[0] = nvn_blend_state_set_advanced_premultiplied_src(w[0], (u32)c->x[1]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_set_advanced_normalized_dst(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_BLEND);
     w[0] = nvn_blend_state_set_advanced_normalized_dst(w[0], (u32)c->x[1]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_channel_mask_state_set_channel_mask(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_CHANNEL_MASK);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_CHANNEL_MASK);
     w[0] = nvn_channel_mask_state_set_channel_mask(w[0], (u32)c->x[1], (u32)c->x[2], (u32)c->x[3],
                                                    (u32)c->x[4], (u32)c->x[5]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_color_state_set_blend_enable(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_COLOR);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_COLOR);
     w[0] = nvn_color_state_set_blend_enable(w[0], (u32)c->x[1], (u32)c->x[2]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_depth_stencil_state_set_stencil_func(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_DEPTH_STENCIL);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_DEPTH_STENCIL);
     w[1] = nvn_depth_stencil_state_set_stencil_func(w[1], (u32)c->x[1], (u32)c->x[2]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_depth_stencil_state_set_stencil_op(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = state_words(c->x[0], NVN_STATE_DEPTH_STENCIL);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_DEPTH_STENCIL);
     w[1] = nvn_depth_stencil_state_set_stencil_op(w[1], (u32)c->x[1], (u32)c->x[2], (u32)c->x[3], (u32)c->x[4]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 
-#define STATE_DEFAULTS_HANDLER(name, kind, defaults) \
-    static void h_##name(CPU* c, u64 entry) {         \
-        (void)entry;                                  \
-        objs_lock_take();                          \
-        defaults(state_words(c->x[0], kind));         \
-        pm_unlock(&objs_lock);                        \
+#define STATE_DEFAULTS_HANDLER(name, kind, defaults)       \
+    static void h_##name(CPU* c, u64 entry) {              \
+        (void)entry;                                       \
+        u64 t0;                                            \
+        StateStripe* st = state_stripe_lock(c->x[0], &t0); \
+        defaults(state_words(st, c->x[0], kind));          \
+        state_stripe_unlock(st, t0);                       \
     }
 STATE_DEFAULTS_HANDLER(blend_state_set_defaults, NVN_STATE_BLEND, nvn_blend_state_defaults)
 STATE_DEFAULTS_HANDLER(channel_mask_state_set_defaults, NVN_STATE_CHANNEL_MASK, nvn_channel_mask_state_defaults)
@@ -4620,13 +5011,14 @@ STATE_DEFAULTS_HANDLER(multisample_state_set_defaults, NVN_STATE_MULTISAMPLE, nv
 STATE_DEFAULTS_HANDLER(polygon_state_set_defaults, NVN_STATE_POLYGON, nvn_polygon_state_defaults)
 #undef STATE_DEFAULTS_HANDLER
 
-#define STATE_GET_HANDLER(name, kind, value)      \
-    static void h_##name(CPU* c, u64 entry) {     \
-        (void)entry;                              \
-        objs_lock_take();                      \
-        const uint32_t* w = state_words(c->x[0], kind); \
-        c->x[0] = (value);                        \
-        pm_unlock(&objs_lock);                    \
+#define STATE_GET_HANDLER(name, kind, value)                    \
+    static void h_##name(CPU* c, u64 entry) {                   \
+        (void)entry;                                            \
+        u64 t0;                                                 \
+        StateStripe* st = state_stripe_lock(c->x[0], &t0);      \
+        const uint32_t* w = state_words(st, c->x[0], kind);     \
+        c->x[0] = (value);                                      \
+        state_stripe_unlock(st, t0);                            \
     }
 STATE_GET_HANDLER(blend_state_get_blend_target, NVN_STATE_BLEND, nvn_blend_state_get_blend_target(w[0]))
 STATE_GET_HANDLER(color_state_get_alpha_test, NVN_STATE_COLOR, nvn_color_state_get_alpha_test(w[0]))
@@ -4659,224 +5051,237 @@ STATE_GET_HANDLER(polygon_state_get_front_face, NVN_STATE_POLYGON, nvn_polygon_s
 
 static void h_multisample_state_get_sample_locations_enable(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_MULTISAMPLE);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_MULTISAMPLE);
     c->x[0] = nvn_multisample_state_get_sample_locations_enable(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_multisample_state_get_sample_locations_grid_enable(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_MULTISAMPLE);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_MULTISAMPLE);
     c->x[0] = nvn_multisample_state_get_sample_locations_grid_enable(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_multisample_state_get_sample_locations_grid(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnMultisampleStateGetSampleLocationsGrid";
-    objs_lock_take();
-    if (guest_outputs_writable(c, name, 2)) {
-        const uint32_t* w = state_words(c->x[0], NVN_STATE_MULTISAMPLE);
-        uint32_t x = 0, y = 0;
-        if (nvn_multisample_state_sample_grid(nvn_multisample_state_get_samples(w[0]),
-                                              nvn_multisample_state_get_raster_samples(w[0]), &x, &y)) {
-            gw32(c->x[1], x);
-            gw32(c->x[2], y);
-        }
+    if (!guest_outputs_writable(c, name, 2)) return;
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t w0 = state_words(st, c->x[0], NVN_STATE_MULTISAMPLE)[0];
+    state_stripe_unlock(st, t0);
+    uint32_t x = 0, y = 0;
+    if (nvn_multisample_state_sample_grid(nvn_multisample_state_get_samples(w0),
+                                          nvn_multisample_state_get_raster_samples(w0), &x, &y)) {
+        gw32(c->x[1], x);
+        gw32(c->x[2], y);
     }
-    pm_unlock(&objs_lock);
 }
 static void h_multisample_state_set_sample_locations(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnMultisampleStateSetSampleLocations";
     const uint32_t count = (u32)c->x[2];
-    objs_lock_take();
     const uint32_t index = (u32)c->x[1];
-    if (!count) {
-        pm_unlock(&objs_lock);
-        return;
-    }
+    if (!count) return;
     /* The library writes past its record when index + count leaves 16. The host refuses that write. */
     if (!native_guest_readable(c->x[3], (u64)count * 2u * sizeof(uint32_t)) ||
         !nvn_multisample_locations_fit(index, count)) {
         LOG("nvn-native: %s skipped index=%u count=%u\n", name, index, count);
-        pm_unlock(&objs_lock);
         return;
     }
-    uint32_t* w = state_words(c->x[0], NVN_STATE_MULTISAMPLE);
-    uint8_t* bytes = (uint8_t*)w + 4;
+    uint8_t packed[16];
     for (uint32_t i = 0; i < count; i++) {
         uint32_t xb = gr32(c->x[3] + (u64)i * 2u * sizeof(uint32_t));
         uint32_t yb = gr32(c->x[3] + (u64)i * 2u * sizeof(uint32_t) + sizeof(uint32_t));
         float x, y;
         memcpy(&x, &xb, sizeof x);
         memcpy(&y, &yb, sizeof y);
-        bytes[index + i] = nvn_multisample_sample_location(x, y);
+        packed[i] = nvn_multisample_sample_location(x, y);
     }
-    pm_unlock(&objs_lock);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = state_words(st, c->x[0], NVN_STATE_MULTISAMPLE);
+    memcpy((uint8_t*)w + 4 + index, packed, count);
+    state_stripe_unlock(st, t0);
 }
 
 /* The Get functions with output pointers check every destination before the first store. */
 static void h_blend_state_get_blend_func(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnBlendStateGetBlendFunc";
-    objs_lock_take();
     if (!native_guest_writable(c->x[1], sizeof(uint32_t)) || !native_guest_writable(c->x[2], sizeof(uint32_t)) ||
         !native_guest_writable(c->x[3], sizeof(uint32_t)) || !native_guest_writable(c->x[4], sizeof(uint32_t))) {
         LOG("nvn-native: %s unwritable output\n", name);
-        pm_unlock(&objs_lock);
         return;
     }
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t w1 = state_words(st, c->x[0], NVN_STATE_BLEND)[1];
+    state_stripe_unlock(st, t0);
     uint32_t out[4];
-    nvn_blend_state_get_blend_func(w[1], out);
+    nvn_blend_state_get_blend_func(w1, out);
     for (uint32_t i = 0; i < 4; i++) gw32(c->x[1 + i], out[i]);
-    pm_unlock(&objs_lock);
 }
 static void h_channel_mask_state_get_channel_mask(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnChannelMaskStateGetChannelMask";
-    objs_lock_take();
     if (!native_guest_writable(c->x[2], 1) || !native_guest_writable(c->x[3], 1) ||
         !native_guest_writable(c->x[4], 1) || !native_guest_writable(c->x[5], 1)) {
         LOG("nvn-native: %s unwritable output\n", name);
-        pm_unlock(&objs_lock);
         return;
     }
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_CHANNEL_MASK);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t w0 = state_words(st, c->x[0], NVN_STATE_CHANNEL_MASK)[0];
+    state_stripe_unlock(st, t0);
     uint8_t out[4];
-    nvn_channel_mask_state_get_channel_mask(w[0], (u32)c->x[1], out);
+    nvn_channel_mask_state_get_channel_mask(w0, (u32)c->x[1], out);
     for (uint32_t i = 0; i < 4; i++) *GP(c->x[2 + i]) = out[i];
-    pm_unlock(&objs_lock);
 }
 static void h_color_state_get_logic_op(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_COLOR);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_COLOR);
     c->x[0] = nvn_color_state_get_logic_op(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_depth_stencil_state_get_stencil_test_enable(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_DEPTH_STENCIL);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_DEPTH_STENCIL);
     c->x[0] = nvn_depth_stencil_state_get_stencil_test_enable(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_depth_stencil_state_get_stencil_func(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_DEPTH_STENCIL);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_DEPTH_STENCIL);
     c->x[0] = nvn_depth_stencil_state_get_stencil_func(w[1], (u32)c->x[1]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_polygon_state_get_polygon_mode(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_POLYGON);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_POLYGON);
     c->x[0] = nvn_polygon_state_get_polygon_mode(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_blend_state_get_blend_equation(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnBlendStateGetBlendEquation";
-    objs_lock_take();
     if (!native_guest_writable(c->x[1], sizeof(uint32_t)) || !native_guest_writable(c->x[2], sizeof(uint32_t))) {
         LOG("nvn-native: %s unwritable output\n", name);
-        pm_unlock(&objs_lock);
         return;
     }
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_BLEND);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t w0 = state_words(st, c->x[0], NVN_STATE_BLEND)[0];
+    state_stripe_unlock(st, t0);
     uint32_t rgb = 0, alpha = 0;
-    nvn_blend_state_get_blend_equation(w[0], &rgb, &alpha);
+    nvn_blend_state_get_blend_equation(w0, &rgb, &alpha);
     gw32(c->x[1], rgb);
     gw32(c->x[2], alpha);
-    pm_unlock(&objs_lock);
 }
 static void h_depth_stencil_state_get_stencil_op(CPU* c, u64 entry) {
     (void)entry;
     static const char* const name = "nvnDepthStencilStateGetStencilOp";
-    objs_lock_take();
     if (!native_guest_writable(c->x[2], sizeof(uint32_t)) || !native_guest_writable(c->x[3], sizeof(uint32_t)) ||
         !native_guest_writable(c->x[4], sizeof(uint32_t))) {
         LOG("nvn-native: %s unwritable output\n", name);
-        pm_unlock(&objs_lock);
         return;
     }
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_DEPTH_STENCIL);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t w1 = state_words(st, c->x[0], NVN_STATE_DEPTH_STENCIL)[1];
+    state_stripe_unlock(st, t0);
     uint32_t out[3];
-    nvn_depth_stencil_state_get_stencil_op(w[1], (u32)c->x[1], out);
+    nvn_depth_stencil_state_get_stencil_op(w1, (u32)c->x[1], out);
     for (uint32_t i = 0; i < 3; i++) gw32(c->x[2 + i], out[i]);
-    pm_unlock(&objs_lock);
 }
 static void h_polygon_state_get_polygon_offset_enables(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = state_words(c->x[0], NVN_STATE_POLYGON);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = state_words(st, c->x[0], NVN_STATE_POLYGON);
     c->x[0] = nvn_polygon_state_get_polygon_offset_enables(w[0]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 
 /* G5: the vertex state objects. Their records start zeroed, which is the default of both kinds. */
-static uint32_t* vertex_attrib_words(u64 addr) {
-    return rec_get(addr, NVN_OBJ_VERTEX_ATTRIB_STATE, sizeof(uint32_t));
+static uint32_t* vertex_attrib_words(StateStripe* st, u64 addr) {
+    return state_stripe_rec_get(st, addr, NVN_OBJ_VERTEX_ATTRIB_STATE, sizeof(uint32_t));
 }
-static uint32_t* vertex_stream_words(u64 addr) {
-    return rec_get(addr, NVN_OBJ_VERTEX_STREAM_STATE, 2 * sizeof(uint32_t));
+static uint32_t* vertex_stream_words(StateStripe* st, u64 addr) {
+    return state_stripe_rec_get(st, addr, NVN_OBJ_VERTEX_STREAM_STATE, 2 * sizeof(uint32_t));
 }
 static void h_vertex_attrib_state_set_defaults(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    vertex_attrib_words(c->x[0])[0] = 0;
-    pm_unlock(&objs_lock);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    vertex_attrib_words(st, c->x[0])[0] = 0;
+    state_stripe_unlock(st, t0);
 }
 static void h_vertex_attrib_state_set_format(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = vertex_attrib_words(c->x[0]);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = vertex_attrib_words(st, c->x[0]);
     w[0] = nvn_vertex_attrib_state_set_format(w[0], (u32)c->x[1], (u32)c->x[2]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_vertex_attrib_state_set_stream_index(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = vertex_attrib_words(c->x[0]);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = vertex_attrib_words(st, c->x[0]);
     w[0] = nvn_vertex_attrib_state_set_stream_index(w[0], (u32)c->x[1]);
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_vertex_stream_state_set_defaults(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    uint32_t* w = vertex_stream_words(c->x[0]);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    uint32_t* w = vertex_stream_words(st, c->x[0]);
     w[0] = 0;
     w[1] = 0;
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_vertex_stream_state_set_stride(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    vertex_stream_words(c->x[0])[0] = (u32)c->x[1];
-    pm_unlock(&objs_lock);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    vertex_stream_words(st, c->x[0])[0] = (u32)c->x[1];
+    state_stripe_unlock(st, t0);
 }
 static void h_vertex_stream_state_set_divisor(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    vertex_stream_words(c->x[0])[1] = (u32)c->x[1];
-    pm_unlock(&objs_lock);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    vertex_stream_words(st, c->x[0])[1] = (u32)c->x[1];
+    state_stripe_unlock(st, t0);
 }
 static void h_vertex_stream_state_get_stride(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = vertex_stream_words(c->x[0]);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = vertex_stream_words(st, c->x[0]);
     c->x[0] = w[0];
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 static void h_vertex_stream_state_get_divisor(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    const uint32_t* w = vertex_stream_words(c->x[0]);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    const uint32_t* w = vertex_stream_words(st, c->x[0]);
     c->x[0] = w[1];
-    pm_unlock(&objs_lock);
+    state_stripe_unlock(st, t0);
 }
 /* The library stores the format as 32 bits and the relative offset as 64 bits (a ptrdiff_t). */
 static void h_vertex_attrib_state_get_format(CPU* c, u64 entry) {
@@ -4885,19 +5290,21 @@ static void h_vertex_attrib_state_get_format(CPU* c, u64 entry) {
         LOG_LIMIT(8, "nvn-native: nvnVertexAttribStateGetFormat unwritable output\n");
         return;
     }
-    objs_lock_take();
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
     uint32_t format;
     uint64_t offset;
-    nvn_vertex_attrib_state_get_format(vertex_attrib_words(c->x[0])[0], &format, &offset);
-    pm_unlock(&objs_lock);
+    nvn_vertex_attrib_state_get_format(vertex_attrib_words(st, c->x[0])[0], &format, &offset);
+    state_stripe_unlock(st, t0);
     gw32(c->x[1], format);
     gw64(c->x[2], offset);
 }
 static void h_vertex_attrib_state_get_stream_index(CPU* c, u64 entry) {
     (void)entry;
-    objs_lock_take();
-    c->x[0] = nvn_vertex_attrib_state_get_stream_index(vertex_attrib_words(c->x[0])[0]);
-    pm_unlock(&objs_lock);
+    u64 t0;
+    StateStripe* st = state_stripe_lock(c->x[0], &t0);
+    c->x[0] = nvn_vertex_attrib_state_get_stream_index(vertex_attrib_words(st, c->x[0])[0]);
+    state_stripe_unlock(st, t0);
 }
 
 /* G4: draw, dispatch, program bind and the rest of the raster setters. A draw and a dispatch are recorded, not
@@ -4909,7 +5316,7 @@ static void h_command_buffer_draw_arrays(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferDrawArrays";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     NvnOpDraw op = {.kind = NVN_DRAW_ARRAYS, .mode = (u32)c->x[1], .first = (u32)c->x[2],
                     .count = (u32)c->x[3], .instances = 1};
     if (cb) command_draw(cb, c->x[0], name, &op);
@@ -4919,7 +5326,7 @@ static void h_command_buffer_draw_arrays_instanced(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferDrawArraysInstanced";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     NvnOpDraw op = {.kind = NVN_DRAW_ARRAYS_INSTANCED, .mode = (u32)c->x[1], .first = (u32)c->x[2],
                     .count = (u32)c->x[3], .base_instance = (u32)c->x[4], .instances = (u32)c->x[5]};
     if (cb) command_draw(cb, c->x[0], name, &op);
@@ -4929,7 +5336,7 @@ static void h_command_buffer_draw_elements(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferDrawElements";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     NvnOpDraw op = {.kind = NVN_DRAW_ELEMENTS, .mode = (u32)c->x[1], .type = (u32)c->x[2],
                     .count = (u32)c->x[3], .address = c->x[4], .instances = 1};
     if (cb) command_draw(cb, c->x[0], name, &op);
@@ -4939,7 +5346,7 @@ static void h_command_buffer_draw_elements_base_vertex(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferDrawElementsBaseVertex";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     NvnOpDraw op = {.kind = NVN_DRAW_ELEMENTS_BASE_VERTEX, .mode = (u32)c->x[1], .type = (u32)c->x[2],
                     .count = (u32)c->x[3], .address = c->x[4], .base_vertex = (u32)c->x[5], .instances = 1};
     if (cb) command_draw(cb, c->x[0], name, &op);
@@ -4949,7 +5356,7 @@ static void h_command_buffer_draw_elements_instanced(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferDrawElementsInstanced";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     NvnOpDraw op = {.kind = NVN_DRAW_ELEMENTS_INSTANCED, .mode = (u32)c->x[1], .type = (u32)c->x[2],
                     .count = (u32)c->x[3], .address = c->x[4], .base_vertex = (u32)c->x[5],
                     .base_instance = (u32)c->x[6], .instances = (u32)c->x[7]};
@@ -4960,7 +5367,7 @@ static void h_command_buffer_dispatch_compute(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferDispatchCompute";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     NvnOpDispatch op = {(u32)c->x[1], (u32)c->x[2], (u32)c->x[3], 0};
     if (cb) command_record(cb, c->x[0], name, NVN_OP_DISPATCH, &op, sizeof op);
     command_unhold(&hold);
@@ -4968,12 +5375,20 @@ static void h_command_buffer_dispatch_compute(CPU* c, u64 entry) {
 
 typedef struct {
     const NvnOpBindProgram* op;
+    const NvnNativeBindProgram* cached;
     uint32_t generation;
 } ProgramNativeCtx;
 static uint32_t program_native_produce(void* ctx, void* block, uint32_t cap) {
     if (!ctx || !block || cap < sizeof(NvnNativeBindProgram)) return 0;
     const ProgramNativeCtx* produce = ctx;
     if (!produce->op) return 0;
+    if (produce->cached) {
+        const uint32_t bytes = produce->cached->header.native_bytes;
+        if (bytes && bytes <= cap) {
+            memcpy(block, produce->cached, bytes);
+            return bytes;
+        }
+    }
     NvnNativeBindProgram* native = block;
     program_native_build(produce->op, produce->generation, native);
     return native->header.native_bytes;
@@ -4983,7 +5398,7 @@ static void h_command_buffer_bind_program(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindProgram";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_PROG);
     NvnOpBindProgram op = {.program = c->x[1], .stage_mask = (u32)c->x[2]};
     if (cb && op.program && op.stage_mask) {
         if (op.stage_mask > NVN_PROGRAM_STAGE_MASK_ALL)
@@ -4996,10 +5411,18 @@ static void h_command_buffer_bind_program(CPU* c, u64 entry) {
                 const ProgramRec* program = program_obj->data;
                 op.program_mask = program->stage_mask;
                 op.set_ns = program->set_ns;
-                op.word_count = nvn_bind_program_words(program->stage_mask, program->words, program->word_count,
-                                                       op.words);
+                const int use_cached =
+                    program->cached_native_gen == program_obj->generation && program->cached_native_gen != 0 &&
+                    op.stage_mask == program->stage_mask;
+                if (use_cached) {
+                    op.word_count = program->bind_word_count;
+                    if (op.word_count) memcpy(op.words, program->bind_words, (size_t)op.word_count * sizeof(uint32_t));
+                } else {
+                    op.word_count = nvn_bind_program_words(program->stage_mask, program->words, program->word_count,
+                                                           op.words);
+                }
                 NvnNativeBindProgram native;
-                ProgramNativeCtx produce = {&op, program_obj->generation};
+                ProgramNativeCtx produce = {&op, use_cached ? &program->cached_native : NULL, program_obj->generation};
                 command_record_native(cb, c->x[0], name, NVN_OP_BIND_PROGRAM, &op, sizeof op,
                                       program_native_produce, &produce, &native, (uint32_t)sizeof native);
             }
@@ -5027,7 +5450,7 @@ static void command_raster(CommandBufferRec* cb, u64 addr, const char* operation
     static void h_command_buffer_##name(CPU* c, u64 entry) {                           \
         (void)entry;                                                                   \
         CommandHold hold;                                                              \
-        CommandBufferRec* cb = command_hold(&hold, c->x[0], operation);                \
+        CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], operation, NVN_GT_CAT_STATE); \
         if (cb) command_raster(cb, c->x[0], operation, which, (w0), (w1), (w2));       \
         command_unhold(&hold);                                                         \
     }
@@ -5075,10 +5498,10 @@ static void command_bind_vertex_attrib(CommandBufferRec* cb, u64 addr, const cha
                                        u64 states) {
     if (!command_bind_vertex_count(cb, operation, states, &count, NVN_VERTEX_ATTRIB_MAX)) return;
     NvnOpBindVertexAttrib op = {.count = count};
-    uint32_t zero[1] = {0}; /* a new record is zeroed */
     for (uint32_t i = 0; i < count; i++) {
-        const uint32_t* w = known_record(states + (u64)i * NVN_VERTEX_ATTRIB_BYTES, NVN_OBJ_VERTEX_ATTRIB_STATE);
-        op.w[i] = w ? w[0] : zero[0];
+        uint32_t w[1];
+        state_stripe_read_words(states + (u64)i * NVN_VERTEX_ATTRIB_BYTES, NVN_OBJ_VERTEX_ATTRIB_STATE, w, 1);
+        op.w[i] = w[0];
     }
     NvnNativeBindVertexAttrib native;
     VertexAttribNativeCtx produce = {&op};
@@ -5089,10 +5512,9 @@ static void command_bind_vertex_stream(CommandBufferRec* cb, u64 addr, const cha
                                        u64 states) {
     if (!command_bind_vertex_count(cb, operation, states, &count, NVN_VERTEX_STREAM_MAX)) return;
     NvnOpBindVertexStream op = {.count = count};
-    uint32_t zero[2] = {0, 0}; /* a new record is zeroed */
     for (uint32_t i = 0; i < count; i++) {
-        const uint32_t* w = known_record(states + (u64)i * NVN_VERTEX_STREAM_BYTES, NVN_OBJ_VERTEX_STREAM_STATE);
-        if (!w) w = zero;
+        uint32_t w[2];
+        state_stripe_read_words(states + (u64)i * NVN_VERTEX_STREAM_BYTES, NVN_OBJ_VERTEX_STREAM_STATE, w, 2);
         op.stride[i] = w[0];
         op.divisor[i] = w[1];
     }
@@ -5102,7 +5524,7 @@ static void h_command_buffer_bind_vertex_attrib_state(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindVertexAttribState";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     if (cb) command_bind_vertex_attrib(cb, c->x[0], name, (u32)c->x[1], c->x[2]);
     command_unhold(&hold);
 }
@@ -5110,7 +5532,7 @@ static void h_command_buffer_bind_vertex_stream_state(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindVertexStreamState";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     if (cb) command_bind_vertex_stream(cb, c->x[0], name, (u32)c->x[1], c->x[2]);
     command_unhold(&hold);
 }
@@ -5120,11 +5542,21 @@ static void command_depth_range(CommandBufferRec* cb, u64 addr, const char* oper
     NvnOpDepthRange op = {index, depth_mode, near_bits, far_bits};
     command_record(cb, addr, operation, NVN_OP_SET_DEPTH_RANGE, &op, sizeof op);
 }
+static u32 command_depth_mode_read(const CommandBufferRec* cb) {
+    const uint64_t cached_dev = __atomic_load_n(&g_depth_mode_device, __ATOMIC_ACQUIRE);
+    if (cb->device != 0u && cached_dev == cb->device)
+        return __atomic_load_n(&g_depth_mode_val, __ATOMIC_ACQUIRE);
+    objs_lock_take_shared();
+    const DeviceRec* device = known_record(cb->device, NVN_OBJ_DEVICE);
+    const u32 depth_mode = device ? device->depth_mode : 0u; /* a new device record is zeroed */
+    pm_unlock_shared(&objs_lock);
+    return depth_mode;
+}
 static void h_command_buffer_set_depth_ranges(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetDepthRanges";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     u32 first = (u32)c->x[1], count = (u32)c->x[2];
     if (cb && (int32_t)count > 0) {
         if (first >= NVN_VIEWPORTS_MAX || count > NVN_VIEWPORTS_MAX - first)
@@ -5132,8 +5564,7 @@ static void h_command_buffer_set_depth_ranges(CPU* c, u64 entry) {
         else if (!native_guest_readable(c->x[3], (u64)count * 8))
             command_dropped(cb, name, "unreadable array", c->x[3]);
         else {
-            const DeviceRec* device = known_record(cb->device, NVN_OBJ_DEVICE);
-            u32 depth_mode = device ? device->depth_mode : 0; /* a new device record is zeroed */
+            const u32 depth_mode = command_depth_mode_read(cb);
             for (u32 i = 0; i < count; i++)
                 command_depth_range(cb, c->x[0], name, first + i, depth_mode, gr32(c->x[3] + (u64)i * 8),
                                     gr32(c->x[3] + (u64)i * 8 + 4));
@@ -5145,10 +5576,9 @@ static void h_command_buffer_set_depth_range(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetDepthRange";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     if (cb) {
-        const DeviceRec* device = known_record(cb->device, NVN_OBJ_DEVICE);
-        u32 depth_mode = device ? device->depth_mode : 0; /* a new device record is zeroed */
+        const u32 depth_mode = command_depth_mode_read(cb);
         command_depth_range(cb, c->x[0], name, 0, depth_mode, SNX_VS(c->v[0], 0), SNX_VS(c->v[1], 0));
     }
     command_unhold(&hold);
@@ -5157,7 +5587,7 @@ static void h_command_buffer_set_depth_range(CPU* c, u64 entry) {
 /* ClearColor, ClearColori and ClearColorui are one library body: the float, int and uint words go out unchanged. */
 static void command_clear_color(CPU* c, const char* name) {
     CommandHold hold;
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     if (cb) {
         NvnOpClearColor op = {(u32)c->x[1], (u32)c->x[3], {0}};
         if (!native_guest_readable(c->x[2], sizeof op.color))
@@ -5184,7 +5614,7 @@ static void h_command_buffer_clear_colorui(CPU* c, u64 entry) {
 static void h_command_buffer_barrier(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], "nvnCommandBufferBarrier");
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], "nvnCommandBufferBarrier", NVN_GT_CAT_SYNC);
     NvnOpBarrier op = {(u32)c->x[1], 0};
     if (cb) command_record(cb, c->x[0], "nvnCommandBufferBarrier", NVN_OP_BARRIER, &op, sizeof op);
     command_unhold(&hold);
@@ -5194,7 +5624,7 @@ static void h_command_buffer_barrier(CPU* c, u64 entry) {
     static void h_command_buffer_##name(CPU* c, u64 entry) {                                        \
         (void)entry;                                                                                \
         CommandHold hold;                                                                           \
-        CommandBufferRec* cb = command_hold(&hold, c->x[0], operation);                             \
+        CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], operation, NVN_GT_CAT_STATE);       \
         NvnOpStencil op = {(u32)(kind), (u32)c->x[1], (u32)c->x[2], 0};                             \
         if (cb) command_record(cb, c->x[0], operation, NVN_OP_SET_STENCIL, &op, sizeof op);         \
         command_unhold(&hold);                                                                      \
@@ -5206,7 +5636,7 @@ static void h_command_buffer_set_blend_color(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetBlendColor";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     if (cb) {
         NvnOpBlendColor op;
         if (!native_guest_readable(c->x[1], sizeof op.color))
@@ -5222,7 +5652,7 @@ static void h_command_buffer_set_alpha_ref(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSetAlphaRef";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_STATE);
     NvnOpAlphaRef op = {SNX_VS(c->v[0], 0), 0};
     if (cb) command_record(cb, c->x[0], name, NVN_OP_SET_ALPHA_REF, &op, sizeof op);
     command_unhold(&hold);
@@ -5231,104 +5661,207 @@ static void h_command_buffer_set_alpha_ref(CPU* c, u64 entry) {
    CALL op runs its target list inline at its position. nvn_oplist_pool_track follows CALL targets up to the replay
    depth cap, skips dead targets and caches each target's summary. The caller holds lists_lock or holds a reference
    to the walked list and its CALL targets. */
-/* Sets cb->texture_pool, cb->texture_pool_generation and cb->texture_pool_native_epoch to the last pool event of
-   list's ops in [from_byte, used), in replay order, when there is one; leaves the cache unchanged otherwise. */
-static void command_pool_track(CommandBufferRec* cb, const NvnOpList* list, size_t from_byte, uint32_t depth) {
+static int command_pool_snapshot(const NvnOpList* list, size_t from_byte, uint32_t depth, NvnOpPool* out) {
     NvnPoolTracker track;
-    if (!nvn_oplist_pool_track_init(&track, &lists, depth)) return;
+    if (!nvn_oplist_pool_track_init(&track, &lists, depth)) return 0;
     (void)nvn_oplist_pool_track_list(&track, list, from_byte);
-    if (track.seen) {
-        cb->texture_pool = track.last.pool;
-        cb->texture_pool_generation = track.last.generation;
-        cb->texture_pool_native_epoch = track.last.native_epoch;
-    }
+    const int seen = track.seen;
+    if (seen) *out = track.last;
     nvn_oplist_pool_track_free(&track);
+    return seen;
 }
+
+static void command_pool_apply(CommandBufferRec* cb, const NvnOpPool* pool) {
+    cb->texture_pool = pool->pool;
+    cb->texture_pool_generation = pool->generation;
+    cb->texture_pool_native_epoch = pool->native_epoch;
+}
+
+static void command_pool_track(CommandBufferRec* cb, const NvnOpList* list, size_t from_byte, uint32_t depth) {
+    NvnOpPool pool;
+    if (command_pool_snapshot(list, from_byte, depth, &pool)) command_pool_apply(cb, &pool);
+}
+
+static void command_rollback_calls(const uint64_t* handles, uint32_t count) {
+    NvnFreeBatch batch;
+    batch.count = 0;
+    list_lock_ex(&lists_lock);
+    for (uint32_t i = 0; i < count; i++) nvn_list_unref_batch(&lists, handles[i], &batch);
+    list_unlock_ex(&lists_lock);
+    nvn_free_drain(&batch);
+}
+
+/* The stripe protects the destination. Hold a reference across the unlocked append,
+   and commit the staged replay state only when the op owns that reference. */
+static void command_call_one(CommandBufferRec* cb, u64 addr, const char* name, uint64_t handle) {
+    NvnOpPool pool;
+    int seen;
+    /* Only command_call_one reaches here after the native, count and
+       CALL_ONE checks. The caller has already read the handle once. */
+    const NvnOpList* target = lists.pins ? nvn_list_try_pin(&lists, handle) : NULL;
+    const int locked = !target;
+    if (locked) {
+        list_lock_shared(&lists_lock, W_CALL);
+        target = nvn_list_find_and_ref(&lists, handle);
+    }
+    if (!target) {
+        pm_unlock_shared(&lists_lock);
+        command_dropped(cb, name, "handle is not a live list", handle);
+        return;
+    }
+    if (target->call_depth < NVN_CALL_DEPTH_MAX) {
+        seen = target->has_texture_pool;
+        if (seen) pool = target->last_texture_pool;
+    } else {
+        /* Only the three summary fields are immutable under a pin.
+           The deep walk also needs the movable store directory. */
+        if (!locked) list_lock_shared(&lists_lock, W_CALL);
+        seen = command_pool_snapshot(target, 0, 1u, &pool);
+        if (!locked) pm_unlock_shared(&lists_lock);
+    }
+    if (locked) pm_unlock_shared(&lists_lock);
+    const NvnOpCall op = {handle};
+    if (!command_record(cb, addr, name, NVN_OP_CALL, &op, sizeof op))
+        command_rollback_calls(&handle, 1);
+    else if (seen)
+        command_pool_apply(cb, &pool);
+}
+
 static void h_command_buffer_call_commands(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferCallCommands";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_CALL);
     u32 count = (u32)c->x[1];
+    if (hold.prof_t0) nvn_gt_count_handles(count);
     if (cb && (int32_t)count > 0) {
         if (count > COMMAND_CALL_COUNT_MAX)
             command_dropped(cb, name, "too many handles", count);
         else if (!native_guest_readable(c->x[2], (u64)count * 8))
             command_dropped(cb, name, "unreadable handle array", c->x[2]);
-        else
+        else if (!cb->recording) {
             for (u32 i = 0; i < count; i++) {
                 NvnOpCall op = {gr64(c->x[2] + (u64)i * 8)};
-                if (!cb->recording) {
-                    command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op);
-                } else {
-                    pm_lock(&lists_lock);
-                    const NvnOpList* target = nvn_list_find(&lists, op.handle);
-                    const int live = target && nvn_list_ref(&lists, op.handle);
-                    if (!live) {
-                        pm_unlock(&lists_lock);
-                        command_dropped(cb, name, "handle is not a live list", op.handle);
+                command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op);
+            }
+        } else if (count == 1 && g_nvn_call_one && g_nvn_asagiri_native) {
+            command_call_one(cb, c->x[0], name, gr64(c->x[2]));
+        } else {
+            uint64_t stack_handles[64];
+            uint64_t* handles = count <= 64u ? stack_handles : malloc((size_t)count * sizeof *handles);
+            if (!handles) fatal("nvn-native: out of memory for CallCommands handles\n");
+            for (u32 i = 0; i < count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
+            uint64_t unref_stack[16];
+            uint64_t* unrefs = unref_stack;
+            uint32_t unref_count = 0, unref_cap = 16u;
+            list_lock_shared(&lists_lock, W_CALL);
+            for (u32 i = 0; i < count; i++) {
+                NvnOpCall op = {handles[i]};
+                const NvnOpList* target = nvn_list_find_and_ref(&lists, op.handle);
+                if (!target) {
+                    command_dropped(cb, name, "handle is not a live list", op.handle);
+                } else if (command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op)) {
+                    if (g_nvn_asagiri_native && target->call_depth < NVN_CALL_DEPTH_MAX) {
+                        if (target->has_texture_pool) command_pool_apply(cb, &target->last_texture_pool);
                     } else {
-                        if (command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op)) {
-                            if (g_nvn_asagiri_native && target->call_depth < NVN_CALL_DEPTH_MAX) {
-                                if (target->has_texture_pool) {
-                                    cb->texture_pool = target->last_texture_pool.pool;
-                                    cb->texture_pool_generation = target->last_texture_pool.generation;
-                                    cb->texture_pool_native_epoch = target->last_texture_pool.native_epoch;
-                                }
-                            } else {
-                                command_pool_track(cb, target, 0, 1u);
-                            }
-                        } else {
-                            nvn_list_unref(&lists, op.handle);
-                        }
-                        pm_unlock(&lists_lock);
+                        command_pool_track(cb, target, 0, 1u);
                     }
+                } else {
+                    if (unref_count == unref_cap) {
+                        const uint32_t next_cap = unref_cap * 2u;
+                        uint64_t* next = unrefs == unref_stack
+                                             ? malloc((size_t)next_cap * sizeof *next)
+                                             : realloc(unrefs, (size_t)next_cap * sizeof *next);
+                        if (next) {
+                            if (unrefs == unref_stack) memcpy(next, unref_stack, (size_t)unref_count * sizeof *next);
+                            unrefs = next;
+                            unref_cap = next_cap;
+                        }
+                    }
+                    if (unref_count < unref_cap) unrefs[unref_count++] = op.handle;
                 }
             }
+            pm_unlock_shared(&lists_lock);
+            if (unref_count) command_rollback_calls(unrefs, unref_count);
+            if (unrefs != unref_stack) free(unrefs);
+            if (handles != stack_handles) free(handles);
+        }
     }
     command_unhold(&hold);
 }
 /* CopyCommands: a deep copy of each source list into the open list, as the library copies command memory. A CALL op
    keeps its reference model and takes one more, so the destination does not depend on the source after the call.
-   Caller holds lists_lock: the copy reads src and refs the CALL targets. */
-static void command_copy_commands(CommandBufferRec* cb, const NvnOpList* src, const char* operation) {
+   Caller holds shared lists_lock for CALL-free lists, or exclusive lists_lock for CALL-bearing lists (GB1). */
+static void command_copy_commands(CommandBufferRec* cb, const NvnOpList* src, const char* operation,
+                                  NvnFreeBatch* batch) {
     if (!cb->recording) {
         command_dropped(cb, operation, "outside a recording", src->ops);
         return;
     }
     uint64_t failed = 0;
     const size_t base_byte = cb->open.used;
-    if (!nvn_oplist_copy(&cb->open, src, &lists, &failed)) {
+    const int ok = nvn_oplist_copy_batch(&cb->open, src, &lists, &failed, batch);
+    if (!ok) {
         if (failed) command_dropped(cb, operation, "handle is not a live list", failed);
         else command_dropped(cb, operation, "the command list is full", src->ops);
+        return;
     }
-    command_pool_track(cb, &cb->open, base_byte, 0);
+    if (g_nvn_asagiri_native && !src->has_call) {
+        if (src->has_texture_pool) {
+            cb->texture_pool = src->last_texture_pool.pool;
+            cb->texture_pool_generation = src->last_texture_pool.generation;
+            cb->texture_pool_native_epoch = src->last_texture_pool.native_epoch;
+        }
+    } else {
+        command_pool_track(cb, &cb->open, base_byte, 0);
+    }
 }
 static void h_command_buffer_copy_commands(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferCopyCommands";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_COPY);
     u32 count = (u32)c->x[1];
     if (cb && (int32_t)count > 0) {
         if (count > COMMAND_CALL_COUNT_MAX)
             command_dropped(cb, name, "too many handles", count);
         else if (!native_guest_readable(c->x[2], (u64)count * 8))
             command_dropped(cb, name, "unreadable handle array", c->x[2]);
-        else
+        else {
+            uint64_t stack_handles[64];
+            uint64_t* handles = count <= 64u ? stack_handles : malloc((size_t)count * sizeof *handles);
+            if (!handles) fatal("nvn-native: out of memory for CopyCommands handles\n");
+            for (u32 i = 0; i < count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
+            list_lock_shared(&lists_lock, W_COPY);
             for (u32 i = 0; i < count; i++) {
-                uint64_t handle = gr64(c->x[2] + (u64)i * 8);
-                pm_lock(&lists_lock);
+                const uint64_t handle = handles[i];
                 const NvnOpList* src = nvn_list_find(&lists, handle);
                 if (!src) {
-                    pm_unlock(&lists_lock);
                     command_dropped(cb, name, "handle is not a live list", handle);
                     continue;
                 }
-                command_copy_commands(cb, src, name);
-                pm_unlock(&lists_lock);
+                if (src->has_call) {
+                    /* GB1: upgrade to exclusive lists_lock for CALL-bearing copies so OOM rollback can unref safely. */
+                    pm_unlock_shared(&lists_lock);
+                    NvnFreeBatch batch;
+                    batch.count = 0;
+                    list_lock_ex(&lists_lock);
+                    src = nvn_list_find(&lists, handle);
+                    if (!src)
+                        command_dropped(cb, name, "handle is not a live list", handle);
+                    else
+                        command_copy_commands(cb, src, name, &batch);
+                    list_unlock_ex(&lists_lock);
+                    nvn_free_drain(&batch);
+                    list_lock_shared(&lists_lock, W_COPY);
+                } else {
+                    command_copy_commands(cb, src, name, NULL);
+                }
                 if (!cb->recording) break;
             }
+            pm_unlock_shared(&lists_lock);
+            if (handles != stack_handles) free(handles);
+        }
     }
     command_unhold(&hold);
 }
@@ -5337,7 +5870,7 @@ static void h_command_buffer_copy_buffer_to_buffer(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferCopyBufferToBuffer";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     NvnOpCopyBuffer op = {c->x[1], c->x[2], c->x[3]};
     if (cb) command_record(cb, c->x[0], name, NVN_OP_COPY_BUFFER, &op, sizeof op);
     command_unhold(&hold);
@@ -5346,7 +5879,7 @@ static void h_command_buffer_clear_buffer(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferClearBuffer";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     NvnOpClearBuffer op = {c->x[1], c->x[2], (u32)c->x[3], 0};
     if (cb) command_record(cb, c->x[0], name, NVN_OP_CLEAR_BUFFER, &op, sizeof op);
     command_unhold(&hold);
@@ -5356,7 +5889,7 @@ static void h_command_buffer_clear_depth_stencil(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferClearDepthStencil";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_DRAW);
     NvnOpClearDepthStencil op = {SNX_VS(c->v[0], 0), (u32)c->x[1], (u32)c->x[2], (u32)c->x[3]};
     if (cb) command_record(cb, c->x[0], name, NVN_OP_CLEAR_DEPTH_STENCIL, &op, sizeof op);
     command_unhold(&hold);
@@ -5364,7 +5897,7 @@ static void h_command_buffer_clear_depth_stencil(CPU* c, u64 entry) {
 /* The three ClearTexture calls share these steps; kind says how the color words are read. */
 static void command_clear_texture(CPU* c, const char* operation, uint32_t kind) {
     CommandHold hold;
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], operation);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], operation, NVN_GT_CAT_DRAW);
     NvnOpClearTexture op = {.kind = kind, .mask = (uint32_t)c->x[5]};
     if (!cb) {
     } else if (!c->x[1]) {
@@ -5397,7 +5930,7 @@ static void h_command_buffer_copy_texture_to_texture(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferCopyTextureToTexture";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], name);
     NvnOpCopyTexture op = {0};
     if (!cb) {
     } else if (!c->x[1]) {
@@ -5435,7 +5968,7 @@ static void copy_region_fault(void* ctx, const char* what, uint64_t value) {
    time; the words are built at replay. A zero height writes no copy in the library, so no op is recorded. */
 static void command_copy_buffer_texture(CPU* c, const char* operation, int to_texture) {
     CommandHold hold;
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], operation);
+    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], operation);
     NvnOpCopyBufferTexture op = {0};
     op.to_texture = to_texture ? 1u : 0u;
     uint64_t texture_addr = to_texture ? c->x[2] : c->x[1];
@@ -5498,7 +6031,7 @@ static void h_command_buffer_copy_texture_to_buffer(CPU* c, u64 entry) {
 /* Downsample and the tiled forms share the record. The view forms take the views; the plain forms pass NULL. */
 static void command_downsample(CPU* c, const char* operation, int tiled, int has_views) {
     CommandHold hold;
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], operation);
+    CommandBufferRec* cb = command_hold_objs(&hold, c->x[0], operation);
     NvnOpDownsample op = {0};
     op.tiled = tiled ? 1u : 0u;
     uint64_t src = c->x[1];
@@ -5555,7 +6088,7 @@ static void h_command_buffer_report_counter(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferReportCounter";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_SYNC);
     NvnOpReportCounter op = {(uint32_t)c->x[1], 0, c->x[2]};
     if (cb) {
         if (op.type > NVN_REPORT_TYPE_MAX) {
@@ -5574,7 +6107,7 @@ static void h_command_buffer_report_value(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferReportValue";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_SYNC);
     NvnOpReportValue op = {(uint32_t)c->x[1], 0, c->x[2]};
     if (cb) command_record(cb, c->x[0], name, NVN_OP_REPORT_VALUE, &op, sizeof op);
     command_unhold(&hold);
@@ -5583,7 +6116,7 @@ static void h_command_buffer_signal_event(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferSignalEvent";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_SYNC);
     /* (cb, event, mode, location, flags, value): the library reads location in w3, flags in w4, value in w5. */
     NvnOpSignalEvent op = {c->x[1], 0, (uint32_t)c->x[2], (uint32_t)c->x[5], (uint32_t)c->x[3]};
     if (!cb) {
@@ -5598,7 +6131,7 @@ static void h_command_buffer_wait_event(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferWaitEvent";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_SYNC);
     NvnOpWaitEvent op = {c->x[1], 0, (uint32_t)c->x[2], (uint32_t)c->x[3], 0};
     if (!cb) {
     } else if (!command_object(op.event, NVN_OBJ_EVENT, &op.generation)) {
@@ -5612,7 +6145,7 @@ static void h_command_buffer_fence_sync(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferFenceSync";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_SYNC);
     NvnOpFenceSync op = {c->x[1], 0, (uint32_t)c->x[2], (uint32_t)c->x[3] & NVN_QUEUE_FENCE_FLUSH_FOR_CPU};
     if (!cb) {
     } else if (!command_object(op.sync, NVN_OBJ_SYNC, &op.generation)) {
@@ -5633,7 +6166,7 @@ static void h_command_buffer_wait_sync(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferWaitSync";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_SYNC);
     NvnOpWaitSync op = {c->x[1], 0, 0};
     if (!cb) {
     } else if (!command_object(op.sync, NVN_OBJ_SYNC, &op.generation)) {
@@ -5674,7 +6207,7 @@ static void h_command_buffer_update_uniform_buffer(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferUpdateUniformBuffer";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_BUF);
     if (!cb) {
         command_unhold(&hold);
         return;
@@ -5887,7 +6420,7 @@ static void h_command_buffer_reset_counter(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferResetCounter";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_SYNC);
     NvnOpResetCounter op = {(uint32_t)c->x[1], 0};
     uint32_t word;
     if (cb) {
@@ -5929,7 +6462,7 @@ static void h_command_buffer_bind_image(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindImage";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
     if (cb) command_bind_image(cb, c->x[0], name, (uint32_t)c->x[1], (uint32_t)c->x[2], 1, 0, &c->x[3], 0);
     command_unhold(&hold);
 }
@@ -5937,7 +6470,7 @@ static void h_command_buffer_bind_images(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindImages";
-    CommandBufferRec* cb = command_hold(&hold, c->x[0], name);
+    CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
     if (cb)
         command_bind_image(cb, c->x[0], name, (uint32_t)c->x[1], (uint32_t)c->x[2], (int32_t)c->x[3], c->x[4], NULL,
                            1);
@@ -5992,9 +6525,9 @@ static const NvnOpList* replay_host_find_list(void* ctx, uint64_t handle) {
     if (cache && host->list_cache[slot].handle == handle && host->list_cache[slot].list)
         return host->list_cache[slot].list;
     replay_vk_leave(host);
-    pm_lock(&lists_lock);
+    list_lock_ex(&lists_lock);
     const NvnOpList* list = nvn_list_find(&lists, handle);
-    pm_unlock(&lists_lock);
+    list_unlock_ex(&lists_lock);
     if (cache && list) {
         host->list_cache[slot].handle = handle;
         host->list_cache[slot].list = list;
@@ -7931,9 +8464,9 @@ int nvn_native_selftest_replay(GpuChannel* ch, uint64_t handle, int window_origi
     host->clip_limit = NVN_REPLAY_CLIP_LIMIT;
     NvnReplayEnv env;
     nvn_native_replay_env(host, window_origin_flip, &env);
-    pm_lock(&lists_lock);
+    list_lock_ex(&lists_lock);
     const NvnOpList* list = nvn_list_find(&lists, handle);
-    pm_unlock(&lists_lock);
+    list_unlock_ex(&lists_lock);
     if (!list) {
         LOG("nvn-native: selftest replay: handle=%llx is not a live list\n", (unsigned long long)handle);
         free(host);
@@ -7976,13 +8509,20 @@ static int frame_show(const FrameJob* job, const FrameParts* parts) {
     g_renderer->present_buffer(args.cpu_addr, args.w, args.h, args.pitch, args.layout, args.bhl, args.fmt, args.crop, 0);
     return 1;
 }
+static void release_frame_lists(NvnPendingFrame* frame) {
+    NvnFreeBatch batch;
+    batch.count = 0;
+    list_lock_ex(&lists_lock);
+    const uint64_t u0 = g_perf_probes ? plat_ns() : 0;
+    nvn_frame_release_batch(frame, &lists, &batch);
+    list_unlock_ex(&lists_lock);
+    nvn_free_drain(&batch);
+    if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
+}
+
 static void frame_finish(FrameJob* job) {
     if (g_perf_nvn_unref) {
-        pm_lock(&lists_lock);
-        const uint64_t u0 = g_perf_probes ? plat_ns() : 0; /* PERF-34: the lists' unref walk, on this thread */
-        nvn_frame_release(&job->frame, &lists);
-        if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
-        pm_unlock(&lists_lock);
+        release_frame_lists(&job->frame);
     }
     objs_lock_take();
     if (job->kind == NVN_FRAME_PRESENT) {
@@ -7993,13 +8533,12 @@ static void frame_finish(FrameJob* job) {
             window->states[job->index] = NVN_IMAGE_FREE;
     }
     if (!g_perf_nvn_unref) {
-        pm_lock(&lists_lock);
-        const uint64_t u0 = g_perf_probes ? plat_ns() : 0; /* PERF-34: the lists' unref walk, on this thread */
-        nvn_frame_release(&job->frame, &lists);
-        if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
-        pm_unlock(&lists_lock);
+        release_frame_lists(&job->frame);
     }
     frames_in_flight--;
+    if (w_full(w_gpu)) {
+        w_end(w_gpu, W_FINISH, w_gpu->now(), 0);
+    }
     uint32_t waits = 0, early = 0, peak = 0;
     const int line = g_perf_overlap && g_perf_times && job->kind == NVN_FRAME_PRESENT && ++overlap_presents == 600;
     if (line) {
@@ -8066,9 +8605,9 @@ static void frame_line(const FrameJob* job, const NvnReplayStats* stats, int sho
     objs_lock_take();
     uint32_t submitted = frame_submitted_lists, skipped = frame_skipped_lists, acquires = frame_acquires;
     uint32_t unmet_event_waits = frame_unmet_event_waits;
-    pm_lock(&lists_lock);
+    list_lock_ex(&lists_lock);
     uint32_t live = nvn_list_live(&lists);
-    pm_unlock(&lists_lock);
+    list_unlock_ex(&lists_lock);
     pm_unlock(&objs_lock);
     uint32_t gops = stats->replayed[NVN_OP_CLEAR_DEPTH_STENCIL] + stats->replayed[NVN_OP_CLEAR_TEXTURE] +
                     stats->replayed[NVN_OP_COPY_TEXTURE] + stats->replayed[NVN_OP_REPORT_COUNTER] +
@@ -8416,7 +8955,7 @@ static void sync_notify_flush(SyncNotifyBatch* b) {
    its job enter the GPU queue in that order. Lock order: objs_lock, then lists_lock, then g_qlk; never take objs_lock
    with lists_lock or g_qlk held. */
 static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget* target,
-                                  SyncNotifyBatch* notify) {
+                                  SyncNotifyBatch* notify, int finish) {
     FrameJob* job = malloc(sizeof *job);
     if (!job) fatal("nvn-native: out of memory for the frame job of a queue\n");
     *job = (FrameJob){0};
@@ -8431,8 +8970,11 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
     job->index = target->index;
     job->window_origin_flip = target->kind == NVN_FRAME_PRESENT ? target->window_origin_flip : queue_origin_flip(q);
     job->channel = q->channel;
-    if (g_perf_times) /* a 32-bit stamp: the post to start interval is far below its 4 s wrap */
-        job->post_ns = (uint32_t)(target->kind == NVN_FRAME_PRESENT ? perf_present_posted() : plat_ns());
+    u64 post_stamp = 0;
+    if (g_perf_times) { /* Reuse this exact sample, including the high bits for P2. */
+        post_stamp = target->kind == NVN_FRAME_PRESENT ? perf_present_posted() : plat_ns();
+        job->post_ns = (uint32_t)post_stamp;
+    }
     if (target->kind == NVN_FRAME_PRESENT) perf_thread_sample(PTH_GUEST); /* PERF-31, the presenting guest thread */
     if ((g_frame_log || g_latency_probe) && target->kind == NVN_FRAME_PRESENT) daily_present_posted(job);
     if (!q->init_replayed) {
@@ -8467,6 +9009,17 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
         sync_notify_add(notify, token->sync, token->generation);
     }
     frames_in_flight++;
+    const int diag_mode = w_gpu ? W_LOAD(w_gpu->on) : 0;
+    if (diag_mode == 1 || diag_mode == W_CV_ONLY) {
+        const uint64_t f = W_INC(w_gpu->frame);
+        if (diag_mode == 1) {
+            w_end(w_gpu, W_POST, w_gpu->now(), 0);
+        } else if (w_cv_frame(f) || w_cv_frame(f - 1)) {
+            unsigned kind = target->kind == NVN_FRAME_PRESENT ? P2_PRESENT : finish ? P2_FINISH : P2_FLUSH;
+            WEvent post = p2_marker(w_gpu, f, post_stamp, kind);
+            w_publish(w_gpu, &w_gpu->rows[W_HOST], post);
+        }
+    }
     if (g_perf_overlap && frames_in_flight > overlap_in_flight) overlap_in_flight = frames_in_flight;
     pc_broadcast(&frame_done_cv); /* a PENDING waiter now has a fence to wait on */
     return job;
@@ -8603,7 +9156,7 @@ static void queue_submit_commands(CPU* c, u64 entry) {
     for (uint32_t i = 0; i < handle_count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
     uint32_t skipped = 0;
     int flush = 0;
-    pm_lock(&lists_lock);
+    list_lock_shared(&lists_lock, W_OTHER);
     const uint64_t t2 = t0 ? plat_ns() : 0;
     int result = nvn_frame_add_lists(&q->pending, &lists, handles, handle_count, &skipped);
     const uint64_t t3 = t0 ? plat_ns() : 0;
@@ -8629,10 +9182,10 @@ static void queue_submit_commands(CPU* c, u64 entry) {
         frame_submitted_lists += handle_count - skipped;
         frame_skipped_lists += skipped;
     }
-    pm_unlock(&lists_lock);
+    pm_unlock_shared(&lists_lock);
     if (flush && !nvn_frame_is_empty(&q->pending)) {
         const FrameTarget target = {.kind = NVN_FRAME_FLUSH};
-        job = queue_post_frame(c->x[0], q, &target, &notify);
+        job = queue_post_frame(c->x[0], q, &target, &notify, 0);
     }
     if (handles != stack_handles) free(handles);
     if (job) gpu_call(frame_run, job, NULL, 0);
@@ -8684,7 +9237,7 @@ static void queue_fence_sync(CPU* c, u64 entry) {
         sync_notify_add(&notify, c->x[1], so->generation);
         if (flags & NVN_QUEUE_FENCE_FLUSH_FOR_CPU) {
             const FrameTarget target = {.kind = NVN_FRAME_FLUSH};
-            job = queue_post_frame(c->x[0], q, &target, &notify);
+            job = queue_post_frame(c->x[0], q, &target, &notify, 0);
         }
     } else {
         sync->serial = fence_serial_next(sync); /* a newer fence replaces a token that another frame still holds */
@@ -8747,7 +9300,7 @@ static void h_queue_flush(CPU* c, u64 entry) {
     QueueRec* q = queue_rec(c->x[0], name);
     if (q && !nvn_frame_is_empty(&q->pending)) {
         const FrameTarget target = {.kind = NVN_FRAME_FLUSH};
-        job = queue_post_frame(c->x[0], q, &target, &notify);
+        job = queue_post_frame(c->x[0], q, &target, &notify, 0);
     }
     if (job) gpu_call(frame_run, job, NULL, 0);
     pm_unlock(&objs_lock);
@@ -8767,7 +9320,7 @@ static void h_queue_finish(CPU* c, u64 entry) {
     QueueRec* q = queue_rec(c->x[0], name);
     if (q && !nvn_frame_is_empty(&q->pending)) {
         const FrameTarget target = {.kind = NVN_FRAME_FLUSH};
-        job = queue_post_frame(c->x[0], q, &target, &notify);
+        job = queue_post_frame(c->x[0], q, &target, &notify, 1);
     }
     if (q && q->has_posted) {
         id = q->channel_id;
@@ -8852,7 +9405,7 @@ static void queue_present_texture(CPU* c, u64 entry) {
     target.index = (uint32_t)index;
     const DeviceRec* device = known_record(window->device, NVN_OBJ_DEVICE);
     target.window_origin_flip = device && device->window_origin == 1;
-    FrameJob* job = queue_post_frame(queue_addr, q, &target, &notify);
+    FrameJob* job = queue_post_frame(queue_addr, q, &target, &notify, 0);
     gpu_call(frame_run, job, NULL, 0);
     pm_unlock(&objs_lock);
     sync_notify_flush(&notify);
@@ -9545,12 +10098,44 @@ static NativeSlot* slot_find(u64 addr) {
     return NULL;
 }
 
+#define NATIVE_SLOT_TLS_SLOTS 16u
+typedef struct {
+    u64 entry;
+    NativeSlot* slot;
+    uint64_t gen;
+} NativeSlotTlsEntry;
+static _Thread_local NativeSlotTlsEntry t_native_slot_tls[NATIVE_SLOT_TLS_SLOTS];
+
 /* The function that g_disp holds for every host handler. A guest function ends with RET, which sets c->pc to x30, and
    the caller's check_return compares c->pc with its return address. A handler leaves c->pc at the caller's last block
    entry, so without this step the caller runs that block again. The handlers do not change x30. */
 static void native_call(CPU* c, u64 entry) {
-    NativeSlot* s = slot_find(entry);
-    if (!s) fatal("nvn-native: a host handler runs for an address it never registered (%llx)\n", (unsigned long long)entry);
+    _Static_assert(NATIVE_SLOTS == 1024, "P2 packed dispatch width");
+    if (p2_local.block) p2_begin(&p2_local);
+    const uint64_t gen = __atomic_load_n(&g_native_slots_gen, __ATOMIC_ACQUIRE);
+    NativeSlotTlsEntry* tc = &t_native_slot_tls[(entry >> 2) & (NATIVE_SLOT_TLS_SLOTS - 1u)];
+    NativeSlot* s = (tc->entry == entry && tc->gen == gen) ? tc->slot : NULL;
+    const unsigned p2_hit = s != NULL;
+    const unsigned p2_conflict = p2_local.block && !s && tc->entry && tc->gen == gen && tc->entry != entry;
+    if (!s) {
+        s = slot_find(entry);
+        if (!s)
+            fatal("nvn-native: a host handler runs for an address it never registered (%llx)\n",
+                  (unsigned long long)entry);
+        tc->entry = entry;
+        tc->slot = s;
+        tc->gen = gen;
+    }
+    if (p2_current()) {
+        p2_phase(P2_REST);
+        if (s->handler == h_buffer_map) p2_family(P2_MAP);
+        if (s->handler == h_buffer_get_address) p2_family(P2_ADDRESS);
+    }
+    static _Thread_local unsigned sample_phase;
+    const u64 outer = w_full(w_gpu) && !((++sample_phase + w_gpu->current()) & 31) ? w_gpu->now() : 0;
+    if (outer) handler_category = W_HOTHER;
+    const u64 handler_start = gt_start();
+    if (handler_start) nvn_gt_profile_add_call();
     u64 lr = c->x[30];
     const int measure = g_settings.nvn_measure;
     u64 measure_t0 = measure ? plat_ns() : 0;
@@ -9566,6 +10151,8 @@ static void native_call(CPU* c, u64 entry) {
         }
     }
     s->handler(c, entry);
+    if (handler_start) nvn_gt_handler_ticks(gt_now_ticks() - handler_start);
+    if (outer) w_end(w_gpu, handler_category, outer, 0);
     if (measure) {
         const u64 wall_ns = plat_ns() - measure_t0;
         const u64 lock_ns = t_handler_lock_ns;
@@ -9577,6 +10164,13 @@ static void native_call(CPU* c, u64 entry) {
         __atomic_fetch_add(&s->lock_ns, lock_ns, __ATOMIC_RELAXED);
         __atomic_fetch_add(&s->gpu_wait_ns, gpu_ns, __ATOMIC_RELAXED);
         __atomic_fetch_add(&s->measure_calls, 1, __ATOMIC_RELAXED);
+    }
+    if (p2_local.block) {
+        const unsigned slot = (unsigned)(s - slots), hash = slot_hash(entry);
+        /* slot_find advances linearly and never wraps more than once. */
+        p2_end(&p2_local, gen, slot, hash, p2_hit, p2_conflict,
+               p2_hit ? 0 : 1 + ((slot - hash) & (NATIVE_SLOTS - 1)),
+               (unsigned)((entry >> 2) ^ (entry >> 11) ^ (entry >> 19)) & 15u);
     }
     c->pc = lr;
 }
@@ -9692,6 +10286,9 @@ void nvn_native_init(void) {
     /* Only a build with the renderer can consume native command lists. */
     g_nvn_asagiri_native = 0;
 #endif
+    state_stripes_free();
+    cb_stripes_free();
+    nvn_native_reset_caches();
     nvn_native_clear_deferred_init();
     const char* perf_ops = getenv("SNX_ARCEUS_PERF_OPS");
     g_perf_ops = perf_ops && !strcmp(perf_ops, "1");
@@ -9706,6 +10303,15 @@ void nvn_native_init(void) {
     if (!*slot) {
         WARN("nvn-native: bootstrap loader has no recompiled entry\n");
         return;
+    }
+    const char* pin = getenv("SNX_ARCEUS_CALL_PIN");
+    if (nvn_call_pin_enabled(pin, g_nvn_asagiri_native, g_nvn_call_one)) {
+        if (nvn_list_enable_pin(&lists))
+            LOG("nvn: bounded single CALL pin enabled\n");
+        else
+            WARN("nvn: CALL_PIN directory unavailable, using locked lookup\n");
+    } else if (pin && !strcmp(pin, "1")) {
+        WARN("nvn: CALL_PIN requires native recording and CALL_ONE=1, disabled\n");
     }
     *slot = bootstrap_native; /* before any guest thread runs */
     active = 1;

@@ -86,6 +86,7 @@ typedef struct {
 } OwnWatchLiveSpan;
 typedef int (*OwnWatchBulkFn)(void* ctx, const OwnWatchSpan* spans, size_t count);
 typedef int (*OwnWatchAcquireBulkFn)(void* ctx, const OwnWatchSpan* spans, size_t count, u64 range_gva, u64 range_len);
+int own_watch_overlaps(u64 cpu, u64 size);
 void own_watch_begin(void);
 void own_watch_write(u64 cpu, u64 size, u64 gva, OwnWatchLand land, void* ctx);
 void own_watch_flush(void);
@@ -93,6 +94,7 @@ void own_watch_flush_bulk(OwnWatchBulkFn bulk_land, void* ctx);
 void own_watch_set_acquire_bulk(OwnWatchAcquireBulkFn bulk_fn);
 size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap);
 size_t own_watch_pending_snapshot(OwnWatchSpan** out_spans, size_t* out_cap);
+size_t own_watch_pending_prepare_merged(OwnWatchSpan** out_spans, size_t* out_cap);
 size_t own_watch_snapshot_live(OwnWatchLiveSpan** out_buf, size_t* out_cap);
 void own_watch_refresh_wseen(const OwnWatchSpan* spans, size_t count, u32 expected_wseen, u32 new_wseen);
 int own_watch_drop_exact(u64 cpu, u64 size, u64 gva, u32 wseen);
@@ -103,6 +105,7 @@ void own_watch_cancel(void);
 typedef struct {
     u64 acq_ns, acq_lock_ns, acq_wait_ns, acq_land_ns;
     u64 acq_calls, acq_fp, acq_hits;
+    u64 acq_fp_wide_read, acq_fp_large_reg, acq_fp_same_line;
 } OwnWatchProfile;
 void own_watch_profile_set(int on);
 void own_watch_profile_take(OwnWatchProfile* out);

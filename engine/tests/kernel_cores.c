@@ -117,7 +117,11 @@ void snx_save_before_exit(void) {}
 void snx_fpcr_apply(CPU* c) { (void)c; }
 void pm_init(PMutex* m) { pthread_mutex_init(&m->l, NULL); }
 void pm_lock(PMutex* m) { pthread_mutex_lock(&m->l); }
-void pm_unlock(PMutex* m) { pthread_mutex_unlock(&m->l); }
+static _Thread_local int unlocks;
+void pm_unlock(PMutex* m) {
+    if (m == &g_host.thread.core_lk) unlocks++;
+    pthread_mutex_unlock(&m->l);
+}
 void pc_init(PCond* c) { pthread_cond_init(&c->c, NULL); }
 void pc_signal(PCond* c) { pthread_cond_signal(&c->c); }
 void pc_broadcast(PCond* c) { pthread_cond_broadcast(&c->c); }
@@ -272,6 +276,105 @@ void kobj_unref(KObj* o) {
     if (o && --o->refs == 0 && o->type == KO_THREAD) kthread_destroy(o);
 }
 
+typedef struct {
+    KThread* t;
+    int rounds;
+    int* phase;
+} W20CoreWaitCtx;
+
+static int core_spin_attempts;
+static void* w20_core_waiter(void* p) {
+    W20CoreWaitCtx* ctx = (W20CoreWaitCtx*)p;
+    for (int r = 1; r <= ctx->rounds; r++) {
+        while (__atomic_load_n(ctx->phase, __ATOMIC_ACQUIRE) < r * 2 - 1) kernel_cpu_pause();
+        unlocks = 0;
+        core_enter(ctx->t);
+        core_spin_attempts += unlocks - 1;
+        core_leave(ctx->t);
+        __atomic_store_n(ctx->phase, r * 2, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+
+static int worker_name(const KThread* t, char* out, int n) {
+    return snprintf(out, (size_t)n, "%s", t->name);
+}
+
+static void* claim_worker(void* arg) {
+    KThread* t = arg;
+    const int slot = kernel_profile_slot(t);
+    if (slot >= 0) core_wait_sample(kt_ix(t), 0, t->id);
+    return NULL;
+}
+
+static void test_worker_identity(void) {
+    KThread* t = g_hle.thread.threads;
+    kthread_rebuild_self_handles();
+    kernel_profile_name = worker_name;
+    pthread_t host[3];
+    for (int i = 0; i < 4; ++i) {
+        t[i].id = 90u + (unsigned)i;
+        strcpy(t[i].name, "RenderWorker");
+    }
+    for (int i = 0; i < 3; ++i) CHECK(!pthread_create(&host[i], NULL, claim_worker, &t[i]), "claim");
+    for (int i = 0; i < 3; ++i) pthread_join(host[i], NULL);
+    CHECK(kernel_profile_slot(&t[3]) == PROF_RW_OVERFLOW, "worker overflow");
+    ThreadProfile sample;
+    kernel_profile_take(&sample);
+    for (int i = 0; i < 3; ++i) {
+        t[i].core = (i + 1) % 3;
+        const int slot = kernel_profile_slot(&t[i]);
+        CHECK(slot >= PROF_RW0 && slot <= PROF_RW2 && sample.worker_id[slot - PROF_RW0] == t[i].id &&
+              sample.threads[slot].core_n == 1 && sample.threads[slot].core_ns == t[i].id, "worker ID %d", i);
+    }
+    g_host.thread.prof_slot[0] = UINT8_MAX;
+    CHECK(kernel_profile_cached(0) < 0 && kernel_profile_cached(KTHREAD_MAX) < 0, "bounds");
+    core_wait_sample(1, 0, 123);
+    g_host.thread.prof_slot[1] = 0;
+    CHECK(kernel_profile_slot(&t[1]) >= PROF_RW0, "same ID reclaimed");
+    t[1].id = 999;
+    kthread_rebuild_self_handles();
+    CHECK(kernel_profile_cached(1) < 0 && kernel_profile_slot(&t[1]) == PROF_RW0, "rebuild");
+    kernel_profile_take(&sample);
+    CHECK(sample.worker_id[0] == 999 && !sample.worker_id[1] && !sample.worker_id[2], "stale IDs");
+    kernel_profile_name = NULL;
+}
+
+static WDiag diag;
+static unsigned published;
+static void* publish_events(void* unused) {
+    (void)unused;
+    for (unsigned i = 1; i <= 50000; ++i)
+        w_publish(&diag, &diag.rows[1], (WEvent){.gen=i, .key=2u*i, .end=3u*i});
+    __atomic_store_n(&published, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void test_ring_consumer(void) {
+    pthread_t writer;
+    const uint64_t prior = diag.overflow;
+    if (pthread_create(&writer, NULL, publish_events, NULL)) {
+        CHECK(0, "event producer");
+        return;
+    }
+    uint64_t n = 0, last = 0;
+    int valid = 1;
+    for (;;) {
+        WEvent e;
+        const unsigned done = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
+        if (!w_pop(&diag.rows[1], &e)) {
+            if (done) break;
+            continue;
+        }
+        if (e.gen <= last || e.key != 2*e.gen || e.end != 3*e.gen) valid = 0;
+        last = e.gen;
+        ++n;
+    }
+    pthread_join(writer, NULL);
+    CHECK(valid && n && n + diag.overflow - prior == 50000, "complete events plus explicit overflow");
+}
+static uint64_t test_clock(void) { static uint64_t n; return ++n; }
+
 int main(void) {
     hle_init();
     g_hle.svcmem.core_mask = 7; /* cores 0 to 2, as an application's npdm gives */
@@ -284,7 +387,32 @@ int main(void) {
        hanging the test: the cleanup lets it through */
     reset();
     KThread *a = thread(0, 44, 0, 7), *b = thread(1, 45, 0, 7), *c, *w;
+    w_kernel = &diag;
+    diag.on = 1;
+    diag.now = test_clock;
+    diag.frame = 512;
+    WRow* row = &diag.rows[0];
+    row->pending = (WEvent){.id=99, .gen=12, .resume=1, .frame=512};
+    w_edge = 1;
     core_enter(a);
+    CHECK(!row->count[W_HELD] && row->count[W_SLOW] == 1 && row->ns[W_SLOW],
+          "first acquisition must be slow");
+    core_enter(a);
+    CHECK(row->count[W_HELD] == 1 && row->ns[W_HELD], "same owner reentry must be held");
+    w_edge = 0;
+    WEvent event;
+    CHECK(row->count[W_HELD] == 1 && row->count[W_SLOW] == 1 && row->count[W_CV] == 1 &&
+          !row->pending.gen && w_pop(row, &event) && event.id == 99 && event.gen == 12 && event.end > 1 &&
+          !w_pop(row, &event), "held, slow and exactly one completed wake");
+    for (unsigned i = 0; i <= W_RING; ++i) w_publish(&diag, row, (WEvent){.id=i+1});
+    CHECK(diag.overflow == 1, "full ring");
+    for (unsigned i = 0; i < W_RING; ++i)
+        CHECK(w_pop(row, &event) && event.id == i+1, "published event overwritten");
+    test_ring_consumer();
+    row->pending.gen = 1;
+    kthread_rebuild_self_handles();
+    CHECK(diag.incomplete == 1 && !row->pending.gen && !row->count[W_HELD], "quiescent reset");
+    w_kernel = NULL;
     pthread_create(&h, NULL, enter_body, b);
     CHECK(settle(b, 1) == 1 && b->core == 1, "behind 44 on core 0: on core %d", on_core(b));
     core_leave(a);
@@ -294,13 +422,39 @@ int main(void) {
     /* a thread of better priority stays on its core, waits, and flags the holder */
     reset();
     a = thread(0, 45, 0, 7), b = thread(1, 43, 0, 7);
+    w_kernel = &diag;
+    diag.on = W_CV_ONLY;
+    a->id = 90;
+    b->id = 80;
+    w_reset(&diag, 0, a->id);
+    w_reset(&diag, 1, b->id);
     core_enter(a);
+    WRow* waiter = &diag.rows[1];
+    waiter->landing = (WEvent){.id=80, .gen=234, .resume=1, .frame=128, .op=W_CV};
+    diag.frame = 130;
     pthread_create(&h, NULL, enter_body, b);
     CHECK(settle(b, -2) == -2 && b->core == 0, "43 behind 45: on core %d, waiting for %d", b->on_core, b->core);
     CHECK(__atomic_load_n(&a->cpu.poll, __ATOMIC_RELAXED) == 1, "the holder is not asked to let go");
     core_leave(a);
     pthread_join(h, NULL);
     CHECK(b->on_core == 0, "43 got core %d after the holder let go", b->on_core);
+    core_enter(b);
+    CHECK(w_pop(waiter, &event) && event.gen == 234 && event.id == 80 && event.owner == 90 &&
+          !event.requested_core && !event.granted_core && event.frame == 128 && event.finish_frame == 130 &&
+          event.resume < event.request && event.request < event.locked && event.locked < event.grant &&
+          event.grant < event.end && !w_pop(waiter, &event) && !waiter->landing.gen && diag.cv_finished == 1,
+          "separate owner, handoff and first core return across the burst boundary");
+    waiter->landing = (WEvent){.id=999, .gen=235};
+    const uint64_t before_stale = diag.incomplete;
+    core_enter(b);
+    CHECK(diag.incomplete == before_stale + 1 && !w_pop(waiter, &event) && !waiter->landing.gen,
+          "stale waiter cannot be attributed to a reused slot");
+    waiter->landing.gen = 236;
+    waiter->last_cv = 236;
+    const uint64_t before_reset = diag.incomplete;
+    w_reset(&diag, 1, 777);
+    CHECK(diag.incomplete == before_reset + 1 && !waiter->landing.gen && !waiter->last_cv, "discard censored wait");
+    w_kernel = NULL;
     core_leave(b);
 
     /* a thread whose mask is its own core never moves, with every other core idle */
@@ -485,6 +639,14 @@ int main(void) {
         for (int i = 0; i < KTHREAD_MAX; i++) taken += g_hle.thread.threads[i].o.type == KO_THREAD;
         CHECK(taken == KTHREAD_MAX && kthread_live_count() == KTHREAD_MAX, "%d threads, %d live", taken,
               kthread_live_count());
+        w_kernel = &diag;
+        const unsigned index = kt_ix(first[7]) - 1;
+        WRow* previous = &diag.rows[index];
+        w_reset(&diag, index, first[7]->id);
+        w_publish(&diag, previous, (WEvent){.id=first[7]->id});
+        previous->pending.gen = 1;
+        previous->count[W_CALL] = 7;
+        g_host.thread.prof_slot[index] = PROF_OTHER + 1;
         first[7]->state = 2;
         CHECK(kthread_live_count() == KTHREAD_MAX - 1, "one exited: %d live", kthread_live_count());
         kthread_destroy(&first[7]->o); /* its last reference */
@@ -492,6 +654,10 @@ int main(void) {
         t = kthread_create(0x1000, 0, 0x2000, 44, 0);
         CHECK(t == first[7] && t->id == first[KTHREAD_MAX - 1]->id + 1 && kthread_live_count() == KTHREAD_MAX,
               "the freed slot holds the new thread, %llu", (unsigned long long)t->id);
+        CHECK(kernel_profile_cached(index) < 0 && previous->id == t->id && !previous->pending.gen &&
+              !previous->count[W_CALL] && w_pop(previous, &event) && event.id != t->id,
+              "recycled pool slot must preserve unread old events and clear cached data");
+        w_kernel = NULL;
         /* its host thread starts on thread_stack_mb's stack */
         int before = starts;
         g_settings.thread_stack_mb = 8;
@@ -526,8 +692,10 @@ int main(void) {
         while (!__atomic_load_n(&g[2].t->stopped, __ATOMIC_SEQ_CST)) sched_yield();
         g[3].t->state = 0; /* the fourth isn't started yet */
         CHECK(kernel_hold(2000) == 0, "the pause holds");
-        CHECK(g[0].t->stopped == 2 && g[1].t->stopped == 2 && g[2].t->stopped == 1,
-              "stopped at a poll, at a poll, blocked: %d %d %d", g[0].t->stopped, g[1].t->stopped, g[2].t->stopped);
+#define STOPPED(i) __atomic_load_n(&g[i].t->stopped, __ATOMIC_SEQ_CST)
+#define STEPS(i) __atomic_load_n(&g[i].steps, __ATOMIC_SEQ_CST)
+        CHECK(STOPPED(0) == 2 && STOPPED(1) == 2 && STOPPED(2) == 1,
+              "stopped at a poll, at a poll, blocked: %d %d %d", STOPPED(0), STOPPED(1), STOPPED(2));
         for (int i = 0; i < 3; i++) seen[i] = __atomic_load_n(&g[i].steps, __ATOMIC_SEQ_CST);
         pm_lock(&g[2].m); /* the blocked one's wait ends */
         g[2].signaled = 1;
@@ -537,20 +705,19 @@ int main(void) {
             struct timespec pause = {0, 30000000};
             nanosleep(&pause, NULL);
         }
-        CHECK(seen[0] && seen[1] && seen[0] == g[0].steps && seen[1] == g[1].steps && !g[2].steps,
-              "nothing ran while paused: %llu %llu %llu", (unsigned long long)g[0].steps,
-              (unsigned long long)g[1].steps, (unsigned long long)g[2].steps);
-        CHECK(g[2].t->stopped == 2, "the woken one waits at a hold point: %d", g[2].t->stopped);
+        CHECK(seen[0] && seen[1] && seen[0] == STEPS(0) && seen[1] == STEPS(1) && !STEPS(2),
+              "nothing ran while paused: %llu %llu %llu", (unsigned long long)STEPS(0),
+              (unsigned long long)STEPS(1), (unsigned long long)STEPS(2));
+        CHECK(STOPPED(2) == 2, "the woken one waits at a hold point: %d", STOPPED(2));
         kernel_release();
-        for (int i = 0; i < 2000 && !(__atomic_load_n(&g[2].steps, __ATOMIC_SEQ_CST) &&
-                                      __atomic_load_n(&g[0].steps, __ATOMIC_SEQ_CST) +
-                                              __atomic_load_n(&g[1].steps, __ATOMIC_SEQ_CST) >
-                                          seen[0] + seen[1]);
-             i++) {
+        for (int i = 0; i < 2000 && !(STEPS(2) &&
+                                      STEPS(0) + STEPS(1) > seen[0] + seen[1]); i++) {
             struct timespec pause = {0, 1000000};
             nanosleep(&pause, NULL);
         }
-        CHECK(g[2].steps == 1 && g[0].steps + g[1].steps > seen[0] + seen[1], "everything goes on after the pause");
+        CHECK(STEPS(2) == 1 && STEPS(0) + STEPS(1) > seen[0] + seen[1], "everything goes on after the pause");
+#undef STEPS
+#undef STOPPED
         for (int i = 0; i < 3; i++) __atomic_store_n(&g[i].stop, 1, __ATOMIC_SEQ_CST);
         for (int i = 0; i < 3; i++) pthread_join(gh[i], NULL);
         for (int i = 0; i < 3; i++) g[i].t->state = 2;
@@ -572,6 +739,111 @@ int main(void) {
         g[3].t->state = 2;
     }
 
+    /* Wave 20-B T3 (kills M4 & M5): core_wait_nl adaptive spin + core_sleeping[] wake bypass. */
+    {
+        KThread* t0 = &g_hle.thread.threads[0];
+        KThread* t1 = &g_hle.thread.threads[1];
+        memset(t0, 0, sizeof *t0);
+        memset(t1, 0, sizeof *t1);
+        t0->o.type = KO_THREAD;
+        t1->o.type = KO_THREAD;
+        t0->prio = t0->base_prio = 44;
+        t1->prio = t1->base_prio = 44;
+        t0->core = t0->ideal_core = 0;
+        t1->core = t1->ideal_core = 0;
+        t0->affinity = 1ull;
+        t1->affinity = 1ull;
+        t0->on_core = t0->pinned = -1;
+        t1->on_core = t1->pinned = -1;
+        pc_init(kt_cv(t0));
+        pc_init(kt_cv(t1));
+        for (int k = 0; k < NCORES; k++) {
+            g_hle.thread.core_owner[k] = 0;
+            g_hle.thread.core_wait[k] = 0;
+            g_hle.thread.core_best[k] = 64;
+            __atomic_store_n(&g_host.thread.core_owner_handle[k], 0u, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&g_host.thread.core_sleeping[0], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_host.thread.core_sleeping[1], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_kernel_sync_profile_on, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_core_wait_calls, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_core_spin_hits, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_core_wait_ns, 0u, __ATOMIC_RELAXED);
+
+        strcpy(t1->name, "MainThread");
+        t1->prio = 43;
+        g_host.thread.signal_ns[1] = plat_ns() - 100;
+        g_host.thread.resume_ns[1] = g_host.thread.signal_ns[1] + 50;
+        /* T3(a) (kills M4): short core handoff with g_kernel_spin=1 wakes via spin. */
+        __atomic_store_n(&g_kernel_spin, 1, __ATOMIC_RELEASE);
+        int phase = 0;
+        W20CoreWaitCtx wctx = {t1, 64, &phase};
+        pthread_t wth;
+        CHECK(!pthread_create(&wth, NULL, w20_core_waiter, &wctx), "T3(a) spawn waiter");
+        for (int r = 1; r <= wctx.rounds; r++) {
+            core_enter(t0);
+            __atomic_store_n(&phase, r * 2 - 1, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&t1->on_core, __ATOMIC_ACQUIRE) != -2) kernel_cpu_pause();
+            core_leave(t0);
+            while (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) < r * 2) kernel_cpu_pause();
+        }
+        pthread_join(wth, NULL);
+        ThreadProfile sample;
+        kernel_profile_take(&sample);
+        CHECK(sample.threads[PROF_MAIN].core_n == 64 && sample.threads[PROF_MAIN].core_ns &&
+              sample.pre_n == 64 && sample.pre_ns && sample.wake_n == 1 && sample.signal_ns == 50 && sample.resume_ns,
+              "GW5 core and wake attribution");
+        t1->prio = 44;
+        const u64 spin_a = __atomic_load_n(&g_core_spin_hits, __ATOMIC_RELAXED);
+        const u64 waits_a = __atomic_load_n(&g_core_wait_calls, __ATOMIC_RELAXED);
+        CHECK(waits_a == 64u && spin_a >= 1u, "T3(a) core_wait spin: waits=%llu spin_hits=%llu",
+              (unsigned long long)waits_a, (unsigned long long)spin_a);
+
+        /* T3(b) (kills M5): long core hold (> spin budget) sets core_sleeping[1]=1, enters pc_wait, wakes cleanly. */
+        phase = 0;
+        wctx = (W20CoreWaitCtx){t1, 1, &phase};
+        CHECK(!pthread_create(&wth, NULL, w20_core_waiter, &wctx), "T3(b) spawn waiter");
+        core_enter(t0);
+        __atomic_store_n(&phase, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&t1->on_core, __ATOMIC_ACQUIRE) != -2) kernel_cpu_pause();
+        plat_sleep_ns(12000000);
+        const u8 saw_sleep = __atomic_load_n(&g_host.thread.core_sleeping[1], __ATOMIC_ACQUIRE);
+        core_leave(t0);
+        pthread_join(wth, NULL);
+        CHECK(saw_sleep == 1u && __atomic_load_n(&g_host.thread.core_sleeping[1], __ATOMIC_ACQUIRE) == 0u,
+              "T3(b) core_sleeping: saw=%u after=%u", (unsigned)saw_sleep,
+              (unsigned)__atomic_load_n(&g_host.thread.core_sleeping[1], __ATOMIC_ACQUIRE));
+
+        /* The extra core_lk release observes spin attempts even when the handoff misses the budget. */
+        for (int mask = 0; mask <= 31; mask += mask ? 2 : 1) {
+            core_spin_attempts = 0;
+            __atomic_store_n(&g_kernel_spin, mask, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_core_wait_calls, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_core_spin_hits, 0u, __ATOMIC_RELAXED);
+            phase = 0;
+            wctx = (W20CoreWaitCtx){t1, 8, &phase};
+            CHECK(!pthread_create(&wth, NULL, w20_core_waiter, &wctx), "T3(c) spawn waiter");
+            for (int r = 1; r <= wctx.rounds; r++) {
+                core_enter(t0);
+                __atomic_store_n(&phase, r * 2 - 1, __ATOMIC_RELEASE);
+                while (__atomic_load_n(&t1->on_core, __ATOMIC_ACQUIRE) != -2) kernel_cpu_pause();
+                core_leave(t0);
+                while (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) < r * 2) kernel_cpu_pause();
+            }
+            pthread_join(wth, NULL);
+            CHECK(core_spin_attempts == (mask && !(mask & 2) ? 8 : 0), "core attempts for mask %d", mask);
+            if (core_spin_attempts) continue;
+            CHECK(__atomic_load_n(&g_core_wait_calls, __ATOMIC_RELAXED) == 8u &&
+                      __atomic_load_n(&g_core_spin_hits, __ATOMIC_RELAXED) == 0u,
+                  "T3(c) spin off: waits=%llu spin_hits=%llu",
+                  (unsigned long long)__atomic_load_n(&g_core_wait_calls, __ATOMIC_RELAXED),
+                  (unsigned long long)__atomic_load_n(&g_core_spin_hits, __ATOMIC_RELAXED));
+        }
+        __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_kernel_sync_profile_on, 0, __ATOMIC_RELEASE);
+    }
+
+    test_worker_identity();
     printf("%u checks, %u failed\n", checks, failures);
     return failures != 0;
 }

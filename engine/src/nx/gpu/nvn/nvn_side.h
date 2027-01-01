@@ -44,6 +44,8 @@ int nvn_side_next(const NvnNativeSide* side, size_t* pos, uint32_t* op_ordinal, 
                   uint32_t* block_bytes);
 /* 1 with the native block of op_ordinal, 0 when there is no such record or the side is malformed. */
 int nvn_side_find(const NvnNativeSide* side, uint32_t op_ordinal, const void** block, uint32_t* block_bytes);
+/* Resets a side buffer to empty while retaining its data allocation for pool reuse. */
+void nvn_side_reset(NvnNativeSide* side);
 void nvn_side_free(NvnNativeSide* side);
 /* Builds a native block only when SNX_ARCEUS_ASAGIRI_NATIVE is on. Returns the block size, or 0 when off or
    refused. */

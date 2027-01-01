@@ -5,6 +5,7 @@
 #ifndef SNX_RUNTIME_PROFILE_CALC_H
 #define SNX_RUNTIME_PROFILE_CALC_H
 #include <stdint.h>
+#include <stdio.h>
 
 #define PROF_BUCKETS 65536u /* a power of two */
 #define PROF_TOP 80u        /* the functions listed for each thread */
@@ -38,5 +39,12 @@ void prof_clear(ProfTable* t);
 /* The function that covers rva in an image's exception directory (.pdata): count entries of stride bytes, each
    starting with the function's begin and end RVAs, sorted by begin. 1 with *begin set, 0 when none covers it. */
 int prof_function_at(const void* table, uint32_t count, uint32_t stride, uint32_t rva, uint32_t* begin);
+
+/* Optional function names, indexed exactly like the executable's .pdata.
+   Slots without an unambiguous exact COFF match remain empty. */
+typedef struct { char name[192]; } ProfName;
+ProfName* prof_coff_names(FILE* exe, uint32_t offset, uint32_t symbols, const ProfRange* sections,
+                          uint32_t nsections, const void* pdata, uint32_t count, uint32_t stride);
+const char* prof_runtime_name(const ProfName* names, const void* pdata, uint32_t count, uint32_t stride, uint32_t rva);
 
 #endif

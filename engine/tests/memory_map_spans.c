@@ -16,6 +16,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -33,10 +34,32 @@ static void test_fail(const char* expr, int line) {
         if (!(expr)) test_fail(#expr, __LINE__);                                                                       \
     } while (0)
 
-/* one thread: the guest memory's locks are no-ops */
+/* Real mutex mode enabled for Wave 18-B T1 concurrent mem_perm_check + mem_set_state TSan stress. */
+static int g_real_mem_lock;
+#ifdef _WIN32
+static CRITICAL_SECTION g_test_mem_lk;
+#else
+static pthread_mutex_t g_test_mem_lk = PTHREAD_MUTEX_INITIALIZER;
+#endif
 void pm_init(PMutex* m) { (void)m; }
-void pm_lock(PMutex* m) { (void)m; }
-void pm_unlock(PMutex* m) { (void)m; }
+void pm_lock(PMutex* m) {
+    (void)m;
+    if (!g_real_mem_lock) return;
+#ifdef _WIN32
+    EnterCriticalSection(&g_test_mem_lk);
+#else
+    pthread_mutex_lock(&g_test_mem_lk);
+#endif
+}
+void pm_unlock(PMutex* m) {
+    (void)m;
+    if (!g_real_mem_lock) return;
+#ifdef _WIN32
+    LeaveCriticalSection(&g_test_mem_lk);
+#else
+    pthread_mutex_unlock(&g_test_mem_lk);
+#endif
+}
 void pm_lock_announce(PMutex* m, const char* name) { (void)m, (void)name; }
 void pm_wait_note(const void* m, const void* at, int cond) { (void)m, (void)at, (void)cond; }
 
@@ -378,6 +401,95 @@ static void test_code_hook_spans(void) {
     CHECK(mem_unmap(m.source, m.size) == 0 && mem_unmap(m.bss, m.bss_size) == 0);
 }
 
+typedef struct {
+    u64 base;
+    int* stop;
+} W18PermCtx;
+
+#ifdef _WIN32
+static DWORD WINAPI w18_perm_reader_thread(LPVOID arg) {
+#else
+static void* w18_perm_reader_thread(void* arg) {
+#endif
+    const W18PermCtx* c = arg;
+    for (int i = 0; i < 1000; i++) {
+        (void)mem_perm_check(c->base, 0x1000, PERM_R);
+        (void)mem_perm_check(c->base + 0x1000, 0x1000, PERM_W);
+        (void)mem_perm_check(c->base, 0x2000, PERM_RW);
+    }
+    return 0;
+}
+
+/* Wave 18-B T1: mem_perm_check lock-free TLS, multi-block perms, perm downgrade invalidation (kills M1), TSan stress. */
+static void test_wave18_mem_perm_check(void) {
+    base_process();
+    const u64 b0 = HEAP_BASE + 0x80000;
+    const u64 b1 = b0 + 0x2000;
+    /* Out-of-bounds / null / unmapped checks. */
+    CHECK(!mem_perm_check(0, 4, PERM_R));
+    CHECK(mem_perm_check(b0, 0, PERM_R));
+    CHECK(!mem_perm_check(AS_END, 4, PERM_R));
+    CHECK(!mem_perm_check(b0, 0x1000, PERM_R));
+
+    /* Map [b0, b0+0x2000) RW and [b1, b1+0x2000) R-only; verify single & multi-block perm checks + TLS hits. */
+    CHECK(mem_map(b0, 0x2000, MS_NORMAL, PERM_RW) == 0);
+    CHECK(mem_map(b1, 0x2000, MS_NORMAL, PERM_R) == 0);
+    CHECK(mem_perm_check(b0, 0x2000, PERM_R) == 1);
+    CHECK(mem_perm_check(b0, 0x2000, PERM_W) == 1);
+    CHECK(mem_perm_check(b0, 0x2000, PERM_RW) == 1);
+    CHECK(mem_perm_check(b0, 0x4000, PERM_R) == 1);
+    CHECK(mem_perm_check(b0, 0x4000, PERM_W) == 0); /* 2nd block lacks PERM_W */
+    CHECK(mem_perm_check(b1, 0x2000, PERM_R) == 1);
+    CHECK(mem_perm_check(b1, 0x2000, PERM_W) == 0);
+
+    /* Prime TLS cache on b0 with PERM_RW, then downgrade b0 to PERM_R via mem_set_state (kills M1!). */
+    CHECK(mem_perm_check(b0, 0x1000, PERM_RW) == 1);
+    CHECK(mem_set_state(b0, 0x2000, MS_NORMAL, PERM_R) == 0);
+    CHECK(mem_perm_check(b0, 0x1000, PERM_W) == 0);
+    CHECK(mem_perm_check(b0, 0x1000, PERM_R) == 1);
+
+    /* Restore RW and verify unmap invalidates TLS immediately. */
+    CHECK(mem_set_state(b0, 0x2000, MS_NORMAL, PERM_RW) == 0);
+    CHECK(mem_perm_check(b0, 0x1000, PERM_RW) == 1);
+    CHECK(mem_unmap(b0, 0x2000) == 0);
+    CHECK(mem_perm_check(b0, 0x1000, PERM_R) == 0);
+    CHECK(mem_unmap(b1, 0x2000) == 0);
+
+    /* 4-thread concurrent mem_perm_check + mem_set_state stress under TSan. */
+    CHECK(mem_map(b0, 0x2000, MS_NORMAL, PERM_RW) == 0);
+#ifdef _WIN32
+    InitializeCriticalSection(&g_test_mem_lk);
+#endif
+    g_real_mem_lock = 1;
+    int stop = 0;
+    W18PermCtx ctx = {b0, &stop};
+#ifdef _WIN32
+    HANDLE th[3];
+    for (int i = 0; i < 3; i++) {
+        th[i] = CreateThread(NULL, 0, w18_perm_reader_thread, &ctx, 0, NULL);
+        CHECK(th[i] != NULL);
+    }
+    for (int r = 0; r < 200; r++) {
+        CHECK(mem_set_state(b0, 0x2000, MS_NORMAL, (r & 1) ? PERM_RW : PERM_R) == 0);
+    }
+    for (int i = 0; i < 3; i++) {
+        WaitForSingleObject(th[i], INFINITE);
+        CloseHandle(th[i]);
+    }
+    g_real_mem_lock = 0;
+    DeleteCriticalSection(&g_test_mem_lk);
+#else
+    pthread_t th[3];
+    for (int i = 0; i < 3; i++) CHECK(!pthread_create(&th[i], NULL, w18_perm_reader_thread, &ctx));
+    for (int r = 0; r < 200; r++) {
+        CHECK(mem_set_state(b0, 0x2000, MS_NORMAL, (r & 1) ? PERM_RW : PERM_R) == 0);
+    }
+    for (int i = 0; i < 3; i++) CHECK(!pthread_join(th[i], NULL));
+    g_real_mem_lock = 0;
+#endif
+    CHECK(mem_unmap(b0, 0x2000) == 0);
+}
+
 int main(void) {
     hle_init();
     mem_init();
@@ -387,6 +499,7 @@ int main(void) {
     test_alias_hook_spans();
     test_map_hook_spans();
     test_code_hook_spans();
+    test_wave18_mem_perm_check();
     CHECK(mapping_depth == 0);
     g_gpu_mapping_begin = NULL;
     g_gpu_mapping_end = NULL;

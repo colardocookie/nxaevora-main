@@ -8,6 +8,7 @@
    SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project */
 /* the SVC dispatch: each SVC's registers in the 64-bit ABI (and the 32-bit one's, through snx_svc32), the thread's
    entry and exit (its core, pausing), and the SVCs that aren't memory or synchronization */
+#include "nx/w23.h"
 #include "nx/hle/kernel/kernel_int.h"
 #include "nx/hle/hle.h"
 #include "nx/runtime/arm.h"
@@ -66,7 +67,7 @@ static int pause_point(KThread* t, int where) {
    point, has exited, or was resumed meanwhile. pause_point and svc_exit_thread wake it */
 static void pause_settle_nl(KThread* cur, KThread* t) {
     while (t->suspended && t->state == 1 && !t->pause_at && !__atomic_load_n(&t->in_svc, __ATOMIC_SEQ_CST)) {
-        cur->woken = 0;
+        __atomic_store_n(&cur->woken, 0, __ATOMIC_RELEASE);
         cur->wait_kind = 5;
         cur->wait_svc = WAIT_SVC_SETTLE;
         waiter_add(&t->o, cur);
@@ -89,7 +90,9 @@ static void svc_enter(KThread* t) {
     __atomic_store_n(&t->in_svc, 1, __ATOMIC_SEQ_CST);
     pause_point(t, 1);
     kthread_hold_point(t, PARK_ENTER); /* a game pause, before the SVC does anything */
+    if (w_gates(w_kernel)) w_edge = 1;
     core_enter(t);
+    if (w_gates(w_kernel)) w_edge = 0;
     core_preempt(t); /* a waiter of better priority takes the core at the holder's next SVC */
 }
 /* The thread takes its core back if it let go of it (it blocked, or served an IPC request), on the core its mask
@@ -103,7 +106,9 @@ static void svc_leave(KThread* t) {
         core_leave(t);
         t->core = core_allowed(t);
     }
+    if (w_gates(w_kernel)) w_edge = 1;
     core_enter(t);
+    if (w_gates(w_kernel)) w_edge = 0;
     core_preempt(t);
     __atomic_store_n(&t->in_svc, 0, __ATOMIC_SEQ_CST);
     if (pause_point(t, 2)) core_enter(t);
@@ -149,7 +154,9 @@ static u32 create_thread(u64 entry, u64 arg, u64 stack_top, i32 prio, i32 core, 
     R_UNLESS(core >= 0 && core < NCORES && ((g_hle.svcmem.core_mask >> core) & 1), R_BADCORE);
     R_UNLESS(valid_prio(prio), R_BADPRIO);
     t = kthread_create(entry, arg, stack_top, prio, core);
-    return give_handle(&t->o, out);
+    u32 r = give_handle(&t->o, out);
+    if (r == 0) kthread_set_self_handle(t, *out);
+    return r;
 }
 static u32 start_thread(u32 h) {
     KThread* t = thread_of(h);
@@ -177,7 +184,7 @@ static void sleep_thread(KThread* t, i64 ns) {
     }
     if (ns > 0) {
         pm_lock(&g_host.kernel.klock);
-        t->woken = 0;
+        __atomic_store_n(&t->woken, 0, __ATOMIC_RELEASE);
         t->wait_svc = WAIT_SVC_SLEEP;
         sleep_nl(t, ns);
         pm_unlock(&g_host.kernel.klock);
@@ -352,7 +359,7 @@ static u32 cancel_sync(u32 h) {
     KThread* t = thread_of(h);
     R_UNLESS(t, R_BADHANDLE);
     pm_lock(&g_host.kernel.klock);
-    if (t->wait_kind == 1 && !t->woken)
+    if (t->wait_kind == 1 && !__atomic_load_n(&t->woken, __ATOMIC_RELAXED))
         wake(t, R_CANCELLED);
     else
         t->cancel = 1;
@@ -522,8 +529,11 @@ static u32 get_info(u32 id0, u32 h, u64 id1, u64* out) {
 #define SVC_NOWARN 2 /* x0 out isn't a result, or InvalidHandle is the SVC's usual answer (CloseHandle) */
 
 /* the SVC's record in the ring and its entry: the record's number */
+static _Thread_local uint64_t w_entry;
 static u32 svc_begin(KThread* t, SvcRec* in, u32 imm, int flags) {
     u32 n = 0;
+    /* Both direct g_svc64 entries and indirect/unknown dispatch converge here. */
+    if (w_full(w_kernel) && !w_depth++) w_entry = w_kernel->now();
     in->imm = imm;
     in->res = 0;
     in->o1 = 0;
@@ -548,6 +558,8 @@ static u32 svc_begin32(KThread* t, SvcRec* in, u32 imm, const SnxArmCPU* a, int 
 /* the SVC's exit, with its first two output registers: the invalid-handle warning, and the result in its record */
 static void svc_end(KThread* t, const SvcRec* in, u32 n, int flags, u64 res, u64 o1) {
     svc_leave(t);
+    if (in->imm == 0x1c && w_cv_only(w_kernel) && __atomic_load_n(&w_kernel->p2, __ATOMIC_ACQUIRE))
+        w_kernel->edge(P2_RETURN, 0, 0, 0, (unsigned)res);
     if (!(flags & SVC_NOWARN) && (u32)res == R_BADHANDLE)
         WARN_LIMIT(20, "svc %02x with an invalid handle (x0=%llx x1=%llx x2=%llx x3=%llx), lr %llx\n", in->imm,
                    (unsigned long long)in->a[0], (unsigned long long)in->a[1], (unsigned long long)in->a[2],
@@ -556,6 +568,8 @@ static void svc_end(KThread* t, const SvcRec* in, u32 n, int flags, u64 res, u64
         g_hle.kernel.svc_ring[n & 63].res = (u32)res;
         g_hle.kernel.svc_ring[n & 63].o1 = o1;
     }
+    if (w_full(w_kernel) && w_depth && !--w_depth)
+        w_end(w_kernel, W_SVC + (in->imm < 128 ? in->imm : 128), w_entry, 0);
 }
 
 #include "hle/svc/hos.svc.inc"

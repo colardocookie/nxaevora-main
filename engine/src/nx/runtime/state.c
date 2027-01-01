@@ -1368,6 +1368,7 @@ int state_load(const char* path, char* why, size_t whysize) {
     if (g_renderer->mem_may_have_changed) g_renderer->mem_may_have_changed();
     gpu_state_install(gs);
     clock_set(h.guest_ns);
+    kthread_rebuild_self_handles();
     for (i = 0; i < KTHREAD_MAX; i++) {
         KThread* t = &g_hle.thread.threads[i];
         if (t->o.type == KO_THREAD && t->state == 1) kthread_resume(t);

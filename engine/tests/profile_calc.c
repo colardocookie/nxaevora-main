@@ -4,6 +4,8 @@
    counts and their top functions. */
 #include "nx/runtime/platform/profile_calc.h"
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 static int failures;
 #define CHECK(cond)                                                                                                    \
@@ -102,7 +104,73 @@ static void test_function_at(void) {
     CHECK(!prof_function_at(pairs, 2, 8, 0x25, &begin));
 }
 
+/* Synthetic PE COFF table with a long static name, an auxiliary record,
+   a short external, an alias and a deliberately malformed name offset. */
+static void test_coff(void) {
+    static const uint32_t pdata[][3] = {
+        {0x1000,0x1008,0}, {0x1010,0x1020,0}, {0x1020,0x1040,0}, {0x1040,0x1090,0}, {0x1090,0x10a0,0}
+    };
+    const ProfRange sections[] = {{0,0}, {0x1000,0x1100}};
+    unsigned char records[8][18] = {0};
+    const char strings[] = "static_function";
+    const uint32_t size = sizeof strings + 4;
+    FILE* exe = tmpfile();
+    CHECK(exe != NULL);
+    if (!exe) return;
+    for (unsigned i = 0; i < 8; ++i) {
+        records[i][12] = 2;
+        records[i][14] = 0x20;
+        records[i][16] = 2;
+    }
+    memcpy(records[0], "short", 5);
+    records[1][4] = 4;
+    records[1][8] = 0x10;
+    records[1][16] = 3;
+    records[1][17] = 1;
+    memcpy(records[2], "aux", 3);
+    records[2][8] = 0x10;
+    memcpy(records[3], "external", 8);
+    records[3][8] = 0x20;
+    memcpy(records[4], "alias1", 6);
+    memcpy(records[5], "alias2", 6);
+    records[4][8] = records[5][8] = 0x40;
+    records[6][4] = 255;
+    records[6][8] = 0x90;
+    memcpy(records[7], "badsect", 7);
+    records[7][8] = 0x90;
+    records[7][12] = 3;
+    fputc(0, exe);
+    fwrite(records, 1, sizeof records, exe);
+    fwrite(&size, 1, 4, exe);
+    fwrite(strings, 1, sizeof strings, exe);
+    CHECK(!prof_coff_names(exe, 0, 0, sections, 2, pdata, 5, 12));
+    CHECK(!prof_coff_names(exe, 1, UINT32_MAX, sections, 2, pdata, 5, 12));
+    CHECK(!prof_coff_names(exe, 1, 10, sections, 2, pdata, 5, 12));
+    ProfName* names = prof_coff_names(exe, 1, 8, sections, 2, pdata, 5, 12);
+#define NAME(rva) prof_runtime_name(names, pdata, 5, 12, rva)
+    CHECK(!NAME(0x1000)); /* short aligned entry could include a rounded leaf sample */
+    CHECK(NAME(0x1010) && !strcmp(NAME(0x1010), "static_function"));
+    CHECK(!NAME(0x1011)); /* never infer nearest */
+    CHECK(NAME(0x1020) && !strcmp(NAME(0x1020), "external"));
+    CHECK(NAME(0x1040) && !strcmp(NAME(0x1040), "[aliases]"));
+    CHECK(!NAME(0x1090));
+    CHECK(!NAME(0x1100));
+#undef NAME
+    free(names);
+    /* A truncated long name must not consume bytes beyond the string table. */
+    CHECK(!fseek(exe, -1, SEEK_END));
+    fputc('X', exe);
+    names = prof_coff_names(exe, 1, 8, sections, 2, pdata, 5, 12);
+    CHECK(names && !prof_runtime_name(names, pdata, 5, 12, 0x1010));
+    free(names);
+    CHECK(!fseek(exe, sizeof records, SEEK_SET));
+    fputc(1, exe); /* last record claims an auxiliary past the end */
+    CHECK(!prof_coff_names(exe, 1, 8, sections, 2, pdata, 5, 12));
+    fclose(exe);
+}
+
 int main(void) {
+    test_coff();
     test_kind();
     test_counts_and_top();
     test_top_order();

@@ -3,6 +3,11 @@
 /* The host's NVN command lists (gpu/nvn/nvn_cmdlist.c): the op list, the handles of published lists, the references that
    keep a list alive, the release of the lists that CALL ops name, and the owner of a command buffer record. */
 #include "nx/gpu/nvn/nvn_cmdlist.h"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -553,7 +558,7 @@ static void test_oplist_copy_atomic_rollback(void) {
         CHECK(dst.used == used && dst.ops == 1 && !dst.nmarks && !dst.marks_lost);
         CHECK(!dst.has_call && !dst.has_texture_pool);
         CHECK(!dst.last_texture_pool.pool);
-        CHECK(store.slot[0]->refs == 1);
+        CHECK((uint32_t)nvn_list_slot_state(&store, store.slot[0]) == 1);
         if (had_side) {
             CHECK(nvn_side_valid(dst.side) && dst.side->bytes == bytes && dst.side->records == 1);
             CHECK(dst.side->last_ordinal == 0);
@@ -1475,7 +1480,8 @@ static void test_asagiri_serialize_list_segs(void) {
     CHECK(nvn_asagiri_serialize_list(&ref, &root, root.side, &ref_ser) == 1);
 
     NvnAsagiriWireSeg stack_segs[16];
-    NvnAsagiriSegSink sink = {stack_segs, stack_segs, 0, 16, &s, 0, 1, 0};
+    NvnAsagiriSegSink sink = {.items = stack_segs, .stack_items = stack_segs, .cap = 16, .pin_store = &s,
+                              .allow_split = 1};
     CHECK(nvn_asagiri_serialize_list_segs(&scratch, &root, root.side, &seg_ser, &sink) == 1);
     /* Expect 5 segments: inline(prefix), pinned(ha), inline(htiny+htex+mid_pre), pinned(hb), inline(mid_post+suffix). */
     CHECK(sink.count == 5u);
@@ -1507,7 +1513,7 @@ static void test_asagiri_serialize_list_segs(void) {
     if (sink.items != stack_segs) free(sink.items);
 
     /* allow_split == 0 keeps everything in 1 inline segment with zero pinned handles. */
-    sink = (NvnAsagiriSegSink){stack_segs, stack_segs, 0, 16, &s, 0, 0, 0};
+    sink = (NvnAsagiriSegSink){.items = stack_segs, .stack_items = stack_segs, .cap = 16, .pin_store = &s};
     CHECK(nvn_asagiri_serialize_list_segs(&scratch, &root, root.side, &seg_ser, &sink) == 1);
     CHECK(sink.count == 1u && sink.items[0].pinned == NULL && sink.items[0].handle == 0 &&
           sink.items[0].length == ref.used && memcmp(scratch.data, ref.data, ref.used) == 0);
@@ -1517,6 +1523,383 @@ static void test_asagiri_serialize_list_segs(void) {
     nvn_asagiri_buffer_free(&scratch);
     nvn_oplist_free(&root);
     nvn_list_store_free(&s);
+}
+
+typedef struct {
+    uint64_t fail_tex;
+} MockTexLookupCtx;
+
+static int mock_tex_gen_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen) {
+    const MockTexLookupCtx* m = ctx;
+    if (!epoch || (m && m->fail_tex == texture)) return 0;
+    *out_gen = epoch + 1000u;
+    return 1;
+}
+
+static void test_wave14_bake_and_chunks(void) {
+    const int saved = g_nvn_asagiri_native;
+    g_nvn_asagiri_native = 1;
+    NvnListStore s = {0};
+
+    /* 1. Large leaf (>=4 KiB) with resolved BIND_TEXTURE: baking allows zero-copy pinning under allow_split=1
+       and records deduplicated tex_checks[] + original tex_bind_epochs[]. */
+    NvnOpList leaf_tex = {0};
+    NvnOpBindTexture bt = {.stage = 4, .slot = 0, .handle = 0x100};
+    NvnNativeBindTexture nb = {.header = {NVN_NATIVE_VERSION, sizeof nb}, .texture = 0x9000, .generation = 7, .resolved = 1};
+    for (int i = 0; i < 120; i++) {
+        nb.texture = (i & 1) ? 0x9000u : 0x9040u;
+        nb.generation = (i & 1) ? 7u : 9u;
+        CHECK(nvn_oplist_append(&leaf_tex, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+        CHECK(nvn_oplist_side_append(&leaf_tex, NVN_OP_BIND_TEXTURE, leaf_tex.ops - 1u, &nb, sizeof nb));
+    }
+    nvn_oplist_preserialize(&leaf_tex);
+    CHECK(leaf_tex.asagiri_flat_state == NVN_FLAT_READY && leaf_tex.asagiri_flat.used >= NVN_ASAGIRI_ZERO_COPY_MIN_BYTES);
+    /* Fail-closed rollback when a texture fails lookup at EndRecording: leaves original epochs untouched. */
+    MockTexLookupCtx bad_ctx = {.fail_tex = 0x9040u};
+    nvn_oplist_bake_tex_gens(&leaf_tex, mock_tex_gen_lookup, &bad_ctx, 5u);
+    CHECK(leaf_tex.asagiri_flat.tex_gens_baked == 0 && leaf_tex.asagiri_flat.tex_bind_epochs == NULL &&
+          leaf_tex.asagiri_flat.tex_checks == NULL && leaf_tex.asagiri_flat.tex_valid_obj_epoch == 0);
+    {
+        NvnNativeBindTexture chk;
+        memcpy(&chk, leaf_tex.asagiri_flat.data + leaf_tex.asagiri_flat.tex_bind_offsets[1], sizeof chk);
+        CHECK(chk.generation == 7u);
+    }
+    /* Now bake cleanly with valid lookup. */
+    MockTexLookupCtx ok_ctx = {.fail_tex = 0};
+    nvn_oplist_bake_tex_gens(&leaf_tex, mock_tex_gen_lookup, &ok_ctx, 5u);
+    CHECK(leaf_tex.asagiri_flat.tex_gens_baked == 1 && leaf_tex.asagiri_flat.tex_check_count == 2u &&
+          leaf_tex.asagiri_flat.tex_valid_obj_epoch == 5u);
+    {
+        NvnNativeBindTexture chk0, chk1;
+        memcpy(&chk0, leaf_tex.asagiri_flat.data + leaf_tex.asagiri_flat.tex_bind_offsets[0], sizeof chk0);
+        memcpy(&chk1, leaf_tex.asagiri_flat.data + leaf_tex.asagiri_flat.tex_bind_offsets[1], sizeof chk1);
+        CHECK(chk0.generation == 1009u && chk1.generation == 1007u);
+    }
+    const uint64_t h_leaf = nvn_list_publish(&s, &leaf_tex);
+    CHECK(h_leaf);
+
+    /* 2. CALL-bearing root with two inline chunks (first >=4 KiB with texture binds, second <4 KiB with a bind)
+       plus CALL(h_leaf): build an identical un-preserialized reference first, then chunk-preserialize & bake! */
+    NvnOpList root_raw = {0}, root_ch = {0};
+    NvnOpBarrier bar = {.bits = 0x11u};
+    for (int i = 0; i < 120; i++) {
+        nb.texture = 0xA000u;
+        nb.generation = 11u;
+        CHECK(nvn_oplist_append(&root_raw, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+        CHECK(nvn_oplist_side_append(&root_raw, NVN_OP_BIND_TEXTURE, root_raw.ops - 1u, &nb, sizeof nb));
+        CHECK(nvn_oplist_append(&root_ch, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+        CHECK(nvn_oplist_side_append(&root_ch, NVN_OP_BIND_TEXTURE, root_ch.ops - 1u, &nb, sizeof nb));
+    }
+    NvnOpCall call_leaf = {h_leaf};
+    CHECK(nvn_list_ref(&s, h_leaf) && nvn_oplist_append(&root_raw, NVN_OP_CALL, &call_leaf, sizeof call_leaf));
+    CHECK(nvn_list_ref(&s, h_leaf) && nvn_oplist_append(&root_ch, NVN_OP_CALL, &call_leaf, sizeof call_leaf));
+    /* Small trailing inline chunk (<4 KiB) with its own texture bind (exercises G1 offset filtering + rebasing!). */
+    nb.texture = 0xB000u;
+    nb.generation = 13u;
+    CHECK(nvn_oplist_append(&root_raw, NVN_OP_BARRIER, &bar, sizeof bar));
+    CHECK(nvn_oplist_append(&root_raw, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+    CHECK(nvn_oplist_side_append(&root_raw, NVN_OP_BIND_TEXTURE, root_raw.ops - 1u, &nb, sizeof nb));
+    CHECK(nvn_oplist_append(&root_ch, NVN_OP_BARRIER, &bar, sizeof bar));
+    CHECK(nvn_oplist_append(&root_ch, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+    CHECK(nvn_oplist_side_append(&root_ch, NVN_OP_BIND_TEXTURE, root_ch.ops - 1u, &nb, sizeof nb));
+
+    nvn_oplist_preserialize_calls(&root_ch);
+    CHECK(root_ch.asagiri_flat_state == NVN_FLAT_CHUNKS && root_ch.asagiri_chunk_count == 3u);
+    nvn_oplist_bake_tex_gens(&root_ch, mock_tex_gen_lookup, &ok_ctx, 5u);
+    CHECK(root_ch.asagiri_flat.tex_gens_baked == 1 && root_ch.asagiri_flat.tex_check_count == 2u);
+    const uint64_t h_root = nvn_list_publish(&s, &root_ch);
+    CHECK(h_root);
+    const NvnOpList* pub_root = nvn_list_find(&s, h_root);
+
+    /* allow_split == 0 (effects/typed_binds): MUST restore original native_epochs (11, 7/9, 13) and match raw! (kills M5) */
+    NvnAsagiriBuffer ref_out = {0}, ch_out = {0};
+    NvnAsagiriStats st1 = {0}, st2 = {0};
+    const NvnAsagiriSerializer ser1 = {&s, &st1, NULL, NULL};
+    const NvnAsagiriSerializer ser2 = {&s, &st2, NULL, NULL};
+    CHECK(nvn_asagiri_serialize_list(&ref_out, &root_raw, root_raw.side, &ser1) == 1);
+    CHECK(nvn_asagiri_serialize_list(&ch_out, pub_root, pub_root->side, &ser2) == 1);
+    CHECK(ch_out.used == ref_out.used && ch_out.ops == ref_out.ops &&
+          memcmp(ch_out.data, ref_out.data, ref_out.used) == 0);
+    CHECK(ch_out.has_texture_binds == 1 && ch_out.tex_bind_count == ref_out.tex_bind_count);
+    /* Verify the trailing bind in ch_out was restored to native_epoch 13 (not baked 1013) and rebased accurately (G1)! */
+    {
+        const uint32_t last_off = ch_out.tex_bind_offsets[ch_out.tex_bind_count - 1u];
+        CHECK(last_off == ref_out.tex_bind_offsets[ref_out.tex_bind_count - 1u]);
+        NvnNativeBindTexture last_nb;
+        memcpy(&last_nb, ch_out.data + last_off, sizeof last_nb);
+        CHECK(last_nb.texture == 0xB000u && last_nb.generation == 13u);
+    }
+
+    /* allow_split == 1 with snap_tex_epoch == 5 (unchanged): BOTH chunk 0 (>=4 KiB) AND h_leaf (>=4 KiB) are
+       zero-copy pinned, trailing small chunk is copied with baked gen 1013, and validate_count == 0! */
+    NvnAsagiriBuffer seg_scratch = {0};
+    NvnAsagiriWireSeg stack_segs[16];
+    NvnAsagiriValidateItem stack_val[16];
+    NvnAsagiriSegSink sink = {.items = stack_segs, .stack_items = stack_segs, .count = 0, .cap = 16,
+                              .pin_store = &s, .scratch_idx = 0, .allow_split = 1, .oom = 0,
+                              .root_handle = h_root, .snap_tex_epoch = 5u,
+                              .validate_items = stack_val, .stack_validate_items = stack_val,
+                              .validate_count = 0, .validate_cap = 16};
+    CHECK(nvn_asagiri_serialize_list_segs(&seg_scratch, pub_root, pub_root->side, &ser2, &sink) == 1);
+    CHECK(sink.count == 3u);
+    CHECK(sink.items[0].pinned == &pub_root->asagiri_flat && sink.items[0].handle == h_root &&
+          sink.items[0].offset == 0 && sink.items[0].length == pub_root->asagiri_chunks[0].len);
+    CHECK(sink.items[1].pinned == &nvn_list_find(&s, h_leaf)->asagiri_flat && sink.items[1].handle == h_leaf);
+    CHECK(sink.items[2].pinned == NULL && sink.items[2].handle == 0 && sink.items[2].length == pub_root->asagiri_chunks[2].len);
+    CHECK(sink.validate_count == 0u && seg_scratch.has_texture_binds == 0);
+    for (uint32_t k = 0; k < sink.count; k++)
+        if (sink.items[k].handle) nvn_list_unref(&s, sink.items[k].handle);
+
+    /* With snap_tex_epoch == 6 (changed): validate_items notes both unique baked flats (pub_root + leaf) ONCE! */
+    sink = (NvnAsagiriSegSink){.items = stack_segs, .stack_items = stack_segs, .count = 0, .cap = 16,
+                               .pin_store = &s, .scratch_idx = 0, .allow_split = 1, .oom = 0,
+                               .root_handle = h_root, .snap_tex_epoch = 6u,
+                               .validate_items = stack_val, .stack_validate_items = stack_val,
+                               .validate_count = 0, .validate_cap = 16};
+    CHECK(nvn_asagiri_serialize_list_segs(&seg_scratch, pub_root, pub_root->side, &ser2, &sink) == 1);
+    CHECK(sink.validate_count == 2u);
+    for (uint32_t k = 0; k < sink.count; k++)
+        if (sink.items[k].handle) nvn_list_unref(&s, sink.items[k].handle);
+    for (uint32_t k = 0; k < sink.validate_count; k++)
+        if (sink.validate_items[k].owned_ref && sink.validate_items[k].handle)
+            nvn_list_unref(&s, sink.validate_items[k].handle);
+
+    /* 3. Mid-chunk NVN_ASAGIRI_OPS_BUDGET truncation on NVN_FLAT_CHUNKS matches un-preserialized op count! */
+    NvnOpList big_ch = {0};
+    enum { BIG_CALLS = 1000, BIG_LEAF_OPS = 1000 };
+    NvnOpList big_leaf = {0};
+    for (int i = 0; i < BIG_LEAF_OPS; i++) CHECK(nvn_oplist_append(&big_leaf, NVN_OP_BARRIER, &bar, sizeof bar));
+    const uint64_t h_big_leaf = nvn_list_publish(&s, &big_leaf);
+    CHECK(h_big_leaf);
+    NvnOpCall cbig = {h_big_leaf};
+    for (int i = 0; i < BIG_CALLS; i++) {
+        CHECK(nvn_list_ref(&s, h_big_leaf) && nvn_oplist_append(&big_ch, NVN_OP_CALL, &cbig, sizeof cbig));
+    }
+    /* Append 5 inline ops after the CALLs so budget exhausts mid-chunk or at CALL cleanly. */
+    for (int i = 0; i < 5; i++) CHECK(nvn_oplist_append(&big_ch, NVN_OP_BARRIER, &bar, sizeof bar));
+    NvnAsagiriBuffer b_ref = {0}, b_ch = {0};
+    NvnAsagiriStats bs1 = {0}, bs2 = {0};
+    const NvnAsagiriSerializer bser1 = {&s, &bs1, NULL, NULL};
+    const NvnAsagiriSerializer bser2 = {&s, &bs2, NULL, NULL};
+    CHECK(nvn_asagiri_serialize_list(&b_ref, &big_ch, big_ch.side, &bser1) == 1 && bs1.budget_exhausted == 1);
+    nvn_oplist_preserialize_calls(&big_ch);
+    CHECK(big_ch.asagiri_flat_state == NVN_FLAT_CHUNKS);
+    CHECK(nvn_asagiri_serialize_list(&b_ch, &big_ch, big_ch.side, &bser2) == 1 && bs2.budget_exhausted == 1);
+    CHECK(b_ch.ops == b_ref.ops && b_ch.used == b_ref.used && memcmp(b_ch.data, b_ref.data, b_ref.used) == 0);
+
+    g_nvn_asagiri_native = saved;
+    nvn_asagiri_buffer_free(&ref_out);
+    nvn_asagiri_buffer_free(&ch_out);
+    nvn_asagiri_buffer_free(&seg_scratch);
+    nvn_asagiri_buffer_free(&b_ref);
+    nvn_asagiri_buffer_free(&b_ch);
+    nvn_oplist_free(&root_raw);
+    nvn_oplist_free(&big_ch);
+    nvn_list_store_free(&s);
+}
+
+typedef struct {
+    NvnListStore* store;
+#ifdef _WIN32
+    CRITICAL_SECTION* lock;
+#else
+    pthread_mutex_t* lock;
+#endif
+    int worker_id;
+} PoolStressCtx;
+
+static void pool_lock(PoolStressCtx* ctx) {
+#ifdef _WIN32
+    EnterCriticalSection(ctx->lock);
+#else
+    pthread_mutex_lock(ctx->lock);
+#endif
+}
+static void pool_unlock(PoolStressCtx* ctx) {
+#ifdef _WIN32
+    LeaveCriticalSection(ctx->lock);
+#else
+    pthread_mutex_unlock(ctx->lock);
+#endif
+}
+
+#ifdef _WIN32
+static DWORD WINAPI pool_stress_worker(LPVOID arg) {
+#else
+static void* pool_stress_worker(void* arg) {
+#endif
+    PoolStressCtx* ctx = arg;
+    NvnOpList open = {0};
+    const NvnOpBarrier bar = {0x55AAu, 0u};
+    for (int iter = 0; iter < 40; iter++) {
+        for (int k = 0; k < 300; k++) CHECK(nvn_oplist_append(&open, NVN_OP_BARRIER, &bar, sizeof bar));
+        nvn_oplist_preserialize(&open);
+        pool_lock(ctx);
+        const uint64_t h = nvn_list_publish(ctx->store, &open);
+        CHECK(h != 0);
+        nvn_list_borrow_open(ctx->store, &open);
+        nvn_list_borrow_flat(ctx->store, &open.asagiri_flat);
+        pool_unlock(ctx);
+        CHECK(open.used == 0 && open.ops == 0 && open.asagiri_flat_state == NVN_FLAT_NONE);
+        CHECK(open.asagiri_flat.used == 0 && open.asagiri_flat.ops == 0 && !open.asagiri_flat.tex_gens_baked);
+        pool_lock(ctx);
+        nvn_list_unref(ctx->store, h);
+        pool_unlock(ctx);
+    }
+    nvn_oplist_free(&open);
+    return 0;
+}
+
+static void test_wave16_list_pool(void) {
+    const int saved = g_nvn_asagiri_native;
+    g_nvn_asagiri_native = 1;
+    NvnListStore s = {0};
+    NvnOpList open = {0};
+    const NvnOpBarrier bar = {0x1234u, 0u};
+    uint8_t* seen_op_ptrs[32] = {0};
+    uint8_t* seen_flat_ptrs[32] = {0};
+    uint32_t seen_op_n = 0, seen_flat_n = 0;
+    uint32_t reused_op = 0, reused_flat = 0;
+    for (int i = 0; i < 100; i++) {
+        /* 300 barrier ops = 4800 B (> NVN_LIST_POOL_MIN_BYTES 4096 B, <= 256 KiB). */
+        for (int k = 0; k < 300; k++) CHECK(nvn_oplist_append(&open, NVN_OP_BARRIER, &bar, sizeof bar));
+        nvn_oplist_preserialize(&open);
+        CHECK(open.asagiri_flat_state == NVN_FLAT_READY && open.asagiri_flat.cap >= NVN_LIST_POOL_MIN_BYTES);
+        const uint64_t h = nvn_list_publish(&s, &open);
+        CHECK(h != 0 && open.data == NULL && open.asagiri_flat.data == NULL);
+        nvn_list_unref(&s, h);
+        CHECK(s.op_pool_count >= 1u && s.flat_pool_count >= 1u);
+        nvn_list_borrow_open(&s, &open);
+        nvn_list_borrow_flat(&s, &open.asagiri_flat);
+        /* GB2: borrowed list and flat buffer must have zeroed metadata and warm capacities. */
+        CHECK(open.data != NULL && open.cap >= NVN_LIST_POOL_MIN_BYTES && open.used == 0 && open.ops == 0 &&
+              !open.has_call && !open.has_texture_pool && open.nmarks == 0 &&
+              open.asagiri_flat_state == NVN_FLAT_NONE);
+        CHECK(open.asagiri_flat.data != NULL && open.asagiri_flat.cap >= NVN_LIST_POOL_MIN_BYTES &&
+              open.asagiri_flat.used == 0 && open.asagiri_flat.ops == 0 && !open.asagiri_flat.tex_gens_baked);
+        int found_op = 0, found_flat = 0;
+        for (uint32_t j = 0; j < seen_op_n; j++)
+            if (seen_op_ptrs[j] == open.data) found_op = 1;
+        if (found_op) reused_op++;
+        else if (seen_op_n < 32u) seen_op_ptrs[seen_op_n++] = open.data;
+        for (uint32_t j = 0; j < seen_flat_n; j++)
+            if (seen_flat_ptrs[j] == open.asagiri_flat.data) found_flat = 1;
+        if (found_flat) reused_flat++;
+        else if (seen_flat_n < 32u) seen_flat_ptrs[seen_flat_n++] = open.asagiri_flat.data;
+    }
+    CHECK(reused_op >= 90u && reused_flat >= 90u);
+    nvn_oplist_free(&open);
+
+    /* Oversized (> 256 KiB) list must NOT be pooled on unref. */
+    NvnOpList big = {0};
+    for (int k = 0; k < 20000; k++) CHECK(nvn_oplist_append(&big, NVN_OP_BARRIER, &bar, sizeof bar));
+    CHECK(big.cap > NVN_LIST_POOL_MAX_BYTES);
+    nvn_oplist_preserialize(&big);
+    CHECK(big.asagiri_flat.cap > NVN_LIST_POOL_MAX_BYTES);
+    const uint32_t op_before = s.op_pool_count, flat_before = s.flat_pool_count;
+    const uint64_t hb = nvn_list_publish(&s, &big);
+    CHECK(hb != 0);
+    nvn_list_unref(&s, hb);
+    CHECK(s.op_pool_count == op_before && s.flat_pool_count == flat_before);
+
+    /* Concurrent publish/borrow/unref stress under TSan. */
+#ifdef _WIN32
+    CRITICAL_SECTION lock;
+    InitializeCriticalSection(&lock);
+    PoolStressCtx c0 = {&s, &lock, 0}, c1 = {&s, &lock, 1};
+    HANDLE t0 = CreateThread(NULL, 0, pool_stress_worker, &c0, 0, NULL);
+    HANDLE t1 = CreateThread(NULL, 0, pool_stress_worker, &c1, 0, NULL);
+    CHECK(t0 != NULL && t1 != NULL);
+    WaitForSingleObject(t0, INFINITE);
+    WaitForSingleObject(t1, INFINITE);
+    CloseHandle(t0);
+    CloseHandle(t1);
+    DeleteCriticalSection(&lock);
+#else
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    PoolStressCtx c0 = {&s, &lock, 0}, c1 = {&s, &lock, 1};
+    pthread_t t0, t1;
+    CHECK(!pthread_create(&t0, NULL, pool_stress_worker, &c0));
+    CHECK(!pthread_create(&t1, NULL, pool_stress_worker, &c1));
+    CHECK(!pthread_join(t0, NULL) && !pthread_join(t1, NULL));
+    pthread_mutex_destroy(&lock);
+#endif
+    nvn_list_store_free(&s);
+    CHECK(s.op_pool_count == 0 && s.flat_pool_count == 0 && s.count == 0);
+    g_nvn_asagiri_native = saved;
+}
+
+static void test_wave18_side_pool_and_gb2(void) {
+    /* T4: NvnNativeSide pool reuse, nvn_side_reset (kills M4), GB2 empty-side publish & preserialize, >256 KiB cap. */
+    const int saved = g_nvn_asagiri_native;
+    g_nvn_asagiri_native = 1;
+    NvnListStore s = {0};
+
+    /* 1. Publish a list with >=512 B side buffer, then unref -> side buffer MUST enter side_pool. */
+    NvnOpList l1 = {0};
+    NvnOpBindTexture bt = {.stage = 4, .slot = 0, .handle = 0x100};
+    NvnNativeBindTexture nb = {.header = {NVN_NATIVE_VERSION, sizeof nb}, .texture = 0x9000, .generation = 7, .resolved = 1};
+    for (uint32_t i = 0; i < 20u; i++) {
+        CHECK(nvn_oplist_append(&l1, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+        CHECK(nvn_oplist_side_append(&l1, NVN_OP_BIND_TEXTURE, i, &nb, sizeof nb));
+    }
+    const NvnNativeSide* orig_side = l1.side;
+    CHECK(orig_side != NULL && orig_side->records == 20u && orig_side->cap >= 512u);
+    const uint64_t h1 = nvn_list_publish(&s, &l1);
+    CHECK(h1 != 0);
+    nvn_list_unref(&s, h1);
+    CHECK(s.side_pool_count == 1u);
+
+    /* 2. Borrow open list -> MUST reuse exact orig_side pointer, reset to records==0 & bytes==16 (kills M4!). */
+    NvnOpList l2 = {0};
+    nvn_list_borrow_open(&s, &l2);
+    CHECK(s.side_pool_count == 0u && l2.side == orig_side);
+    CHECK(l2.side->records == 0u && l2.side->bytes == NVN_SIDE_HEADER_BYTES && l2.side->last_ordinal == 0u);
+
+    /* 3. GB2: Append ONLY non-side ops, preserialize, and publish -> side returned to side_pool, side==NULL, VALID! */
+    NvnOpBarrier bar = {.bits = 0x42u};
+    CHECK(nvn_oplist_append(&l2, NVN_OP_BARRIER, &bar, sizeof bar));
+    nvn_oplist_preserialize(&l2);
+    CHECK(l2.asagiri_flat_state == NVN_FLAT_READY && l2.side_state == NVN_SIDE_VALID);
+    const uint64_t h2 = nvn_list_publish(&s, &l2);
+    CHECK(h2 != 0 && s.side_pool_count == 1u);
+    const NvnOpList* pub2 = nvn_list_find(&s, h2);
+    CHECK(pub2 != NULL && pub2->side == NULL && pub2->side_state == NVN_SIDE_VALID &&
+          pub2->asagiri_flat_state == NVN_FLAT_READY);
+    nvn_list_unref(&s, h2);
+
+    /* 4. Borrow again and append a side record at ordinal 0 (tests GB2 side_append empty recycled side!). */
+    NvnOpList l3 = {0};
+    nvn_list_borrow_open(&s, &l3);
+    CHECK(l3.side == orig_side);
+    nb.generation = 9u;
+    CHECK(nvn_oplist_append(&l3, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+    CHECK(nvn_oplist_side_append(&l3, NVN_OP_BIND_TEXTURE, 0u, &nb, sizeof nb));
+    CHECK(l3.side->records == 1u && l3.side->last_ordinal == 0u);
+    nvn_oplist_preserialize(&l3);
+    CHECK(l3.asagiri_flat_state == NVN_FLAT_READY && l3.side_state == NVN_SIDE_VALID);
+    const uint64_t h3 = nvn_list_publish(&s, &l3);
+    CHECK(h3 != 0);
+    const NvnOpList* pub3 = nvn_list_find(&s, h3);
+    CHECK(pub3 != NULL && pub3->side == orig_side && pub3->side->records == 1u && pub3->side_state == NVN_SIDE_VALID);
+    nvn_list_unref(&s, h3);
+    CHECK(s.side_pool_count == 1u);
+
+    /* 5. Oversized side (> 256 KiB) MUST be freed, NOT cached in side_pool. */
+    NvnOpList lbig = {0};
+    for (uint32_t i = 0; i < 9000u; i++) {
+        CHECK(nvn_oplist_append(&lbig, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+        CHECK(nvn_oplist_side_append(&lbig, NVN_OP_BIND_TEXTURE, i, &nb, sizeof nb));
+    }
+    CHECK(lbig.side && lbig.side->cap > NVN_LIST_POOL_MAX_BYTES);
+    const uint64_t hbig = nvn_list_publish(&s, &lbig);
+    CHECK(hbig != 0);
+    nvn_list_unref(&s, hbig);
+    CHECK(s.side_pool_count == 1u); /* still only the small recycled side */
+
+    nvn_list_store_free(&s);
+    CHECK(s.side_pool_count == 0u && s.op_pool_count == 0u && s.flat_pool_count == 0u);
+    g_nvn_asagiri_native = saved;
 }
 
 static void test_owner_claim(void) {
@@ -1533,7 +1916,49 @@ static void test_owner_claim(void) {
     CHECK(owner == 0);
 }
 
+static void test_fixed_recording(void) {
+    const int native = g_nvn_asagiri_native, marks = g_nvn_oplist_marks;
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        g_nvn_asagiri_native = mode & 1;
+        g_nvn_oplist_marks = (mode >> 1) & 1;
+        NvnOpList l[2] = {0};
+        const NvnOpCall call = {123};
+        const NvnOpBindState state = {.kind = 7, .words = 2, .w = {11, 19}};
+        const NvnOpPool pool = {.pool = 333};
+        for (int i = 0; i < 2; ++i) {
+            NvnOpList* p = &l[i];
+            g_nvn_op_inline = i;
+            p->cap = 128;
+            p->data = malloc(p->cap);
+            memset(p->data, 0xa5, p->cap);
+            p->asagiri_flat_state = NVN_FLAT_READY;
+            CHECK(nvn_oplist_append(p, NVN_OP_BIND_STATE, &state, sizeof state));
+            CHECK(p->used == 40 && p->data[36] == 0 && p->data[37] == 0 && !p->data[38] && !p->data[39]);
+            CHECK(p->asagiri_flat_state == (g_nvn_asagiri_native ? NVN_FLAT_NONE : NVN_FLAT_READY));
+            CHECK(nvn_oplist_append(p, NVN_OP_CALL, &call, sizeof call));
+            CHECK(p->has_call && (g_nvn_oplist_marks ? p->nmarks == 1 && p->marks[0] == 40 : p->marks_lost));
+            CHECK(nvn_oplist_append(p, NVN_OP_SET_TEXTURE_POOL, &pool, sizeof pool));
+            CHECK(!g_nvn_asagiri_native || (p->has_texture_pool && p->last_texture_pool.pool == 333));
+            for (int j = 0; j < 50; ++j) CHECK(nvn_oplist_append(p, NVN_OP_CALL, &call, sizeof call));
+            const size_t used = p->used;
+            CHECK(!nvn_oplist_append(p, NVN_OP_CALL, NULL, 8) && p->used == used);
+            p->used = SIZE_MAX - 8;
+            CHECK(!nvn_oplist_append(p, NVN_OP_CALL, &call, sizeof call) && p->used == SIZE_MAX - 8);
+            p->used = used;
+        }
+        CHECK(l[0].used == l[1].used && !memcmp(l[0].data, l[1].data, l[0].used));
+        CHECK(l[0].ops == l[1].ops && l[0].nmarks == l[1].nmarks && l[0].marks_lost == l[1].marks_lost);
+        if (l[0].nmarks) CHECK(!memcmp(l[0].marks, l[1].marks, l[0].nmarks * sizeof *l[0].marks));
+        nvn_oplist_free(&l[0]);
+        nvn_oplist_free(&l[1]);
+    }
+    g_nvn_op_inline = 0;
+    g_nvn_asagiri_native = native;
+    g_nvn_oplist_marks = marks;
+}
+
 int main(void) {
+    test_fixed_recording();
     test_append_next();
     test_append_refused();
     test_native_block_alignment();
@@ -1567,6 +1992,9 @@ int main(void) {
     test_flat_lists();
     test_asagiri_serialize_op_budget();
     test_asagiri_serialize_list_segs();
+    test_wave14_bake_and_chunks();
+    test_wave16_list_pool();
+    test_wave18_side_pool_and_gb2();
     test_owner_claim();
     if (failures) {
         printf("%d failures\n", failures);
