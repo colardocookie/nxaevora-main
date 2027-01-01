@@ -341,6 +341,38 @@ static void test_worker_identity(void) {
 }
 
 static WDiag diag;
+static unsigned published;
+static void* publish_events(void* unused) {
+    (void)unused;
+    for (unsigned i = 1; i <= 50000; ++i)
+        w_publish(&diag, &diag.rows[1], (WEvent){.gen=i, .key=2u*i, .end=3u*i});
+    __atomic_store_n(&published, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void test_ring_consumer(void) {
+    pthread_t writer;
+    const uint64_t prior = diag.overflow;
+    if (pthread_create(&writer, NULL, publish_events, NULL)) {
+        CHECK(0, "event producer");
+        return;
+    }
+    uint64_t n = 0, last = 0;
+    int valid = 1;
+    for (;;) {
+        WEvent e;
+        const unsigned done = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
+        if (!w_pop(&diag.rows[1], &e)) {
+            if (done) break;
+            continue;
+        }
+        if (e.gen <= last || e.key != 2*e.gen || e.end != 3*e.gen) valid = 0;
+        last = e.gen;
+        ++n;
+    }
+    pthread_join(writer, NULL);
+    CHECK(valid && n && n + diag.overflow - prior == 50000, "complete events plus explicit overflow");
+}
 static uint64_t test_clock(void) { static uint64_t n; return ++n; }
 
 int main(void) {
@@ -363,7 +395,10 @@ int main(void) {
     row->pending = (WEvent){.id=99, .gen=12, .resume=1, .frame=512};
     w_edge = 1;
     core_enter(a);
+    CHECK(!row->count[W_HELD] && row->count[W_SLOW] == 1 && row->ns[W_SLOW],
+          "first acquisition must be slow");
     core_enter(a);
+    CHECK(row->count[W_HELD] == 1 && row->ns[W_HELD], "same owner reentry must be held");
     w_edge = 0;
     WEvent event;
     CHECK(row->count[W_HELD] == 1 && row->count[W_SLOW] == 1 && row->count[W_CV] == 1 &&
@@ -373,6 +408,7 @@ int main(void) {
     CHECK(diag.overflow == 1, "full ring");
     for (unsigned i = 0; i < W_RING; ++i)
         CHECK(w_pop(row, &event) && event.id == i+1, "published event overwritten");
+    test_ring_consumer();
     row->pending.gen = 1;
     kthread_rebuild_self_handles();
     CHECK(diag.incomplete == 1 && !row->pending.gen && !row->count[W_HELD], "quiescent reset");
