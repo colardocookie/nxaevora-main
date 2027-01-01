@@ -1621,6 +1621,10 @@ int snx_main(int argc, char** argv) {
         g_nvn_w27_dispatch_fast = nvn_w27_flag_parse(w27_disp, &w27_bad);
         if (w27_bad) WARN("w27-dispatch-fast: '%s' is not 0 or 1, keeping off\n", w27_disp ? w27_disp : "");
         else if (g_nvn_w27_dispatch_fast) LOG("w27-dispatch-fast: on (128-slot TLS + single g_nvn_diag_any check)\n");
+        const char* w27_unref = getenv("SNX_ARCEUS_W27_DEFER_UNREF");
+        g_nvn_w27_defer_unref = nvn_w27_flag_parse(w27_unref, &w27_bad);
+        if (w27_bad) WARN("w27-defer-unref: '%s' is not 0 or 1, keeping off\n", w27_unref ? w27_unref : "");
+        else if (g_nvn_w27_defer_unref) LOG("w27-defer-unref: on (bounded deferred list unref queue)\n");
     }
     kernel_profile_name = kernel_sdk_name;
     kernel_profile_current = kthread_cur;

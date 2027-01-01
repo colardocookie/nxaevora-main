@@ -66,7 +66,9 @@ static uint64_t g_tex_resolve_gen = 1;
 /* Single-device depth_mode fast cache: 0=unset, device addr=single, UINT64_MAX=multi-device fallback. */
 static uint64_t g_depth_mode_device;
 static uint32_t g_depth_mode_val;
+static void w27_defer_unref_drain(void);
 static void nvn_native_reset_caches(void) {
+    w27_defer_unref_drain();
     __atomic_fetch_add(&g_objs_reset_gen, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_cb_reset_gen, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_native_slots_gen, 1u, __ATOMIC_RELEASE);
@@ -3974,8 +3976,72 @@ static void command_unhold(CommandHold* h) {
         else nvn_gt_profile_add_cmd_cat_ticks(h->cat, dt);
     }
 }
+/* Bounded deferred-unref queue (W27-R4). Leaf lock: never nests with lists_lock or objs_lock. */
+#define W27_DEFER_UNREF_CAP 4096u
+#define W27_DEFER_UNREF_CHUNK 256u
+typedef struct {
+    SNX_CACHELINE_ALIGN PMutex lock;
+    uint32_t count;
+    uint64_t handles[W27_DEFER_UNREF_CAP];
+} W27DeferUnrefQueue;
+static W27DeferUnrefQueue w27_defer_unref = {.lock = PMUTEX_INIT};
+static uint32_t w27_defer_unref_queued;
+static uint64_t w27_defer_unref_pushed, w27_defer_unref_drained, w27_defer_unref_fallbacks;
+
+static uint32_t w27_defer_unref_push(const uint64_t* handles, uint32_t n) {
+    if (!n) return 0;
+    pm_lock(&w27_defer_unref.lock);
+    const uint32_t room = W27_DEFER_UNREF_CAP - w27_defer_unref.count;
+    const uint32_t take = n < room ? n : room;
+    if (take) {
+        memcpy(&w27_defer_unref.handles[w27_defer_unref.count], handles, (size_t)take * sizeof *handles);
+        w27_defer_unref.count += take;
+        __atomic_store_n(&w27_defer_unref_queued, w27_defer_unref.count, __ATOMIC_RELEASE);
+    }
+    pm_unlock(&w27_defer_unref.lock);
+    if (take) __atomic_fetch_add(&w27_defer_unref_pushed, take, __ATOMIC_RELAXED);
+    return take;
+}
+
+static uint32_t w27_defer_unref_pop(uint64_t* out, uint32_t cap) {
+    if (!cap || !__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE)) return 0;
+    pm_lock(&w27_defer_unref.lock);
+    const uint32_t take = w27_defer_unref.count < cap ? w27_defer_unref.count : cap;
+    if (take) {
+        w27_defer_unref.count -= take;
+        memcpy(out, &w27_defer_unref.handles[w27_defer_unref.count], (size_t)take * sizeof *out);
+        __atomic_store_n(&w27_defer_unref_queued, w27_defer_unref.count, __ATOMIC_RELEASE);
+    }
+    pm_unlock(&w27_defer_unref.lock);
+    return take;
+}
+
+static void w27_defer_unref_drain(void) {
+    uint64_t buf[W27_DEFER_UNREF_CHUNK];
+    uint32_t n;
+    while ((n = w27_defer_unref_pop(buf, W27_DEFER_UNREF_CHUNK)) != 0) {
+        NvnFreeBatch batch;
+        batch.count = 0;
+        list_lock_ex(&lists_lock);
+        for (uint32_t i = 0; i < n; i++) nvn_list_unref_batch(&lists, buf[i], &batch);
+        list_unlock_ex(&lists_lock);
+        nvn_free_drain(&batch);
+        __atomic_fetch_add(&w27_defer_unref_drained, n, __ATOMIC_RELAXED);
+    }
+}
+
+static void command_buffer_drop_immediate(const uint64_t* handles, uint32_t n) {
+    if (!n) return;
+    NvnFreeBatch batch;
+    batch.count = 0;
+    list_lock_ex(&lists_lock);
+    for (uint32_t i = 0; i < n; i++) nvn_list_unref_batch(&lists, handles[i], &batch);
+    list_unlock_kind(&lists_lock, GT_DROP);
+    nvn_free_drain(&batch);
+}
+
 static void command_buffer_drop_owned(CommandBufferRec* cb, int (*test)(const OwnedList*, uint64_t, uint64_t),
-                                      uint64_t begin, uint64_t end) {
+                                      uint64_t begin, uint64_t end, int allow_defer) {
     uint32_t first_drop = cb->owned_count;
     for (uint32_t i = 0; i < cb->owned_count; i++) {
         if (test(&cb->owned[i], begin, end)) {
@@ -3985,6 +4051,34 @@ static void command_buffer_drop_owned(CommandBufferRec* cb, int (*test)(const Ow
     }
     if (first_drop == cb->owned_count) return;
     uint32_t kept = first_drop;
+    if (allow_defer) {
+        uint64_t drop_buf[W27_DEFER_UNREF_CHUNK];
+        uint32_t drop_n = 0;
+        for (uint32_t i = first_drop; i < cb->owned_count; i++) {
+            if (test(&cb->owned[i], begin, end)) {
+                drop_buf[drop_n++] = cb->owned[i].handle;
+                if (drop_n == W27_DEFER_UNREF_CHUNK) {
+                    const uint32_t pushed = w27_defer_unref_push(drop_buf, drop_n);
+                    if (pushed < drop_n) {
+                        __atomic_fetch_add(&w27_defer_unref_fallbacks, drop_n - pushed, __ATOMIC_RELAXED);
+                        command_buffer_drop_immediate(drop_buf + pushed, drop_n - pushed);
+                    }
+                    drop_n = 0;
+                }
+            } else {
+                cb->owned[kept++] = cb->owned[i];
+            }
+        }
+        if (drop_n) {
+            const uint32_t pushed = w27_defer_unref_push(drop_buf, drop_n);
+            if (pushed < drop_n) {
+                __atomic_fetch_add(&w27_defer_unref_fallbacks, drop_n - pushed, __ATOMIC_RELAXED);
+                command_buffer_drop_immediate(drop_buf + pushed, drop_n - pushed);
+            }
+        }
+        cb->owned_count = kept;
+        return;
+    }
     NvnFreeBatch batch;
     batch.count = 0;
     list_lock_ex(&lists_lock);
@@ -4004,7 +4098,7 @@ static int owned_overlaps(const OwnedList* l, uint64_t begin, uint64_t end) {
 }
 static void command_buffer_release(CommandBufferRec* cb) {
     nvn_oplist_free(&cb->open);
-    command_buffer_drop_owned(cb, owned_any, 0, 0);
+    command_buffer_drop_owned(cb, owned_any, 0, 0, 0);
     free(cb->owned);
     cb->owned = NULL;
     cb->owned_cap = 0;
@@ -4089,7 +4183,8 @@ static void h_command_buffer_add_control_memory(CPU* c, u64 entry) {
         cb->control_end = c->x[1] <= UINT64_MAX - c->x[2] ? c->x[1] + c->x[2] : UINT64_MAX;
         cb->control_adds++;
         const uint64_t u0 = g_perf_probes ? plat_ns() : 0; /* PERF-34: the lists' unref walk, on this thread */
-        command_buffer_drop_owned(cb, owned_overlaps, cb->control_begin, cb->control_end);
+        command_buffer_drop_owned(cb, owned_overlaps, cb->control_begin, cb->control_end,
+                                  __atomic_load_n(&g_nvn_w27_defer_unref, __ATOMIC_RELAXED));
         if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
     }
     command_unhold(&hold);
@@ -8710,13 +8805,18 @@ static int frame_show(const FrameJob* job, const FrameParts* parts) {
     return 1;
 }
 static void release_frame_lists(NvnPendingFrame* frame) {
+    uint64_t defer_buf[W27_DEFER_UNREF_CHUNK];
+    const uint32_t defer_n = w27_defer_unref_pop(defer_buf, W27_DEFER_UNREF_CHUNK);
     NvnFreeBatch batch;
     batch.count = 0;
     list_lock_ex(&lists_lock);
     const uint64_t u0 = g_perf_probes ? plat_ns() : 0;
     nvn_frame_release_batch(frame, &lists, &batch);
+    for (uint32_t i = 0; i < defer_n; i++) nvn_list_unref_batch(&lists, defer_buf[i], &batch);
     list_unlock_ex(&lists_lock);
     nvn_free_drain(&batch);
+    if (defer_n) __atomic_fetch_add(&w27_defer_unref_drained, defer_n, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE)) w27_defer_unref_drain();
     if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
 }
 
@@ -10639,6 +10739,7 @@ static void report_measure(void) {
 }
 
 void nvn_native_report(void) {
+    w27_defer_unref_drain();
     if (!active) return;
     pm_lock(&slots_lock);
     u32 missing = 0, called = 0;

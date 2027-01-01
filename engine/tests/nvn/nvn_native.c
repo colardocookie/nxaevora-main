@@ -2609,6 +2609,119 @@ static void test_w27_dispatch_fast(void) {
     g_nvn_w27_dispatch_fast = saved_disp;
 }
 
+typedef struct {
+    int stop;
+} W27DeferDrainCtx;
+
+#ifdef _WIN32
+static DWORD WINAPI w27_defer_drainer_thread(LPVOID arg)
+#else
+static void* w27_defer_drainer_thread(void* arg)
+#endif
+{
+    W27DeferDrainCtx* ctx = (W27DeferDrainCtx*)arg;
+    while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE)) {
+        NvnPendingFrame empty = {0};
+        release_frame_lists(&empty);
+    }
+    w27_defer_unref_drain();
+    return 0;
+}
+
+static void test_w27_defer_unref(void) {
+    const int saved_defer = g_nvn_w27_defer_unref;
+    w27_defer_unref_drain();
+    g_nvn_w27_defer_unref = 1;
+    const u64 cb_addr = 0x7A00;
+    assert(invoke("nvnCommandBufferInitialize", cb_addr, 0, 0, 0, 0));
+    const uint32_t live0 = nvn_list_live(&lists);
+
+    /* 1. AddControlMemory defers list unrefs off the RW thread onto the bounded queue. */
+    invoke("nvnCommandBufferAddControlMemory", cb_addr, 0x2000, 0x1000, 0, 0);
+    for (int i = 0; i < 4; i++) {
+        invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+        assert(invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0) != 0);
+    }
+    assert(nvn_list_live(&lists) == live0 + 4u);
+    const uint64_t pushed0 = __atomic_load_n(&w27_defer_unref_pushed, __ATOMIC_RELAXED);
+    const uint64_t drained0 = __atomic_load_n(&w27_defer_unref_drained, __ATOMIC_RELAXED);
+    invoke("nvnCommandBufferAddControlMemory", cb_addr, 0x2000, 0x1000, 0, 0);
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 4u);
+    assert(__atomic_load_n(&w27_defer_unref_pushed, __ATOMIC_RELAXED) == pushed0 + 4u);
+    assert(nvn_list_live(&lists) == live0 + 4u);
+
+    /* 2. GPU release_frame_lists drains deferred handles and frees all 4 lists. */
+    NvnPendingFrame empty = {0};
+    release_frame_lists(&empty);
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 0u);
+    assert(__atomic_load_n(&w27_defer_unref_drained, __ATOMIC_RELAXED) >= drained0 + 4u);
+    assert(nvn_list_live(&lists) == live0);
+
+    /* 3. Cap overflow falls back immediately so memory stays strictly bounded. */
+    uint64_t pad[W27_DEFER_UNREF_CHUNK];
+    for (uint32_t i = 0; i < W27_DEFER_UNREF_CHUNK; i++) pad[i] = UINT64_MAX;
+    uint32_t filled = 0;
+    while (filled < W27_DEFER_UNREF_CAP - 2u) {
+        const uint32_t want = (W27_DEFER_UNREF_CAP - 2u) - filled;
+        const uint32_t step = want < W27_DEFER_UNREF_CHUNK ? want : W27_DEFER_UNREF_CHUNK;
+        assert(w27_defer_unref_push(pad, step) == step);
+        filled += step;
+    }
+    for (int i = 0; i < 5; i++) {
+        invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+        assert(invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0) != 0);
+    }
+    assert(nvn_list_live(&lists) == live0 + 5u);
+    const uint64_t fb0 = __atomic_load_n(&w27_defer_unref_fallbacks, __ATOMIC_RELAXED);
+    invoke("nvnCommandBufferAddControlMemory", cb_addr, 0x2000, 0x1000, 0, 0);
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == W27_DEFER_UNREF_CAP);
+    assert(__atomic_load_n(&w27_defer_unref_fallbacks, __ATOMIC_RELAXED) == fb0 + 3u);
+    assert(nvn_list_live(&lists) == live0 + 2u);
+    w27_defer_unref_drain();
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 0u);
+    assert(nvn_list_live(&lists) == live0);
+
+    /* 4. Concurrent producer (AddControlMemory) + GPU drainer stress under ASan + TSan. */
+    W27DeferDrainCtx dctx = {0};
+#ifdef _WIN32
+    HANDLE dt = CreateThread(NULL, 0, w27_defer_drainer_thread, &dctx, 0, NULL);
+    assert(dt != NULL);
+#else
+    pthread_t dt;
+    assert(!pthread_create(&dt, NULL, w27_defer_drainer_thread, &dctx));
+#endif
+    for (int round = 0; round < 120; round++) {
+        for (int k = 0; k < 3; k++) {
+            invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+            assert(invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0) != 0);
+        }
+        invoke("nvnCommandBufferAddControlMemory", cb_addr, 0x2000, 0x1000, 0, 0);
+    }
+    __atomic_store_n(&dctx.stop, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    assert(WaitForSingleObject(dt, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(dt);
+#else
+    assert(!pthread_join(dt, NULL));
+#endif
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 0u);
+    assert(nvn_list_live(&lists) == live0);
+
+    /* 5. Shutdown/reset drain cleans pending deferred lists cleanly. */
+    for (int i = 0; i < 2; i++) {
+        invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+        assert(invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0) != 0);
+    }
+    invoke("nvnCommandBufferAddControlMemory", cb_addr, 0x2000, 0x1000, 0, 0);
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 2u);
+    nvn_native_reset_caches();
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 0u);
+    assert(nvn_list_live(&lists) == live0);
+
+    invoke("nvnCommandBufferFinalize", cb_addr, 0, 0, 0, 0);
+    g_nvn_w27_defer_unref = saved_defer;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--pin")) assert(nvn_list_enable_pin(&lists));
     g_mem = guest;
@@ -2659,6 +2772,7 @@ int main(int argc, char** argv) {
     test_w27_sync_flag_scan();
     test_w27_objs_cache();
     test_w27_dispatch_fast();
+    test_w27_defer_unref();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);
     const int pin = lists.pins != NULL;
     nvn_list_store_free(&lists);

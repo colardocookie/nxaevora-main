@@ -564,8 +564,9 @@ static inline int nvn_asagiri_ww_buffers_parse(const char* text, int* bad) {
     if (bad) *bad = 1;
     return 0;
 }
-/* Opt-in W27-R3a/R3b/R3c/R3e: sync skip, multi-pin CallCommands, seqlock objs TLS, and fast dispatch. */
-extern int g_nvn_w27_sync_flag, g_nvn_w27_multi_pin, g_nvn_w27_objs_cache, g_nvn_w27_dispatch_fast;
+/* Opt-in W27-R3a/R3b/R3c/R3e/R4: sync skip, multi-pin, objs TLS, fast dispatch, deferred unref. */
+extern int g_nvn_w27_sync_flag, g_nvn_w27_multi_pin, g_nvn_w27_objs_cache;
+extern int g_nvn_w27_dispatch_fast, g_nvn_w27_defer_unref;
 /* Strict fail-closed parser for opt-in W27 switches: NULL or "0" -> 0, "1" -> 1, else *bad = 1. */
 static inline int nvn_w27_flag_parse(const char* text, int* bad) {
     if (bad) *bad = 0;
