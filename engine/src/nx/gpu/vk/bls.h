@@ -54,6 +54,8 @@ float vk_bls_contact_shadows(void);
 int vk_bls_session_off(void);
 /* 1 when s is one of the two host lit programs (not a debug view). */
 int vk_bls_lit_program(const VkSh* s);
+/* 1 when s is the first host lit program (not the second lit program and not a debug view). */
+int vk_bls_first_lit_program(const VkSh* s);
 /* 1 when mod is one of the two host lit fragment VkShaderModules. */
 int vk_bls_is_lit_mod(VkShaderModule mod);
 /* SNX_ARCEUS_BLS_FAST_4K specialization bitmask (0..3, default 1), parsed once. */

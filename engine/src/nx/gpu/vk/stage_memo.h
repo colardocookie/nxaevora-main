@@ -20,7 +20,7 @@ typedef struct {
     uint32_t tic_limit, tsc_limit, linked_tsc, tcb, cbuf_mask, tex_cb_mask, zt_writes_mask, nrt;
     uint64_t cbind[18];
     uint32_t cbind_size[18], dyn_cb_mask;
-    uint32_t frame_values[5]; /* scale and four BLS constants, as float bits */
+    uint32_t frame_values[8]; /* scale, four BLS constants and three foliage constants, as float bits */
     int multi;
     int gain_enabled;
 } VkStageMemoKey;

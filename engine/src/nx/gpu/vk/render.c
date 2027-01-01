@@ -2067,39 +2067,53 @@ static void cb_prefetch(const GpuChannel* ch, int stage, const VkSh* s, int step
     }
 }
 
-/* small constants in this frame's staging: 1/resolution scale (SNX_RS) at 0, the BLS scale block at 0..31 (scale[0]
-   the render scale, scale[1].x the terrain shine, .y the sky ambient, .z the contact shadows and .w the contact
-   shadows debug view at 16), the 0,0,0,1 of attributes without data at 32 (float) and 48 (integer), and the zeros of
-   an empty binding at 64 */
-static void stage_frame_values(u32 values[5]) {
-    float f[] = {g_vk_scale, vk_bls_terrain_shine(), vk_bls_sky_ambient(), vk_bls_contact_shadows(),
-                 vk_bls_contact_view() ? 1.0f : 0.0f};
+#define FRAME_CONST_RS_BYTES 48u
+#define FRAME_CONST_FA_OFF 48u
+#define FRAME_CONST_ZERO_OFF 80u
+#define FRAME_CONST_BYTES 96u
+
+/* small constants in this frame's staging: 1/resolution scale (SNX_RS) at 0, the BLS scale block at 16 (scale[0] the
+   render scale, scale[1] the terrain shine, sky ambient, contact shadows and contact debug view) and the BLS foliage
+   block at 32 (scale[2]: foliage light on, strength, debug view, 0), the 0,0,0,1 of attributes without data at 48
+   (float) and 64 (integer), and the zeros of an empty binding at 80 */
+static void stage_frame_values(u32 values[8]) {
+    float f[8] = {g_vk_scale, vk_bls_terrain_shine(), vk_bls_sky_ambient(), vk_bls_contact_shadows(),
+                  vk_bls_contact_view() ? 1.0f : 0.0f, vk_foliage_on() ? 1.0f : 0.0f, vk_foliage_strength(),
+                  (float)vk_foliage_debug_view()};
     memcpy(values, f, sizeof f);
 }
+
+_Static_assert(sizeof (((VkStageMemoKey*)0)->frame_values) >= 8 * sizeof (u32),
+               "VkStageMemoKey.frame_values must hold all 8 values of stage_frame_values");
 
 static int frame_consts(VkBuffer* buf, u64* off) {
     static u64 frame = ~0ull, o;
     static VkBuffer b;
-    static u32 cached[5];
-    u32 values[5];
+    static u32 cached[8];
+    u32 values[8];
     if (g_perf_stage_memo >= 3) stage_frame_values(values);
     if (frame != vk_submit_number() || (g_perf_stage_memo >= 3 && memcmp(cached, values, sizeof cached))) {
-        u8* p = vk_stage(80, vk_stage_align(), &b, &o);
+        u8* p = vk_stage(FRAME_CONST_BYTES, vk_stage_align(), &b, &o);
         if (!p) return 0;
         float rs[4] = {1 / g_vk_scale, 1 / g_vk_scale, g_vk_scale, 0}, fa[4] = {0, 0, 0, 1};
         u32 ia[4] = {0, 0, 0, 1};
         float bls[4] = {vk_bls_terrain_shine(), vk_bls_sky_ambient(), vk_bls_contact_shadows(),
                         vk_bls_contact_view() ? 1.0f : 0.0f}; /* x the terrain shine (unit B), y the sky ambient (unit C), z the contact shadows (unit E), w 1 for the Contact shadows debug view */
+        float bls_foliage[4] = {vk_foliage_on() ? 1.0f : 0.0f, vk_foliage_strength(),
+                                (float)vk_foliage_debug_view(), 0.0f};
         if (g_perf_stage_memo >= 3) {
             memcpy(cached, values, sizeof cached);
             memcpy(bls, values + 1, sizeof bls);
+            memcpy(bls_foliage, values + 5, 3 * sizeof bls_foliage[0]);
         }
+        vk_foliage_set_staged_on(vk_foliage_on() ? 1 : 0);
         memcpy(p, rs, 16);
         memcpy(p + 16, bls, 16);
-        memcpy(p + 32, fa, 16);
-        memcpy(p + 48, ia, 16);
-        memset(p + 64, 0, 16); /* empty vertex bindings retain their original format */
-        snx_le32_array(p, 20); /* the device reads them little-endian */
+        memcpy(p + 32, bls_foliage, 16);
+        memcpy(p + FRAME_CONST_FA_OFF, fa, 16);
+        memcpy(p + FRAME_CONST_FA_OFF + 16, ia, 16);
+        memset(p + FRAME_CONST_ZERO_OFF, 0, 16); /* empty vertex bindings retain their original format */
+        snx_le32_array(p, FRAME_CONST_BYTES / 4u); /* the device reads them little-endian */
         frame = vk_submit_number();
     }
     *buf = b;
@@ -2923,7 +2937,7 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
     u64 co;
     if (stage == 4) {
         if (frame_consts(&cb, &co))
-            dw_buffer(&d, set, SNX_VKB_RS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cb, co, 32);
+            dw_buffer(&d, set, SNX_VKB_RS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cb, co, FRAME_CONST_RS_BYTES);
         else if (unsafe)
             *unsafe = 1;
     }
@@ -4853,6 +4867,7 @@ retry:
     }
     /* BLS: the AO's frame ownership and lit-write counts, after this draw's substitution result */
     if (ao_on) vk_ao_after_substitute(fs, rt, n, zt);
+    if (foliage_on) vk_foliage_after_substitute(fs);
     cb_prefetch(ch, 0, vs, 0);
     if (fs) cb_prefetch(ch, 4, fs, 0);
     PERF_DRAW_END();
@@ -4997,7 +5012,7 @@ retry:
                 PERF_DRAW_RETURN();
             }
             int zero = pl->key[v] == ~1u;
-            voff[v] += zero ? 64 : 32;
+            voff[v] += zero ? FRAME_CONST_ZERO_OFF : FRAME_CONST_FA_OFF;
             vsize[v] = zero ? 16 : 32; /* typed zero, or float/integer defaults */
             continue;
         }
@@ -5038,7 +5053,7 @@ retry:
                 g_vk_skipped++;
                 PERF_DRAW_RETURN();
             }
-            voff[v] += 64;
+            voff[v] += FRAME_CONST_ZERO_OFF;
             vsize[v] = 0;
             continue;
         }

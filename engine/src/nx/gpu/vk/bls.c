@@ -102,6 +102,8 @@ int vk_bls_lit_program(const VkSh* s) {
     return s != NULL && (s == &g_bls_lit.sh || s == &g_bls_lit_second.sh);
 }
 
+int vk_bls_first_lit_program(const VkSh* s) { return s != NULL && s == &g_bls_lit.sh; }
+
 int vk_bls_is_lit_mod(VkShaderModule mod) {
     if (mod == VK_NULL_HANDLE) return 0;
     const VkShaderModule m0 = __atomic_load_n(&g_bls_lit.mod, __ATOMIC_ACQUIRE);

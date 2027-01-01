@@ -128,6 +128,7 @@ typedef struct {
     uint8_t pre_lit;
     uint8_t post_lit;
     uint8_t vfog_on; /* g_settings.volumetric_fog loaded once per submission */
+    uint8_t bls_foliage_folded; /* 1 when the lit draw has the folded BLS foliage light; 0 today */
     uint8_t valid;
 } AsagiriEffectFrameState;
 

@@ -4,6 +4,7 @@
    compare, the substitution decision, the material bit fields, the palette and the debug view. The expected values come
    from the caller's decisions, not from the code under test. */
 #include "nx/gpu/vk/bls_math.h"
+#include "nx/gpu/vk/foliage_math.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -851,6 +852,86 @@ static void test_ao_target_clamp(void) {
     assert(bls_ao_target_clamp(2) == BLS_AO_TARGET_AS_BEFORE);
 }
 
+/* The foliage ids and weights match foliage_math.h for all 64 ids; terrain id 2 has weight 0 even when up. */
+static void test_foliage_ids_and_weights(void) {
+    for (uint32_t id = 0; id < 64u; ++id) {
+        assert((bls_foliage_is_leaf(id) != 0) == (foliage_is_leaf(id) != 0));
+        assert((bls_foliage_is_grass(id) != 0) == (foliage_is_grass(id) != 0));
+        assert(bls_foliage_weight(id) == foliage_class_weight(id));
+    }
+    const uint32_t leaves[3] = {13u, 17u, 18u};
+    const uint32_t grass[2] = {15u, 19u};
+    for (int i = 0; i < 3; ++i) {
+        assert(bls_foliage_is_leaf(leaves[i]) == 1);
+        assert(bls_foliage_is_grass(leaves[i]) == 0);
+        assert(bls_foliage_weight(leaves[i]) == 1.0f);
+    }
+    for (int i = 0; i < 2; ++i) {
+        assert(bls_foliage_is_leaf(grass[i]) == 0);
+        assert(bls_foliage_is_grass(grass[i]) == 1);
+        assert(bls_foliage_weight(grass[i]) == 0.7f);
+    }
+    for (uint32_t id = 0; id < 64u; ++id)
+        if (id != 13u && id != 17u && id != 18u && id != 15u && id != 19u) assert(bls_foliage_weight(id) == 0.0f);
+    const uint32_t terrain_id = 66u & BLS_FOLIAGE_ID_BITS;
+    assert(terrain_id == 2u);
+    assert(bls_normal_is_grass(0.0f, 1.0f, 0.0f) == 1u);
+    assert(bls_foliage_is_leaf(terrain_id) == 0);
+    assert(bls_foliage_is_grass(terrain_id) == 0);
+    assert(bls_foliage_weight(terrain_id) == 0.0f);
+}
+
+/* The foliage strength clamp: below 0 gives 0, above 2 gives 2, NaN gives 0.80, and in-range values stay. */
+static void test_foliage_strength_clamp(void) {
+    assert(bls_foliage_strength_clamp(-0.1f) == 0.0f);
+    assert(bls_foliage_strength_clamp(0.0f) == 0.0f);
+    assert(bls_foliage_strength_clamp(0.5f) == 0.5f);
+    assert(bls_foliage_strength_clamp(0.80f) == 0.80f);
+    assert(bls_foliage_strength_clamp(1.5f) == 1.5f);
+    assert(bls_foliage_strength_clamp(2.0f) == 2.0f);
+    assert(bls_foliage_strength_clamp(2.1f) == 2.0f);
+    assert(bls_foliage_strength_clamp(NAN) == 0.80f);
+}
+
+/* The foliage back light: distortion 0.2, power 6, transmission 0.5; leaves flip when dot(N, V) < 0, grass does not. */
+static void test_foliage_formula(void) {
+    const float leaf_n[3] = {0.0f, 0.0f, 1.0f};
+    const float leaf_v[3] = {0.0f, 0.70710678f, -0.70710678f};
+    const float sun_t[3] = {0.0f, 0.0f, -1.0f};
+    const float leaf_expected = 0.125f + 0.5f * 1.0f;
+    const float leaf_back = bls_foliage_back(leaf_n, leaf_v, sun_t, 13u);
+    assert(fabsf(leaf_back - 0.625f) < 1e-5f);
+    assert(fabsf(leaf_back - leaf_expected) < 1e-5f);
+    const float grass_n[3] = {0.0f, 1.0f, 0.0f};
+    const float grass_v[3] = {0.0f, -1.0f, 0.0f};
+    const float grass_back = bls_foliage_back(grass_n, grass_v, sun_t, 15u);
+    const float grass_expected = 1.0f / 17576.0f;
+    assert(fabsf(grass_back - grass_expected) < 1e-6f);
+    assert(bls_foliage_back(NULL, leaf_v, sun_t, 13u) == 0.0f);
+    assert(bls_foliage_back(leaf_n, NULL, sun_t, 13u) == 0.0f);
+    assert(bls_foliage_back(leaf_n, leaf_v, NULL, 13u) == 0.0f);
+}
+
+/* The second variant's foliage debug grey: view 1 leaf 1, grass 0.5, other 0; view 2 clamped back for foliage;
+   views 3 and 4 give 0 for every id, and off or out-of-range views give 0. */
+static void test_foliage_debug_grey_second(void) {
+    assert(bls_foliage_debug_grey_second(1u, 13u, 0.0f) == 1.0f);
+    assert(bls_foliage_debug_grey_second(1u, 17u, 0.0f) == 1.0f);
+    assert(bls_foliage_debug_grey_second(1u, 19u, 0.0f) == 0.5f);
+    assert(bls_foliage_debug_grey_second(1u, 2u, 0.0f) == 0.0f);
+    assert(bls_foliage_debug_grey_second(2u, 13u, 0.625f) == 0.625f);
+    assert(bls_foliage_debug_grey_second(2u, 15u, 1.5f) == 1.0f);
+    assert(bls_foliage_debug_grey_second(2u, 13u, -0.5f) == 0.0f);
+    assert(bls_foliage_debug_grey_second(2u, 13u, NAN) == 0.0f);
+    assert(bls_foliage_debug_grey_second(2u, 2u, 0.5f) == 0.0f);
+    for (uint32_t id = 0; id < 64u; ++id) {
+        assert(bls_foliage_debug_grey_second(3u, id, 0.5f) == 0.0f);
+        assert(bls_foliage_debug_grey_second(4u, id, 0.5f) == 0.0f);
+    }
+    assert(bls_foliage_debug_grey_second(0u, 13u, 0.5f) == 0.0f);
+    assert(bls_foliage_debug_grey_second(5u, 13u, 0.5f) == 0.0f);
+}
+
 int main(void) {
     test_slots();
     test_iface();
@@ -867,6 +948,10 @@ int main(void) {
     test_terrain_roughness();
     test_sky_ambient_clamp();
     test_ao_target_clamp();
+    test_foliage_ids_and_weights();
+    test_foliage_strength_clamp();
+    test_foliage_formula();
+    test_foliage_debug_grey_second();
     test_luma();
     test_tint();
     test_hemi_weight();

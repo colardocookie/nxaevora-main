@@ -149,4 +149,14 @@ static inline int foliage_same_capture(uint64_t lit_color, uint64_t lit_depth, u
     return lit_color == color && lit_depth == depth;
 }
 
+/* 1 when the separate foliage pass is skipped: the setting is on and the first BLS lit program draws. */
+static inline int foliage_skip_separate(int foliage_on, int bls_first_lit) {
+    return foliage_on && bls_first_lit;
+}
+
+/* 1 when Asagiri may draw the foliage pass: the setting is on and the lit draw has no folded foliage light. */
+static inline int foliage_asagiri_post_ok(int foliage_on, int bls_foliage_folded) {
+    return foliage_on && !bls_foliage_folded;
+}
+
 #endif

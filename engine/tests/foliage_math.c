@@ -167,6 +167,22 @@ static void test_debug_mode(void) {
     assert(foliage_debug_mode(5) == 0);
 }
 
+/* The separate-pass skip: only the setting on and the first BLS lit program skips the pass. */
+static void test_foliage_skip_separate(void) {
+    assert(foliage_skip_separate(1, 1) == 1);
+    assert(foliage_skip_separate(1, 0) == 0);
+    assert(foliage_skip_separate(0, 1) == 0);
+    assert(foliage_skip_separate(0, 0) == 0);
+}
+
+/* The Asagiri post gate: only the setting on with no folded lit draw allows the foliage point. */
+static void test_foliage_asagiri_post_ok(void) {
+    assert(foliage_asagiri_post_ok(1, 0) == 1);
+    assert(foliage_asagiri_post_ok(1, 1) == 0);
+    assert(foliage_asagiri_post_ok(0, 0) == 0);
+    assert(foliage_asagiri_post_ok(0, 1) == 0);
+}
+
 int main(void) {
     test_masks();
     test_mask();
@@ -181,6 +197,8 @@ int main(void) {
     test_stats_due();
     test_light_ok();
     test_debug_mode();
+    test_foliage_skip_separate();
+    test_foliage_asagiri_post_ok();
     puts("foliage_math: ok");
     return 0;
 }
