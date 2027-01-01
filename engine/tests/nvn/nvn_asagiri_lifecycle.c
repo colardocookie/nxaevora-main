@@ -143,7 +143,8 @@ static void set_host_memory_default(void) {
     memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
     mock_memory_properties.memoryTypeCount = 1u;
     mock_memory_properties.memoryTypes[0].propertyFlags =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 }
 
 static void set_vulkan_handles(void) {
@@ -329,6 +330,9 @@ static void test_host_memory_selection(void) {
     CHECK(nvn_asagiri_start() == 1);
     CHECK(mock_create_calls == 1);
     CHECK(mock_info.host_memory_type_index == 2u);
+#if ASAGIRI_INTERFACE_VERSION == 5u
+    CHECK(mock_info.device_memory_type_index == 3u);
+#endif
     CHECK(mock_info.host_memory_coherent == 0u);
     CHECK(nvn_asagiri_active() == 1);
     nvn_asagiri_shutdown();
@@ -337,7 +341,8 @@ static void test_host_memory_selection(void) {
     setup_start_mocks();
     memset(&mock_memory_properties, 0, sizeof mock_memory_properties);
     mock_memory_properties.memoryTypeCount = 3u;
-    mock_memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    mock_memory_properties.memoryTypes[0].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     mock_memory_properties.memoryTypes[1].propertyFlags =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     mock_memory_properties.memoryTypes[2].propertyFlags =
@@ -368,6 +373,15 @@ static void test_host_memory_selection(void) {
     CHECK(mock_create_calls == 0);
     CHECK(nvn_asagiri_active() == 0);
     CHECK(mock_log_calls > log_before);
+#if ASAGIRI_INTERFACE_VERSION == 5u
+    /* A host-visible heap alone cannot back V5 images. */
+    setup_start_mocks();
+    mock_memory_properties.memoryTypeCount = 1u;
+    mock_memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_create_calls == 0);
+    CHECK(nvn_asagiri_active() == 0);
+#endif
     set_host_memory_default();
 }
 

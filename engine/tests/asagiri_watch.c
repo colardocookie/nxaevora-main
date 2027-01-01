@@ -612,7 +612,7 @@ static void drop_exact_batch_and_freelist(void) {
 }
 
 static unsigned wide_land_calls;
-static u64 wide_last_cpu, wide_last_size, wide_last_gva;
+static _Thread_local u64 wide_last_cpu, wide_last_size, wide_last_gva;
 
 static int wide_land(void* ctx, u64 gva, u64 cpu, u64 size) {
     assert(ctx == guest && size > 0);

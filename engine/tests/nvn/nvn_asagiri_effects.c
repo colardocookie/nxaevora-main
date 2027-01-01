@@ -14,7 +14,10 @@
 #define ASAGIRI_EFFECTS_TEST
 #define SNX_ASAGIRI_EFFECTS_TEST
 #define ASAGIRI_TARGETS_TEST
+#define vk_vfog_on test_mock_vk_vfog_on
 #include "nvn_asagiri_test_mocks.h"
+#undef vk_vfog_on
+int vk_vfog_on(void);
 
 static int failures;
 #define CHECK(cond)                                                                                                    \
@@ -50,6 +53,70 @@ static void* test_realloc(void* p, size_t size) {
 #undef calloc
 #undef realloc
 #include "nx/gpu/vk/foliage.c"
+/* The direct vfog adapter's platform and engine dependencies, mocked for vfog.c. */
+static u64 mock_plat_ns_now = 1000000ull;
+u64 plat_ns(void) { return mock_plat_ns_now; }
+VkImageView vk_null_view(VkImageViewType type, int num) {
+    (void)type;
+    return (VkImageView)(uintptr_t)(0x9f00u + (uint32_t)num);
+}
+static int mock_cmd_clear_depth_calls;
+static VkImage mock_cmd_clear_depth_image;
+static VkImageLayout mock_cmd_clear_depth_layout;
+static float mock_cmd_clear_depth_value;
+static VkImageAspectFlags mock_cmd_clear_depth_aspect;
+static void mock_cmd_clear_depth_stencil(VkCommandBuffer cb, VkImage img, VkImageLayout layout,
+                                         const VkClearDepthStencilValue* value, uint32_t count,
+                                         const VkImageSubresourceRange* ranges) {
+    (void)count;
+    mock_cmd_note(cb);
+    mock_cmd_clear_depth_calls++;
+    mock_cmd_clear_depth_image = img;
+    mock_cmd_clear_depth_layout = layout;
+    mock_cmd_clear_depth_value = value ? value->depth : 0.0f;
+    mock_cmd_clear_depth_aspect = ranges ? ranges[0].aspectMask : 0;
+}
+PFN_vkCmdClearDepthStencilImage vkCmdClearDepthStencilImage = mock_cmd_clear_depth_stencil;
+
+static VkPipelineStageFlags2 test_barrier_src_stages[MOCK_EFFECT_BARRIERS_MAX];
+static VkAccessFlags2 test_barrier_src_access[MOCK_EFFECT_BARRIERS_MAX];
+static void test_pipeline_barrier2(VkCommandBuffer cb, const VkDependencyInfo* d) {
+    if (d) {
+        for (uint32_t i = 0; i < d->imageMemoryBarrierCount; i++) {
+            const uint32_t idx = (uint32_t)mock_barrier_count + i;
+            if (idx < (uint32_t)MOCK_EFFECT_BARRIERS_MAX) {
+                test_barrier_src_stages[idx] = d->pImageMemoryBarriers[i].srcStageMask;
+                test_barrier_src_access[idx] = d->pImageMemoryBarriers[i].srcAccessMask;
+            }
+        }
+    }
+    mock_cmd_pipeline_barrier2(cb, d);
+}
+
+static int mock_begin_render_barrier_counts[8];
+static int mock_begin_render_seq;
+static void test_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo* ri) {
+    if (mock_begin_render_seq < (int)(sizeof mock_begin_render_barrier_counts /
+                                      sizeof mock_begin_render_barrier_counts[0]))
+        mock_begin_render_barrier_counts[mock_begin_render_seq] = mock_barrier_count;
+    mock_begin_render_seq++;
+    mock_cmd_begin_rendering(cb, ri);
+}
+Surf* vk_rt_find(u64 gva) {
+    (void)gva;
+    return NULL;
+}
+const u32 vfog_apply_spv[4] = {0};
+const u64 vfog_apply_spv_size = sizeof vfog_apply_spv;
+const u32 vfog_inject_spv[4] = {0};
+const u64 vfog_inject_spv_size = sizeof vfog_inject_spv;
+const u32 vfog_integrate_spv[4] = {0};
+const u64 vfog_integrate_spv_size = sizeof vfog_integrate_spv;
+const u32 vfog_shaft_spv[4] = {0};
+const u64 vfog_shaft_spv_size = sizeof vfog_shaft_spv;
+const u32 vfog_shaft_apply_spv[4] = {0};
+const u64 vfog_shaft_apply_spv_size = sizeof vfog_shaft_apply_spv;
+#include "nx/gpu/vk/vfog.c"
 
 /* The real synthetic-op emitters of nvn_cmdlist.c; the list store stays mocked above. */
 #define nvn_asagiri_serialize_list test_cmdlist_serialize_list_unused
@@ -551,6 +618,15 @@ static void reset_effect_counters(void) {
     mock_cmd_end_rendering_calls = 0;
     mock_cmd_barrier_calls = 0;
     mock_barrier_count = 0;
+    mock_cmd_clear_depth_calls = 0;
+    mock_cmd_clear_depth_image = VK_NULL_HANDLE;
+    mock_cmd_clear_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    mock_cmd_clear_depth_value = 0.0f;
+    mock_cmd_clear_depth_aspect = 0;
+    memset(test_barrier_src_stages, 0, sizeof test_barrier_src_stages);
+    memset(test_barrier_src_access, 0, sizeof test_barrier_src_access);
+    memset(mock_begin_render_barrier_counts, 0, sizeof mock_begin_render_barrier_counts);
+    mock_begin_render_seq = 0;
     mock_cmd_last_push_size = 0;
     memset(mock_cmd_last_push, 0, sizeof mock_cmd_last_push);
     mock_legacy_rec_calls = 0;
@@ -1786,6 +1862,671 @@ static void test_foliage_errors(void) {
     free_buffers(stale_shadow, 4u);
 }
 
+static void setup_vfog_program(uint64_t hash) { add_program_obj(TEST_PROG_LIT, 0x100u, hash); }
+
+static void guest_fill_words(uint64_t addr, uint32_t size, uint32_t word) {
+    for (uint32_t i = 0; i < size; i += 4u) guest_store_u32(addr + i, word);
+}
+
+static uint8_t guest_byte_at(uint64_t addr) {
+    const uint64_t off = addr - MOCK_EFFECT_GUEST_BASE;
+    const uint32_t word = off / 4u < (uint64_t)MOCK_EFFECT_GUEST_WORDS ? mock_effect_guest[off / 4u] : 0u;
+    return (uint8_t)(word >> (8u * (uint32_t)(off & 3u)));
+}
+
+static void append_vfog_lit(NvnAsagiriBuffer* b, uint64_t program, uint64_t bank3, uint32_t bank3_size) {
+    const uint64_t colors[1] = {TEST_SCENE};
+    append_targets(b, colors, 1u, TEST_DEPTH);
+    append_viewport(b);
+    append_depth_range_default(b);
+    append_bind_uniform_stage(b, 1u, 0u, bank3, bank3_size);
+    append_bind_uniform_stage(b, 1u, 1u, TEST_FOLIAGE_BANK4, TEST_FOLIAGE_BANK4_SIZE);
+    append_bind_uniform_stage(b, 1u, 2u, TEST_FOLIAGE_BANK5, TEST_FOLIAGE_BANK5_SIZE);
+    append_bind_program(b, program);
+    append_draw(b);
+}
+
+static void build_vfog_frame(NvnAsagiriBuffer* buffers, uint64_t program, uint64_t bank3, uint32_t bank3_size) {
+    memset(buffers, 0, 4u * sizeof *buffers);
+    append_composite(&buffers[0]);
+    append_gbuffer(&buffers[1], TEST_DEPTH);
+    append_vfog_lit(&buffers[2], program, bank3, bank3_size);
+    append_post_lit(&buffers[3]);
+}
+
+static void test_vfog_mute_capture_and_build(void) {
+    const uint32_t bank3_size = 2400u;
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    setup_objects();
+    setup_vfog_program(VFOG_LIT_HASH_A);
+    memset(mock_effect_guest, 0, sizeof mock_effect_guest);
+    guest_fill_words(TEST_FOLIAGE_BANK3, bank3_size, 0x5A5A5A5Au);
+    guest_store_u32(TEST_FOLIAGE_BANK3 + 1020u, 0xFFFFFFFFu);
+    uint8_t guest_before[2400];
+    for (uint32_t i = 0; i < bank3_size; i++) guest_before[i] = guest_byte_at(TEST_FOLIAGE_BANK3 + i);
+    NvnAsagiriBuffer buffers[4];
+    build_vfog_frame(buffers, TEST_PROG_LIT, TEST_FOLIAGE_BANK3, bank3_size);
+    AsagiriEffectFrameState state;
+    CHECK(asagiri_effects_prepare_submission(buffers, 4u, &state) == 1);
+    CHECK(state.vfog_lit.valid == 1);
+    CHECK(state.vfog_lit.bank3_valid == 1);
+    CHECK(state.vfog_lit.bank3_addr == TEST_FOLIAGE_BANK3);
+    CHECK(state.vfog_lit.bank3_size == bank3_size);
+    uint8_t* bytes = NULL;
+    uint32_t size = 0;
+    CHECK(asagiri_effects_build_vfog_mute(&state, &bytes, &size) == 1);
+    CHECK(bytes != NULL && size == bank3_size);
+    if (bytes && size == bank3_size) {
+        for (uint32_t i = 0; i < size; i++) {
+            if (i >= 1020u && i < 1024u)
+                CHECK(bytes[i] == 0u);
+            else
+                CHECK(bytes[i] == guest_before[i]);
+        }
+    }
+    for (uint32_t i = 0; i < bank3_size; i++)
+        CHECK(guest_byte_at(TEST_FOLIAGE_BANK3 + i) == guest_before[i]);
+    CHECK(mock_effect_warn_calls == 0);
+    free(bytes);
+    free_buffers(buffers, 4u);
+}
+
+static void test_vfog_mute_refusals(void) {
+    const uint32_t bank3_size = 2400u;
+    AsagiriEffectFrameState state;
+    NvnAsagiriBuffer buffers[4];
+    uint8_t* bytes = NULL;
+    uint32_t size = 0;
+
+    /* vfog off: the lit program is captured but the bank 3 mute metadata is not. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 0;
+    setup_objects();
+    setup_vfog_program(VFOG_LIT_HASH_A);
+    guest_fill_words(TEST_FOLIAGE_BANK3, bank3_size, 0x5A5A5A5Au);
+    build_vfog_frame(buffers, TEST_PROG_LIT, TEST_FOLIAGE_BANK3, bank3_size);
+    CHECK(asagiri_effects_prepare_submission(buffers, 4u, &state) == 1);
+    CHECK(state.vfog_lit.valid == 1);
+    CHECK(state.vfog_lit.bank3_valid == 0);
+    CHECK(asagiri_effects_build_vfog_mute(&state, &bytes, &size) == 0);
+    CHECK(bytes == NULL && size == 0);
+    free_buffers(buffers, 4u);
+
+    /* Not a lit program: the vfog inputs and the bank 3 mute metadata stay clear. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    setup_objects();
+    setup_vfog_program(0x123456789ABCDEF0ull);
+    guest_fill_words(TEST_FOLIAGE_BANK3, bank3_size, 0x5A5A5A5Au);
+    build_vfog_frame(buffers, TEST_PROG_LIT, TEST_FOLIAGE_BANK3, bank3_size);
+    CHECK(asagiri_effects_prepare_submission(buffers, 4u, &state) == 1);
+    CHECK(state.vfog_lit.valid == 0);
+    CHECK(state.vfog_lit.bank3_valid == 0);
+    free_buffers(buffers, 4u);
+
+    /* Bank 3 shorter than 1040 bytes: no mute metadata. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    setup_objects();
+    setup_vfog_program(VFOG_LIT_HASH_A);
+    guest_fill_words(TEST_FOLIAGE_BANK3, 1040u, 0x5A5A5A5Au);
+    build_vfog_frame(buffers, TEST_PROG_LIT, TEST_FOLIAGE_BANK3, 1039u);
+    CHECK(asagiri_effects_prepare_submission(buffers, 4u, &state) == 1);
+    CHECK(state.vfog_lit.bank3_valid == 0);
+    free_buffers(buffers, 4u);
+
+    /* Host allocation failure: clean return, no warning latch change of the fallback. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    setup_objects();
+    setup_vfog_program(VFOG_LIT_HASH_A);
+    guest_fill_words(TEST_FOLIAGE_BANK3, bank3_size, 0x5A5A5A5Au);
+    build_vfog_frame(buffers, TEST_PROG_LIT, TEST_FOLIAGE_BANK3, bank3_size);
+    CHECK(asagiri_effects_prepare_submission(buffers, 4u, &state) == 1);
+    CHECK(state.vfog_lit.bank3_valid == 1);
+    bytes = (uint8_t*)(uintptr_t)1;
+    size = 1u;
+    mock_alloc_calls = 0;
+    mock_fail_alloc_at = 1;
+    CHECK(asagiri_effects_build_vfog_mute(&state, &bytes, &size) == 0);
+    mock_fail_alloc_at = 0;
+    CHECK(bytes == NULL && size == 0);
+    CHECK(nvn_asagiri_fallen_back() == 0);
+    free_buffers(buffers, 4u);
+}
+
+static AsagiriEffectFrameState make_vfog_state(void) {
+    AsagiriEffectFrameState st;
+    memset(&st, 0, sizeof st);
+    st.valid = 1;
+    st.vfog_on = 1;
+    st.scene_color_format = VK_FORMAT_R8G8B8A8_UNORM;
+    st.scene_depth_format = VK_FORMAT_D32_SFLOAT;
+    st.scene_width = st.scene_height = 64u;
+    st.depth_width = st.depth_height = 64u;
+    st.has_viewport = 1;
+    st.viewport[2] = 64.0f;
+    st.viewport[3] = 64.0f;
+    AsagiriEffectVfogLit* lit = &st.vfog_lit;
+    lit->valid = 1;
+    lit->c[0] = 0.25f;
+    lit->c[1] = 0.5f;
+    lit->c[2] = 0.75f;
+    lit->c[3] = 0.8f;
+    lit->e64[0] = 10.0f;
+    lit->e64[1] = 500.0f;
+    lit->e64[2] = 0.1f;
+    lit->e64[3] = 0.2f;
+    lit->e19[0] = 0.0f;
+    lit->e19[1] = 0.0f;
+    lit->e19[2] = 0.0f;
+    lit->e19[3] = 1.0f;
+    lit->m[0] = 1.0f;
+    lit->m[5] = 1.0f;
+    lit->m[10] = 1.0f;
+    lit->m[15] = 1.0f;
+    lit->floor_value = 0.5f;
+    lit->sun_dir[2] = -1.0f;
+    lit->sun_colour[0] = lit->sun_colour[1] = lit->sun_colour[2] = 1.0f;
+    lit->sun_intensity = 1.0f;
+    memcpy(lit->viewport, st.viewport, sizeof lit->viewport);
+    return st;
+}
+
+static void fill_vfog_targets(asagiri_target targets[4], uint32_t w, uint32_t h) {
+    static const char* const names[4] = {"scene_color", "scene_depth", "shadow_cascade_0", "shadow_cascade_1"};
+    for (int i = 0; i < 4; i++) {
+        targets[i] = (asagiri_target){.size = (uint32_t)sizeof(asagiri_target),
+                                      .version = ASAGIRI_INTERFACE_VERSION,
+                                      .name = names[i],
+                                      .image = 0xc001u + (uint64_t)i,
+                                      .layout = (uint32_t)VK_IMAGE_LAYOUT_GENERAL,
+                                      .width = w,
+                                      .height = h};
+    }
+}
+
+static void test_vfog_mute_readiness_gates(void) {
+    const uint32_t bank3_size = 2400u;
+    AsagiriEffectFrameState state;
+    NvnAsagiriBuffer buffers[4];
+    uint8_t* bytes = NULL;
+    uint32_t size = 0;
+
+    /* Bank 3 mute metadata is set but the lit state is not valid: the mute is refused. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    setup_objects();
+    setup_vfog_program(VFOG_LIT_HASH_A);
+    guest_fill_words(TEST_FOLIAGE_BANK3, bank3_size, 0x5A5A5A5Au);
+    build_vfog_frame(buffers, TEST_PROG_LIT, TEST_FOLIAGE_BANK3, bank3_size);
+    CHECK(asagiri_effects_prepare_submission(buffers, 4u, &state) == 1);
+    CHECK(state.vfog_on == 1 && state.vfog_lit.valid == 1 && state.vfog_lit.bank3_valid == 1);
+    state.vfog_lit.valid = 0;
+    bytes = (uint8_t*)(uintptr_t)1;
+    size = 1u;
+    CHECK(asagiri_effects_build_vfog_mute(&state, &bytes, &size) == 0);
+    CHECK(bytes == NULL && size == 0);
+    free_buffers(buffers, 4u);
+
+    /* Store return values: invalid state and full ring are refused. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    AsagiriEffectFrameState st = make_vfog_state();
+    AsagiriEffectFrameState bad = st;
+    bad.valid = 0;
+    CHECK(asagiri_effects_store_frame(9501u, 1u, &bad) == 0);
+    CHECK(asagiri_effects_store_frame(9501u, 1u, NULL) == 0);
+    CHECK(asagiri_effects_store_frame(9501u, 1u, &st) == 1);
+    for (uint32_t i = 1u; i < ASAGIRI_EFFECT_RING_SLOTS; i++)
+        CHECK(asagiri_effects_store_frame(9501u + i, 1u + i, &st) == 1);
+    CHECK(asagiri_effects_store_frame(9600u, 99u, &st) == 0);
+
+    /* Clearing by sync token zeroes the stored vfog_on; the direct point then skips the frame. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    CHECK(asagiri_effects_store_frame(9701u, 1u, &st) == 1);
+    AsagiriEffectCtx* ctx = asagiri_effects_ctx();
+    CHECK(ctx->slots[0].used == 1 && ctx->slots[0].state.vfog_on == 1);
+    asagiri_effects_clear_vfog_on(9701u);
+    CHECK(ctx->slots[0].state.vfog_on == 0);
+    const asagiri_vulkan_handle cb = (asagiri_vulkan_handle)(uintptr_t)0xcb82u;
+    mock_cmd_expected_cb = (VkCommandBuffer)(uintptr_t)cb;
+    asagiri_target targets[4];
+    fill_vfog_targets(targets, 64u, 64u);
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, targets, 2u);
+    CHECK(mock_cmd_calls == 0);
+    CHECK(asagiri_effects_store_frame(9702u, 2u, &st) == 1);
+    asagiri_effects_clear_vfog_on(9703u);
+    CHECK(ctx->slots[1].state.vfog_on == 1);
+
+    /* The direct-path disabled accessor reports the stored flag without a lock. */
+    __atomic_store_n(&g_vfog_direct.disabled, 0, __ATOMIC_RELAXED);
+    CHECK(vk_vfog_direct_disabled() == 0);
+    __atomic_store_n(&g_vfog_direct.disabled, 1, __ATOMIC_RELAXED);
+    CHECK(vk_vfog_direct_disabled() == 1);
+    __atomic_store_n(&g_vfog_direct.disabled, 0, __ATOMIC_RELAXED);
+}
+
+static void test_vfog_direct_record_and_barriers(void) {
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    const AsagiriEffectFrameState st = make_vfog_state();
+    asagiri_effects_store_frame(9001u, 1u, &st);
+    const asagiri_vulkan_handle cb = (asagiri_vulkan_handle)(uintptr_t)0xcb81u;
+    mock_cmd_expected_cb = (VkCommandBuffer)(uintptr_t)cb;
+    asagiri_target targets[4];
+    fill_vfog_targets(targets, 64u, 64u);
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, targets, 2u);
+    CHECK(mock_cmd_calls > 0 && mock_cmd_bad_cb == 0);
+    CHECK(mock_cmd_dispatch_calls == 2);
+    CHECK(mock_cmd_draw_calls == 1);
+    CHECK(mock_cmd_begin_rendering_calls == 1 && mock_cmd_end_rendering_calls == 1);
+    CHECK(mock_legacy_rec_calls == 0);
+    CHECK(mock_vk_lock_calls == 0 && mock_vk_unlock_calls == 0);
+    CHECK(no_forbidden_lock());
+    CHECK(mock_effect_vk_cmd_calls == 0);
+    CHECK(mock_effect_defer_image_calls == 0 && mock_effect_defer_call_calls == 0);
+    CHECK(mock_effect_log_calls == 0 && mock_effect_warn_calls == 0);
+    AsagiriEffectCtx* ctx = asagiri_effects_ctx();
+    CHECK(ctx->slots[0].used == 1 && ctx->slots[0].recorded == 0);
+    CHECK(ctx->slots[0].vfog_direct != NULL);
+    CHECK(ctx->slots[0].view_count == 2);
+    CHECK(ctx->slots[0].ubo_map != NULL && ctx->slots[0].ubo_used > 0);
+    CHECK(mock_effect_pool_create_calls == 1 && mock_effect_alloc_set_calls == 3);
+    CHECK(mock_effect_ubo_create_calls == 1 && mock_effect_ubo_flush_calls == 2);
+    CHECK(mock_effect_image_create_calls == 4);
+    CHECK(mock_effect_view_create_calls == 6);
+    VfogInject inject;
+    memcpy(&inject, ctx->slots[0].ubo_map, sizeof inject);
+    CHECK(inject.c[3] == st.vfog_lit.c[3]);
+    CHECK(inject.e64[0] == st.vfog_lit.e64[0] && inject.e64[1] == st.vfog_lit.e64[1]);
+    CHECK(inject.settings[3] == 1.0f);
+    CHECK(inject.history[0] == 0.5f);
+    CHECK(inject.history[1] == 0.0f);
+    const VkDeviceSize scene_off = (sizeof(VfogInject) + 255u) / 256u * 256u;
+    VfogScene scene_u;
+    memcpy(&scene_u, ctx->slots[0].ubo_map + scene_off, sizeof scene_u);
+    CHECK(scene_u.viewport[2] == 64.0f && scene_u.viewport[3] == 64.0f);
+    CHECK(scene_u.floorv[1] == 1.0f);
+    CHECK(mock_cmd_last_push_size == sizeof(VfogPush));
+    uint32_t mode = 0;
+    memcpy(&mode, mock_cmd_last_push, sizeof mode);
+    CHECK(mode == 0u);
+    const VkImage color = (VkImage)(uintptr_t)0xc001u;
+    const VkImage depth = (VkImage)(uintptr_t)0xc002u;
+    CHECK(last_layout_for(color) == VK_IMAGE_LAYOUT_GENERAL);
+    CHECK(last_layout_for(depth) == VK_IMAGE_LAYOUT_GENERAL);
+    CHECK(find_barrier(color, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, NULL));
+    CHECK(find_barrier(color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, NULL));
+    int depth_use = -1;
+    CHECK(find_barrier(depth, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &depth_use));
+    if (depth_use >= 0) {
+        CHECK(mock_barrier_aspects[depth_use] == VK_IMAGE_ASPECT_DEPTH_BIT);
+        CHECK(mock_barrier_dst_stages[depth_use] ==
+              (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT));
+        CHECK(mock_barrier_dst_access[depth_use] == VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
+    CHECK(find_barrier(depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, NULL));
+    CHECK(g_vfog_direct.density[0].img != VK_NULL_HANDLE && g_vfog_direct.density[1].img != VK_NULL_HANDLE);
+    CHECK(g_vfog_direct.integrated.img != VK_NULL_HANDLE);
+    CHECK(g_vfog_direct.fallback.img != VK_NULL_HANDLE && g_vfog_direct.fallback.view != VK_NULL_HANDLE);
+    CHECK(g_vfog_direct.fallback.init == 1);
+    CHECK(mock_cmd_clear_depth_calls == 1);
+    CHECK(mock_cmd_clear_depth_image == g_vfog_direct.fallback.img);
+    CHECK(mock_cmd_clear_depth_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    CHECK(mock_cmd_clear_depth_value == 1.0f);
+    CHECK(mock_cmd_clear_depth_aspect == VK_IMAGE_ASPECT_DEPTH_BIT);
+    CHECK(find_barrier(g_vfog_direct.fallback.img, VK_IMAGE_LAYOUT_UNDEFINED,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, NULL));
+    int fallback_use = -1;
+    CHECK(find_barrier(g_vfog_direct.fallback.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &fallback_use));
+    if (fallback_use >= 0) {
+        CHECK(mock_barrier_aspects[fallback_use] == VK_IMAGE_ASPECT_DEPTH_BIT);
+        CHECK(mock_barrier_dst_stages[fallback_use] ==
+              (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT));
+        CHECK(mock_barrier_dst_access[fallback_use] == VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
+    int fallback_views = 0;
+    for (int i = 0; i < mock_effect_view_create_calls && i < (int)MOCK_EFFECT_VIEW_HISTORY_MAX; i++) {
+        if (mock_effect_view_images[i] != g_vfog_direct.fallback.img) continue;
+        fallback_views++;
+        CHECK(mock_effect_view_aspects[i] == VK_IMAGE_ASPECT_DEPTH_BIT);
+    }
+    CHECK(fallback_views == 1);
+    CHECK(g_vfog_direct.inject_frames == 1 && g_vfog_direct.cur == 0);
+    CHECK(g_vfog_direct.have_history == 1);
+}
+
+static void test_vfog_direct_guards(void) {
+    asagiri_target all[4];
+    fill_vfog_targets(all, 64u, 64u);
+    const asagiri_vulkan_handle cb = (asagiri_vulkan_handle)(uintptr_t)0xcb91u;
+    mock_cmd_expected_cb = (VkCommandBuffer)(uintptr_t)cb;
+    const AsagiriEffectFrameState st = make_vfog_state();
+
+    /* Missing scene_color. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    asagiri_effects_store_frame(9201u, 1u, &st);
+    const asagiri_target no_color[3] = {all[1], all[2], all[3]};
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, no_color, 3u);
+    CHECK(mock_cmd_calls == 0 && mock_effect_log_calls == 1 && mock_effect_warn_calls == 1);
+    CHECK(strstr(mock_effect_last_log, "scene_color") != NULL);
+    CHECK(nvn_asagiri_fallen_back() == 0);
+
+    /* Missing scene_depth. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    asagiri_effects_store_frame(9202u, 2u, &st);
+    const asagiri_target no_depth[3] = {all[0], all[2], all[3]};
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, no_depth, 3u);
+    CHECK(mock_cmd_calls == 0 && mock_effect_log_calls == 1 && mock_effect_warn_calls == 1);
+    CHECK(strstr(mock_effect_last_log, "scene_depth") != NULL);
+    CHECK(nvn_asagiri_fallen_back() == 0);
+
+    /* Zero image. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    asagiri_effects_store_frame(9203u, 3u, &st);
+    asagiri_target zero_image[4];
+    memcpy(zero_image, all, sizeof zero_image);
+    zero_image[0].image = 0;
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, zero_image, 2u);
+    CHECK(mock_cmd_calls == 0 && mock_effect_log_calls == 1 && mock_effect_warn_calls == 1);
+    CHECK(strstr(mock_effect_last_log, "no image") != NULL);
+    CHECK(nvn_asagiri_fallen_back() == 0);
+
+    /* Zero extent. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    asagiri_effects_store_frame(9204u, 4u, &st);
+    asagiri_target zero_extent[4];
+    memcpy(zero_extent, all, sizeof zero_extent);
+    zero_extent[1].width = 0;
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, zero_extent, 2u);
+    CHECK(mock_cmd_calls == 0 && mock_effect_log_calls == 1 && mock_effect_warn_calls == 1);
+    CHECK(strstr(mock_effect_last_log, "no extent") != NULL);
+    CHECK(nvn_asagiri_fallen_back() == 0);
+
+    /* Mismatched extents: the record refuses before any command or object. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    asagiri_effects_store_frame(9205u, 5u, &st);
+    asagiri_target mismatch[4];
+    memcpy(mismatch, all, sizeof mismatch);
+    mismatch[1].width = 32u;
+    mismatch[1].height = 32u;
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, mismatch, 2u);
+    CHECK(mock_cmd_calls == 0 && mock_effect_log_calls == 1 && mock_effect_warn_calls == 1);
+    CHECK(mock_effect_view_create_calls == 0 && mock_effect_alloc_set_calls == 0);
+    CHECK(strstr(mock_effect_last_log, "different sizes") != NULL);
+    CHECK(nvn_asagiri_fallen_back() == 0);
+
+    /* Aliased images: refused before any barrier or command. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    asagiri_effects_store_frame(9206u, 6u, &st);
+    asagiri_target aliased[4];
+    memcpy(aliased, all, sizeof aliased);
+    aliased[1].image = aliased[0].image;
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, aliased, 2u);
+    CHECK(mock_cmd_calls == 0 && mock_effect_log_calls == 1 && mock_effect_warn_calls == 1);
+    CHECK(mock_cmd_barrier_calls == 0);
+    CHECK(strstr(mock_effect_last_log, "share one image") != NULL);
+    CHECK(nvn_asagiri_fallen_back() == 0);
+
+    /* Frame state captured with vfog off: no command, even if the setting is now on. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    AsagiriEffectFrameState off_st = st;
+    off_st.vfog_on = 0;
+    asagiri_effects_store_frame(9207u, 7u, &off_st);
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, all, 2u);
+    CHECK(mock_cmd_calls == 0 && mock_effect_log_calls == 0 && mock_effect_warn_calls == 0);
+    CHECK(nvn_asagiri_fallen_back() == 0);
+
+    /* Absent frame state: one warning and no command. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, all, 2u);
+    CHECK(mock_cmd_calls == 0 && mock_effect_log_calls == 1 && mock_effect_warn_calls == 1);
+    CHECK(strstr(mock_effect_last_log, "no captured frame state") != NULL);
+    CHECK(nvn_asagiri_fallen_back() == 0);
+
+    /* Missing shadow cascades: the fog is still recorded without the cascade flags. */
+    AsagiriEffectFrameState cascade_st = st;
+    cascade_st.vfog_lit.cascade_ok = 1;
+    for (int i = 0; i < 2; i++) {
+        cascade_st.vfog_lit.cascade_m[i][0] = 1.0f;
+        cascade_st.vfog_lit.cascade_m[i][5] = 1.0f;
+        cascade_st.vfog_lit.cascade_m[i][10] = 1.0f;
+        cascade_st.vfog_lit.cascade_m[i][15] = 1.0f;
+        cascade_st.vfog_map[i].valid = 1;
+        cascade_st.vfog_map[i].format = VK_FORMAT_D32_SFLOAT;
+        cascade_st.vfog_map[i].width = 64u;
+        cascade_st.vfog_map[i].height = 64u;
+        cascade_st.vfog_map[i].viewport[2] = 64.0f;
+        cascade_st.vfog_map[i].viewport[3] = 64.0f;
+        cascade_st.vfog_map[i].depth_scale = 1.0f;
+    }
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    g_settings.volumetric_light = 1;
+    g_settings.volumetric_light_strength = 1.0f;
+    g_settings.volumetric_light_shadow = 1;
+    g_settings.shadows = 1;
+    asagiri_effects_store_frame(9210u, 10u, &cascade_st);
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, all, 2u);
+    CHECK(mock_effect_log_calls == 0 && mock_effect_warn_calls == 0);
+    CHECK(mock_cmd_dispatch_calls == 2 && mock_cmd_draw_calls == 1);
+    AsagiriEffectCtx* ctx = asagiri_effects_ctx();
+    VfogInject inject;
+    memcpy(&inject, ctx->slots[0].ubo_map, sizeof inject);
+    CHECK(inject.cascade_b[3] == 0.0f);
+    CHECK(nvn_asagiri_fallen_back() == 0);
+
+    /* Present cascade targets set both cascade flags and restore their layouts. */
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    g_settings.volumetric_light = 1;
+    g_settings.volumetric_light_strength = 1.0f;
+    g_settings.volumetric_light_shadow = 1;
+    g_settings.shadows = 1;
+    asagiri_effects_store_frame(9211u, 11u, &cascade_st);
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, all, 4u);
+    CHECK(mock_effect_log_calls == 0 && mock_effect_warn_calls == 0);
+    CHECK(mock_cmd_dispatch_calls == 2 && mock_cmd_draw_calls == 1);
+    ctx = asagiri_effects_ctx();
+    memcpy(&inject, ctx->slots[0].ubo_map, sizeof inject);
+    CHECK(inject.cascade_b[3] == (float)(VFOG_CASCADE_FLAG_MAP0 | VFOG_CASCADE_FLAG_MAP1));
+    CHECK(last_layout_for((VkImage)(uintptr_t)0xc003u) == VK_IMAGE_LAYOUT_GENERAL);
+    CHECK(last_layout_for((VkImage)(uintptr_t)0xc004u) == VK_IMAGE_LAYOUT_GENERAL);
+    CHECK(nvn_asagiri_fallen_back() == 0);
+}
+
+static void test_vfog_direct_slot_retire(void) {
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    g_settings.volumetric_light = 1;
+    g_settings.volumetric_light_strength = 1.0f;
+    g_settings.volumetric_light_shafts = 1;
+    g_settings.volumetric_light_shaft_strength = 1.0f;
+    g_settings.volumetric_light_shaft_saturation = 0.5f;
+    AsagiriEffectFrameState st = make_vfog_state();
+    st.vfog_lit.m[11] = -1.0f;
+    st.vfog_sky.valid = 1;
+    st.vfog_sky.sun_dir[2] = -1.0f;
+    asagiri_effects_store_frame(9301u, 1u, &st);
+    asagiri_target targets[4];
+    fill_vfog_targets(targets, 64u, 64u);
+    const asagiri_vulkan_handle cb = (asagiri_vulkan_handle)(uintptr_t)0xcba1u;
+    mock_cmd_expected_cb = (VkCommandBuffer)(uintptr_t)cb;
+    reset_effect_counters();
+    vkCmdPipelineBarrier2 = test_pipeline_barrier2;
+    vkCmdBeginRendering = test_begin_rendering;
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, targets, 2u);
+    vkCmdPipelineBarrier2 = mock_cmd_pipeline_barrier2;
+    vkCmdBeginRendering = mock_cmd_begin_rendering;
+    CHECK(mock_effect_log_calls == 0 && mock_effect_warn_calls == 0);
+    CHECK(mock_cmd_dispatch_calls == 3);
+    CHECK(mock_cmd_draw_calls == 2);
+    CHECK(mock_cmd_begin_rendering_calls == 2 && mock_cmd_end_rendering_calls == 2);
+    CHECK(mock_begin_render_seq == 2);
+    CHECK(mock_effect_image_create_calls == 5);
+    CHECK(mock_effect_view_create_calls == 7);
+    CHECK(mock_effect_alloc_set_calls == 5);
+    CHECK(mock_effect_ubo_flush_calls == 2);
+    AsagiriEffectCtx* ctx = asagiri_effects_ctx();
+    CHECK(ctx->slots[0].vfog_direct != NULL);
+    CHECK(ctx->slots[0].view_count == 2);
+    CHECK(g_vfog_direct.shaft.img != VK_NULL_HANDLE);
+    CHECK(g_vfog_direct.shaft_scene_w == 64u && g_vfog_direct.shaft_w == 32u);
+    const VkImage color_img = (VkImage)(uintptr_t)0xc001u;
+    int shaft_barrier = -1;
+    for (int i = 0; i < mock_barrier_count; i++) {
+        if (mock_barrier_images[i] == color_img &&
+            mock_barrier_old_layouts[i] == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+            mock_barrier_new_layouts[i] == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+            shaft_barrier = i;
+            CHECK(mock_barrier_aspects[i] == VK_IMAGE_ASPECT_COLOR_BIT);
+            CHECK(test_barrier_src_stages[i] == VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+            CHECK(test_barrier_src_access[i] == VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            CHECK(mock_barrier_dst_stages[i] == VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+            CHECK(mock_barrier_dst_access[i] ==
+                  (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT));
+        }
+    }
+    CHECK(shaft_barrier >= 0);
+    if (mock_begin_render_seq == 2) {
+        CHECK(shaft_barrier >= mock_begin_render_barrier_counts[0]);
+        CHECK(shaft_barrier < mock_begin_render_barrier_counts[1]);
+    }
+
+    /* submission_done destroys the slot's direct objects and borrowed target views only. */
+    reset_effect_counters();
+    asagiri_cb_submission_done(NULL, 9301u);
+    CHECK(ctx->slots[0].used == 0 && ctx->slots[0].vfog_direct == NULL);
+    CHECK(ctx->slots[0].view_count == 0);
+    CHECK(mock_effect_view_destroy_calls == 2);
+    CHECK(mock_effect_sampler_destroy_calls == 3);
+    CHECK(mock_effect_dsl_destroy_calls == 5);
+    CHECK(mock_effect_pipeline_layout_destroy_calls == 5);
+    CHECK(mock_effect_pipeline_destroy_calls == 5);
+    CHECK(mock_effect_image_destroy_calls == 0);
+    CHECK(mock_effect_defer_image_calls == 0 && mock_effect_defer_call_calls == 0);
+
+    /* Shutdown destroys the persistent volume, shaft and fallback images and their views. */
+    reset_effect_counters();
+    asagiri_effects_shutdown();
+    CHECK(mock_effect_image_destroy_calls == 5);
+    CHECK(mock_effect_view_destroy_calls == 5);
+    CHECK(g_vfog_direct.density[0].img == VK_NULL_HANDLE && g_vfog_direct.density[1].img == VK_NULL_HANDLE);
+    CHECK(g_vfog_direct.integrated.img == VK_NULL_HANDLE && g_vfog_direct.shaft.img == VK_NULL_HANDLE);
+    CHECK(g_vfog_direct.fallback.img == VK_NULL_HANDLE && g_vfog_direct.fallback.view == VK_NULL_HANDLE);
+    CHECK(mock_effect_defer_image_calls == 0 && mock_effect_defer_call_calls == 0);
+}
+
+static void test_vfog_depth_format_views(void) {
+    reset_all_effects();
+    g_settings.volumetric_fog = 1;
+    g_settings.volumetric_light = 1;
+    g_settings.volumetric_light_strength = 1.0f;
+    g_settings.volumetric_light_shadow = 1;
+    g_settings.shadows = 1;
+    AsagiriEffectFrameState st = make_vfog_state();
+    st.scene_depth_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    st.vfog_lit.cascade_ok = 1;
+    for (int i = 0; i < 2; i++) {
+        st.vfog_lit.cascade_m[i][0] = 1.0f;
+        st.vfog_lit.cascade_m[i][5] = 1.0f;
+        st.vfog_lit.cascade_m[i][10] = 1.0f;
+        st.vfog_lit.cascade_m[i][15] = 1.0f;
+        st.vfog_map[i].valid = 1;
+        st.vfog_map[i].format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        st.vfog_map[i].width = 64u;
+        st.vfog_map[i].height = 64u;
+        st.vfog_map[i].viewport[2] = 64.0f;
+        st.vfog_map[i].viewport[3] = 64.0f;
+        st.vfog_map[i].depth_scale = 1.0f;
+    }
+    asagiri_effects_store_frame(9401u, 1u, &st);
+    const asagiri_vulkan_handle cb = (asagiri_vulkan_handle)(uintptr_t)0xcbb1u;
+    mock_cmd_expected_cb = (VkCommandBuffer)(uintptr_t)cb;
+    asagiri_target targets[4];
+    fill_vfog_targets(targets, 64u, 64u);
+    reset_effect_counters();
+    asagiri_cb_effect_point(NULL, "post_lit_vfog", cb, targets, 4u);
+    CHECK(mock_effect_log_calls == 0 && mock_effect_warn_calls == 0);
+    CHECK(mock_cmd_draw_calls == 1);
+    const VkImage depths[3] = {(VkImage)(uintptr_t)0xc002u, (VkImage)(uintptr_t)0xc003u,
+                               (VkImage)(uintptr_t)0xc004u};
+    for (int d = 0; d < 3; d++) {
+        int views = 0;
+        for (int i = 0; i < mock_effect_view_create_calls && i < (int)MOCK_EFFECT_VIEW_HISTORY_MAX; i++) {
+            if (mock_effect_view_images[i] != depths[d]) continue;
+            views++;
+            CHECK(mock_effect_view_aspects[i] == VK_IMAGE_ASPECT_DEPTH_BIT);
+        }
+        CHECK(views == 1);
+        int bi = -1;
+        CHECK(find_barrier(depths[d], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bi));
+        if (bi >= 0)
+            CHECK(mock_barrier_aspects[bi] == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+    }
+}
+
+static void test_vfog_setting_follows_submission(void) {
+    const uint32_t bank3_size = 2400u;
+    reset_all_effects();
+    setup_objects();
+    setup_vfog_program(VFOG_LIT_HASH_A);
+    guest_fill_words(TEST_FOLIAGE_BANK3, bank3_size, 0x5A5A5A5Au);
+    NvnAsagiriBuffer buffers[4];
+    AsagiriEffectFrameState state;
+    uint8_t* bytes = NULL;
+    uint32_t size = 0;
+
+    g_settings.volumetric_fog = 0;
+    build_vfog_frame(buffers, TEST_PROG_LIT, TEST_FOLIAGE_BANK3, bank3_size);
+    CHECK(asagiri_effects_prepare_submission(buffers, 4u, &state) == 1);
+    CHECK(state.vfog_on == 0 && state.vfog_lit.bank3_valid == 0);
+    CHECK(asagiri_effects_build_vfog_mute(&state, &bytes, &size) == 0);
+    free_buffers(buffers, 4u);
+
+    /* The next submission sees the new setting without a legacy present call. */
+    g_settings.volumetric_fog = 1;
+    build_vfog_frame(buffers, TEST_PROG_LIT, TEST_FOLIAGE_BANK3, bank3_size);
+    CHECK(asagiri_effects_prepare_submission(buffers, 4u, &state) == 1);
+    CHECK(state.vfog_on == 1 && state.vfog_lit.bank3_valid == 1 && state.post_lit == 1);
+    bytes = (uint8_t*)(uintptr_t)1;
+    size = 1u;
+    CHECK(asagiri_effects_build_vfog_mute(&state, &bytes, &size) == 1);
+    CHECK(bytes != NULL && size == bank3_size);
+    free(bytes);
+    free_buffers(buffers, 4u);
+
+    g_settings.volumetric_fog = 0;
+    build_vfog_frame(buffers, TEST_PROG_LIT, TEST_FOLIAGE_BANK3, bank3_size);
+    CHECK(asagiri_effects_prepare_submission(buffers, 4u, &state) == 1);
+    CHECK(state.vfog_on == 0 && state.vfog_lit.bank3_valid == 0);
+    free_buffers(buffers, 4u);
+}
+
 static void test_prelit_dispatch_gate(void) {
     reset_all_effects();
     reset_global_ao();
@@ -1837,6 +2578,9 @@ static void test_prepare_effect_lists(void) {
         reset_all_effects();
         g_settings.ambient_occlusion = mode == 3 ? AO_MODE_XEGTAO : 0;
         g_settings.foliage_light = mode == 1;
+        /* A stale legacy fog latch must not suppress a native fog-only submission. */
+        g_vfog.setting_valid = 1;
+        g_vfog.setting_on = 0;
         g_settings.volumetric_fog = mode == 2;
         g_asagiri_effects_prelit_override = 0;
         setup_objects();
@@ -1893,6 +2637,7 @@ static void test_prepare_effect_lists(void) {
         free_buffers(scratch, 5);
         free_buffers(source, 5);
     }
+    g_vfog.setting_valid = 0;
 }
 
 static void test_typed_bind_validation(void) {
@@ -1962,6 +2707,14 @@ int main(void) {
     test_composite_learning();
     test_foliage_vfog_splice_and_direct();
     test_foliage_errors();
+    test_vfog_mute_capture_and_build();
+    test_vfog_mute_refusals();
+    test_vfog_mute_readiness_gates();
+    test_vfog_direct_record_and_barriers();
+    test_vfog_direct_guards();
+    test_vfog_direct_slot_retire();
+    test_vfog_depth_format_views();
+    test_vfog_setting_follows_submission();
     test_prelit_dispatch_gate();
     test_submission_done_retires_slot();
     test_pipelined_slots_and_slot_views();

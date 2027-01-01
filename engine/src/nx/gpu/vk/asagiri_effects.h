@@ -13,6 +13,8 @@
 #define ASAGIRI_EFFECT_RING_SLOTS 8u
 #define ASAGIRI_EFFECT_SLOT_VIEW_MAX 16u
 #define ASAGIRI_EFFECT_UBO_BYTES 65536u
+#define ASAGIRI_EFFECT_VFOG_MUTE_MAX 65536u
+#define ASAGIRI_EFFECT_BIND_STAGE_FRAGMENT 1u
 #define ASAGIRI_EFFECT_CALLBACK_TARGET_MAX 32u
 #define ASAGIRI_EFFECT_CASCADE_MAX 2u
 #define ASAGIRI_EFFECT_HASH_CACHE 64u
@@ -79,6 +81,9 @@ typedef struct {
     uint64_t hash;
     uint8_t cascade_ok;
     uint8_t valid;
+    uint64_t bank3_addr;
+    uint32_t bank3_size;
+    uint8_t bank3_valid;
 } AsagiriEffectVfogLit;
 
 /* The sky draw's disc direction from its vertex bank 3. */
@@ -122,6 +127,7 @@ typedef struct {
     uint8_t has_gbuffer_normal;
     uint8_t pre_lit;
     uint8_t post_lit;
+    uint8_t vfog_on; /* g_settings.volumetric_fog loaded once per submission */
     uint8_t valid;
 } AsagiriEffectFrameState;
 
@@ -163,6 +169,7 @@ typedef struct {
 
 struct AoDirectSlot;
 struct FoliageDirectSlot;
+struct VfogDirectSlot;
 
 /* One cached fragment program hash, keyed by the program record that gave its code. */
 typedef struct {
@@ -190,6 +197,7 @@ typedef struct {
     uint32_t view_count;
     struct AoDirectSlot* ao_direct;
     struct FoliageDirectSlot* foliage_direct;
+    struct VfogDirectSlot* vfog_direct;
 } AsagiriEffectSlot;
 
 typedef struct {
@@ -213,11 +221,18 @@ int asagiri_effects_enabled(void);
    Fills out_state for the later asagiri_effects_store_frame call. 1 when the scan finished (also when it emitted
    nothing), 0 when an allocation failed (buffers stay unchanged and one warning is logged). */
 int asagiri_effects_prepare_submission(NvnAsagiriBuffer* buffers, uint32_t count, AsagiriEffectFrameState* out_state);
-/* Stores the frame state of one accepted submission in the ring, keyed by sync_token and frame_number. */
-void asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state);
+/* Stores the frame state of one accepted submission in the ring, keyed by sync_token and frame_number. 1 when
+   stored; 0 for a NULL or invalid state or a full ring. */
+int asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, const AsagiriEffectFrameState* state);
+/* Clears vfog_on of the stored slot of sync_token. Takes only g_asagiri_effect_lock. */
+void asagiri_effects_clear_vfog_on(uint64_t sync_token);
+/* Builds a host copy of the lit draw's bank 3 with its alpha zeroed for the v5 submission override. 1 with a
+   calloc'd *out_bytes of *out_size bytes; 0 with both set to NULL/0 and one warning on a refusal or allocation
+   failure. Reads guest memory only; takes no lock and calls no library function. */
+int asagiri_effects_build_vfog_mute(const AsagiriEffectFrameState* state, uint8_t** out_bytes, uint32_t* out_size);
 /* Marks the submission slot of sync_token recorded, when its command buffers are ready for submission. */
 void asagiri_effects_mark_recorded(uint64_t sync_token);
-/* Retires the submission slot of sync_token: destroys its direct AO and foliage state and views, resets its
+/* Retires the submission slot of sync_token: destroys its direct AO, foliage and vfog state and views, resets its
    descriptor pool and uniform ring. */
 void asagiri_effects_retire_submission(uint64_t sync_token);
 /* Dispatches one Asagiri effect point to the direct-CB adapters. Unknown point names are ignored. */
