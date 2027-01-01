@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nx/gpu/vk/debug_stats.h"
+#include "common/utilities/build_info.h"
 #include "nx/gpu/vk/scale.h"
 #include "nx/runtime/ini.h"
 #include "nx/runtime/options.h"
@@ -46,6 +47,8 @@ int plat_thread(PThreadFn fn, void* arg, size_t stack) { return (void)fn, (void)
 void plat_sleep_ns(i64 ns) { (void)ns; }
 void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }
+u64 plat_ns(void) { return 0; }
+const char* snx_build_commit(void) { return "test"; }
 
 /* ---- the tables ---- */
 static int g_showcase, g_fullscreen = 1, g_language, g_vsync = 1, g_aniso, g_resolution = 1;
