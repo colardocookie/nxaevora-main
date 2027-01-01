@@ -100,10 +100,17 @@ static void test_note_atomic_store(const void* ptr);
 static const char* p2_switch;
 static const char* p2_value;
 static int p2_test_mode;
+static unsigned bridge_pair;
 static char* fixture_env(const char* key) {
     if (p2_test_mode == 2) return !strcmp(key, "SNX_ARCEUS_ASAGIRI_TEXEL_DEFER") ? (char*)p2_value : NULL;
     if (!p2_test_mode) return getenv(key);
     if (p2_switch && !strcmp(key, p2_switch)) return (char*)p2_value;
+    if (p2_test_mode == 7) {
+        if (!strcmp(key, "SNX_ARCEUS_ASAGIRI_W26_SCRATCH_KEEP")) return bridge_pair & 1 ? "1" : "0";
+        if (!strcmp(key, "SNX_ARCEUS_ASAGIRI_W26_PENDING_RADIX")) return bridge_pair & 2 ? "1" : "0";
+        if (!strcmp(key, "SNX_ARCEUS_ASAGIRI_PROFILE") || !strcmp(key, "SNX_ARCEUS_PERF_TIMES")) return "1";
+        return NULL;
+    }
     if (p2_test_mode == 6) return !strcmp(key, "SNX_ARCEUS_ASAGIRI_W26_PENDING_RADIX") ? "1" : NULL;
     if (p2_test_mode == 5) return !strcmp(key, "SNX_ARCEUS_ASAGIRI_W26_SCRATCH_KEEP") ? "1" : NULL;
     if (p2_test_mode == 4 && !strcmp(key, "SNX_ARCEUS_ASAGIRI_W26_BRIDGE_DIAG")) return "1";
@@ -691,8 +698,8 @@ static void test_bridge_start(void) {
         CHECK(nvn_asagiri_start() && !g_pending_radix);
         nvn_asagiri_shutdown();
     }
-    for (unsigned i = 0; i <= sizeof conflicts / sizeof *conflicts; ++i) {
-        p2_switch = i ? conflicts[i - 1] : scratch;
+    for (unsigned i = 0; i < sizeof conflicts / sizeof *conflicts; ++i) {
+        p2_switch = conflicts[i];
         p2_value = "1";
         setup_start_mocks();
         CHECK(nvn_asagiri_start() && !g_pending_radix && !g_asagiri_scratch_keep && !bridge_diag.on);
@@ -704,6 +711,32 @@ static void test_bridge_start(void) {
         CHECK(nvn_asagiri_start() && !!g_pending_radix == (ASAGIRI_INTERFACE_VERSION >= 5u));
         nvn_asagiri_shutdown();
         CHECK(!g_pending_radix);
+    }
+    p2_test_mode = 7;
+    p2_switch = NULL;
+    for (int pair = 3; pair >= 0; --pair) {
+        bridge_pair = (unsigned)pair;
+        setup_start_mocks();
+        CHECK(nvn_asagiri_start() && !bridge_diag.on);
+        CHECK(g_asagiri_scratch_keep == (ASAGIRI_INTERFACE_VERSION == 5u && (pair & 1)));
+        CHECK(!!g_pending_radix == (ASAGIRI_INTERFACE_VERSION == 5u && (pair & 2)));
+        nvn_asagiri_shutdown();
+        CHECK(!g_asagiri_scratch_keep && !g_pending_radix);
+    }
+    bridge_pair = 3;
+    const struct { const char *key, *value; } veto[] = {
+        {"SNX_ARCEUS_ASAGIRI_W26_BRIDGE_DIAG", "1"}, {"SNX_ARCEUS_W26_JOIN", "1"},
+        {"SNX_ARCEUS_W25_COUNT", "1"}, {"SNX_ARCEUS_W24_CV", "1"},
+        {"ASAGIRI_W26_PIN_EPOCH_DIAG", "1"}, {"SNX_ARCEUS_ASAGIRI_W26_PIN_EPOCH_DIAG", "1"},
+        {"SNX_ARCEUS_ASAGIRI_WW_BUFFERS", "1"}, {"SNX_ARCEUS_ASAGIRI_W26_BRIDGE_DIAG", "01"},
+        {scratch, "01"}, {"SNX_ARCEUS_ASAGIRI_W26_PENDING_RADIX", "01"}
+    };
+    for (unsigned i = 0; i < sizeof veto / sizeof *veto; ++i) {
+        p2_switch = veto[i].key;
+        p2_value = veto[i].value;
+        setup_start_mocks();
+        CHECK(nvn_asagiri_start() && !g_asagiri_scratch_keep && !g_pending_radix && !bridge_diag.on);
+        nvn_asagiri_shutdown();
     }
     p2_switch = NULL;
     g_nvn_asagiri_lazy_watch = 0;
