@@ -186,8 +186,10 @@ bool ComboItems(int* index, const char* const* items, int count, const int* disa
 
 // Draws the last count samples of ms in a primary line, a dashed reference
 // line at target_ms with its value at the right end, and each sample above
-// 1.5 x target_ms in the error color. It takes no input.
-void FrameTimeGraph(const char* id, const float* ms, int count, float target_ms, ImVec2 size);
+// 1.5 x target_ms in the error color. It takes no input. A scale above 0
+// overrides the theme scale for its sizes and text; 0 uses the theme scale.
+void FrameTimeGraph(const char* id, const float* ms, int count, float target_ms, ImVec2 size,
+                    float scale = 0.0f);
 
 // An MD3 outlined text field of the dropdown height, the same look as the
 // number field. A click, Enter or A starts the edit. Enter or a loss of focus
@@ -275,8 +277,10 @@ enum class RingGaugeSize { kDetailed, kCompact };
 
 // Draws a ring gauge: an outline_variant track, a round-capped value arc in
 // color for the clamped fraction, and percent_text centered when not NULL.
-// The diameter is kRingGaugeDiameterPx or kRingGaugeCompactDiameterPx.
-void RingGauge(float fraction, RingGaugeSize size, ImU32 color, const char* percent_text = nullptr);
+// The diameter is kRingGaugeDiameterPx or kRingGaugeCompactDiameterPx. A scale
+// above 0 overrides the theme scale for its sizes and text; 0 uses the theme scale.
+void RingGauge(float fraction, RingGaugeSize size, ImU32 color, const char* percent_text = nullptr,
+               float scale = 0.0f);
 
 // The segmented bar sizes in px at 1080p: the mockup's 7 px bar, 4 px corner
 // and 2 px budget tick with 2 px overhang and 1 px corner.
@@ -319,9 +323,10 @@ inline float BudgetTickOffset(float fraction, float width) {
 // Draws a horizontal bar of count segments in the given colors on a
 // surface_container_high track with rounded ends. A budget_tick of 0 or more
 // draws a primary marker at that clamped fraction; a negative value draws
-// none. fractions and colors each hold count entries.
+// none. fractions and colors each hold count entries. A scale above 0
+// overrides the theme scale for its sizes; 0 uses the theme scale.
 void SegmentedBar(const float* fractions, const ImU32* colors, int count, float width,
-                  float budget_tick = -1.0f);
+                  float budget_tick = -1.0f, float scale = 0.0f);
 
 // The section header sizes in px at 1080p: the mockup's 3x13 px accent bar
 // with 2 px corner, 7 px accent gap, 8 px title-meta gap and 5 px bottom gap.
@@ -371,7 +376,9 @@ inline SectionHeaderLayout LayoutSectionHeader(float x, float y, float width, fl
 // Draws a section header: a 3 px accent bar in accent_color, the title in
 // label_large on_surface, and optional meta right-aligned in label_medium
 // on_surface_variant. Reserves width x (height + kSectionHeaderBottomPx).
-void SectionHeader(const char* title, const char* meta, ImU32 accent_color);
+// A scale above 0 overrides the theme scale for its sizes and text; 0 uses
+// the theme scale.
+void SectionHeader(const char* title, const char* meta, ImU32 accent_color, float scale = 0.0f);
 
 // Opens the dialog of this id. BeginPopupModal with the MD3 dialog look.
 void DialogOpen(const char* id);

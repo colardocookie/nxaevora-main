@@ -87,8 +87,23 @@ void FormatRenderValue(char* out, size_t size, int upscaler, int quality, int in
 void FormatUpscalerValue(char* out, size_t size, int upscaler, int quality);
 // The place of each shown overlay. The HUD is at the top middle, a top corner
 // overlay moves down by its height and the gap, and two overlays in one corner
-// stack with the gap between them (the bottom corners upward).
+// stack with the gap between them (the bottom corners upward). The performance
+// overlay width is clamped to screen_w - 2 * margin.
 OverlayPlacement PlaceOverlays(const OverlayPlacementInput& in);
+
+// Returns "CPU-bound" or "GPU-bound" from the higher load, or NULL when either
+// load is unknown (-1).
+const char* BoundBadge(int cpu_load, int gpu_load);
+// Formats an int with format, or an em dash when value is -1 or less.
+void FormatDashedInt(char* out, size_t size, int value, const char* format);
+// Formats a non-negative tenths value with an optional unit, or an em dash.
+void FormatDashedTenths(char* out, size_t size, float value, const char* unit);
+// Formats megabytes as "%.1f GB", or an em dash when negative.
+void FormatGbTenths(char* out, size_t size, int megabytes);
+// Formats a used/total megabyte pair as "%.1f GB / %.1f GB", or an em dash.
+void FormatGbPair(char* out, size_t size, int used_megabytes, int total_megabytes);
+// Formats seconds as HH:MM:SS, or an em dash when negative or not finite.
+void FormatUptime(char* out, size_t size, float seconds);
 
 // The rows of a performance level: Off 0, Minimal 1, Standard 3, Detailed 9
 // (10 while the Upscaler row shows).

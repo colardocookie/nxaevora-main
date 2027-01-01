@@ -17,7 +17,7 @@ namespace debug_overlay {
 // The draw lists of the overlay windows that Draw made in this frame. They stay
 // valid until the next frame starts.
 struct OverlayDrawLists {
-    static constexpr int kMaxCount = 3;
+    static constexpr int kMaxCount = 5;
     ImDrawList* lists[kMaxCount];
     int count;
 };

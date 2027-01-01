@@ -4,6 +4,7 @@
 
 #include "nx/gpu/vk/debug_overlays_layout.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -16,6 +17,7 @@ namespace {
 
 const char kMiddleDot[] = "\xC2\xB7";
 const char* const kUnknownValue = "\xE2\x80\x94"; // em dash
+constexpr double kMiBPerGiB = 1024.0;
 constexpr char kCutMark[] = "...";
 constexpr size_t kCutMarkLength = sizeof(kCutMark) - 1;
 constexpr size_t kHudItemMax = 127;
@@ -185,10 +187,14 @@ OverlayPlacement PlaceOverlays(const OverlayPlacementInput& in) {
     const float hud_bottom = out.hud.y + out.hud.h + in.gap;
 
     const bool same_corner = in.perf_shown && in.input_shown && in.perf_corner == in.input_corner;
+    float perf_w = in.perf_w;
+    const float perf_limit = in.screen_w - 2.0f * in.margin;
+    if (!(perf_w <= perf_limit)) perf_w = perf_limit;
+    if (!(perf_w > 0.0f)) perf_w = 0.0f;
     if (in.perf_shown) {
-        out.perf.w = in.perf_w;
+        out.perf.w = perf_w;
         out.perf.h = in.perf_h;
-        out.perf.x = x_for(in.perf_corner, in.perf_w);
+        out.perf.x = x_for(in.perf_corner, perf_w);
         out.perf.y = IsTop(in.perf_corner) ? in.margin : in.screen_h - in.margin - in.perf_h;
     }
     if (in.input_shown) {
@@ -220,6 +226,66 @@ OverlayPlacement PlaceOverlays(const OverlayPlacementInput& in) {
         out.input.y = hud_bottom;
     }
     return out;
+}
+
+const char* BoundBadge(int cpu_load, int gpu_load) {
+    if (cpu_load < 0 || gpu_load < 0) return nullptr;
+    return cpu_load >= gpu_load ? "CPU-bound" : "GPU-bound";
+}
+
+void FormatDashedInt(char* out, size_t size, int value, const char* format) {
+    if (out == nullptr || size == 0) return;
+    if (value < 0 || format == nullptr) {
+        std::snprintf(out, size, "%s", kUnknownValue);
+        return;
+    }
+    std::snprintf(out, size, format, value);
+}
+
+void FormatDashedTenths(char* out, size_t size, float value, const char* unit) {
+    if (out == nullptr || size == 0) return;
+    if (!std::isfinite(value) || value < 0.0f) {
+        std::snprintf(out, size, "%s", kUnknownValue);
+        return;
+    }
+    if (unit != nullptr && unit[0] != '\0')
+        std::snprintf(out, size, "%.1f %s", static_cast<double>(value), unit);
+    else
+        std::snprintf(out, size, "%.1f", static_cast<double>(value));
+}
+
+void FormatGbTenths(char* out, size_t size, int megabytes) {
+    if (out == nullptr || size == 0) return;
+    if (megabytes < 0) {
+        std::snprintf(out, size, "%s", kUnknownValue);
+        return;
+    }
+    std::snprintf(out, size, "%.1f GB", static_cast<double>(megabytes) / kMiBPerGiB);
+}
+
+void FormatGbPair(char* out, size_t size, int used_megabytes, int total_megabytes) {
+    if (out == nullptr || size == 0) return;
+    if (used_megabytes < 0 || total_megabytes < 0) {
+        std::snprintf(out, size, "%s", kUnknownValue);
+        return;
+    }
+    std::snprintf(out, size, "%.1f GB / %.1f GB", static_cast<double>(used_megabytes) / kMiBPerGiB,
+                  static_cast<double>(total_megabytes) / kMiBPerGiB);
+}
+
+void FormatUptime(char* out, size_t size, float seconds) {
+    if (out == nullptr || size == 0) return;
+    if (!std::isfinite(seconds) || seconds < 0.0f) {
+        std::snprintf(out, size, "%s", kUnknownValue);
+        return;
+    }
+    const double clamped =
+        seconds < 4294967295.0 ? static_cast<double>(seconds) : 4294967295.0;
+    const unsigned total = static_cast<unsigned>(clamped);
+    const unsigned hours = total / 3600u;
+    const unsigned minutes = (total / 60u) % 60u;
+    const unsigned secs = total % 60u;
+    std::snprintf(out, size, "%02u:%02u:%02u", hours, minutes, secs);
 }
 
 } // namespace debug_overlay
