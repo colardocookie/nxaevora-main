@@ -1610,6 +1610,13 @@ int snx_main(int argc, char** argv) {
         g_nvn_w27_objs_cache = nvn_w27_flag_parse(w27_objs, &w27_bad);
         if (w27_bad) WARN("w27-objs-cache: '%s' is not 0 or 1, keeping off\n", w27_objs ? w27_objs : "");
         else if (g_nvn_w27_objs_cache) LOG("w27-objs-cache: on (shared flush lock + seqlock TLS buffer/tex cache)\n");
+        const char* w27_watch = getenv("SNX_ARCEUS_W27_WATCH_FAST");
+        const int w27_watch_on = nvn_w27_flag_parse(w27_watch, &w27_bad);
+        if (w27_bad) WARN("w27-watch-fast: '%s' is not 0 or 1, keeping off\n", w27_watch ? w27_watch : "");
+        else if (w27_watch_on) {
+            own_watch_w27_fast_set(1);
+            LOG("w27-watch-fast: on (64B subline fast-miss up to 4 KiB + lock-free overlaps)\n");
+        }
     }
     kernel_profile_name = kernel_sdk_name;
     kernel_profile_current = kthread_cur;
