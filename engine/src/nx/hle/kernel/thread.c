@@ -113,9 +113,9 @@ static void core_wait_sample(u32 ix, int preempt, u64 dt) {
         __atomic_fetch_add(&g_host.thread.profile.pre_n, 1u, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_host.thread.profile.pre_ns, dt, __ATOMIC_RELAXED);
     }
-    const int slot = __atomic_load_n(&g_host.thread.prof_slot[ix - 1u], __ATOMIC_RELAXED);
-    if (slot) {
-        ThreadTimes* p = &g_host.thread.profile.threads[slot - 1];
+    const int slot = kernel_profile_cached(ix - 1u);
+    if (slot >= 0) {
+        ThreadTimes* p = &g_host.thread.profile.threads[slot];
         __atomic_fetch_add(&p->core_n, 1u, __ATOMIC_RELAXED);
         __atomic_fetch_add(&p->core_ns, dt, __ATOMIC_RELAXED);
     }
@@ -354,6 +354,9 @@ void kthread_set_self_handle(KThread* t, u32 handle) {
 
 /* Rebuild host-only self_handle map from g_hle.kernel.htab after save-state load (GB1). */
 void kthread_rebuild_self_handles(void) {
+    /* Restore runs quiescent. Discard both sets of samples before reusing worker identities. */
+    if (kernel_profile_reset_gpu) kernel_profile_reset_gpu();
+    g_host.thread.profile = (ThreadProfile){0};
     for (int k = 0; k < NCORES; k++) __atomic_store_n(&g_host.thread.core_owner_handle[k], 0u, __ATOMIC_RELEASE);
     for (int i = 0; i < KTHREAD_MAX; i++) {
         __atomic_store_n(&g_host.thread.prof_slot[i], 0u, __ATOMIC_RELAXED);
@@ -380,6 +383,7 @@ KThread* kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core) {
     KThread* t;
     pm_lock(&g_host.kernel.pool_lk);
     t = (KThread*)POOL_TAKE(g_hle.thread.threads, g_hle.thread.thread_next, "threads");
+    __atomic_store_n(&g_host.thread.prof_slot[kt_ix(t) - 1u], 0u, __ATOMIC_RELEASE);
     t->o.type = KO_THREAD;
     pm_unlock(&g_host.kernel.pool_lk);
     kobj_set_name(&t->o, "thread");

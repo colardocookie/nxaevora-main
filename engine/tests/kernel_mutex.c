@@ -454,6 +454,50 @@ static void test_wave17_kernel_spin(void) {
 #endif
 }
 
+static const char* sdk_result;
+static int fake_sdk(const KThread* t, char* dst, int n) {
+    (void)t;
+    return snprintf(dst, (size_t)n, "%s", sdk_result);
+}
+
+static void test_profile_cache(void) {
+    KThread* t = snx_kmt_thread;
+    ThreadProfile p;
+    kernel_profile_take(&p);
+    memset(g_host.thread.prof_slot, 0, sizeof g_host.thread.prof_slot);
+    kernel_profile_name = fake_sdk;
+    t[0].name[0] = 0;
+    sdk_result = "";
+    CHECK(kernel_profile_slot(t) < 0, "premature TLS");
+    sdk_result = "01234567890123456789012345678901";
+    CHECK(kernel_profile_slot(t) < 0, "truncated SDK name");
+    sdk_result = "0123456789012345678901234567890";
+    for (int i = 0; i < 100000; ++i)
+        if (kernel_profile_slot(t) != PROF_OTHER) { CHECK(0, "negative cache"); break; }
+    kernel_profile_take(&p);
+    CHECK(p.lookups == 3 && p.negative == 1, "stable unmatched SDK name");
+    sdk_result = "RenderWorker1";
+    CHECK(kernel_profile_slot(t + 1) == PROF_OTHER, "exact literal");
+    sdk_result = "RenderWorker";
+    for (int i = 2; i < 5; ++i) {
+        t[i].id = 88u + (unsigned)i;
+        const int slot = kernel_profile_slot(t + i);
+        CHECK(slot == PROF_RW0 + i - 2, "worker slot");
+        sync_sample(slot, t[i].id, 1);
+    }
+    kernel_profile_take(&p);
+    for (int i = 0; i < 3; ++i) {
+        const ThreadTimes* stats = &p.threads[PROF_RW0 + i];
+        CHECK(p.worker_id[i] == 90u + (unsigned)i && stats->svc_n == 1 && stats->cv_n == 1 &&
+              stats->svc_ns == p.worker_id[i] && stats->cv_ns == p.worker_id[i], "svc attribution");
+    }
+    kernel_sync_profile_set(0);
+    kernel_sync_profile_set(1);
+    kernel_profile_take(&p);
+    CHECK(p.worker_id[0] == 90 && !p.threads[PROF_RW0].svc_n, "toggle retains IDs only");
+    kernel_profile_name = NULL;
+}
+
 int main(void) {
     hle_init();
     g_mem = calloc(1, 0x1000);
@@ -610,6 +654,7 @@ int main(void) {
     }
 
     test_wave17_kernel_spin();
+    test_profile_cache();
 
     printf("%u checks, %u failed\n", checks, failures);
     free(g_mem);

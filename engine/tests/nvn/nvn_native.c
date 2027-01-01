@@ -983,6 +983,50 @@ static CommandBufferRec* test_find_cb(u64 addr) {
     return cb;
 }
 
+static int injected_slot, resolved;
+static int mock_resolve(void) { ++resolved; return injected_slot; }
+static int mock_cached(void) { return injected_slot; }
+
+static void test_worker_ticks(void) {
+    NvnGtProfile stats;
+    nvn_gt_profile_set(0, 0);
+    nvn_gt_profile_register_threads(mock_resolve, NULL);
+    nvn_gt_register_cached(mock_cached);
+    invoke("nvnCommandBufferBeginRecording", 0x2B00u, 0, 0, 0, 0);
+    assert(!resolved);
+    for (int i = PROF_RW0; i <= PROF_RW2; ++i) {
+        injected_slot = i;
+        nvn_gt_handler_ticks(300u * (unsigned)i);
+        nvn_gt_profile_add_cmd_cat_ticks(NVN_GT_CAT_CALL, 300);
+        nvn_gt_profile_add_cmd_cat_ticks(NVN_GT_CAT_STATE, 600);
+        nvn_gt_profile_add_cmd_cat_ticks(NVN_GT_CAT_CTRL, 900);
+        nvn_gt_profile_add_end_ticks(1200);
+    }
+    assert(resolved == 3);
+    injected_slot = -1;
+    nvn_gt_handler_ticks(300);
+    nvn_gt_count_handles(1);
+    nvn_gt_count_handles(3);
+    nvn_gt_count_handles(0);
+    nvn_gt_profile_take(&stats, 0);
+#if defined(__x86_64__) || defined(_M_X64)
+    const unsigned unit = 100;
+#else
+    const unsigned unit = 300;
+#endif
+    assert(stats.one == 1 && stats.multi == 1 && stats.nvn_n[PROF_UNKNOWN] == 1);
+    for (int i = PROF_RW0; i <= PROF_RW2; ++i) {
+        assert(stats.nvn_n[i] == 1 && stats.nvn_ns[i] == unit * (unsigned)i);
+        for (unsigned j = 0; j < 4; ++j) assert(stats.slot_ns[i][j] == unit * (j + 1));
+    }
+    nvn_gt_handler_ticks(300);
+    nvn_gt_reset_threads();
+    nvn_gt_profile_take(&stats, 0);
+    assert(!stats.nvn_n[PROF_UNKNOWN]);
+    nvn_gt_register_cached(NULL);
+    nvn_gt_profile_register_threads(NULL, NULL);
+}
+
 static int test_job_slot(void) { return PROF_JOB2; }
 static void test_wave16_tls_caches(void) {
     nvn_gt_profile_register_threads(test_job_slot, NULL);
@@ -1940,6 +1984,7 @@ int main(void) {
     invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, TEXTURE, 0, 0);
     test_wave16_skip_bind_buffer_side(cb);
     test_wave16_state_stripes();
+    test_worker_ticks();
     test_wave16_tls_caches();
     test_wave17_cb_stripes_and_profile();
     test_wave18_depth_mode_and_program_cache();

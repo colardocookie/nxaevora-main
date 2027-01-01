@@ -296,6 +296,50 @@ static void* w20_core_waiter(void* p) {
     return NULL;
 }
 
+static int worker_name(const KThread* t, char* out, int n) {
+    return snprintf(out, (size_t)n, "%s", t->name);
+}
+
+static void* claim_worker(void* arg) {
+    KThread* t = arg;
+    const int slot = kernel_profile_slot(t);
+    if (slot >= 0) core_wait_sample(kt_ix(t), 0, t->id);
+    return NULL;
+}
+
+static void test_worker_identity(void) {
+    KThread* t = g_hle.thread.threads;
+    kthread_rebuild_self_handles();
+    kernel_profile_name = worker_name;
+    pthread_t host[3];
+    for (int i = 0; i < 4; ++i) {
+        t[i].id = 90u + (unsigned)i;
+        strcpy(t[i].name, "RenderWorker");
+    }
+    for (int i = 0; i < 3; ++i) CHECK(!pthread_create(&host[i], NULL, claim_worker, &t[i]), "claim");
+    for (int i = 0; i < 3; ++i) pthread_join(host[i], NULL);
+    CHECK(kernel_profile_slot(&t[3]) == PROF_RW_OVERFLOW, "worker overflow");
+    ThreadProfile sample;
+    kernel_profile_take(&sample);
+    for (int i = 0; i < 3; ++i) {
+        t[i].core = (i + 1) % 3;
+        const int slot = kernel_profile_slot(&t[i]);
+        CHECK(slot >= PROF_RW0 && slot <= PROF_RW2 && sample.worker_id[slot - PROF_RW0] == t[i].id &&
+              sample.threads[slot].core_n == 1 && sample.threads[slot].core_ns == t[i].id, "worker ID %d", i);
+    }
+    g_host.thread.prof_slot[0] = UINT8_MAX;
+    CHECK(kernel_profile_cached(0) < 0 && kernel_profile_cached(KTHREAD_MAX) < 0, "bounds");
+    core_wait_sample(1, 0, 123);
+    g_host.thread.prof_slot[1] = 0;
+    CHECK(kernel_profile_slot(&t[1]) >= PROF_RW0, "same ID reclaimed");
+    t[1].id = 999;
+    kthread_rebuild_self_handles();
+    CHECK(kernel_profile_cached(1) < 0 && kernel_profile_slot(&t[1]) == PROF_RW0, "rebuild");
+    kernel_profile_take(&sample);
+    CHECK(sample.worker_id[0] == 999 && !sample.worker_id[1] && !sample.worker_id[2], "stale IDs");
+    kernel_profile_name = NULL;
+}
+
 int main(void) {
     hle_init();
     g_hle.svcmem.core_mask = 7; /* cores 0 to 2, as an application's npdm gives */
@@ -701,6 +745,7 @@ int main(void) {
         __atomic_store_n(&g_kernel_sync_profile_on, 0, __ATOMIC_RELEASE);
     }
 
+    test_worker_identity();
     printf("%u checks, %u failed\n", checks, failures);
     return failures != 0;
 }

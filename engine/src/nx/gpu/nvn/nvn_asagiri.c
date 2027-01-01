@@ -2060,6 +2060,30 @@ static void asagiri_rb_profile_frame_tick(void) {
         gt.cat_n[NVN_GT_CAT_STATE] * inv_f, gt.end_n * inv_f, gt.ex_n * inv_f, gt.ex_ns * inv_f / 1000.,
         gt.sh_ns * inv_f / 1000., kp->wake_n * inv_f, kp->signal_ns * inv_f / 1000., kp->resume_ns * inv_f / 1000.,
         THR(PROF_MAIN), THR(PROF_JOB1), THR(PROF_JOB2));
+    /* Separate bounded lines keep Windows log buffers and existing rb-profile consumers intact. */
+    const double us = inv_f / 1000.;
+    const uint64_t split = gt.drop_ns + gt.publish_ns;
+    LOG("asagiri-gt-profile: frames=%llu sdk_n=%.2f negative=%.2f one=%.1f multi=%.1f "
+        "ll_us(drop=%.2f publish=%.2f rest=%.2f) end_us(pre=%.2f bake=%.2f store=%.2f borrow=%.2f)\n",
+        (unsigned long long)frames, kp->lookups * inv_f, kp->negative * inv_f, gt.one * inv_f, gt.multi * inv_f,
+        gt.drop_ns * us, gt.publish_ns * us, (gt.ex_ns > split ? gt.ex_ns - split : 0) * us,
+        gt.pre_ns * us, gt.bake_ns * us, gt.store_ns * us, gt.borrow_ns * us);
+    static const char* const names[PROF_THREADS] = {
+        "MainThread", "JobThread1", "JobThread2", NULL, NULL, NULL, "RenderWorkerOverflow", "Other", "Unresolved"};
+    for (int i = 0; i < PROF_THREADS; ++i) {
+        const char* label = names[i];
+        char worker[48];
+        if (i >= PROF_RW0 && i <= PROF_RW2) {
+            const uint64_t id = kp->worker_id[i - PROF_RW0];
+            if (!id) continue;
+            snprintf(worker, sizeof worker, "RenderWorker%llu", (unsigned long long)id);
+            label = worker;
+        }
+        LOG("asagiri-thread-profile: frames=%llu thr(%s " THR_FMT ") "
+            "cmd_us(call=%.2f st=%.2f ctrl=%.2f end=%.2f)\n",
+            (unsigned long long)frames, label, THR(i), gt.slot_ns[i][GT_CALL] * us,
+            gt.slot_ns[i][GT_STATE] * us, gt.slot_ns[i][GT_CTRL] * us, gt.slot_ns[i][GT_END] * us);
+    }
 #undef THR
 #undef THR_FMT
 }

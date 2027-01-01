@@ -247,6 +247,9 @@ extern int (*kernel_profile_name)(const KThread*, char*, int);
 extern KThread* (*kernel_profile_current)(void);
 int kernel_profile_slot(const KThread* t);
 int kernel_profile_tls_slot(void);
+int kernel_profile_cached_tls(void);
+int kernel_profile_cached(u32 index);
+extern void (*kernel_profile_reset_gpu)(void);
 void kernel_profile_take(ThreadProfile* out);
 void kernel_sync_profile_take(u64 out[18]);
 

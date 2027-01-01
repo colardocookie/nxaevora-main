@@ -23,11 +23,12 @@ static inline void list_lock_ex(PMutex* lock) {
     pm_lock(lock);
     list_begin = gt_start();
 }
-static inline void list_unlock_ex(PMutex* lock) {
+static inline void list_unlock_kind(PMutex* lock, int kind) {
     const u64 dt = list_begin ? gt_now_ticks() - list_begin : 0;
     pm_unlock(lock);
-    if (list_begin) nvn_gt_list_ticks(0, dt);
+    if (list_begin) nvn_gt_list_ticks(kind, dt);
 }
+static inline void list_unlock_ex(PMutex* lock) { list_unlock_kind(lock, GT_EX); }
 static inline void list_lock_shared(PMutex* lock) {
     if (!__atomic_load_n(&g_nvn_gt_profile_on, __ATOMIC_RELAXED)) {
         pm_lock_shared(lock);
@@ -36,6 +37,6 @@ static inline void list_lock_shared(PMutex* lock) {
     if (pm_trylock_shared(lock)) return;
     const u64 start = gt_now_ticks();
     pm_lock_shared(lock);
-    nvn_gt_list_ticks(1, gt_now_ticks() - start);
+    nvn_gt_list_ticks(GT_SHARED, gt_now_ticks() - start);
 }
 #endif

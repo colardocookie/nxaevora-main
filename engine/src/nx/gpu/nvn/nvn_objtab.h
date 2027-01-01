@@ -126,6 +126,8 @@ enum {
 };
 typedef struct {
     ThreadProfile kernel;
+    uint64_t slot_ns[PROF_THREADS][4], one, multi, drop_ns, publish_ns;
+    uint64_t pre_ns, bake_ns, store_ns, borrow_ns;
     uint64_t nvn_n[PROF_THREADS], nvn_ns[PROF_THREADS], cat_n[NVN_GT_CAT_COUNT], end_n;
     uint64_t ex_n, ex_ns, sh_ns, tx_n, tx_bytes, tx_ns;
     uint64_t cmd_ns, end_ns, state_ns, calls;
@@ -146,7 +148,13 @@ static inline uint64_t nvn_gt_ticks_now(void) {
 }
 void nvn_gt_profile_register_threads(int (*slot)(void), void (*take)(ThreadProfile*));
 void nvn_gt_handler_ticks(uint64_t ticks);
-void nvn_gt_list_ticks(int shared, uint64_t ticks);
+enum { GT_EX, GT_SHARED, GT_DROP, GT_PUBLISH };
+enum { GT_CALL, GT_STATE, GT_CTRL, GT_END };
+void nvn_gt_list_ticks(int kind, uint64_t ticks);
+void nvn_gt_register_cached(int (*cached)(void));
+void nvn_gt_reset_threads(void);
+void nvn_gt_count_handles(uint32_t count);
+void nvn_gt_end_parts(uint64_t pre, uint64_t bake, uint64_t store, uint64_t borrow);
 void nvn_gt_texel_ticks(uint64_t count, uint64_t bytes, uint64_t ticks);
 void nvn_gt_profile_register_svc(void (*set_fn)(int), void (*take_fn)(uint64_t out[18]));
 void nvn_gt_profile_set(int on, uint64_t now_ns);

@@ -3865,7 +3865,7 @@ static void command_buffer_drop_owned(CommandBufferRec* cb, int (*test)(const Ow
         else
             cb->owned[kept++] = cb->owned[i];
     }
-    list_unlock_ex(&lists_lock);
+    list_unlock_kind(&lists_lock, GT_DROP);
     cb->owned_count = kept;
 }
 static int owned_any(const OwnedList* l, uint64_t begin, uint64_t end) { (void)l; (void)begin; (void)end; return 1; }
@@ -4038,21 +4038,28 @@ static void h_command_buffer_end_recording(CPU* c, u64 entry) {
     uint64_t handle = 0;
     if (cb && cb->recording) {
         cb->recording = 0;
+        const u64 start = hold.prof_t0 ? gt_now_ticks() : 0;
+        u64 pre = 0, bake = 0;
         if (g_nvn_asagiri_native) {
             if (!cb->open.has_call) nvn_oplist_preserialize(&cb->open);
             else nvn_oplist_preserialize_calls(&cb->open);
+            if (start) pre = gt_now_ticks() - start;
             if (cb->open.asagiri_flat.has_texture_binds) {
                 objs_lock_take_shared();
                 nvn_oplist_bake_tex_gens(&cb->open, native_tex_gen_lookup, &objs, nvn_objtab_tex_epoch(&objs));
                 pm_unlock_shared(&objs_lock);
+                if (start) bake = gt_now_ticks() - start - pre;
             }
         }
         list_lock_ex(&lists_lock);
         handle = nvn_list_publish(&lists, &cb->open);
         if (!handle) fatal("nvn-native: out of memory for a command list\n");
+        const u64 published = list_begin ? gt_now_ticks() : 0;
         nvn_list_borrow_open(&lists, &cb->open);
         if (g_nvn_asagiri_native) nvn_list_borrow_flat(&lists, &cb->open.asagiri_flat);
-        list_unlock_ex(&lists_lock);
+        const u64 borrowed = published ? gt_now_ticks() : 0;
+        list_unlock_kind(&lists_lock, GT_PUBLISH);
+        if (published) nvn_gt_end_parts(pre, bake, published - list_begin, borrowed - published);
         if (!command_buffer_own(cb, handle)) fatal("nvn-native: out of memory for the lists of a command buffer\n");
     }
     c->x[0] = handle; /* 0 outside a recording, as in the library */
@@ -5635,6 +5642,7 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
     static const char* const name = "nvnCommandBufferCallCommands";
     CommandBufferRec* cb = command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_CALL);
     u32 count = (u32)c->x[1];
+    if (hold.prof_t0) nvn_gt_count_handles(count);
     if (cb && (int32_t)count > 0) {
         if (count > COMMAND_CALL_COUNT_MAX)
             command_dropped(cb, name, "too many handles", count);

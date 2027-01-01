@@ -1358,7 +1358,9 @@ int snx_main(int argc, char** argv) {
     kernel_init();
     kernel_profile_name = kernel_sdk_name;
     kernel_profile_current = kthread_cur;
+    kernel_profile_reset_gpu = nvn_gt_reset_threads;
     nvn_gt_profile_register_threads(kernel_profile_tls_slot, kernel_profile_take);
+    nvn_gt_register_cached(kernel_profile_cached_tls);
     nvn_gt_profile_register_svc(kernel_sync_profile_set, kernel_sync_profile_take);
     dispatch_init();
     if (g_arm_mod) arm_dispatch_init();
