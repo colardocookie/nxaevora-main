@@ -608,6 +608,18 @@ set_target_properties(snx-test-md3-layout PROPERTIES CXX_STANDARD 17 CXX_STANDAR
 snx_test_target(snx-test-md3-layout 11)
 add_test(NAME md3_layout COMMAND snx-test-md3-layout)
 
+# The pure layout rules of the overlay draw helpers (src/nx/gpu/vk/md3/md3_widgets.h): the ring gauge arc,
+# the segmented bar widths and tick, and the section header offsets. ImGui is not fetched in tools-only
+# builds (cmake/dependencies.cmake), so this target stays out of them.
+if(NOT SNX_TOOLS_ONLY)
+add_executable(snx-test-md3-widgets md3_widgets.cpp
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/md3/md3_layout.cpp")
+set_target_properties(snx-test-md3-widgets PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_include_directories(snx-test-md3-widgets PRIVATE "${imgui_SOURCE_DIR}")
+snx_test_target(snx-test-md3-widgets 11)
+add_test(NAME md3_widgets COMMAND snx-test-md3-widgets)
+endif()
+
 # The engine menu's column rules (src/nx/gpu/vk/menu_layout.cpp), with no ImGui. It also links the menu scale for the
 # width-class check of the 1280 x 800 window rule.
 add_executable(snx-test-menu-layout menu_layout.cpp "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_layout.cpp"
@@ -633,7 +645,9 @@ add_test(NAME debug_overlays_layout COMMAND snx-test-debug-overlays-layout)
 # The engine menu's pure rules: the choice of the menu of a run, the gamepad mapping, the key capture rule, the
 # Debug page's table, the Game page's text formats, the About page's texts and the On-screen controls page's "All" row
 # (src/nx/gpu/vk/engine_menu.cpp, engine_menu_about.cpp, engine_menu_controls.cpp, engine_menu_debug.cpp,
-# engine_menu_game.cpp and engine_menu_input.cpp).
+# engine_menu_game.cpp and engine_menu_input.cpp). engine_menu.cpp includes imgui.h, which tools-only builds
+# do not fetch (cmake/dependencies.cmake), so this target stays out of them.
+if(NOT SNX_TOOLS_ONLY)
 add_executable(snx-test-engine-menu engine_menu_pure.cpp "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/engine_menu.cpp"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/engine_menu_about.cpp"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/engine_menu_controls.cpp"
@@ -650,6 +664,7 @@ if(TARGET SDL3::SDL3)
 endif()
 snx_test_target(snx-test-engine-menu 11)
 add_test(NAME engine_menu COMMAND snx-test-engine-menu)
+endif()
 
 # The software keyboard's pure rules: the key grid of each layer, the line edit, the UTF-16 unit limit, the least of
 # OK and the password mask (src/nx/gpu/vk/engine_keyboard.cpp).

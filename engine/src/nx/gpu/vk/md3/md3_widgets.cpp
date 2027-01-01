@@ -35,6 +35,7 @@ constexpr TweenId kDialogAlphaSalt = 0x51ED270Bu;
 // opens the window and the fade can close it from inside. A zero style alpha
 // makes Begin skip the window (imgui.cpp:8382).
 constexpr float kDialogMinAlpha = 1.0e-4f;
+constexpr float kSegmentEdgeEpsilon = 1.0e-3f;
 
 // The fade of each dialog: the popup key, the close flag and the id text that
 // names the dialog. The list grows with the dictionary of the dialogs, because
@@ -926,6 +927,128 @@ void ProgressBar(float fraction, float seconds, float width) {
     draw->AddRectFilled(ImVec2(origin.x + width * start, origin.y),
                         ImVec2(origin.x + width * end, origin.y + height),
                         FadeColor(ToImU32(theme.scheme.primary)), radius);
+}
+
+void RingGauge(float fraction, RingGaugeSize size, ImU32 color, const char* percent_text) {
+    const Theme& theme = CurrentTheme();
+    const float s = theme.scale;
+    const float diameter_px = size == RingGaugeSize::kCompact ? kRingGaugeCompactDiameterPx
+                                                              : kRingGaugeDiameterPx;
+    const float diameter = diameter_px * s;
+    if (!(diameter > 0.0f) || !std::isfinite(diameter)) return;
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    if (draw == nullptr) return;
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const ImVec2 center(origin.x + diameter * 0.5f, origin.y + diameter * 0.5f);
+    ImGui::Dummy(ImVec2(diameter, diameter));
+    const RingGaugeArc arc = RingGaugeArcFor(fraction, center.x, center.y, diameter);
+    const float stroke = kRingGaugeStrokePx * (diameter / kRingGaugeDiameterPx);
+    draw->AddCircle(center, arc.radius, FadeColor(ToImU32(theme.scheme.outline_variant)), 0, stroke, ImDrawFlags_StrokeCenter);
+    if (arc.sweep_radians > 0.0f && stroke > 0.0f) {
+        draw->PathClear();
+        draw->PathArcTo(center, arc.radius, kRingGaugeStartRadians,
+                        kRingGaugeStartRadians + arc.sweep_radians);
+        draw->PathStroke(FadeColor(color), stroke);
+        const float cap = stroke * 0.5f;
+        draw->AddCircleFilled(ImVec2(arc.start_x, arc.start_y), cap, FadeColor(color));
+        draw->AddCircleFilled(ImVec2(arc.end_x, arc.end_y), cap, FadeColor(color));
+    }
+    if (percent_text != nullptr) {
+        const float text_size = theme.label_medium;
+        const ImVec2 text_extent = TextSize(percent_text, text_size, theme.medium_font);
+        const CenteredTextPos pos =
+            CenteredTextPosIn(origin.x, origin.y, diameter, diameter, text_extent.x, text_extent.y);
+        DrawTextAt(percent_text, ImVec2(pos.x, pos.y), text_size,
+                   ToImU32(theme.scheme.on_surface), 1.0f, theme.medium_font);
+    }
+}
+
+void SegmentedBar(const float* fractions, const ImU32* colors, int count, float width,
+                  float budget_tick) {
+    const Theme& theme = CurrentTheme();
+    const float s = theme.scale;
+    const float height = kSegmentedBarHeightPx * s;
+    if (!(width > 0.0f) || !std::isfinite(width) || !(height > 0.0f) || !std::isfinite(height)) {
+        return;
+    }
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    if (draw == nullptr) return;
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(width, height));
+    const float radius = std::min(kSegmentedBarCornerPx * s, height * 0.5f);
+    draw->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + height),
+                        FadeColor(ToImU32(theme.scheme.surface_container_high)), radius);
+    if (fractions != nullptr && colors != nullptr && count > 0) {
+        const int n = count < kSegmentedBarMaxSegments ? count : kSegmentedBarMaxSegments;
+        float widths[kSegmentedBarMaxSegments] = {};
+        SegmentedBarWidths(fractions, n, width, widths, n);
+        float filled = 0.0f;
+        for (int i = 0; i < n; ++i) filled += widths[i];
+        const bool full = filled >= width - kSegmentEdgeEpsilon;
+        float x = origin.x;
+        for (int i = 0; i < n; ++i) {
+            const float segment = widths[i];
+            if (!(segment > 0.0f)) continue;
+            const float x0 = x;
+            const float x1 = x + segment;
+            x = x1;
+            const bool left_end = x0 <= origin.x + kSegmentEdgeEpsilon;
+            const bool right_end = full && x1 >= origin.x + width - kSegmentEdgeEpsilon;
+            ImDrawFlags flags = ImDrawFlags_RoundNone;
+            if (left_end && right_end) {
+                flags = ImDrawFlags_RoundAll;
+            } else if (left_end) {
+                flags = ImDrawFlags_RoundLeft;
+            } else if (right_end) {
+                flags = ImDrawFlags_RoundRight;
+            }
+            draw->AddRectFilled(ImVec2(x0, origin.y), ImVec2(x1, origin.y + height),
+                                FadeColor(colors[i]), radius, flags);
+        }
+    }
+    if (budget_tick >= 0.0f) {
+        const float tick_x = origin.x + BudgetTickOffset(budget_tick, width);
+        const float tick_width = kSegmentedBarTickWidthPx * s;
+        const float overhang = kSegmentedBarTickOverhangPx * s;
+        draw->AddRectFilled(ImVec2(tick_x, origin.y - overhang),
+                            ImVec2(tick_x + tick_width, origin.y + height + overhang),
+                            FadeColor(ToImU32(theme.scheme.primary)),
+                            kSegmentedBarTickCornerPx * s);
+    }
+}
+
+void SectionHeader(const char* title, const char* meta, ImU32 accent_color) {
+    if (title == nullptr) return;
+    const Theme& theme = CurrentTheme();
+    const float s = theme.scale;
+    const float width = ImGui::GetContentRegionAvail().x;
+    if (!(width > 0.0f)) return;
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    if (draw == nullptr) return;
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const ImVec2 title_size = TextSize(title, theme.label_large, theme.medium_font);
+    const ImVec2 meta_size =
+        meta != nullptr ? TextSize(meta, theme.label_medium) : ImVec2(0.0f, 0.0f);
+    float height = kSectionHeaderAccentHeightPx * s;
+    if (title_size.y > height) height = title_size.y;
+    if (meta_size.y > height) height = meta_size.y;
+    ImGui::Dummy(ImVec2(width, height + kSectionHeaderBottomPx * s));
+    const SectionHeaderLayout layout =
+        LayoutSectionHeader(origin.x, origin.y, width, height, s, title_size.x, title_size.y,
+                            meta_size.x, meta_size.y, meta != nullptr);
+    draw->AddRectFilled(ImVec2(layout.accent_x, layout.accent_y),
+                        ImVec2(layout.accent_x + layout.accent_width,
+                               layout.accent_y + layout.accent_height),
+                        FadeColor(accent_color), kSectionHeaderAccentCornerPx * s);
+    DrawTextAt(title, ImVec2(layout.title_x, layout.title_y), theme.label_large,
+               ToImU32(theme.scheme.on_surface), 1.0f, theme.medium_font);
+    if (meta != nullptr && layout.meta_width > 0.0f) {
+        draw->PushClipRect(ImVec2(layout.meta_x, origin.y),
+                           ImVec2(layout.meta_x + layout.meta_width, origin.y + height), true);
+        DrawTextAt(meta, ImVec2(layout.meta_x, layout.meta_y), theme.label_medium,
+                   ToImU32(theme.scheme.on_surface_variant));
+        draw->PopClipRect();
+    }
 }
 
 void DialogOpen(const char* id) {
