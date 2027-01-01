@@ -2004,18 +2004,32 @@ static struct {
 static OwnWatchRadix* g_pending_radix;
 enum BridgeMode { BRIDGE_DIAG, BRIDGE_KEEP, BRIDGE_RADIX };
 
+/* An isolated diagnostic overrides implicit defaults. Explicit requests
+   still conflict, and a literal zero in either spelling rolls back that feature. */
+enum { BRIDGE_AUTO = 2 };
+static int bridge_feature(const char* plain, const char* prefixed) {
+    if (!plain && !prefixed) return BRIDGE_AUTO;
+    const int a = plain ? w26_flag(plain) : 1;
+    const int b = prefixed ? w26_flag(prefixed) : 1;
+    if (a < 0 || b < 0) return -1;
+    return a && b;
+}
+
 static int bridge_requested(enum BridgeMode mode, const int flags[3]) {
     const int flag = flags[mode];
-    if (flag != 1) return flag;
-    /* Keep and radix may coexist. A malformed peer still vetoes the request. */
+    if (flag <= 0) return flag;
+    const int disabled = flag == BRIDGE_AUTO ? 0 : -1;
     if (mode == BRIDGE_DIAG) {
-        if (flags[BRIDGE_KEEP] || flags[BRIDGE_RADIX]) return -1;
-    } else if (flags[BRIDGE_DIAG] || flags[BRIDGE_KEEP] < 0 || flags[BRIDGE_RADIX] < 0) return -1;
+        if ((flags[BRIDGE_KEEP] && flags[BRIDGE_KEEP] != BRIDGE_AUTO) ||
+            (flags[BRIDGE_RADIX] && flags[BRIDGE_RADIX] != BRIDGE_AUTO)) return -1;
+        if (w26_flag(getenv("ASAGIRI_W26_PIN_VIEW")) || w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_PIN_VIEW")) ||
+            w26_flag(getenv("ASAGIRI_W26_STAGE_FAST")) || w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST"))) return -1;
+    } else if (flags[BRIDGE_DIAG] || flags[BRIDGE_KEEP] < 0 || flags[BRIDGE_RADIX] < 0) return disabled;
     const char* lazy = getenv("SNX_ARCEUS_ASAGIRI_LAZY_WATCH");
     const char* alias = getenv("ASAGIRI_PROFILE");
     if (ASAGIRI_INTERFACE_VERSION < 5u || SNX_ASAGIRI_TYPED_BINDS ||
         g_nvn_asagiri_lazy_watch != 2 || g_nvn_asagiri_ww_buffers || asagiri_effects_enabled() ||
-        (lazy && strcmp(lazy, "2"))) return -1;
+        (lazy && strcmp(lazy, "2"))) return disabled;
     if (mode == BRIDGE_DIAG && (!g_asagiri_profile_on || (alias && w26_flag(alias) != 1) ||
         w26_flag(getenv("SNX_ARCEUS_ASAGIRI_PROFILE")) != 1 ||
         w26_flag(getenv("SNX_ARCEUS_PERF_TIMES")) != 1)) return -1;
@@ -2026,8 +2040,6 @@ static int bridge_requested(enum BridgeMode mode, const int flags[3]) {
         "ASAGIRI_WW_BUFFERS", "SNX_ARCEUS_ASAGIRI_WW_BUFFERS",
         "ASAGIRI_W24_DIAG", "SNX_ARCEUS_ASAGIRI_W24_DIAG",
         "ASAGIRI_W26_STAGE_DIAG", "SNX_ARCEUS_ASAGIRI_W26_STAGE_DIAG",
-        "ASAGIRI_W26_PIN_VIEW", "SNX_ARCEUS_ASAGIRI_W26_PIN_VIEW",
-        "ASAGIRI_W26_STAGE_FAST", "SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST",
         "ASAGIRI_W26_PIN_DIAG", "SNX_ARCEUS_ASAGIRI_W26_PIN_DIAG",
         "ASAGIRI_W26_PIN_EPOCH_DIAG", "SNX_ARCEUS_ASAGIRI_W26_PIN_EPOCH_DIAG",
         "ASAGIRI_W26_DECODE_DIAG", "SNX_ARCEUS_ASAGIRI_W26_DECODE_DIAG",
@@ -2042,7 +2054,7 @@ static int bridge_requested(enum BridgeMode mode, const int flags[3]) {
         "ASAGIRI_W26_FINISH_RUN", "SNX_ARCEUS_ASAGIRI_W26_FINISH_RUN"
     };
     for (size_t k = 0; k < sizeof conflicts / sizeof *conflicts; k++)
-        if (w26_flag(getenv(conflicts[k]))) return -1;
+        if (w26_flag(getenv(conflicts[k]))) return disabled;
     return 1;
 }
 
@@ -2465,18 +2477,20 @@ int nvn_asagiri_start(void) {
     memset(&bridge_diag, 0, sizeof bridge_diag);
     const int flags[] = {
         [BRIDGE_DIAG] = w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_BRIDGE_DIAG")),
-        [BRIDGE_KEEP] = w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_SCRATCH_KEEP")),
-        [BRIDGE_RADIX] = w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_PENDING_RADIX")),
+        [BRIDGE_KEEP] = bridge_feature(getenv("ASAGIRI_W26_SCRATCH_KEEP"),
+                                        getenv("SNX_ARCEUS_ASAGIRI_W26_SCRATCH_KEEP")),
+        [BRIDGE_RADIX] = bridge_feature(getenv("ASAGIRI_W26_PENDING_RADIX"),
+                                         getenv("SNX_ARCEUS_ASAGIRI_W26_PENDING_RADIX")),
     };
     const int bridge = bridge_requested(BRIDGE_DIAG, flags);
     const int scratch_keep = bridge_requested(BRIDGE_KEEP, flags);
     const int radix = bridge_requested(BRIDGE_RADIX, flags);
     g_pending_radix = radix == 1 ? own_watch_radix_create() : NULL;
-    if (radix < 0) WARN("w26-pending-radix disabled, requires literal 1, V5 split lists, lazy=2, WW buffers off and no conflicting probes\n");
+    if (radix < 0) WARN("w26-pending-radix disabled, requires unset or literal 1, V5 split lists, lazy=2, WW buffers off and no conflicting probes\n");
     if (radix == 1 && !g_pending_radix) WARN("w26-pending-radix allocation failed, using ordinary sort\n");
     if (g_pending_radix) LOG("w26-pending-radix enabled limit=2048\n");
     g_asagiri_scratch_keep = scratch_keep == 1;
-    if (scratch_keep < 0) WARN("w26-scratch disabled, requires literal 1, V5 split lists, lazy=2, WW buffers off and no conflicting probes\n");
+    if (scratch_keep < 0) WARN("w26-scratch disabled, requires unset or literal 1, V5 split lists, lazy=2, WW buffers off and no conflicting probes\n");
     if (g_asagiri_scratch_keep) LOG("w26-scratch enabled slots=128 budget=8388608\n");
     bridge_diag.on = bridge == 1;
     if (bridge < 0) WARN("w26-bridge disabled, requires V5 split lists, lazy=2, WW buffers off and isolated profiling\n");
