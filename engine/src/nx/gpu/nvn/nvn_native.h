@@ -17,6 +17,7 @@
    before any guest thread starts. */
 extern int g_perf_replay_fast;
 extern int g_perf_overlap;
+extern int g_nvn_call_one;
 void nvn_native_overlap_reset(void);
 void nvn_native_init(void);
 void nvn_native_clear_deferred_init(void);

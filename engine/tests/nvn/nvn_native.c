@@ -553,6 +553,68 @@ static void test_call_commands_pool_summary(CommandBufferRec* cb) {
     nvn_list_unref(&lists, handle);
 }
 
+static void test_single_call(CommandBufferRec* cb) {
+    NvnOpList leaf = {0};
+    const NvnOpPool pool = {.pool = POOL_A, .generation = 73, .native_epoch = 81};
+    assert(nvn_oplist_append(&leaf, NVN_OP_SET_TEXTURE_POOL, &pool, sizeof pool));
+    const uint64_t h = nvn_list_publish(&lists, &leaf);
+    NvnListSlot* slot = lists.slot[((uint32_t)h >> 1) - 1];
+    assert(h && slot->refs == 1 && !cb->recording);
+    /* Force the recoverable append refusal via the helper. Even a deep walk cannot
+       update the destination or lose the acquired ref when no op was recorded. */
+    cb->texture_pool = POOL_B;
+    cb->texture_pool_generation = 71;
+    cb->texture_pool_native_epoch = 67;
+    for (int deep = 0; deep <= 1; ++deep) {
+        slot->list.call_depth = deep ? NVN_CALL_DEPTH_MAX : 0;
+        command_call_one(cb, CB, "test-refusal", h);
+        assert(slot->refs == 1 && cb->texture_pool == POOL_B && cb->texture_pool_generation == 71 &&
+               cb->texture_pool_native_epoch == 67);
+    }
+    slot->list.call_depth = 0;
+    const NvnAsagiriSerializer ser = {.store = &lists};
+    NvnAsagiriBuffer baseline = {0};
+    const NvnOpList* first = NULL;
+    gw64(HANDLES, h);
+    gw64(HANDLES + 8, h);
+    for (int mode = 0; mode < 8; ++mode) {
+        g_nvn_call_one = mode & 1;
+        g_nvn_op_inline = (mode >> 1) & 1;
+        g_nvn_defer_free = (mode >> 2) & 1;
+        invoke("nvnCommandBufferBeginRecording", CB, 0, 0, 0, 0);
+        const uint32_t refs = slot->refs;
+        const uint32_t drops = cb->dropped_ops;
+        slot->refs = UINT32_MAX;
+        invoke("nvnCommandBufferCallCommands", CB, 1, HANDLES, 0, 0);
+        assert(slot->refs == UINT32_MAX && cb->dropped_ops == drops + 1 && !cb->open.ops);
+        slot->refs = refs;
+        gw64(HANDLES, h ^ (1ull << 32));
+        invoke("nvnCommandBufferCallCommands", CB, 1, HANDLES, 0, 0);
+        assert(slot->refs == refs && cb->dropped_ops == drops + 2 && !cb->open.ops);
+        gw64(HANDLES, h);
+        invoke("nvnCommandBufferCallCommands", CB, 1, HANDLES, 0, 0);
+        assert(cb->texture_pool == POOL_A && cb->texture_pool_generation == 73 && cb->texture_pool_native_epoch == 81);
+        invoke("nvnCommandBufferCallCommands", CB, 2, HANDLES, 0, 0);
+        assert(slot->refs == refs + 3 && cb->open.ops == 3);
+        const uint64_t recorded = invoke("nvnCommandBufferEndRecording", CB, 0, 0, 0, 0);
+        const NvnOpList* result = nvn_list_find(&lists, recorded);
+        assert(result && result->has_call);
+        if (!mode) {
+            first = result;
+            assert(nvn_asagiri_serialize_list(&baseline, first, NULL, &ser));
+        } else {
+            NvnAsagiriBuffer current = {0};
+            assert(result->used == first->used && !memcmp(result->data, first->data, first->used));
+            assert(nvn_asagiri_serialize_list(&current, result, NULL, &ser));
+            assert(current.used == baseline.used && !memcmp(current.data, baseline.data, current.used));
+            nvn_asagiri_buffer_free(&current);
+        }
+    }
+    nvn_asagiri_buffer_free(&baseline);
+    nvn_list_unref(&lists, h);
+    g_nvn_defer_free = g_nvn_op_inline = g_nvn_call_one = 0;
+}
+
 static void test_pool_changes(void) {
     enum { SAMPLERS = 0x1100, SAMPLER = 0x1200, SOURCE = 0x1300, REQUEST = 0x1400 };
     watching = POOL_B;
@@ -1965,6 +2027,9 @@ int main(void) {
     CommandBufferRec* cb = test_find_cb(CB);
     empty_list(cb);
     test_call_commands_pool_summary(cb);
+    g_nvn_call_one = 1;
+    test_call_commands_pool_summary(cb);
+    test_single_call(cb);
     for (int enabled = 0; enabled <= 1; enabled++) {
         g_nvn_asagiri_native = enabled;
         u64 handle = record_commands(cb);
@@ -1989,9 +2054,9 @@ int main(void) {
     test_wave17_cb_stripes_and_profile();
     test_wave18_depth_mode_and_program_cache();
     test_wave19_tex_cache_and_gt_cat();
-    g_nvn_defer_free = g_nvn_op_inline = 1;
+    g_nvn_defer_free = g_nvn_op_inline = g_nvn_call_one = 1;
     test_wave20_lists_state_and_gt_cat();
-    g_nvn_defer_free = g_nvn_op_inline = 0;
+    g_nvn_defer_free = g_nvn_op_inline = g_nvn_call_one = 0;
     test_5090_text_write_and_watch();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);
     nvn_list_store_free(&lists);

@@ -217,6 +217,7 @@ static uint32_t frames_in_flight; /* frame jobs that a post made and frame_finis
 
 /* A fence serial only shortens a CPU wait. Queue ordering and image ownership stay unchanged. */
 int g_perf_overlap;
+int g_nvn_call_one;
 static NvnOverlapTable overlap_table; /* under objs_lock */
 static uint32_t overlap_presents, overlap_waits, overlap_early, overlap_in_flight;
 
@@ -5629,19 +5630,62 @@ static void h_command_buffer_set_alpha_ref(CPU* c, u64 entry) {
    CALL op runs its target list inline at its position. nvn_oplist_pool_track follows CALL targets up to the replay
    depth cap, skips dead targets and caches each target's summary. The caller holds lists_lock or holds a reference
    to the walked list and its CALL targets. */
-/* Sets cb->texture_pool, cb->texture_pool_generation and cb->texture_pool_native_epoch to the last pool event of
-   list's ops in [from_byte, used), in replay order, when there is one; leaves the cache unchanged otherwise. */
-static void command_pool_track(CommandBufferRec* cb, const NvnOpList* list, size_t from_byte, uint32_t depth) {
+static int command_pool_snapshot(const NvnOpList* list, size_t from_byte, uint32_t depth, NvnOpPool* out) {
     NvnPoolTracker track;
-    if (!nvn_oplist_pool_track_init(&track, &lists, depth)) return;
+    if (!nvn_oplist_pool_track_init(&track, &lists, depth)) return 0;
     (void)nvn_oplist_pool_track_list(&track, list, from_byte);
-    if (track.seen) {
-        cb->texture_pool = track.last.pool;
-        cb->texture_pool_generation = track.last.generation;
-        cb->texture_pool_native_epoch = track.last.native_epoch;
-    }
+    const int seen = track.seen;
+    if (seen) *out = track.last;
     nvn_oplist_pool_track_free(&track);
+    return seen;
 }
+
+static void command_pool_apply(CommandBufferRec* cb, const NvnOpPool* pool) {
+    cb->texture_pool = pool->pool;
+    cb->texture_pool_generation = pool->generation;
+    cb->texture_pool_native_epoch = pool->native_epoch;
+}
+
+static void command_pool_track(CommandBufferRec* cb, const NvnOpList* list, size_t from_byte, uint32_t depth) {
+    NvnOpPool pool;
+    if (command_pool_snapshot(list, from_byte, depth, &pool)) command_pool_apply(cb, &pool);
+}
+
+static void command_rollback_calls(const uint64_t* handles, uint32_t count) {
+    NvnFreeBatch batch;
+    batch.count = 0;
+    list_lock_ex(&lists_lock);
+    for (uint32_t i = 0; i < count; i++) nvn_list_unref_batch(&lists, handles[i], &batch);
+    list_unlock_ex(&lists_lock);
+    nvn_free_drain(&batch);
+}
+
+/* The stripe protects the destination. Hold a reference across the unlocked append,
+   and commit the staged replay state only when the op owns that reference. */
+static void command_call_one(CommandBufferRec* cb, u64 addr, const char* name, uint64_t handle) {
+    NvnOpPool pool;
+    int seen;
+    list_lock_shared(&lists_lock);
+    const NvnOpList* target = nvn_list_find_and_ref(&lists, handle);
+    if (!target) {
+        pm_unlock_shared(&lists_lock);
+        command_dropped(cb, name, "handle is not a live list", handle);
+        return;
+    }
+    if (target->call_depth < NVN_CALL_DEPTH_MAX) {
+        seen = target->has_texture_pool;
+        if (seen) pool = target->last_texture_pool;
+    } else {
+        seen = command_pool_snapshot(target, 0, 1u, &pool);
+    }
+    pm_unlock_shared(&lists_lock);
+    const NvnOpCall op = {handle};
+    if (!command_record(cb, addr, name, NVN_OP_CALL, &op, sizeof op))
+        command_rollback_calls(&handle, 1);
+    else if (seen)
+        command_pool_apply(cb, &pool);
+}
+
 static void h_command_buffer_call_commands(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
@@ -5659,6 +5703,8 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
                 NvnOpCall op = {gr64(c->x[2] + (u64)i * 8)};
                 command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op);
             }
+        } else if (count == 1 && g_nvn_call_one && g_nvn_asagiri_native) {
+            command_call_one(cb, c->x[0], name, gr64(c->x[2]));
         } else {
             uint64_t stack_handles[64];
             uint64_t* handles = count <= 64u ? stack_handles : malloc((size_t)count * sizeof *handles);
@@ -5675,11 +5721,7 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
                     command_dropped(cb, name, "handle is not a live list", op.handle);
                 } else if (command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op)) {
                     if (g_nvn_asagiri_native && target->call_depth < NVN_CALL_DEPTH_MAX) {
-                        if (target->has_texture_pool) {
-                            cb->texture_pool = target->last_texture_pool.pool;
-                            cb->texture_pool_generation = target->last_texture_pool.generation;
-                            cb->texture_pool_native_epoch = target->last_texture_pool.native_epoch;
-                        }
+                        if (target->has_texture_pool) command_pool_apply(cb, &target->last_texture_pool);
                     } else {
                         command_pool_track(cb, target, 0, 1u);
                     }
@@ -5699,14 +5741,7 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
                 }
             }
             pm_unlock_shared(&lists_lock);
-            if (unref_count) {
-                NvnFreeBatch batch;
-                batch.count = 0;
-                list_lock_ex(&lists_lock);
-                for (uint32_t i = 0; i < unref_count; i++) nvn_list_unref_batch(&lists, unrefs[i], &batch);
-                list_unlock_ex(&lists_lock);
-                nvn_free_drain(&batch);
-            }
+            if (unref_count) command_rollback_calls(unrefs, unref_count);
             if (unrefs != unref_stack) free(unrefs);
             if (handles != stack_handles) free(handles);
         }
