@@ -1110,6 +1110,7 @@ int vk_bls_session_off(void) { return 0; }
 int vk_bls_debug_view(void) { return 0; }
 int vk_bls_ao_target(void) { return 0; }
 int vk_bls_lit_program(const VkSh* fs) { (void)fs; return 0; }
+int vk_bls_first_lit_program(const VkSh* s) { (void)s; return 0; }
 #include "nx/gpu/vk/perf_shaders_4k.h"
 #include "nx/gpu/vk/ao_spv.h"
 u32 g_vk_epoch, g_vk_present;
