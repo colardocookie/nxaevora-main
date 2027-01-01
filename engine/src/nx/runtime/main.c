@@ -1602,6 +1602,10 @@ int snx_main(int argc, char** argv) {
         g_nvn_w27_sync_flag = nvn_w27_flag_parse(w27_sync, &w27_bad);
         if (w27_bad) WARN("w27-sync-flag: '%s' is not 0 or 1, keeping off\n", w27_sync ? w27_sync : "");
         else if (g_nvn_w27_sync_flag) LOG("w27-sync-flag: on (O(1) queue_scan_list subtree skip)\n");
+        const char* w27_pin = getenv("SNX_ARCEUS_W27_MULTI_PIN");
+        g_nvn_w27_multi_pin = nvn_w27_flag_parse(w27_pin, &w27_bad);
+        if (w27_bad) WARN("w27-multi-pin: '%s' is not 0 or 1, keeping off\n", w27_pin ? w27_pin : "");
+        else if (g_nvn_w27_multi_pin) LOG("w27-multi-pin: on (lock-free multi-handle CallCommands pin + bulk read)\n");
     }
     kernel_profile_name = kernel_sdk_name;
     kernel_profile_current = kthread_cur;

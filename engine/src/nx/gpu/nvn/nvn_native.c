@@ -5750,38 +5750,97 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
             uint64_t stack_handles[64];
             uint64_t* handles = count <= 64u ? stack_handles : malloc((size_t)count * sizeof *handles);
             if (!handles) fatal("nvn-native: out of memory for CallCommands handles\n");
-            for (u32 i = 0; i < count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
+            const int multi_pin = __atomic_load_n(&g_nvn_w27_multi_pin, __ATOMIC_RELAXED);
+            if (multi_pin) {
+                const u8* src = mem_cpu_access(c->x[2], (u64)count * 8u);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                for (u32 i = 0; i < count; i++) handles[i] = snx_ld_le64(src + (size_t)i * 8u);
+#else
+                memcpy(handles, src, (size_t)count * sizeof *handles);
+#endif
+            } else {
+                for (u32 i = 0; i < count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
+            }
             uint64_t unref_stack[16];
             uint64_t* unrefs = unref_stack;
             uint32_t unref_count = 0, unref_cap = 16u;
-            list_lock_shared(&lists_lock, W_CALL);
-            for (u32 i = 0; i < count; i++) {
-                NvnOpCall op = {handles[i]};
-                const NvnOpList* target = nvn_list_find_and_ref(&lists, op.handle);
-                if (!target) {
-                    command_dropped(cb, name, "handle is not a live list", op.handle);
-                } else if (command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op)) {
-                    if (g_nvn_asagiri_native && target->call_depth < NVN_CALL_DEPTH_MAX) {
-                        if (target->has_texture_pool) command_pool_apply(cb, &target->last_texture_pool);
-                    } else {
-                        command_pool_track(cb, target, 0, 1u);
-                    }
-                } else {
-                    if (unref_count == unref_cap) {
-                        const uint32_t next_cap = unref_cap * 2u;
-                        uint64_t* next = unrefs == unref_stack
-                                             ? malloc((size_t)next_cap * sizeof *next)
-                                             : realloc(unrefs, (size_t)next_cap * sizeof *next);
-                        if (next) {
-                            if (unrefs == unref_stack) memcpy(next, unref_stack, (size_t)unref_count * sizeof *next);
-                            unrefs = next;
-                            unref_cap = next_cap;
+            int pinned_fast = 0;
+            if (multi_pin && g_nvn_asagiri_native && lists.pins) {
+                const NvnOpList* stack_targets[64];
+                const NvnOpList** targets = count <= 64u ? stack_targets : malloc((size_t)count * sizeof *targets);
+                if (targets) {
+                    u32 pinned_n = 0;
+                    int all_pinned = 1;
+                    for (u32 i = 0; i < count; i++) {
+                        const NvnOpList* target = nvn_list_try_pin(&lists, handles[i]);
+                        if (!target) {
+                            all_pinned = 0;
+                            break;
+                        }
+                        targets[pinned_n++] = target;
+                        if (target->call_depth >= NVN_CALL_DEPTH_MAX) {
+                            all_pinned = 0;
+                            break;
                         }
                     }
-                    if (unref_count < unref_cap) unrefs[unref_count++] = op.handle;
+                    if (all_pinned) {
+                        for (u32 i = 0; i < count; i++) {
+                            NvnOpCall op = {handles[i]};
+                            if (command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op)) {
+                                if (targets[i]->has_texture_pool) command_pool_apply(cb, &targets[i]->last_texture_pool);
+                            } else {
+                                if (unref_count == unref_cap) {
+                                    const uint32_t next_cap = unref_cap * 2u;
+                                    uint64_t* next = unrefs == unref_stack
+                                                         ? malloc((size_t)next_cap * sizeof *next)
+                                                         : realloc(unrefs, (size_t)next_cap * sizeof *next);
+                                    if (next) {
+                                        if (unrefs == unref_stack)
+                                            memcpy(next, unref_stack, (size_t)unref_count * sizeof *next);
+                                        unrefs = next;
+                                        unref_cap = next_cap;
+                                    }
+                                }
+                                if (unref_count < unref_cap) unrefs[unref_count++] = op.handle;
+                            }
+                        }
+                        pinned_fast = 1;
+                    } else if (pinned_n) {
+                        command_rollback_calls(handles, pinned_n);
+                    }
+                    if (targets != stack_targets) free(targets);
                 }
             }
-            pm_unlock_shared(&lists_lock);
+            if (!pinned_fast) {
+                list_lock_shared(&lists_lock, W_CALL);
+                for (u32 i = 0; i < count; i++) {
+                    NvnOpCall op = {handles[i]};
+                    const NvnOpList* target = nvn_list_find_and_ref(&lists, op.handle);
+                    if (!target) {
+                        command_dropped(cb, name, "handle is not a live list", op.handle);
+                    } else if (command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op)) {
+                        if (g_nvn_asagiri_native && target->call_depth < NVN_CALL_DEPTH_MAX) {
+                            if (target->has_texture_pool) command_pool_apply(cb, &target->last_texture_pool);
+                        } else {
+                            command_pool_track(cb, target, 0, 1u);
+                        }
+                    } else {
+                        if (unref_count == unref_cap) {
+                            const uint32_t next_cap = unref_cap * 2u;
+                            uint64_t* next = unrefs == unref_stack
+                                                 ? malloc((size_t)next_cap * sizeof *next)
+                                                 : realloc(unrefs, (size_t)next_cap * sizeof *next);
+                            if (next) {
+                                if (unrefs == unref_stack) memcpy(next, unref_stack, (size_t)unref_count * sizeof *next);
+                                unrefs = next;
+                                unref_cap = next_cap;
+                            }
+                        }
+                        if (unref_count < unref_cap) unrefs[unref_count++] = op.handle;
+                    }
+                }
+                pm_unlock_shared(&lists_lock);
+            }
             if (unref_count) command_rollback_calls(unrefs, unref_count);
             if (unrefs != unref_stack) free(unrefs);
             if (handles != stack_handles) free(handles);

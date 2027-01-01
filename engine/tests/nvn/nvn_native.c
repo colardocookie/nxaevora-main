@@ -2241,6 +2241,155 @@ static void test_w27_sync_flag_scan(void) {
     g_nvn_oplist_marks = saved_marks;
 }
 
+typedef struct {
+    u64 cb_addr;
+    u64 handles_addr;
+    u32 count;
+    int rounds;
+} W27MultiPinCtx;
+
+#ifdef _WIN32
+static DWORD WINAPI w27_multi_pin_worker(LPVOID arg)
+#else
+static void* w27_multi_pin_worker(void* arg)
+#endif
+{
+    W27MultiPinCtx* ctx = (W27MultiPinCtx*)arg;
+    for (int r = 0; r < ctx->rounds; r++) {
+        invoke("nvnCommandBufferBeginRecording", ctx->cb_addr, 0, 0, 0, 0);
+        invoke("nvnCommandBufferCallCommands", ctx->cb_addr, ctx->count, ctx->handles_addr, 0, 0);
+        u64 out = invoke("nvnCommandBufferEndRecording", ctx->cb_addr, 0, 0, 0, 0);
+        assert(out != 0);
+        list_lock_ex(&lists_lock);
+        nvn_list_unref(&lists, out);
+        list_unlock_ex(&lists_lock);
+    }
+    return 0;
+}
+
+static void test_w27_multi_pin(void) {
+    const int saved_native = g_nvn_asagiri_native, saved_pin = g_nvn_w27_multi_pin;
+    g_nvn_asagiri_native = 1;
+    g_nvn_w27_multi_pin = 1;
+    assert(nvn_list_enable_pin(&lists));
+
+    const u64 cb_a = 0x7100, cb_b = 0x7200;
+    const u64 h_arr_a = HANDLES, h_arr_b = HANDLES + 0x100;
+    assert(invoke("nvnCommandBufferInitialize", cb_a, 0, 0, 0, 0));
+    assert(invoke("nvnCommandBufferInitialize", cb_b, 0, 0, 0, 0));
+    CommandBufferRec* r_a = test_find_cb(cb_a);
+
+    /* Publish 3 leaf lists, where list 2 sets POOL_A and list 3 sets POOL_B. */
+    NvnOpList l = {0};
+    const NvnOpViewport vp = {0};
+    assert(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &vp, sizeof vp));
+    const uint64_t h0 = nvn_list_publish(&lists, &l);
+    const NvnOpPool p_a = {.pool = POOL_A, .generation = 11, .native_epoch = 21};
+    assert(nvn_oplist_append(&l, NVN_OP_SET_TEXTURE_POOL, &p_a, sizeof p_a));
+    const uint64_t h1 = nvn_list_publish(&lists, &l);
+    const NvnOpPool p_b = {.pool = POOL_B, .generation = 12, .native_epoch = 22};
+    assert(nvn_oplist_append(&l, NVN_OP_SET_TEXTURE_POOL, &p_b, sizeof p_b));
+    const uint64_t h2 = nvn_list_publish(&lists, &l);
+
+    NvnListSlot* s0 = lists.slot[((uint32_t)h0 >> 1) - 1];
+    NvnListSlot* s1 = lists.slot[((uint32_t)h1 >> 1) - 1];
+    NvnListSlot* s2 = lists.slot[((uint32_t)h2 >> 1) - 1];
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 1);
+
+    /* 1. Multi-handle lock-free hit: all 3 handles recorded, refs incremented once each, last pool applied. */
+    gw64(h_arr_a + 0, h0);
+    gw64(h_arr_a + 8, h1);
+    gw64(h_arr_a + 16, h2);
+    invoke("nvnCommandBufferBeginRecording", cb_a, 0, 0, 0, 0);
+    invoke("nvnCommandBufferCallCommands", cb_a, 3, h_arr_a, 0, 0);
+    assert(r_a->open.ops == 3 && r_a->texture_pool == POOL_B && r_a->texture_pool_generation == 12);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 2);
+    u64 rec1 = invoke("nvnCommandBufferEndRecording", cb_a, 0, 0, 0, 0);
+    assert(rec1 != 0);
+    nvn_list_unref(&lists, rec1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 1);
+
+    /* 2. Partial miss rollback: dead handle at index 2 rolls back pins 0 and 1, then fallback records 0, 1, 3. */
+    gw64(h_arr_a + 0, h0);
+    gw64(h_arr_a + 8, h1);
+    gw64(h_arr_a + 16, h2 ^ (1ull << 32)); /* bad generation */
+    gw64(h_arr_a + 24, h2);
+    const uint32_t drops_before = r_a->dropped_ops;
+    invoke("nvnCommandBufferBeginRecording", cb_a, 0, 0, 0, 0);
+    invoke("nvnCommandBufferCallCommands", cb_a, 4, h_arr_a, 0, 0);
+    assert(r_a->open.ops == 3 && r_a->dropped_ops == drops_before + 1 && r_a->texture_pool == POOL_B);
+    /* Exact refcounts prove no double-ref from the rolled-back lock-free prefix. */
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 2);
+    u64 rec2 = invoke("nvnCommandBufferEndRecording", cb_a, 0, 0, 0, 0);
+    nvn_list_unref(&lists, rec2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 1);
+
+    /* 3. Deep-chain fallback: list with call_depth >= NVN_CALL_DEPTH_MAX rolls back prefix and falls back cleanly. */
+    const uint8_t saved_depth = s1->list.call_depth;
+    s1->list.call_depth = NVN_CALL_DEPTH_MAX;
+    gw64(h_arr_a + 0, h0);
+    gw64(h_arr_a + 8, h1);
+    gw64(h_arr_a + 16, h2);
+    invoke("nvnCommandBufferBeginRecording", cb_a, 0, 0, 0, 0);
+    invoke("nvnCommandBufferCallCommands", cb_a, 3, h_arr_a, 0, 0);
+    assert(r_a->open.ops == 3 && r_a->texture_pool == POOL_B);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 2);
+    u64 rec3 = invoke("nvnCommandBufferEndRecording", cb_a, 0, 0, 0, 0);
+    nvn_list_unref(&lists, rec3);
+    s1->list.call_depth = saved_depth;
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 1);
+
+    /* 4. Concurrent multi-handle lock-free pinning across two threads (ASan/TSan). */
+    gw64(h_arr_a + 0, h0);
+    gw64(h_arr_a + 8, h1);
+    gw64(h_arr_a + 16, h2);
+    gw64(h_arr_b + 0, h2);
+    gw64(h_arr_b + 8, h1);
+    gw64(h_arr_b + 16, h0);
+    W27MultiPinCtx ctx_a = {cb_a, h_arr_a, 3, 200};
+    W27MultiPinCtx ctx_b = {cb_b, h_arr_b, 3, 200};
+#ifdef _WIN32
+    HANDLE th[2] = {CreateThread(NULL, 0, w27_multi_pin_worker, &ctx_a, 0, NULL),
+                    CreateThread(NULL, 0, w27_multi_pin_worker, &ctx_b, 0, NULL)};
+    assert(th[0] && th[1]);
+    WaitForMultipleObjects(2, th, TRUE, INFINITE);
+    CloseHandle(th[0]);
+    CloseHandle(th[1]);
+#else
+    pthread_t th_a, th_b;
+    assert(!pthread_create(&th_a, NULL, w27_multi_pin_worker, &ctx_a));
+    assert(!pthread_create(&th_b, NULL, w27_multi_pin_worker, &ctx_b));
+    assert(!pthread_join(th_a, NULL));
+    assert(!pthread_join(th_b, NULL));
+#endif
+    invoke("nvnCommandBufferFinalize", cb_a, 0, 0, 0, 0);
+    invoke("nvnCommandBufferFinalize", cb_b, 0, 0, 0, 0);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 1);
+
+    nvn_list_unref(&lists, h0);
+    nvn_list_unref(&lists, h1);
+    nvn_list_unref(&lists, h2);
+    nvn_list_store_free(&lists);
+    g_nvn_asagiri_native = saved_native;
+    g_nvn_w27_multi_pin = saved_pin;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--pin")) assert(nvn_list_enable_pin(&lists));
     g_mem = guest;
@@ -2293,6 +2442,7 @@ int main(int argc, char** argv) {
     const int pin = lists.pins != NULL;
     nvn_list_store_free(&lists);
     if (pin) test_pin_race();
+    test_w27_multi_pin();
     nvn_objtab_free(&objs);
     state_stripes_free();
     cb_stripes_free();

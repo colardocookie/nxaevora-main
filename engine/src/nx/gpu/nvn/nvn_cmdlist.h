@@ -564,8 +564,8 @@ static inline int nvn_asagiri_ww_buffers_parse(const char* text, int* bad) {
     if (bad) *bad = 1;
     return 0;
 }
-/* Opt-in W27-R3a: skip queue_scan_list subtrees whose published has_sync summary is 0. */
-extern int g_nvn_w27_sync_flag;
+/* Opt-in W27-R3a/R3b: sync-free subtree skip and multi-handle CallCommands pin fast path. */
+extern int g_nvn_w27_sync_flag, g_nvn_w27_multi_pin;
 /* Strict fail-closed parser for opt-in W27 switches: NULL or "0" -> 0, "1" -> 1, else *bad = 1. */
 static inline int nvn_w27_flag_parse(const char* text, int* bad) {
     if (bad) *bad = 0;
