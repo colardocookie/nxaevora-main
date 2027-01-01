@@ -2494,10 +2494,20 @@ static void* ring_worker(void* arg) {
     return 0;
 }
 
+static WDiag diag;
+static unsigned diag_host(void) { return W_HOST; }
+static uint64_t diag_clock(void) { static uint64_t n; return n += 1000000; }
+
 static void test_texel_ring(void) {
     start_asagiri();
     texel_init(1);
     nvn_gt_profile_set(1, asagiri_mono_ns());
+    w_gpu = &diag;
+    diag.now = diag_clock;
+    diag.current = diag_host;
+    diag.on = 1;
+    diag.frame = 512;
+    WRow* host = &diag.rows[W_HOST];
     const u64 h = 1;
     mock_range_write_calls = 0;
     nvn_asagiri_texel_push(0x100000u, 16);
@@ -2507,8 +2517,19 @@ static void test_texel_ring(void) {
     NvnGtProfile profile = {0};
     nvn_gt_profile_take(&profile, asagiri_mono_ns());
     CHECK(profile.sh_ns > 0); /* pm_trylock_shared always fails in this fixture */
-    nvn_gt_profile_set(0, 0);
+    CHECK(host->count[W_SERIAL] && host->ns[W_SERIAL] && !host->count[W_CALL]);
+    CHECK(host->count[W_SUBMIT] == 1 && diag.jobs == 1);
     asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    CHECK(!diag.jobs && host->count[W_COMPLETE] == 1);
+    const int reads = mock_range_read_calls;
+    CHECK(!asagiri_land(asagiri_instance_load(), 0x500000u, 0x500100u, 16));
+    CHECK(mock_range_read_calls == reads && host->count[W_TEXEL] == 1 &&
+          host->count[W_MAP] == 1 && !host->count[W_READ]);
+    CHECK(asagiri_land(asagiri_instance_load(), 0x500000u, 0x500000u, 16));
+    CHECK(mock_range_read_calls == reads+1 && host->count[W_TEXEL] == 2 &&
+          host->count[W_MAP] == 2 && host->count[W_READ] == 1);
+    nvn_gt_profile_set(0, 0);
+    w_gpu = NULL;
     mock_range_write_calls = 0;
     for (int i = 1; i <= 4096; i++) nvn_asagiri_texel_push((u64)i, 1);
     CHECK(mock_range_write_calls == 15 * 257 && mock_range_write_last.address == 15 * 257);
