@@ -13,6 +13,7 @@ int g_nvn_texel_defer;
 #endif
 #include "nx/gpu/nvn/nvn_list_profile.h"
 #include "nx/w25.h"
+#include "nx/w26_mode.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2360,8 +2361,11 @@ int nvn_asagiri_start(void) {
     const int full = diag && !strcmp(diag, "1");
     const int gate_only = gates && !strcmp(gates, "1");
     const int cv = w_cv_mode(getenv("SNX_ARCEUS_W24_CV"), g_asagiri_profile_on, full, gate_only);
-    const int p2 = p2_mode(g_asagiri_profile_on);
-    if (p2 < 0) {
+    const int host_join = w26_requested();
+    const int p2 = host_join ? P2_HOST : p2_mode(g_asagiri_profile_on);
+    if (host_join && (host_join < 0 || !g_asagiri_profile_on || !w_gpu || !w_gpu->edge || !w_gpu->now)) {
+        LOG("w26: invalid flags, conflicting diagnostics or missing host callbacks, disabled\n");
+    } else if (p2 < 0) {
         LOG("w25: invalid flags or conflicting diagnostics, disabled\n");
     } else if (p2 && w_gpu && w_gpu->edge) {
         /* Like WDiag, the buffer lives for the process. A restart must
@@ -2371,13 +2375,23 @@ int nvn_asagiri_start(void) {
             p = calloc(1, sizeof *p);
             if (p) {
                 p->mode = p2;
-                __atomic_store_n(&w_gpu->p2, p, __ATOMIC_RELEASE);
+                if (host_join) p->host.resolution = w26_bracket(w_gpu->now);
+                if (host_join && !p->host.resolution) {
+                    free(p);
+                    p = NULL;
+                } else {
+                    __atomic_store_n(&w_gpu->p2, p, __ATOMIC_RELEASE);
+                }
             }
         }
         if (p && p->mode == p2) {
             __atomic_store_n(&w_gpu->on, W_CV_ONLY, __ATOMIC_RELEASE);
-            LOG("w25: version=1 mode=%d rate=%d limit=%d clock=plat_ns\n", p2, P2_RATE, P2_LIMIT);
-        } else LOG("w25: allocation or restart mismatch, disabled\n");
+            if (host_join) {
+                LOG("w26: version=1 scope=host clock=plat_ns bracket_ns=%llu burst=2/512 joins=unknown\n",
+                    (unsigned long long)p->host.resolution);
+            } else LOG("w25: version=1 mode=%d rate=%d limit=%d clock=plat_ns\n", p2, P2_RATE, P2_LIMIT);
+        } else if (host_join) LOG("w26: allocation, calibration or restart mismatch, disabled\n");
+        else LOG("w25: allocation or restart mismatch, disabled\n");
     } else if (cv < 0) {
         LOG("w24: W24_CV expects 0 or 1 and requires ASAGIRI_PROFILE=1 with W23 diagnostics off, disabled\n");
     } else if (cv && w_gpu) {

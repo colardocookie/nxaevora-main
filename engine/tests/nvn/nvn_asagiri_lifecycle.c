@@ -105,7 +105,7 @@ static char* fixture_env(const char* key) {
     if (!p2_test_mode) return getenv(key);
     if (p2_switch && !strcmp(key, p2_switch)) return (char*)p2_value;
     if (!strcmp(key, "SNX_ARCEUS_ASAGIRI_PROFILE") || !strcmp(key, "SNX_ARCEUS_PERF_TIMES") ||
-        !strcmp(key, "SNX_ARCEUS_W25_COUNT")) return "1";
+        !strcmp(key, p2_test_mode == 3 ? "SNX_ARCEUS_W26_JOIN" : "SNX_ARCEUS_W25_COUNT")) return "1";
     return NULL;
 }
 #define getenv fixture_env
@@ -507,6 +507,8 @@ static void test_native_defaults(void) {
     p2_value = NULL;
 }
 
+static uint64_t fixture_clock(void) { static uint64_t tick; return ++tick; }
+
 static void test_p2_start(void) {
     static WDiag diag;
     WDiag* saved = w_gpu;
@@ -542,6 +544,31 @@ static void test_p2_start(void) {
     nvn_asagiri_shutdown();
     free(diag.p2);
     diag.p2 = NULL;
+    diag.on = 0;
+    diag.now = fixture_clock;
+    p2_test_mode = 3;
+    p2_switch = "SNX_ARCEUS_W26_JOIN";
+    p2_value = "1 ";
+    setup_start_mocks();
+    CHECK(nvn_asagiri_start() && !diag.on && !diag.p2);
+    nvn_asagiri_shutdown();
+    p2_switch = "SNX_ARCEUS_W25_COUNT";
+    p2_value = "1";
+    setup_start_mocks();
+    CHECK(nvn_asagiri_start() && !diag.on && !diag.p2);
+    nvn_asagiri_shutdown();
+    p2_switch = NULL;
+    P2* first = NULL;
+    for (int i = 0; i < 2; ++i) {
+        setup_start_mocks();
+        CHECK(nvn_asagiri_start() && diag.on == W_CV_ONLY && diag.p2 && diag.p2->mode == P2_HOST);
+        CHECK(diag.p2->host.resolution == 1 && (!i || diag.p2 == first));
+        first = diag.p2;
+        nvn_asagiri_shutdown();
+    }
+    free(diag.p2);
+    diag.p2 = NULL;
+    diag.on = 0;
     w_gpu = saved;
     p2_test_mode = 0;
 }

@@ -3,13 +3,14 @@
 #ifndef SNX_W25_H
 #define SNX_W25_H
 #include "nx/w23.h"
+#include "nx/w26_host.h"
 #include "nx/thread_profile.h"
 #include <stdlib.h>
 #include <string.h>
 
 /* One experiment per process. Each includes the unmodified W24 CV sampler.
    W25_CV is reserved for P1 and cannot be combined with these modes. */
-enum { P2_JOIN = 1, P2_COUNT, P2_SPARSE };
+enum { P2_JOIN = 1, P2_COUNT, P2_SPARSE, P2_HOST };
 static inline int p2_flag(const char* s) {
     if (!s) return 0;
     return (*s == '0' || *s == '1') && !s[1] ? *s - '0' : -1;
@@ -61,7 +62,7 @@ typedef struct {
 typedef struct P2 {
     int mode;
     uint64_t started, closed, lost, unknown;
-    P2Block blocks[P2_SLOTS];
+    union { P2Block blocks[P2_SLOTS]; W26Host host; };
 } P2;
 typedef struct {
     P2Block* block;
@@ -77,6 +78,7 @@ static inline P2* p2_active(WDiag* d) {
 static inline void p2_boundary(P2* p, P2Local* t, uint64_t (*now)(void), int worker,
                                uint64_t id, uint64_t life, unsigned core, uint64_t frame,
                                unsigned edge, uint64_t stamp, uint64_t key, uint64_t group, unsigned selected) {
+    if (p->mode == P2_HOST) return;
     if (t->depth) { /* Never reassign a live handler to another interval. */
         t->block->v.bad++;
         return;
