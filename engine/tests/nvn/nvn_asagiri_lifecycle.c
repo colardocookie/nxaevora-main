@@ -331,7 +331,7 @@ static void test_host_memory_selection(void) {
     CHECK(nvn_asagiri_start() == 1);
     CHECK(mock_create_calls == 1);
     CHECK(mock_info.host_memory_type_index == 2u);
-#if ASAGIRI_INTERFACE_VERSION == 5u
+#if ASAGIRI_INTERFACE_VERSION >= 5u
     CHECK(mock_info.device_memory_type_index == 3u);
 #endif
     CHECK(mock_info.host_memory_coherent == 0u);
@@ -374,7 +374,7 @@ static void test_host_memory_selection(void) {
     CHECK(mock_create_calls == 0);
     CHECK(nvn_asagiri_active() == 0);
     CHECK(mock_log_calls > log_before);
-#if ASAGIRI_INTERFACE_VERSION == 5u
+#if ASAGIRI_INTERFACE_VERSION >= 5u
     /* A host-visible heap alone cannot back V5 images. */
     setup_start_mocks();
     mock_memory_properties.memoryTypeCount = 1u;
@@ -546,6 +546,57 @@ static void test_p2_start(void) {
     p2_test_mode = 0;
 }
 
+#if ASAGIRI_INTERFACE_VERSION >= 6u
+static void test_max_anisotropy(void) {
+    set_vulkan_handles();
+    g_vk.feat.samplerAnisotropy = 1;
+    g_vk.props.limits.maxSamplerAnisotropy = 4.0f;
+    g_vk_anisotropy = 16;
+    setup_start_mocks();
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_create_calls == 1);
+    CHECK(mock_info.max_anisotropy == 4u);
+    nvn_asagiri_shutdown();
+
+    set_vulkan_handles();
+    g_vk.feat.samplerAnisotropy = 1;
+    g_vk.props.limits.maxSamplerAnisotropy = 64.0f;
+    g_vk_anisotropy = 8;
+    setup_start_mocks();
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_info.max_anisotropy == 8u);
+    nvn_asagiri_shutdown();
+
+    set_vulkan_handles();
+    g_vk.feat.samplerAnisotropy = 1;
+    g_vk.props.limits.maxSamplerAnisotropy = 64.0f;
+    g_vk_anisotropy = 32;
+    setup_start_mocks();
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_info.max_anisotropy == NVN_ASAGIRI_MAX_ANISOTROPY);
+    nvn_asagiri_shutdown();
+
+    set_vulkan_handles();
+    g_vk.feat.samplerAnisotropy = 1;
+    g_vk.props.limits.maxSamplerAnisotropy = 16.0f;
+    g_vk_anisotropy = 1;
+    setup_start_mocks();
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_info.max_anisotropy == 0u);
+    nvn_asagiri_shutdown();
+
+    set_vulkan_handles();
+    g_vk.feat.samplerAnisotropy = 0;
+    g_vk.props.limits.maxSamplerAnisotropy = 16.0f;
+    g_vk_anisotropy = 16;
+    setup_start_mocks();
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_info.max_anisotropy == 0u);
+    nvn_asagiri_shutdown();
+    g_vk_anisotropy = 0;
+}
+#endif
+
 int main(void) {
     set_vulkan_handles();
     test_native_off();
@@ -557,6 +608,9 @@ int main(void) {
     test_range_gpu_written();
     test_native_defaults();
     test_p2_start();
+#if ASAGIRI_INTERFACE_VERSION >= 6u
+    test_max_anisotropy();
+#endif
     test_shutdown_timeout();
     if (failures) {
         printf("%d failures\n", failures);
