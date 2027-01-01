@@ -2815,7 +2815,7 @@ static void test_submit_vfog_host_override(void) {
     mock_created_fence = (VkFence)(uintptr_t)0x1111;
     mock_host_buffer_count = 0;
     mock_host_buffers_null = 0;
-    mock_host_bind = (asagiri_host_buffer_bind){0, 0u, 0u, NULL};
+    mock_host_bind = (asagiri_host_buffer_bind){0, 0u, 0u, NULL, 0};
     mock_store_frame_calls = mock_mute_build_calls = mock_clear_vfog_on_calls = 0;
     CHECK(nvn_asagiri_submit_frame(handles, 1, 0) == 1);
     CHECK(mock_submit_calls == 1);
@@ -2839,7 +2839,7 @@ static void test_submit_vfog_host_override(void) {
     mock_submit_calls = 0;
     mock_host_buffer_count = 0;
     mock_host_buffers_null = 0;
-    mock_host_bind = (asagiri_host_buffer_bind){0, 0u, 0u, NULL};
+    mock_host_bind = (asagiri_host_buffer_bind){0, 0u, 0u, NULL, 0};
     mock_store_frame_calls = mock_mute_build_calls = mock_clear_vfog_on_calls = 0;
     CHECK(nvn_asagiri_submit_frame(handles, 1, 0) == 1);
     CHECK(mock_submit_calls == 1);
@@ -2858,7 +2858,7 @@ static void test_submit_vfog_host_override(void) {
     mock_submit_calls = 0;
     mock_host_buffer_count = 0;
     mock_host_buffers_null = 0;
-    mock_host_bind = (asagiri_host_buffer_bind){0, 0u, 0u, NULL};
+    mock_host_bind = (asagiri_host_buffer_bind){0, 0u, 0u, NULL, 0};
     mock_store_frame_calls = mock_mute_build_calls = mock_clear_vfog_on_calls = 0;
     CHECK(nvn_asagiri_submit_frame(handles, 1, 0) == 1);
     CHECK(mock_submit_calls == 1);
@@ -2877,7 +2877,7 @@ static void test_submit_vfog_host_override(void) {
     mock_submit_calls = 0;
     mock_host_buffer_count = 0;
     mock_host_buffers_null = 0;
-    mock_host_bind = (asagiri_host_buffer_bind){0, 0u, 0u, NULL};
+    mock_host_bind = (asagiri_host_buffer_bind){0, 0u, 0u, NULL, 0};
     mock_store_frame_calls = mock_mute_build_calls = mock_clear_vfog_on_calls = 0;
     mock_clear_vfog_on_token = 0;
     CHECK(nvn_asagiri_submit_frame(handles, 1, 0) == 1);
