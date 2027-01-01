@@ -160,6 +160,30 @@ bool bls_terrain(float alpha, vec4 metal) {
     return model == BLS_TERRAIN_MODEL_BYTE && all(equal(record, uvec4(0u)));
 }
 
+// The world-up normal gate of the grass card: the decoded normal's y minimum and the x/z absolute maximum.
+const float BLS_GRASS_NORMAL_Y_MIN = 0.999;
+const float BLS_GRASS_NORMAL_XZ_MAX = 0.02;
+
+// 1 when the normal is world up: the tall grass card writes the constant normal (0,1,0) to the G-buffer.
+// Contact shadows skip these pixels; ground flatter than about 1 degree also matches (accepted).
+bool bls_grass_up(vec3 N) { return N.y > BLS_GRASS_NORMAL_Y_MIN && abs(N.x) < BLS_GRASS_NORMAL_XZ_MAX && abs(N.z) < BLS_GRASS_NORMAL_XZ_MAX; }
+
+// The G-buffer normal decode, the same steps as spec 12-14 in main: the 12-bit split of r/g/b, the octahedral
+// fold, the normalize. Shared with the contact march's occluder check.
+vec3 bls_decode_normal(vec4 normal_tex) {
+    float gscaled = normal_tex.g * 15.9375;
+    float Nx = clamp((normal_tex.r * 4080.0 + floor(gscaled)) * b1f(0x00u) - 1.0, -1.0, 1.0);
+    float Ny = clamp((fract(gscaled) * 4096.0 + normal_tex.b * 255.0) * b1f(0x00u) - 1.0, -1.0, 1.0);
+    float Nz = 1.0 - abs(Nx) - abs(Ny);
+    if (Nz < 0.0) {
+        float fx = (1.0 - abs(Ny)) * (Nx < 0.0 ? -1.0 : 1.0);
+        float fy = (1.0 - abs(Nx)) * (Ny < 0.0 ? -1.0 : 1.0);
+        Nx = fx;
+        Ny = fy;
+    }
+    return normalize(vec3(Nx, Ny, Nz));
+}
+
 // m = mix(1, shine, terrain): the shine on a terrain pixel, 1 on every other pixel.
 float bls_terrain_factor(float shine, bool terrain) { return terrain ? shine : 1.0; }
 
@@ -284,6 +308,19 @@ vec4 bls_contact_project(vec3 p) {
         p.x * b4f(0x0Cu) + p.y * b4f(0x1Cu) + p.z * b4f(0x2Cu) + b4f(0x3Cu));
 }
 
+// 1 when the occluder at the marched screen position is a grass card: its G-buffer normal decodes to world up.
+// Grass does not cast the contact shadows; the march skips these occluders.
+bool bls_contact_occluder_grass(vec2 frag) {
+#if BLS_LIT_SECOND
+    const uint normal_slot = 1u; // u_normal is slot 1 in the second program (u_depth is slot 0)
+#else
+    const uint normal_slot = 0u; // u_normal is slot 0 in the first program (u_depth is slot 1)
+#endif
+    const ivec2 at = fetch_pixel(normal_slot, floor(frag) + 0.5);
+    if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, textureSize(u_normal, 0)))) return false;
+    return bls_grass_up(bls_decode_normal(texelFetch(u_normal, at, 0)));
+}
+
 // One sample of the march at t: x is the weight, y is 1 when the sample is out of the screen or the depth image.
 vec2 bls_contact_sample(uint slot, vec3 start, vec3 end, vec2 ndc_pixel, vec2 ndc_grad, ivec2 depth_size, float t) {
     const vec3 p = mix(start, end, t);
@@ -296,7 +333,9 @@ vec2 bls_contact_sample(uint slot, vec3 start, vec3 end, vec2 ndc_pixel, vec2 nd
     if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, depth_size))) return vec2(0.0, 1.0);
     const float d = texelFetch(u_depth, at, 0).r;
     const float scene_w = bls_contact_scene_depth(ndc_step, d);
-    return vec2(bls_contact_weight(clip.w, scene_w), 0.0);
+    const float weight = bls_contact_weight(clip.w, scene_w);
+    if (weight > 0.0 && bls_contact_occluder_grass(frag)) return vec2(0.0, 0.0);
+    return vec2(weight, 0.0);
 }
 
 // Fast sample using pre-projected clip endpoints and hoisted invariants (BLS_FAST_FLAGS bit 0).
@@ -314,7 +353,9 @@ vec2 bls_contact_sample_fast(uint slot, vec4 clip_start, vec4 clip_end, vec2 ndc
     const float d = texelFetch(u_depth, at, 0).r;
     const float denom = dot(depth_proj, vec4(ndc_step, d, 1.0));
     const float scene_w = denom > 0.0 ? 1.0 / denom : 0.0;
-    return vec2(bls_contact_weight(clip.w, scene_w), 0.0);
+    const float weight = bls_contact_weight(clip.w, scene_w);
+    if (weight > 0.0 && bls_contact_occluder_grass(frag)) return vec2(0.0, 0.0);
+    return vec2(weight, 0.0);
 }
 
 // The contact visibility in 0..1: a short depth-buffer march from world toward the sun; 1 when the strength is 0,
@@ -479,17 +520,7 @@ void main() {
     float W = dot(V, vec3(b4f(0x120u), b4f(0x124u), b4f(0x128u)));
 
     // spec 12-14: the octahedral normal, the sun and half vectors, and the clamped dot products.
-    float gscaled = normal_tex.g * 15.9375;
-    float Nx = clamp((normal_tex.r * 4080.0 + floor(gscaled)) * b1f(0x00u) - 1.0, -1.0, 1.0);
-    float Ny = clamp((fract(gscaled) * 4096.0 + normal_tex.b * 255.0) * b1f(0x00u) - 1.0, -1.0, 1.0);
-    float Nz = 1.0 - abs(Nx) - abs(Ny);
-    if (Nz < 0.0) {
-        float fx = (1.0 - abs(Ny)) * (Nx < 0.0 ? -1.0 : 1.0);
-        float fy = (1.0 - abs(Nx)) * (Ny < 0.0 ? -1.0 : 1.0);
-        Nx = fx;
-        Ny = fy;
-    }
-    vec3 N = normalize(vec3(Nx, Ny, Nz));
+    vec3 N = bls_decode_normal(normal_tex);
     vec3 L = -normalize(vec3(b3f(0x490u), b3f(0x494u), b3f(0x498u)));
     vec3 H = normalize(Vv + L);
 #if BLS_LIT_SECOND
@@ -588,7 +619,7 @@ void main() {
                     nmax(b3f(0x1CCu + 16u * li) - b3f(0x1C8u + 16u * li), b1f(0x20u)));
     float shadow_f = 1.0 + b3f(BLS_SUN_SHADOW) * (nlr * cascade_cloud - 1.0);
     float contact = 1.0;
-    if (render_scale.scale[1].z > 0.0 && L.y > 0.0 && NdotL > 0.0 && bls_contact_lit(nlr * cascade_cloud))
+    if (render_scale.scale[1].z > 0.0 && L.y > 0.0 && NdotL > 0.0 && bls_contact_lit(nlr * cascade_cloud) && !bls_grass_up(N))
         contact = bls_contact(0u, world, N, L, vec2(ndcx, ndcy), ndc_grad, render_scale.scale[1].z, w);
     float shadow_direct = 1.0 + b3f(BLS_SUN_SHADOW) * (nlr * cascade_cloud * contact - 1.0);
 #else
@@ -609,7 +640,7 @@ void main() {
                     nmax(b3f(0x1CCu + 16u * li) - b3f(0x1C8u + 16u * li), b1f(0x20u)));
     float shadow_f = 1.0 + fade * b3f(0x678u) * (nlr * mask - 1.0);
     float contact = 1.0;
-    if (render_scale.scale[1].z > 0.0 && L.y > 0.0 && NdotL > 0.0 && bit1 != 0u && bls_contact_lit(nlr * mask))
+    if (render_scale.scale[1].z > 0.0 && L.y > 0.0 && NdotL > 0.0 && bit1 != 0u && bls_contact_lit(nlr * mask) && !bls_grass_up(N))
         contact = bls_contact(1u, world, N, L, vec2(ndcx, ndcy), ndc_grad, render_scale.scale[1].z, w);
     float shadow_direct = 1.0 + fade * b3f(0x678u) * (nlr * mask * contact - 1.0);
 #endif
