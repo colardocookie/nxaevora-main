@@ -9,6 +9,7 @@
 
 #include <stddef.h>
 
+#include <cmath>
 #include <cstdint>
 
 #include "imgui.h"
@@ -224,6 +225,153 @@ bool NumberField(const char* id, int* value, int lo, int hi, int step);
 // colour, the track outline_variant.
 inline constexpr float kProgressBarHeightPx = 8.0f;
 void ProgressBar(float fraction, float seconds, float width);
+
+// The ring gauge sizes in px at 1080p: the mockup's 50 px box (Detailed),
+// its 42 px box (Standard), 5.5 px stroke and 19 px radius of the 50 viewBox.
+inline constexpr float kRingGaugeDiameterPx = 50.0f;
+inline constexpr float kRingGaugeCompactDiameterPx = 42.0f;
+inline constexpr float kRingGaugeStrokePx = 5.5f;
+inline constexpr float kRingGaugeRadiusPx = 19.0f;
+inline constexpr float kPi = 3.14159265358979323846f;
+inline constexpr float kRingGaugeStartRadians = -kPi * 0.5f;
+
+// The arc of a ring gauge for fraction clamped with ProgressFraction: it
+// starts at the top and runs clockwise. Radius and endpoints follow the
+// mockup's ratio of the 50 px box; a diameter of 0 or less gives a 0 radius.
+struct RingGaugeArc {
+    float sweep_radians;
+    float radius;
+    float start_x;
+    float start_y;
+    float end_x;
+    float end_y;
+};
+inline RingGaugeArc RingGaugeArcFor(float fraction, float center_x, float center_y, float diameter) {
+    const float clamped = ProgressFraction(fraction);
+    const float sweep = clamped * 2.0f * kPi;
+    const float radius =
+        diameter > 0.0f ? kRingGaugeRadiusPx * (diameter / kRingGaugeDiameterPx) : 0.0f;
+    const float end = kRingGaugeStartRadians + sweep;
+    return {sweep,
+            radius,
+            center_x + radius * std::cos(kRingGaugeStartRadians),
+            center_y + radius * std::sin(kRingGaugeStartRadians),
+            center_x + radius * std::cos(end),
+            center_y + radius * std::sin(end)};
+}
+
+// The top-left corner that centers a text of text_width by text_height in a
+// box at box_x, box_y of box_width by box_height.
+struct CenteredTextPos {
+    float x;
+    float y;
+};
+inline CenteredTextPos CenteredTextPosIn(float box_x, float box_y, float box_width, float box_height,
+                                          float text_width, float text_height) {
+    return {box_x + (box_width - text_width) * 0.5f, box_y + (box_height - text_height) * 0.5f};
+}
+
+enum class RingGaugeSize { kDetailed, kCompact };
+
+// Draws a ring gauge: an outline_variant track, a round-capped value arc in
+// color for the clamped fraction, and percent_text centered when not NULL.
+// The diameter is kRingGaugeDiameterPx or kRingGaugeCompactDiameterPx.
+void RingGauge(float fraction, RingGaugeSize size, ImU32 color, const char* percent_text = nullptr);
+
+// The segmented bar sizes in px at 1080p: the mockup's 7 px bar, 4 px corner
+// and 2 px budget tick with 2 px overhang and 1 px corner.
+inline constexpr float kSegmentedBarHeightPx = 7.0f;
+inline constexpr float kSegmentedBarCornerPx = 4.0f;
+inline constexpr float kSegmentedBarTickWidthPx = 2.0f;
+inline constexpr float kSegmentedBarTickOverhangPx = 2.0f;
+inline constexpr float kSegmentedBarTickCornerPx = 1.0f;
+inline constexpr int kSegmentedBarMaxSegments = 8;
+
+// Clamps each fraction with ProgressFraction; when the sum is above 1, all
+// widths scale down to fill width. Writes at most max_widths widths and
+// returns the count written. A NULL array, count <= 0 or width <= 0 gives
+// zero widths.
+inline int SegmentedBarWidths(const float* fractions, int count, float width, float* widths,
+                              int max_widths) {
+    if (widths == nullptr || max_widths <= 0 || count <= 0) return 0;
+    const int written = count < max_widths ? count : max_widths;
+    const bool valid_width = width > 0.0f && std::isfinite(width);
+    if (fractions == nullptr || !valid_width) {
+        for (int i = 0; i < written; ++i) widths[i] = 0.0f;
+        return written;
+    }
+    float total = 0.0f;
+    for (int i = 0; i < count; ++i) total += ProgressFraction(fractions[i]);
+    const float scale = total > 1.0f ? 1.0f / total : 1.0f;
+    for (int i = 0; i < written; ++i) {
+        widths[i] = ProgressFraction(fractions[i]) * scale * width;
+    }
+    return written;
+}
+
+// The x offset of a budget tick in a bar of width: the fraction clamped to
+// 0..1 times width. A width of 0 or less, or not finite, gives 0.
+inline float BudgetTickOffset(float fraction, float width) {
+    if (!(width > 0.0f) || !std::isfinite(width)) return 0.0f;
+    return ProgressFraction(fraction) * width;
+}
+
+// Draws a horizontal bar of count segments in the given colors on a
+// surface_container_high track with rounded ends. A budget_tick of 0 or more
+// draws a primary marker at that clamped fraction; a negative value draws
+// none. fractions and colors each hold count entries.
+void SegmentedBar(const float* fractions, const ImU32* colors, int count, float width,
+                  float budget_tick = -1.0f);
+
+// The section header sizes in px at 1080p: the mockup's 3x13 px accent bar
+// with 2 px corner, 7 px accent gap, 8 px title-meta gap and 5 px bottom gap.
+inline constexpr float kSectionHeaderAccentWidthPx = 3.0f;
+inline constexpr float kSectionHeaderAccentHeightPx = 13.0f;
+inline constexpr float kSectionHeaderAccentCornerPx = 2.0f;
+inline constexpr float kSectionHeaderAccentGapPx = 7.0f;
+inline constexpr float kSectionHeaderGapPx = 8.0f;
+inline constexpr float kSectionHeaderBottomPx = 5.0f;
+
+// The layout of a section header at x, y of width and content height height
+// in scaled pixels: the accent bar, the title after it, and the meta text
+// right-aligned with its width clamped to keep kSectionHeaderGapPx from the
+// title. Without meta the meta offset is width and the meta width is 0.
+struct SectionHeaderLayout {
+    float accent_x;
+    float accent_y;
+    float accent_width;
+    float accent_height;
+    float title_x;
+    float title_y;
+    float meta_x;
+    float meta_y;
+    float meta_width;
+};
+inline SectionHeaderLayout LayoutSectionHeader(float x, float y, float width, float height,
+                                               float scale, float title_width, float title_height,
+                                               float meta_width, float meta_height, bool has_meta) {
+    const float accent_width = kSectionHeaderAccentWidthPx * scale;
+    const float accent_height = kSectionHeaderAccentHeightPx * scale;
+    const float accent_x = x;
+    const float accent_y = y + (height - accent_height) * 0.5f;
+    const float title_x = accent_x + accent_width + kSectionHeaderAccentGapPx * scale;
+    const float title_y = y + (height - title_height) * 0.5f;
+    float meta_w = has_meta ? meta_width : 0.0f;
+    if (!(meta_w > 0.0f)) meta_w = 0.0f;
+    const float max_meta = width - (accent_width + kSectionHeaderAccentGapPx * scale + title_width) -
+                           kSectionHeaderGapPx * scale;
+    if (meta_w > max_meta) meta_w = max_meta;
+    if (!(meta_w > 0.0f)) meta_w = 0.0f;
+    const float meta_x = x + width - meta_w;
+    const float meta_y = y + (height - meta_height) * 0.5f;
+    return {accent_x, accent_y, accent_width, accent_height, title_x, title_y, meta_x,
+            meta_y,   meta_w};
+}
+
+// Draws a section header: a 3 px accent bar in accent_color, the title in
+// label_large on_surface, and optional meta right-aligned in label_medium
+// on_surface_variant. Reserves width x (height + kSectionHeaderBottomPx).
+void SectionHeader(const char* title, const char* meta, ImU32 accent_color);
 
 // Opens the dialog of this id. BeginPopupModal with the MD3 dialog look.
 void DialogOpen(const char* id);
