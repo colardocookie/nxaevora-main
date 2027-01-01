@@ -127,6 +127,19 @@ static void test_material(void) {
     assert(bls_material_shade(0x00u) == 0.5f);
 }
 
+/* The grass card normal is world up; slopes and other directions are not grass. */
+static void test_grass_normal(void) {
+    assert(bls_normal_is_grass(0.0f, 1.0f, 0.0f) == 1u);
+    assert(bls_normal_is_grass(-0.00024f, 1.0f, 0.00024f) == 1u); /* the grass card decode */
+    assert(bls_normal_is_grass(0.0872f, 0.9962f, 0.0f) == 0u); /* a 5 degree slope: cos 5 = 0.9962 < 0.999 */
+    assert(bls_normal_is_grass(0.0349f, 0.9994f, 0.0f) == 0u); /* a 2 degree slope: sin 2 = 0.0349 > 0.02, the x check */
+    assert(bls_normal_is_grass(-0.0349f, 0.9994f, 0.0f) == 0u); /* the same slope the other way: the fabsf x check */
+    assert(bls_normal_is_grass(0.0f, 0.9994f, 0.0349f) == 0u); /* a 2 degree slope: the z check */
+    assert(bls_normal_is_grass(0.0f, 0.9994f, -0.0349f) == 0u); /* the same slope the other way: the fabsf z check */
+    assert(bls_normal_is_grass(0.0f, -1.0f, 0.0f) == 0u);
+    assert(bls_normal_is_grass(0.0f, 0.9f, 0.4359f) == 0u); /* a steep slope */
+}
+
 /* The palette holds 64 colours and each is different from the others; id 0 is black. */
 static void test_palette(void) {
     float colour[BLS_PALETTE_SIZE][3];
@@ -844,6 +857,7 @@ int main(void) {
     test_second_slots_and_iface();
     test_select();
     test_material();
+    test_grass_normal();
     test_palette();
     test_debug_view();
     test_terrain_model();

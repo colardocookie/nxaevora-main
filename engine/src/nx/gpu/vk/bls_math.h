@@ -259,6 +259,15 @@ static inline float bls_material_shade(uint32_t material) {
     return bls_material_sun_bit(material) ? 1.0f : BLS_PALETTE_SHADE;
 }
 
+/* The world-up normal gate of the grass card: the decoded normal's y minimum and the x/z absolute maximum. */
+#define BLS_GRASS_NORMAL_Y_MIN 0.999f
+#define BLS_GRASS_NORMAL_XZ_MAX 0.02f
+
+/* 1 when the normal is world up (0,1,0): the tall grass card writes this constant normal to the G-buffer. */
+static inline uint32_t bls_normal_is_grass(float nx, float ny, float nz) {
+    return (ny > BLS_GRASS_NORMAL_Y_MIN && fabsf(nx) < BLS_GRASS_NORMAL_XZ_MAX && fabsf(nz) < BLS_GRASS_NORMAL_XZ_MAX) ? 1u : 0u;
+}
+
 /* One channel of the 4x4x4 palette: four levels from 0 to 1. */
 static inline float bls_palette_level(uint32_t level) {
     switch (level & 3u) {
