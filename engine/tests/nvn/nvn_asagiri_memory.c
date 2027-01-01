@@ -292,7 +292,7 @@ static void start_asagiri(void) {
 
 /* ------------------------------------------------------------ tests */
 static void test_interface_version(void) {
-    CHECK(ASAGIRI_INTERFACE_VERSION == 4u || ASAGIRI_INTERFACE_VERSION == 5u);
+    CHECK(ASAGIRI_INTERFACE_VERSION == 4u || ASAGIRI_INTERFACE_VERSION == 5u || ASAGIRI_INTERFACE_VERSION == 6u);
     CHECK(strcmp(ASAGIRI_TARGET_PRESENT, NVN_ASAGIRI_PRESENT_TARGET_NAME) == 0);
     CHECK(strcmp(ASAGIRI_TARGET_SCENE_COLOR, NVN_ASAGIRI_TARGET_SCENE_COLOR) == 0);
     CHECK(strcmp(ASAGIRI_TARGET_SCENE_DEPTH, NVN_ASAGIRI_TARGET_SCENE_DEPTH) == 0);
