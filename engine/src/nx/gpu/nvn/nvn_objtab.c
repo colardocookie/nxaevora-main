@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
+#include "nx/w23.h"
+WDiag* w_gpu;
 #include "nx/gpu/nvn/nvn_objtab.h"
 #include <stdlib.h>
 
@@ -233,6 +235,7 @@ void nvn_gt_texel_ticks(uint64_t count, uint64_t bytes, uint64_t ticks) {
     __atomic_fetch_add(&tx_ticks, ticks, __ATOMIC_RELAXED);
 }
 
+static int discard_uncalibrated;
 static uint64_t g_nvn_gt_cal_ns, g_nvn_gt_cal_tsc;
 static void (*g_nvn_svc_profile_set)(int);
 static void (*g_nvn_svc_profile_take)(uint64_t out[18]);
@@ -289,10 +292,14 @@ static void gt_take_extra(NvnGtProfile* out, uint64_t dt_ns, uint64_t dt_tsc) {
 void nvn_gt_reset_threads(void) {
     NvnGtProfile discard;
     nvn_gt_profile_take(&discard, g_nvn_gt_cal_ns);
+    g_nvn_gt_cal_ns = g_nvn_gt_cal_tsc = 0;
+    discard_uncalibrated = W_LOAD(g_nvn_gt_profile_on);
 }
 
 void nvn_gt_profile_set(int on, uint64_t now_ns) {
     __atomic_store_n(&g_nvn_gt_profile_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    discard_uncalibrated = 0;
+    if (!on && w_gpu) __atomic_store_n(&w_gpu->on, 0, __ATOMIC_RELAXED);
     if (g_nvn_svc_profile_set) g_nvn_svc_profile_set(on ? 1 : 0);
     g_nvn_gt_cal_ns = now_ns;
     g_nvn_gt_cal_tsc = on ? nvn_gt_ticks_now() : 0;
@@ -361,6 +368,10 @@ void nvn_gt_profile_take(NvnGtProfile* out, uint64_t now_ns) {
     out->core_waits = svc[15];
     out->core_spin_hits = svc[16];
     out->core_wait_ns = svc[17];
+    if (discard_uncalibrated) {
+        *out = (NvnGtProfile){0};
+        discard_uncalibrated = 0;
+    }
 }
 void nvn_gt_profile_add_cmd_ticks(uint64_t ticks) {
     __atomic_fetch_add(&g_nvn_gt_cmd_ticks, ticks, __ATOMIC_RELAXED);

@@ -226,6 +226,7 @@ static uint64_t asagiri_in_flight_add(AsagiriInFlight* entry) {
     entry->sync_token = token;
     entry->next = g_asagiri_in_flight;
     g_asagiri_in_flight = entry;
+    if (w_on(w_gpu)) W_INC(w_gpu->jobs);
     pm_unlock(&g_asagiri_in_flight_lock);
     return token;
 }
@@ -460,6 +461,10 @@ static AsagiriInFlightDone asagiri_in_flight_take(uint64_t sync_token) {
                 continue;
             }
             *link = entry->next;
+            if (w_on(w_gpu)) {
+                __atomic_sub_fetch(&w_gpu->jobs, 1, __ATOMIC_RELAXED);
+                w_end(w_gpu, W_COMPLETE, w_gpu->now(), 0);
+            }
             AsagiriInFlightDone done = {entry->fence, entry->syncpoint_id, entry->has_syncpoint,
                                         entry->submitted_to_queue, g_asagiri_current_submission == entry};
             if (done.was_current) g_asagiri_current_submission = NULL;
@@ -2105,14 +2110,31 @@ static void asagiri_flush_skipped_gmem(void) {
 
 /* The submitter retains the instance until every watch has landed. Direct host memory access here must
    bypass own_acquire, including when the guest read that called us already holds a renderer lock. */
+static void land_texel(asagiri* instance, u64 size) {
+    const uint64_t start = w_start(w_gpu);
+    texel_drain(instance);
+    w_end(w_gpu, W_TEXEL, start, size);
+}
+static u64 land_map(u64 gva, u64 size, u64* cpu) {
+    const uint64_t start = w_start(w_gpu);
+    const u64 n = gmmu_run(gva, size, cpu);
+    w_end(w_gpu, W_MAP, start, size);
+    return n;
+}
+static asagiri_result land_read(asagiri* instance, const asagiri_range* range) {
+    const uint64_t start = w_start(w_gpu);
+    const asagiri_result result = asagiri_range_need_read(instance, range);
+    w_end(w_gpu, W_READ, start, range->length);
+    return result;
+}
 static int asagiri_land(void* ctx, u64 gva, u64 cpu, u64 size) {
-    texel_drain(ctx);
+    land_texel(ctx, size);
     const asagiri_range range = {.size = sizeof range, .version = ASAGIRI_INTERFACE_VERSION,
                                  .address = gva, .length = size};
     u64 current = 0;
     asagiri_rb_profile_note(NVN_ASAGIRI_RB_OWN_WATCH_ACQ, 0, 1);
-    if (gmmu_run(gva, size, &current) != size || current != cpu ||
-        asagiri_range_need_read(ctx, &range) != ASAGIRI_RESULT_OK) return 0;
+    if (land_map(gva, size, &current) != size || current != cpu ||
+        land_read(ctx, &range) != ASAGIRI_RESULT_OK) return 0;
     const uint64_t gt0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     asagiri_note_cpu_landed(cpu, size);
     if (gt0) __atomic_fetch_add(&g_asagiri_rb_land_gmem_ns, asagiri_mono_ns() - gt0, __ATOMIC_RELAXED);
@@ -2120,13 +2142,13 @@ static int asagiri_land(void* ctx, u64 gva, u64 cpu, u64 size) {
 }
 
 static int asagiri_land_all(void* ctx, const OwnWatchSpan* spans, size_t count) {
-    texel_drain(ctx);
+    land_texel(ctx, ASAGIRI_RANGE_ALL_LENGTH);
     const asagiri_range range = {.size = (uint32_t)sizeof range,
                                  .version = ASAGIRI_INTERFACE_VERSION,
                                  .address = ASAGIRI_RANGE_ALL_ADDRESS,
                                  .length = ASAGIRI_RANGE_ALL_LENGTH};
     asagiri_rb_profile_note(NVN_ASAGIRI_RB_FLUSH_BULK, 1, (uint64_t)count);
-    if (asagiri_range_need_read(ctx, &range) != ASAGIRI_RESULT_OK) return 0;
+    if (land_read(ctx, &range) != ASAGIRI_RESULT_OK) return 0;
     for (size_t i = 0; i < count; i++) asagiri_note_cpu_landed(spans[i].cpu, spans[i].size);
     return 1;
 }
@@ -2138,14 +2160,14 @@ typedef struct {
 
 static int asagiri_land_bulk_common(asagiri* instance, NvnAsagiriReadCaller caller, const OwnWatchSpan* spans,
                                     size_t count, u64 range_gva, u64 range_len) {
-    texel_drain(instance);
+    land_texel(instance, range_len);
     if (!instance || !spans || !count) return 0;
     const int is_all = range_gva == ASAGIRI_RANGE_ALL_ADDRESS && range_len == ASAGIRI_RANGE_ALL_LENGTH;
     int contiguous = is_all;
     if (!is_all && range_gva && range_len) {
         const u64 delta = spans[0].gva - spans[0].cpu;
         u64 cur_cpu = 0;
-        if (gmmu_run(range_gva, range_len, &cur_cpu) == range_len && cur_cpu == (u64)(range_gva - delta))
+        if (land_map(range_gva, range_len, &cur_cpu) == range_len && cur_cpu == (u64)(range_gva - delta))
             contiguous = 1;
     }
     if (contiguous) {
@@ -2154,7 +2176,7 @@ static int asagiri_land_bulk_common(asagiri* instance, NvnAsagiriReadCaller call
                                      .address = range_gva,
                                      .length = range_len};
         asagiri_rb_profile_note(caller, is_all, (uint64_t)count);
-        if (asagiri_range_need_read(instance, &range) != ASAGIRI_RESULT_OK) return 0;
+        if (land_read(instance, &range) != ASAGIRI_RESULT_OK) return 0;
         const uint64_t gt0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
         for (size_t i = 0; i < count; i++) asagiri_note_cpu_landed(spans[i].cpu, spans[i].size);
         if (gt0) __atomic_fetch_add(&g_asagiri_rb_land_gmem_ns, asagiri_mono_ns() - gt0, __ATOMIC_RELAXED);
@@ -2297,6 +2319,11 @@ int nvn_asagiri_start(void) {
     g_asagiri_profile_on = asagiri_profile_env_on();
     own_watch_profile_set(g_asagiri_profile_on);
     nvn_gt_profile_set(g_asagiri_profile_on, g_asagiri_profile_on ? asagiri_mono_ns() : 0);
+    const char* diag = getenv("SNX_ARCEUS_W23_DIAG");
+    if (diag && !strcmp(diag, "1")) {
+        if (!g_asagiri_profile_on) LOG("w23: W23_DIAG requires ASAGIRI_PROFILE=1, disabled\n");
+        else if (w_gpu) __atomic_store_n(&w_gpu->on, 1, __ATOMIC_RELAXED);
+    }
     g_asagiri_rb_last_ms = 0;
     g_asagiri_rb_frames = 0;
     g_asagiri_ww_buf_clock = 0;
@@ -3781,7 +3808,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (count && (allow_split ? (root_pinned != NULL) : (metas != NULL))) {
         /* Per-root shared lists_lock: lets RenderWorker shared readers run concurrently and yields between roots. */
         for (; i < count; i++) {
-            list_lock_shared(lists_lock);
+            list_lock_shared(lists_lock, W_SERIAL);
             const NvnOpList* list = nvn_list_find(store, handles[i]);
             int step_ok = 0;
             if (!list) {
@@ -4004,7 +4031,9 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     pm_unlock(&g_asagiri_in_flight_lock);
     own_watch_begin();
     const uint64_t sub_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
+    const uint64_t submit_start = w_start(w_gpu);
     const asagiri_result result = asagiri_submission_submit(instance, &submission, &reason);
+    w_end(w_gpu, W_SUBMIT, submit_start, 0);
     if (sub_t0) __atomic_fetch_add(&g_asagiri_rb_sub_ns, asagiri_mono_ns() - sub_t0, __ATOMIC_RELAXED);
     /* A raw guest load can bypass the CPU hooks. Land remaining writes before the completion callback
        can increment the guest syncpoint, unless lazy-watch is enabled with active write tracking. */

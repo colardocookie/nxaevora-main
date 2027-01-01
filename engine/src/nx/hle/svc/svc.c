@@ -8,6 +8,7 @@
    SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project */
 /* the SVC dispatch: each SVC's registers in the 64-bit ABI (and the 32-bit one's, through snx_svc32), the thread's
    entry and exit (its core, pausing), and the SVCs that aren't memory or synchronization */
+#include "nx/w23.h"
 #include "nx/hle/kernel/kernel_int.h"
 #include "nx/hle/hle.h"
 #include "nx/runtime/arm.h"
@@ -89,7 +90,9 @@ static void svc_enter(KThread* t) {
     __atomic_store_n(&t->in_svc, 1, __ATOMIC_SEQ_CST);
     pause_point(t, 1);
     kthread_hold_point(t, PARK_ENTER); /* a game pause, before the SVC does anything */
+    if (w_on(w_kernel)) w_edge = 1;
     core_enter(t);
+    if (w_on(w_kernel)) w_edge = 0;
     core_preempt(t); /* a waiter of better priority takes the core at the holder's next SVC */
 }
 /* The thread takes its core back if it let go of it (it blocked, or served an IPC request), on the core its mask
@@ -103,7 +106,9 @@ static void svc_leave(KThread* t) {
         core_leave(t);
         t->core = core_allowed(t);
     }
+    if (w_on(w_kernel)) w_edge = 1;
     core_enter(t);
+    if (w_on(w_kernel)) w_edge = 0;
     core_preempt(t);
     __atomic_store_n(&t->in_svc, 0, __ATOMIC_SEQ_CST);
     if (pause_point(t, 2)) core_enter(t);
@@ -524,8 +529,11 @@ static u32 get_info(u32 id0, u32 h, u64 id1, u64* out) {
 #define SVC_NOWARN 2 /* x0 out isn't a result, or InvalidHandle is the SVC's usual answer (CloseHandle) */
 
 /* the SVC's record in the ring and its entry: the record's number */
+static _Thread_local uint64_t w_entry;
 static u32 svc_begin(KThread* t, SvcRec* in, u32 imm, int flags) {
     u32 n = 0;
+    /* Both direct g_svc64 entries and indirect/unknown dispatch converge here. */
+    if (w_on(w_kernel) && !w_depth++) w_entry = w_kernel->now();
     in->imm = imm;
     in->res = 0;
     in->o1 = 0;
@@ -558,6 +566,8 @@ static void svc_end(KThread* t, const SvcRec* in, u32 n, int flags, u64 res, u64
         g_hle.kernel.svc_ring[n & 63].res = (u32)res;
         g_hle.kernel.svc_ring[n & 63].o1 = o1;
     }
+    if (w_on(w_kernel) && w_depth && !--w_depth)
+        w_end(w_kernel, W_SVC + (in->imm < 128 ? in->imm : 128), w_entry, 0);
 }
 
 #include "hle/svc/hos.svc.inc"

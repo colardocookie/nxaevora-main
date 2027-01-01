@@ -2,6 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 /* guest threads (each on a host thread of its own), the thread table, process exit, and the four cores the threads
    take turns on */
+#include "nx/w23.h"
 #include "nx/hle/kernel/kernel_int.h"
 #include "common/utilities/exit_codes.h"
 #include "common/utilities/progress.h"
@@ -216,8 +217,14 @@ void core_enter(KThread* t) {
     if (!t) return;
     const int prof = __atomic_load_n(&g_kernel_sync_profile_on, __ATOMIC_RELAXED);
     const int slot = prof ? kernel_profile_slot(t) : -1;
+    const int diag = w_on(w_kernel);
+    const u64 start = diag && w_edge ? w_kernel->now() : 0;
+    static _Thread_local unsigned phase;
+    const int sample = start && !((++phase + kt_ix(t)) & 15);
     pm_lock(&g_host.thread.core_lk);
-    if (t->on_core < 0) core_take_nl(t);
+    const u64 acquired = sample ? w_kernel->now() : 0;
+    const int held = t->on_core >= 0;
+    if (!held) core_take_nl(t);
     if (prof) {
         const u32 i = kt_ix(t) - 1u;
         const u64 resume = g_host.thread.resume_ns[i];
@@ -230,6 +237,19 @@ void core_enter(KThread* t) {
         g_host.thread.resume_ns[i] = 0;
     }
     pm_unlock(&g_host.thread.core_lk);
+    if (diag) {
+        const u64 end = w_kernel->now();
+        WRow* row = &w_kernel->rows[kt_ix(t) - 1];
+        if (start) w_add(row, held ? W_HELD : W_SLOW, end - start);
+        if (sample) w_add(row, W_CORE_LOCK, acquired - start);
+        WEvent* e = &row->pending;
+        if (e->resume) {
+            e->end = end;
+            w_add(row, W_CV, end - e->start);
+            if (w_trace(e->frame) || w_trace(W_LOAD(w_kernel->frame))) w_publish(w_kernel, row, *e);
+            *e = (WEvent){0};
+        }
+    }
     core_pin(t);
 }
 void core_leave(KThread* t) {
@@ -334,6 +354,7 @@ int kthread_live_count(void) {
 void kthread_destroy(KObj* o) {
     KThread* t = (KThread*)o;
     const u32 ix = kt_ix(t);
+    w_reset(w_kernel, ix - 1u, 0);
     if (ix >= 1u && ix <= KTHREAD_MAX) {
         __atomic_store_n(&g_host.thread.prof_slot[ix - 1u], 0u, __ATOMIC_RELAXED);
         g_host.thread.resume_ns[ix - 1u] = g_host.thread.signal_ns[ix - 1u] = 0;
@@ -359,6 +380,7 @@ void kthread_rebuild_self_handles(void) {
     g_host.thread.profile = (ThreadProfile){0};
     for (int k = 0; k < NCORES; k++) __atomic_store_n(&g_host.thread.core_owner_handle[k], 0u, __ATOMIC_RELEASE);
     for (int i = 0; i < KTHREAD_MAX; i++) {
+        w_reset(w_kernel, i, g_hle.thread.threads[i].id);
         __atomic_store_n(&g_host.thread.prof_slot[i], 0u, __ATOMIC_RELAXED);
         g_host.thread.resume_ns[i] = g_host.thread.signal_ns[i] = 0;
         __atomic_store_n(&g_host.thread.self_handle[i], 0u, __ATOMIC_RELEASE);
@@ -398,6 +420,7 @@ KThread* kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core) {
     pc_init(kt_cv(t));
     pm_lock(&g_host.kernel.klock);
     t->id = g_hle.kernel.next_tid++;
+    w_reset(w_kernel, kt_ix(t) - 1u, t->id);
     t->tls = tls_alloc_nl();
     pm_unlock(&g_host.kernel.klock);
     if (kthread_live_count() > THREAD_MAX)
@@ -484,6 +507,7 @@ void kthread_start(KThread* t) {
 /* svcExitThread: the thread's waiters (joins) are woken, and its core goes to the next thread. Then its host thread
    lets go of it: its last use of the KThread, which may be freed with that reference */
 void svc_exit_thread(KThread* t) {
+    if (w_on(w_kernel) && w_depth) W_INC(w_kernel->exits);
     pm_lock(&g_host.kernel.klock);
     t->state = 2;
     kobj_signal_nl(&t->o);
@@ -561,6 +585,7 @@ int kthread_wait(PCond* c, PMutex* m, i64 timeout_ns) {
 void kthread_retire_check(PMutex* held) {
     if (!__atomic_load_n(&g_host.thread.retire, __ATOMIC_ACQUIRE)) return;
     if (held) pm_unlock(held);
+    if (w_on(w_kernel) && w_depth) W_INC(w_kernel->restores);
     __atomic_sub_fetch(&g_host.thread.nhost, 1, __ATOMIC_ACQ_REL);
     plat_thread_exit();
 }

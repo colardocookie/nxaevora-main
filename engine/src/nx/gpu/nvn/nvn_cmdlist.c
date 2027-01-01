@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
+#include "nx/w23.h"
+WDiag* w_store;
 #include "nx/gpu/nvn/nvn_cmdlist.h"
 #include <stdlib.h>
 #include <string.h>
@@ -1155,6 +1157,7 @@ static int side_pool_try_return(NvnListStore* s, NvnNativeSide* side) {
         s->side_pool_count < NVN_LIST_POOL_MAX) {
         nvn_side_reset(side);
         s->side_pool[s->side_pool_count++] = side;
+        w_note(w_store, W_POOL);
         return 1;
     }
     return 0;
@@ -1230,6 +1233,7 @@ static int slot_ref(NvnListSlot* slot) {
     for (;;) {
         if (!cur || cur == UINT32_MAX) return 0;
         if (__atomic_compare_exchange_n(&slot->refs, &cur, cur + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
+        w_note(w_store, W_RETRY);
     }
 }
 
@@ -1259,8 +1263,10 @@ void nvn_list_unref(NvnListStore* s, uint64_t handle) {
 
 /* No store access here. The slot may already be occupied by a new generation. */
 void nvn_free_drain(NvnFreeBatch* batch) {
+    const uint64_t start = batch->count ? w_start(w_store) : 0;
     for (unsigned i = 0; i < batch->count; ++i) nvn_oplist_free(&batch->detached[i]);
     batch->count = 0;
+    w_end(w_store, W_DRAIN, start, 0);
 }
 
 void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch) {
@@ -1305,6 +1311,7 @@ void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch)
                 slot->list.cap <= NVN_LIST_POOL_MAX_BYTES && s->op_pool_count < NVN_LIST_POOL_MAX) {
                 s->op_pool[s->op_pool_count++] = (NvnRecycledBuf){slot->list.data, slot->list.cap};
                 slot->list.data = NULL;
+                w_note(w_store, W_POOL);
                 slot->list.cap = 0;
             }
             if (slot->list.asagiri_flat.data && slot->list.asagiri_flat.cap >= NVN_LIST_POOL_MIN_BYTES &&
@@ -1312,6 +1319,7 @@ void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch)
                 s->flat_pool[s->flat_pool_count++] =
                     (NvnRecycledBuf){slot->list.asagiri_flat.data, slot->list.asagiri_flat.cap};
                 slot->list.asagiri_flat.data = NULL;
+                w_note(w_store, W_POOL);
                 slot->list.asagiri_flat.cap = 0;
             }
             NvnOpList* list = &slot->list;
@@ -1320,8 +1328,10 @@ void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch)
                 (list->data || list->side || list->marks || list->asagiri_chunks || list->asagiri_flat.data ||
                  list->asagiri_flat.tex_bind_offsets || list->asagiri_flat.tex_bind_epochs || list->asagiri_flat.tex_checks)) {
                 batch->detached[batch->count++] = *list;
+                w_note(w_store, W_DETACH);
                 *list = (NvnOpList){0};
             } else {
+                if (g_nvn_defer_free && batch && batch->count == NVN_FREE_BATCH_MAX) w_note(w_store, W_FALLBACK);
                 nvn_oplist_free(list);
             }
             if (!free_slot_remember(s, ((uint32_t)handle >> 1) - 1)) {

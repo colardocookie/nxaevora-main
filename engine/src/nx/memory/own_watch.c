@@ -4,6 +4,8 @@
    and cannot use own_begin's page traps on Windows. A CPU access can land
    a slice early. Flush lands all remaining bytes before guest synchronization
    makes the submission visible, including to direct recompiled loads. */
+#include "nx/w23.h"
+WDiag* w_watch;
 #include "nx/memory/own.h"
 #include "common/filesystem/host.h"
 #include "nx/runtime/platform/log.h"
@@ -1003,7 +1005,9 @@ static int watch_finish_locked(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, vo
                 reading = 1;
                 pm_unlock(&ranges);
                 const u64 tl0 = prof ? watch_mono_ns() : 0;
+                const uint64_t start = w_start(w_watch);
                 const int ok = fn(bulk_fn ? bulk_ctx : taken[0].ctx, spans, n, r_gva, r_len);
+                w_end(w_watch, W_LAND, start, r_len);
                 if (prof) __atomic_fetch_add(&g_watch_prof_land_ns, watch_mono_ns() - tl0, __ATOMIC_RELAXED);
                 if (!ok) fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)r_gva);
                 covered_req = ok == 2 && has_req;
@@ -1015,7 +1019,9 @@ static int watch_finish_locked(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, vo
                 pm_unlock(&ranges);
                 for (size_t i = 0; i < n; i++) {
                     const u64 tl0 = prof ? watch_mono_ns() : 0;
+                    const uint64_t start = w_start(w_watch);
                     const int ok = taken[i].land(taken[i].ctx, taken[i].gva, taken[i].cpu, taken[i].end - taken[i].cpu);
+                    w_end(w_watch, W_LAND, start, taken[i].end - taken[i].cpu);
                     if (prof) __atomic_fetch_add(&g_watch_prof_land_ns, watch_mono_ns() - tl0, __ATOMIC_RELAXED);
                     if (!ok) fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)taken[i].gva);
                 }
@@ -1035,7 +1041,9 @@ static int watch_finish_locked(u64 lo, u64 hi, OwnWatchAcquireBulkFn bulk_fn, vo
             reading = 1;
             pm_unlock(&ranges);
             const u64 tl0 = prof ? watch_mono_ns() : 0;
+            const uint64_t start = w_start(w_watch);
             const int ok = w.land(w.ctx, w.gva, w.cpu, w.end - w.cpu);
+            w_end(w_watch, W_LAND, start, w.end - w.cpu);
             if (prof) __atomic_fetch_add(&g_watch_prof_land_ns, watch_mono_ns() - tl0, __ATOMIC_RELAXED);
             if (!ok) fatal("Could not read back Asagiri GPU bytes at %llx", (unsigned long long)w.gva);
             reading = 0;

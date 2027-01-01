@@ -7,6 +7,7 @@
    SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
    SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project */
 /* mutexes with priority inheritance, condition variables, address arbitration and WaitSynchronization */
+#include "nx/w23.h"
 #include "nx/hle/kernel/kernel_int.h"
 #include "nx/hle/hle.h"
 #include "nx/runtime/arm.h"
@@ -386,13 +387,21 @@ u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout) {
     t->wait_svc = WAIT_SVC_CV;
     list_add(wait_list(t), t);
     const u32 ix = kt_ix(t) - 1u;
+    WEvent* e = w_on(w_kernel) ? &w_kernel->rows[ix].pending : NULL;
+    if (e) {
+        if (e->gen) W_INC(w_kernel->incomplete);
+        *e = (WEvent){.id=t->id, .key=key, .op=W_CV, .start=w_kernel->now(),
+                      .gen=W_INC(w_kernel->generation), .frame=W_LOAD(w_kernel->frame)};
+    }
     if (prof) g_host.thread.signal_ns[ix] = 0;
     const int woke = sleep_nl(t, timeout);
     /* Both spin and parked returns still hold klock here. */
     if (prof && woke && g_host.thread.signal_ns[ix]) {
         g_host.thread.resume_ns[ix] = plat_ns();
     }
+    if (e) e->resume = w_kernel->now();
     r = cv_finish_nl(t, woke);
+    if (e) e->result = r;
     pm_unlock(&g_host.kernel.klock);
     sync_note_cv_ns(t, prof, t0);
     return r;
@@ -410,11 +419,21 @@ u32 svc_signal_cv(u64 key, i32 count) {
     key &= ~3ull;
     l = wait_list_for(3, key);
     pm_lock(&g_host.kernel.klock);
+    uint64_t group = 0;
     while ((count <= 0 || n < count) && (w = list_best(*l, 1, key)) != NULL) {
         list_del(l, w);
         w->wait_kind = 0;
         if (prof) g_host.thread.signal_ns[kt_ix(w) - 1u] = plat_ns();
+        WEvent* e = w_on(w_kernel) ? &w_kernel->rows[kt_ix(w) - 1u].pending : NULL;
+        if (e && e->gen) {
+            if (!group) group = W_INC(w_kernel->generation);
+            e->group = group;
+            e->waker = W_LOAD(w_row(w_kernel)->id);
+            e->signal = w_kernel->now();
+            if (count <= 0) e->flags |= 1;
+        }
         cv_take_mutex_nl(w);
+        if (e && e->gen && w->wait_kind == 2) e->flags |= 2;
         n++;
     }
     if (!list_best(*l, 1, key) && key <= AS_SIZE - 4) word_store(uword(key), 0u);

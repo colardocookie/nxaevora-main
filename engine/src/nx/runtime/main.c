@@ -6,6 +6,7 @@
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #endif
+#include "nx/w23.h"
 #include "nx/gpu/maxwell/macro_instances.h"
 #include "nx/gpu/vk/perf_small.h"
 #include "nx/runtime/main.h"
@@ -567,6 +568,69 @@ void snx_save_before_exit(void) {
    line (prepare_wait) */
 #define STALL_NS ((u64)15000000000u)
 
+_Static_assert(W_HOST == KTHREAD_MAX, "diagnostic rows");
+static WDiag w_diag;
+static unsigned diag_current(void) {
+    const KThread* t = kthread_cur();
+    if (!t) return W_HOST;
+    const unsigned i = kt_ix(t) - 1u;
+    /* The renderer may start after the guest thread was allocated. */
+    if (i < W_HOST && !W_LOAD(w_diag.rows[i].id))
+        __atomic_store_n(&w_diag.rows[i].id, t->id, __ATOMIC_RELEASE);
+    return i;
+}
+
+/* VI thread only, outside all kernel, watch and renderer locks. Counts and
+   durations are independent interval totals, exact only across a quiet boundary. */
+static void diag_report(int frames) {
+    if (!w_on(&w_diag)) return;
+    static const char* const names[W_SVC] = {
+        "call","copy","serial","other","held","slow","core_lock","stripe","drain","pool",
+        "detach","fallback","retry","land","texel","map","read",
+        "handler_call","handler_state","handler_ctrl","handler_end","handler_other",
+        "post","finish","submit","complete","cv"
+    };
+#define WU(x) ((unsigned long long)(x))
+    LOG("w23: frames=%d serial=%llu overflow=%llu exit=%llu restore=%llu incomplete=%llu "
+        "core_lock=1/16 stripe=1/32 handler=1/32 trace=2/512 others=1/1\n", frames, WU(W_LOAD(w_diag.frame)),
+        WU(W_TAKE(w_diag.overflow)), WU(W_TAKE(w_diag.exits)), WU(W_TAKE(w_diag.restores)),
+        WU(W_TAKE(w_diag.incomplete)));
+    for (unsigned i = 0; i <= W_HOST; ++i) {
+        WRow* r = &w_diag.rows[i];
+        const uint64_t id = __atomic_load_n(&r->id, __ATOMIC_ACQUIRE);
+        if (id || i == W_HOST) {
+            for (unsigned op = 0; op < W_COUNT; ++op) {
+                const uint64_t n = W_TAKE(r->count[op]), ns = W_TAKE(r->ns[op]);
+                const uint64_t fast = op < 4 ? W_TAKE(r->fast[op]) : 0;
+                if (!(n || ns || fast)) continue;
+                if (__atomic_load_n(&r->id, __ATOMIC_ACQUIRE) != id) {
+                    W_INC(w_diag.incomplete);
+                    break;
+                }
+                LOG("w23-stat: frames=%d id=%llu op=%s svc=%d n=%llu ns=%llu fast=%llu\n",
+                    frames, WU(id), op < W_SVC ? names[op] : "svc", op < W_SVC ? -1 : (int)op-W_SVC,
+                    WU(n), WU(ns), WU(fast));
+            }
+        }
+        WEvent e;
+        for (unsigned j = 0; j < W_RING && w_pop(r, &e); ++j) {
+            if (e.op == W_CV) {
+                LOG("w23-cv: id=%llu f=%llu key=%llx gen=%llu group=%llu waker=%llu enqueue=%llu "
+                    "signal=%llu resume=%llu core=%llu flags=%u result=%llx\n", WU(e.id), WU(e.frame),
+                    WU(e.key), WU(e.gen), WU(e.group), WU(e.waker), WU(e.start), WU(e.signal),
+                    WU(e.resume), WU(e.end), e.flags, WU(e.result));
+            } else if (e.op >= W_SVC) {
+                LOG("w23-svc: id=%llu f=%llu svc=%u start=%llu end=%llu\n",
+                    WU(e.id), WU(e.frame), e.op-W_SVC, WU(e.start), WU(e.end));
+            } else {
+                LOG("w23-event: id=%llu f=%llu jobs=%llu op=%s start=%llu end=%llu size=%llu\n",
+                    WU(e.id), WU(e.frame), WU(e.jobs), names[e.op], WU(e.start), WU(e.end), WU(e.size));
+            }
+        }
+    }
+#undef WU
+}
+
 static void write_threads(u64 second) {
     char path[sizeof g_statedir + 16];
     FILE* f;
@@ -640,6 +704,7 @@ static void frontend_loop(void) {
         if (now - rate_at >= 5000000000u) {
             LOG("perf: %.1f frames a second over %.1f s (%d shown in all)\n",
                 (double)(shown - rate_frames) * 1e9 / (double)(now - rate_at), (double)(now - rate_at) / 1e9, shown);
+            diag_report(shown - rate_frames);
             rate_at = now;
             rate_frames = shown;
         }
@@ -838,6 +903,12 @@ static const char* default_perf_env(const char* name, const char* fallback) {
 }
 
 int snx_main(int argc, char** argv) {
+    w_diag.now = perf_hook_now;
+    w_diag.current = diag_current;
+    w_kernel = w_gpu = w_store = &w_diag;
+#if SNX_ASAGIRI_WATCH
+    w_watch = &w_diag;
+#endif
 #ifdef __APPLE__
     (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif

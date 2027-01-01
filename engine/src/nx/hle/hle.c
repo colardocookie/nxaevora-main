@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 /* g_hle, the HLE's state, its initialization, and its pools (hle.h) */
+#include "nx/w23.h"
+WDiag* w_kernel;
+_Thread_local unsigned w_depth, w_edge;
 #include "nx/hle/hle.h"
 #include <assert.h>
 #include <string.h>

@@ -5,6 +5,7 @@
    SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
    SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project */
 /* kernel objects and their references, the handle table, waiting on objects and waking, events */
+#include "nx/w23.h"
 #include "nx/hle/kernel/kernel_int.h"
 #include "nx/hle/hle.h"
 #include "nx/runtime/clock.h"
@@ -250,6 +251,8 @@ int sleep_nl(KThread* t, i64 timeout) {
             kthread_retire_check(&g_host.kernel.klock);
             if (__atomic_load_n(&t->woken, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&g_hle.thread.hold, __ATOMIC_SEQ_CST)) {
+                if (w_on(w_kernel) && t->wait_svc == WAIT_SVC_CV)
+                    w_kernel->rows[kt_ix(t) - 1u].pending.flags |= 4;
                 kernel_sync_note_sleep_spin();
                 return 1;
             }

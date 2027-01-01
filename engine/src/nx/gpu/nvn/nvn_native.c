@@ -3778,9 +3778,10 @@ typedef struct {
     CommandBufferRec* cb;
     int has_objs, is_end;
     uint8_t cat;
-    u64 prof_t0;
+    u64 prof_t0, stripe_start;
 } CommandHold;
 static uint32_t command_conflicts;
+static _Thread_local unsigned handler_category;
 #define CMD_HOLD_TLS_SLOTS 4u
 typedef struct {
     u64 addr;
@@ -3797,7 +3798,11 @@ static CommandBufferRec* command_hold_ex(CommandHold* h, u64 addr, const char* o
     h->has_objs = need_objs;
     h->is_end = is_end;
     h->cat = cat;
+    if (w_on(w_gpu)) handler_category = is_end ? W_HEND : cat == NVN_GT_CAT_CALL ? W_HCALL :
+        cat == NVN_GT_CAT_STATE ? W_HSTATE : cat == NVN_GT_CAT_CTRL ? W_HCTRL : W_HOTHER;
     h->stripe = &cb_stripes[cb_stripe_idx(addr)];
+    static _Thread_local unsigned phase;
+    h->stripe_start = w_on(w_gpu) && !((++phase + 13u) & 31) ? w_gpu->now() : 0;
     pm_lock(&h->stripe->lock);
     const uint32_t ep = __atomic_load_n(&h->stripe->tab.epoch, __ATOMIC_RELAXED);
     const uint64_t rgen = __atomic_load_n(&g_cb_reset_gen, __ATOMIC_ACQUIRE);
@@ -3845,6 +3850,7 @@ static inline CommandBufferRec* command_hold_end(CommandHold* h, u64 addr, const
 static void command_unhold(CommandHold* h) {
     if (h->has_objs) pm_unlock_shared(&objs_lock);
     pm_unlock(&h->stripe->lock);
+    w_end(w_gpu, W_STRIPE, h->stripe_start, h->cat);
     if (h->prof_t0) {
         const u64 dt = gt_now_ticks() - h->prof_t0;
         if (h->is_end) nvn_gt_profile_add_end_ticks(dt);
@@ -5665,7 +5671,7 @@ static void command_rollback_calls(const uint64_t* handles, uint32_t count) {
 static void command_call_one(CommandBufferRec* cb, u64 addr, const char* name, uint64_t handle) {
     NvnOpPool pool;
     int seen;
-    list_lock_shared(&lists_lock);
+    list_lock_shared(&lists_lock, W_CALL);
     const NvnOpList* target = nvn_list_find_and_ref(&lists, handle);
     if (!target) {
         pm_unlock_shared(&lists_lock);
@@ -5713,7 +5719,7 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
             uint64_t unref_stack[16];
             uint64_t* unrefs = unref_stack;
             uint32_t unref_count = 0, unref_cap = 16u;
-            list_lock_shared(&lists_lock);
+            list_lock_shared(&lists_lock, W_CALL);
             for (u32 i = 0; i < count; i++) {
                 NvnOpCall op = {handles[i]};
                 const NvnOpList* target = nvn_list_find_and_ref(&lists, op.handle);
@@ -5791,7 +5797,7 @@ static void h_command_buffer_copy_commands(CPU* c, u64 entry) {
             uint64_t* handles = count <= 64u ? stack_handles : malloc((size_t)count * sizeof *handles);
             if (!handles) fatal("nvn-native: out of memory for CopyCommands handles\n");
             for (u32 i = 0; i < count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
-            list_lock_shared(&lists_lock);
+            list_lock_shared(&lists_lock, W_COPY);
             for (u32 i = 0; i < count; i++) {
                 const uint64_t handle = handles[i];
                 const NvnOpList* src = nvn_list_find(&lists, handle);
@@ -5812,7 +5818,7 @@ static void h_command_buffer_copy_commands(CPU* c, u64 entry) {
                         command_copy_commands(cb, src, name, &batch);
                     list_unlock_ex(&lists_lock);
                     nvn_free_drain(&batch);
-                    list_lock_shared(&lists_lock);
+                    list_lock_shared(&lists_lock, W_COPY);
                 } else {
                     command_copy_commands(cb, src, name, NULL);
                 }
@@ -8495,6 +8501,9 @@ static void frame_finish(FrameJob* job) {
         release_frame_lists(&job->frame);
     }
     frames_in_flight--;
+    if (w_on(w_gpu)) {
+        w_end(w_gpu, W_FINISH, w_gpu->now(), 0);
+    }
     uint32_t waits = 0, early = 0, peak = 0;
     const int line = g_perf_overlap && g_perf_times && job->kind == NVN_FRAME_PRESENT && ++overlap_presents == 600;
     if (line) {
@@ -8962,6 +8971,10 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
         sync_notify_add(notify, token->sync, token->generation);
     }
     frames_in_flight++;
+    if (w_on(w_gpu)) {
+        W_INC(w_gpu->frame);
+        w_end(w_gpu, W_POST, w_gpu->now(), 0);
+    }
     if (g_perf_overlap && frames_in_flight > overlap_in_flight) overlap_in_flight = frames_in_flight;
     pc_broadcast(&frame_done_cv); /* a PENDING waiter now has a fence to wait on */
     return job;
@@ -9098,7 +9111,7 @@ static void queue_submit_commands(CPU* c, u64 entry) {
     for (uint32_t i = 0; i < handle_count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
     uint32_t skipped = 0;
     int flush = 0;
-    list_lock_shared(&lists_lock);
+    list_lock_shared(&lists_lock, W_OTHER);
     const uint64_t t2 = t0 ? plat_ns() : 0;
     int result = nvn_frame_add_lists(&q->pending, &lists, handles, handle_count, &skipped);
     const uint64_t t3 = t0 ? plat_ns() : 0;
@@ -10064,6 +10077,9 @@ static void native_call(CPU* c, u64 entry) {
         tc->slot = s;
         tc->gen = gen;
     }
+    static _Thread_local unsigned sample_phase;
+    const u64 outer = w_on(w_gpu) && !((++sample_phase + w_gpu->current()) & 31) ? w_gpu->now() : 0;
+    if (outer) handler_category = W_HOTHER;
     const u64 handler_start = gt_start();
     if (handler_start) nvn_gt_profile_add_call();
     u64 lr = c->x[30];
@@ -10082,6 +10098,7 @@ static void native_call(CPU* c, u64 entry) {
     }
     s->handler(c, entry);
     if (handler_start) nvn_gt_handler_ticks(gt_now_ticks() - handler_start);
+    if (outer) w_end(w_gpu, handler_category, outer, 0);
     if (measure) {
         const u64 wall_ns = plat_ns() - measure_t0;
         const u64 lock_ns = t_handler_lock_ns;
