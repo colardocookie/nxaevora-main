@@ -683,6 +683,7 @@ static void single_page_bucket_and_multi_transitions(void) {
     assert(wide_land_calls == 1);
     own_watch_acquire(s_cpu + 8u, 8u);
     assert(wide_land_calls == 2 && wide_last_cpu == s_cpu + 8u && wide_last_size == 8u);
+    assert(wide_last_gva == s_cpu + 0x10000000u + 8u);
 
     /* Multi-page span hit on second page. */
     const u64 m_cpu = 0x2000000u + 10u * 16384u + 2048u;

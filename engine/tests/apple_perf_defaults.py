@@ -76,7 +76,7 @@ modes = {
 keys = [*modes, "PERF_SUBMIT_US", "PERF_FRAMES"]
 prefix = "SNX_ARCEUS_"
 env = os.environ.copy()
-for key in [*keys, "ASAGIRI_WW_BUFFERS"]:
+for key in [*keys, "ASAGIRI_WW_BUFFERS", "PERF_MACRO_INSTANCES_CHECK"]:
     env.pop(prefix + key, None)
 
 # Only the format checks in this header need Vulkan SDK types.
@@ -179,7 +179,7 @@ for key in modes:
     program += f'    printf("%d ", {field});\n'
 program += """
     printf("%llu %u %d", (unsigned long long)g_perf_submit_ns, g_vk_frames, g_vk_recycle_prewait);
-    return g_nvn_asagiri_ww_buffers;
+    return g_nvn_asagiri_ww_buffers || g_macro_instances != !!(g_perf_replay_fast & NVN_REPLAY_FAST_MACRO_INST);
 }
 """
 

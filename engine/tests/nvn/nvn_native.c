@@ -1404,7 +1404,7 @@ static void test_wave18_depth_mode_and_program_cache(void) {
         const NvnOpList* list = nvn_list_find(&lists, h2);
         size_t pos = 0;
         NvnOpHeader hdr;
-        const void* payload;
+        const void* payload = NULL;
         assert(list && nvn_oplist_next(list, &pos, &hdr, &payload) && hdr.code == NVN_OP_SET_DEPTH_RANGE);
         NvnOpDepthRange dr;
         memcpy(&dr, payload, sizeof dr);

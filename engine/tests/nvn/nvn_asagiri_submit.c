@@ -119,7 +119,7 @@ static int failures;
     } while (0)
 
 /* ------------------------------------------------------------ Asagiri and list mocks */
-static int sync_done, increments, mock_lists_lock_depth, mock_lists_shared_depth, expected_written;
+static int sync_done, increments, mock_lists_lock_depth, mock_lists_shared_depth;
 static unsigned mock_bulk_write_count;
 static u32 last_sync;
 static asagiri_vulkan_handle wait_handle, signal_handle;
@@ -570,12 +570,10 @@ static int mock_ww_slot_range(const u8* host, u64 len, size_t* out_lo, size_t* o
     *out_hi = (off + span - 1u) / 64u;
     return 1;
 }
-static int mock_ww_sweep_hosts_last_bump;
 int vk_ww_sweep_hosts(const u8* const* hosts, const u64* lens, size_t count, int bump_epoch) {
     CHECK(mock_vk_lock_depth > 0);
     if (!mock_ww_enabled) return 0;
     mock_ww_sweep_calls++;
-    mock_ww_sweep_hosts_last_bump = bump_epoch;
     if (bump_epoch) mock_ww_epoch++;
     for (size_t i = 0; i < count; i++) {
         size_t lo = 0, hi = 0;
@@ -754,10 +752,8 @@ void vk_rec_sync(void) { mock_vk_rec_sync_calls++; }
 
 static GmmuRunSpan mock_gmmu_runs[16];
 static size_t mock_gmmu_runs_n;
-static int mock_gmmu_snapshot_calls;
 
 size_t gmmu_snapshot_runs(GmmuRunSpan* out, size_t cap) {
-    mock_gmmu_snapshot_calls++;
     const size_t copy = out && cap < mock_gmmu_runs_n ? cap : (out ? mock_gmmu_runs_n : 0u);
     if (copy) memcpy(out, mock_gmmu_runs, copy * sizeof *out);
     return mock_gmmu_runs_n;
@@ -956,7 +952,6 @@ static void test_present(void) {
     const uint64_t first = g_asagiri_frame_number;
     mock_wait_hook = wait_present_signal;
     for (int i = 0; i < 6; ++i) {
-        expected_written = mock_written + 1;
         target_inline = i & 1;
         req.handles = target_inline ? &handle : NULL;
         req.count = target_inline;
@@ -1536,6 +1531,7 @@ static void test_async_present(void) {
         CHECK(target_waits == 0);
         CHECK(async_copy_calls == f + 1 && async_last_copy_slot == (u32)(f & 1));
         CHECK(async_wait_calls == (f >= 2 ? f - 1 : 0));
+        if (f >= 2) CHECK(async_last_wait_slot == (u32)(f & 1));
         CHECK(target_releases == (f >= 2 ? f - 1 : 0));
         CHECK(target_destroyed == 0);
         CHECK(target_created == (f < 3 ? f + 1 : 3));
@@ -2198,7 +2194,6 @@ static void test_ww_buffers(void) {
     mock_ww_sweep_calls = 0;
     mock_ww_sweep_hosts_sub_calls = 0;
     mock_ww_sweep_hosts_pages_calls = 0;
-    mock_ww_sweep_hosts_last_bump = 0;
     mock_range_write_calls = 0;
     mock_bulk_write_count = 1; /* emits new span S=[0x100000,0x100020) during submit */
     mock_ww_t1_dirty_slot = 0; /* T1 neighbor write on shared page 0x100000 during submit */
