@@ -35,6 +35,14 @@ static void lows(const float* ms, int n, float want_1pct, float want_01pct, cons
     }
 }
 
+static void percent(const float* cpu, const float* ms, int n, float want, const char* what) {
+    float got = debug_stats_cpu_percent(cpu, ms, n);
+    if (got != want) {
+        fprintf(stderr, "debug_stats: FAILED: %s: got %.4f, want %.4f\n", what, got, want);
+        exit(1);
+    }
+}
+
 static void check(int ok, const char* what) {
     if (ok) return;
     fprintf(stderr, "debug_stats: FAILED: %s\n", what);
@@ -66,6 +74,24 @@ static void test_lows(void) {
     lows(frames, DEBUG_STATS_RING, 995.5f, 1000.0f, "1000 frames in another order");
 }
 
+static void test_cpu_percent(void) {
+    float cpu[3] = {-1.0f, -1.0f, 10.0f}, ms[3] = {100.0f, 100.0f, 10.0f};
+    float cpu_copy[3], ms_copy[3], all_cpu[2] = {-1.0f, -1.0f}, all_ms[2] = {5.0f, 5.0f};
+    float zero_cpu[1] = {10.0f}, zero_ms[1] = {0.0f};
+    percent(cpu, ms, 3, 100.0f, "only the last record has a CPU reading");
+    percent(all_cpu, all_ms, 2, -1.0f, "all CPU readings missing");
+    percent(zero_cpu, zero_ms, 1, -1.0f, "zero frame time");
+    percent(NULL, ms, 3, -1.0f, "NULL CPU array");
+    percent(cpu, NULL, 3, -1.0f, "NULL frame array");
+    percent(cpu, ms, 0, -1.0f, "zero records");
+    percent(cpu, ms, -1, -1.0f, "negative records");
+    memcpy(cpu_copy, cpu, sizeof cpu_copy);
+    memcpy(ms_copy, ms, sizeof ms_copy);
+    percent(cpu, ms, 3, 100.0f, "the input arrays are not changed");
+    check(!memcmp(cpu_copy, cpu, sizeof cpu_copy) && !memcmp(ms_copy, ms, sizeof ms_copy),
+          "cpu_percent does not change the arrays");
+}
+
 static void test_stats(void) {
     DebugStats s;
     uint64_t now = 1000000000ull;
@@ -79,6 +105,7 @@ static void test_stats(void) {
     debug_stats_frame(now, 0, 0, 0);
     debug_stats_get(&s);
     check(s.uptime_s == 0.0f, "uptime before the clock moves");
+    check(s.gpu_clock_mhz == -1 && s.gpu_load == -1, "machine fields start unknown");
     g_fake_ns = 2500000000ull;
     debug_stats_get(&s);
     check(s.uptime_s == 2.5f, "uptime after a zero first plat_ns");
@@ -111,10 +138,12 @@ static void test_stats(void) {
     check(s.uptime_s == 10.0f, "uptime follows the fake clock");
     check(s.cpu_percent >= 0.0f, "cpu_percent with nonzero frames");
     check(!strcmp(s.commit, "test"), "commit is the test one");
+    check(s.gpu_clock_mhz == -1 && s.gpu_load == -1, "machine fields stay unknown without a poll");
 }
 
 int main(void) {
     test_lows();
+    test_cpu_percent();
     test_stats();
     puts("debug_stats: ok");
     return 0;

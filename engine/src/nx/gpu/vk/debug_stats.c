@@ -37,6 +37,8 @@ static uint64_t g_last_ns, g_cpu_ns, g_wait_ms, g_uploads;
 static uint64_t g_first_ns; /* plat_ns of the first present, under g_lock */
 static int g_first_set;     /* under g_lock */
 static DebugStats g_hw; /* only the machine's fields are kept here, under g_lock */
+static int g_hw_init;   /* under g_lock: 1 once g_hw holds unknown_machine(), not zeros */
+static DebugStats unknown_machine(void);
 static int g_demand;       /* the window is open: atomic */
 static int g_thread_tried; /* under g_lock: the thread is started once, and a failure is not tried again */
 static uint8_t g_gpu_uuid[UUID_BYTES];
@@ -63,6 +65,19 @@ void debug_stats_lows(const float* ms, int n, float* low_1pct, float* low_01pct)
     }
     *low_1pct = (float)(sum1 / k1);
     *low_01pct = (float)(sum01 / k01);
+}
+
+float debug_stats_cpu_percent(const float* cpu_ms, const float* ms, int n) {
+    double cpu = 0, frame = 0;
+    int k, used = 0;
+    if (!cpu_ms || !ms || n <= 0) return -1;
+    for (k = 0; k < n; ++k) {
+        if (cpu_ms[k] < 0) continue;
+        cpu += cpu_ms[k];
+        frame += ms[k];
+        ++used;
+    }
+    return used && frame > 0 ? (float)(100.0 * cpu / frame) : -1;
 }
 
 void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait_ms, uint64_t texture_uploads) {
@@ -106,12 +121,18 @@ static float mean(size_t offset) {
 }
 
 void debug_stats_get(DebugStats* out) {
-    float ring_ms[DEBUG_STATS_RING], low_1pct, low_01pct, frame_mean;
+    float ring_ms[DEBUG_STATS_RING], low_1pct, low_01pct;
+    float cpu_win[AVERAGED_FRAMES], ms_win[AVERAGED_FRAMES];
     uint64_t first;
     int j, n, graph, first_set;
+    int wn = 0;
     if (!out) return;
     *out = (DebugStats){0};
     pm_lock(&g_lock);
+    if (!g_hw_init) {
+        g_hw = unknown_machine();
+        g_hw_init = 1;
+    }
     n = g_count;
     graph = n < DEBUG_STATS_FRAMES ? n : DEBUG_STATS_FRAMES;
     out->frame_count = graph;
@@ -129,10 +150,14 @@ void debug_stats_get(DebugStats* out) {
         out->frame_max_ms = max;
     }
     for (j = 0; j < n; ++j) ring_ms[j] = g_ring[j].ms;
+    for (j = 0; j < (n < AVERAGED_FRAMES ? g_count : AVERAGED_FRAMES); ++j) {
+        const FrameRecord* r = back(j);
+        cpu_win[wn] = r->cpu_ms;
+        ms_win[wn] = r->ms;
+        ++wn;
+    }
     out->prep_ms = mean(offsetof(FrameRecord, prep_ms));
     out->cpu_ms = mean(offsetof(FrameRecord, cpu_ms));
-    frame_mean = mean(offsetof(FrameRecord, ms));
-    out->cpu_percent = out->cpu_ms >= 0 && frame_mean > 0 ? (float)(100.0 * out->cpu_ms / frame_mean) : -1;
     out->pipeline_wait_ms = mean(offsetof(FrameRecord, wait_ms));
     out->texture_uploads = mean(offsetof(FrameRecord, uploads));
     first_set = g_first_set;
@@ -151,6 +176,7 @@ void debug_stats_get(DebugStats* out) {
     out->ram_total_mb = g_hw.ram_total_mb;
     out->game_ram_mb = g_hw.game_ram_mb;
     pm_unlock(&g_lock);
+    out->cpu_percent = debug_stats_cpu_percent(cpu_win, ms_win, wn);
     debug_stats_lows(ring_ms, n, &low_1pct, &low_01pct);
     out->low_1pct_ms = low_1pct;
     out->low_01pct_ms = low_01pct;

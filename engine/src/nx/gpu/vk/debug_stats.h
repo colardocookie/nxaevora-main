@@ -23,7 +23,8 @@ typedef struct {
     float fps, frame_last_ms, frame_max_ms; /* over the kept frames, -1 with fewer than two */
     /* the frame-time lows over the ring: the mean of the worst 1% and 0.1%, -1 with fewer than two */
     float low_1pct_ms, low_01pct_ms;
-    float cpu_percent; /* the process's CPU percent of one core over the averaged frames, -1 when unavailable */
+    float cpu_percent; /* the process's CPU percent of one core over the averaged frames: 100 * the CPU time and the
+                          frame time summed over the records with a CPU reading, -1 when unavailable */
     float uptime_s;    /* seconds since the first present, 0 before the first */
     /* means over the last frames, -1 with none */
     float prep_ms;         /* the time of a present up to the submit: the render thread's cost of showing a frame */
@@ -41,6 +42,11 @@ typedef struct {
 /* the mean of the worst max(1, floor(n * 0.01)) and max(1, floor(n * 0.001)) of ms[0..n-1], the largest ms;
    -1 when n < 2. Pure: the array is not changed */
 void debug_stats_lows(const float* ms, int n, float* low_1pct, float* low_01pct);
+
+/* the process's CPU percent of one core over the given frame records: 100 * the CPU time summed over the records with
+   a CPU reading (cpu_ms[k] >= 0) divided by the frame time summed over the same records. -1 when there are no such
+   records or their frame time is not positive. Pure: the arrays are not changed */
+float debug_stats_cpu_percent(const float* cpu_ms, const float* ms, int n);
 
 /* a game's present at now_ns: prep_ns is the time from the start of showing it; the two counters are the renderer's
    totals so far (vk_pipeline_stats' wait in ms, vk_tex_stats' uploads). Under vk_lock */
