@@ -58,8 +58,17 @@ static void runs_in(Runs* r, const uint8_t* res, const uint8_t* org, const uint8
                 k += 8;
                 continue;
             }
+            /* The guest may concurrently write unchanged lanes. Do not widen a partial read into them. */
+            const uint64_t diff = byte_mask(a ^ b);
+            if (diff != UINT64_MAX) {
+                for (uint32_t j = 0; j < 8; j++)
+                    run_byte(r, k + j, ((diff >> (8 * j)) & 1) &&
+                                         __atomic_load_n(cur + k + j, __ATOMIC_RELAXED) == org[k + j]);
+                k += 8;
+                continue;
+            }
             memcpy(&c, cur + k, 8);
-            const uint64_t land = byte_mask(a ^ b) & ~byte_mask(c ^ b);
+            const uint64_t land = ~byte_mask(c ^ b);
             if (land == ~0ull || !land) {
                 run_byte(r, k, land != 0);
             } else {
@@ -69,7 +78,7 @@ static void runs_in(Runs* r, const uint8_t* res, const uint8_t* org, const uint8
             continue;
         }
 #endif
-        run_byte(r, k, res[k] != org[k] && cur[k] == org[k]); /* the tail, or a big-endian host */
+        run_byte(r, k, res[k] != org[k] && __atomic_load_n(cur + k, __ATOMIC_RELAXED) == org[k]);
         k++;
     }
     run_byte(r, to, 0);
@@ -88,8 +97,17 @@ __attribute__((target("avx2,bmi"))) static void runs_in_avx2(Runs* r, const uint
             run_byte(r, k, 0);
             continue;
         }
-        const __m256i c = _mm256_loadu_si256((const __m256i*)(cur + k));
-        const uint32_t land = diff & (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c, b));
+        uint32_t land = diff;
+        if (diff == UINT32_MAX) {
+            const __m256i c = _mm256_loadu_si256((const __m256i*)(cur + k));
+            land = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c, b));
+        } else {
+            /* AVX2 has no byte mask load. Inspect only bytes the shader changed. */
+            for (uint32_t bits = diff; bits; bits &= bits - 1) {
+                const unsigned j = (unsigned)__builtin_ctz(bits);
+                if (__atomic_load_n(cur + k + j, __ATOMIC_RELAXED) != org[k + j]) land &= ~(1u << j);
+            }
+        }
         const uint32_t prev = r->open ? 1u : 0u;
         const uint32_t before = (land << 1) | prev;
         uint32_t trans = (land & ~before) | (~land & before);
@@ -191,7 +209,7 @@ masked(const uint8_t* res, const uint8_t* org, uint8_t* dst, uint32_t size, Land
             if (count) none++;
             continue;
         }
-        m &= _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(dst + k), o);
+        m &= _mm512_mask_cmpeq_epi8_mask(m, _mm512_maskz_loadu_epi8(m, dst + k), o);
         if (!m) {
             if (count) none++;
             continue;

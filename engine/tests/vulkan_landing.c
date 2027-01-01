@@ -449,6 +449,8 @@ static void guard_put(void* ctx, uint32_t from, uint32_t n) {
     for (uint32_t i = from; i < from + n; i++) __atomic_store_n(&g_dst[i], g_res[i], __ATOMIC_RELAXED);
 }
 static void test_guard(void) {
+    g_stop = 0;
+    g_lost = 0;
     for (uint32_t i = 0; i < GUARD; i++) g_org[i] = 0, g_res[i] = i % 4 ? 0 : (uint8_t)(0x80 | i);
     pthread_t t;
     CHECK(!pthread_create(&t, NULL, guard_writer, NULL));
@@ -823,7 +825,18 @@ int main(int argc, char** argv) {
     printf("vulkan_landing: level 3's masked path %s\n", masked ? "RUNS (AVX-512BW)" : "skipped: no AVX-512BW here");
     test_masked();
     test_canary();
+    const int saved_masked = masked, saved_avx2 = g_landing_avx2;
+    masked = g_landing_avx2 = 0;
     test_guard();
+    if (landing_avx2_supported()) {
+        g_landing_avx2 = 1;
+        test_guard();
+    }
+    if (saved_masked) {
+        masked = 1;
+        test_guard();
+    }
+    g_landing_avx2 = saved_avx2;
     test_words();
     test_edges();
     test_random();
