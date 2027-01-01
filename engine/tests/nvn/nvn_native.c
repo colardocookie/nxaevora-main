@@ -1047,15 +1047,22 @@ static CommandBufferRec* test_find_cb(u64 addr) {
 
 static int injected_slot, resolved;
 static int mock_resolve(void) { ++resolved; return injected_slot; }
-static int mock_cached(void) { return injected_slot; }
+static int cached_calls, diag_calls;
+static WDiag diag;
+static uint64_t diag_clock(void) { ++diag_calls; return plat_ns(); }
+static unsigned diag_current(void) { ++diag_calls; return 1; }
+static int mock_cached(void) { ++cached_calls; return injected_slot; }
 
 static void test_worker_ticks(void) {
     NvnGtProfile stats;
     nvn_gt_profile_set(0, 0);
+    w_gpu = &diag;
+    diag.now = diag_clock;
+    diag.current = diag_current;
     nvn_gt_profile_register_threads(mock_resolve, NULL);
     nvn_gt_register_cached(mock_cached);
     invoke("nvnCommandBufferBeginRecording", 0x2B00u, 0, 0, 0, 0);
-    assert(!resolved);
+    assert(!resolved && !cached_calls && !diag_calls);
     for (int i = PROF_RW0; i <= PROF_RW2; ++i) {
         injected_slot = i;
         nvn_gt_handler_ticks(300u * (unsigned)i);
@@ -1085,6 +1092,21 @@ static void test_worker_ticks(void) {
     nvn_gt_reset_threads();
     nvn_gt_profile_take(&stats, 0);
     assert(!stats.nvn_n[PROF_UNKNOWN]);
+    nvn_gt_profile_set(1, plat_ns());
+    nvn_gt_reset_threads();
+    nvn_gt_profile_add_call();
+    nvn_gt_profile_take(&stats, plat_ns());
+    assert(!stats.calls && !diag_calls);
+    nvn_gt_profile_add_call();
+    nvn_gt_profile_take(&stats, plat_ns());
+    assert(stats.calls == 1);
+    diag.on = 1;
+    list_lock_shared(&lists_lock, W_CALL);
+    pm_unlock_shared(&lists_lock);
+    assert(diag.rows[1].fast[W_CALL] == 1 && diag_calls);
+    nvn_gt_profile_set(0, 0);
+    assert(!diag.on);
+    w_gpu = NULL;
     nvn_gt_register_cached(NULL);
     nvn_gt_profile_register_threads(NULL, NULL);
 }

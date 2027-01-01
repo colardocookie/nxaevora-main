@@ -454,6 +454,10 @@ static void test_wave17_kernel_spin(void) {
 #endif
 }
 
+static WDiag diag;
+static unsigned waker_index(void) { return 0; }
+static uint64_t test_clock(void) { static uint64_t n; return ++n; }
+static KThread* absent(void) { return NULL; }
 static const char* sdk_result;
 static int fake_sdk(const KThread* t, char* dst, int n) {
     (void)t;
@@ -465,7 +469,21 @@ static void test_profile_cache(void) {
     ThreadProfile p;
     kernel_profile_take(&p);
     memset(g_host.thread.prof_slot, 0, sizeof g_host.thread.prof_slot);
+    kernel_profile_current = NULL;
+    kernel_profile_name = NULL;
+    t->name[0] = 0;
+    CHECK(kernel_profile_cached_tls() < 0 && kernel_profile_tls_slot() < 0 &&
+          kernel_profile_slot(t) < 0, "absent callbacks");
+    kernel_profile_current = absent;
+    CHECK(kernel_profile_cached_tls() < 0 && kernel_profile_tls_slot() < 0, "absent TLS");
+    kernel_profile_current = NULL;
     kernel_profile_name = fake_sdk;
+    sdk_result = "";
+    CHECK(kernel_profile_slot(t) < 0, "retry empty name");
+    sdk_result = "JobThread1";
+    CHECK(kernel_profile_slot(t) == PROF_JOB1, "same thread resolved late");
+    g_host.thread.prof_slot[0] = 0;
+    kernel_profile_take(&p);
     t[0].name[0] = 0;
     sdk_result = "";
     CHECK(kernel_profile_slot(t) < 0, "premature TLS");
@@ -548,6 +566,12 @@ int main(void) {
        its owner inherits its priority */
     t = reset((const int[]){46, 44, 45, 40, 50, 30});
     a = &t[0], b = &t[1];
+    diag.current = waker_index;
+    diag.now = test_clock;
+    diag.on = 1;
+    diag.rows[0].id = 80;
+    b->id = 91;
+    w_kernel = &diag;
     u32 mine = handle(b);
     snx_st_le32(g_mem + SNX_KMT_M, mine);
     CHECK(svc_wait_cv(b, SNX_KMT_M, SNX_KMT_CV, handle(b), -1) == 0, "wait on the condition variable");
@@ -556,6 +580,36 @@ int main(void) {
     svc_signal_cv(SNX_KMT_CV, 1);
     CHECK(b->wait_kind == 2 && b->lock_owner == kt_ix(a) && a->prio == 44, "signalled into a held mutex: owner at %d",
           a->prio);
+
+    WEvent selected = diag.rows[1].pending;
+    CHECK(selected.id == 91 && selected.gen && selected.key == SNX_KMT_CV && selected.waker == 80 &&
+          selected.signal && selected.group && selected.flags == 2, "winner queues on mutex");
+    t = reset(start_prio);
+    for (unsigned i = 1; i < 4; ++i) {
+        t[i].id = 90 + i;
+        snx_st_le32(g_mem + SNX_KMT_M, handle(t+i));
+        CHECK(!svc_wait_cv(t+i, SNX_KMT_M, SNX_KMT_CV, handle(t+i), -1), "queue");
+    }
+    svc_signal_cv(SNX_KMT_CV + 4, 1);
+    CHECK(!diag.rows[1].pending.signal, "unrelated key");
+    svc_signal_cv(SNX_KMT_CV, 1);
+    int winners = 0;
+    for (unsigned i = 1; i < 4; ++i) winners += diag.rows[i].pending.signal != 0;
+    CHECK(winners == 1, "single wake selects one waiter");
+    svc_signal_cv(SNX_KMT_CV, 0);
+    uint64_t group = 0;
+    unsigned broadcast = 0;
+    for (unsigned i = 1; i < 4; ++i) {
+        const WEvent e = diag.rows[i].pending;
+        CHECK(e.signal && e.gen != selected.gen && e.id == 90+i && e.group != selected.group, "generation");
+        if (e.flags & 1) {
+            if (!group) group = e.group;
+            CHECK(group == e.group, "broadcast group");
+            ++broadcast;
+        }
+    }
+    CHECK(broadcast == 2, "broadcast selected remaining waiters");
+    w_kernel = NULL;
 
     /* the condition variable is marked before its mutex changes hands */
     t = reset(start_prio);

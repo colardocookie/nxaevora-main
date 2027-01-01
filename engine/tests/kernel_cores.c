@@ -340,6 +340,9 @@ static void test_worker_identity(void) {
     kernel_profile_name = NULL;
 }
 
+static WDiag diag;
+static uint64_t test_clock(void) { static uint64_t n; return ++n; }
+
 int main(void) {
     hle_init();
     g_hle.svcmem.core_mask = 7; /* cores 0 to 2, as an application's npdm gives */
@@ -352,7 +355,28 @@ int main(void) {
        hanging the test: the cleanup lets it through */
     reset();
     KThread *a = thread(0, 44, 0, 7), *b = thread(1, 45, 0, 7), *c, *w;
+    w_kernel = &diag;
+    diag.on = 1;
+    diag.now = test_clock;
+    diag.frame = 512;
+    WRow* row = &diag.rows[0];
+    row->pending = (WEvent){.id=99, .gen=12, .resume=1, .frame=512};
+    w_edge = 1;
     core_enter(a);
+    core_enter(a);
+    w_edge = 0;
+    WEvent event;
+    CHECK(row->count[W_HELD] == 1 && row->count[W_SLOW] == 1 && row->count[W_CV] == 1 &&
+          !row->pending.gen && w_pop(row, &event) && event.id == 99 && event.gen == 12 && event.end > 1 &&
+          !w_pop(row, &event), "held, slow and exactly one completed wake");
+    for (unsigned i = 0; i <= W_RING; ++i) w_publish(&diag, row, (WEvent){.id=i+1});
+    CHECK(diag.overflow == 1, "full ring");
+    for (unsigned i = 0; i < W_RING; ++i)
+        CHECK(w_pop(row, &event) && event.id == i+1, "published event overwritten");
+    row->pending.gen = 1;
+    kthread_rebuild_self_handles();
+    CHECK(diag.incomplete == 1 && !row->pending.gen && !row->count[W_HELD], "quiescent reset");
+    w_kernel = NULL;
     pthread_create(&h, NULL, enter_body, b);
     CHECK(settle(b, 1) == 1 && b->core == 1, "behind 44 on core 0: on core %d", on_core(b));
     core_leave(a);
@@ -553,6 +577,14 @@ int main(void) {
         for (int i = 0; i < KTHREAD_MAX; i++) taken += g_hle.thread.threads[i].o.type == KO_THREAD;
         CHECK(taken == KTHREAD_MAX && kthread_live_count() == KTHREAD_MAX, "%d threads, %d live", taken,
               kthread_live_count());
+        w_kernel = &diag;
+        const unsigned index = kt_ix(first[7]) - 1;
+        WRow* previous = &diag.rows[index];
+        w_reset(&diag, index, first[7]->id);
+        w_publish(&diag, previous, (WEvent){.id=first[7]->id});
+        previous->pending.gen = 1;
+        previous->count[W_CALL] = 7;
+        g_host.thread.prof_slot[index] = PROF_OTHER + 1;
         first[7]->state = 2;
         CHECK(kthread_live_count() == KTHREAD_MAX - 1, "one exited: %d live", kthread_live_count());
         kthread_destroy(&first[7]->o); /* its last reference */
@@ -560,6 +592,10 @@ int main(void) {
         t = kthread_create(0x1000, 0, 0x2000, 44, 0);
         CHECK(t == first[7] && t->id == first[KTHREAD_MAX - 1]->id + 1 && kthread_live_count() == KTHREAD_MAX,
               "the freed slot holds the new thread, %llu", (unsigned long long)t->id);
+        CHECK(kernel_profile_cached(index) < 0 && previous->id == t->id && !previous->pending.gen &&
+              !previous->count[W_CALL] && w_pop(previous, &event) && event.id != t->id,
+              "recycled pool slot must preserve unread old events and clear cached data");
+        w_kernel = NULL;
         /* its host thread starts on thread_stack_mb's stack */
         int before = starts;
         g_settings.thread_stack_mb = 8;

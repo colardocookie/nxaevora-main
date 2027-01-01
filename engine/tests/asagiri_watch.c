@@ -1329,8 +1329,22 @@ static void wave17_16b_line_filter_and_fp_split(void) {
     assert(!g_own_watch_any);
 }
 
+#include "nx/w23.h"
+static WDiag diag;
+static uint64_t diag_clock(void) { static uint64_t ns; return ns += 1000000; }
+static unsigned diag_current(void) { return W_HOST; }
 int main(void) {
+    w_watch = &diag;
+    diag.now = diag_clock;
+    diag.current = diag_current;
+    diag.on = 1;
+    diag.jobs = 2;
+    diag.frame = 41;
     partial_access();
+    WEvent slow;
+    assert(w_pop(&diag.rows[W_HOST], &slow) && slow.op == W_LAND && slow.size &&
+           slow.end - slow.start == 1000000 && slow.jobs == 2 && slow.frame == 41);
+    w_watch = NULL;
     submission();
     concurrent_access();
     bulk_disjoint_and_coalesce();
