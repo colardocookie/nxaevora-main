@@ -222,6 +222,10 @@ void nvn_list_unref_batch(NvnListStore* store, uint64_t handle, NvnFreeBatch* ba
 void nvn_free_drain(NvnFreeBatch* batch) { (void)batch; }
 #endif
 
+/* nvn_asagiri.c references g_vk_anisotropy under interface >= 6u.
+   Every asagiri test binary mocks it here. */
+int g_vk_anisotropy;
+
 #ifndef ASAGIRI_OBJECTS_TEST
 
 /* ------------------------------------------------------------ Asagiri event mocks (called from nvn_asagiri.c) */

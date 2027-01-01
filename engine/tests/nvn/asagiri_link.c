@@ -17,8 +17,8 @@ static int failures;
     } while (0)
 
 int main(void) {
-    CHECK(ASAGIRI_INTERFACE_VERSION == 4u || ASAGIRI_INTERFACE_VERSION == 5u);
-#if ASAGIRI_INTERFACE_VERSION == 5u
+    CHECK(ASAGIRI_INTERFACE_VERSION == 4u || ASAGIRI_INTERFACE_VERSION == 5u || ASAGIRI_INTERFACE_VERSION == 6u);
+#if ASAGIRI_INTERFACE_VERSION >= 5u
     CHECK(sizeof(((const asagiri_create_info*)0)->device_memory_type_index) > 0u);
     CHECK(sizeof(((const asagiri_submission*)0)->host_buffer_count) > 0u);
     CHECK(sizeof(((const asagiri_submission*)0)->host_buffers) > 0u);

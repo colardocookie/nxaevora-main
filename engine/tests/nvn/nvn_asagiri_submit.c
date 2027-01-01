@@ -138,7 +138,7 @@ static asagiri* mock_submitted_instance;
 static int mock_instance_marker;
 static asagiri_submission mock_submission;
 static asagiri_command_list mock_submission_lists[MOCK_MAX_LISTS];
-#if ASAGIRI_INTERFACE_VERSION == 5u
+#if ASAGIRI_INTERFACE_VERSION >= 5u
 static uint32_t mock_host_buffer_count;
 static int mock_host_buffers_null;
 static asagiri_host_buffer_bind mock_host_bind;
@@ -312,7 +312,7 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
             wait_handle = *submission->wait_semaphores;
         if (submission->signal_semaphore_count)
             signal_handle = *submission->signal_semaphores;
-#if ASAGIRI_INTERFACE_VERSION == 5u
+#if ASAGIRI_INTERFACE_VERSION >= 5u
         mock_host_buffer_count = submission->host_buffer_count;
         mock_host_buffers_null = submission->host_buffers == NULL;
         memset(&mock_host_bind, 0, sizeof mock_host_bind);
@@ -2797,7 +2797,7 @@ static void test_5090_tex_watch(int defer) {
     CHECK(g_tex_watch == NULL && g_tex_watch_snap == NULL && g_tex_watch_count == 0u);
 }
 
-#if ASAGIRI_INTERFACE_VERSION == 5u
+#if ASAGIRI_INTERFACE_VERSION >= 5u
 static void test_submit_vfog_host_override(void) {
     const uint64_t handles[1] = {0x5201};
     mock_effect_state_ready = 1;
@@ -2906,7 +2906,7 @@ int main(void) {
     test_drain_submitted_and_deferred_fence();
     test_scratch_limits();
     start_asagiri();
-#if ASAGIRI_INTERFACE_VERSION == 5u
+#if ASAGIRI_INTERFACE_VERSION >= 5u
     test_submit_vfog_host_override();
     nvn_asagiri_shutdown();
     start_asagiri();

@@ -8,8 +8,8 @@ int g_nvn_texel_defer;
 
 #if defined(SNX_HAVE_ASAGIRI) && SNX_HAVE_ASAGIRI
 #include <asagiri/asagiri.h>
-#if ASAGIRI_INTERFACE_VERSION != 4u && ASAGIRI_INTERFACE_VERSION != 5u
-#error "The Asagiri bridge requires interface V4 or V5"
+#if ASAGIRI_INTERFACE_VERSION != 4u && ASAGIRI_INTERFACE_VERSION != 5u && ASAGIRI_INTERFACE_VERSION != 6u
+#error "The Asagiri bridge requires interface V4, V5 or V6"
 #endif
 #include "nx/gpu/nvn/nvn_list_profile.h"
 #include "nx/w25.h"
@@ -50,6 +50,7 @@ extern int g_nvn_asagiri_native; /* defined in nvn_cmdlist.c, set from SNX_ARCEU
 #define ASAGIRI_PROGRAM_STAGE_SLOTS 6u
 #define ASAGIRI_COMPUTE_BLOCK_AXES 3u
 #define ASAGIRI_RESERVED_BYTES 3u
+#define NVN_ASAGIRI_MAX_ANISOTROPY 16u
 /* SH_CODE of vk/pipeline.c: the code window that one shader translation reads. */
 #define ASAGIRI_SHADER_CODE_BYTES 0x20000u
 #define ASAGIRI_SHADER_CS_CODE_BYTES    0x10000u
@@ -2275,11 +2276,26 @@ int nvn_asagiri_start(void) {
         WARN("asagiri: no HOST_VISIBLE Vulkan memory type, the legacy Vulkan path stays\n");
         return 1;
     }
-#if ASAGIRI_INTERFACE_VERSION == 5u
+#if ASAGIRI_INTERFACE_VERSION >= 5u
     uint32_t device_memory_type_index = 0u;
     if (!asagiri_select_device_memory(memory_properties, &device_memory_type_index)) {
         WARN("asagiri: no DEVICE_LOCAL Vulkan memory type, the legacy Vulkan path stays\n");
         return 1;
+    }
+#endif
+#if ASAGIRI_INTERFACE_VERSION >= 6u
+    uint32_t max_anisotropy = 0u;
+    if (g_vk_anisotropy > 1) {
+        if (!g_vk.feat.samplerAnisotropy) {
+            LOG("asagiri: this GPU has no anisotropic filtering, so max_anisotropy=0\n");
+        } else {
+            const float hardware_limit = g_vk.props.limits.maxSamplerAnisotropy;
+            const uint32_t limit = hardware_limit < (float)NVN_ASAGIRI_MAX_ANISOTROPY
+                                       ? (uint32_t)hardware_limit
+                                       : NVN_ASAGIRI_MAX_ANISOTROPY;
+            const uint32_t requested = (uint32_t)g_vk_anisotropy;
+            max_anisotropy = requested < limit ? requested : limit;
+        }
     }
 #endif
     const asagiri_create_info info = {
@@ -2308,8 +2324,11 @@ int nvn_asagiri_start(void) {
                 .range_gpu_written = asagiri_cb_range_gpu_written,
             },
         .user_data = NULL,
-#if ASAGIRI_INTERFACE_VERSION == 5u
+#if ASAGIRI_INTERFACE_VERSION >= 5u
         .device_memory_type_index = device_memory_type_index,
+#endif
+#if ASAGIRI_INTERFACE_VERSION >= 6u
+        .max_anisotropy = max_anisotropy,
 #endif
     };
     asagiri* instance = NULL;
@@ -4061,7 +4080,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     entry->signal_sem = asagiri_sem(signal, present ? 0 : req->signal_value, present ? 0 : req->signal_stage_mask);
     entry->fence = fence;
     const uint64_t sync_token = asagiri_in_flight_add(entry);
-#if ASAGIRI_INTERFACE_VERSION == 5u
+#if ASAGIRI_INTERFACE_VERSION >= 5u
     const int stored = effect_state.valid && asagiri_effects_store_frame(sync_token, frame_number, &effect_state);
     uint8_t* mute_bytes = NULL;
     uint32_t mute_size = 0;
@@ -4105,7 +4124,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
         .frame_number = frame_number,
         .completion_fence = (asagiri_vulkan_handle)(uintptr_t)fence,
         .is_frame_last = req->is_frame_last ? 1u : 0u,
-#if ASAGIRI_INTERFACE_VERSION == 5u
+#if ASAGIRI_INTERFACE_VERSION >= 5u
         .host_buffer_count = have_mute ? 1u : 0u,
         .host_buffers = have_mute ? &mute_bind : NULL,
 #endif
@@ -4121,7 +4140,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     const uint64_t submit_start = w_start(w_gpu);
     const asagiri_result result = asagiri_submission_submit(instance, &submission, &reason);
     w_end(w_gpu, W_SUBMIT, submit_start, 0);
-#if ASAGIRI_INTERFACE_VERSION == 5u
+#if ASAGIRI_INTERFACE_VERSION >= 5u
     free(mute_bytes);
 #endif
     if (sub_t0) __atomic_fetch_add(&g_asagiri_rb_sub_ns, asagiri_mono_ns() - sub_t0, __ATOMIC_RELAXED);
