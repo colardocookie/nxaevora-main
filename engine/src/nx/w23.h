@@ -14,11 +14,16 @@ enum { W_HOST = 256, W_RING = 256 };
 typedef struct {
     uint64_t id, start, end, size, frame, jobs, key, gen, signal, resume, waker, result, group;
     unsigned op, flags;
+    /* CV-only burst. Signal selection and actual wake can have different producers. */
+    uint64_t mutex, eligible, releaser, prior, release_prior, request, locked, owner, grant, finish_frame;
+    unsigned requested_core, granted_core;
 } WEvent;
 typedef struct {
     uint64_t id, count[W_COUNT], ns[W_COUNT], fast[4];
     /* Pending belongs to the waiter, shared with signalers only under klock. */
     WEvent pending;
+    uint64_t last_cv; /* klock, zero after an unsampled enqueue */
+    WEvent landing; /* waiter after resume, shared only while queued under core_lk */
     unsigned wr, rd, busy;
     WEvent events[W_RING];
 } WRow;
@@ -27,6 +32,7 @@ typedef struct {
     uint64_t (*now)(void);
     unsigned (*current)(void);
     uint64_t frame, jobs, generation, overflow, exits, restores, incomplete;
+    uint64_t cv_started, cv_finished;
     WRow rows[W_HOST + 1];
 } WDiag;
 extern _Thread_local unsigned w_depth, w_edge;
@@ -35,7 +41,22 @@ extern WDiag *w_kernel, *w_gpu, *w_store, *w_watch;
 #define W_INC(x) __atomic_add_fetch(&(x), 1, __ATOMIC_RELAXED)
 #define W_TAKE(x) __atomic_exchange_n(&(x), 0, __ATOMIC_RELAXED)
 static inline int w_on(WDiag* d) { return d && W_LOAD(d->on); }
-/* A single cached mode. 2 isolates list and SVC core-edge measurements. */
+/* 1 full, 2 list/SVC gates, 3 isolated keyed CV bursts. */
+enum { W_CV_ONLY = 3 };
+static inline int w_cv_only(WDiag* d) { return d && W_LOAD(d->on) == W_CV_ONLY; }
+static inline int w_gates(WDiag* d) {
+    const int mode = d ? W_LOAD(d->on) : 0;
+    return mode == 1 || mode == 2;
+}
+static inline int w_cv_mode(const char* cv, int profile, int diag, int gates) {
+    if (!cv || !cv[0] || (cv[0] == '0' && !cv[1])) return 0;
+    return cv[0] == '1' && !cv[1] && profile && !diag && !gates ? W_CV_ONLY : -1;
+}
+/* Two consecutive enqueue frames in each 512. Rotate the phase to avoid
+   sampling a fixed parity of periodic work. Never truncate a wait at a boundary. */
+static inline int w_cv_frame(uint64_t f) {
+    return ((f & 511u) - (128u + ((f >> 9) & 255u))) < 2u;
+}
 static inline int w_full(WDiag* d) { return d && W_LOAD(d->on) == 1; }
 static inline uint64_t w_start(WDiag* d) { return w_full(d) ? d->now() : 0; }
 static inline WRow* w_row(WDiag* d) {
@@ -92,6 +113,9 @@ static inline void w_reset(WDiag* d, unsigned ix, uint64_t id) {
     if (!w_on(d) || ix >= W_HOST) return;
     WRow* r = &d->rows[ix];
     if (r->pending.gen) W_INC(d->incomplete);
+    if (r->landing.gen) W_INC(d->incomplete);
+    r->last_cv = 0;
+    r->landing = (WEvent){0};
     r->pending = (WEvent){0};
     __atomic_store_n(&r->id, 0, __ATOMIC_RELEASE);
     for (unsigned j = 0; j < W_COUNT; ++j) {

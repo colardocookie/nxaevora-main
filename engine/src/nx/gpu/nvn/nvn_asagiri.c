@@ -2320,11 +2320,18 @@ int nvn_asagiri_start(void) {
     own_watch_profile_set(g_asagiri_profile_on);
     nvn_gt_profile_set(g_asagiri_profile_on, g_asagiri_profile_on ? asagiri_mono_ns() : 0);
     const char* diag = getenv("SNX_ARCEUS_W23_DIAG");
-    if (diag && !strcmp(diag, "1")) {
+    const char* gates = getenv("SNX_ARCEUS_W23_GATES_ONLY");
+    const int full = diag && !strcmp(diag, "1");
+    const int gate_only = gates && !strcmp(gates, "1");
+    const int cv = w_cv_mode(getenv("SNX_ARCEUS_W24_CV"), g_asagiri_profile_on, full, gate_only);
+    if (cv < 0) {
+        LOG("w24: W24_CV expects 0 or 1 and requires ASAGIRI_PROFILE=1 with W23 diagnostics off, disabled\n");
+    } else if (cv && w_gpu) {
+        __atomic_store_n(&w_gpu->on, cv, __ATOMIC_RELAXED);
+    } else if (full) {
         if (!g_asagiri_profile_on) LOG("w23: W23_DIAG requires ASAGIRI_PROFILE=1, disabled\n");
         else if (w_gpu) {
-            const char* gates = getenv("SNX_ARCEUS_W23_GATES_ONLY");
-            const int mode = gates && !strcmp(gates, "1") ? 2 : 1;
+            const int mode = gate_only ? 2 : 1;
             __atomic_store_n(&w_gpu->on, mode, __ATOMIC_RELAXED);
         }
     }

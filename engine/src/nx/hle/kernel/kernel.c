@@ -205,6 +205,15 @@ void kobj_wake_nl(KObj* o, int kind) { wake_waiters_nl(o, kind); }
    before it runs again returns the signal, as the console's NotifyAvailable makes the thread no longer cancellable */
 void wake(KThread* t, int result) {
     if (__atomic_load_n(&t->woken, __ATOMIC_RELAXED)) return;
+    if (w_cv_only(w_kernel)) {
+        WEvent* e = &w_kernel->rows[kt_ix(t) - 1u].pending;
+        if (e->gen && e->id == t->id) {
+            WRow* actor = w_row(w_kernel);
+            e->releaser = W_LOAD(actor->id);
+            e->release_prior = actor->last_cv;
+            e->eligible = w_kernel->now();
+        }
+    }
     t->wait_result = result;
     __atomic_store_n(&t->woken, 1, __ATOMIC_RELEASE);
     const u32 ix = kt_ix(t);
@@ -251,8 +260,10 @@ int sleep_nl(KThread* t, i64 timeout) {
             kthread_retire_check(&g_host.kernel.klock);
             if (__atomic_load_n(&t->woken, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&g_hle.thread.hold, __ATOMIC_SEQ_CST)) {
-                if (w_full(w_kernel) && t->wait_svc == WAIT_SVC_CV)
-                    w_kernel->rows[kt_ix(t) - 1u].pending.flags |= 4;
+                if (t->wait_svc == WAIT_SVC_CV && w_on(w_kernel)) {
+                    WEvent* e = &w_kernel->rows[kt_ix(t) - 1u].pending;
+                    if (e->gen) e->flags |= 4;
+                }
                 kernel_sync_note_sleep_spin();
                 return 1;
             }
@@ -273,6 +284,10 @@ int sleep_nl(KThread* t, i64 timeout) {
         }
         if (ix >= 1u && ix <= KTHREAD_MAX)
             __atomic_store_n(&g_host.thread.sleeping[ix - 1u], 1u, __ATOMIC_RELEASE);
+        if (w_cv_only(w_kernel) && t->wait_svc == WAIT_SVC_CV && ix && ix <= KTHREAD_MAX) {
+            WEvent* e = &w_kernel->rows[ix - 1u].pending;
+            if (e->gen) e->flags |= 8;
+        }
         pc_wait(kt_cv(t), &g_host.kernel.klock, left);
         if (ix >= 1u && ix <= KTHREAD_MAX)
             __atomic_store_n(&g_host.thread.sleeping[ix - 1u], 0u, __ATOMIC_RELEASE);

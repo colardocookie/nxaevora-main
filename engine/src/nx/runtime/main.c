@@ -591,6 +591,32 @@ static void diag_report(int frames) {
         "post","finish","submit","complete","cv"
     };
 #define WU(x) ((unsigned long long)(x))
+    if (w_cv_only(&w_diag)) {
+        /* Snapshot totals are cumulative. Completed CVs can span reports.
+           Never read a producer's pending or landing record here. */
+        LOG("w24: frames=%d serial=%llu ns=%llu burst=2/512 started=%llu finished=%llu "
+            "overflow=%llu incomplete=%llu\n", frames, WU(W_LOAD(w_diag.frame)), WU(w_diag.now()),
+            WU(W_LOAD(w_diag.cv_started)), WU(W_LOAD(w_diag.cv_finished)),
+            WU(W_LOAD(w_diag.overflow)), WU(W_LOAD(w_diag.incomplete)));
+        for (unsigned i = 0; i <= W_HOST; ++i) {
+            WEvent e;
+            for (unsigned j = 0; j < W_RING && w_pop(&w_diag.rows[i], &e); ++j) {
+                if (e.op == W_POST) {
+                    LOG("w24-post: f=%llu ns=%llu\n", WU(e.frame), WU(e.start));
+                    continue;
+                }
+                LOG("w24-cv: id=%llu gen=%llu f=%llu end_f=%llu key=%llx mutex=%llx group=%llu "
+                    "signaler=%llu prior=%llu releaser=%llu release_prior=%llu flags=%u result=%llx "
+                    "enqueue=%llu signal=%llu eligible=%llu resume=%llu request=%llu locked=%llu "
+                    "target=%u owner=%llu grant=%llu actual=%u core=%llu\n",
+                    WU(e.id), WU(e.gen), WU(e.frame), WU(e.finish_frame), WU(e.key), WU(e.mutex), WU(e.group),
+                    WU(e.waker), WU(e.prior), WU(e.releaser), WU(e.release_prior), e.flags, WU(e.result),
+                    WU(e.start), WU(e.signal), WU(e.eligible), WU(e.resume), WU(e.request), WU(e.locked),
+                    e.requested_core, WU(e.owner), WU(e.grant), e.granted_core, WU(e.end));
+            }
+        }
+        return;
+    }
     const int full = w_full(&w_diag);
     LOG("w23: frames=%d serial=%llu overflow=%llu exit=%llu restore=%llu incomplete=%llu "
         "core_lock=1/16 %s\n", frames, WU(W_LOAD(w_diag.frame)),

@@ -422,13 +422,39 @@ int main(void) {
     /* a thread of better priority stays on its core, waits, and flags the holder */
     reset();
     a = thread(0, 45, 0, 7), b = thread(1, 43, 0, 7);
+    w_kernel = &diag;
+    diag.on = W_CV_ONLY;
+    a->id = 90;
+    b->id = 80;
+    w_reset(&diag, 0, a->id);
+    w_reset(&diag, 1, b->id);
     core_enter(a);
+    WRow* waiter = &diag.rows[1];
+    waiter->landing = (WEvent){.id=80, .gen=234, .resume=1, .frame=128, .op=W_CV};
+    diag.frame = 130;
     pthread_create(&h, NULL, enter_body, b);
     CHECK(settle(b, -2) == -2 && b->core == 0, "43 behind 45: on core %d, waiting for %d", b->on_core, b->core);
     CHECK(__atomic_load_n(&a->cpu.poll, __ATOMIC_RELAXED) == 1, "the holder is not asked to let go");
     core_leave(a);
     pthread_join(h, NULL);
     CHECK(b->on_core == 0, "43 got core %d after the holder let go", b->on_core);
+    core_enter(b);
+    CHECK(w_pop(waiter, &event) && event.gen == 234 && event.id == 80 && event.owner == 90 &&
+          !event.requested_core && !event.granted_core && event.frame == 128 && event.finish_frame == 130 &&
+          event.resume < event.request && event.request < event.locked && event.locked < event.grant &&
+          event.grant < event.end && !w_pop(waiter, &event) && !waiter->landing.gen && diag.cv_finished == 1,
+          "separate owner, handoff and first core return across the burst boundary");
+    waiter->landing = (WEvent){.id=999, .gen=235};
+    const uint64_t before_stale = diag.incomplete;
+    core_enter(b);
+    CHECK(diag.incomplete == before_stale + 1 && !w_pop(waiter, &event) && !waiter->landing.gen,
+          "stale waiter cannot be attributed to a reused slot");
+    waiter->landing.gen = 236;
+    waiter->last_cv = 236;
+    const uint64_t before_reset = diag.incomplete;
+    w_reset(&diag, 1, 777);
+    CHECK(diag.incomplete == before_reset + 1 && !waiter->landing.gen && !waiter->last_cv, "discard censored wait");
+    w_kernel = NULL;
     core_leave(b);
 
     /* a thread whose mask is its own core never moves, with every other core idle */

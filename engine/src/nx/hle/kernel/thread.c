@@ -70,6 +70,13 @@ static int core_before(const KThread* a, const KThread* b) {
 /* t holds core k from now on, and the host thread waiting for it (if any) goes on */
 static void core_give_nl(int k, KThread* t) {
     const u32 ix = kt_ix(t);
+    if (w_cv_only(w_kernel)) {
+        WEvent* e = &w_kernel->rows[ix - 1u].landing;
+        if (e->locked && !e->grant) {
+            e->granted_core = (unsigned)k;
+            e->grant = w_kernel->now();
+        }
+    }
     g_hle.thread.core_owner[k] = ix;
     t->core = k;
     __atomic_store_n(&t->on_core, k, __ATOMIC_RELEASE);
@@ -218,12 +225,23 @@ void core_enter(KThread* t) {
     const int prof = __atomic_load_n(&g_kernel_sync_profile_on, __ATOMIC_RELAXED);
     const int slot = prof ? kernel_profile_slot(t) : -1;
     const int diag = w_kernel ? W_LOAD(w_kernel->on) : 0;
-    const u64 start = diag && w_edge ? w_kernel->now() : 0;
+    const u64 start = (diag == 1 || diag == 2) && w_edge ? w_kernel->now() : 0;
+    WRow* cv = diag == W_CV_ONLY ? &w_kernel->rows[kt_ix(t) - 1u] : NULL;
+    WEvent* landing = cv && cv->landing.gen ? &cv->landing : NULL;
+    if (landing) landing->request = w_kernel->now();
     static _Thread_local unsigned phase;
     const int sample = start && !((++phase + kt_ix(t)) & 15);
     pm_lock(&g_host.thread.core_lk);
     const u64 acquired = sample ? w_kernel->now() : 0;
     const int held = t->on_core >= 0;
+    if (landing) {
+        landing->locked = w_kernel->now();
+        const int k = core_of(t);
+        landing->requested_core = (unsigned)k;
+        const u32 owner = g_hle.thread.core_owner[k];
+        if (owner) landing->owner = W_LOAD(w_kernel->rows[owner - 1u].id);
+        if (held) landing->flags |= 16;
+    }
     if (!held) core_take_nl(t);
     if (prof) {
         const u32 i = kt_ix(t) - 1u;
@@ -237,6 +255,17 @@ void core_enter(KThread* t) {
         g_host.thread.resume_ns[i] = 0;
     }
     pm_unlock(&g_host.thread.core_lk);
+    if (landing) {
+        landing->end = w_kernel->now();
+        landing->finish_frame = W_LOAD(w_kernel->frame);
+        if (landing->id == t->id) {
+            w_publish(w_kernel, cv, *landing);
+            W_INC(w_kernel->cv_finished);
+        } else {
+            W_INC(w_kernel->incomplete);
+        }
+        *landing = (WEvent){0};
+    }
     if (start || diag == 1) {
         const u64 end = w_kernel->now();
         WRow* row = &w_kernel->rows[kt_ix(t) - 1];

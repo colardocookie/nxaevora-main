@@ -36,10 +36,10 @@ static inline void list_lock_shared(PMutex* lock, unsigned tag) {
         return;
     }
     if (pm_trylock_shared(lock)) {
-        if (w_on(w_gpu)) W_INC(w_row(w_gpu)->fast[tag]);
+        if (w_gates(w_gpu)) W_INC(w_row(w_gpu)->fast[tag]);
         return;
     }
-    const uint64_t blocked = w_on(w_gpu) ? w_gpu->now() : 0;
+    const uint64_t blocked = w_gates(w_gpu) ? w_gpu->now() : 0;
     const u64 start = gt_now_ticks();
     pm_lock_shared(lock);
     nvn_gt_list_ticks(GT_SHARED, gt_now_ticks() - start);

@@ -59,9 +59,14 @@ void pm_lock(PMutex* m) {
 #endif
 }
 static _Thread_local unsigned unlocks;
+static _Thread_local int signal_on_spin;
 static unsigned sleep_spin_attempts;
 void pm_unlock(PMutex* m) {
     unlocks++;
+    if (signal_on_spin && m == &g_host.kernel.klock) {
+        signal_on_spin = 0;
+        svc_signal_cv(0x404, 1);
+    }
     (void)m;
     if (!g_real_sync) return;
 #ifdef _WIN32
@@ -478,6 +483,90 @@ static void test_wave19_sleep_spin(void) {
 #endif
 }
 
+static WDiag trace;
+static uint64_t ticks;
+static unsigned actor;
+static uint64_t trace_clock(void) { return ++ticks; }
+static unsigned trace_actor(void) { return actor; }
+static u32 test_owner;
+static void trace_handoff(KThread* t) {
+    actor = 1;
+    snx_st_le32(g_mem + 0x400, test_owner);
+    CHECK(!svc_signal_cv(0x404, 1));
+    CHECK(t->wait_kind == 2 && !t->woken && !trace.rows[0].pending.eligible);
+    actor = 2;
+    CHECK(!svc_arbitrate_unlock(0x400));
+    CHECK(t->woken);
+    actor = 1;
+    wake(t, R_CANCELLED); /* a duplicate must not change the actual releaser */
+}
+static void trace_direct(KThread* t) {
+    (void)t;
+    actor = W_HOST;
+    CHECK(!svc_signal_cv(0x404, 0));
+}
+static void test_cv_trace(void) {
+    CHECK(!w_cv_mode(NULL, 1, 0, 0) && !w_cv_mode("0", 1, 0, 0));
+    CHECK(w_cv_mode("1", 1, 0, 0) == W_CV_ONLY);
+    CHECK(w_cv_mode("1", 0, 0, 0) < 0 && w_cv_mode("1", 1, 1, 0) < 0 &&
+          w_cv_mode("1", 1, 0, 1) < 0 && w_cv_mode("1x", 1, 0, 0) < 0 && w_cv_mode("2", 1, 0, 0) < 0);
+    CHECK(!w_cv_frame(127) && w_cv_frame(128) && w_cv_frame(129) && !w_cv_frame(130) &&
+          !w_cv_frame(640) && w_cv_frame(641) && w_cv_frame(642) && !w_cv_frame(643));
+    trace.now = trace_clock;
+    trace.current = trace_actor;
+    trace.frame = 128;
+    w_kernel = &trace;
+    WRow* row = &trace.rows[0];
+    CHECK(svc_wait_cv(&g_self, 0x400, 0x404, 1, 10) == R_TIMEOUT && !ticks);
+    trace.on = W_CV_ONLY;
+    CHECK(!w_full(&trace) && !w_gates(&trace) && !w_start(&trace));
+    KThread* owner = &g_hle.thread.threads[2];
+    owner->o.type = KO_THREAD;
+    owner->prio = owner->base_prio = 40;
+    test_owner = h_new(&owner->o);
+    trace.rows[1].id = 91;
+    trace.rows[2].id = 82;
+    trace.rows[1].last_cv = 10;
+    trace.rows[2].last_cv = 15;
+    trace.generation = 20;
+    g_during = trace_handoff;
+    CHECK(!svc_wait_cv(&g_self, 0x400, 0x405, 1, -1));
+    WEvent e = row->landing;
+    CHECK(!row->pending.gen && e.id == g_self.id && e.key == 0x404 && e.mutex == 0x400 && e.frame == 128);
+    CHECK(e.gen == 21 && e.group == 22 && e.waker == 91 && e.prior == 10 && e.releaser == 82 &&
+          e.release_prior == 15 && e.flags == (2 | 8) && !e.result && row->last_cv == e.gen);
+    CHECK(e.start && e.start < e.signal && e.signal < e.eligible && e.eligible < e.resume);
+    row->landing = (WEvent){0};
+    trace.frame = 129;
+    g_during = trace_direct;
+    CHECK(!svc_wait_cv(&g_self, 0x400, 0x404, 1, -1));
+    e = row->landing;
+    CHECK(e.gen == 23 && e.group == 24 && e.flags == (1 | 8) && !e.waker && !e.releaser &&
+          e.signal < e.eligible && e.eligible < e.resume);
+    row->landing = (WEvent){0};
+    CHECK(svc_wait_cv(&g_self, 0x400, 0x404, 1, 10) == R_TIMEOUT);
+    e = row->landing;
+    CHECK(e.gen == 25 && e.result == R_TIMEOUT && !e.signal && !e.eligible && !e.group && e.resume > e.start);
+    row->landing = (WEvent){0};
+    trace.frame = 130;
+    const uint64_t before = ticks;
+    g_during = trace_direct;
+    CHECK(!svc_wait_cv(&g_self, 0x400, 0x404, 1, -1));
+    CHECK(ticks == before && !row->last_cv && !row->landing.gen && trace.cv_started == 3 && !trace.incomplete);
+    /* Deliver on the spin unlock, before the sleeper can park. */
+    trace.frame = 641;
+    actor = 1;
+    signal_on_spin = 1;
+    __atomic_store_n(&g_kernel_spin, 1, __ATOMIC_RELEASE);
+    CHECK(!svc_wait_cv(&g_self, 0x400, 0x404, 1, -1));
+    __atomic_store_n(&g_kernel_spin, 0, __ATOMIC_RELEASE);
+    e = row->landing;
+    CHECK(!signal_on_spin && e.flags == 4 && e.waker == 91 && e.releaser == 91 && e.frame == 641);
+    CHECK(e.start < e.signal && e.signal < e.eligible && e.eligible < e.resume);
+    w_kernel = NULL;
+    CHECK(!h_close(test_owner));
+}
+
 int main(void) {
     hle_init();
     u32 idx, h[3], hw, ht;
@@ -570,6 +659,7 @@ int main(void) {
     CHECK(kernel_timeouted_wait(1, 0, &idx) == R_BADHANDLE);
     kobj_unref(&g_ev[0]->o);
 
+    test_cv_trace();
     test_wave19_sleep_spin();
 
     printf("kernel_wait: %u checks, %u failed\n", checks, failures);

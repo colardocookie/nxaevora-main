@@ -90,9 +90,9 @@ static void svc_enter(KThread* t) {
     __atomic_store_n(&t->in_svc, 1, __ATOMIC_SEQ_CST);
     pause_point(t, 1);
     kthread_hold_point(t, PARK_ENTER); /* a game pause, before the SVC does anything */
-    if (w_on(w_kernel)) w_edge = 1;
+    if (w_gates(w_kernel)) w_edge = 1;
     core_enter(t);
-    if (w_on(w_kernel)) w_edge = 0;
+    if (w_gates(w_kernel)) w_edge = 0;
     core_preempt(t); /* a waiter of better priority takes the core at the holder's next SVC */
 }
 /* The thread takes its core back if it let go of it (it blocked, or served an IPC request), on the core its mask
@@ -106,9 +106,9 @@ static void svc_leave(KThread* t) {
         core_leave(t);
         t->core = core_allowed(t);
     }
-    if (w_on(w_kernel)) w_edge = 1;
+    if (w_gates(w_kernel)) w_edge = 1;
     core_enter(t);
-    if (w_on(w_kernel)) w_edge = 0;
+    if (w_gates(w_kernel)) w_edge = 0;
     core_preempt(t);
     __atomic_store_n(&t->in_svc, 0, __ATOMIC_SEQ_CST);
     if (pause_point(t, 2)) core_enter(t);

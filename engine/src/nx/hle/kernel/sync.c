@@ -387,11 +387,20 @@ u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout) {
     t->wait_svc = WAIT_SVC_CV;
     list_add(wait_list(t), t);
     const u32 ix = kt_ix(t) - 1u;
-    WEvent* e = w_full(w_kernel) ? &w_kernel->rows[ix].pending : NULL;
+    const int mode = w_kernel ? W_LOAD(w_kernel->on) : 0;
+    const uint64_t frame = mode == W_CV_ONLY ? W_LOAD(w_kernel->frame) : 0;
+    WRow* row = mode == W_CV_ONLY ? &w_kernel->rows[ix] : NULL;
+    if (row) row->last_cv = 0;
+    WEvent* e = mode == 1 || (row && w_cv_frame(frame)) ? &w_kernel->rows[ix].pending : NULL;
     if (e) {
         if (e->gen) W_INC(w_kernel->incomplete);
         *e = (WEvent){.id=t->id, .key=key, .op=W_CV, .start=w_kernel->now(),
-                      .gen=W_INC(w_kernel->generation), .frame=W_LOAD(w_kernel->frame)};
+                      .gen=W_INC(w_kernel->generation), .frame=row ? frame : W_LOAD(w_kernel->frame)};
+        if (row) {
+            e->mutex = maddr;
+            row->last_cv = e->gen;
+            W_INC(w_kernel->cv_started);
+        }
     }
     if (prof) g_host.thread.signal_ns[ix] = 0;
     const int woke = sleep_nl(t, timeout);
@@ -402,6 +411,12 @@ u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout) {
     if (e) e->resume = w_kernel->now();
     r = cv_finish_nl(t, woke);
     if (e) e->result = r;
+    if (row && e) {
+        /* Retire the klock record before a later wake can touch this slot. */
+        if (row->landing.gen) W_INC(w_kernel->incomplete);
+        row->landing = *e;
+        *e = (WEvent){0};
+    }
     pm_unlock(&g_host.kernel.klock);
     sync_note_cv_ns(t, prof, t0);
     return r;
@@ -424,11 +439,14 @@ u32 svc_signal_cv(u64 key, i32 count) {
         list_del(l, w);
         w->wait_kind = 0;
         if (prof) g_host.thread.signal_ns[kt_ix(w) - 1u] = plat_ns();
-        WEvent* e = w_full(w_kernel) ? &w_kernel->rows[kt_ix(w) - 1u].pending : NULL;
+        const int mode = w_kernel ? W_LOAD(w_kernel->on) : 0;
+        WEvent* e = mode == 1 || mode == W_CV_ONLY ? &w_kernel->rows[kt_ix(w) - 1u].pending : NULL;
         if (e && e->gen) {
             if (!group) group = W_INC(w_kernel->generation);
             e->group = group;
-            e->waker = W_LOAD(w_row(w_kernel)->id);
+            WRow* actor = w_row(w_kernel);
+            e->waker = W_LOAD(actor->id);
+            if (mode == W_CV_ONLY) e->prior = actor->last_cv;
             e->signal = w_kernel->now();
             if (count <= 0) e->flags |= 1;
         }

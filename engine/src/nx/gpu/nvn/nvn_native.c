@@ -8981,9 +8981,14 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
         sync_notify_add(notify, token->sync, token->generation);
     }
     frames_in_flight++;
-    if (w_full(w_gpu)) {
-        W_INC(w_gpu->frame);
-        w_end(w_gpu, W_POST, w_gpu->now(), 0);
+    const int diag_mode = w_gpu ? W_LOAD(w_gpu->on) : 0;
+    if (diag_mode == 1 || diag_mode == W_CV_ONLY) {
+        const uint64_t f = W_INC(w_gpu->frame);
+        if (diag_mode == 1) {
+            w_end(w_gpu, W_POST, w_gpu->now(), 0);
+        } else if (w_cv_frame(f) || w_cv_frame(f - 1)) {
+            w_publish(w_gpu, &w_gpu->rows[W_HOST], (WEvent){.op=W_POST, .frame=f, .start=w_gpu->now()});
+        }
     }
     if (g_perf_overlap && frames_in_flight > overlap_in_flight) overlap_in_flight = frames_in_flight;
     pc_broadcast(&frame_done_cv); /* a PENDING waiter now has a fence to wait on */
