@@ -71,11 +71,35 @@ typedef struct {
     uint32_t next_native_epoch; /* native epochs start at 1; 0 never names one */
     uint32_t epoch; /* bumped when record liveness, a generation or indexed data changes */
     uint64_t tex_epoch; /* atomic counter bumped on every NVN_OBJ_TEXTURE put/remove/reinit/finalize */
+    uint64_t seq; /* even/odd seqlock bumped around any table or record mutation */
+    uint64_t tex_seq; /* even/odd seqlock bumped around NVN_OBJ_TEXTURE mutations */
+    uint32_t seq_depth;
+    uint32_t tex_seq_depth;
     NvnObjTabHooks hooks;
 } NvnObjTab;
 
 static inline uint64_t nvn_objtab_tex_epoch(const NvnObjTab* t) {
     return t ? __atomic_load_n(&t->tex_epoch, __ATOMIC_ACQUIRE) + 1u : 1u;
+}
+/* Caller holds exclusive table lock. seq stays odd while any mutation is active. */
+static inline void nvn_objtab_seq_begin(NvnObjTab* t) {
+    if (t && !t->seq_depth++) __atomic_fetch_add(&t->seq, 1u, __ATOMIC_RELEASE);
+}
+static inline void nvn_objtab_seq_end(NvnObjTab* t) {
+    if (t && !--t->seq_depth) __atomic_fetch_add(&t->seq, 1u, __ATOMIC_RELEASE);
+}
+static inline void nvn_objtab_tex_seq_begin(NvnObjTab* t) {
+    if (t && !t->tex_seq_depth++) __atomic_fetch_add(&t->tex_seq, 1u, __ATOMIC_RELEASE);
+}
+static inline void nvn_objtab_tex_seq_end(NvnObjTab* t) {
+    if (t && !--t->tex_seq_depth) __atomic_fetch_add(&t->tex_seq, 1u, __ATOMIC_RELEASE);
+}
+/* Non-zero even snapshot when quiescent; odd when an exclusive mutation is in progress. */
+static inline uint64_t nvn_objtab_seq_read(const NvnObjTab* t) {
+    return t ? __atomic_load_n(&t->seq, __ATOMIC_ACQUIRE) + 2u : 2u;
+}
+static inline uint64_t nvn_objtab_tex_seq_read(const NvnObjTab* t) {
+    return t ? __atomic_load_n(&t->tex_seq, __ATOMIC_ACQUIRE) + 2u : 2u;
 }
 
 void nvn_objtab_free(NvnObjTab* t); /* frees every record's data */

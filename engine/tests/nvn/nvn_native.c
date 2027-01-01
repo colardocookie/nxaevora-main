@@ -197,7 +197,9 @@ static struct {
     int atlas, removed;
 } tex_watches[16];
 static unsigned tex_watch_count;
+static int w27_objs_concurrent;
 static void note_write_range(u64 addr, u64 len) {
+    if (w27_objs_concurrent) return;
     assert(pm_trylock(&objs_lock));
     pm_unlock(&objs_lock);
     if (write_range_count < 16) {
@@ -2390,6 +2392,121 @@ static void test_w27_multi_pin(void) {
     g_nvn_w27_multi_pin = saved_pin;
 }
 
+typedef struct {
+    u64 buf_addr;
+    u64 pool_addr;
+    int stop;
+} W27ObjsStressCtx;
+
+#ifdef _WIN32
+static DWORD WINAPI w27_objs_mutator(LPVOID arg)
+#else
+static void* w27_objs_mutator(void* arg)
+#endif
+{
+    W27ObjsStressCtx* ctx = (W27ObjsStressCtx*)arg;
+    const u64 builder = 0x7700;
+    for (int i = 0; !__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE); i++) {
+        invoke("nvnBufferBuilderSetDefaults", builder, 0, 0, 0, 0);
+        invoke("nvnBufferBuilderSetStorage", builder, ctx->pool_addr, (u64)((i & 1) ? 0x100 : 0x200), 0x100, 0);
+        assert(invoke("nvnBufferInitialize", ctx->buf_addr, builder, 0, 0, 0) == 1);
+    }
+    return 0;
+}
+
+static void test_w27_objs_cache(void) {
+    const int saved_objs = g_nvn_w27_objs_cache, saved_native = g_nvn_asagiri_native;
+    g_nvn_w27_objs_cache = 1;
+    g_nvn_asagiri_native = 1;
+    const u64 buf = 0x7800, builder = 0x7700, cb_addr = 0x7900;
+
+    invoke("nvnBufferBuilderSetDefaults", builder, 0, 0, 0, 0);
+    invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x100, 0x100, 0);
+    assert(invoke("nvnBufferInitialize", buf, builder, 0, 0, 0) == 1);
+
+    /* 1. First BufferMap misses and populates TLS; second BufferMap/GetAddress/Flush hits lock-free. */
+    t_w27_buf_hits = t_w27_buf_misses = 0;
+    const u64 map1 = invoke("nvnBufferMap", buf, 0, 0, 0, 0);
+    assert(map1 == STORAGE + 0x100 && t_w27_buf_misses == 1 && t_w27_buf_hits == 0);
+    const u64 map2 = invoke("nvnBufferMap", buf, 0, 0, 0, 0);
+    const u64 addr2 = invoke("nvnBufferGetAddress", buf, 0, 0, 0, 0);
+    invoke("nvnBufferFlushMappedRange", buf, 0, 0x40, 0, 0);
+    assert(map2 == map1 && addr2 != 0 && t_w27_buf_hits == 3 && t_w27_buf_misses == 1);
+
+    /* 2. Buffer re-init bumps seqlock and invalidates TLS immediately. */
+    invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x200, 0x100, 0);
+    assert(invoke("nvnBufferInitialize", buf, builder, 0, 0, 0) == 1);
+    const u64 map3 = invoke("nvnBufferMap", buf, 0, 0, 0, 0);
+    assert(map3 == STORAGE + 0x200 && t_w27_buf_misses == 2 && t_w27_buf_hits == 3);
+    assert(invoke("nvnBufferMap", buf, 0, 0, 0, 0) == map3 && t_w27_buf_hits == 4);
+
+    /* 3. Texture bake TLS cache: first EndRecording populates, second hits lock-free, reinit invalidates. */
+    assert(nvn_objtab_native_reinit(&objs, TEXTURE, NVN_OBJ_TEXTURE));
+    invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, TEXTURE, 0, 0);
+    assert(invoke("nvnCommandBufferInitialize", cb_addr, 0, 0, 0, 0));
+    t_w27_tex_hits = t_w27_tex_misses = 0;
+    const uint64_t tseq0 = nvn_objtab_tex_seq_read(&objs);
+    assert(!(tseq0 & 1u));
+    for (int pass = 0; pass < 2; pass++) {
+        invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+        invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
+        invoke("nvnCommandBufferBindTexture", cb_addr, 0, 0, (u64)INDEX, 0);
+        u64 h = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
+        assert(h != 0);
+        const NvnOpList* pl = nvn_list_find(&lists, h);
+        assert(pl && pl->asagiri_flat.tex_gens_baked == 1);
+        nvn_list_unref(&lists, h);
+    }
+    assert(t_w27_tex_misses >= 1 && t_w27_tex_hits >= 1);
+    const uint64_t hits_before = t_w27_tex_hits, misses_before = t_w27_tex_misses;
+    assert(nvn_objtab_native_reinit(&objs, TEXTURE, NVN_OBJ_TEXTURE));
+    invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, TEXTURE, 0, 0);
+    assert(nvn_objtab_tex_seq_read(&objs) > tseq0);
+    invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
+    invoke("nvnCommandBufferBindTexture", cb_addr, 0, 0, (u64)INDEX, 0);
+    u64 h_reinit = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
+    assert(h_reinit != 0 && t_w27_tex_misses > misses_before && t_w27_tex_hits == hits_before);
+    nvn_list_unref(&lists, h_reinit);
+    invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
+    invoke("nvnCommandBufferBindTexture", cb_addr, 0, 0, (u64)INDEX, 0);
+    u64 h_rehit = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
+    assert(h_rehit != 0 && t_w27_tex_hits > hits_before);
+    nvn_list_unref(&lists, h_rehit);
+    invoke("nvnCommandBufferFinalize", cb_addr, 0, 0, 0, 0);
+
+    /* 4. Concurrent mutation invalidation + lock-free reader stress (ASan/TSan). */
+    W27ObjsStressCtx sctx = {buf, MEMORY, 0};
+    w27_objs_concurrent = 1;
+#ifdef _WIN32
+    HANDLE mut_th = CreateThread(NULL, 0, w27_objs_mutator, &sctx, 0, NULL);
+    assert(mut_th != NULL);
+#else
+    pthread_t mut_th;
+    assert(!pthread_create(&mut_th, NULL, w27_objs_mutator, &sctx));
+#endif
+    for (int i = 0; i < 400; i++) {
+        const u64 m = invoke("nvnBufferMap", buf, 0, 0, 0, 0);
+        assert(m == STORAGE + 0x100 || m == STORAGE + 0x200);
+        const u64 a = invoke("nvnBufferGetAddress", buf, 0, 0, 0, 0);
+        assert(a != 0);
+        invoke("nvnBufferFlushMappedRange", buf, 0, 0x40, 0, 0);
+    }
+    __atomic_store_n(&sctx.stop, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    WaitForSingleObject(mut_th, INFINITE);
+    CloseHandle(mut_th);
+#else
+    assert(!pthread_join(mut_th, NULL));
+#endif
+    w27_objs_concurrent = 0;
+
+    invoke("nvnBufferFinalize", buf, 0, 0, 0, 0);
+    g_nvn_w27_objs_cache = saved_objs;
+    g_nvn_asagiri_native = saved_native;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--pin")) assert(nvn_list_enable_pin(&lists));
     g_mem = guest;
@@ -2438,6 +2555,7 @@ int main(int argc, char** argv) {
     g_nvn_defer_free = g_nvn_op_inline = g_nvn_call_one = 0;
     test_5090_text_write_and_watch();
     test_w27_sync_flag_scan();
+    test_w27_objs_cache();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);
     const int pin = lists.pins != NULL;
     nvn_list_store_free(&lists);

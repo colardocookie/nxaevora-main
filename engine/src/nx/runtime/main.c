@@ -1606,6 +1606,10 @@ int snx_main(int argc, char** argv) {
         g_nvn_w27_multi_pin = nvn_w27_flag_parse(w27_pin, &w27_bad);
         if (w27_bad) WARN("w27-multi-pin: '%s' is not 0 or 1, keeping off\n", w27_pin ? w27_pin : "");
         else if (g_nvn_w27_multi_pin) LOG("w27-multi-pin: on (lock-free multi-handle CallCommands pin + bulk read)\n");
+        const char* w27_objs = getenv("SNX_ARCEUS_W27_OBJS_CACHE");
+        g_nvn_w27_objs_cache = nvn_w27_flag_parse(w27_objs, &w27_bad);
+        if (w27_bad) WARN("w27-objs-cache: '%s' is not 0 or 1, keeping off\n", w27_objs ? w27_objs : "");
+        else if (g_nvn_w27_objs_cache) LOG("w27-objs-cache: on (shared flush lock + seqlock TLS buffer/tex cache)\n");
     }
     kernel_profile_name = kernel_sdk_name;
     kernel_profile_current = kthread_cur;

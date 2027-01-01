@@ -47,12 +47,17 @@ static int grow(NvnObjTab* t) {
 }
 
 void nvn_objtab_free(NvnObjTab* t) {
+    nvn_objtab_seq_begin(t);
+    nvn_objtab_tex_seq_begin(t);
     if (t->hooks.release) t->hooks.release(t->hooks.ctx);
     for (uint32_t i = 0; i < t->capacity; i++) free(t->slot[i].data);
     free(t->slot);
     t->slot = NULL;
     t->capacity = t->used = 0;
     __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+    nvn_objtab_tex_seq_end(t);
+    nvn_objtab_seq_end(t);
 }
 
 NvnObj* nvn_objtab_find(const NvnObjTab* t, uint64_t addr) {
@@ -70,10 +75,12 @@ NvnObj* nvn_objtab_put(NvnObjTab* t, uint64_t addr, NvnObjKind kind, size_t size
     if (!addr || kind == NVN_OBJ_NONE) return NULL;
     void* data = calloc(1, size ? size : 1);
     if (!data) return NULL;
+    nvn_objtab_seq_begin(t);
     NvnObj* o = probe(t, addr);
     if (!o) {
         if (!t->capacity || (t->used + 1) * OBJTAB_MAX_LOAD_DEN > t->capacity * OBJTAB_MAX_LOAD_NUM) {
             if (!grow(t)) {
+                nvn_objtab_seq_end(t);
                 free(data);
                 return NULL;
             }
@@ -85,6 +92,8 @@ NvnObj* nvn_objtab_put(NvnObjTab* t, uint64_t addr, NvnObjKind kind, size_t size
         t->used++;
     }
     const uint32_t prev_kind = o->kind;
+    const int touch_tex = prev_kind == NVN_OBJ_TEXTURE || kind == NVN_OBJ_TEXTURE;
+    if (touch_tex) nvn_objtab_tex_seq_begin(t);
     if (prev_kind != NVN_OBJ_NONE && t->hooks.forget) t->hooks.forget(t->hooks.ctx, addr, prev_kind, o->data);
     free(o->data);
     o->data = data;
@@ -93,8 +102,11 @@ NvnObj* nvn_objtab_put(NvnObjTab* t, uint64_t addr, NvnObjKind kind, size_t size
     o->native_epoch = take_native_epoch(t);
     o->native_finalized = 0;
     __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
-    if (prev_kind == NVN_OBJ_TEXTURE || kind == NVN_OBJ_TEXTURE)
+    if (touch_tex) {
         __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+        nvn_objtab_tex_seq_end(t);
+    }
+    nvn_objtab_seq_end(t);
     return o;
 }
 
@@ -102,6 +114,9 @@ int nvn_objtab_remove(NvnObjTab* t, uint64_t addr) {
     NvnObj* o = nvn_objtab_find(t, addr);
     if (!o) return 0;
     const uint32_t prev_kind = o->kind;
+    const int touch_tex = prev_kind == NVN_OBJ_TEXTURE;
+    nvn_objtab_seq_begin(t);
+    if (touch_tex) nvn_objtab_tex_seq_begin(t);
     if (t->hooks.forget) t->hooks.forget(t->hooks.ctx, addr, prev_kind, o->data);
     free(o->data);
     o->data = NULL;
@@ -109,7 +124,11 @@ int nvn_objtab_remove(NvnObjTab* t, uint64_t addr) {
     o->native_finalized = 1;
     o->generation = ++t->next_generation; /* a recorded handle to the removed record no longer matches */
     __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
-    if (prev_kind == NVN_OBJ_TEXTURE) __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+    if (touch_tex) {
+        __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+        nvn_objtab_tex_seq_end(t);
+    }
+    nvn_objtab_seq_end(t);
     return 1;
 }
 
@@ -154,19 +173,33 @@ int nvn_objtab_native_descriptor_pool_valid(const NvnObjTab* t, uint64_t pool, N
 int nvn_objtab_native_reinit(NvnObjTab* t, uint64_t addr, NvnObjKind kind) {
     NvnObj* o = nvn_objtab_find(t, addr);
     if (!o || o->kind != (uint32_t)kind) return 0;
+    const int touch_tex = kind == NVN_OBJ_TEXTURE;
+    nvn_objtab_seq_begin(t);
+    if (touch_tex) nvn_objtab_tex_seq_begin(t);
     o->native_epoch = take_native_epoch(t);
     o->native_finalized = 0;
     __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
-    if (kind == NVN_OBJ_TEXTURE) __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+    if (touch_tex) {
+        __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+        nvn_objtab_tex_seq_end(t);
+    }
+    nvn_objtab_seq_end(t);
     return 1;
 }
 
 int nvn_objtab_native_finalize(NvnObjTab* t, uint64_t addr, NvnObjKind kind) {
     NvnObj* o = nvn_objtab_find(t, addr);
     if (!o || o->kind != (uint32_t)kind || o->native_finalized) return 0;
+    const int touch_tex = kind == NVN_OBJ_TEXTURE;
+    nvn_objtab_seq_begin(t);
+    if (touch_tex) nvn_objtab_tex_seq_begin(t);
     o->native_finalized = 1;
     __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
-    if (kind == NVN_OBJ_TEXTURE) __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+    if (touch_tex) {
+        __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+        nvn_objtab_tex_seq_end(t);
+    }
+    nvn_objtab_seq_end(t);
     return 1;
 }
 

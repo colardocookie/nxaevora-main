@@ -141,7 +141,9 @@ static PMutex virtual_map_lock = PMUTEX_INIT;
 static PMutex dispatch_scratch_lock = PMUTEX_INIT;
 /* Bumps the object table epoch after an in-place write of data that the buffer resolve cache reads. */
 static void objs_epoch_bump(void) {
+    nvn_objtab_seq_begin(&objs);
     __atomic_fetch_add(&objs.epoch, 1u, __ATOMIC_RELAXED);
+    nvn_objtab_seq_end(&objs);
 }
 /* The time this thread's handlers waited for objs_lock, which native_call leaves out of the nvn_measure guest time.
    Only objs_lock_take and objs_lock_take_shared write it, and only while nvn_measure is on. */
@@ -1080,6 +1082,7 @@ static void pool_unmap_ranges(const MemoryPoolRec* p) {
 static int pool_record_put(u64 pool, const MemoryPoolRec* rec) {
     pm_lock(&virtual_map_lock);
     objs_lock_take();
+    nvn_objtab_seq_begin(&objs);
     MemoryPoolRec replaced = {0};
     int has_replaced = 0;
     const NvnObj* old = nvn_objtab_find(&objs, pool);
@@ -1103,6 +1106,7 @@ static int pool_record_put(u64 pool, const MemoryPoolRec* rec) {
         ok = 0;
     }
     objs_epoch_bump();
+    nvn_objtab_seq_end(&objs);
     pm_unlock(&objs_lock);
     if (old_kind != NVN_OBJ_NONE) nvn_asagiri_object_removed(old_kind, pool, old_gen);
     if (has_replaced) {
@@ -1726,6 +1730,70 @@ static MemoryPoolRec* buffer_pool(u64 addr, const char* operation, const BufferR
     *out = b;
     return o->data;
 }
+
+#define W27_OBJS_TLS_SLOTS 32u
+typedef struct {
+    u64 addr, map_base, gpu_addr, bl_addr, offset, size;
+    uint64_t seq, reset_gen;
+} W27BufTls;
+static _Thread_local W27BufTls t_w27_buf_tls[W27_OBJS_TLS_SLOTS];
+static _Thread_local uint64_t t_w27_buf_hits, t_w27_buf_misses;
+
+typedef struct {
+    u64 texture;
+    uint32_t epoch, gen;
+    uint64_t tex_seq, reset_gen;
+} W27TexTls;
+static _Thread_local W27TexTls t_w27_tex_tls[W27_OBJS_TLS_SLOTS];
+static _Thread_local uint64_t t_w27_tex_hits, t_w27_tex_misses;
+
+static inline uint32_t w27_objs_slot(u64 addr) {
+    return (uint32_t)(((addr >> 4) * 2654435761u) & (W27_OBJS_TLS_SLOTS - 1u));
+}
+
+/* Lock-free seqlock TLS lookup for a live buffer + pool; falls back to shared objs_lock on miss or mutation. */
+static int w27_buf_lookup(u64 addr, const char* operation, W27BufTls* out) {
+    const int use_tls = !g_settings.nvn_measure && !p2_current();
+    const uint32_t idx = w27_objs_slot(addr);
+    if (use_tls) {
+        const uint64_t s1 = nvn_objtab_seq_read(&objs);
+        const uint64_t rg = __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE);
+        if (!(s1 & 1u)) {
+            const W27BufTls* e = &t_w27_buf_tls[idx];
+            if (e->seq == s1 && e->reset_gen == rg && e->addr == addr) {
+                *out = *e;
+                if (nvn_objtab_seq_read(&objs) == s1 &&
+                    __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE) == rg) {
+                    t_w27_buf_hits++;
+                    return 1;
+                }
+            }
+        }
+    }
+    t_w27_buf_misses++;
+    objs_lock_take_shared();
+    const uint64_t snap = nvn_objtab_seq_read(&objs);
+    const uint64_t rg = __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE);
+    const BufferRec* b = NULL;
+    const MemoryPoolRec* pool = buffer_pool(addr, operation, &b);
+    int ok = 0;
+    if (pool) {
+        *out = (W27BufTls){
+            .addr = addr,
+            .map_base = nvn_memory_pool_map(pool->flags, pool->storage),
+            .gpu_addr = pool->gpu_address,
+            .bl_addr = pool->block_linear_address,
+            .offset = b->offset,
+            .size = b->size,
+            .seq = snap,
+            .reset_gen = rg,
+        };
+        if (use_tls && !(snap & 1u)) t_w27_buf_tls[idx] = *out;
+        ok = 1;
+    }
+    pm_unlock_shared(&objs_lock);
+    return ok;
+}
 static void h_buffer_builder_set_device(CPU* c, u64 entry) {
     (void)entry;
     objs_lock_take();
@@ -1811,6 +1879,7 @@ static int buffer_initialize(u64 addr, uint32_t native_epoch, BufferRec* r, cons
 static void h_buffer_initialize(CPU* c, u64 entry) {
     (void)entry;
     objs_lock_take();
+    nvn_objtab_seq_begin(&objs);
     BufferBuilderRec b = *buffer_builder(c->x[1]);
     u64 addr = c->x[0];
     BufferRec* r = rec_get(addr, NVN_OBJ_BUFFER, sizeof *r);
@@ -1822,6 +1891,7 @@ static void h_buffer_initialize(CPU* c, u64 entry) {
     int ok = o ? buffer_initialize(addr, o->native_epoch, r, &b) : 0;
     if (!ok) nvn_objtab_remove(&objs, addr); /* later calls must not find a half-made buffer */
     c->x[0] = ok;
+    nvn_objtab_seq_end(&objs);
     pm_unlock(&objs_lock);
 }
 /* The library's function is one `ret`: the object stays readable, so the host keeps its record (U1 decision 2). The
@@ -1870,25 +1940,42 @@ static void h_buffer_flush_mapped_range(CPU* c, u64 entry) {
     const u64 offset = c->x[1], size = c->x[2];
     if (!size) return;
     u64 cpu = 0, gpu_addr = 0, bl_addr = 0;
-    objs_lock_take();
-    const BufferRec* b = NULL;
-    const MemoryPoolRec* pool = buffer_pool(c->x[0], "BufferFlushMappedRange", &b);
-    if (pool && nvn_pool_range_fits(b->size, offset, size)) {
-        const u64 pool_offset = b->offset + offset;
-        const u64 base = nvn_memory_pool_map(pool->flags, pool->storage);
-        if (base) cpu = base + pool_offset;
-        if (pool->gpu_address && pool_offset <= UINT64_MAX - pool->gpu_address)
-            gpu_addr = pool->gpu_address + pool_offset;
-        if (pool->block_linear_address && pool_offset <= UINT64_MAX - pool->block_linear_address)
-            bl_addr = pool->block_linear_address + pool_offset;
+    if (__atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED)) {
+        W27BufTls info;
+        if (w27_buf_lookup(c->x[0], "BufferFlushMappedRange", &info) &&
+            nvn_pool_range_fits(info.size, offset, size)) {
+            const u64 pool_offset = info.offset + offset;
+            if (info.map_base) cpu = info.map_base + pool_offset;
+            if (info.gpu_addr && pool_offset <= UINT64_MAX - info.gpu_addr) gpu_addr = info.gpu_addr + pool_offset;
+            if (info.bl_addr && pool_offset <= UINT64_MAX - info.bl_addr) bl_addr = info.bl_addr + pool_offset;
+        }
+    } else {
+        objs_lock_take();
+        const BufferRec* b = NULL;
+        const MemoryPoolRec* pool = buffer_pool(c->x[0], "BufferFlushMappedRange", &b);
+        if (pool && nvn_pool_range_fits(b->size, offset, size)) {
+            const u64 pool_offset = b->offset + offset;
+            const u64 base = nvn_memory_pool_map(pool->flags, pool->storage);
+            if (base) cpu = base + pool_offset;
+            if (pool->gpu_address && pool_offset <= UINT64_MAX - pool->gpu_address)
+                gpu_addr = pool->gpu_address + pool_offset;
+            if (pool->block_linear_address && pool_offset <= UINT64_MAX - pool->block_linear_address)
+                bl_addr = pool->block_linear_address + pool_offset;
+        }
+        pm_unlock(&objs_lock);
     }
-    pm_unlock(&objs_lock);
     if (cpu) gpu_mem_written_cpu(cpu, size);
     if (gpu_addr) nvn_asagiri_range_need_write(gpu_addr, size);
     if (bl_addr) nvn_asagiri_range_need_write(bl_addr, size);
 }
 static void h_buffer_map(CPU* c, u64 entry) {
     (void)entry;
+    if (__atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED)) {
+        W27BufTls info;
+        const int ok = w27_buf_lookup(c->x[0], "BufferMap", &info);
+        c->x[0] = (ok && info.map_base) ? info.map_base + info.offset : 0;
+        return;
+    }
     objs_lock_take_shared();
     const BufferRec* b = NULL;
     const MemoryPoolRec* pool = buffer_pool(c->x[0], "BufferMap", &b);
@@ -1898,6 +1985,11 @@ static void h_buffer_map(CPU* c, u64 entry) {
 }
 static void h_buffer_get_address(CPU* c, u64 entry) {
     (void)entry;
+    if (__atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED)) {
+        W27BufTls info;
+        c->x[0] = w27_buf_lookup(c->x[0], "BufferGetAddress", &info) ? info.gpu_addr + info.offset : 0;
+        return;
+    }
     objs_lock_take_shared();
     const BufferRec* b = NULL;
     const MemoryPoolRec* pool = buffer_pool(c->x[0], "BufferGetAddress", &b);
@@ -4069,6 +4161,35 @@ static int native_tex_gen_lookup(const void* ctx, uint64_t texture, uint32_t epo
     *out_gen = o->generation;
     return 1;
 }
+typedef struct {
+    uint64_t tex_seq, reset_gen;
+} W27TexCtx;
+static int w27_tex_gen_tls_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen) {
+    if (!epoch) return 0;
+    const W27TexCtx* c = (const W27TexCtx*)ctx;
+    const W27TexTls* e = &t_w27_tex_tls[w27_objs_slot(texture)];
+    if (e->tex_seq == c->tex_seq && e->reset_gen == c->reset_gen && e->texture == texture && e->epoch == epoch &&
+        e->gen && nvn_objtab_tex_seq_read(&objs) == c->tex_seq &&
+        __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE) == c->reset_gen) {
+        *out_gen = e->gen;
+        t_w27_tex_hits++;
+        return 1;
+    }
+    t_w27_tex_misses++;
+    return 0;
+}
+static int w27_tex_gen_locked_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen) {
+    uint32_t gen = 0;
+    if (!native_tex_gen_lookup(&objs, texture, epoch, &gen)) return 0;
+    const W27TexCtx* c = (const W27TexCtx*)ctx;
+    if (!(c->tex_seq & 1u)) {
+        t_w27_tex_tls[w27_objs_slot(texture)] =
+            (W27TexTls){.texture = texture, .epoch = epoch, .gen = gen, .tex_seq = c->tex_seq,
+                        .reset_gen = c->reset_gen};
+    }
+    *out_gen = gen;
+    return 1;
+}
 static void h_command_buffer_end_recording(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
@@ -4083,9 +4204,29 @@ static void h_command_buffer_end_recording(CPU* c, u64 entry) {
             else nvn_oplist_preserialize_calls(&cb->open);
             if (start) pre = gt_now_ticks() - start;
             if (cb->open.asagiri_flat.has_texture_binds) {
-                objs_lock_take_shared();
-                nvn_oplist_bake_tex_gens(&cb->open, native_tex_gen_lookup, &objs, nvn_objtab_tex_epoch(&objs));
-                pm_unlock_shared(&objs_lock);
+                const int w27_objs = __atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED) &&
+                                     !g_settings.nvn_measure && !p2_current();
+                if (w27_objs) {
+                    const uint64_t tseq = nvn_objtab_tex_seq_read(&objs);
+                    const uint64_t rg = __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE);
+                    if (!(tseq & 1u)) {
+                        const W27TexCtx tctx = {tseq, rg};
+                        nvn_oplist_bake_tex_gens(&cb->open, w27_tex_gen_tls_lookup, &tctx,
+                                                 nvn_objtab_tex_epoch(&objs));
+                    }
+                    if (!cb->open.asagiri_flat.tex_gens_baked) {
+                        objs_lock_take_shared();
+                        const W27TexCtx tctx = {nvn_objtab_tex_seq_read(&objs),
+                                                __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE)};
+                        nvn_oplist_bake_tex_gens(&cb->open, w27_tex_gen_locked_lookup, &tctx,
+                                                 nvn_objtab_tex_epoch(&objs));
+                        pm_unlock_shared(&objs_lock);
+                    }
+                } else {
+                    objs_lock_take_shared();
+                    nvn_oplist_bake_tex_gens(&cb->open, native_tex_gen_lookup, &objs, nvn_objtab_tex_epoch(&objs));
+                    pm_unlock_shared(&objs_lock);
+                }
                 if (start) bake = gt_now_ticks() - start - pre;
             }
         }
