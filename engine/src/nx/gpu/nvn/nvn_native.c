@@ -3798,11 +3798,11 @@ static CommandBufferRec* command_hold_ex(CommandHold* h, u64 addr, const char* o
     h->has_objs = need_objs;
     h->is_end = is_end;
     h->cat = cat;
-    if (w_on(w_gpu)) handler_category = is_end ? W_HEND : cat == NVN_GT_CAT_CALL ? W_HCALL :
+    if (w_full(w_gpu)) handler_category = is_end ? W_HEND : cat == NVN_GT_CAT_CALL ? W_HCALL :
         cat == NVN_GT_CAT_STATE ? W_HSTATE : cat == NVN_GT_CAT_CTRL ? W_HCTRL : W_HOTHER;
     h->stripe = &cb_stripes[cb_stripe_idx(addr)];
     static _Thread_local unsigned phase;
-    h->stripe_start = w_on(w_gpu) && !((++phase + 13u) & 31) ? w_gpu->now() : 0;
+    h->stripe_start = w_full(w_gpu) && !((++phase + 13u) & 31) ? w_gpu->now() : 0;
     pm_lock(&h->stripe->lock);
     const uint32_t ep = __atomic_load_n(&h->stripe->tab.epoch, __ATOMIC_RELAXED);
     const uint64_t rgen = __atomic_load_n(&g_cb_reset_gen, __ATOMIC_ACQUIRE);
@@ -8511,7 +8511,7 @@ static void frame_finish(FrameJob* job) {
         release_frame_lists(&job->frame);
     }
     frames_in_flight--;
-    if (w_on(w_gpu)) {
+    if (w_full(w_gpu)) {
         w_end(w_gpu, W_FINISH, w_gpu->now(), 0);
     }
     uint32_t waits = 0, early = 0, peak = 0;
@@ -8981,7 +8981,7 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
         sync_notify_add(notify, token->sync, token->generation);
     }
     frames_in_flight++;
-    if (w_on(w_gpu)) {
+    if (w_full(w_gpu)) {
         W_INC(w_gpu->frame);
         w_end(w_gpu, W_POST, w_gpu->now(), 0);
     }
@@ -10088,7 +10088,7 @@ static void native_call(CPU* c, u64 entry) {
         tc->gen = gen;
     }
     static _Thread_local unsigned sample_phase;
-    const u64 outer = w_on(w_gpu) && !((++sample_phase + w_gpu->current()) & 31) ? w_gpu->now() : 0;
+    const u64 outer = w_full(w_gpu) && !((++sample_phase + w_gpu->current()) & 31) ? w_gpu->now() : 0;
     if (outer) handler_category = W_HOTHER;
     const u64 handler_start = gt_start();
     if (handler_start) nvn_gt_profile_add_call();

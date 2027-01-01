@@ -251,7 +251,7 @@ int sleep_nl(KThread* t, i64 timeout) {
             kthread_retire_check(&g_host.kernel.klock);
             if (__atomic_load_n(&t->woken, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&g_hle.thread.hold, __ATOMIC_SEQ_CST)) {
-                if (w_on(w_kernel) && t->wait_svc == WAIT_SVC_CV)
+                if (w_full(w_kernel) && t->wait_svc == WAIT_SVC_CV)
                     w_kernel->rows[kt_ix(t) - 1u].pending.flags |= 4;
                 kernel_sync_note_sleep_spin();
                 return 1;

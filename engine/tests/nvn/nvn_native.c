@@ -1110,7 +1110,8 @@ static void test_worker_ticks(void) {
     nvn_gt_profile_add_call();
     nvn_gt_profile_take(&stats, plat_ns());
     assert(stats.calls == 1);
-    diag.on = 1;
+    diag.on = 2;
+    assert(!w_start(&diag) && !diag_calls && !w_full(&diag));
     list_lock_shared(&lists_lock, W_CALL);
     pm_unlock_shared(&lists_lock);
     assert(diag.rows[1].fast[W_CALL] == 1 && diag_calls);

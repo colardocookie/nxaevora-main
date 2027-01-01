@@ -226,7 +226,7 @@ static uint64_t asagiri_in_flight_add(AsagiriInFlight* entry) {
     entry->sync_token = token;
     entry->next = g_asagiri_in_flight;
     g_asagiri_in_flight = entry;
-    if (w_on(w_gpu)) W_INC(w_gpu->jobs);
+    if (w_full(w_gpu)) W_INC(w_gpu->jobs);
     pm_unlock(&g_asagiri_in_flight_lock);
     return token;
 }
@@ -461,7 +461,7 @@ static AsagiriInFlightDone asagiri_in_flight_take(uint64_t sync_token) {
                 continue;
             }
             *link = entry->next;
-            if (w_on(w_gpu)) {
+            if (w_full(w_gpu)) {
                 __atomic_sub_fetch(&w_gpu->jobs, 1, __ATOMIC_RELAXED);
                 w_end(w_gpu, W_COMPLETE, w_gpu->now(), 0);
             }
@@ -2322,7 +2322,11 @@ int nvn_asagiri_start(void) {
     const char* diag = getenv("SNX_ARCEUS_W23_DIAG");
     if (diag && !strcmp(diag, "1")) {
         if (!g_asagiri_profile_on) LOG("w23: W23_DIAG requires ASAGIRI_PROFILE=1, disabled\n");
-        else if (w_gpu) __atomic_store_n(&w_gpu->on, 1, __ATOMIC_RELAXED);
+        else if (w_gpu) {
+            const char* gates = getenv("SNX_ARCEUS_W23_GATES_ONLY");
+            const int mode = gates && !strcmp(gates, "1") ? 2 : 1;
+            __atomic_store_n(&w_gpu->on, mode, __ATOMIC_RELAXED);
+        }
     }
     g_asagiri_rb_last_ms = 0;
     g_asagiri_rb_frames = 0;

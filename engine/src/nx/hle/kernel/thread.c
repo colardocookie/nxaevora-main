@@ -217,7 +217,7 @@ void core_enter(KThread* t) {
     if (!t) return;
     const int prof = __atomic_load_n(&g_kernel_sync_profile_on, __ATOMIC_RELAXED);
     const int slot = prof ? kernel_profile_slot(t) : -1;
-    const int diag = w_on(w_kernel);
+    const int diag = w_kernel ? W_LOAD(w_kernel->on) : 0;
     const u64 start = diag && w_edge ? w_kernel->now() : 0;
     static _Thread_local unsigned phase;
     const int sample = start && !((++phase + kt_ix(t)) & 15);
@@ -237,9 +237,10 @@ void core_enter(KThread* t) {
         g_host.thread.resume_ns[i] = 0;
     }
     pm_unlock(&g_host.thread.core_lk);
-    if (diag) {
+    if (start || diag == 1) {
         const u64 end = w_kernel->now();
         WRow* row = &w_kernel->rows[kt_ix(t) - 1];
+        if (!W_LOAD(row->id)) __atomic_store_n(&row->id, t->id, __ATOMIC_RELEASE);
         if (start) w_add(row, held ? W_HELD : W_SLOW, end - start);
         if (sample) w_add(row, W_CORE_LOCK, acquired - start);
         WEvent* e = &row->pending;

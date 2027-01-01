@@ -533,7 +533,7 @@ static _Thread_local uint64_t w_entry;
 static u32 svc_begin(KThread* t, SvcRec* in, u32 imm, int flags) {
     u32 n = 0;
     /* Both direct g_svc64 entries and indirect/unknown dispatch converge here. */
-    if (w_on(w_kernel) && !w_depth++) w_entry = w_kernel->now();
+    if (w_full(w_kernel) && !w_depth++) w_entry = w_kernel->now();
     in->imm = imm;
     in->res = 0;
     in->o1 = 0;
@@ -566,7 +566,7 @@ static void svc_end(KThread* t, const SvcRec* in, u32 n, int flags, u64 res, u64
         g_hle.kernel.svc_ring[n & 63].res = (u32)res;
         g_hle.kernel.svc_ring[n & 63].o1 = o1;
     }
-    if (w_on(w_kernel) && w_depth && !--w_depth)
+    if (w_full(w_kernel) && w_depth && !--w_depth)
         w_end(w_kernel, W_SVC + (in->imm < 128 ? in->imm : 128), w_entry, 0);
 }
 

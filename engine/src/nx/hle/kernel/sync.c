@@ -387,7 +387,7 @@ u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout) {
     t->wait_svc = WAIT_SVC_CV;
     list_add(wait_list(t), t);
     const u32 ix = kt_ix(t) - 1u;
-    WEvent* e = w_on(w_kernel) ? &w_kernel->rows[ix].pending : NULL;
+    WEvent* e = w_full(w_kernel) ? &w_kernel->rows[ix].pending : NULL;
     if (e) {
         if (e->gen) W_INC(w_kernel->incomplete);
         *e = (WEvent){.id=t->id, .key=key, .op=W_CV, .start=w_kernel->now(),
@@ -424,7 +424,7 @@ u32 svc_signal_cv(u64 key, i32 count) {
         list_del(l, w);
         w->wait_kind = 0;
         if (prof) g_host.thread.signal_ns[kt_ix(w) - 1u] = plat_ns();
-        WEvent* e = w_on(w_kernel) ? &w_kernel->rows[kt_ix(w) - 1u].pending : NULL;
+        WEvent* e = w_full(w_kernel) ? &w_kernel->rows[kt_ix(w) - 1u].pending : NULL;
         if (e && e->gen) {
             if (!group) group = W_INC(w_kernel->generation);
             e->group = group;

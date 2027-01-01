@@ -35,7 +35,9 @@ extern WDiag *w_kernel, *w_gpu, *w_store, *w_watch;
 #define W_INC(x) __atomic_add_fetch(&(x), 1, __ATOMIC_RELAXED)
 #define W_TAKE(x) __atomic_exchange_n(&(x), 0, __ATOMIC_RELAXED)
 static inline int w_on(WDiag* d) { return d && W_LOAD(d->on); }
-static inline uint64_t w_start(WDiag* d) { return w_on(d) ? d->now() : 0; }
+/* A single cached mode. 2 isolates list and SVC core-edge measurements. */
+static inline int w_full(WDiag* d) { return d && W_LOAD(d->on) == 1; }
+static inline uint64_t w_start(WDiag* d) { return w_full(d) ? d->now() : 0; }
 static inline WRow* w_row(WDiag* d) {
     unsigned ix = d->current();
     return &d->rows[ix < W_HOST ? ix : W_HOST];
@@ -45,7 +47,7 @@ static inline void w_add(WRow* r, unsigned op, uint64_t dt) {
     if (dt) __atomic_fetch_add(&r->ns[op], dt, __ATOMIC_RELAXED);
 }
 static inline void w_note(WDiag* d, unsigned op) {
-    if (w_on(d)) w_add(w_row(d), op, 0);
+    if (w_full(d)) w_add(w_row(d), op, 0);
 }
 /* Single consumer on the VI thread. Shared host row has multiple producers.
    Never spin, even if a callback interrupts its own producer. */
@@ -71,14 +73,16 @@ static inline int w_pop(WRow* r, WEvent* e) {
     return 1;
 }
 /* Capture consecutive boundaries in sparse bursts. Slow landings are independent. */
-static inline int w_trace(uint64_t f) { return f && (f & 511) < 2; }
+static inline int w_trace(uint64_t f) { return (f & 1023) == 512; }
 static inline void w_end(WDiag* d, unsigned op, uint64_t start, uint64_t size) {
     if (!start) return;
     uint64_t end = d->now(), f = W_LOAD(d->frame);
     WRow* r = w_row(d);
     w_add(r, op, end - start);
     if ((op >= W_LAND && op <= W_READ) ? end - start >= 1000000 :
-        (op >= W_POST && w_trace(f)))
+        /* Keep full per-class aggregates, but trace only CV dispatch.
+           #57a's high-rate lock SVCs exhausted the burst rings. */
+        (op >= W_POST && w_trace(f) && (op < W_SVC || op == W_SVC+0x1c || op == W_SVC+0x1d)))
         w_publish(d, r, (WEvent){.id=W_LOAD(r->id), .op=op, .start=start, .end=end,
                                   .size=size, .frame=f, .jobs=W_LOAD(d->jobs)});
 }

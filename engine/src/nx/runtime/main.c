@@ -591,10 +591,12 @@ static void diag_report(int frames) {
         "post","finish","submit","complete","cv"
     };
 #define WU(x) ((unsigned long long)(x))
+    const int full = w_full(&w_diag);
     LOG("w23: frames=%d serial=%llu overflow=%llu exit=%llu restore=%llu incomplete=%llu "
-        "core_lock=1/16 stripe=1/32 handler=1/32 trace=2/512 others=1/1\n", frames, WU(W_LOAD(w_diag.frame)),
+        "core_lock=1/16 %s\n", frames, WU(W_LOAD(w_diag.frame)),
         WU(W_TAKE(w_diag.overflow)), WU(W_TAKE(w_diag.exits)), WU(W_TAKE(w_diag.restores)),
-        WU(W_TAKE(w_diag.incomplete)));
+        WU(W_TAKE(w_diag.incomplete)), full ?
+        "stripe=1/32 handler=1/32 cv_trace=1/1024 others=1/1" : "gates_only=1 held=1/1 shared=1/1");
     for (unsigned i = 0; i <= W_HOST; ++i) {
         WRow* r = &w_diag.rows[i];
         const uint64_t id = __atomic_load_n(&r->id, __ATOMIC_ACQUIRE);
