@@ -925,4 +925,72 @@ static inline float bls_contact_added(float shadow_f, float shadow_direct) {
     return value;
 }
 
+/* Unit F, the foliage light folded into the first lit program: the material ids, the class weights, the setting range
+   and the back-light formula of shaders/bls_lit.frag and foliage_math.h. Pure C. */
+#define BLS_FOLIAGE_ID_LEAF_A 13u
+#define BLS_FOLIAGE_ID_LEAF_B 17u
+#define BLS_FOLIAGE_ID_LEAF_C 18u
+#define BLS_FOLIAGE_ID_GRASS_A 15u
+#define BLS_FOLIAGE_ID_GRASS_B 19u
+#define BLS_FOLIAGE_ID_BITS 63u
+#define BLS_FOLIAGE_DISTORTION 0.2f
+#define BLS_FOLIAGE_POWER 6.0f
+#define BLS_FOLIAGE_TRANSMISSION 0.5f
+#define BLS_FOLIAGE_LEAF_WEIGHT 1.0f
+#define BLS_FOLIAGE_GRASS_WEIGHT 0.7f
+#define BLS_FOLIAGE_EPSILON 1e-9f
+#define BLS_FOLIAGE_DEBUG_SCALE 4.0f
+#define BLS_FOLIAGE_STRENGTH_MIN 0.0f
+#define BLS_FOLIAGE_STRENGTH_MAX 2.0f
+#define BLS_FOLIAGE_STRENGTH_DEFAULT 0.80f
+
+/* 1 for a leaf id: 13, 17 and 18. */
+static inline int bls_foliage_is_leaf(uint32_t id) {
+    return id == BLS_FOLIAGE_ID_LEAF_A || id == BLS_FOLIAGE_ID_LEAF_B || id == BLS_FOLIAGE_ID_LEAF_C;
+}
+
+/* 1 for a grass id: 15 and 19. */
+static inline int bls_foliage_is_grass(uint32_t id) {
+    return id == BLS_FOLIAGE_ID_GRASS_A || id == BLS_FOLIAGE_ID_GRASS_B;
+}
+
+/* The class weight of an id: the leaf weight, the grass weight, or 0 for any other id. */
+static inline float bls_foliage_weight(uint32_t id) {
+    if (bls_foliage_is_leaf(id)) return BLS_FOLIAGE_LEAF_WEIGHT;
+    if (bls_foliage_is_grass(id)) return BLS_FOLIAGE_GRASS_WEIGHT;
+    return 0.0f;
+}
+
+/* The foliage light strength held to 0..2; a NaN gives the default 0.80. */
+static inline float bls_foliage_strength_clamp(float value) {
+    if (isnan(value)) return BLS_FOLIAGE_STRENGTH_DEFAULT;
+    if (value < BLS_FOLIAGE_STRENGTH_MIN) return BLS_FOLIAGE_STRENGTH_MIN;
+    if (value > BLS_FOLIAGE_STRENGTH_MAX) return BLS_FOLIAGE_STRENGTH_MAX;
+    return value;
+}
+
+/* The back light of an id from unit normal N, unit view V and unit light direction T: the view lobe plus the
+   transmission weight times the transmission. A NULL pointer or a zero half vector gives 0. */
+static inline float bls_foliage_back(const float N[3], const float V[3], const float T[3], uint32_t id) {
+    if (N == NULL || V == NULL || T == NULL) return 0.0f;
+    float nf[3] = {N[0], N[1], N[2]};
+    if (bls_foliage_is_leaf(id) && N[0] * V[0] + N[1] * V[1] + N[2] * V[2] < 0.0f) {
+        nf[0] = -nf[0];
+        nf[1] = -nf[1];
+        nf[2] = -nf[2];
+    }
+    const float half[3] = {-T[0] + nf[0] * BLS_FOLIAGE_DISTORTION, -T[1] + nf[1] * BLS_FOLIAGE_DISTORTION,
+                           -T[2] + nf[2] * BLS_FOLIAGE_DISTORTION};
+    const float half_len = sqrtf(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]);
+    if (!(half_len > BLS_FOLIAGE_EPSILON)) return 0.0f;
+    const float h[3] = {half[0] / half_len, half[1] / half_len, half[2] / half_len};
+    float facing = -(V[0] * h[0] + V[1] * h[1] + V[2] * h[2]);
+    if (facing < 0.0f) facing = 0.0f;
+    if (facing > 1.0f) facing = 1.0f;
+    float transmission = nf[0] * T[0] + nf[1] * T[1] + nf[2] * T[2];
+    if (transmission < 0.0f) transmission = 0.0f;
+    if (transmission > 1.0f) transmission = 1.0f;
+    return powf(facing, BLS_FOLIAGE_POWER) + BLS_FOLIAGE_TRANSMISSION * transmission;
+}
+
 #endif

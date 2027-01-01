@@ -950,7 +950,7 @@ static void asagiri_effect_eval_draw(AsagiriEffectScan* sc, uint32_t buffer_inde
     }
     if (fired && emit->have_lit) {
         const int post_ao = vk_ao_on();
-        const int post_foliage = vk_foliage_on();
+        const int post_foliage = foliage_asagiri_post_ok(vk_foliage_on(), st->bls_foliage_folded);
         const int post_vfog = st->vfog_on != 0;
         if (post_ao || post_foliage || post_vfog) {
             emit->have_post = 1;

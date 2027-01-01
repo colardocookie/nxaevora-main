@@ -36,7 +36,7 @@ layout(set = 1, binding = 3) uniform BlsBank3 { uvec4 word[4096]; } b3;
 layout(set = 1, binding = 4) uniform BlsBank4 { uvec4 word[4096]; } b4;
 layout(set = 1, binding = 5) uniform BlsBank5 { uvec4 word[4096]; } b5;
 layout(set = 1, binding = 16) uniform BlsBank16 { uvec4 word[4096]; } b16;
-layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[2]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine; [1].y: the sky ambient; [1].z: the contact shadows; [1].w 1 for the Contact shadows debug view
+layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[3]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine; [1].y: the sky ambient; [1].z: the contact shadows; [1].w 1 for the Contact shadows debug view; [2].x the foliage light on; [2].y the foliage strength; [2].z the foliage debug view
 #else
 // The game program's fragment set 1: its texture slots and constant banks (spec 6-9).
 layout(set = 1, binding = 34) uniform sampler2D u_normal;       // slot 0, 0x2C: octahedral normal and roughness
@@ -56,7 +56,7 @@ layout(set = 1, binding = 1) uniform BlsBank1 { uvec4 word[4096]; } b1;
 layout(set = 1, binding = 3) uniform BlsBank3 { uvec4 word[4096]; } b3;
 layout(set = 1, binding = 4) uniform BlsBank4 { uvec4 word[4096]; } b4;
 layout(set = 1, binding = 16) uniform BlsBank16 { uvec4 word[4096]; } b16;
-layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[2]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine; [1].y: the sky ambient; [1].z: the contact shadows; [1].w 1 for the Contact shadows debug view
+layout(set = 1, binding = 106) uniform BlsScale { vec4 scale[3]; } render_scale; // [0].x: 1 / the resolution scale; [1].x: the terrain shine; [1].y: the sky ambient; [1].z: the contact shadows; [1].w 1 for the Contact shadows debug view; [2].x the foliage light on; [2].y the foliage strength; [2].z the foliage debug view
 #endif
 // The host AO of the indirect term at binding 47: the resolved AO, or white (1) when the AO is not applied.
 layout(set = 1, binding = 47) uniform sampler2D u_ao;
@@ -455,6 +455,32 @@ vec3 bls_contact_debug(vec3 base, float shadow_f, float shadow_direct) {
     return mix(base * 0.25 + vec3(0.0, 0.0, 0.5 * game), vec3(1.0, 0.0, 0.0), added);
 }
 
+#if !BLS_LIT_SECOND
+// The foliage light folded into the first lit variant: the shape, weights and ids of foliage_math.h and
+// foliage_apply.frag. The host helper bls_foliage_back in bls_math.h is the reference for the tests.
+const float BLS_FOLIAGE_DISTORTION = 0.2;
+const float BLS_FOLIAGE_POWER = 6.0;
+const float BLS_FOLIAGE_TRANSMISSION = 0.5;
+const float BLS_FOLIAGE_LEAF_WEIGHT = 1.0;
+const float BLS_FOLIAGE_GRASS_WEIGHT = 0.7;
+const float BLS_FOLIAGE_EPSILON = 1e-9;
+const float BLS_FOLIAGE_DEBUG_SCALE = 4.0;
+const uint BLS_FOLIAGE_ID_BITS = 63u;
+const uint BLS_FOLIAGE_ID_LEAF_A = 13u;
+const uint BLS_FOLIAGE_ID_LEAF_B = 17u;
+const uint BLS_FOLIAGE_ID_LEAF_C = 18u;
+const uint BLS_FOLIAGE_ID_GRASS_A = 15u;
+const uint BLS_FOLIAGE_ID_GRASS_B = 19u;
+
+bool bls_foliage_is_leaf(uint mat_id) {
+    return mat_id == BLS_FOLIAGE_ID_LEAF_A || mat_id == BLS_FOLIAGE_ID_LEAF_B || mat_id == BLS_FOLIAGE_ID_LEAF_C;
+}
+
+bool bls_foliage_is_grass(uint mat_id) {
+    return mat_id == BLS_FOLIAGE_ID_GRASS_A || mat_id == BLS_FOLIAGE_ID_GRASS_B;
+}
+#endif
+
 void main() {
     // spec 4: the screen UV, from the fragment's NDC and the bank-3 scale.
     float ndcx = v_attr0.x / v_attr0.w;
@@ -798,6 +824,49 @@ void main() {
         float gate = nmin(2.0 * a4, 1.0) * f2 * (1.0 - tc * tc * (3.0 - 2.0 * tc));
         out_rgb = lerp3(fogged, C.rgb * cov, gate);
     }
+#if !BLS_LIT_SECOND
+    // The foliage light folded into the first lit variant, after the fog and cookie and before the contact debug view.
+    if (render_scale.scale[2].x > 0.5) {
+        const uint mat_id = id & BLS_FOLIAGE_ID_BITS;
+        const bool is_leaf = bls_foliage_is_leaf(mat_id);
+        const bool is_grass = bls_foliage_is_grass(mat_id);
+        const uint fmode = uint(render_scale.scale[2].z + 0.5);
+        // Skip the back-light math for non-foliage pixels in normal rendering (weight would be 0).
+        if (fmode != 0u || is_leaf || is_grass) {
+            const float weight = is_leaf ? BLS_FOLIAGE_LEAF_WEIGHT : (is_grass ? BLS_FOLIAGE_GRASS_WEIGHT : 0.0);
+            const vec3 sun_rgb = b3c(0x950u);
+            const float sun_i = b3f(0x95Cu);
+            const bool sun_ok = !any(isnan(sun_rgb)) && !any(isinf(sun_rgb)) && all(greaterThanEqual(sun_rgb, vec3(0.0))) &&
+                                !isnan(sun_i) && !isinf(sun_i) && sun_i >= 0.0;
+            const vec3 T = -L;
+            const bool has_view = depth > 0.0 && abs(w) > BLS_FOLIAGE_EPSILON && Vlen > BLS_FOLIAGE_EPSILON;
+            vec3 Nf = N;
+            if (is_leaf && has_view && dot(Nf, Vv) < 0.0) Nf = -Nf;
+            const vec3 half_dir = -T + Nf * BLS_FOLIAGE_DISTORTION;
+            const float half_len = length(half_dir);
+            const bool has_half = half_len > BLS_FOLIAGE_EPSILON;
+            const vec3 Hf = has_half ? half_dir / half_len : vec3(0.0);
+            const float lobe = (has_view && has_half) ? pow(clamp(dot(Vv, -Hf), 0.0, 1.0), BLS_FOLIAGE_POWER) : 0.0;
+            const float transmission = (has_view && has_half) ? clamp(dot(Nf, T), 0.0, 1.0) : 0.0;
+            const float back = lobe + BLS_FOLIAGE_TRANSMISSION * transmission;
+            const vec3 light = (sun_ok && has_view && has_half)
+                                   ? base * sun_rgb * (sun_i * render_scale.scale[2].y) * mask * back * weight
+                                   : vec3(0.0);
+            if (fmode >= 1u && fmode <= 4u) {
+                const bool selected = is_leaf || is_grass;
+                float grey = 0.0;
+                if (fmode == 1u) grey = is_leaf ? 1.0 : (is_grass ? 0.5 : 0.0);
+                else if (selected && fmode == 2u) grey = clamp(back, 0.0, 1.0);
+                else if (selected && fmode == 3u) grey = mask;
+                else if (selected && fmode == 4u)
+                    grey = clamp(dot(light, vec3(0.2126, 0.7152, 0.0722)) * BLS_FOLIAGE_DEBUG_SCALE, 0.0, 1.0);
+                out_rgb = vec3(grey);
+            } else {
+                out_rgb += light;
+            }
+        }
+    }
+#endif
     if (render_scale.scale[1].w > 0.5) out_rgb = bls_contact_debug(base, shadow_f, shadow_direct);
     o_colour = vec4(out_rgb, 1.0);
 

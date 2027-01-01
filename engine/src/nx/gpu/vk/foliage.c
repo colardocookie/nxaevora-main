@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "nx/gpu/vk/ao_math.h"
+#include "nx/gpu/vk/bls.h"
 #include "nx/gpu/vk/foliage.h"
 #include "nx/gpu/vk/perf_shaders_4k.h"
 #include "nx/gpu/vk/foliage_math.h"
@@ -139,6 +140,16 @@ static struct {
 
 int vk_foliage_on(void) {
     return __atomic_load_n(&g_settings.foliage_light, __ATOMIC_RELAXED) != 0;
+}
+
+float vk_foliage_strength(void) {
+    float value;
+    __atomic_load((const float*)&g_settings.foliage_light_strength, &value, __ATOMIC_RELAXED);
+    return bls_foliage_strength_clamp(value);
+}
+
+int vk_foliage_debug_view(void) {
+    return foliage_debug_mode(__atomic_load_n(&g_settings.foliage_debug_view, __ATOMIC_RELAXED));
 }
 
 /* The text of a skip reason, for the one line a change writes. */
@@ -705,6 +716,14 @@ void vk_foliage_before(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n, 
     }
 }
 
+void vk_foliage_after_substitute(const VkSh* fs) {
+    if (!foliage_skip_separate(vk_foliage_on(), vk_bls_first_lit_program(fs))) return;
+    g_foliage.have_lit = 0;
+    g_foliage.ran_frame = 1;
+    g_foliage.had_match = 1;
+    foliage_reason(FOLIAGE_SKIP_NONE);
+}
+
 /* Releases the foliage objects at the state reset and when the setting goes off; the next enable makes them again. */
 void vk_foliage_free(void) {
     foliage_objects_free();
@@ -847,7 +866,7 @@ int vk_foliage_record_direct(VkCommandBuffer cb, const AsagiriEffectTargets* t, 
         LOG_LIMIT(1, "foliage: direct record skipped: missing command buffer, targets or frame state\n");
         return 0;
     }
-    if (!vk_foliage_on()) return 0;
+    if (!foliage_asagiri_post_ok(vk_foliage_on(), s->bls_foliage_folded)) return 0;
     const AsagiriEffectFoliageLit* lit = &s->foliage_lit;
     if (!lit->valid) {
         LOG_LIMIT(1, "foliage: direct record skipped: the lit draw state is missing\n");
