@@ -214,6 +214,14 @@ static VkResult mock_vkWaitForFences(VkDevice dev, uint32_t count, const VkFence
 PFN_vkResetFences vkResetFences = mock_vkResetFences;
 PFN_vkWaitForFences vkWaitForFences = mock_vkWaitForFences;
 
+#ifndef ASAGIRI_TARGETS_TEST
+void nvn_list_unref_batch(NvnListStore* store, uint64_t handle, NvnFreeBatch* batch) {
+    (void)batch;
+    nvn_list_unref(store, handle);
+}
+void nvn_free_drain(NvnFreeBatch* batch) { (void)batch; }
+#endif
+
 #ifndef ASAGIRI_OBJECTS_TEST
 
 /* ------------------------------------------------------------ Asagiri event mocks (called from nvn_asagiri.c) */

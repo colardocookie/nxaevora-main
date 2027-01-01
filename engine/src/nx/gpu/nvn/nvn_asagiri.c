@@ -2598,13 +2598,16 @@ static void asagiri_unpin_all(NvnListStore* store, PMutex* lock, NvnAsagiriSegSi
     for (uint32_t i = 0; i < sink->validate_count && !any; i++)
         if (sink->validate_items[i].owned_ref && sink->validate_items[i].handle) any = 1;
     if (any) {
+        NvnFreeBatch batch;
+        batch.count = 0;
         list_lock_ex(lock);
         for (uint32_t i = 0; i < sink->count; i++)
-            if (sink->items[i].handle) nvn_list_unref(store, sink->items[i].handle);
+            if (sink->items[i].handle) nvn_list_unref_batch(store, sink->items[i].handle, &batch);
         for (uint32_t i = 0; i < sink->validate_count; i++)
             if (sink->validate_items[i].owned_ref && sink->validate_items[i].handle)
-                nvn_list_unref(store, sink->validate_items[i].handle);
+                nvn_list_unref_batch(store, sink->validate_items[i].handle, &batch);
         list_unlock_ex(lock);
+        nvn_free_drain(&batch);
     }
     if (sink->items && sink->items != sink->stack_items) free(sink->items);
     if (sink->validate_items && sink->validate_items != sink->stack_validate_items) free(sink->validate_items);

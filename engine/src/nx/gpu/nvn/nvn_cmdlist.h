@@ -676,6 +676,20 @@ const NvnOpList* nvn_list_find_and_ref(NvnListStore* store, uint64_t handle);
 /* One reference less. The last one frees the list and gives up the references of its CALL ops. A handle that is not
    live is ignored. */
 void nvn_list_unref(NvnListStore* store, uint64_t handle);
+
+/* A single exclusive lists_lock interval owns the batch. Only count needs initialization.
+   Storage never grows. Overflow uses the original synchronous destruction path. */
+enum { NVN_FREE_BATCH_MAX = 8 };
+typedef struct {
+    unsigned count;
+    NvnOpList detached[NVN_FREE_BATCH_MAX];
+} NvnFreeBatch;
+_Static_assert(sizeof(NvnFreeBatch) <= 2048, "bounded list cleanup stack");
+extern int g_nvn_defer_free;
+void nvn_list_unref_batch(NvnListStore* store, uint64_t handle, NvnFreeBatch* batch);
+void nvn_free_drain(NvnFreeBatch* batch);
+int nvn_oplist_copy_batch(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, uint64_t* failed,
+                          NvnFreeBatch* batch);
 /* Copy raw ops and take a reference for each CALL. Native copies also rebase side records and roll back
    the entire copy on failure. Legacy copies keep the prefix. A missing handle is returned in *failed. */
 int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, uint64_t* failed);

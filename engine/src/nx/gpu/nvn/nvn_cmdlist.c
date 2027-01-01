@@ -10,6 +10,7 @@
 
 static uint32_t padded(uint32_t bytes) { return (bytes + NVN_OP_ALIGN - 1) & ~(NVN_OP_ALIGN - 1); }
 
+int g_nvn_defer_free;
 int g_nvn_oplist_marks, g_perf_nvn_unref, g_nvn_asagiri_native;
 /* the op stored at pos is marked. One that cannot be (no memory, or past 32 bits) loses the list's marks, never
    the op */
@@ -267,6 +268,11 @@ int nvn_oplist_pool_track_list(NvnPoolTracker* track, const NvnOpList* list, siz
 }
 
 int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, uint64_t* failed) {
+    return nvn_oplist_copy_batch(dst, src, store, failed, NULL);
+}
+
+int nvn_oplist_copy_batch(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, uint64_t* failed,
+                          NvnFreeBatch* batch) {
     if (!dst || !src || !store || !failed) return 0;
     *failed = 0;
     const size_t old_used = dst->used;
@@ -342,7 +348,7 @@ int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, u
             }
         }
         if (!nvn_oplist_append(dst, (NvnOpCode)header.code, payload, header.bytes)) {
-            if (header.code == NVN_OP_CALL) nvn_list_unref(store, call);
+            if (header.code == NVN_OP_CALL) nvn_list_unref_batch(store, call, batch);
             goto fail;
         }
         if (src_side_ok) {
@@ -365,7 +371,7 @@ fail:
         if (header.code != NVN_OP_CALL || header.bytes < sizeof(NvnOpCall)) continue;
         NvnOpCall call;
         memcpy(&call, payload, sizeof call);
-        nvn_list_unref(store, call.handle);
+        nvn_list_unref_batch(store, call.handle, batch);
     }
     dst->used = old_used;
     dst->ops = base;
@@ -1113,15 +1119,19 @@ static void summarize_calls(NvnListStore* store, NvnOpList* list) {
 }
 
 #define NVN_SIDE_POOL_MIN_BYTES 512u
-static void side_pool_return(NvnListStore* s, NvnNativeSide* side) {
-    if (!side) return;
+static int side_pool_try_return(NvnListStore* s, NvnNativeSide* side) {
+    if (!side) return 0;
     if (s && side->data && side->cap >= NVN_SIDE_POOL_MIN_BYTES && side->cap <= NVN_LIST_POOL_MAX_BYTES &&
         s->side_pool_count < NVN_LIST_POOL_MAX) {
         nvn_side_reset(side);
         s->side_pool[s->side_pool_count++] = side;
-        return;
+        return 1;
     }
-    nvn_side_free(side);
+    return 0;
+}
+
+static void side_pool_return(NvnListStore* s, NvnNativeSide* side) {
+    if (!side_pool_try_return(s, side)) nvn_side_free(side);
 }
 
 uint64_t nvn_list_publish(NvnListStore* s, NvnOpList* list) {
@@ -1214,6 +1224,16 @@ static int free_slot_remember(NvnListStore* s, uint32_t index) {
 
 /* one reference of the handle goes; the CALL targets of a freed list go on the stack, so a deep chain does not recurse */
 void nvn_list_unref(NvnListStore* s, uint64_t handle) {
+    nvn_list_unref_batch(s, handle, NULL);
+}
+
+/* No store access here. The slot may already be occupied by a new generation. */
+void nvn_free_drain(NvnFreeBatch* batch) {
+    for (unsigned i = 0; i < batch->count; ++i) nvn_oplist_free(&batch->detached[i]);
+    batch->count = 0;
+}
+
+void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch) {
     const int fast = g_perf_nvn_unref != 0;
     uint64_t inline_stack[32];
     uint64_t* stack = fast ? inline_stack : NULL;
@@ -1264,11 +1284,16 @@ void nvn_list_unref(NvnListStore* s, uint64_t handle) {
                 slot->list.asagiri_flat.data = NULL;
                 slot->list.asagiri_flat.cap = 0;
             }
-            if (slot->list.side) {
-                side_pool_return(s, slot->list.side);
-                slot->list.side = NULL;
+            NvnOpList* list = &slot->list;
+            if (side_pool_try_return(s, list->side)) list->side = NULL;
+            if (g_nvn_defer_free && batch && batch->count < NVN_FREE_BATCH_MAX &&
+                (list->data || list->side || list->marks || list->asagiri_chunks || list->asagiri_flat.data ||
+                 list->asagiri_flat.tex_bind_offsets || list->asagiri_flat.tex_bind_epochs || list->asagiri_flat.tex_checks)) {
+                batch->detached[batch->count++] = *list;
+                *list = (NvnOpList){0};
+            } else {
+                nvn_oplist_free(list);
             }
-            nvn_oplist_free(&slot->list);
             if (!free_slot_remember(s, ((uint32_t)handle >> 1) - 1)) {
                 __atomic_store_n(&slot->refs, 1u, __ATOMIC_RELEASE);
                 s->leaked++;

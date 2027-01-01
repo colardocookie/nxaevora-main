@@ -49,6 +49,7 @@ int nvn_frame_is_empty(const NvnPendingFrame* frame);
 NvnPendingFrame nvn_frame_take(NvnPendingFrame* frame);
 /* Gives back one reference of each handle, frees both arrays, and zeroes the frame. */
 void nvn_frame_release(NvnPendingFrame* frame, NvnListStore* store);
+void nvn_frame_release_batch(NvnPendingFrame* frame, NvnListStore* store, NvnFreeBatch* batch);
 /* 1 when the frame line is logged: the first NVN_FRAME_LOG_FIRST frames, then every NVN_FRAME_LOG_EVERYth, and always
    when abnormal is set. frame_number counts from 1. Pure. */
 int nvn_frame_log_due(uint32_t frame_number, int abnormal);

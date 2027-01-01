@@ -890,9 +890,12 @@ static void h_queue_initialize(CPU* c, u64 entry) {
     if (old) { /* initialized again without Finalize */
         if (g_perf_overlap) nvn_overlap_queue_drop(&overlap_table, queue_addr);
         queue_drop_frame_syncs(queue_addr, &old->pending);
+        NvnFreeBatch batch;
+        batch.count = 0;
         list_lock_ex(&lists_lock);
-        nvn_frame_release(&old->pending, &lists);
+        nvn_frame_release_batch(&old->pending, &lists, &batch);
         list_unlock_ex(&lists_lock);
+        nvn_free_drain(&batch);
         pc_broadcast(&frame_done_cv); /* a waiter of a dropped fence must see its state */
         channel_id = old->channel_id;
         channel = old->channel;
@@ -3858,14 +3861,17 @@ static void command_buffer_drop_owned(CommandBufferRec* cb, int (*test)(const Ow
     }
     if (first_drop == cb->owned_count) return;
     uint32_t kept = first_drop;
+    NvnFreeBatch batch;
+    batch.count = 0;
     list_lock_ex(&lists_lock);
     for (uint32_t i = first_drop; i < cb->owned_count; i++) {
         if (test(&cb->owned[i], begin, end))
-            nvn_list_unref(&lists, cb->owned[i].handle);
+            nvn_list_unref_batch(&lists, cb->owned[i].handle, &batch);
         else
             cb->owned[kept++] = cb->owned[i];
     }
     list_unlock_kind(&lists_lock, GT_DROP);
+    nvn_free_drain(&batch);
     cb->owned_count = kept;
 }
 static int owned_any(const OwnedList* l, uint64_t begin, uint64_t end) { (void)l; (void)begin; (void)end; return 1; }
@@ -5694,9 +5700,12 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
             }
             pm_unlock_shared(&lists_lock);
             if (unref_count) {
+                NvnFreeBatch batch;
+                batch.count = 0;
                 list_lock_ex(&lists_lock);
-                for (uint32_t i = 0; i < unref_count; i++) nvn_list_unref(&lists, unrefs[i]);
+                for (uint32_t i = 0; i < unref_count; i++) nvn_list_unref_batch(&lists, unrefs[i], &batch);
                 list_unlock_ex(&lists_lock);
+                nvn_free_drain(&batch);
             }
             if (unrefs != unref_stack) free(unrefs);
             if (handles != stack_handles) free(handles);
@@ -5707,14 +5716,15 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
 /* CopyCommands: a deep copy of each source list into the open list, as the library copies command memory. A CALL op
    keeps its reference model and takes one more, so the destination does not depend on the source after the call.
    Caller holds shared lists_lock for CALL-free lists, or exclusive lists_lock for CALL-bearing lists (GB1). */
-static void command_copy_commands(CommandBufferRec* cb, const NvnOpList* src, const char* operation) {
+static void command_copy_commands(CommandBufferRec* cb, const NvnOpList* src, const char* operation,
+                                  NvnFreeBatch* batch) {
     if (!cb->recording) {
         command_dropped(cb, operation, "outside a recording", src->ops);
         return;
     }
     uint64_t failed = 0;
     const size_t base_byte = cb->open.used;
-    const int ok = nvn_oplist_copy(&cb->open, src, &lists, &failed);
+    const int ok = nvn_oplist_copy_batch(&cb->open, src, &lists, &failed, batch);
     if (!ok) {
         if (failed) command_dropped(cb, operation, "handle is not a live list", failed);
         else command_dropped(cb, operation, "the command list is full", src->ops);
@@ -5757,16 +5767,19 @@ static void h_command_buffer_copy_commands(CPU* c, u64 entry) {
                 if (src->has_call) {
                     /* GB1: upgrade to exclusive lists_lock for CALL-bearing copies so OOM rollback can unref safely. */
                     pm_unlock_shared(&lists_lock);
+                    NvnFreeBatch batch;
+                    batch.count = 0;
                     list_lock_ex(&lists_lock);
                     src = nvn_list_find(&lists, handle);
                     if (!src)
                         command_dropped(cb, name, "handle is not a live list", handle);
                     else
-                        command_copy_commands(cb, src, name);
+                        command_copy_commands(cb, src, name, &batch);
                     list_unlock_ex(&lists_lock);
+                    nvn_free_drain(&batch);
                     list_lock_shared(&lists_lock);
                 } else {
-                    command_copy_commands(cb, src, name);
+                    command_copy_commands(cb, src, name, NULL);
                 }
                 if (!cb->recording) break;
             }
@@ -8420,13 +8433,20 @@ static int frame_show(const FrameJob* job, const FrameParts* parts) {
     g_renderer->present_buffer(args.cpu_addr, args.w, args.h, args.pitch, args.layout, args.bhl, args.fmt, args.crop, 0);
     return 1;
 }
+static void release_frame_lists(NvnPendingFrame* frame) {
+    NvnFreeBatch batch;
+    batch.count = 0;
+    list_lock_ex(&lists_lock);
+    const uint64_t u0 = g_perf_probes ? plat_ns() : 0;
+    nvn_frame_release_batch(frame, &lists, &batch);
+    list_unlock_ex(&lists_lock);
+    nvn_free_drain(&batch);
+    if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
+}
+
 static void frame_finish(FrameJob* job) {
     if (g_perf_nvn_unref) {
-        list_lock_ex(&lists_lock);
-        const uint64_t u0 = g_perf_probes ? plat_ns() : 0; /* PERF-34: the lists' unref walk, on this thread */
-        nvn_frame_release(&job->frame, &lists);
-        if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
-        list_unlock_ex(&lists_lock);
+        release_frame_lists(&job->frame);
     }
     objs_lock_take();
     if (job->kind == NVN_FRAME_PRESENT) {
@@ -8437,11 +8457,7 @@ static void frame_finish(FrameJob* job) {
             window->states[job->index] = NVN_IMAGE_FREE;
     }
     if (!g_perf_nvn_unref) {
-        list_lock_ex(&lists_lock);
-        const uint64_t u0 = g_perf_probes ? plat_ns() : 0; /* PERF-34: the lists' unref walk, on this thread */
-        nvn_frame_release(&job->frame, &lists);
-        if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
-        list_unlock_ex(&lists_lock);
+        release_frame_lists(&job->frame);
     }
     frames_in_flight--;
     uint32_t waits = 0, early = 0, peak = 0;

@@ -1206,6 +1206,12 @@ int snx_main(int argc, char** argv) {
             else if (g_perf_nvn_unref)
                 LOG("perf-nvn-unref: on (marks walk, inline stack, frame_finish lock split)\n");
         }
+        {
+            int bad;
+            g_nvn_defer_free = nvn_asagiri_native_parse(getenv("SNX_ARCEUS_LISTS_DEFER_FREE"), &bad);
+            if (bad) WARN("SNX_ARCEUS_LISTS_DEFER_FREE expects 0 or 1, keeping off\n");
+            if (g_nvn_defer_free) LOG("nvn: deferred list destruction enabled\n");
+        }
         if (g_nvn_oplist_marks)
             LOG("perf-scan: EXPERIMENT on, a list's fence, wait and call ops are marked as they are appended and the "
                 "submit reads them at their marks, not by walking every op\n");
