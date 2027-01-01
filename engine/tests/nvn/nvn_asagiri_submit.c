@@ -371,8 +371,9 @@ void pm_lock_shared(PMutex* m) {
 void pm_unlock_shared(PMutex* m) {
     if (m == &mock_lists_lock) mock_lists_shared_depth--;
 }
+static int scratch_thread_test;
 void pm_lock(PMutex* m) {
-    if (m == &g_texel_drain_lock) {
+    if (m == &g_texel_drain_lock || (scratch_thread_test && m == &g_asagiri_in_flight_lock)) {
 #ifdef _WIN32
         AcquireSRWLockExclusive(&m->l);
 #else
@@ -384,7 +385,7 @@ void pm_lock(PMutex* m) {
 
 static uint64_t ready_on_unlock;
 void pm_unlock(PMutex* m) {
-    if (m == &g_texel_drain_lock) {
+    if (m == &g_texel_drain_lock || (scratch_thread_test && m == &g_asagiri_in_flight_lock)) {
 #ifdef _WIN32
         ReleaseSRWLockExclusive(&m->l);
 #else
@@ -479,6 +480,9 @@ void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
     if (!buffer) return;
     mock_buffer_free_calls++;
     free(buffer->data);
+    free(buffer->tex_bind_offsets);
+    free(buffer->tex_bind_epochs);
+    free(buffer->tex_checks);
     *buffer = (NvnAsagiriBuffer){0};
 }
 
@@ -1264,6 +1268,113 @@ static void test_scratch_limits(void) {
     CHECK(asagiri_scratch_take(ASAGIRI_SCRATCH_SLOTS_KEEP_MAX + 1, &first));
     asagiri_scratch_put(&first);
     CHECK(!g_asagiri_scratch.cap);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI scratch_return(void* arg) {
+#else
+static void* scratch_return(void* arg) {
+#endif
+    asagiri_scratch_put(arg);
+    return 0;
+}
+
+static void test_extended_scratch(void) {
+    const uint32_t slots[] = {64, 65, 77, 78, 128, 129};
+    AsagiriSubmitScratch s, other;
+    CHECK(!g_asagiri_scratch.cap);
+    g_asagiri_scratch_keep = 1;
+    for (unsigned i = 0; i < sizeof slots / sizeof *slots; ++i) {
+        uint32_t n = slots[i];
+        CHECK(asagiri_scratch_take(n, &s));
+        NvnAsagiriBuffer* b = &s.buffers[n - 1];
+        b->data = malloc(32);
+        b->cap = 32;
+        b->used = 17;
+        b->ops = 2;
+        b->tex_gens_baked = b->has_bind_side = b->has_texture_binds = 1;
+        b->tex_bind_count = b->tex_bind_cap = 1;
+        b->tex_bind_offsets = malloc(sizeof *b->tex_bind_offsets);
+        b->tex_bind_epochs = malloc(sizeof *b->tex_bind_epochs);
+        b->tex_checks = malloc(sizeof *b->tex_checks);
+        b->tex_valid_obj_epoch = 99;
+        void* data = b->data;
+        s.cmd_lists[0].data = data;
+        asagiri_scratch_put(&s);
+        CHECK(!s.buffers && !s.cmd_lists);
+        if (n == 129) {
+            CHECK(!g_asagiri_scratch.cap);
+            continue;
+        }
+        CHECK(g_asagiri_scratch.cap == n);
+        unsigned before = mock_allocations;
+        CHECK(asagiri_scratch_take(n, &s));
+        CHECK(before == mock_allocations);
+        b = &s.buffers[n - 1];
+        CHECK(b->data == data && b->cap == 32);
+        if (n == 64) {
+            CHECK(b->used == 17 && b->tex_bind_offsets);
+        } else {
+            CHECK(!s.cmd_lists[0].data && !b->used && !b->ops && !b->tex_bind_count && !b->tex_bind_cap);
+            CHECK(!b->tex_bind_offsets && !b->tex_checks && !b->tex_bind_epochs && !b->tex_valid_obj_epoch);
+            CHECK(!b->tex_gens_baked && !b->has_bind_side && !b->has_texture_binds);
+        }
+        asagiri_scratch_free(&s);
+    }
+
+    for (int delta = -1; delta <= 1; ++delta) {
+        CHECK(asagiri_scratch_take(77, &s));
+        CHECK(asagiri_scratch_reserve_lists(&s, 512));
+        size_t overhead = 77 * sizeof *s.buffers + 512 * sizeof *s.cmd_lists;
+        s.buffers[0].cap = 4194304;
+        s.buffers[76].cap = 4194304 - overhead + delta;
+        s.buffers[0].data = malloc(s.buffers[0].cap);
+        s.buffers[76].data = malloc(s.buffers[76].cap);
+        asagiri_scratch_put(&s);
+        CHECK(g_asagiri_scratch.cap == (delta <= 0 ? 77u : 0u));
+        if (delta <= 0) {
+            CHECK(g_asagiri_scratch.cmd_lists_cap == 512 && g_asagiri_scratch.buffers[0].data);
+            asagiri_scratch_free(&g_asagiri_scratch);
+        }
+    }
+    CHECK(asagiri_scratch_take(78, &s));
+    CHECK(asagiri_scratch_reserve_lists(&s, 513));
+    s.buffers[1].data = malloc(4194305);
+    s.buffers[1].cap = 4194305;
+    asagiri_scratch_put(&s);
+    CHECK(g_asagiri_scratch.cap == 78 && !g_asagiri_scratch.buffers[1].data);
+    CHECK(!g_asagiri_scratch.cmd_lists_cap && !g_asagiri_scratch.cmd_lists);
+    fail_allocation = mock_allocations + 2;
+    CHECK(!asagiri_scratch_take(128, &s));
+    fail_allocation = 0;
+    CHECK(g_asagiri_scratch.cap == 78);
+    CHECK(asagiri_scratch_take(78, &s) && asagiri_scratch_take(77, &other));
+    CHECK(s.buffers != other.buffers);
+    scratch_thread_test = 1;
+#ifdef _WIN32
+    HANDLE thread = CreateThread(NULL, 0, scratch_return, &other, 0, NULL);
+    CHECK(thread != NULL);
+    asagiri_scratch_put(&s);
+    CHECK(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(thread);
+#else
+    pthread_t thread;
+    CHECK(!pthread_create(&thread, NULL, scratch_return, &other));
+    asagiri_scratch_put(&s);
+    CHECK(!pthread_join(thread, NULL));
+#endif
+    scratch_thread_test = 0;
+    CHECK(!s.buffers && !other.buffers);
+    CHECK(g_asagiri_scratch.cap == 78 || g_asagiri_scratch.cap == 77);
+    CHECK(asagiri_scratch_take(77, &s));
+    __atomic_store_n(&g_asagiri_shutting_down, 1, __ATOMIC_SEQ_CST);
+    asagiri_scratch_put(&s);
+    CHECK(!g_asagiri_scratch.cap);
+    __atomic_store_n(&g_asagiri_shutting_down, 0, __ATOMIC_SEQ_CST);
+    CHECK(asagiri_scratch_take(77, &s));
+    asagiri_scratch_put(&s);
+    nvn_asagiri_shutdown();
+    CHECK(!g_asagiri_scratch.cap && !g_asagiri_scratch_keep);
 }
 
 static void test_submit_readback_fence_ownership(void) {
@@ -2927,6 +3038,7 @@ int main(void) {
     test_submit_ok();
     test_drain_submitted_and_deferred_fence();
     test_scratch_limits();
+    test_extended_scratch();
     start_asagiri();
 #if ASAGIRI_INTERFACE_VERSION >= 5u
     test_submit_vfog_host_override();

@@ -276,8 +276,45 @@ static void asagiri_scratch_free(AsagiriSubmitScratch* s) {
     *s = (AsagiriSubmitScratch){0};
 }
 
+#define ASAGIRI_SCRATCH_EXTENDED_MAX 128u
+#define ASAGIRI_SCRATCH_EXTENDED_BYTES (8u * 1024u * 1024u)
+static int g_asagiri_scratch_keep;
+
+/* Only the larger idle pool is budgeted here. Keep raw byte storage, never
+   validation state or side arrays (epochs have no independent capacity). */
+static int asagiri_scratch_extend(AsagiriSubmitScratch* s) {
+    if (!g_asagiri_scratch_keep || s->cap > ASAGIRI_SCRATCH_EXTENDED_MAX) return 0;
+    size_t left = ASAGIRI_SCRATCH_EXTENDED_BYTES;
+    if (s->cap > left / sizeof *s->buffers) return 0;
+    left -= s->cap * sizeof *s->buffers;
+    if (s->cmd_lists_cap > ASAGIRI_SCRATCH_LISTS_KEEP_MAX) {
+        free(s->cmd_lists);
+        s->cmd_lists = NULL;
+        s->cmd_lists_cap = 0;
+    }
+    if (s->cmd_lists_cap > left / sizeof *s->cmd_lists) return 0;
+    left -= s->cmd_lists_cap * sizeof *s->cmd_lists;
+    for (uint32_t i = 0; i < s->cap; ++i) {
+        NvnAsagiriBuffer* buf = &s->buffers[i];
+        if (buf->cap > ASAGIRI_SCRATCH_BUFFER_KEEP_MAX) {
+            nvn_asagiri_buffer_free(buf);
+            continue;
+        }
+        if (buf->cap > left) return 0;
+        left -= buf->cap;
+        const NvnAsagiriBuffer storage = {.data = buf->data, .cap = buf->cap};
+        buf->data = NULL;
+        if (buf->tex_bind_offsets || buf->tex_bind_epochs || buf->tex_checks)
+            nvn_asagiri_buffer_free(buf);
+        *buf = storage;
+    }
+    if (s->cmd_lists_cap) memset(s->cmd_lists, 0, s->cmd_lists_cap * sizeof *s->cmd_lists);
+    return 1;
+}
+
 static void asagiri_scratch_put(AsagiriSubmitScratch* s) {
-    if (s->cap <= ASAGIRI_SCRATCH_SLOTS_KEEP_MAX) {
+    int keep = s->cap <= ASAGIRI_SCRATCH_SLOTS_KEEP_MAX;
+    if (keep) {
         for (uint32_t i = 0; i < s->cap; i++)
             if (s->buffers[i].cap > ASAGIRI_SCRATCH_BUFFER_KEEP_MAX) nvn_asagiri_buffer_free(&s->buffers[i]);
         if (s->cmd_lists_cap > ASAGIRI_SCRATCH_LISTS_KEEP_MAX) {
@@ -285,6 +322,10 @@ static void asagiri_scratch_put(AsagiriSubmitScratch* s) {
             s->cmd_lists = NULL;
             s->cmd_lists_cap = 0;
         }
+    } else {
+        keep = asagiri_scratch_extend(s);
+    }
+    if (keep) {
         pm_lock(&g_asagiri_in_flight_lock);
         if (!g_asagiri_scratch.cap && !__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST)) {
             g_asagiri_scratch = *s;
@@ -1960,16 +2001,19 @@ static struct {
     B26Window windows[2];
 } bridge_diag;
 
-static int bridge_requested(void) {
-    const int flag = w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_BRIDGE_DIAG"));
+static int bridge_requested(int scratch) {
+    const int diag = w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_BRIDGE_DIAG"));
+    const int reuse = w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_SCRATCH_KEEP"));
+    const int flag = scratch ? reuse : diag;
     if (flag != 1) return flag;
     const char* lazy = getenv("SNX_ARCEUS_ASAGIRI_LAZY_WATCH");
     const char* alias = getenv("ASAGIRI_PROFILE");
-    if (ASAGIRI_INTERFACE_VERSION < 5u || SNX_ASAGIRI_TYPED_BINDS || !g_asagiri_profile_on ||
+    if (ASAGIRI_INTERFACE_VERSION < 5u || SNX_ASAGIRI_TYPED_BINDS || (scratch ? diag : reuse) ||
         g_nvn_asagiri_lazy_watch != 2 || g_nvn_asagiri_ww_buffers || asagiri_effects_enabled() ||
-        (lazy && strcmp(lazy, "2")) || (alias && w26_flag(alias) != 1) ||
+        (lazy && strcmp(lazy, "2"))) return -1;
+    if (!scratch && (!g_asagiri_profile_on || (alias && w26_flag(alias) != 1) ||
         w26_flag(getenv("SNX_ARCEUS_ASAGIRI_PROFILE")) != 1 ||
-        w26_flag(getenv("SNX_ARCEUS_PERF_TIMES")) != 1) return -1;
+        w26_flag(getenv("SNX_ARCEUS_PERF_TIMES")) != 1)) return -1;
     static const char* const conflicts[] = {
         "SNX_ARCEUS_PROFILE", "SNX_ARCEUS_W23_DIAG", "SNX_ARCEUS_W23_GATES_ONLY",
         "SNX_ARCEUS_W24_CV", "SNX_ARCEUS_W25_CV", "SNX_ARCEUS_W25_JOIN",
@@ -1981,7 +2025,13 @@ static int bridge_requested(void) {
         "ASAGIRI_W26_DECODE_DIAG", "SNX_ARCEUS_ASAGIRI_W26_DECODE_DIAG",
         "ASAGIRI_W26_BUFFER_SHADOW", "SNX_ARCEUS_ASAGIRI_W26_BUFFER_SHADOW",
         "SNX_ARCEUS_ASAGIRI_W26_PUBLISH_PROBE", "SNX_ARCEUS_ASAGIRI_W26_WATCH_SORT",
-        "SNX_ARCEUS_ASAGIRI_W26_SERIAL_LEAF"
+        "SNX_ARCEUS_ASAGIRI_W26_SERIAL_LEAF",
+        "ASAGIRI_W26_PIN_CACHE", "SNX_ARCEUS_ASAGIRI_W26_PIN_CACHE",
+        "ASAGIRI_W26_DECODE_SMALL", "SNX_ARCEUS_ASAGIRI_W26_DECODE_SMALL",
+        "ASAGIRI_W26_INTERVALS", "SNX_ARCEUS_ASAGIRI_W26_INTERVALS",
+        "ASAGIRI_W26_PAGE_INDEX", "SNX_ARCEUS_ASAGIRI_W26_PAGE_INDEX",
+        "ASAGIRI_W26_WRITE_MASK", "SNX_ARCEUS_ASAGIRI_W26_WRITE_MASK",
+        "ASAGIRI_W26_FINISH_RUN", "SNX_ARCEUS_ASAGIRI_W26_FINISH_RUN"
     };
     for (size_t k = 0; k < sizeof conflicts / sizeof *conflicts; k++)
         if (w26_flag(getenv(conflicts[k]))) return -1;
@@ -2405,7 +2455,11 @@ int nvn_asagiri_start(void) {
     texel_init(nvn_default_on_parse(defer, NULL));
     g_asagiri_profile_on = asagiri_profile_env_on();
     memset(&bridge_diag, 0, sizeof bridge_diag);
-    const int bridge = bridge_requested();
+    const int bridge = bridge_requested(0);
+    const int scratch_keep = bridge_requested(1);
+    g_asagiri_scratch_keep = scratch_keep == 1;
+    if (scratch_keep < 0) WARN("w26-scratch disabled, requires literal 1, V5 split lists, lazy=2, WW buffers off and isolated mode\n");
+    if (g_asagiri_scratch_keep) LOG("w26-scratch enabled slots=128 budget=8388608\n");
     bridge_diag.on = bridge == 1;
     if (bridge < 0) WARN("w26-bridge disabled, requires V5 split lists, lazy=2, WW buffers off and isolated profiling\n");
     if (bridge_diag.on) LOG("w26-bridge enabled version=1 sample=1/32 clock=ns window=600\n");
@@ -2536,6 +2590,7 @@ void nvn_asagiri_shutdown(void) {
     }
     if (bridge_diag.on) bridge_flush();
     bridge_diag.on = 0;
+    g_asagiri_scratch_keep = 0;
     /* Destroy has joined the renderer. Release any submissions it did not complete. */
     pm_lock(&g_asagiri_in_flight_lock);
     g_asagiri_current_submission = NULL;
