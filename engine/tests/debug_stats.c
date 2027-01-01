@@ -1,0 +1,121 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright 2026 the NXAevora contributors */
+/* The debug stats (src/nx/gpu/vk/debug_stats.c): the percentile lows of a ring and the frame stats the Debug window
+   reads. */
+#include "nx/gpu/vk/debug_stats.h"
+#include "common/utilities/build_info.h"
+#include "common/utilities/common.h"
+#include "nx/runtime/platform/log.h"
+#include "nx/runtime/platform/plat.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* debug_stats.c's runtime on the host: no thread starts, no line is logged, and one thread uses the lock */
+void logf_(int lvl, const char* fmt, ...) { (void)lvl, (void)fmt; }
+#ifdef _WIN32
+void plat_thread_role(PlatThreadRole role) { (void)role; }
+#endif
+int plat_thread(PThreadFn fn, void* arg, size_t stack) { return (void)fn, (void)arg, (void)stack, -1; }
+void plat_sleep_ns(i64 ns) { (void)ns; }
+void pm_lock(PMutex* m) { (void)m; }
+void pm_unlock(PMutex* m) { (void)m; }
+/* debug_stats.c's platform and build-info stand-ins: the fake clock is the test's */
+static uint64_t g_fake_ns;
+u64 plat_ns(void) { return g_fake_ns; }
+const char* snx_build_commit(void) { return "test"; }
+
+static void lows(const float* ms, int n, float want_1pct, float want_01pct, const char* what) {
+    float got_1pct = 0, got_01pct = 0;
+    debug_stats_lows(ms, n, &got_1pct, &got_01pct);
+    if (got_1pct != want_1pct || got_01pct != want_01pct) {
+        fprintf(stderr, "debug_stats: FAILED: %s: got %.4f and %.4f, want %.4f and %.4f\n", what, got_1pct,
+                got_01pct, want_1pct, want_01pct);
+        exit(1);
+    }
+}
+
+static void check(int ok, const char* what) {
+    if (ok) return;
+    fprintf(stderr, "debug_stats: FAILED: %s\n", what);
+    exit(1);
+}
+
+static void test_lows(void) {
+    float frames[DEBUG_STATS_RING], copy[DEBUG_STATS_RING];
+    int i;
+    lows(NULL, 0, -1, -1, "no frames");
+    lows(frames, 0, -1, -1, "zero frames");
+    frames[0] = 8.0f;
+    lows(frames, 1, -1, -1, "one frame");
+    frames[0] = 5.0f;
+    frames[1] = 9.0f;
+    lows(frames, 2, 9.0f, 9.0f, "two frames: the worst one");
+    for (i = 0; i < 10; ++i) frames[i] = (float)(i + 1);
+    lows(frames, 10, 10.0f, 10.0f, "ten frames: the worst one");
+    for (i = 0; i < 200; ++i) frames[i] = (float)(i + 1);
+    lows(frames, 200, 199.5f, 200.0f, "200 frames: the worst 2 and the worst 1");
+    for (i = 0; i < DEBUG_STATS_RING; ++i) frames[i] = (float)(i + 1);
+    memcpy(copy, frames, sizeof copy);
+    lows(frames, DEBUG_STATS_RING, 995.5f, 1000.0f, "1000 frames: the worst 10 and the worst 1");
+    check(!memcmp(copy, frames, sizeof copy), "the input array is not changed");
+    lows(frames, DEBUG_STATS_RING + 1, -1, -1, "more frames than the ring");
+    /* the order of the frames does not change the lows */
+    frames[0] = 1000.0f;
+    frames[DEBUG_STATS_RING - 1] = 1.0f;
+    lows(frames, DEBUG_STATS_RING, 995.5f, 1000.0f, "1000 frames in another order");
+}
+
+static void test_stats(void) {
+    DebugStats s;
+    uint64_t now = 1000000000ull;
+    double give_up = snx_seconds() + 2;
+    volatile unsigned spin = 0;
+    int i;
+    /* Windows counts process CPU time in 15.6 ms ticks and reads 0 until the first tick */
+    while (!snx_process_cpu_ns() && snx_seconds() < give_up) ++spin;
+    /* the first present latches the clock; plat_ns() is 0 there and moves after */
+    g_fake_ns = 0;
+    debug_stats_frame(now, 0, 0, 0);
+    debug_stats_get(&s);
+    check(s.uptime_s == 0.0f, "uptime before the clock moves");
+    g_fake_ns = 2500000000ull;
+    debug_stats_get(&s);
+    check(s.uptime_s == 2.5f, "uptime after a zero first plat_ns");
+    check(s.frame_count == 0, "no record from the first frame");
+    check(!strcmp(s.commit, "test"), "commit is the test one");
+    /* zero frame deltas: the mean is 0, so cpu_percent is -1 */
+    for (i = 0; i < 5; ++i) debug_stats_frame(now, 0, 0, 0);
+    debug_stats_get(&s);
+    check(s.frame_count == 5, "five zero-delta frames");
+    check(s.fps == -1.0f, "fps is -1 with a zero span");
+    check(s.cpu_percent == -1.0f, "cpu_percent is -1 with a zero mean");
+    check(s.low_1pct_ms == 0.0f && s.low_01pct_ms == 0.0f, "lows of the zero-delta frames");
+    /* 130 more frames: the first 10 are 20 ms and the other 120 are 10 ms */
+    for (i = 0; i < 10; ++i) {
+        now += 20000000ull;
+        debug_stats_frame(now, 0, 0, 0);
+    }
+    for (i = 0; i < 120; ++i) {
+        now += 10000000ull;
+        debug_stats_frame(now, 0, 0, 0);
+    }
+    g_fake_ns = 10000000000ull;
+    debug_stats_get(&s);
+    check(s.frame_count == 120, "frame_count caps at 120");
+    check(s.fps == 100.0f, "fps over the kept frames");
+    check(s.frame_last_ms == 10.0f, "frame_last_ms");
+    check(s.frame_max_ms == 10.0f, "frame_max_ms over the kept frames");
+    check(s.frame_ms[0] == 10.0f && s.frame_ms[119] == 10.0f, "the graph holds the kept frames");
+    check(s.low_1pct_ms == 20.0f && s.low_01pct_ms == 20.0f, "lows over all 135 frames");
+    check(s.uptime_s == 10.0f, "uptime follows the fake clock");
+    check(s.cpu_percent >= 0.0f, "cpu_percent with nonzero frames");
+    check(!strcmp(s.commit, "test"), "commit is the test one");
+}
+
+int main(void) {
+    test_lows();
+    test_stats();
+    puts("debug_stats: ok");
+    return 0;
+}

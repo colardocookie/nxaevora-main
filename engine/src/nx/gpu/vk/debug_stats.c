@@ -5,6 +5,7 @@
 #include <string.h>
 #include "common/filesystem/host.h"
 #include "common/utilities/ascii.h"
+#include "common/utilities/build_info.h"
 #include "common/utilities/common.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
@@ -13,11 +14,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
-
 enum {
     AVERAGED_FRAMES = 60, /* the frames the per-frame costs average over */
     THREAD_STACK = 1 << 18,
     NVML_TEMPERATURE_GPU = 0,
+    NVML_CLOCK_GRAPHICS = 0,
     NVML_CLOCK_MEM = 2,
     UUID_BYTES = 16,
     UUID_TEXT_MAX = 48, /* "GPU-" and 36 characters, as NVML writes it */
@@ -30,17 +31,47 @@ typedef struct {
 } FrameRecord;
 
 static PMutex g_lock = PMUTEX_INIT;
-static FrameRecord g_ring[DEBUG_STATS_FRAMES];
+static FrameRecord g_ring[DEBUG_STATS_RING];
 static int g_next, g_count;
 static uint64_t g_last_ns, g_cpu_ns, g_wait_ms, g_uploads;
+static uint64_t g_first_ns; /* plat_ns of the first present, under g_lock */
+static int g_first_set;     /* under g_lock */
 static DebugStats g_hw; /* only the machine's fields are kept here, under g_lock */
 static int g_demand;       /* the window is open: atomic */
 static int g_thread_tried; /* under g_lock: the thread is started once, and a failure is not tried again */
 static uint8_t g_gpu_uuid[UUID_BYTES];
 
+void debug_stats_lows(const float* ms, int n, float* low_1pct, float* low_01pct) {
+    float work[DEBUG_STATS_RING];
+    double sum1 = 0, sum01 = 0;
+    int k1, k01, i, j;
+    if (!low_1pct || !low_01pct) return;
+    *low_1pct = *low_01pct = -1;
+    if (!ms || n < 2 || n > DEBUG_STATS_RING) return;
+    memcpy(work, ms, (size_t)n * sizeof *work);
+    k1 = n / 100 > 1 ? n / 100 : 1;
+    k01 = n / 1000 > 1 ? n / 1000 : 1;
+    for (i = 0; i < k1; ++i) {
+        int worst = i;
+        for (j = i + 1; j < n; ++j)
+            if (work[j] > work[worst]) worst = j;
+        float t = work[i];
+        work[i] = work[worst];
+        work[worst] = t;
+        sum1 += work[i];
+        if (i < k01) sum01 += work[i];
+    }
+    *low_1pct = (float)(sum1 / k1);
+    *low_01pct = (float)(sum01 / k01);
+}
+
 void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait_ms, uint64_t texture_uploads) {
     uint64_t cpu = snx_process_cpu_ns();
     pm_lock(&g_lock);
+    if (!g_first_set) {
+        g_first_ns = plat_ns();
+        g_first_set = 1;
+    }
     if (g_last_ns) {
         FrameRecord r = {.ms = (float)(now_ns - g_last_ns) / 1e6f,
                          .prep_ms = (float)prep_ns / 1e6f,
@@ -48,8 +79,8 @@ void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait
                          .wait_ms = (float)(pipeline_wait_ms - g_wait_ms),
                          .uploads = (float)(texture_uploads - g_uploads)};
         g_ring[g_next] = r;
-        g_next = (g_next + 1) % DEBUG_STATS_FRAMES;
-        if (g_count < DEBUG_STATS_FRAMES) ++g_count;
+        g_next = (g_next + 1) % DEBUG_STATS_RING;
+        if (g_count < DEBUG_STATS_RING) ++g_count;
     }
     g_last_ns = now_ns;
     g_cpu_ns = cpu;
@@ -59,7 +90,7 @@ void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait
 }
 
 /* the record j frames back from the newest, j below g_count. Under g_lock */
-static const FrameRecord* back(int j) { return &g_ring[(g_next + DEBUG_STATS_FRAMES - 1 - j) % DEBUG_STATS_FRAMES]; }
+static const FrameRecord* back(int j) { return &g_ring[(g_next + DEBUG_STATS_RING - 1 - j) % DEBUG_STATS_RING]; }
 
 /* the mean of the field over the last AVERAGED_FRAMES, -1 when there are none or a record had no value (< 0) */
 static float mean(size_t offset) {
@@ -75,33 +106,44 @@ static float mean(size_t offset) {
 }
 
 void debug_stats_get(DebugStats* out) {
-    int j;
+    float ring_ms[DEBUG_STATS_RING], low_1pct, low_01pct, frame_mean;
+    uint64_t first;
+    int j, n, graph, first_set;
+    if (!out) return;
     *out = (DebugStats){0};
     pm_lock(&g_lock);
-    out->frame_count = g_count;
-    for (j = 0; j < g_count; ++j) out->frame_ms[g_count - 1 - j] = back(j)->ms;
+    n = g_count;
+    graph = n < DEBUG_STATS_FRAMES ? n : DEBUG_STATS_FRAMES;
+    out->frame_count = graph;
+    for (j = 0; j < graph; ++j) out->frame_ms[graph - 1 - j] = back(j)->ms;
     out->fps = out->frame_last_ms = out->frame_max_ms = -1;
-    if (g_count >= 2) {
+    if (graph >= 2) {
         double span = 0;
         float max = 0;
-        for (j = 0; j < g_count; ++j) {
+        for (j = 0; j < graph; ++j) {
             span += back(j)->ms;
             if (back(j)->ms > max) max = back(j)->ms;
         }
-        out->fps = span > 0 ? (float)(g_count * 1000.0 / span) : -1;
+        out->fps = span > 0 ? (float)(graph * 1000.0 / span) : -1;
         out->frame_last_ms = back(0)->ms;
         out->frame_max_ms = max;
     }
+    for (j = 0; j < n; ++j) ring_ms[j] = g_ring[j].ms;
     out->prep_ms = mean(offsetof(FrameRecord, prep_ms));
     out->cpu_ms = mean(offsetof(FrameRecord, cpu_ms));
+    frame_mean = mean(offsetof(FrameRecord, ms));
+    out->cpu_percent = out->cpu_ms >= 0 && frame_mean > 0 ? (float)(100.0 * out->cpu_ms / frame_mean) : -1;
     out->pipeline_wait_ms = mean(offsetof(FrameRecord, wait_ms));
     out->texture_uploads = mean(offsetof(FrameRecord, uploads));
+    first_set = g_first_set;
+    first = g_first_ns;
     out->gpu_load = g_hw.gpu_load;
     out->gpu_temp = g_hw.gpu_temp;
     out->gpu_power = g_hw.gpu_power;
     out->vram_used_mb = g_hw.vram_used_mb;
     out->vram_total_mb = g_hw.vram_total_mb;
     out->vram_clock_mhz = g_hw.vram_clock_mhz;
+    out->gpu_clock_mhz = g_hw.gpu_clock_mhz;
     out->cpu_load = g_hw.cpu_load;
     out->cpu_temp = g_hw.cpu_temp;
     out->cpu_power = g_hw.cpu_power;
@@ -109,6 +151,11 @@ void debug_stats_get(DebugStats* out) {
     out->ram_total_mb = g_hw.ram_total_mb;
     out->game_ram_mb = g_hw.game_ram_mb;
     pm_unlock(&g_lock);
+    debug_stats_lows(ring_ms, n, &low_1pct, &low_01pct);
+    out->low_1pct_ms = low_1pct;
+    out->low_01pct_ms = low_01pct;
+    out->uptime_s = first_set ? (float)((double)(plat_ns() - first) / 1e9) : 0;
+    out->commit = snx_build_commit();
 }
 
 /* ---------------------------------------------------------------- NVIDIA: NVML, loaded at run time. It comes with
@@ -237,6 +284,7 @@ static void nvml_poll(const Nvml* n, DebugStats* s) {
         s->vram_total_mb = (int)(m.total / MB);
     }
     if (!n->clock(n->device, NVML_CLOCK_MEM, &v)) s->vram_clock_mhz = (int)v;
+    if (!n->clock(n->device, NVML_CLOCK_GRAPHICS, &v)) s->gpu_clock_mhz = (int)v;
 }
 
 /* ---------------------------------------------------------------- the machine's processor and memory */
@@ -265,6 +313,7 @@ static void system_poll(DebugStats* s) { (void)s; }
 static DebugStats unknown_machine(void) {
     DebugStats s = {0};
     s.gpu_load = s.gpu_temp = s.gpu_power = s.vram_used_mb = s.vram_total_mb = s.vram_clock_mhz = -1;
+    s.gpu_clock_mhz = -1;
     s.cpu_load = s.cpu_temp = s.cpu_power = s.ram_used_mb = s.ram_total_mb = s.game_ram_mb = -1;
     return s;
 }

@@ -12,12 +12,19 @@
 extern "C" {
 #endif
 
-enum { DEBUG_STATS_FRAMES = 120 }; /* the frames the graph keeps */
+enum {
+    DEBUG_STATS_FRAMES = 120, /* the frames the graph keeps */
+    DEBUG_STATS_RING = 1000   /* the frame records the lows use */
+};
 
 typedef struct {
     float frame_ms[DEBUG_STATS_FRAMES]; /* the oldest first */
     int frame_count;
     float fps, frame_last_ms, frame_max_ms; /* over the kept frames, -1 with fewer than two */
+    /* the frame-time lows over the ring: the mean of the worst 1% and 0.1%, -1 with fewer than two */
+    float low_1pct_ms, low_01pct_ms;
+    float cpu_percent; /* the process's CPU percent of one core over the averaged frames, -1 when unavailable */
+    float uptime_s;    /* seconds since the first present, 0 before the first */
     /* means over the last frames, -1 with none */
     float prep_ms;         /* the time of a present up to the submit: the render thread's cost of showing a frame */
     float cpu_ms;          /* the process's CPU time, all threads, for each frame */
@@ -25,10 +32,15 @@ typedef struct {
     float texture_uploads; /* uploads from guest memory for each frame */
     /* the machine: percent, degrees C, watts, megabytes, megahertz */
     int gpu_load, gpu_temp, gpu_power;
-    int vram_used_mb, vram_total_mb, vram_clock_mhz;
+    int vram_used_mb, vram_total_mb, vram_clock_mhz, gpu_clock_mhz;
     int cpu_load, cpu_temp, cpu_power;
     int ram_used_mb, ram_total_mb, game_ram_mb;
+    const char* commit; /* the engine commit of build_info.h, not owned */
 } DebugStats;
+
+/* the mean of the worst max(1, floor(n * 0.01)) and max(1, floor(n * 0.001)) of ms[0..n-1], the largest ms;
+   -1 when n < 2. Pure: the array is not changed */
+void debug_stats_lows(const float* ms, int n, float* low_1pct, float* low_01pct);
 
 /* a game's present at now_ns: prep_ns is the time from the start of showing it; the two counters are the renderer's
    totals so far (vk_pipeline_stats' wait in ms, vk_tex_stats' uploads). Under vk_lock */
