@@ -105,8 +105,25 @@ void FormatGbPair(char* out, size_t size, int used_megabytes, int total_megabyte
 // Formats seconds as HH:MM:SS, or an em dash when negative or not finite.
 void FormatUptime(char* out, size_t size, float seconds);
 
-// The rows of a performance level: Off 0, Minimal 1, Standard 3, Detailed 9
-// (10 while the Upscaler row shows).
+// The widths of the performance panel at scale 1.0. All levels render at
+// kPerfScale of the theme scale (Minimal and Standard 272 px, Detailed 680 px).
+inline constexpr float kPerfMinimalWidthPx = 320.0f;
+inline constexpr float kPerfStandardWidthPx = 320.0f;
+inline constexpr float kPerfScale = 0.85f;
+inline constexpr float kPerfDetailedWidthPx = 800.0f;
+// The fixed metrics of the new Minimal and Standard views at scale 1.0.
+inline constexpr float kPerfMinimalGraphHeightPx = 50.0f;
+inline constexpr float kPerfStandardGraphHeightPx = 64.0f;
+inline constexpr float kPerfCompactRingDiameterPx = 42.0f;
+inline constexpr int kPerfStandardStatsCount = 2;
+
+// The card width of a performance level at scale; 0 for Off and invalid levels
+// or scales that are not positive and finite.
+float PerfCardWidthPx(int level, float scale);
+
+// The rows of a performance level: Off 0, Minimal 2 (header, bottom row),
+// Standard 6 (header, stats, latency, rings, RAM, VRAM), Detailed 9 (10 while
+// the Upscaler row shows). The frame-time graph is not a row.
 int PerfRowCount(int level, int upscaler_row);
 
 // Wraps a HUD list into lines within max_width (measure gives a text's width).

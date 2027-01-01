@@ -54,9 +54,9 @@ ImguiUiDraw imgui_ui_draw(ImguiFrame* f) {
     const bool panel_closed = !engine_menu_visible();
     out.overlays = debug_overlay::Draw(f, panel_closed && debug_windows);
     out.menu_shown = panel_visible;
-    /* One rule for the machine's poll: the Debug page shows OR the performance overlay is Standard or Detailed. */
+    /* One rule for the machine's poll: the Debug page shows OR any performance level is visible. */
     const bool debug_shown = panel_visible && engine_menu_debug_shown();
-    const bool perf_detailed = debug_windows && stats_level() >= STATS_LEVEL_STANDARD;
-    debug_stats_hardware_demand((debug_shown || perf_detailed) ? f->gpu_uuid : nullptr);
+    const bool perf_shown = debug_windows && stats_level() >= STATS_LEVEL_MINIMAL;
+    debug_stats_hardware_demand((debug_shown || perf_shown) ? f->gpu_uuid : nullptr);
     return out;
 }
