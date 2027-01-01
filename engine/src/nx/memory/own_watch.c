@@ -5,6 +5,7 @@
    a slice early. Flush lands all remaining bytes before guest synchronization
    makes the submission visible, including to direct recompiled loads. */
 #include "nx/w23.h"
+#include "nx/w26_bridge.h"
 WDiag* w_watch;
 #include "nx/memory/own.h"
 #include "common/filesystem/host.h"
@@ -459,32 +460,45 @@ static void live_unlink_node(Watch* w) {
     live.count--;
 }
 
-static int live_overlaps_diff_gva(u64 cpu, u64 end, u64 delta) {
+B26_INLINE int live_overlaps_diff_gva_impl(u64 cpu, u64 end, u64 delta, B26Job* b) {
     if (!live_region_any(cpu, end)) return 0;
     if (watch_is_small_multi(cpu, end)) {
         const u64 p0 = cpu >> 12;
         const u64 p1 = (end - 1u) >> 12;
         int check_multi = 0;
         for (u64 p = p0; p <= p1; p++) {
-            for (const Watch* w = live_page_head[live_page_bucket(p)]; w; w = w->pg_next)
-                if (w->end > cpu && w->cpu < end && w->gva - w->cpu != delta) return 1;
+            for (const Watch* w = live_page_head[live_page_bucket(p)]; w; w = w->pg_next) {
+                if (b) ++b->c.page_tests;
+                if (w->end > cpu && w->cpu < end) {
+                    if (w->gva - w->cpu != delta) return 1;
+                    if (b) b->overlap = 1;
+                }
+            }
             if (live_multi_region[p & LIVE_MULTI_MASK]) check_multi = 1;
         }
         if (check_multi) {
             for (size_t i = 0; i < live_multi_count; i++) {
+                if (b) ++b->c.multi_tests;
                 if (live_multi_bounds[i].end <= cpu || live_multi_bounds[i].cpu >= end) continue;
                 const Watch* w = live_multi_vec[i];
                 if (w->gva - w->cpu != delta) return 1;
+                if (b) b->overlap = 1;
             }
         }
         return 0;
     }
     for (size_t i = 0; i < live_bounds_count; i++) {
+        if (b) ++b->c.wide_tests;
         if (live_bounds[i].end <= cpu || live_bounds[i].cpu >= end) continue;
         const Watch* w = live_vec[i];
         if (w->gva - w->cpu != delta) return 1;
+        if (b) b->overlap = 1;
     }
     return 0;
+}
+
+static int live_overlaps_diff_gva(u64 cpu, u64 end, u64 delta) {
+    return live_overlaps_diff_gva_impl(cpu, end, delta, NULL);
 }
 
 static void pending_ensure_buf(void) {
@@ -625,9 +639,22 @@ static int watch_take_node(WatchQueue* queue, Watch* w, int is_live, u64 lo, u64
     return 1;
 }
 
+/* Snapshot endpoints before a successful removal can recycle the node. */
+B26_INLINE int watch_take_measured(WatchQueue* q, Watch* w, int is_live, u64 lo, u64 hi,
+                                   const Watch* replacement, Watch* out, B26Job* b) {
+    if (!b) return watch_take_node(q, w, is_live, lo, hi, replacement, out);
+    const unsigned ends = (lo > w->cpu) + (hi < w->end);
+    if (!watch_take_node(q, w, is_live, lo, hi, replacement, out)) return 0;
+    if (ends == 2) ++b->c.splits;
+    else if (ends) ++b->c.trims;
+    else ++b->c.removes;
+    b->c.filter_updates += 1 + ends;
+    return 1;
+}
+
 /* Remove exactly the intersection. A CPU access takes the oldest matching
    slice. A newer write replaces only slices through the same GPU alias. */
-static int watch_take(WatchQueue* queue, u64 lo, u64 hi, const Watch* replacement, Watch* out) {
+B26_INLINE int watch_take_impl(WatchQueue* queue, u64 lo, u64 hi, const Watch* replacement, Watch* out, B26Job* b) {
     const int is_live = queue == &live;
     if (is_live && !live_has_alias) {
         if (watch_is_small_multi(lo, hi)) {
@@ -637,7 +664,7 @@ static int watch_take(WatchQueue* queue, u64 lo, u64 hi, const Watch* replacemen
             for (u64 p = p0; p <= p1; p++) {
                 for (Watch* w = live_page_head[live_page_bucket(p)]; w;) {
                     Watch* next = w->pg_next;
-                    if (w->end > lo && w->cpu < hi && watch_take_node(queue, w, 1, lo, hi, replacement, out)) return 1;
+                    if (w->end > lo && w->cpu < hi && watch_take_measured(queue, w, 1, lo, hi, replacement, out, b)) return 1;
                     w = next;
                 }
                 if (live_multi_region[p & LIVE_MULTI_MASK]) check_multi = 1;
@@ -645,36 +672,41 @@ static int watch_take(WatchQueue* queue, u64 lo, u64 hi, const Watch* replacemen
             if (check_multi) {
                 for (size_t i = 0; i < live_multi_count; i++) {
                     if (live_multi_bounds[i].end <= lo || live_multi_bounds[i].cpu >= hi) continue;
-                    if (watch_take_node(queue, live_multi_vec[i], 1, lo, hi, replacement, out)) return 1;
+                    if (watch_take_measured(queue, live_multi_vec[i], 1, lo, hi, replacement, out, b)) return 1;
                 }
             }
             return 0;
         }
         for (size_t i = 0; i < live_bounds_count; i++) {
             if (live_bounds[i].end <= lo || live_bounds[i].cpu >= hi) continue;
-            if (watch_take_node(queue, live_vec[i], 1, lo, hi, replacement, out)) return 1;
+            if (watch_take_measured(queue, live_vec[i], 1, lo, hi, replacement, out, b)) return 1;
         }
         return 0;
     }
     for (Watch* w = queue->head; w; w = w->next) {
         if (w->end <= lo || w->cpu >= hi) continue;
-        if (watch_take_node(queue, w, is_live, lo, hi, replacement, out)) return 1;
+        if (watch_take_measured(queue, w, is_live, lo, hi, replacement, out, b)) return 1;
     }
     return 0;
 }
 
-static void watch_append_dedup_ex(WatchQueue* queue, u64 cpu, u64 end, u64 gva, OwnWatchLand land, void* ctx, u32 wseen,
-                                  int skip_overlap) {
+static int watch_take(WatchQueue* queue, u64 lo, u64 hi, const Watch* replacement, Watch* out) {
+    return watch_take_impl(queue, lo, hi, replacement, out, NULL);
+}
+
+B26_INLINE void watch_append_dedup_ex_impl(WatchQueue* queue, u64 cpu, u64 end, u64 gva, OwnWatchLand land, void* ctx, u32 wseen,
+                                  int skip_overlap, B26Job* b) {
     const int is_live = queue == &live;
     const Watch added = {cpu, end, gva, land, ctx, wseen, SIZE_MAX, SIZE_MAX, NULL, NULL, NULL, NULL};
     /* Reading a GVA consumes its latest result. For alias writes A, B, A,
        reading A early would leave the final A clean and B in guest RAM. */
     if (!skip_overlap && (!is_live || live_region_any(cpu, end))) {
-        while (watch_take(queue, cpu, end, &added, NULL)) {}
+        while (watch_take_impl(queue, cpu, end, &added, NULL, b)) {}
     }
     Watch* tail = queue->tail;
     if (tail && tail->end == cpu && tail->gva + (cpu - tail->cpu) == gva && tail->land == land && tail->ctx == ctx &&
         tail->wseen == wseen) {
+        if (b) { ++b->c.extends; b->c.filter_updates += 2; }
         if (is_live) {
             live_exact_remove(tail);
             live_page_index_remove(tail);
@@ -689,6 +721,7 @@ static void watch_append_dedup_ex(WatchQueue* queue, u64 cpu, u64 end, u64 gva, 
             live_filter_add(tail->cpu, tail->end, 1u, 0);
         }
     } else {
+        if (b) { ++b->c.inserts; ++b->c.filter_updates; }
         Watch* w = is_live ? watch_alloc_locked() : watch_new();
         *w = added;
         if (is_live) {
@@ -701,6 +734,11 @@ static void watch_append_dedup_ex(WatchQueue* queue, u64 cpu, u64 end, u64 gva, 
             queue->count++;
         }
     }
+}
+
+static void watch_append_dedup_ex(WatchQueue* queue, u64 cpu, u64 end, u64 gva, OwnWatchLand land, void* ctx, u32 wseen,
+                                  int skip_overlap) {
+    watch_append_dedup_ex_impl(queue, cpu, end, gva, land, ctx, wseen, skip_overlap, NULL);
 }
 
 static void watch_append_dedup(WatchQueue* queue, u64 cpu, u64 end, u64 gva, OwnWatchLand land, void* ctx, u32 wseen) {
@@ -1311,7 +1349,7 @@ void own_watch_flush_bulk(OwnWatchBulkFn bulk_land, void* ctx) {
 
 /* Publish pending spans into live lazily without landing them. Returns the
    newly-inserted spans so callers can absorb pre-existing write-watch bits. */
-size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap) {
+B26_INLINE size_t own_watch_publish_impl(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap, B26Job* b) {
     submitting = 0;
     if (!pending.count) {
         pending_release();
@@ -1322,22 +1360,39 @@ size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap)
     size_t new_count = 0;
     if (pending_merged) {
         pm_lock(&ranges);
+        B26_END(b, ranges_wait_ns);
+        if (b && landing_active_count) ++b->c.landing;
+        const size_t prev_cap = b ? live_exact.cap : 0;
         if (!live_has_alias) {
             for (size_t i = 0; i < pending.count; i++) {
                 const WatchSpan* s = &pending.items[i];
                 Watch* existing =
                     !live_has_alias ? live_exact_find(s->cpu, s->end, s->gva, first_land, first_ctx) : NULL;
                 if (existing) {
+                    if (b) ++b->c.exact;
                     existing->wseen = wseen;
                     continue;
                 }
                 const int reg_any = live_region_any(s->cpu, s->end);
-                if (reg_any && !live_has_alias && live_overlaps_diff_gva(s->cpu, s->end, s->gva - s->cpu))
-                    live_has_alias = 1;
-                watch_append_dedup_ex(&live, s->cpu, s->end, s->gva, first_land, first_ctx, wseen, !reg_any);
+                if (b) b->overlap = 0;
+                if (reg_any && !live_has_alias) {
+                    if (b) ++b->c.positive;
+                    if (live_overlaps_diff_gva_impl(s->cpu, s->end, s->gva - s->cpu, b)) {
+                        if (b) ++b->c.diff;
+                        live_has_alias = 1;
+                    } else if (b) {
+                        if (b->overlap) ++b->c.same;
+                        else ++b->c.disjoint;
+                    }
+                } else if (b) {
+                    if (!reg_any) ++b->c.negative;
+                    else ++b->c.legacy;
+                }
+                watch_append_dedup_ex_impl(&live, s->cpu, s->end, s->gva, first_land, first_ctx, wseen, !reg_any, b);
                 span_list_push(out_new, out_new_cap, &new_count, s->cpu, s->end - s->cpu, s->gva);
             }
         } else {
+            if (b) b->c.legacy += pending.count;
             for (size_t i = 0; i < pending.count; i++) {
                 const WatchSpan* s = &pending.items[i];
                 watch_append_dedup(&live, s->cpu, s->end, s->gva, s->land, s->ctx, wseen);
@@ -1345,10 +1400,13 @@ size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap)
             }
         }
         if (live.head) __atomic_store_n(&g_own_watch_any, 1, __ATOMIC_RELEASE);
+        if (b) b->c.grows += prev_cap != live_exact.cap;
         pending_release_locked();
         pm_unlock(&ranges);
+        B26_END(b, ranges_hold_ns);
         return new_count;
     }
+    if (b) b->c.legacy += pending.count;
     int uniform = 1, sorted = 1;
     for (size_t i = 0; i < pending.count; i++) {
         if (pending.items[i].land != first_land || pending.items[i].ctx != first_ctx) uniform = 0;
@@ -1362,7 +1420,9 @@ size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap)
         pend_alias = pending_check_alias_and_bounds(pending.items, pending.count, &merged, &min_cpu, &max_end);
         if (pend_alias && !sorted) qsort(pending.items, pending.count, sizeof *pending.items, watch_span_cmp_seq);
     }
+    B26_END(b, pub_tail_ns);
     pm_lock(&ranges);
+    B26_END(b, ranges_wait_ns);
     if (!live_has_alias && !pend_alias) {
         u64 run_cpu = pending.items[0].cpu;
         u64 run_end = pending.items[0].end;
@@ -1411,7 +1471,16 @@ size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap)
     if (live.head) __atomic_store_n(&g_own_watch_any, 1, __ATOMIC_RELEASE);
     pending_release_locked();
     pm_unlock(&ranges);
+    B26_END(b, ranges_hold_ns);
     return new_count;
+}
+
+size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap) {
+    return own_watch_publish_impl(wseen, out_new, out_new_cap, NULL);
+}
+
+size_t own_watch_publish_diag(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap, B26Job* b) {
+    return own_watch_publish_impl(wseen, out_new, out_new_cap, b);
 }
 
 /* Copy the current thread-local pending spans without taking any lock so callers
@@ -1443,16 +1512,21 @@ size_t own_watch_pending_snapshot(OwnWatchSpan** out_spans, size_t* out_cap) {
 
 /* Sort and merge uniform non-aliased pending spans in place before write-watch sweep so
    both the sweep and own_watch_publish() avoid duplicate work. Aliased lists preserve seq order. */
-size_t own_watch_pending_prepare_merged(OwnWatchSpan** out_spans, size_t* out_cap) {
+B26_INLINE size_t own_watch_pending_prepare_merged_impl(OwnWatchSpan** out_spans, size_t* out_cap, B26Job* b) {
     if (!out_spans || !out_cap || !pending.count) return 0;
+    if (b) { b->c.pending += pending.count; ++b->c.cpu_runs; }
     if (!pending_merged) {
         const OwnWatchLand first_land = pending.items[0].land;
         void* first_ctx = pending.items[0].ctx;
         int uniform = 1, sorted = 1;
         for (size_t i = 0; i < pending.count; i++) {
             if (pending.items[i].land != first_land || pending.items[i].ctx != first_ctx) uniform = 0;
-            if (i && pending.items[i].cpu < pending.items[i - 1].cpu) sorted = 0;
+            if (i && pending.items[i].cpu < pending.items[i - 1].cpu) {
+                sorted = 0;
+                if (b) ++b->c.cpu_runs;
+            }
         }
+        if (b && !uniform) ++b->c.mixed;
         if (uniform) {
             if (!sorted) qsort(pending.items, pending.count, sizeof *pending.items, watch_span_cmp_cpu);
             size_t merged = 0;
@@ -1481,6 +1555,7 @@ size_t own_watch_pending_prepare_merged(OwnWatchSpan** out_spans, size_t* out_ca
                 pending.count = out_n + 1u;
                 pending_merged = 1;
             } else if (!sorted) {
+                if (b) ++b->c.alias_restore;
                 qsort(pending.items, pending.count, sizeof *pending.items, watch_span_cmp_seq);
             }
         }
@@ -1488,9 +1563,18 @@ size_t own_watch_pending_prepare_merged(OwnWatchSpan** out_spans, size_t* out_ca
     return own_watch_pending_snapshot(out_spans, out_cap);
 }
 
-size_t own_watch_snapshot_live(OwnWatchLiveSpan** out_buf, size_t* out_cap) {
+size_t own_watch_pending_prepare_merged(OwnWatchSpan** out_spans, size_t* out_cap) {
+    return own_watch_pending_prepare_merged_impl(out_spans, out_cap, NULL);
+}
+
+size_t own_watch_pending_prepare_merged_diag(OwnWatchSpan** out_spans, size_t* out_cap, B26Job* b) {
+    return own_watch_pending_prepare_merged_impl(out_spans, out_cap, b);
+}
+
+B26_INLINE size_t own_watch_snapshot_live_impl(OwnWatchLiveSpan** out_buf, size_t* out_cap, B26Job* b) {
     if (!out_buf || !out_cap) return 0;
     pm_lock(&ranges);
+    B26_END(b, snapshot_wait_ns);
     const size_t n = live.count;
     if (n > *out_cap) {
         size_t next_cap = *out_cap ? *out_cap : 64u;
@@ -1510,7 +1594,16 @@ size_t own_watch_snapshot_live(OwnWatchLiveSpan** out_buf, size_t* out_cap) {
     size_t i = 0;
     for (Watch* w = live.head; w; w = w->next) (*out_buf)[i++] = (OwnWatchLiveSpan){w->cpu, w->end - w->cpu, w->gva, w->wseen};
     pm_unlock(&ranges);
+    B26_END(b, snapshot_hold_ns);
     return i;
+}
+
+size_t own_watch_snapshot_live(OwnWatchLiveSpan** out_buf, size_t* out_cap) {
+    return own_watch_snapshot_live_impl(out_buf, out_cap, NULL);
+}
+
+size_t own_watch_snapshot_live_diag(OwnWatchLiveSpan** out_buf, size_t* out_cap, B26Job* b) {
+    return own_watch_snapshot_live_impl(out_buf, out_cap, b);
 }
 
 void own_watch_refresh_wseen(const OwnWatchSpan* spans, size_t count, u32 expected_wseen, u32 new_wseen) {
@@ -1541,10 +1634,11 @@ int own_watch_drop_exact(u64 cpu, u64 size, u64 gva, u32 wseen) {
     return dropped;
 }
 
-size_t own_watch_drop_exact_batch(OwnWatchLiveSpan* spans, size_t count) {
+B26_INLINE size_t own_watch_drop_exact_batch_impl(OwnWatchLiveSpan* spans, size_t count, B26Job* b) {
     if (!spans || !count) return 0;
     size_t dropped_n = 0;
     pm_lock(&ranges);
+    B26_END(b, drop_wait_ns);
     for (size_t i = 0; i < count; i++) {
         const OwnWatchLiveSpan s = spans[i];
         if (!s.size || s.size > UINT64_MAX - s.cpu) continue;
@@ -1552,6 +1646,9 @@ size_t own_watch_drop_exact_batch(OwnWatchLiveSpan* spans, size_t count) {
         if (!w) continue;
         live_unlink_node(w);
         watch_free_locked(w);
+        if (b && (!dropped_n || spans[dropped_n - 1].gva > s.gva ||
+                  (spans[dropped_n - 1].gva == s.gva && spans[dropped_n - 1].size > s.size)))
+            ++b->c.dirty_runs;
         spans[dropped_n++] = s;
     }
     if (dropped_n && !live.head) {
@@ -1559,7 +1656,16 @@ size_t own_watch_drop_exact_batch(OwnWatchLiveSpan* spans, size_t count) {
         if (!landing_active_count) __atomic_store_n(&g_own_watch_any, 0, __ATOMIC_RELEASE);
     }
     pm_unlock(&ranges);
+    B26_END(b, drop_hold_ns);
     return dropped_n;
+}
+
+size_t own_watch_drop_exact_batch(OwnWatchLiveSpan* spans, size_t count) {
+    return own_watch_drop_exact_batch_impl(spans, count, NULL);
+}
+
+size_t own_watch_drop_exact_batch_diag(OwnWatchLiveSpan* spans, size_t count, B26Job* b) {
+    return own_watch_drop_exact_batch_impl(spans, count, b);
 }
 
 void own_watch_cancel(void) {

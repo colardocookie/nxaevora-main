@@ -7,6 +7,7 @@
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/runtime/platform/log.h"
 #include <assert.h>
+#include "nx/w26_bridge.h"
 #include <stdlib.h>
 #ifndef _WIN32
 #include <sched.h>
@@ -1334,6 +1335,50 @@ static void wave17_16b_line_filter_and_fp_split(void) {
 static WDiag diag;
 static uint64_t diag_clock(void) { static uint64_t ns; return ns += 1000000; }
 static unsigned diag_current(void) { return W_HOST; }
+static void bridge_report(void) {
+    B26Job job = {.now = diag_clock, .serial = 42};
+    B26Window w = {0};
+    char line[2047];
+    for (unsigned i = 0; i < 1024; ++i) assert(b26_sample(i) == (i % 32 == i / 32));
+    b26_mark(&job, NULL);
+    b26_mark(&job, &job.c.root_ns);
+    b26_fold(&w, &job, 12, 1);
+    b26_fold(&w, NULL, 13, 1);
+    job.c.budget = 1;
+    b26_fold(&w, &job, 14, 0);
+    job.c.dirty = 1;
+    b26_fold(&w, &job, 15, 1);
+    assert(w.jobs == 4 && w.accepted == 3 && w.sampled == 1 && w.bad == 1 && w.failed_budget == 1);
+    assert(w.c.root_ns == 1000000 && w.first == 42 && w.last == 42);
+    assert(b26_format(line, sizeof line, &w, 1, 0) && strstr(line, "present=1 jobs=4 accepted=3 rejected=1 "));
+    assert(strstr(line, "root_ns=1000000 ") && strstr(line, "last_frame=15 "));
+    assert(!b26_format(line, 12, &w, 0, 0));
+    memset(&w, 255, sizeof w);
+    assert(b26_format(line, sizeof line, &w, 0, 0) && strstr(line, " part=ser "));
+    assert(b26_format(line, sizeof line, &w, 0, 1) && strstr(line, " part=sync "));
+    assert(b26_format(line, sizeof line, &w, 0, 2) && strstr(line, " part=pub "));
+    job.last = UINT64_MAX;
+    b26_mark(&job, NULL);
+    assert(job.bad);
+
+    B26Job b = {.now = diag_clock};
+    OwnWatchSpan* spans = NULL;
+    size_t cap = 0;
+    b26_mark(&b, NULL);
+    for (int k = 0; k < 5; k++) {
+        u64 cpu = 0x800000u + (k == 2 ? 512u : k >= 3 ? 32u : 0u);
+        own_watch_begin();
+        own_watch_write(cpu, k >= 3 ? 32u : 128u, cpu + (k == 4 ? 8192u : 4096u), w16_land, NULL);
+        assert(own_watch_pending_prepare_merged_diag(&spans, &cap, &b) == 1);
+        assert(own_watch_publish_diag(10u + k, NULL, NULL, &b) == (size_t)(k != 1));
+    }
+    assert(b.c.pending == 5 && b.c.exact == 1 && b.c.disjoint == 1);
+    assert(b.c.same == 1 && b.c.diff == 1 && b.c.splits == 1 && b.c.removes == 0);
+    assert(b.c.ranges_wait_ns && b.c.ranges_hold_ns && !b.bad);
+    free(spans);
+    own_watch_flush();
+}
+
 int main(void) {
     w_watch = &diag;
     diag.now = diag_clock;
@@ -1363,5 +1408,6 @@ int main(void) {
     wave14_bridge_own_watch();
     wave16_line_filter_and_landing();
     wave17_16b_line_filter_and_fp_split();
+    bridge_report();
     return 0;
 }

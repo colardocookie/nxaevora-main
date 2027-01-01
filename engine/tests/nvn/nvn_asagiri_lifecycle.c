@@ -104,6 +104,8 @@ static char* fixture_env(const char* key) {
     if (p2_test_mode == 2) return !strcmp(key, "SNX_ARCEUS_ASAGIRI_TEXEL_DEFER") ? (char*)p2_value : NULL;
     if (!p2_test_mode) return getenv(key);
     if (p2_switch && !strcmp(key, p2_switch)) return (char*)p2_value;
+    if (p2_test_mode == 4 && !strcmp(key, "SNX_ARCEUS_ASAGIRI_W26_BRIDGE_DIAG")) return "1";
+    if (p2_test_mode == 4 && !strcmp(key, "SNX_ARCEUS_W25_COUNT")) return NULL;
     if (!strcmp(key, "SNX_ARCEUS_ASAGIRI_PROFILE") || !strcmp(key, "SNX_ARCEUS_PERF_TIMES") ||
         !strcmp(key, p2_test_mode == 3 ? "SNX_ARCEUS_W26_JOIN" : "SNX_ARCEUS_W25_COUNT")) return "1";
     return NULL;
@@ -624,6 +626,34 @@ static void test_max_anisotropy(void) {
 }
 #endif
 
+static void test_bridge_start(void) {
+    const char* keys[] = {"SNX_ARCEUS_ASAGIRI_W26_BRIDGE_DIAG", "SNX_ARCEUS_ASAGIRI_W26_BRIDGE_DIAG",
+                          "ASAGIRI_WW_BUFFERS", "SNX_ARCEUS_ASAGIRI_W26_STAGE_DIAG", "SNX_ARCEUS_W26_JOIN",
+                          "SNX_ARCEUS_PERF_TIMES", "SNX_ARCEUS_ASAGIRI_PROFILE", "SNX_ARCEUS_ASAGIRI_LAZY_WATCH"};
+    const char* values[] = {"0", "1 ", "1", "1", "1", "0", "0", "1"};
+    p2_test_mode = 4;
+    g_nvn_asagiri_lazy_watch = 2;
+    for (unsigned i = 0; i < sizeof keys / sizeof *keys; ++i) {
+        p2_switch = keys[i];
+        p2_value = values[i];
+        setup_start_mocks();
+        CHECK(nvn_asagiri_start() && !bridge_diag.on);
+        nvn_asagiri_shutdown();
+    }
+    p2_switch = NULL;
+    for (int i = 0; i < 2; ++i) {
+        setup_start_mocks();
+        CHECK(nvn_asagiri_start() && bridge_diag.on == (ASAGIRI_INTERFACE_VERSION >= 5u));
+        CHECK(!bridge_diag.ordinal[0] && !bridge_diag.windows[0].jobs);
+        bridge_diag.ordinal[0] = 5;
+        bridge_diag.windows[0].jobs = 1;
+        nvn_asagiri_shutdown();
+        CHECK(!bridge_diag.on);
+    }
+    g_nvn_asagiri_lazy_watch = 0;
+    p2_test_mode = 0;
+}
+
 int main(void) {
     set_vulkan_handles();
     test_native_off();
@@ -638,6 +668,7 @@ int main(void) {
 #if ASAGIRI_INTERFACE_VERSION >= 6u
     test_max_anisotropy();
 #endif
+    test_bridge_start();
     test_shutdown_timeout();
     if (failures) {
         printf("%d failures\n", failures);

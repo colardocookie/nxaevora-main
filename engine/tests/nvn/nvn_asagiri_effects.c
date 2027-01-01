@@ -121,6 +121,7 @@ const u64 vfog_shaft_apply_spv_size = sizeof vfog_shaft_apply_spv;
 /* The real synthetic-op emitters of nvn_cmdlist.c; the list store stays mocked above. */
 #define nvn_asagiri_serialize_list test_cmdlist_serialize_list_unused
 #define nvn_asagiri_serialize_list_segs test_cmdlist_serialize_list_segs_unused
+#define nvn_asagiri_serialize_list_segs_diag test_cmdlist_serialize_list_segs_diag_unused
 #define nvn_asagiri_buffer_free test_cmdlist_buffer_free
 #define nvn_list_find test_cmdlist_list_find_unused
 #define g_nvn_asagiri_native test_cmdlist_asagiri_native_unused
@@ -128,6 +129,8 @@ extern int g_nvn_asagiri_native;
 const NvnOpList* nvn_list_find(const NvnListStore* store, uint64_t handle);
 int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                const NvnAsagiriSerializer* ser);
+int nvn_asagiri_serialize_list_segs_diag(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
+                                         const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink, struct B26Job* b);
 int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                     const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink);
 void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer);
@@ -141,6 +144,7 @@ void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer);
 #undef nvn_list_find
 #undef nvn_asagiri_buffer_free
 #undef nvn_asagiri_serialize_list_segs
+#undef nvn_asagiri_serialize_list_segs_diag
 #undef nvn_asagiri_serialize_list
 
 static int buffer_append(NvnAsagiriBuffer* out, uint32_t code, const void* raw, uint32_t raw_bytes,

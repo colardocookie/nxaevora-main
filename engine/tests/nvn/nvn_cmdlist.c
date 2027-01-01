@@ -1482,7 +1482,9 @@ static void test_asagiri_serialize_list_segs(void) {
     NvnAsagiriWireSeg stack_segs[16];
     NvnAsagiriSegSink sink = {.items = stack_segs, .stack_items = stack_segs, .cap = 16, .pin_store = &s,
                               .allow_split = 1};
-    CHECK(nvn_asagiri_serialize_list_segs(&scratch, &root, root.side, &seg_ser, &sink) == 1);
+    B26Job b = {0};
+    CHECK(nvn_asagiri_serialize_list_segs_diag(&scratch, &root, root.side, &seg_ser, &sink, &b) == 1);
+    CHECK(b.c.calls == 5 && b.c.small && b.c.tex_slices && b.max_depth);
     /* Expect 5 segments: inline(prefix), pinned(ha), inline(htiny+htex+mid_pre), pinned(hb), inline(mid_post+suffix). */
     CHECK(sink.count == 5u);
     CHECK(sink.items[0].pinned == NULL && sink.items[0].handle == 0 && sink.items[0].length == 24u);
@@ -1656,7 +1658,9 @@ static void test_wave14_bake_and_chunks(void) {
                                .root_handle = h_root, .snap_tex_epoch = 6u,
                                .validate_items = stack_val, .stack_validate_items = stack_val,
                                .validate_count = 0, .validate_cap = 16};
-    CHECK(nvn_asagiri_serialize_list_segs(&seg_scratch, pub_root, pub_root->side, &ser2, &sink) == 1);
+    B26Job chunk_job = {0};
+    CHECK(nvn_asagiri_serialize_list_segs_diag(&seg_scratch, pub_root, pub_root->side, &ser2, &sink, &chunk_job) == 1);
+    CHECK(chunk_job.c.calls == 1 && chunk_job.c.comparisons == 2);
     CHECK(sink.validate_count == 2u);
     for (uint32_t k = 0; k < sink.count; k++)
         if (sink.items[k].handle) nvn_list_unref(&s, sink.items[k].handle);
