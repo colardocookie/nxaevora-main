@@ -164,6 +164,17 @@ static void multi(void) {
     k.clock.retire--;
     k.frame_values[4]++;
     CHECK(!vk_stage_memo_hit(&m, &k));
+    k.frame_values[4]--;
+    k.frame_values[5]++;
+    CHECK(!vk_stage_memo_hit(&m, &k));
+    k.frame_values[5]--;
+    k.frame_values[6]++;
+    CHECK(!vk_stage_memo_hit(&m, &k));
+    k.frame_values[6]--;
+    k.frame_values[7]++;
+    CHECK(!vk_stage_memo_hit(&m, &k));
+    k.frame_values[7]--;
+    CHECK(vk_stage_memo_hit(&m, &k));
 }
 
 int main(void) {

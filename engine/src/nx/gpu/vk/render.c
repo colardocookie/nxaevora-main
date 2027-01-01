@@ -2083,6 +2083,9 @@ static void stage_frame_values(u32 values[8]) {
     memcpy(values, f, sizeof f);
 }
 
+_Static_assert(sizeof (((VkStageMemoKey*)0)->frame_values) >= 8 * sizeof (u32),
+               "VkStageMemoKey.frame_values must hold all 8 values of stage_frame_values");
+
 static int frame_consts(VkBuffer* buf, u64* off) {
     static u64 frame = ~0ull, o;
     static VkBuffer b;
@@ -2103,6 +2106,7 @@ static int frame_consts(VkBuffer* buf, u64* off) {
             memcpy(bls, values + 1, sizeof bls);
             memcpy(bls_foliage, values + 5, 3 * sizeof bls_foliage[0]);
         }
+        vk_foliage_set_staged_on(vk_foliage_on() ? 1 : 0);
         memcpy(p, rs, 16);
         memcpy(p + 16, bls, 16);
         memcpy(p + 32, bls_foliage, 16);

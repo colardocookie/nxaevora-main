@@ -993,4 +993,21 @@ static inline float bls_foliage_back(const float N[3], const float V[3], const f
     return powf(facing, BLS_FOLIAGE_POWER) + BLS_FOLIAGE_TRANSMISSION * transmission;
 }
 
+/* The second lit variant's foliage debug grey for a view: view 1 the class mask, view 2 the clamped back light of a
+   foliage pixel, and views 3 and 4 black (0) because the variant has no sun shadow mask slot 0xC. */
+static inline float bls_foliage_debug_grey_second(uint32_t fmode, uint32_t id, float back) {
+    if (fmode == 1u) {
+        if (bls_foliage_is_leaf(id)) return 1.0f;
+        if (bls_foliage_is_grass(id)) return 0.5f;
+        return 0.0f;
+    }
+    if (!bls_foliage_is_leaf(id) && !bls_foliage_is_grass(id)) return 0.0f;
+    if (fmode == 2u) {
+        if (!(back > 0.0f)) return 0.0f;
+        if (back > 1.0f) return 1.0f;
+        return back;
+    }
+    return 0.0f;
+}
+
 #endif

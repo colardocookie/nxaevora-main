@@ -14,6 +14,10 @@ extern const u64 foliage_apply_spv_size;
 
 /* 1 when the setting runs the pass this frame. */
 int vk_foliage_on(void);
+/* Sets the foliage_on value staged into frame_consts. Called by frame_consts in render.c when it writes the buffer. */
+void vk_foliage_set_staged_on(int on);
+/* The foliage_on value staged into frame_consts, so the cancellation and the shader use the same value. */
+int vk_foliage_staged_on(void);
 /* The foliage light strength of this frame, held to 0..2 (0.80 for a NaN). Read atomically. */
 float vk_foliage_strength(void);
 /* The foliage debug view of this frame, 0 to 4, 0 when the value is out of range. Read atomically. */

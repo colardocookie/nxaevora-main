@@ -142,6 +142,18 @@ int vk_foliage_on(void) {
     return __atomic_load_n(&g_settings.foliage_light, __ATOMIC_RELAXED) != 0;
 }
 
+/* The foliage_on value staged into frame_consts, set by frame_consts in render.c when it writes the buffer.
+   vk_foliage_after_substitute reads this so the cancellation and the shader use the same value. */
+static int g_staged_foliage_on = 0;
+
+void vk_foliage_set_staged_on(int on) {
+    g_staged_foliage_on = on;
+}
+
+int vk_foliage_staged_on(void) {
+    return g_staged_foliage_on;
+}
+
 float vk_foliage_strength(void) {
     float value;
     __atomic_load((const float*)&g_settings.foliage_light_strength, &value, __ATOMIC_RELAXED);
@@ -717,7 +729,7 @@ void vk_foliage_before(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n, 
 }
 
 void vk_foliage_after_substitute(const VkSh* fs) {
-    if (!foliage_skip_separate(vk_foliage_on(), vk_bls_first_lit_program(fs))) return;
+    if (!foliage_skip_separate(vk_foliage_staged_on(), vk_bls_first_lit_program(fs))) return;
     g_foliage.have_lit = 0;
     g_foliage.ran_frame = 1;
     g_foliage.had_match = 1;

@@ -912,6 +912,26 @@ static void test_foliage_formula(void) {
     assert(bls_foliage_back(leaf_n, leaf_v, NULL, 13u) == 0.0f);
 }
 
+/* The second variant's foliage debug grey: view 1 leaf 1, grass 0.5, other 0; view 2 clamped back for foliage;
+   views 3 and 4 give 0 for every id, and off or out-of-range views give 0. */
+static void test_foliage_debug_grey_second(void) {
+    assert(bls_foliage_debug_grey_second(1u, 13u, 0.0f) == 1.0f);
+    assert(bls_foliage_debug_grey_second(1u, 17u, 0.0f) == 1.0f);
+    assert(bls_foliage_debug_grey_second(1u, 19u, 0.0f) == 0.5f);
+    assert(bls_foliage_debug_grey_second(1u, 2u, 0.0f) == 0.0f);
+    assert(bls_foliage_debug_grey_second(2u, 13u, 0.625f) == 0.625f);
+    assert(bls_foliage_debug_grey_second(2u, 15u, 1.5f) == 1.0f);
+    assert(bls_foliage_debug_grey_second(2u, 13u, -0.5f) == 0.0f);
+    assert(bls_foliage_debug_grey_second(2u, 13u, NAN) == 0.0f);
+    assert(bls_foliage_debug_grey_second(2u, 2u, 0.5f) == 0.0f);
+    for (uint32_t id = 0; id < 64u; ++id) {
+        assert(bls_foliage_debug_grey_second(3u, id, 0.5f) == 0.0f);
+        assert(bls_foliage_debug_grey_second(4u, id, 0.5f) == 0.0f);
+    }
+    assert(bls_foliage_debug_grey_second(0u, 13u, 0.5f) == 0.0f);
+    assert(bls_foliage_debug_grey_second(5u, 13u, 0.5f) == 0.0f);
+}
+
 int main(void) {
     test_slots();
     test_iface();
@@ -931,6 +951,7 @@ int main(void) {
     test_foliage_ids_and_weights();
     test_foliage_strength_clamp();
     test_foliage_formula();
+    test_foliage_debug_grey_second();
     test_luma();
     test_tint();
     test_hemi_weight();

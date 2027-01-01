@@ -455,9 +455,8 @@ vec3 bls_contact_debug(vec3 base, float shadow_f, float shadow_direct) {
     return mix(base * 0.25 + vec3(0.0, 0.0, 0.5 * game), vec3(1.0, 0.0, 0.0), added);
 }
 
-#if !BLS_LIT_SECOND
-// The foliage light folded into the first lit variant: the shape, weights and ids of foliage_math.h and
-// foliage_apply.frag. The host helper bls_foliage_back in bls_math.h is the reference for the tests.
+// The foliage light ids, weights and back-light terms folded into the lit variants: the shape and ids of
+// foliage_math.h and foliage_apply.frag. The host helper bls_foliage_back in bls_math.h is the reference for tests.
 const float BLS_FOLIAGE_DISTORTION = 0.2;
 const float BLS_FOLIAGE_POWER = 6.0;
 const float BLS_FOLIAGE_TRANSMISSION = 0.5;
@@ -479,7 +478,6 @@ bool bls_foliage_is_leaf(uint mat_id) {
 bool bls_foliage_is_grass(uint mat_id) {
     return mat_id == BLS_FOLIAGE_ID_GRASS_A || mat_id == BLS_FOLIAGE_ID_GRASS_B;
 }
-#endif
 
 void main() {
     // spec 4: the screen UV, from the fragment's NDC and the bank-3 scale.
@@ -824,7 +822,38 @@ void main() {
         float gate = nmin(2.0 * a4, 1.0) * f2 * (1.0 - tc * tc * (3.0 - 2.0 * tc));
         out_rgb = lerp3(fogged, C.rgb * cov, gate);
     }
-#if !BLS_LIT_SECOND
+#if BLS_LIT_SECOND
+    // The second variant has no slot 0xC, so views 3 (shadow mask) and 4 (light) show black. Views 1 and 2 work.
+    if (render_scale.scale[2].x > 0.5) {
+        const uint fmode = uint(render_scale.scale[2].z + 0.5);
+        if (fmode >= 1u && fmode <= 4u) {
+            const uint mat_id = id & BLS_FOLIAGE_ID_BITS;
+            const bool is_leaf = bls_foliage_is_leaf(mat_id);
+            const bool is_grass = bls_foliage_is_grass(mat_id);
+            float grey = 0.0;
+            if (fmode == 1u) {
+                grey = is_leaf ? 1.0 : (is_grass ? 0.5 : 0.0);
+            } else if (is_leaf || is_grass) {
+                if (fmode == 2u) {
+                    const vec3 T = -L;
+                    const bool has_view = depth > 0.0 && abs(w) > BLS_FOLIAGE_EPSILON && Vlen > BLS_FOLIAGE_EPSILON;
+                    vec3 Nf = N;
+                    if (is_leaf && has_view && dot(Nf, Vv) < 0.0) Nf = -Nf;
+                    const vec3 half_dir = -T + Nf * BLS_FOLIAGE_DISTORTION;
+                    const float half_len = length(half_dir);
+                    const bool has_half = half_len > BLS_FOLIAGE_EPSILON;
+                    const vec3 Hf = has_half ? half_dir / half_len : vec3(0.0);
+                    const float lobe =
+                        (has_view && has_half) ? pow(clamp(dot(Vv, -Hf), 0.0, 1.0), BLS_FOLIAGE_POWER) : 0.0;
+                    const float transmission = (has_view && has_half) ? clamp(dot(Nf, T), 0.0, 1.0) : 0.0;
+                    grey = clamp(lobe + BLS_FOLIAGE_TRANSMISSION * transmission, 0.0, 1.0);
+                }
+                // Views 3 and 4 need slot 0xC and stay black.
+            }
+            out_rgb = vec3(grey);
+        }
+    }
+#else
     // The foliage light folded into the first lit variant, after the fog and cookie and before the contact debug view.
     if (render_scale.scale[2].x > 0.5) {
         const uint mat_id = id & BLS_FOLIAGE_ID_BITS;

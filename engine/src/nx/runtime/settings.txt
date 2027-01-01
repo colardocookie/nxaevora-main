@@ -348,7 +348,8 @@ setting Foliage light
     menu Adds a small back light to thin leaves and grass when the sun is behind them.
     help Adds a small back light to thin leaves and grass when the sun is behind them, before the effects, the water
     help and the menus are drawn. When better_lighting is On it folds into the BLS lit pass; otherwise one fullscreen
-    help pass reads the scene colour inputs.
+    help pass reads the scene colour inputs. The fold-in does not apply when a BLS debug view 1 to 7 is selected,
+    help when the second lit variant draws, or in Asagiri mode; the separate pass stays the fallback there.
 setting Foliage light strength
     key foliage_light_strength
     group Subsurface scattering

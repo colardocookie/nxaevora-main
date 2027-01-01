@@ -31,7 +31,7 @@ The hook keeps one capture for each frame: the first lit draw of the frame that 
 
 When a later draw in a later pass uses the same colour target 0 and the same depth as the captured lit draw, the hook records the foliage pass before that draw. A frame gets at most one pass. The pass draws one triangle that covers the scene. It ends the game's open render pass, and the game's next draw sets its state again.
 
-When `better_lighting` is On and the host first lit program (`g_bls_lit.sh`) actually draws, `vk_foliage_after_substitute` in `render.c` cancels the capture: `foliage_skip_separate` is true, so the separate pass is skipped and the frame counts a match. This holds when the BLS debug view is Off or Contact shadows (view 8). The separate pass stays the fallback when `better_lighting` is Off, the interface check refuses, one of the BLS debug views 1 to 7 is chosen, the second lit variant draws, the draw has a variant key, or in Asagiri mode (`bls_foliage_folded` is 0 today).
+When `better_lighting` is On and the host first lit program (`g_bls_lit.sh`) actually draws, `vk_foliage_after_substitute` in `render.c` cancels the capture: `foliage_skip_separate` is true, so the separate pass is skipped and the frame counts a match. This holds when the BLS debug view is Off or Contact shadows (view 8). The separate pass stays the fallback when `better_lighting` is Off, the interface check refuses, one of the BLS debug views 1 to 7 is chosen, the draw has a variant key, or in Asagiri mode (`bls_foliage_folded` is 0 today). The second lit variant (`BLS_LIT_SECOND`) has no folded foliage code, so pixels it draws do not get the folded light; this does not trigger the separate pass, because the capture accepts only the first lit hash and an earlier folded first-lit draw sets `ran_frame`, which prevents a later injection.
 
 When a frame gets no pass, the hook writes one line with the reason, and it writes a new line only when the reason changes. The reasons are these.
 
@@ -80,12 +80,14 @@ The debug pass draws every pixel of the scene, not only the leaves and the grass
 
 With `better_lighting` On, `bls_debug_view` takes part in the precedence. For Contact shadows (view 8), the contact debug override in `bls_lit.frag` runs after the folded foliage debug grey, so the contact shadows view wins over `foliage_debug_view`. For the BLS debug views 1 to 7, BLS draws its own debug program and the separate foliage pass still runs as fallback; when `foliage_debug_view` is not Off, the separate foliage debug pass replaces the scene colour after the lit draw.
 
+With `better_lighting` On and `foliage_light` On, both lit variants of `bls_lit.frag` apply `foliage_debug_view`. The first variant applies views 1 to 4. The second variant (`BLS_LIT_SECOND`) applies view 1 (mask) and view 2 (back light). It has no slot `0xC` (the sun shadow mask), so view 3 (shadow) and view 4 (light) write black (0) on the second variant.
+
 ## Limits and open points
 
 - The pass applies no fog fade. The AO pass fades its result with the fog of the lit draw, as [the fog fade](ambient-occlusion.md#the-fog-fade) describes. The foliage light is added after the lit draw's fog, and the pass does not fade it with that fog. Whether this shows in a run is not checked.
 - The camera direction uses the camera point from bank 4. The AO pass uses the same word as the reference point of its fog fade. It is not proven that this word is the camera position, as the AO spec states.
 - The grass gets almost no back light, because its normal is a constant up normal.
-- The host test `foliage_math` in `engine/tests/foliage_math.c` covers the masks, the material id, the class weights, the viewport check, the bank sizes, the sun vector, the injection rule, the capture compare, the stats period, the light check, the debug mode, the separate-pass skip and the Asagiri post gate. The host test `bls_math` in `engine/tests/bls_math.c` covers the folded ids, weights, strength clamp and formula. The shader and the GPU passes have no host test.
+- The host test `foliage_math` in `engine/tests/foliage_math.c` covers the masks, the material id, the class weights, the viewport check, the bank sizes, the sun vector, the injection rule, the capture compare, the stats period, the light check, the debug mode, the separate-pass skip and the Asagiri post gate. The host test `bls_math` in `engine/tests/bls_math.c` covers the folded ids, weights, strength clamp, formula and second-variant debug grey. The shader and the GPU passes have no host test.
 
 ## Current state
 
