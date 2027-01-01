@@ -101,6 +101,10 @@ static const char* p2_switch;
 static const char* p2_value;
 static int p2_test_mode;
 static unsigned bridge_pair;
+static const char* const host_trials[] = {
+    "ASAGIRI_W26_PIN_VIEW", "SNX_ARCEUS_ASAGIRI_W26_PIN_VIEW",
+    "ASAGIRI_W26_STAGE_FAST", "SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST",
+};
 static char* fixture_env(const char* key) {
     if (p2_test_mode == 2) return !strcmp(key, "SNX_ARCEUS_ASAGIRI_TEXEL_DEFER") ? (char*)p2_value : NULL;
     if (!p2_test_mode) return getenv(key);
@@ -558,6 +562,15 @@ static void test_p2_start(void) {
     diag.on = 0;
     diag.now = fixture_clock;
     p2_test_mode = 3;
+    for (unsigned i = 0; i < sizeof host_trials / sizeof *host_trials; ++i) {
+        p2_switch = host_trials[i];
+        p2_value = "0";
+        CHECK(w26_requested() == 1);
+        p2_value = "1";
+        setup_start_mocks();
+        CHECK(nvn_asagiri_start() && !diag.on && !diag.p2);
+        nvn_asagiri_shutdown();
+    }
     p2_switch = "SNX_ARCEUS_W26_JOIN";
     p2_value = "1 ";
     setup_start_mocks();
@@ -724,6 +737,22 @@ static void test_bridge_start(void) {
         CHECK(!g_asagiri_scratch_keep && !g_pending_radix);
     }
     bridge_pair = 3;
+    for (unsigned i = 0; i < sizeof host_trials / sizeof *host_trials; ++i) {
+        p2_switch = host_trials[i];
+        p2_value = "1";
+        p2_test_mode = 4;
+        setup_start_mocks();
+        CHECK(nvn_asagiri_start() && !bridge_diag.on);
+        nvn_asagiri_shutdown();
+        p2_test_mode = 7;
+        setup_start_mocks();
+        CHECK(nvn_asagiri_start() && !g_asagiri_scratch_keep && !g_pending_radix);
+        nvn_asagiri_shutdown();
+        p2_value = "0";
+        setup_start_mocks();
+        CHECK(nvn_asagiri_start() && (g_asagiri_scratch_keep && g_pending_radix) == (ASAGIRI_INTERFACE_VERSION == 5u));
+        nvn_asagiri_shutdown();
+    }
     const struct { const char *key, *value; } veto[] = {
         {"SNX_ARCEUS_ASAGIRI_W26_BRIDGE_DIAG", "1"}, {"SNX_ARCEUS_W26_JOIN", "1"},
         {"SNX_ARCEUS_W25_COUNT", "1"}, {"SNX_ARCEUS_W24_CV", "1"},
