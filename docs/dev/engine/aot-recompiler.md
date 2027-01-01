@@ -48,6 +48,12 @@ subnormal result still use the helper. The emitter also handles scalar FRINTN, F
 on hosts with native rounding. The fast paths preserve FPSR flags. A fused result that rounds to zero
 can still signal underflow, so an uncertain cancellation goes to the helper.
 
+On x86 with AVX and F16C, FCVT and FCVTL widen finite IEEE halves exactly, including subnormals.
+FCVT and FCVTN narrow signed zeros and single-precision magnitudes from 2^-14 through 65504 when
+the guest rounds to nearest-even. The instruction selects that mode independently of the host.
+Discarded fraction bits set the guest inexact flag. Other inputs use the conversion helper, as does
+the whole vector if any lane needs it.
+
 CNTPCT_EL0 and CNTVCT_EL0 call the same runtime clock without spilling promoted guest registers.
 Both read zero if the clock is absent.
 

@@ -442,7 +442,12 @@ static void fp_round_int(SnxIr* ir, const SnxA64Args* a, int rm, unsigned intsiz
    above the smallest normal, or the double was a zero */
 static void fp_convert(SnxIr* ir, const SnxA64Args* a, unsigned from, unsigned to) {
     V n = fp_reg(ir, (unsigned)a->rn, from), r;
-    if (from == 32 && to == 64) {
+    if (ir->features->f16c && ((from == 16 && to == 32) || (from == 32 && to == 16))) {
+        Split s;
+        V ok, inexact, fast = f16c_convert(ir, n, from, &ok, &inexact);
+        split_begin(ir, ok, fast, inexact, &s);
+        r = split_end(ir, &s, call_convert(ir, n, from, to, fpcr_rmode(ir)));
+    } else if (from == 32 && to == 64) {
         V ok = both(ir, LLVMBuildNot(B, is_nan(ir, 32, n), ""), unflushed(ir, 32, n)), fast;
         Split s;
         fast = as_bits(ir, widen(ir, as_float(ir, n, 32)), 64);

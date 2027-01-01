@@ -18,7 +18,7 @@
 #define FPCR_RP   (1u << 22) /* RMode: towards plus infinity */
 #define FPSR_IXC  (1u << 4)
 
-enum { ORDINARY, FUSED, CANCEL, ESTIMATE, ROUND };
+enum { ORDINARY, FUSED, CANCEL, ESTIMATE, ROUND, WIDEN, NARROW };
 typedef struct {
     const char* name;
     u32 word;
@@ -37,6 +37,8 @@ static const Insn g_insns[] = {
     {"FRECPE S", 0x5EA1D820u, 0, ESTIMATE}, {"FRSQRTE 4S", 0x6EA1D820u, 0, ESTIMATE},
     {"FRINTN S", 0x1E244020u, 0, ROUND}, {"FRINTP D", 0x1E64C020u, 1, ROUND},
     {"FRINTM S", 0x1E254020u, 0, ROUND}, {"FRINTZ D", 0x1E65C020u, 1, ROUND},
+    {"FCVT S,H", 0x1EE24020u, 0, WIDEN}, {"FCVTL 4S", 0x0E217820u, 0, WIDEN},
+    {"FCVT H,S", 0x1E23C020u, 0, NARROW}, {"FCVTN 4H", 0x0E216820u, 0, NARROW},
 };
 #define NINSNS (sizeof(g_insns) / sizeof(g_insns[0]))
 
@@ -70,6 +72,7 @@ static LLVMValueRef probe(SnxIr* ir, LLVMValueRef step, const Insn* insn, u32 fp
     unsigned long long a = insn->dbl ? 0x3FF8000000000000ull : 0x3FC000003FC00000ull;
     unsigned long long b = insn->dbl ? 0x4002000000000000ull : 0x4010000040100000ull;
     unsigned v, half;
+    if (insn->kind == WIDEN) a = 0x3E003E003E003E00ull;
     if (insn->kind == CANCEL) a = 0xBF800000BF800000ull; /* -1 * 2.25 + 2.25 */
     LLVMPositionBuilderAtEnd(ir->b, LLVMAppendBasicBlockInContext(ir->ctx, fn, "entry"));
     c = LLVMBuildAlloca(ir->b, LLVMArrayType(ir->t_i8, (unsigned)sizeof(CPU)), "c");
@@ -128,6 +131,7 @@ int main(void) {
             size_t at;
             probes[k][i] = NULL;
             if ((g_insns[i].kind == FUSED || g_insns[i].kind == CANCEL) && !fma) continue;
+            if ((g_insns[i].kind == WIDEN || g_insns[i].kind == NARROW) && !s.ir->features->f16c) continue;
             if (g_insns[i].kind == ROUND && !s.ir->features->aarch64 &&
                 !(s.ir->features->x86 && s.ir->features->sse42)) continue;
             at = llvm_steps_add(&s, g_insns[i].word, 0x1000, 0);
@@ -150,7 +154,8 @@ int main(void) {
     for (k = 0; k < NCASES; ++k)
         for (i = 0; i < NINSNS; ++i) {
             unsigned n;
-            int fast = g_cases[k].fast || g_insns[i].kind == ROUND || g_insns[i].kind == ESTIMATE;
+            int fast = g_cases[k].fast || g_insns[i].kind == ROUND ||
+                       g_insns[i].kind == ESTIMATE || g_insns[i].kind == WIDEN;
             if (!probes[k][i]) continue;
             first[0] = 0;
             n = calls(probes[k][i], first, sizeof(first));

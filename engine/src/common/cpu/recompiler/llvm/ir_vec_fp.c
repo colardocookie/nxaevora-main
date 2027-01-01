@@ -647,6 +647,12 @@ static V convert(SnxIr* ir, unsigned from, unsigned to, int odd, V a) {
     unsigned lanes = ir_vec_count(a);
     o.p1 = to;
     o.rm = odd ? ir_i32(ir, 5) : fpcr_rmode(ir);
+    if (ir->features->f16c && !odd && ((from == 16 && to == 32) || (from == 32 && to == 16))) {
+        Split s;
+        V ok, inexact, fast = f16c_convert(ir, a, from, &ok, &inexact);
+        split_begin(ir, NULL, ok, fast, inexact, &s);
+        return split_end(ir, &s, map(ir, &o, a, NULL, NULL, to));
+    }
     if (from == 32 && to == 64) {
         Split s;
         V wide = as_bits(ir, widen_f(ir, as_float(ir, a, 32)), 64);

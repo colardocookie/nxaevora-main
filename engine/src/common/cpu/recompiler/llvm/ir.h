@@ -67,7 +67,7 @@ enum {
    on them is gated on the architecture */
 typedef struct {
     int x86;                                          /* x86-64 target: x86 intrinsics are available at all */
-    int sse42, crc32, pclmul, aes, sha_ni, gfni, fma; /* x86 extensions */
+    int sse42, crc32, pclmul, aes, sha_ni, gfni, fma, f16c; /* x86 extensions */
     int avx2, avx512bw, avx512vl, avx512bitalg;
     int aarch64;           /* AArch64 target: AArch64 intrinsics are available at all */
     int arm_aes, arm_sha2; /* AArch64 crypto extensions (PMULL comes with AES) */
