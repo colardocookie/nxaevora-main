@@ -395,11 +395,14 @@ static void relax(SnxIr* ir, unsigned width, Fast* f) {
 /* SNX_FP_* of a and b (lanes of width) */
 static V binary(SnxIr* ir, unsigned op, unsigned width, V a, V b) {
     LaneOp o = op_binary(width, op);
-    if (width != 16 && op <= SNX_FP_MULX && op != SNX_FP_ABD) {
+    if (width != 16 && (op <= SNX_FP_MULX || op == SNX_FP_ABD)) {
         Fast f;
         Split s;
         BinaryResidual residual;
-        fast_binary(ir, op, width, a, b, &f, &residual);
+        /* FABD takes the magnitude after rounding. Keep the signed difference for TwoSum
+           and pass the original operation to the helper for NaN processing. */
+        fast_binary(ir, op == SNX_FP_ABD ? SNX_FP_SUB : op, width, a, b, &f, &residual);
+        if (op == SNX_FP_ABD) f.value = magnitude(ir, width, f.value);
         relax(ir, width, &f);
         split_with_error(ir, f.quick, f.ok, f.value, NULL,
                          snx_ir_fpsr_exact() && residual.result ? &residual : NULL, &s);
@@ -556,17 +559,17 @@ static V compare(SnxIr* ir, unsigned cmp, unsigned width, V a, V b, int abs) {
 }
 
 /* FRINT[NPMZA] (rm 0-4), FRINTX and FRINTI (rm RM_FPCR; exact: FRINTX's IXC). The host's rounding instructions
-   give the encoding's modes exactly for every lane but a NaN or a flushed denormal, and raise nothing (ties away
-   from zero only on AArch64) */
+   give the encoding's modes exactly for every lane but a NaN or a flushed denormal, and raise nothing */
 static V round_lanes(SnxIr* ir, unsigned width, unsigned rm, unsigned exact, V a) {
     LaneOp o = op_simple(H_ROUND, width);
     o.p1 = exact;
     o.rm = rm == RM_FPCR ? fpcr_rmode(ir) : ir_i32(ir, rm);
-    if (width != 16 && rm < RM_FPCR && host_round(ir) && (rm != 4 || ir->features->aarch64)) {
-        static const char* const names[] = {"llvm.roundeven", "llvm.ceil", "llvm.floor", "llvm.trunc", "llvm.round"};
-        V fa = as_float(ir, a, width), r = ir_intrinsic(ir, names[rm], LLVMTypeOf(fa), &fa, 1);
+    if (width != 16 && !exact && host_round(ir)) {
+        V r = round_host(ir, as_float(ir, a, width), rm == RM_FPCR ? 0 : rm);
+        V ok = both(ir, no_nan(ir, width, a), unflushed(ir, width, a));
+        if (rm == RM_FPCR) ok = both(ir, ok, fpcr_clear(ir, FPCR_RMODE));
         Split s;
-        split_begin(ir, NULL, both(ir, no_nan(ir, width, a), unflushed(ir, width, a)), as_bits(ir, r, width), NULL, &s);
+        split_begin(ir, NULL, ok, as_bits(ir, r, width), NULL, &s);
         return split_end(ir, &s, map(ir, &o, a, NULL, NULL, width));
     }
     return map(ir, &o, a, NULL, NULL, width);
@@ -611,15 +614,14 @@ static V to_int(SnxIr* ir, unsigned width, unsigned integer, unsigned uns, unsig
     o.p2 = uns;
     o.p3 = fbits;
     o.rm = ir_i32(ir, rm);
-    if (width != 16 && integer == width && (rm == 3 || (host_round(ir) && (rm != 4 || ir->features->aarch64)))) {
-        static const char* const names[] = {"llvm.roundeven", "llvm.ceil", "llvm.floor", NULL, "llvm.round"};
+    if (width != 16 && integer == width && (rm == 3 || host_round(ir))) {
         unsigned precision = width == 32 ? 24 : 53, lanes = ir_vec_count(a);
         LLVMTypeRef type = ir_vec_type(ir, esz_of(integer), lanes);
         V f = as_float(ir, a, width), low;
         double top = (double)((SnxU64)1 << (integer - 1)) * (uns ? 2.0 : 1.0);
         Split s;
         if (fbits) f = LLVMBuildFMul(B, f, KF(ir, width, lanes, (double)((SnxU64)1 << (fbits - 1)) * 2.0), "");
-        V rounded = rm == 3 ? f : ir_intrinsic(ir, names[rm], LLVMTypeOf(f), &f, 1);
+        V rounded = rm == 3 ? f : round_host(ir, f, rm);
         if (uns)
             low = LLVMBuildFCmp(B, LLVMRealOGT, rounded, KF(ir, width, lanes, -1.0), "");
         else if (integer < precision)

@@ -108,6 +108,26 @@ static inline LLVMValueRef float_ne(SnxIr* ir, LLVMValueRef a, LLVMValueRef b) {
     return LLVMBuildFCmp(ir->b, LLVMRealUNE, a, b, "");
 }
 
+/* Only used with the host's rounding instructions. On x86 implement ties away without adding a half to x:
+   below one truncation gives zero, otherwise the subtraction is exact by Sterbenz. Where a fraction exists
+   the next integer is representable. Copying the sign also restores negative zero. */
+static inline LLVMValueRef round_host(SnxIr* ir, LLVMValueRef x, unsigned rm) {
+    static const char* const names[] = {"llvm.roundeven", "llvm.ceil", "llvm.floor", "llvm.trunc", "llvm.round"};
+    LLVMTypeRef type = LLVMTypeOf(x);
+    if (rm != 4 || ir->features->aarch64) return ir_intrinsic(ir, names[rm], type, &x, 1);
+    LLVMValueRef mag = ir_intrinsic(ir, "llvm.fabs", type, &x, 1);
+    LLVMValueRef t = ir_intrinsic(ir, "llvm.trunc", type, &mag, 1);
+    LLVMValueRef fraction = LLVMBuildFSub(ir->b, mag, t, "");
+    int vector = LLVMGetTypeKind(type) == LLVMVectorTypeKind;
+    LLVMTypeRef element = vector ? LLVMGetElementType(type) : type;
+    LLVMValueRef half = LLVMConstReal(element, 0.5);
+    if (vector) half = ir_vec_splat(ir, half, LLVMGetVectorSize(type));
+    LLVMValueRef up = LLVMBuildFCmp(ir->b, LLVMRealOGE, fraction, half, "");
+    LLVMValueRef r = LLVMBuildFAdd(ir->b, t, LLVMBuildUIToFP(ir->b, up, type, ""), "");
+    LLVMValueRef args[] = {r, x};
+    return ir_intrinsic(ir, "llvm.copysign", type, args, 2);
+}
+
 /* Emit the error test in the IXC-clear block only. For subtraction b is already negated. */
 typedef struct {
     unsigned op, width;

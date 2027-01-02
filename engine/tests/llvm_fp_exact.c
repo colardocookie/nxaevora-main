@@ -198,7 +198,8 @@ static int binary_edges(void) {
     /* FADD, FSUB, FMUL, FDIV in S, D, 4S and 2D. */
     static const u32 insns[] = {
         0x1e222820, 0x1e223820, 0x1e220820, 0x1e221820, 0x1e622820, 0x1e623820, 0x1e620820, 0x1e621820,
-        0x4e22d420, 0x4ea2d420, 0x6e22dc20, 0x6e22fc20, 0x4e62d420, 0x4ee2d420, 0x6e62dc20, 0x6e62fc20
+        0x4e22d420, 0x4ea2d420, 0x6e22dc20, 0x6e22fc20, 0x4e62d420, 0x4ee2d420, 0x6e62dc20, 0x6e62fc20,
+        0x7ea2d420, 0x7ee2d420, 0x2ea2d420, 0x6ea2d420, 0x6ee2d420 /* FABD S, D, 2S, 4S, 2D */
     };
     static const u64 edge[][2] = {
         {0, 0}, {1, 1}, {2, 2}, {0x007fffff, 0x000fffffffffffffull}, {0x00800000, 0x0010000000000000ull},
@@ -212,11 +213,13 @@ static int binary_edges(void) {
     CHECK(!llvm_steps_begin(&s, 1, 0, error, sizeof(error)));
     for (unsigned k = 0; k < sizeof(insns) / sizeof(*insns); ++k) {
         llvm_steps_add(&s, insns[k], 0, 0);
-        if (!(k & 4)) CHECK(!cold_error(s.fns[k], k % 4));
+        if (k >= 16 || !(k & 4)) CHECK(!cold_error(s.fns[k], k >= 16 ? SNX_FP_SUB : k % 4));
     }
     CHECK(!llvm_steps_load(&s, error, sizeof(error)));
     for (unsigned k = 0; k < s.count; ++k) {
-        unsigned d = (k >> 2) & 1, width = d ? 64 : 32, lanes = k < 8 ? 1 : 128 / width;
+        unsigned op = k >= 16 ? SNX_FP_ABD : k % 4;
+        unsigned d = (insns[k] >> 22) & 1, width = d ? 64 : 32;
+        unsigned lanes = k < 8 || k == 16 || k == 17 ? 1 : k == 18 ? 2 : 128 / width;
         unsigned n = 2 * (sizeof(edge) / sizeof(*edge));
         u64 sign = 1ull << (width - 1);
         for (unsigned mode = 0; mode < 64; ++mode) {
@@ -231,7 +234,7 @@ static int binary_edges(void) {
                             u64 b = i ? edge[7][d] : edge[y / 2][d] | (y & 1 ? sign : 0);
                             put(&c.v[1], width, i, a);
                             put(&c.v[2], width, i, b);
-                            put(&want, width, i, snx_fp_binary(&ref, a, b, width, k % 4));
+                            put(&want, width, i, snx_fp_binary(&ref, a, b, width, op));
                         }
                         CHECK(s.steps[k](&c) == 4);
                         if (memcmp(&c.v[0], &want, sizeof(want)) || c.fpsr != ref.fpsr) {
@@ -246,7 +249,78 @@ static int binary_edges(void) {
     return 0;
 }
 
+/* The neighbors of each power of two through the integer limits, and of a
+   half-integer in every binade where it is representable. */
+static int rounding_edges(void) {
+    enum { AWAY, CURRENT, SIGNED_INT, UNSIGNED_INT };
+    static const struct {
+        u32 word;
+        unsigned op, width, lanes, gpr;
+    } cases[] = {
+        {0x1e264020, AWAY, 32, 1, 0}, {0x1e664020, AWAY, 64, 1, 0}, {0x2e218820, AWAY, 32, 2, 0},
+        {0x6e218820, AWAY, 32, 4, 0}, {0x6e618820, AWAY, 64, 2, 0},
+        {0x1e27c020, CURRENT, 32, 1, 0}, {0x1e67c020, CURRENT, 64, 1, 0}, {0x2ea19820, CURRENT, 32, 2, 0},
+        {0x6ea19820, CURRENT, 32, 4, 0}, {0x6ee19820, CURRENT, 64, 2, 0},
+        {0x5e21c820, SIGNED_INT, 32, 1, 0}, {0x5e61c820, SIGNED_INT, 64, 1, 0},
+        {0x0e21c820, SIGNED_INT, 32, 2, 0}, {0x4e21c820, SIGNED_INT, 32, 4, 0},
+        {0x4e61c820, SIGNED_INT, 64, 2, 0}, {0x1e240020, SIGNED_INT, 32, 1, 32},
+        {0x9e240020, SIGNED_INT, 32, 1, 64}, {0x1e640020, SIGNED_INT, 64, 1, 32},
+        {0x9e640020, SIGNED_INT, 64, 1, 64},
+        {0x7e21c820, UNSIGNED_INT, 32, 1, 0}, {0x7e61c820, UNSIGNED_INT, 64, 1, 0},
+        {0x2e21c820, UNSIGNED_INT, 32, 2, 0}, {0x6e21c820, UNSIGNED_INT, 32, 4, 0},
+        {0x6e61c820, UNSIGNED_INT, 64, 2, 0}, {0x1e250020, UNSIGNED_INT, 32, 1, 32},
+        {0x9e250020, UNSIGNED_INT, 32, 1, 64}, {0x1e650020, UNSIGNED_INT, 64, 1, 32},
+        {0x9e650020, UNSIGNED_INT, 64, 1, 64}
+    };
+    LlvmSteps s;
+    CPU c = {0}, ref = {0};
+    char error[1024];
+    CHECK(!llvm_steps_begin(&s, 1, 0, error, sizeof(error)));
+    for (unsigned k = 0; k < sizeof(cases) / sizeof(*cases); ++k) llvm_steps_add(&s, cases[k].word, 0, 0);
+    CHECK(!llvm_steps_load(&s, error, sizeof(error)));
+    for (unsigned k = 0; k < s.count; ++k) {
+        unsigned w = cases[k].width, op = cases[k].op, gpr = cases[k].gpr;
+        unsigned frac = w == 32 ? 23 : 52, bias = w == 32 ? 127 : 1023;
+        u64 sign = 1ull << (w - 1), normal = 1ull << frac, inf = sign - normal;
+        u64 samples[384] = {0, 1, normal - 1, normal, inf - 1, inf, inf + 1, inf + normal / 2 + 1};
+        unsigned n = 8;
+        for (unsigned j = 0; j <= 65; ++j) {
+            u64 base = (u64)(bias - 1 + j) << frac;
+            for (unsigned delta = 0; delta < 3; ++delta) {
+                samples[n++] = base - 1 + delta;
+                if (j && j <= frac) samples[n++] = base + (normal >> j) - 1 + delta;
+            }
+        }
+        for (unsigned mode = 0; mode < 64; ++mode) {
+            c.fpcr = ref.fpcr = ((mode & 31) << 22) | ((mode >> 5) << 19);
+            for (unsigned j = 0; j < n * 2; ++j) {
+                V128 want = {0};
+                u64 result = 0;
+                c.fpsr = ref.fpsr = 0x08000000;
+                c.x[0] = ~0ull;
+                memset(&c.v[0], 0xa5, sizeof(V128));
+                for (unsigned i = 0; i < cases[k].lanes; ++i) {
+                    u64 x = i ? (u64)(bias - 1) << frac : samples[j / 2] | (j & 1 ? sign : 0);
+                    put(&c.v[1], w, i, x);
+                    result = op <= CURRENT ? snx_fp_round(&ref, x, w, op == CURRENT ? mode & 3 : 4, 0)
+                                           : snx_fp_to_int(&ref, x, w, gpr ? gpr : w, op == UNSIGNED_INT, 0, 4);
+                    if (!gpr) put(&want, w, i, result);
+                }
+                CHECK(s.steps[k](&c) == 4);
+                if ((gpr ? c.x[0] != result : memcmp(&c.v[0], &want, sizeof(want))) || c.fpsr != ref.fpsr) {
+                    fprintf(stderr, "%08x mode %u sample %u flags %x vs %x\n", cases[k].word, mode, j,
+                            c.fpsr, ref.fpsr);
+                    return 1;
+                }
+            }
+        }
+    }
+    llvm_steps_end(&s);
+    return 0;
+}
+
 int main(void) {
+    CHECK(!rounding_edges());
     CHECK(!binary_edges());
     CHECK(!half_conversions(0));
     CHECK(!half_conversions(1));
