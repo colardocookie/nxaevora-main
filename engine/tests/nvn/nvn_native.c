@@ -2378,7 +2378,65 @@ static void test_w27_multi_pin(void) {
     assert(!pthread_join(th_a, NULL));
     assert(!pthread_join(th_b, NULL));
 #endif
-    /* 5. Explicit rollback to 0 preserves multi-handle CallCommands behavior. */
+    /* 5. W28-R3 batched CallCommands: duplicate coalescing, partial-miss rollback, concurrent ASan/TSan stress. */
+    const int saved_batch = g_nvn_w28_call_batch;
+    g_nvn_w28_call_batch = 1;
+    gw64(h_arr_a + 0, h0);
+    gw64(h_arr_a + 8, h0);
+    gw64(h_arr_a + 16, h1);
+    gw64(h_arr_a + 24, h2);
+    gw64(h_arr_a + 32, h2);
+    invoke("nvnCommandBufferBeginRecording", cb_a, 0, 0, 0, 0);
+    invoke("nvnCommandBufferCallCommands", cb_a, 5, h_arr_a, 0, 0);
+    assert(r_a->open.ops == 5 && r_a->texture_pool == POOL_B && r_a->texture_pool_generation == 12);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 3);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 3);
+    u64 rec_w28 = invoke("nvnCommandBufferEndRecording", cb_a, 0, 0, 0, 0);
+    assert(rec_w28 != 0);
+    nvn_list_unref(&lists, rec_w28);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 1);
+
+    /* Partial miss in batched path rolls back coalesced prefix cleanly and falls back to locked path. */
+    gw64(h_arr_a + 0, h0);
+    gw64(h_arr_a + 8, h0);
+    gw64(h_arr_a + 16, 0xdeadbeef00000002ull);
+    gw64(h_arr_a + 24, h1);
+    invoke("nvnCommandBufferBeginRecording", cb_a, 0, 0, 0, 0);
+    invoke("nvnCommandBufferCallCommands", cb_a, 4, h_arr_a, 0, 0);
+    assert(r_a->open.ops == 3 && r_a->texture_pool == POOL_A && r_a->texture_pool_generation == 11);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 3);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 2);
+    u64 rec_w28_miss = invoke("nvnCommandBufferEndRecording", cb_a, 0, 0, 0, 0);
+    assert(rec_w28_miss != 0);
+    nvn_list_unref(&lists, rec_w28_miss);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 1);
+
+    /* Concurrent batched multi-pin workers under ASan/TSan. */
+    gw64(h_arr_a + 0, h0);
+    gw64(h_arr_a + 8, h1);
+    gw64(h_arr_a + 16, h2);
+#ifdef _WIN32
+    HANDLE th_a2 = CreateThread(NULL, 0, w27_multi_pin_worker, &ctx_a, 0, NULL);
+    HANDLE th_b2 = CreateThread(NULL, 0, w27_multi_pin_worker, &ctx_b, 0, NULL);
+    assert(th_a2 && th_b2);
+    assert(WaitForSingleObject(th_a2, INFINITE) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(th_b2, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(th_a2);
+    CloseHandle(th_b2);
+#else
+    pthread_t th_a2, th_b2;
+    assert(!pthread_create(&th_a2, NULL, w27_multi_pin_worker, &ctx_a));
+    assert(!pthread_create(&th_b2, NULL, w27_multi_pin_worker, &ctx_b));
+    assert(!pthread_join(th_a2, NULL));
+    assert(!pthread_join(th_b2, NULL));
+#endif
+    g_nvn_w28_call_batch = saved_batch;
+
+    /* 6. Explicit rollback to 0 preserves multi-handle CallCommands behavior. */
     g_nvn_w27_multi_pin = 0;
     invoke("nvnCommandBufferBeginRecording", cb_a, 0, 0, 0, 0);
     invoke("nvnCommandBufferCallCommands", cb_a, 3, h_arr_a, 0, 0);

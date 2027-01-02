@@ -19,7 +19,7 @@ int g_nvn_defer_free, g_nvn_op_inline;
 int g_nvn_oplist_marks, g_perf_nvn_unref, g_nvn_asagiri_native;
 int g_nvn_w27_sync_flag, g_nvn_w27_multi_pin, g_nvn_w27_objs_cache;
 int g_nvn_w27_dispatch_fast, g_nvn_w27_defer_unref;
-int g_nvn_w28_objs_striped;
+int g_nvn_w28_objs_striped, g_nvn_w28_call_batch;
 /* the op stored at pos is marked. One that cannot be (no memory, or past 32 bits) loses the list's marks, never
    the op */
 static void mark(NvnOpList* list, size_t pos) {
@@ -141,6 +141,61 @@ int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint
     else if (UINT32_MAX - p2_current()->bytes < bytes) p2_current()->bad++;
     else p2_current()->bytes += bytes;
     return ok;
+}
+
+int nvn_oplist_append_calls_batch(NvnOpList* list, const uint64_t* handles, uint32_t count) {
+    if (!list || !handles || !count) return 0;
+    const uint32_t body = padded(sizeof(NvnOpCall));
+    const size_t entry = sizeof(NvnOpHeader) + body;
+    if ((size_t)count > (SIZE_MAX - list->used) / entry) return 0;
+    const size_t need = list->used + (size_t)count * entry;
+    if (!oplist_reserve(list, need)) return 0;
+    if (g_nvn_oplist_marks) {
+        if (!list->marks_lost) {
+            const size_t last_pos = list->used + (size_t)(count - 1u) * entry;
+            if (last_pos > UINT32_MAX || count > UINT32_MAX - list->nmarks) {
+                list->marks_lost = 1;
+            } else {
+                const uint32_t need_marks = list->nmarks + count;
+                if (need_marks > list->marks_cap) {
+                    uint32_t cap = list->marks_cap ? list->marks_cap : 16u;
+                    while (cap < need_marks) {
+                        if (cap > UINT32_MAX / 2u) { cap = need_marks; break; }
+                        cap *= 2u;
+                    }
+                    uint32_t* fresh = realloc(list->marks, (size_t)cap * sizeof *fresh);
+                    if (!fresh) {
+                        list->marks_lost = 1;
+                    } else {
+                        list->marks = fresh;
+                        list->marks_cap = cap;
+                    }
+                }
+            }
+        }
+    } else {
+        list->marks_lost = 1;
+    }
+    const NvnOpHeader header = {(uint32_t)NVN_OP_CALL, body};
+    const int write_marks = g_nvn_oplist_marks && !list->marks_lost;
+    size_t pos = list->used;
+    uint8_t* dst = list->data + pos;
+    uint32_t* m = write_marks ? list->marks + list->nmarks : NULL;
+    for (uint32_t i = 0; i < count; i++) {
+        const NvnOpCall op = {handles[i]};
+        memcpy(dst, &header, sizeof header);
+        memcpy(dst + sizeof header, &op, sizeof op);
+        if (body > sizeof op) memset(dst + sizeof header + sizeof op, 0, body - sizeof op);
+        if (m) m[i] = (uint32_t)pos;
+        dst += entry;
+        pos += entry;
+    }
+    if (write_marks) list->nmarks += count;
+    list->used = pos;
+    list->ops += count;
+    list->has_call = 1;
+    if (g_nvn_asagiri_native) list->asagiri_flat_state = NVN_FLAT_NONE;
+    return 1;
 }
 
 int nvn_oplist_next(const NvnOpList* list, size_t* pos, NvnOpHeader* header, const void** payload) {
@@ -1220,18 +1275,22 @@ static void slot_publish(NvnListStore* s, NvnListSlot* slot, uint32_t generation
    a delayed locked lookup of the same 64-bit handle. An acquired reference
    prevents reuse. The directory and individual slots never move or retire
    until all callers have stopped. */
-static int packed_ref(NvnListSlot* slot, uint32_t generation, int bounded) {
+static int packed_ref_add(NvnListSlot* slot, uint32_t generation, uint32_t delta, int bounded) {
     uint64_t state = __atomic_load_n(&slot->pin_state, __ATOMIC_ACQUIRE);
     unsigned remaining = 2;
     for (;;) {
         const uint32_t refs = (uint32_t)state;
-        if (!refs || refs == UINT32_MAX || (uint32_t)(state >> 32) != generation) return 0;
-        if (__atomic_compare_exchange_n(&slot->pin_state, &state, state + 1, 0,
+        if (!refs || delta > UINT32_MAX - refs || (uint32_t)(state >> 32) != generation) return 0;
+        if (__atomic_compare_exchange_n(&slot->pin_state, &state, state + delta, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
         if (p2_current()) p2_current()->retries++;
         w_note(w_store, W_RETRY);
         if (bounded && !--remaining) return 0;
     }
+}
+
+static int packed_ref(NvnListSlot* slot, uint32_t generation, int bounded) {
+    return packed_ref_add(slot, generation, 1u, bounded);
 }
 
 const NvnOpList* nvn_list_try_pin(const NvnListStore* s, uint64_t handle) {
@@ -1241,6 +1300,58 @@ const NvnOpList* nvn_list_try_pin(const NvnListStore* s, uint64_t handle) {
     NvnListSlot* slot = __atomic_load_n(&s->pins[index], __ATOMIC_ACQUIRE);
     if (!slot || !packed_ref(slot, generation, 1)) return NULL;
     return &slot->list;
+}
+
+int nvn_list_try_pin_batch(const NvnListStore* s, const uint64_t* handles, uint32_t count,
+                           uint32_t* out_pinned, NvnPinBatchSummary* out_summary) {
+    if (out_pinned) *out_pinned = 0;
+    if (out_summary) *out_summary = (NvnPinBatchSummary){0};
+    if (!s || !s->pins || !handles || !count) return 0;
+    NvnPinBatchSummary summary = {0};
+    uint32_t i = 0;
+    while (i < count) {
+        const uint64_t h = handles[i];
+        uint32_t run = 1u;
+        while (i + run < count && handles[i + run] == h) run++;
+#if defined(__GNUC__) || defined(__clang__)
+        if (i + run + 1u < count) {
+            const uint32_t pl = (uint32_t)handles[i + run + 1u];
+            const uint32_t pidx = (pl >> 1) - 1u;
+            if (!(pl & 1u) && pidx < NVN_PIN_CAP) __builtin_prefetch(&s->pins[pidx], 0, 1);
+        }
+        if (i + run < count) {
+            const uint32_t nl = (uint32_t)handles[i + run];
+            const uint32_t nidx = (nl >> 1) - 1u;
+            if (!(nl & 1u) && nidx < NVN_PIN_CAP) {
+                NvnListSlot* next_slot = __atomic_load_n(&s->pins[nidx], __ATOMIC_RELAXED);
+                if (next_slot) __builtin_prefetch(next_slot, 1, 1);
+            }
+        }
+#endif
+        const uint32_t low = (uint32_t)h, generation = (uint32_t)(h >> 32);
+        const uint32_t index = (low >> 1) - 1u;
+        if (!generation || (low & 1u) || index >= NVN_PIN_CAP) {
+            if (out_pinned) *out_pinned = i;
+            return 0;
+        }
+        NvnListSlot* slot = __atomic_load_n(&s->pins[index], __ATOMIC_ACQUIRE);
+        if (!slot || !packed_ref_add(slot, generation, run, 1)) {
+            if (out_pinned) *out_pinned = i;
+            return 0;
+        }
+        if (slot->summary_call_depth >= NVN_CALL_DEPTH_MAX) {
+            if (out_pinned) *out_pinned = i + run;
+            return 0;
+        }
+        if (slot->summary_has_texture_pool) {
+            summary.has_pool = 1;
+            summary.last_pool = slot->summary_last_texture_pool;
+        }
+        i += run;
+    }
+    if (out_pinned) *out_pinned = count;
+    if (out_summary) *out_summary = summary;
+    return 1;
 }
 
 /* The exclusive owner is the only decrementer. New pins can race the
@@ -1351,6 +1462,10 @@ uint64_t nvn_list_publish(NvnListStore* s, NvnOpList* list) {
     validate_side(&slot->list);
     if (slot->list.has_call) summarize_calls(s, &slot->list);
     else if (g_nvn_asagiri_native) nvn_oplist_preserialize(&slot->list);
+    slot->summary_call_depth = slot->list.call_depth;
+    slot->summary_has_texture_pool = slot->list.has_texture_pool;
+    slot->summary_has_sync = slot->list.has_sync;
+    slot->summary_last_texture_pool = slot->list.last_texture_pool;
     *list = (NvnOpList){0};
     if (s->pins) slot_publish(s, slot, s->next_generation);
     return make_handle(index, s->next_generation);

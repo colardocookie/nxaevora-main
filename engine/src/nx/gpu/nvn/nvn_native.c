@@ -6179,7 +6179,19 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
             uint64_t* unrefs = unref_stack;
             uint32_t unref_count = 0, unref_cap = 16u;
             int pinned_fast = 0;
-            if (multi_pin && g_nvn_asagiri_native && lists.pins) {
+            const int call_batch = __atomic_load_n(&g_nvn_w28_call_batch, __ATOMIC_RELAXED);
+            if (call_batch && multi_pin && g_nvn_asagiri_native && lists.pins) {
+                uint32_t pinned_n = 0;
+                NvnPinBatchSummary summary = {0};
+                if (nvn_list_try_pin_batch(&lists, handles, count, &pinned_n, &summary)) {
+                    if (!nvn_oplist_append_calls_batch(&cb->open, handles, count))
+                        fatal("nvn-native: out of memory for batched CallCommands ops\n");
+                    if (summary.has_pool) command_pool_apply(cb, &summary.last_pool);
+                    pinned_fast = 1;
+                } else if (pinned_n) {
+                    command_rollback_calls(handles, pinned_n);
+                }
+            } else if (multi_pin && g_nvn_asagiri_native && lists.pins) {
                 const NvnOpList* stack_targets[64];
                 const NvnOpList** targets = count <= 64u ? stack_targets : malloc((size_t)count * sizeof *targets);
                 if (targets) {

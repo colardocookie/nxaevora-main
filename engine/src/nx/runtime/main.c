@@ -1640,6 +1640,11 @@ int snx_main(int argc, char** argv) {
         if (w28_bad) WARN("w28-objs-striped: '%s' is not 0 or 1, keeping off\n", w28_objs ? w28_objs : "");
         else if (g_nvn_w28_objs_striped)
             LOG("w28-objs-striped: on (64-stripe buf_seq + 256-slot TLS + lock-free BindTexture + 16-slot CB TLS)\n");
+        const char* w28_call = getenv("SNX_ARCEUS_W28_CALL_BATCH");
+        g_nvn_w28_call_batch = nvn_w28_flag_parse(w28_call, &w28_bad);
+        if (w28_bad) WARN("w28-call-batch: '%s' is not 0 or 1, keeping off\n", w28_call ? w28_call : "");
+        else if (g_nvn_w28_call_batch)
+            LOG("w28-call-batch: on (batched CallCommands pin+append with duplicate coalescing)\n");
     }
     dispatch_init();
     if (g_arm_mod) arm_dispatch_init();

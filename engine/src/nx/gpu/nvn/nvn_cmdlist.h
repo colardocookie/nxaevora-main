@@ -577,7 +577,7 @@ static inline int nvn_w27_flag_parse(const char* text, int* bad) {
     return 0;
 }
 /* Opt-in W28-R2/R3: striped objs TLS + lock-free BindTexture, batched CallCommands. */
-extern int g_nvn_w28_objs_striped;
+extern int g_nvn_w28_objs_striped, g_nvn_w28_call_batch;
 /* Strict fail-closed parser for opt-in W28 switches: NULL or "0" -> 0, "1" -> 1, else *bad = 1. */
 static inline int nvn_w28_flag_parse(const char* text, int* bad) {
     if (bad) *bad = 0;
@@ -593,6 +593,8 @@ static inline int nvn_oplist_marked(const NvnOpList* list) { return g_nvn_oplist
 /* Appends one raw op: payload holds bytes of the legacy struct, padded with zero bytes to NVN_OP_ALIGN. 0 when bytes
    is over NVN_OP_MAX_PAYLOAD, the code is not an op code, or memory is out of. The list is unchanged then. */
 int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes);
+/* Appends count NVN_OP_CALL ops in one reservation of data and marks. 0 on invalid args or OOM. */
+int nvn_oplist_append_calls_batch(NvnOpList* list, const uint64_t* handles, uint32_t count);
 /* The op at *pos, then *pos moves to the next one. 0 at the end of the list. */
 int nvn_oplist_next(const NvnOpList* list, size_t* pos, NvnOpHeader* header, const void** payload);
 /* Receives one SET_TEXTURE_POOL payload or one CALL handle of nvn_oplist_walk_pool_calls, in op order. */
@@ -630,12 +632,20 @@ typedef struct {
 } NvnRecycledBuf;
 
 typedef struct {
-    NvnOpList list;
-    /* Mutually exclusive store modes, never aliases. Legacy slots retain
-       W22's locked generation and 32-bit atomic reference count. */
-    uint32_t generation, refs;
+    /* Hot pin state and immutable summary fields on a dedicated 64B line, separate from GPU-read asagiri_flat/chunks. */
     uint64_t pin_state;
+    uint32_t generation, refs;
+    uint8_t summary_call_depth, summary_has_texture_pool, summary_has_sync, summary_pad;
+    uint32_t summary_pad2;
+    NvnOpPool summary_last_texture_pool;
+    uint8_t pin_cacheline_pad[24];
+    NvnOpList list;
 } NvnListSlot;
+_Static_assert(offsetof(NvnListSlot, list) == 64u, "NvnListSlot hot pin block must span 64 bytes");
+typedef struct {
+    int has_pool;
+    NvnOpPool last_pool;
+} NvnPinBatchSummary;
 typedef struct {
     NvnListSlot** slot; /* each slot is its own allocation, so a pointer from nvn_list_find stays valid while the list lives */
     uint32_t count, cap;
@@ -692,6 +702,10 @@ void nvn_oplist_bake_tex_gens(NvnOpList* list, NvnTexGenLookupFn lookup, const v
 #define NVN_PIN_CAP 65536u
 int nvn_list_enable_pin(NvnListStore* s);
 const NvnOpList* nvn_list_try_pin(const NvnListStore* s, uint64_t handle);
+/* Lock-free batch pin with prefetch and consecutive-duplicate coalescing. 1 when all count handles pinned and
+   call_depth < NVN_CALL_DEPTH_MAX; 0 on miss or deep chain with *out_pinned handles requiring rollback. */
+int nvn_list_try_pin_batch(const NvnListStore* s, const uint64_t* handles, uint32_t count,
+                           uint32_t* out_pinned, NvnPinBatchSummary* out_summary);
 uint64_t nvn_list_slot_state(const NvnListStore* s, const NvnListSlot* slot);
 uint64_t nvn_list_publish(NvnListStore* store, NvnOpList* list);
 /* Borrows a warm recycled op or flat buffer from store (caller holds lists_lock). Zeros metadata first. */

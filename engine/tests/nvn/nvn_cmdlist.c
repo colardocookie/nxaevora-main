@@ -2045,6 +2045,96 @@ static void test_w27_sync_flag_summary(void) {
     nvn_list_store_free(&store);
 }
 
+static void test_w28_call_batch(void) {
+    const int saved_marks = g_nvn_oplist_marks, saved_native = g_nvn_asagiri_native;
+    g_nvn_oplist_marks = 1;
+    g_nvn_asagiri_native = 1;
+    CHECK(offsetof(NvnListSlot, list) == 64u);
+
+    NvnListStore store = {0};
+    CHECK(nvn_list_enable_pin(&store));
+    NvnOpList l = {0};
+    const NvnOpViewport vp = {0};
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &vp, sizeof vp));
+    const uint64_t h0 = nvn_list_publish(&store, &l);
+    const NvnOpPool p1 = {.pool = 0xA000, .generation = 3, .native_epoch = 7};
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_TEXTURE_POOL, &p1, sizeof p1));
+    const uint64_t h1 = nvn_list_publish(&store, &l);
+    const NvnOpPool p2 = {.pool = 0xB000, .generation = 4, .native_epoch = 9};
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_TEXTURE_POOL, &p2, sizeof p2));
+    const uint64_t h2 = nvn_list_publish(&store, &l);
+
+    NvnListSlot* s0 = store.slot[((uint32_t)h0 >> 1) - 1u];
+    NvnListSlot* s1 = store.slot[((uint32_t)h1 >> 1) - 1u];
+    NvnListSlot* s2 = store.slot[((uint32_t)h2 >> 1) - 1u];
+
+    /* 1. Duplicate coalescing + last pool summary. */
+    const uint64_t dup_handles[6] = {h0, h0, h0, h1, h2, h2};
+    uint32_t pinned = 0;
+    NvnPinBatchSummary sum = {0};
+    CHECK(nvn_list_try_pin_batch(&store, dup_handles, 6, &pinned, &sum) == 1);
+    CHECK(pinned == 6 && sum.has_pool && sum.last_pool.pool == 0xB000 && sum.last_pool.generation == 4);
+    CHECK((uint32_t)nvn_list_slot_state(&store, s0) == 4u);
+    CHECK((uint32_t)nvn_list_slot_state(&store, s1) == 2u);
+    CHECK((uint32_t)nvn_list_slot_state(&store, s2) == 3u);
+
+    /* Batch op append writes identical CALL stream + marks in one reservation. */
+    NvnOpList batch_list = {0};
+    CHECK(nvn_oplist_append_calls_batch(&batch_list, dup_handles, 6));
+    CHECK(batch_list.ops == 6 && batch_list.has_call && batch_list.nmarks == 6 && !batch_list.marks_lost);
+    size_t pos = 0;
+    NvnOpHeader hdr;
+    const void* payload;
+    for (uint32_t i = 0; i < 6; i++) {
+        CHECK(batch_list.marks[i] == pos);
+        CHECK(nvn_oplist_next(&batch_list, &pos, &hdr, &payload));
+        CHECK(hdr.code == NVN_OP_CALL && hdr.bytes == sizeof(NvnOpCall));
+        NvnOpCall c;
+        memcpy(&c, payload, sizeof c);
+        CHECK(c.handle == dup_handles[i]);
+    }
+    CHECK(!nvn_oplist_next(&batch_list, &pos, &hdr, &payload));
+    nvn_oplist_free(&batch_list);
+    for (uint32_t i = 0; i < 6; i++) nvn_list_unref(&store, dup_handles[i]);
+    CHECK((uint32_t)nvn_list_slot_state(&store, s0) == 1u);
+    CHECK((uint32_t)nvn_list_slot_state(&store, s1) == 1u);
+    CHECK((uint32_t)nvn_list_slot_state(&store, s2) == 1u);
+
+    /* 2. Partial miss after duplicate run reports exact pinned prefix for rollback. */
+    const uint64_t bad_handles[4] = {h0, h0, 0xdeadbeef00000002ull, h1};
+    CHECK(nvn_list_try_pin_batch(&store, bad_handles, 4, &pinned, &sum) == 0);
+    CHECK(pinned == 2);
+    CHECK((uint32_t)nvn_list_slot_state(&store, s0) == 3u);
+    CHECK((uint32_t)nvn_list_slot_state(&store, s1) == 1u);
+    for (uint32_t i = 0; i < pinned; i++) nvn_list_unref(&store, bad_handles[i]);
+    CHECK((uint32_t)nvn_list_slot_state(&store, s0) == 1u);
+
+    /* 3. Deep chain (call_depth >= NVN_CALL_DEPTH_MAX) on final duplicate run returns 0 with full rollback count. */
+    uint64_t deep = h0;
+    for (uint32_t d = 0; d < NVN_CALL_DEPTH_MAX; d++) {
+        NvnOpList step = {0};
+        const NvnOpCall call = {deep};
+        CHECK(nvn_list_ref(&store, deep));
+        CHECK(nvn_oplist_append(&step, NVN_OP_CALL, &call, sizeof call));
+        const uint64_t next = nvn_list_publish(&store, &step);
+        if (d > 0) nvn_list_unref(&store, deep);
+        deep = next;
+    }
+    const uint64_t deep_handles[3] = {h1, deep, deep};
+    CHECK(nvn_list_try_pin_batch(&store, deep_handles, 3, &pinned, &sum) == 0);
+    CHECK(pinned == 3);
+    for (uint32_t i = 0; i < pinned; i++) nvn_list_unref(&store, deep_handles[i]);
+    CHECK((uint32_t)nvn_list_slot_state(&store, s1) == 1u);
+    nvn_list_unref(&store, deep);
+
+    nvn_list_unref(&store, h0);
+    nvn_list_unref(&store, h1);
+    nvn_list_unref(&store, h2);
+    nvn_list_store_free(&store);
+    g_nvn_oplist_marks = saved_marks;
+    g_nvn_asagiri_native = saved_native;
+}
+
 int main(void) {
     test_fixed_recording();
     test_append_next();
@@ -2085,6 +2175,7 @@ int main(void) {
     test_wave18_side_pool_and_gb2();
     test_owner_claim();
     test_w27_sync_flag_summary();
+    test_w28_call_batch();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;
