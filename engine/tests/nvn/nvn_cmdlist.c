@@ -1482,7 +1482,9 @@ static void test_asagiri_serialize_list_segs(void) {
     NvnAsagiriWireSeg stack_segs[16];
     NvnAsagiriSegSink sink = {.items = stack_segs, .stack_items = stack_segs, .cap = 16, .pin_store = &s,
                               .allow_split = 1};
-    CHECK(nvn_asagiri_serialize_list_segs(&scratch, &root, root.side, &seg_ser, &sink) == 1);
+    B26Job b = {0};
+    CHECK(nvn_asagiri_serialize_list_segs_diag(&scratch, &root, root.side, &seg_ser, &sink, &b) == 1);
+    CHECK(b.c.calls == 5 && b.c.small && b.c.tex_slices && b.max_depth);
     /* Expect 5 segments: inline(prefix), pinned(ha), inline(htiny+htex+mid_pre), pinned(hb), inline(mid_post+suffix). */
     CHECK(sink.count == 5u);
     CHECK(sink.items[0].pinned == NULL && sink.items[0].handle == 0 && sink.items[0].length == 24u);
@@ -1650,13 +1652,42 @@ static void test_wave14_bake_and_chunks(void) {
     for (uint32_t k = 0; k < sink.count; k++)
         if (sink.items[k].handle) nvn_list_unref(&s, sink.items[k].handle);
 
+    /* Replay 77 CHUNKS roots twice. Poison all warm storage to detect stale bytes. */
+    NvnAsagiriBuffer slots[77] = {0};
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        B26Job replay = {0};
+        for (uint32_t i = 0; i < 77; ++i) {
+            NvnAsagiriBuffer* slot = &slots[i];
+            uint8_t* old = slot->data;
+            if (pass) memset(old, 0xa5, slot->cap);
+            NvnAsagiriWireSeg parts[4];
+            NvnAsagiriSegSink out = {.items = parts, .stack_items = parts, .cap = 4, .pin_store = &s,
+                                     .scratch_idx = i, .allow_split = 1, .root_handle = h_root, .snap_tex_epoch = 5u};
+            CHECK(nvn_asagiri_serialize_list_segs_diag(slot, pub_root, pub_root->side, &ser2, &out, &replay));
+            CHECK(!pass || slot->data == old);
+            CHECK(out.count == 3 && !out.validate_count && !slot->has_texture_binds && !slot->tex_bind_count);
+            CHECK(slot->ops == seg_scratch.ops && slot->used == seg_scratch.used);
+            CHECK(!memcmp(slot->data, seg_scratch.data, seg_scratch.used));
+            for (uint32_t k = 0; k < out.count; ++k) {
+                CHECK(parts[k].pinned == stack_segs[k].pinned && parts[k].handle == stack_segs[k].handle);
+                CHECK(parts[k].offset == stack_segs[k].offset && parts[k].length == stack_segs[k].length);
+                if (parts[k].handle) nvn_list_unref(&s, parts[k].handle);
+                else CHECK(parts[k].scratch_idx == i);
+            }
+        }
+        CHECK(replay.c.calls == 77 && replay.c.growth == (pass ? 0u : 77u));
+    }
+    for (unsigned i = 0; i < 77; ++i) nvn_asagiri_buffer_free(&slots[i]);
+
     /* With snap_tex_epoch == 6 (changed): validate_items notes both unique baked flats (pub_root + leaf) ONCE! */
     sink = (NvnAsagiriSegSink){.items = stack_segs, .stack_items = stack_segs, .count = 0, .cap = 16,
                                .pin_store = &s, .scratch_idx = 0, .allow_split = 1, .oom = 0,
                                .root_handle = h_root, .snap_tex_epoch = 6u,
                                .validate_items = stack_val, .stack_validate_items = stack_val,
                                .validate_count = 0, .validate_cap = 16};
-    CHECK(nvn_asagiri_serialize_list_segs(&seg_scratch, pub_root, pub_root->side, &ser2, &sink) == 1);
+    B26Job chunk_job = {0};
+    CHECK(nvn_asagiri_serialize_list_segs_diag(&seg_scratch, pub_root, pub_root->side, &ser2, &sink, &chunk_job) == 1);
+    CHECK(chunk_job.c.calls == 1 && chunk_job.c.comparisons == 2);
     CHECK(sink.validate_count == 2u);
     for (uint32_t k = 0; k < sink.count; k++)
         if (sink.items[k].handle) nvn_list_unref(&s, sink.items[k].handle);

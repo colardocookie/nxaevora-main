@@ -9016,8 +9016,13 @@ static FrameJob* queue_post_frame(u64 queue_addr, QueueRec* q, const FrameTarget
             w_end(w_gpu, W_POST, w_gpu->now(), 0);
         } else if (w_cv_frame(f) || w_cv_frame(f - 1)) {
             unsigned kind = target->kind == NVN_FRAME_PRESENT ? P2_PRESENT : finish ? P2_FINISH : P2_FLUSH;
-            WEvent post = p2_marker(w_gpu, f, post_stamp, kind);
-            w_publish(w_gpu, &w_gpu->rows[W_HOST], post);
+            P2* p = p2_active(w_gpu);
+            if (p && p->mode == P2_HOST) {
+                w_gpu->edge(W26_HOST_POST, post_stamp, f, 0, kind);
+            } else {
+                WEvent post = p2_marker(w_gpu, f, post_stamp, kind);
+                w_publish(w_gpu, &w_gpu->rows[W_HOST], post);
+            }
         }
     }
     if (g_perf_overlap && frames_in_flight > overlap_in_flight) overlap_in_flight = frames_in_flight;

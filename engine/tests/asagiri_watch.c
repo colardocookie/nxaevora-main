@@ -7,7 +7,9 @@
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/runtime/platform/log.h"
 #include <assert.h>
+#include "nx/w26_bridge.h"
 #include <stdlib.h>
+#include <string.h>
 #ifndef _WIN32
 #include <sched.h>
 #endif
@@ -1334,7 +1336,163 @@ static void wave17_16b_line_filter_and_fp_split(void) {
 static WDiag diag;
 static uint64_t diag_clock(void) { static uint64_t ns; return ns += 1000000; }
 static unsigned diag_current(void) { return W_HOST; }
+static void bridge_report(void) {
+    B26Job job = {.now = diag_clock, .serial = 42};
+    B26Window w = {0};
+    char line[2047];
+    for (unsigned i = 0; i < 1024; ++i) assert(b26_sample(i) == (i % 32 == i / 32));
+    b26_mark(&job, NULL);
+    b26_mark(&job, &job.c.root_ns);
+    b26_fold(&w, &job, 12, 1);
+    b26_fold(&w, NULL, 13, 1);
+    job.c.budget = 1;
+    b26_fold(&w, &job, 14, 0);
+    job.c.dirty = 1;
+    b26_fold(&w, &job, 15, 1);
+    assert(w.jobs == 4 && w.accepted == 3 && w.sampled == 1 && w.bad == 1 && w.failed_budget == 1);
+    assert(w.c.root_ns == 1000000 && w.first == 42 && w.last == 42);
+    assert(b26_format(line, sizeof line, &w, 1, 0) && strstr(line, "present=1 jobs=4 accepted=3 rejected=1 "));
+    assert(strstr(line, "root_ns=1000000 ") && strstr(line, "last_frame=15 "));
+    assert(!b26_format(line, 12, &w, 0, 0));
+    memset(&w, 255, sizeof w);
+    assert(b26_format(line, sizeof line, &w, 0, 0) && strstr(line, " part=ser "));
+    assert(b26_format(line, sizeof line, &w, 0, 1) && strstr(line, " part=sync "));
+    assert(b26_format(line, sizeof line, &w, 0, 2) && strstr(line, " part=pub "));
+    job.last = UINT64_MAX;
+    b26_mark(&job, NULL);
+    assert(job.bad);
+
+    B26Job b = {.now = diag_clock};
+    OwnWatchSpan* spans = NULL;
+    size_t cap = 0;
+    b26_mark(&b, NULL);
+    for (int k = 0; k < 5; k++) {
+        u64 cpu = 0x800000u + (k == 2 ? 512u : k >= 3 ? 32u : 0u);
+        own_watch_begin();
+        own_watch_write(cpu, k >= 3 ? 32u : 128u, cpu + (k == 4 ? 8192u : 4096u), w16_land, NULL);
+        assert(own_watch_pending_prepare_merged_diag(&spans, &cap, &b) == 1);
+        assert(own_watch_publish_diag(10u + k, NULL, NULL, &b) == (size_t)(k != 1));
+    }
+    assert(b.c.pending == 5 && b.c.exact == 1 && b.c.disjoint == 1);
+    assert(b.c.same == 1 && b.c.diff == 1 && b.c.splits == 1 && b.c.removes == 0);
+    assert(b.c.ranges_wait_ns && b.c.ranges_hold_ns && !b.bad);
+    free(spans);
+    own_watch_flush();
+}
+
+static void radix_compare(OwnWatchRadix* r, const OwnWatchSpan* input, size_t count, int expected) {
+    OwnWatchSpan *ref = NULL, *result = NULL, *original = NULL;
+    size_t ref_cap = 0, cap = 0, original_cap = 0, ref_n = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        own_watch_begin();
+        for (size_t i = 0; i < count; ++i)
+            own_watch_write(input[i].cpu, input[i].size, input[i].gva, w14_noop_land, NULL);
+        if (!pass) {
+            ref_n = own_watch_pending_prepare_merged(&ref, &ref_cap);
+        } else {
+            size_t n = own_watch_pending_snapshot(&original, &original_cap);
+            assert(own_watch_pending_try_radix(r) == expected);
+            if (!expected) {
+                assert(own_watch_pending_snapshot(&result, &cap) == n);
+                assert(!n || !memcmp(original, result, n * sizeof *result));
+            }
+            assert(own_watch_pending_prepare_merged(&result, &cap) == ref_n);
+            assert(!ref_n || !memcmp(ref, result, ref_n * sizeof *ref));
+            assert(!own_watch_pending_try_radix(r));
+        }
+        own_watch_cancel();
+    }
+    free(ref);
+    free(result);
+    free(original);
+}
+
+static void pending_radix(void) {
+    OwnWatchRadix* r = own_watch_radix_create();
+    assert(r);
+    const OwnWatchSpan edges[] = {
+        {UINT64_MAX - 16, 16, 64}, {0x2000, 16, 0x3000}, {0x1000, 16, 0x4000},
+        {0x1010, 16, 0x4010}, {0x1020, 8, 0x8000}, {0x1000, 8, 0x4000},
+        {0x1004, 4, 0x4004}, {1, 1, UINT64_MAX - 1}, {0xff8, 16, 0x3ff8},
+    };
+    radix_compare(r, edges, 0, 0);
+    radix_compare(r, edges, 1, 0);
+    radix_compare(NULL, edges, 3, 0);
+    radix_compare(r, edges, sizeof edges / sizeof *edges, 1);
+    const OwnWatchSpan sorted[] = {{32, 8, 1}, {32, 8, 1}, {41, 4, 33}};
+    radix_compare(r, sorted, 3, 0);
+    /* The alias is found only after staging several complete output runs. */
+    const OwnWatchSpan alias[] = {
+        {1000, 128, 4000}, {128, 4, 1}, {64, 8, 2}, {32, 16, 3}, {1000, 1, 4000},
+        {1100, 16, 5000}, {1000, 8, 4000},
+    };
+    radix_compare(r, alias, sizeof alias / sizeof *alias, 0);
+
+    OwnWatchSpan* input = malloc(2049 * sizeof *input);
+    assert(input);
+    for (size_t i = 0; i < 2049; ++i) {
+        u64 x = 0x1000 + (2049 - i) * 64;
+        input[i] = (OwnWatchSpan){x, 16, x + 7};
+    }
+    radix_compare(r, input, 2049, 0);
+    radix_compare(r, input, 2048, 1);
+    radix_compare(r, input, 2047, 1);
+    for (unsigned shift = 0; shift < 64; shift += 8) {
+        const OwnWatchSpan pair[] = {{1 + (UINT64_C(1) << shift), 1, 50}, {1, 1, 5}};
+        radix_compare(r, pair, 2, 1);
+    }
+    for (unsigned round = 0; round < 16; ++round) {
+        /* 1,477 writes in 438 descending groups, each crossing address bands. */
+        size_t n = 0;
+        for (unsigned i = 0; i < 438; ++i) {
+            for (int band = 3; band >= 0; --band) {
+                unsigned rank = band * 438 + (i * 137 + round * 17) % 438;
+                if (rank >= 1477) continue;
+                u64 x = 0x100000000ull + (u64)(rank * 534 / 1477) * 0x10501;
+                input[n++] = (OwnWatchSpan){x, 128 + rank % 7, x - 128};
+            }
+        }
+        assert(n == 1477);
+        radix_compare(r, input, n, 1);
+    }
+    free(input);
+
+    for (int mode = 0; mode < 3; ++mode) {
+        own_watch_begin();
+        own_watch_write(64, 8, 128, w14_noop_land, NULL);
+        if (mode == 2) own_watch_begin();
+        own_watch_write(32, 8, 96, mode == 0 ? w14_alias_seq_land : w14_noop_land, mode == 1 ? guest : NULL);
+        assert(!own_watch_pending_try_radix(r));
+        own_watch_cancel();
+    }
+
+    /* Readback must retain A then B order even when B sorts first. */
+    w14_alias_seq_n = 0;
+    own_watch_begin();
+    own_watch_write(0x700020, 64, 0x10700020, w14_alias_seq_land, NULL);
+    own_watch_write(0x700000, 64, 0x20700000, w14_alias_seq_land, NULL);
+    assert(!own_watch_pending_try_radix(r));
+    OwnWatchSpan* snap = NULL;
+    size_t cap = 0;
+    assert(own_watch_pending_prepare_merged(&snap, &cap) == 2 && snap[0].cpu == 0x700020);
+    assert(own_watch_publish(10, NULL, NULL) == 2);
+    own_watch_acquire(0x700020, 32);
+    assert(w14_alias_seq_n == 2 && w14_alias_seq_order[0] == 0x107 && w14_alias_seq_order[1] == 0x207);
+    own_watch_flush();
+
+    own_watch_begin();
+    own_watch_write(80, 16, 208, w14_noop_land, NULL);
+    own_watch_write(64, 16, 192, w14_noop_land, NULL);
+    assert(own_watch_pending_try_radix(r));
+    assert(own_watch_pending_prepare_merged(&snap, &cap) == 1 && snap[0].cpu == 64 && snap[0].size == 32);
+    assert(own_watch_publish(42, NULL, NULL) == 1);
+    assert(own_watch_drop_exact(64, 32, 192, 42) && !g_own_watch_any);
+    free(snap);
+    free(r);
+}
+
 int main(void) {
+    pending_radix();
     w_watch = &diag;
     diag.now = diag_clock;
     diag.current = diag_current;
@@ -1363,5 +1521,6 @@ int main(void) {
     wave14_bridge_own_watch();
     wave16_line_filter_and_landing();
     wave17_16b_line_filter_and_fp_split();
+    bridge_report();
     return 0;
 }

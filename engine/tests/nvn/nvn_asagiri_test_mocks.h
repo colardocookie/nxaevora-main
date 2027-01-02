@@ -332,6 +332,12 @@ int nvn_asagiri_serialize_list(NvnAsagiriBuffer* out, const NvnOpList* list, con
     return 1;
 }
 
+int nvn_asagiri_serialize_list_segs_diag(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
+                                    const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink, struct B26Job* b) {
+    (void)b;
+    return nvn_asagiri_serialize_list_segs(out, list, side, ser, sink);
+}
+
 int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                     const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink) {
     if (!sink || !nvn_asagiri_serialize_list(out, list, side, ser)) return 0;

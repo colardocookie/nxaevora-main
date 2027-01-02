@@ -4,6 +4,7 @@
 #define SNX_NVN_CMDLIST_H
 #include "nx/gpu/nvn/nvn_params.h"
 #include "nx/gpu/nvn/nvn_side.h"
+#include "nx/w26_bridge.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -771,6 +772,8 @@ typedef struct {
 } NvnAsagiriSegSink;
 int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                     const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink);
+int nvn_asagiri_serialize_list_segs_diag(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
+                                    const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink, B26Job* b);
 void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer);
 /* Pre-reserves space for need segments in sink before taking a list reference under shared lists_lock (GB1). */
 static inline int nvn_asagiri_seg_reserve(NvnAsagiriSegSink* sink, uint32_t need) {
@@ -810,12 +813,14 @@ static inline int nvn_asagiri_seg_reserve(NvnAsagiriSegSink* sink, uint32_t need
     return 1;
 }
 /* Notes a baked flat buffer in sink->validate_items when its tex_valid_obj_epoch != sink->snap_tex_epoch. */
-static inline int nvn_asagiri_sink_note_baked(NvnAsagiriSegSink* sink, const NvnAsagiriBuffer* flat, uint64_t handle,
+B26_INLINE int nvn_asagiri_sink_note_baked(B26Job* b, NvnAsagiriSegSink* sink, const NvnAsagiriBuffer* flat, uint64_t handle,
                                               int already_pinned) {
     if (!sink || !flat || !flat->tex_gens_baked || !sink->snap_tex_epoch) return 1;
     if (__atomic_load_n(&flat->tex_valid_obj_epoch, __ATOMIC_ACQUIRE) == sink->snap_tex_epoch) return 1;
-    for (uint32_t i = 0; i < sink->validate_count; i++)
+    for (uint32_t i = 0; i < sink->validate_count; i++) {
+        if (b) ++b->c.comparisons;
         if (sink->validate_items[i].flat == flat) return 1;
+    }
     if (sink->validate_count == sink->validate_cap) {
         const size_t cur_cap = sink->validate_cap;
         if (cur_cap > UINT32_MAX / 2u || cur_cap > SIZE_MAX / 2u / sizeof *sink->validate_items) {
@@ -840,7 +845,10 @@ static inline int nvn_asagiri_sink_note_baked(NvnAsagiriSegSink* sink, const Nvn
     }
     uint8_t owned = 0;
     if (!already_pinned && sink->pin_store && handle) {
-        if (!nvn_list_ref(sink->pin_store, handle)) return 0;
+        if (!nvn_list_ref(sink->pin_store, handle)) {
+            if (b) ++b->c.ref_fail;
+            return 0;
+        }
         owned = 1;
     }
     sink->validate_items[sink->validate_count++] = (NvnAsagiriValidateItem){flat, handle, owned};

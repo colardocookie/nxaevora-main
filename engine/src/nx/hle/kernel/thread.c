@@ -2,7 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 /* guest threads (each on a host thread of its own), the thread table, process exit, and the four cores the threads
    take turns on */
-#include "nx/w23.h"
+#include "nx/w25.h"
 #include "nx/hle/kernel/kernel_int.h"
 #include "common/utilities/exit_codes.h"
 #include "common/utilities/progress.h"
@@ -259,7 +259,9 @@ void core_enter(KThread* t) {
         landing->end = w_kernel->now();
         landing->finish_frame = W_LOAD(w_kernel->frame);
         if (landing->id == t->id) {
-            w_publish(w_kernel, cv, *landing);
+            P2* p = p2_active(w_kernel);
+            if (p && p->mode == P2_HOST) w26_publish(&p->host, w_kernel, kt_ix(t) - 1u, *landing);
+            else w_publish(w_kernel, cv, *landing);
             W_INC(w_kernel->cv_finished);
         } else {
             W_INC(w_kernel->incomplete);
