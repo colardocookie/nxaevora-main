@@ -415,7 +415,8 @@ static int watch_fast_miss(u64 lo, u64 hi, u64 size, int w27_fast, int single_ti
         return 1;
     if (w27_fast && single_tier) {
         if (size <= LIVE_SUBLINE_MAX_SPAN && !live_subline_any(lo, hi, precise) &&
-            !live_huge_region_any(lo, hi, precise) && !__atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE))
+            !live_huge_region_any(lo, hi, precise) && !__atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&g_w29_watch_precise, __ATOMIC_ACQUIRE) == precise)
             return 1;
         return 0;
     }
@@ -424,7 +425,8 @@ static int watch_fast_miss(u64 lo, u64 hi, u64 size, int w27_fast, int single_ti
         !(w27_fast && __atomic_load_n(&g_w28_watch_single_tier, __ATOMIC_ACQUIRE)))
         return 1;
     if (w27_fast && size <= LIVE_SUBLINE_MAX_SPAN && !live_subline_any(lo, hi, precise) &&
-        !live_huge_region_any(lo, hi, precise) && !__atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE))
+        !live_huge_region_any(lo, hi, precise) && !__atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&g_w29_watch_precise, __ATOMIC_ACQUIRE) == precise)
         return 1;
     return 0;
 }

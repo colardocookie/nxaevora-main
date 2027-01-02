@@ -3021,9 +3021,9 @@ static void* w29_call_worker(void* arg) {
 }
 
 static void test_w29_call_one_fast(void) {
-    /* 1. Strict fail-closed opt-in parser check. */
+    /* 1. Strict fail-closed default-ON parser check. */
     int bad = -1;
-    assert(nvn_w29_flag_parse(NULL, &bad) == 0 && bad == 0);
+    assert(nvn_w29_flag_parse(NULL, &bad) == 1 && bad == 0);
     assert(nvn_w29_flag_parse("0", &bad) == 0 && bad == 0);
     assert(nvn_w29_flag_parse("1", &bad) == 1 && bad == 0);
     assert(nvn_w29_flag_parse("", &bad) == 0 && bad == 1);
@@ -3144,9 +3144,11 @@ static void test_w29_buf_tls_compact(void) {
     assert(invoke("nvnBufferMap", buf_a, 0, 0, 0, 0) == STORAGE + 0x100);
     assert(t_w29_buf_hits == 0 && t_w29_buf_misses == 0);
 
-    /* 2. Enabled ON: h_buffer_initialize seeds 64B TLS so first-use calls hit with 0 misses. */
+    /* 2. Enabled ON: h_buffer_initialize seeds 64B TLS so first-use calls hit with 0 misses; addr=0 never hits. */
     g_nvn_w29_buf_tls_compact = 1;
     t_w29_buf_hits = t_w29_buf_misses = 0;
+    W29BufTls zero_probe;
+    assert(w29_buf_tls_try_hit(0, &zero_probe) == 0 && t_w29_buf_hits == 0);
     invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x140, 0x90, 0);
     assert(invoke("nvnBufferInitialize", buf_a, builder, 0, 0, 0) == 1);
     assert(invoke("nvnBufferMap", buf_a, 0, 0, 0, 0) == STORAGE + 0x140);

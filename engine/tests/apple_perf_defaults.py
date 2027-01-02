@@ -25,6 +25,7 @@ w27_keys = (
     "W27_SVC_FAST", "W27_SYNC_FLAG", "W27_MULTI_PIN", "W27_OBJS_CACHE",
     "W27_WATCH_FAST", "W27_DISPATCH_FAST", "W27_DEFER_UNREF",
     "W28_OBJS_STRIPED", "W28_CALL_BATCH", "W28_WATCH_SINGLE_TIER",
+    "W29_WATCH_PRECISE", "W29_CALL_ONE_FAST", "W29_BUF_TLS_COMPACT",
 )
 # (Apple default, highest valid mode). These settings also use the Apple value on other platforms.
 shared = {
@@ -91,9 +92,9 @@ modes = {
     "W28_OBJS_STRIPED": (1, 1),
     "W28_CALL_BATCH": (1, 1),
     "W28_WATCH_SINGLE_TIER": (1, 1),
-    "W29_WATCH_PRECISE": (0, 1),
-    "W29_CALL_ONE_FAST": (0, 1),
-    "W29_BUF_TLS_COMPACT": (0, 1),
+    "W29_WATCH_PRECISE": (1, 1),
+    "W29_CALL_ONE_FAST": (1, 1),
+    "W29_BUF_TLS_COMPACT": (1, 1),
 }
 keys = [*modes, "PERF_SUBMIT_US", "PERF_FRAMES"]
 prefix = "SNX_ARCEUS_"
@@ -234,13 +235,7 @@ def check(overrides, expected):
     run_env.update({prefix + name: value for name, value in overrides.items()})
     actual = list(map(int, subprocess.check_output([exe], env=run_env, text=True).split()))
     names = keys + ["prewait", "w27_logs"]
-    expected_full = dict(
-        expected,
-        w27_logs=sum(1 for k in w27_keys if overrides.get(k) in ("0", "1"))
-        + int(overrides.get("W29_WATCH_PRECISE") == "1")
-        + int(overrides.get("W29_CALL_ONE_FAST") == "1")
-        + int(overrides.get("W29_BUF_TLS_COMPACT") == "1"),
-    )
+    expected_full = dict(expected, w27_logs=sum(1 for k in w27_keys if overrides.get(k) in ("0", "1")))
     if len(actual) != len(names):
         raise AssertionError(actual)
     for name, value in zip(names, actual):

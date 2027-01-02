@@ -1654,20 +1654,18 @@ int snx_main(int argc, char** argv) {
         const int w29_watch_on = nvn_w29_flag_parse(w29_watch, &w29_bad);
         own_watch_w29_precise_set(w29_watch_on);
         if (w29_bad) WARN("w29-watch-precise: '%s' is not 0 or 1, keeping off\n", w29_watch ? w29_watch : "");
-        else if (w29_watch_on) LOG("w29-watch-precise: on (262K Fibonacci 32B subline + 262K huge filter)\n");
+        else if (w29_watch) LOG("w29-watch-precise: %s (override)\n", w29_watch_on ? "on" : "off");
 #endif
         int w29_call_bad = 0;
         const char* w29_call = getenv("SNX_ARCEUS_W29_CALL_ONE_FAST");
         g_nvn_w29_call_one_fast = nvn_w29_flag_parse(w29_call, &w29_call_bad);
         if (w29_call_bad) WARN("w29-call-one-fast: '%s' is not 0 or 1, keeping off\n", w29_call ? w29_call : "");
-        else if (g_nvn_w29_call_one_fast)
-            LOG("w29-call-one-fast: on (cacheline-0 summary, inline CALL append, pin credit cache)\n");
+        else if (w29_call) LOG("w29-call-one-fast: %s (override)\n", g_nvn_w29_call_one_fast ? "on" : "off");
         int w29_buf_bad = 0;
         const char* w29_buf = getenv("SNX_ARCEUS_W29_BUF_TLS_COMPACT");
         g_nvn_w29_buf_tls_compact = nvn_w29_flag_parse(w29_buf, &w29_buf_bad);
         if (w29_buf_bad) WARN("w29-buf-tls-compact: '%s' is not 0 or 1, keeping off\n", w29_buf ? w29_buf : "");
-        else if (g_nvn_w29_buf_tls_compact)
-            LOG("w29-buf-tls-compact: on (64B 2048-slot addr-first buffer TLS + init seed)\n");
+        else if (w29_buf) LOG("w29-buf-tls-compact: %s (override)\n", g_nvn_w29_buf_tls_compact ? "on" : "off");
     }
     dispatch_init();
     if (g_arm_mod) arm_dispatch_init();

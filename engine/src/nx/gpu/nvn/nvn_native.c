@@ -1806,7 +1806,7 @@ static inline void w29_buf_tls_pack(u64 addr, const BufferRec* b, const MemoryPo
 }
 
 static inline int w29_buf_tls_try_hit(u64 addr, W29BufTls* out) {
-    if (g_settings.nvn_measure || p2_current()) return 0;
+    if (!addr || g_settings.nvn_measure || p2_current()) return 0;
     const W29BufTls* e = &t_w29_buf_tls[w27_objs_slot_masked(addr, W29_OBJS_TLS_SLOTS - 1u)];
     if (e->addr != addr) return 0;
     const uint64_t bs = nvn_objtab_buf_seq_read(&objs, addr);
