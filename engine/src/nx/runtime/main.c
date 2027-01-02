@@ -1633,6 +1633,14 @@ int snx_main(int argc, char** argv) {
     nvn_gt_profile_register_threads(kernel_profile_tls_slot, kernel_profile_take);
     nvn_gt_register_cached(kernel_profile_cached_tls);
     nvn_gt_profile_register_svc(kernel_sync_profile_set, kernel_sync_profile_take);
+    {
+        int w28_bad = 0;
+        const char* w28_objs = getenv("SNX_ARCEUS_W28_OBJS_STRIPED");
+        g_nvn_w28_objs_striped = nvn_w28_flag_parse(w28_objs, &w28_bad);
+        if (w28_bad) WARN("w28-objs-striped: '%s' is not 0 or 1, keeping off\n", w28_objs ? w28_objs : "");
+        else if (g_nvn_w28_objs_striped)
+            LOG("w28-objs-striped: on (64-stripe buf_seq + 256-slot TLS + lock-free BindTexture + 16-slot CB TLS)\n");
+    }
     dispatch_init();
     if (g_arm_mod) arm_dispatch_init();
     load_hints();

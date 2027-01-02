@@ -19,6 +19,7 @@ int g_nvn_defer_free, g_nvn_op_inline;
 int g_nvn_oplist_marks, g_perf_nvn_unref, g_nvn_asagiri_native;
 int g_nvn_w27_sync_flag, g_nvn_w27_multi_pin, g_nvn_w27_objs_cache;
 int g_nvn_w27_dispatch_fast, g_nvn_w27_defer_unref;
+int g_nvn_w28_objs_striped;
 /* the op stored at pos is marked. One that cannot be (no memory, or past 32 bits) loses the list's marks, never
    the op */
 static void mark(NvnOpList* list, size_t pos) {
