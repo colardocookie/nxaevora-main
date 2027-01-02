@@ -1645,6 +1645,15 @@ int snx_main(int argc, char** argv) {
         if (w28_bad) WARN("w28-call-batch: '%s' is not 0 or 1, keeping off\n", w28_call ? w28_call : "");
         else if (g_nvn_w28_call_batch)
             LOG("w28-call-batch: on (batched CallCommands pin+append with duplicate coalescing)\n");
+#if SNX_ASAGIRI_WATCH
+        const char* w28_watch = getenv("SNX_ARCEUS_W28_WATCH_SINGLE_TIER");
+        const int w28_watch_on = nvn_w28_flag_parse(w28_watch, &w28_bad);
+        if (w28_bad) WARN("w28-watch-single-tier: '%s' is not 0 or 1, keeping off\n", w28_watch ? w28_watch : "");
+        else if (w28_watch_on) {
+            own_watch_w28_single_tier_set(1);
+            LOG("w28-watch-single-tier: on (single-tier 64B subline filter when w27_watch_fast=1)\n");
+        }
+#endif
     }
     dispatch_init();
     if (g_arm_mod) arm_dispatch_init();
