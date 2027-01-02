@@ -9,6 +9,7 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| a64-fp-zero | Scalar and vector arithmetic check rounding errors only while IXC is clear. Vector arithmetic accepts exact zero lanes alongside normal results. |
 | a64-f16c | On x86 with AVX and F16C, scalar and vector conversions between half and single precision use native instructions where the guest result and flags are known. |
 | a64-inline | [A64 code generation](../dev/engine/aot-recompiler.md#inline-a64-operations) uses native pair atomics on supported hosts, computes common floating-point results inline and reads both guest counters through the runtime clock. |
 | asagiri-wave12 | Segmented serialization references pinned CALL leaves without copying them. The bridge reuses present semaphores only when known to be unsignaled. Write-watch tracks sub-leaf changes and lets disjoint readbacks run concurrently while overlapping reads wait for landing. |

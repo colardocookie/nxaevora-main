@@ -179,7 +179,75 @@ static int half_conversions(int portable) {
     return 0;
 }
 
+/* Check the IR before optimization, so the cold path cannot depend on LLVM sinking the error test. */
+static int cold_error(LLVMValueRef fn, unsigned op) {
+    unsigned found = 0;
+    for (LLVMBasicBlockRef b = LLVMGetFirstBasicBlock(fn); b; b = LLVMGetNextBasicBlock(b)) {
+        for (LLVMValueRef i = LLVMGetFirstInstruction(b); i; i = LLVMGetNextInstruction(i)) {
+            LLVMOpcode code = LLVMGetInstructionOpcode(i);
+            if (code != (op <= SNX_FP_SUB ? LLVMFSub : LLVMFPExt)) continue;
+            CHECK(strstr(LLVMGetBasicBlockName(b), "fp_ixc"));
+            ++found;
+        }
+    }
+    CHECK(found);
+    return 0;
+}
+
+static int binary_edges(void) {
+    /* FADD, FSUB, FMUL, FDIV in S, D, 4S and 2D. */
+    static const u32 insns[] = {
+        0x1e222820, 0x1e223820, 0x1e220820, 0x1e221820, 0x1e622820, 0x1e623820, 0x1e620820, 0x1e621820,
+        0x4e22d420, 0x4ea2d420, 0x6e22dc20, 0x6e22fc20, 0x4e62d420, 0x4ee2d420, 0x6e62dc20, 0x6e62fc20
+    };
+    static const u64 edge[][2] = {
+        {0, 0}, {1, 1}, {2, 2}, {0x007fffff, 0x000fffffffffffffull}, {0x00800000, 0x0010000000000000ull},
+        {0x00800001, 0x0010000000000001ull}, {0x3f000000, 0x3fe0000000000000ull}, {0x3f800000, 0x3ff0000000000000ull},
+        {0x3f800001, 0x3ff0000000000001ull}, {0x7f7fffff, 0x7fefffffffffffffull}, {0x7f800000, 0x7ff0000000000000ull},
+        {0x7fc00001, 0x7ff8000000000001ull}, {0x7f800001, 0x7ff0000000000001ull}
+    };
+    LlvmSteps s;
+    CPU c = {0}, ref = {0};
+    char error[1024];
+    CHECK(!llvm_steps_begin(&s, 1, 0, error, sizeof(error)));
+    for (unsigned k = 0; k < sizeof(insns) / sizeof(*insns); ++k) {
+        llvm_steps_add(&s, insns[k], 0, 0);
+        if (!(k & 4)) CHECK(!cold_error(s.fns[k], k % 4));
+    }
+    CHECK(!llvm_steps_load(&s, error, sizeof(error)));
+    for (unsigned k = 0; k < s.count; ++k) {
+        unsigned d = (k >> 2) & 1, width = d ? 64 : 32, lanes = k < 8 ? 1 : 128 / width;
+        unsigned n = 2 * (sizeof(edge) / sizeof(*edge));
+        u64 sign = 1ull << (width - 1);
+        for (unsigned mode = 0; mode < 64; ++mode) {
+            c.fpcr = ref.fpcr = ((mode & 31) << 22) | ((mode >> 5) << 19);
+            for (unsigned x = 0; x < n; ++x)
+                for (unsigned y = 0; y < n; ++y)
+                    for (unsigned sticky = 0; sticky < 2; ++sticky) {
+                        V128 want = {0};
+                        c.fpsr = ref.fpsr = 0x08000000 | (sticky << 4);
+                        for (unsigned i = 0; i < lanes; ++i) {
+                            u64 a = i ? sign : edge[x / 2][d] | (x & 1 ? sign : 0);
+                            u64 b = i ? edge[7][d] : edge[y / 2][d] | (y & 1 ? sign : 0);
+                            put(&c.v[1], width, i, a);
+                            put(&c.v[2], width, i, b);
+                            put(&want, width, i, snx_fp_binary(&ref, a, b, width, k % 4));
+                        }
+                        CHECK(s.steps[k](&c) == 4);
+                        if (memcmp(&c.v[0], &want, sizeof(want)) || c.fpsr != ref.fpsr) {
+                            fprintf(stderr, "%08x mode %u x %u y %u flags %x vs %x\n", insns[k], mode, x, y,
+                                    c.fpsr, ref.fpsr);
+                            return 1;
+                        }
+                    }
+        }
+    }
+    llvm_steps_end(&s);
+    return 0;
+}
+
 int main(void) {
+    CHECK(!binary_edges());
     CHECK(!half_conversions(0));
     CHECK(!half_conversions(1));
     LlvmSteps s;

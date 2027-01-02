@@ -225,7 +225,8 @@ typedef struct {
 } Split;
 /* quick (NULL: none) implies ok and is cheaper: where it holds, ok's own test is skipped, which sink then takes out
    of the fast path */
-static void split_begin(SnxIr* ir, V quick, V ok, V fast, V inexact, Split* s) {
+static void split_with_error(SnxIr* ir, V quick, V ok, V fast, V inexact,
+                             const BinaryResidual* residual, Split* s) {
     LLVMBasicBlockRef on = ir_block(ir, "vfp_fast"), off = ir_block(ir, "vfp_slow");
     s->join = ir_block(ir, "vfp_join");
     s->fast = fast;
@@ -236,11 +237,11 @@ static void split_begin(SnxIr* ir, V quick, V ok, V fast, V inexact, Split* s) {
     }
     ir_likely(ir, LLVMBuildCondBr(B, ok, on, off));
     LLVMPositionBuilderAtEnd(B, on);
-    /* only while IXC is clear: it is sticky, and LLVM sinks the inexactness test into that block */
-    if (inexact) {
+    if (inexact || residual) {
         LLVMBasicBlockRef clear = ir_block(ir, "vfp_ixc"), done = ir_block(ir, "vfp_ixc_done");
         ir_unlikely(ir, LLVMBuildCondBr(B, LLVMBuildNot(B, ixc_set(ir), ""), clear, done));
         LLVMPositionBuilderAtEnd(B, clear);
+        if (residual) inexact = ir_vec_any(ir, binary_inexact(ir, residual));
         V bit = LLVMBuildShl(B, LLVMBuildZExt(B, inexact, ir->t_i32, ""), ir_i32(ir, 4), "");
         ir_cpu_store(ir, LLVMBuildOr(B, fpsr(ir), bit, ""), offsetof(CPU, fpsr));
         LLVMBuildBr(B, done);
@@ -249,6 +250,9 @@ static void split_begin(SnxIr* ir, V quick, V ok, V fast, V inexact, Split* s) {
     s->fast_end = LLVMGetInsertBlock(B);
     LLVMBuildBr(B, s->join);
     LLVMPositionBuilderAtEnd(B, off);
+}
+static void split_begin(SnxIr* ir, V quick, V ok, V fast, V inexact, Split* s) {
+    split_with_error(ir, quick, ok, fast, inexact, NULL, s);
 }
 static V split_end(SnxIr* ir, Split* s, V slow) {
     LLVMBasicBlockRef slow_end = LLVMGetInsertBlock(B), blocks[2];
@@ -268,61 +272,53 @@ static V split_end(SnxIr* ir, Split* s, V slow) {
 
 typedef struct {
     V value, ok, inexact; /* ok, inexact: i1 over all lanes; inexact NULL when IXC must already be set */
-    V quick;              /* NULL, or an i1 that implies ok and costs less: every lane above the smallest normal */
+    V quick;              /* NULL, or an i1 that implies ok and costs less: skip the per-lane input flush checks */
 } Fast;
 
 /* a op b, op SNX_FP_ADD, SUB, MUL (MULX: the same without infinities), DIV */
-static void fast_binary(SnxIr* ir, unsigned op, unsigned width, V a, V b, Fast* f) {
-    V fa = as_float(ir, a, width), fb = as_float(ir, b, width), r, rb, exact_zero, cut = NULL, inexact = NULL;
+static void fast_binary(SnxIr* ir, unsigned op, unsigned width, V a, V b, Fast* f, BinaryResidual* residual) {
+    V fa = as_float(ir, a, width), fb = as_float(ir, b, width), r, rb, exact_zero, cut = NULL;
     switch (op) {
         case SNX_FP_ADD:
-        case SNX_FP_SUB: {
+        case SNX_FP_SUB:
             if (op == SNX_FP_SUB) fb = LLVMBuildFNeg(B, fb, "");
             r = LLVMBuildFAdd(B, fa, fb, "");
-            V t = LLVMBuildFSub(B, r, fa, "");
-            V va = LLVMBuildFSub(B, fa, LLVMBuildFSub(B, r, t, ""), "");
-            V vb = LLVMBuildFSub(B, fb, t, "");
-            inexact = nonzero(ir, LLVMBuildFAdd(B, va, vb, ""), width);
             rb = as_bits(ir, r, width);
+            /* Sums are multiples of the least subnormal. With gradual underflow only exact zero rounds to zero. */
             exact_zero = is_zero(ir, width, rb);
             break;
-        }
         case SNX_FP_MUL:
         case SNX_FP_MULX:
             r = LLVMBuildFMul(B, fa, fb, "");
             rb = as_bits(ir, r, width);
             exact_zero = both(ir, is_zero(ir, width, rb), either(ir, is_zero(ir, width, a), is_zero(ir, width, b)));
-            if (width == 32)
-                inexact = float_ne(ir, LLVMBuildFMul(B, widen_f(ir, fa), widen_f(ir, fb), ""), widen_f(ir, r));
-            else if (host_fma(ir)) {
-                inexact = nonzero(ir, fma3(ir, fa, fb, LLVMBuildFNeg(B, r, "")), 64);
+            if (width == 64 && host_fma(ir))
                 cut = either(ir, exact_zero, magnitude_in(ir, 64, rb, RESIDUAL_FLOOR, inf_bits(64)));
-            }
             break;
         default: /* SNX_FP_DIV */
             r = LLVMBuildFDiv(B, fa, fb, "");
             rb = as_bits(ir, r, width);
-            exact_zero = both(ir, is_zero(ir, width, rb), is_zero(ir, width, a));
-            if (width == 32) {
-                V product = LLVMBuildFMul(B, widen_f(ir, r), widen_f(ir, fb), "");
-                inexact = nonzero(ir, LLVMBuildFSub(B, widen_f(ir, fa), product, ""), 64);
-            } else if (host_fma(ir)) {
-                inexact = nonzero(ir, fma3(ir, LLVMBuildFNeg(B, r, ""), fb, fa), 64);
+            /* A zero quotient times an infinite divisor is NaN in the residual test. */
+            exact_zero = both(ir, is_zero(ir, width, rb),
+                              both(ir, is_zero(ir, width, a), magnitude_in(ir, width, b, 0, inf_bits(width))));
+            if (width == 64 && host_fma(ir))
                 cut = either(ir, is_zero(ir, 64, a), magnitude_in(ir, 64, a, RESIDUAL_FLOOR, inf_bits(64)));
-            }
             break;
     }
+    *residual = (BinaryResidual){op, width, fa, fb, r};
+    int can_check = op == SNX_FP_ADD || op == SNX_FP_SUB || width == 32 || host_fma(ir);
     V ok = either(ir, roomy(ir, width, rb), exact_zero);
     if (cut) ok = both(ir, ok, cut);
+    V lanes = ir_vec_all(ir, ok);
     f->value = rb;
     f->ok = both(ir, both(ir, fpcr_clear(ir, FPCR_RMODE), both(ir, unflushed(ir, width, a), unflushed(ir, width, b))),
-                 ir_vec_all(ir, ok));
-    f->inexact = inexact ? ir_vec_any(ir, inexact) : NULL;
-    if (!inexact) f->ok = both(ir, f->ok, ixc_set(ir));
-    f->quick = NULL;
-    if (!cut) {
-        f->quick = both(ir, fpcr_clear(ir, FPCR_RMODE | FPCR_FZ), ir_vec_all(ir, roomy(ir, width, rb)));
-        if (!inexact) f->quick = both(ir, f->quick, ixc_set(ir));
+                 lanes);
+    f->inexact = NULL;
+    f->quick = both(ir, fpcr_clear(ir, FPCR_RMODE | FPCR_FZ), lanes);
+    if (!can_check) {
+        f->ok = both(ir, f->ok, ixc_set(ir));
+        f->quick = both(ir, f->quick, ixc_set(ir));
+        residual->result = NULL;
     }
 }
 
@@ -402,9 +398,11 @@ static V binary(SnxIr* ir, unsigned op, unsigned width, V a, V b) {
     if (width != 16 && op <= SNX_FP_MULX && op != SNX_FP_ABD) {
         Fast f;
         Split s;
-        fast_binary(ir, op, width, a, b, &f);
+        BinaryResidual residual;
+        fast_binary(ir, op, width, a, b, &f, &residual);
         relax(ir, width, &f);
-        split_begin(ir, f.quick, f.ok, f.value, f.inexact, &s);
+        split_with_error(ir, f.quick, f.ok, f.value, NULL,
+                         snx_ir_fpsr_exact() && residual.result ? &residual : NULL, &s);
         return split_end(ir, &s, map(ir, &o, a, b, NULL, width));
     }
     if (width != 16 && host_fma(ir) && (op == SNX_FP_RECPS || op == SNX_FP_RSQRTS)) {
