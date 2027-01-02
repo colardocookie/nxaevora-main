@@ -343,9 +343,8 @@ void arceus_clock_init(void) {
             w28_unhook_on = 0;
         }
     }
-    const int research_req = w28_unhook_on
-                                 ? ui_clock_probe
-                                 : (research_observing || (research_flag && !strcmp(research_flag, "1")));
+    const int research_req = ui_clock_probe ||
+        (!w28_unhook_on && (research_observing || (research_flag && !strcmp(research_flag, "1"))));
     int w27_hooks_bad = 0, w27_hooks_on = 1;
     if (w27_hooks_flag) {
         if (!strcmp(w27_hooks_flag, "0")) w27_hooks_on = 0;

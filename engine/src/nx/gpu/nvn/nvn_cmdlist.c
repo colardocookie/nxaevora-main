@@ -151,6 +151,14 @@ int nvn_oplist_append_calls_batch(NvnOpList* list, const uint64_t* handles, uint
     if ((size_t)count > (SIZE_MAX - list->used) / entry) return 0;
     const size_t need = list->used + (size_t)count * entry;
     if (!oplist_reserve(list, need)) return 0;
+    /* Keep per-CALL byte counts and sampled append phases when profiling. */
+    if (p2_current()) {
+        for (uint32_t i = 0; i < count; i++) {
+            const NvnOpCall op = {handles[i]};
+            if (!nvn_oplist_append(list, NVN_OP_CALL, &op, sizeof op)) return 0;
+        }
+        return 1;
+    }
     if (g_nvn_oplist_marks) {
         if (!list->marks_lost) {
             const size_t last_pos = list->used + (size_t)(count - 1u) * entry;
