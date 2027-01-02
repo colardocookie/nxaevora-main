@@ -587,8 +587,8 @@ static inline int nvn_w28_flag_parse(const char* text, int* bad) {
     if (bad) *bad = 1;
     return 0;
 }
-/* Opt-in W29-R2: command_call_one cacheline-0 summary, inline append, and pin credit cache. */
-extern int g_nvn_w29_call_one_fast;
+/* Opt-in W29-R2/R3: command_call_one fast path and compact 64B 2048-slot buffer TLS. */
+extern int g_nvn_w29_call_one_fast, g_nvn_w29_buf_tls_compact;
 /* Strict fail-closed parser for opt-in W29 switches: NULL or "0" -> 0, "1" -> 1, else *bad = 1. */
 static inline int nvn_w29_flag_parse(const char* text, int* bad) {
     if (bad) *bad = 0;

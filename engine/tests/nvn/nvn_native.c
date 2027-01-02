@@ -3126,6 +3126,103 @@ static void test_w29_call_one_fast(void) {
     g_nvn_asagiri_native = saved_native;
 }
 
+static void test_w29_buf_tls_compact(void) {
+    const int saved_compact = g_nvn_w29_buf_tls_compact;
+    const int saved_objs = g_nvn_w27_objs_cache;
+    const int saved_w28 = g_nvn_w28_objs_striped;
+    const u64 builder = 0x9800;
+    const u64 buf_a = 0x9A00;
+    u64 buf_other = 0x9A40;
+    while (nvn_objtab_buf_stripe(buf_other) == nvn_objtab_buf_stripe(buf_a)) buf_other += 0x40;
+
+    /* 1. Default OFF: compact TLS counters stay 0. */
+    g_nvn_w29_buf_tls_compact = 0;
+    t_w29_buf_hits = t_w29_buf_misses = 0;
+    invoke("nvnBufferBuilderSetDefaults", builder, 0, 0, 0, 0);
+    invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x100, 0x80, 0);
+    assert(invoke("nvnBufferInitialize", buf_a, builder, 0, 0, 0) == 1);
+    assert(invoke("nvnBufferMap", buf_a, 0, 0, 0, 0) == STORAGE + 0x100);
+    assert(t_w29_buf_hits == 0 && t_w29_buf_misses == 0);
+
+    /* 2. Enabled ON: h_buffer_initialize seeds 64B TLS so first-use calls hit with 0 misses. */
+    g_nvn_w29_buf_tls_compact = 1;
+    t_w29_buf_hits = t_w29_buf_misses = 0;
+    invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x140, 0x90, 0);
+    assert(invoke("nvnBufferInitialize", buf_a, builder, 0, 0, 0) == 1);
+    assert(invoke("nvnBufferMap", buf_a, 0, 0, 0, 0) == STORAGE + 0x140);
+    assert(invoke("nvnBufferGetAddress", buf_a, 0, 0, 0, 0) != 0);
+    assert(invoke("nvnBufferGetSize", buf_a, 0, 0, 0, 0) == 0x90);
+    assert(invoke("nvnBufferGetMemoryPool", buf_a, 0, 0, 0, 0) == MEMORY);
+    assert(invoke("nvnBufferGetMemoryOffset", buf_a, 0, 0, 0, 0) == 0x140);
+    invoke("nvnBufferFlushMappedRange", buf_a, 0, 0x40, 0, 0);
+    assert(t_w29_buf_hits == 6 && t_w29_buf_misses == 0);
+
+    /* 3. Other stripe init/reinit does not flush buf_a; overwriting buf_a re-seeds immediately. */
+    invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x200, 0x40, 0);
+    assert(invoke("nvnBufferInitialize", buf_other, builder, 0, 0, 0) == 1);
+    assert(invoke("nvnBufferMap", buf_a, 0, 0, 0, 0) == STORAGE + 0x140);
+    assert(t_w29_buf_hits == 7 && t_w29_buf_misses == 0);
+    invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x180, 0x60, 0);
+    assert(invoke("nvnBufferInitialize", buf_a, builder, 0, 0, 0) == 1);
+    assert(invoke("nvnBufferMap", buf_a, 0, 0, 0, 0) == STORAGE + 0x180);
+    assert(invoke("nvnBufferGetSize", buf_a, 0, 0, 0, 0) == 0x60);
+    assert(t_w29_buf_hits == 9 && t_w29_buf_misses == 0);
+
+    /* 4. nvn_native_reset_caches() folds invalidation into pool_seq (forces clean re-lookup). */
+    nvn_native_reset_caches();
+    assert(invoke("nvnBufferMap", buf_a, 0, 0, 0, 0) == STORAGE + 0x180);
+    assert(t_w29_buf_misses == 1 && t_w29_buf_hits == 9);
+    assert(invoke("nvnBufferMap", buf_a, 0, 0, 0, 0) == STORAGE + 0x180);
+    assert(t_w29_buf_hits == 10 && t_w29_buf_misses == 1);
+
+    /* 5. 512 buffers (> old 256-slot table) stay resident in 2048-slot compact TLS. */
+    const u64 base = 0xA000;
+    for (u32 i = 0; i < 512; i++) {
+        invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x100 + (u64)(i & 15u) * 0x10u, 0x40, 0);
+        assert(invoke("nvnBufferInitialize", base + (u64)i * 0x10u, builder, 0, 0, 0) == 1);
+    }
+    const uint64_t hits_before = t_w29_buf_hits, misses_before = t_w29_buf_misses;
+    for (u32 i = 0; i < 512; i++) {
+        assert(invoke("nvnBufferGetSize", base + (u64)i * 0x10u, 0, 0, 0, 0) == 0x40);
+    }
+    assert(t_w29_buf_hits - hits_before > 400 && t_w29_buf_misses == misses_before);
+    for (u32 i = 0; i < 512; i++) invoke("nvnBufferFinalize", base + (u64)i * 0x10u, 0, 0, 0, 0);
+
+    /* 6. Concurrent buffer mutator vs compact lock-free reader stress (ASan + TSan). */
+    W28ObjsStressCtx sctx = {buf_a, MEMORY, TEXTURE, 0};
+    w27_objs_concurrent = 1;
+#ifdef _WIN32
+    HANDLE mut_th = CreateThread(NULL, 0, w28_objs_mutator, &sctx, 0, NULL);
+    assert(mut_th != NULL);
+#else
+    pthread_t mut_th;
+    assert(!pthread_create(&mut_th, NULL, w28_objs_mutator, &sctx));
+#endif
+    for (int i = 0; i < 400; i++) {
+        const u64 m = invoke("nvnBufferMap", buf_a, 0, 0, 0, 0);
+        assert(m == STORAGE + 0x100 || m == STORAGE + 0x200 || m == STORAGE + 0x180);
+        const u64 sz = invoke("nvnBufferGetSize", buf_a, 0, 0, 0, 0);
+        assert(sz == 0x100 || sz == 0x60);
+        const u64 mp = invoke("nvnBufferGetMemoryPool", buf_a, 0, 0, 0, 0);
+        assert(mp == MEMORY);
+        invoke("nvnBufferFlushMappedRange", buf_a, 0, 0x40, 0, 0);
+    }
+    __atomic_store_n(&sctx.stop, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    assert(WaitForSingleObject(mut_th, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(mut_th);
+#else
+    assert(!pthread_join(mut_th, NULL));
+#endif
+    w27_objs_concurrent = 0;
+
+    invoke("nvnBufferFinalize", buf_a, 0, 0, 0, 0);
+    invoke("nvnBufferFinalize", buf_other, 0, 0, 0, 0);
+    g_nvn_w29_buf_tls_compact = saved_compact;
+    g_nvn_w27_objs_cache = saved_objs;
+    g_nvn_w28_objs_striped = saved_w28;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--pin")) assert(nvn_list_enable_pin(&lists));
     g_mem = guest;
@@ -3177,6 +3274,7 @@ int main(int argc, char** argv) {
     test_w27_objs_cache();
     test_w28_objs_striped();
     test_w29_call_one_fast();
+    test_w29_buf_tls_compact();
     test_w27_dispatch_fast();
     test_w27_defer_unref();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);

@@ -72,6 +72,10 @@ static void w29_pin_bank_poll_self(void);
 static void nvn_native_reset_caches(void) {
     w29_pin_drain_all_quiescent();
     w27_defer_unref_drain();
+    pm_lock(&objs_lock);
+    nvn_objtab_pool_seq_begin(&objs);
+    nvn_objtab_pool_seq_end(&objs);
+    pm_unlock(&objs_lock);
     __atomic_fetch_add(&g_objs_reset_gen, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_cb_reset_gen, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_native_slots_gen, 1u, __ATOMIC_RELEASE);
@@ -1738,12 +1742,29 @@ static MemoryPoolRec* buffer_pool(u64 addr, const char* operation, const BufferR
 
 #define W27_OBJS_TLS_SLOTS 32u
 #define W28_OBJS_TLS_SLOTS 256u
+#define W29_OBJS_TLS_SLOTS 2048u
 typedef struct {
     u64 addr, pool, map_base, gpu_addr, bl_addr, offset, size;
     uint64_t seq, buf_seq, pool_seq, reset_gen;
 } W27BufTls;
 static _Thread_local W27BufTls t_w27_buf_tls[W28_OBJS_TLS_SLOTS];
 static _Thread_local uint64_t t_w27_buf_hits, t_w27_buf_misses;
+
+/* W29-R3: compact 64-byte (1 cache line) 2048-slot addr-first buffer TLS with pre-added VAs. */
+typedef struct {
+    u64 addr;
+    u64 pool;
+    u64 map_va;
+    u64 gpu_va;
+    u64 bl_va;
+    u64 offset;
+    u64 size;
+    uint32_t buf_seq;
+    uint32_t pool_seq;
+} W29BufTls;
+_Static_assert(sizeof(W29BufTls) == 64u, "W29BufTls must fit in one 64-byte cache line");
+static _Thread_local W29BufTls t_w29_buf_tls[W29_OBJS_TLS_SLOTS];
+static _Thread_local uint64_t t_w29_buf_hits, t_w29_buf_misses;
 
 typedef struct {
     u64 texture;
@@ -1761,6 +1782,72 @@ static inline uint32_t w27_objs_slot(u64 addr) {
                               ? (W28_OBJS_TLS_SLOTS - 1u)
                               : (W27_OBJS_TLS_SLOTS - 1u);
     return w27_objs_slot_masked(addr, mask);
+}
+
+static inline void w29_buf_tls_pack(u64 addr, const BufferRec* b, const MemoryPoolRec* pool,
+                                    uint64_t bs, uint64_t ps, W29BufTls* out) {
+    const u64 map_base = nvn_memory_pool_map(pool->flags, pool->storage);
+    const u64 map_va = map_base ? map_base + b->offset : 0;
+    const u64 gpu_va = (pool->gpu_address && b->offset <= UINT64_MAX - pool->gpu_address)
+                           ? pool->gpu_address + b->offset : 0;
+    const u64 bl_va = (pool->block_linear_address && b->offset <= UINT64_MAX - pool->block_linear_address)
+                          ? pool->block_linear_address + b->offset : 0;
+    *out = (W29BufTls){
+        .addr = addr,
+        .pool = b->pool,
+        .map_va = map_va,
+        .gpu_va = gpu_va,
+        .bl_va = bl_va,
+        .offset = b->offset,
+        .size = b->size,
+        .buf_seq = (uint32_t)bs,
+        .pool_seq = (uint32_t)ps,
+    };
+}
+
+static inline int w29_buf_tls_try_hit(u64 addr, W29BufTls* out) {
+    if (g_settings.nvn_measure || p2_current()) return 0;
+    const W29BufTls* e = &t_w29_buf_tls[w27_objs_slot_masked(addr, W29_OBJS_TLS_SLOTS - 1u)];
+    if (e->addr != addr) return 0;
+    const uint64_t bs = nvn_objtab_buf_seq_read(&objs, addr);
+    const uint64_t ps = nvn_objtab_pool_seq_read(&objs);
+    if ((bs & 1u) || (ps & 1u) || bs > UINT32_MAX || ps > UINT32_MAX) return 0;
+    if (e->buf_seq != (uint32_t)bs || e->pool_seq != (uint32_t)ps) return 0;
+    *out = *e;
+    t_w29_buf_hits++;
+    return 1;
+}
+
+static void w29_buf_tls_seed_locked(u64 addr, const BufferRec* b) {
+    if (!b || g_settings.nvn_measure || p2_current()) return;
+    const NvnObj* po = nvn_objtab_find(&objs, b->pool);
+    if (!po || po->kind != (uint32_t)NVN_OBJ_MEMORY_POOL || po->generation != b->pool_generation || !po->data) return;
+    const uint64_t bs = nvn_objtab_buf_seq_read(&objs, addr);
+    const uint64_t ps = nvn_objtab_pool_seq_read(&objs);
+    if ((bs & 1u) || (ps & 1u) || bs > UINT32_MAX || ps > UINT32_MAX) return;
+    W29BufTls entry;
+    w29_buf_tls_pack(addr, b, po->data, bs, ps, &entry);
+    t_w29_buf_tls[w27_objs_slot_masked(addr, W29_OBJS_TLS_SLOTS - 1u)] = entry;
+}
+
+static int w29_buf_lookup(u64 addr, const char* operation, W29BufTls* out) {
+    if (w29_buf_tls_try_hit(addr, out)) return 1;
+    t_w29_buf_misses++;
+    objs_lock_take_shared();
+    const uint64_t bs = nvn_objtab_buf_seq_read(&objs, addr);
+    const uint64_t ps = nvn_objtab_pool_seq_read(&objs);
+    const BufferRec* b = NULL;
+    const MemoryPoolRec* pool = buffer_pool(addr, operation, &b);
+    int ok = 0;
+    if (pool) {
+        w29_buf_tls_pack(addr, b, pool, bs, ps, out);
+        if (!g_settings.nvn_measure && !p2_current() && !(bs & 1u) && !(ps & 1u) &&
+            bs <= UINT32_MAX && ps <= UINT32_MAX)
+            t_w29_buf_tls[w27_objs_slot_masked(addr, W29_OBJS_TLS_SLOTS - 1u)] = *out;
+        ok = 1;
+    }
+    pm_unlock_shared(&objs_lock);
+    return ok;
 }
 
 static int w28_buf_tls_try_hit(u64 addr, W27BufTls* out) {
@@ -1934,6 +2021,8 @@ static void h_buffer_initialize(CPU* c, u64 entry) {
     c->x[0] = ok;
     if (existed) nvn_objtab_buf_seq_end(&objs, addr);
     nvn_objtab_seq_end(&objs);
+    if (ok && __atomic_load_n(&g_nvn_w29_buf_tls_compact, __ATOMIC_RELAXED))
+        w29_buf_tls_seed_locked(addr, r);
     pm_unlock(&objs_lock);
 }
 /* The library's function is one `ret`: the object stays readable, so the host keeps its record (U1 decision 2). The
@@ -1982,7 +2071,15 @@ static void h_buffer_flush_mapped_range(CPU* c, u64 entry) {
     const u64 offset = c->x[1], size = c->x[2];
     if (!size) return;
     u64 cpu = 0, gpu_addr = 0, bl_addr = 0;
-    if (__atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED)) {
+    if (__atomic_load_n(&g_nvn_w29_buf_tls_compact, __ATOMIC_RELAXED)) {
+        W29BufTls info;
+        if (w29_buf_lookup(c->x[0], "BufferFlushMappedRange", &info) &&
+            nvn_pool_range_fits(info.size, offset, size)) {
+            if (info.map_va) cpu = info.map_va + offset;
+            if (info.gpu_va && offset <= UINT64_MAX - info.gpu_va) gpu_addr = info.gpu_va + offset;
+            if (info.bl_va && offset <= UINT64_MAX - info.bl_va) bl_addr = info.bl_va + offset;
+        }
+    } else if (__atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED)) {
         W27BufTls info;
         if (w27_buf_lookup(c->x[0], "BufferFlushMappedRange", &info) &&
             nvn_pool_range_fits(info.size, offset, size)) {
@@ -2012,6 +2109,11 @@ static void h_buffer_flush_mapped_range(CPU* c, u64 entry) {
 }
 static void h_buffer_map(CPU* c, u64 entry) {
     (void)entry;
+    if (__atomic_load_n(&g_nvn_w29_buf_tls_compact, __ATOMIC_RELAXED)) {
+        W29BufTls info;
+        c->x[0] = w29_buf_lookup(c->x[0], "BufferMap", &info) ? info.map_va : 0;
+        return;
+    }
     if (__atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED)) {
         W27BufTls info;
         const int ok = w27_buf_lookup(c->x[0], "BufferMap", &info);
@@ -2027,6 +2129,11 @@ static void h_buffer_map(CPU* c, u64 entry) {
 }
 static void h_buffer_get_address(CPU* c, u64 entry) {
     (void)entry;
+    if (__atomic_load_n(&g_nvn_w29_buf_tls_compact, __ATOMIC_RELAXED)) {
+        W29BufTls info;
+        c->x[0] = w29_buf_lookup(c->x[0], "BufferGetAddress", &info) ? info.gpu_va : 0;
+        return;
+    }
     if (__atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED)) {
         W27BufTls info;
         c->x[0] = w27_buf_lookup(c->x[0], "BufferGetAddress", &info) ? info.gpu_addr + info.offset : 0;
@@ -2062,8 +2169,15 @@ static void w28_buf_tls_seed_locked(u64 addr, const BufferRec* b) {
 }
 static void h_buffer_get_size(CPU* c, u64 entry) {
     (void)entry;
+    const int compact = __atomic_load_n(&g_nvn_w29_buf_tls_compact, __ATOMIC_RELAXED);
     const int striped = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED);
-    if (striped) {
+    if (compact) {
+        W29BufTls info;
+        if (w29_buf_tls_try_hit(c->x[0], &info)) {
+            c->x[0] = info.size;
+            return;
+        }
+    } else if (striped) {
         W27BufTls info;
         if (w28_buf_tls_try_hit(c->x[0], &info)) {
             c->x[0] = info.size;
@@ -2073,14 +2187,22 @@ static void h_buffer_get_size(CPU* c, u64 entry) {
     objs_lock_take_shared();
     const BufferRec* b = known_record(c->x[0], NVN_OBJ_BUFFER);
     if (!b) buffer_lost("BufferGetSize", c->x[0]);
+    else if (compact) w29_buf_tls_seed_locked(c->x[0], b);
     else if (striped) w28_buf_tls_seed_locked(c->x[0], b);
     c->x[0] = b ? b->size : 0;
     pm_unlock_shared(&objs_lock);
 }
 static void h_buffer_get_memory_pool(CPU* c, u64 entry) {
     (void)entry;
+    const int compact = __atomic_load_n(&g_nvn_w29_buf_tls_compact, __ATOMIC_RELAXED);
     const int striped = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED);
-    if (striped) {
+    if (compact) {
+        W29BufTls info;
+        if (w29_buf_tls_try_hit(c->x[0], &info)) {
+            c->x[0] = info.pool;
+            return;
+        }
+    } else if (striped) {
         W27BufTls info;
         if (w28_buf_tls_try_hit(c->x[0], &info)) {
             c->x[0] = info.pool;
@@ -2090,14 +2212,22 @@ static void h_buffer_get_memory_pool(CPU* c, u64 entry) {
     objs_lock_take_shared();
     const BufferRec* b = known_record(c->x[0], NVN_OBJ_BUFFER);
     if (!b) buffer_lost("BufferGetMemoryPool", c->x[0]);
+    else if (compact) w29_buf_tls_seed_locked(c->x[0], b);
     else if (striped) w28_buf_tls_seed_locked(c->x[0], b);
     c->x[0] = b ? b->pool : 0;
     pm_unlock_shared(&objs_lock);
 }
 static void h_buffer_get_memory_offset(CPU* c, u64 entry) {
     (void)entry;
+    const int compact = __atomic_load_n(&g_nvn_w29_buf_tls_compact, __ATOMIC_RELAXED);
     const int striped = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED);
-    if (striped) {
+    if (compact) {
+        W29BufTls info;
+        if (w29_buf_tls_try_hit(c->x[0], &info)) {
+            c->x[0] = info.offset;
+            return;
+        }
+    } else if (striped) {
         W27BufTls info;
         if (w28_buf_tls_try_hit(c->x[0], &info)) {
             c->x[0] = info.offset;
@@ -2107,6 +2237,7 @@ static void h_buffer_get_memory_offset(CPU* c, u64 entry) {
     objs_lock_take_shared();
     const BufferRec* b = known_record(c->x[0], NVN_OBJ_BUFFER);
     if (!b) buffer_lost("BufferGetMemoryOffset", c->x[0]);
+    else if (compact) w29_buf_tls_seed_locked(c->x[0], b);
     else if (striped) w28_buf_tls_seed_locked(c->x[0], b);
     c->x[0] = b ? b->offset : 0;
     pm_unlock_shared(&objs_lock);
