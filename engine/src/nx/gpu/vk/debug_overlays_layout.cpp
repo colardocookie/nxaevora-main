@@ -53,12 +53,31 @@ bool AppendText(char* out, size_t size, const char* text) {
 
 } // namespace
 
+float PerfCardWidthPx(int level, float scale) {
+    float base_width = 0.0f;
+    switch (level) {
+    case kLevelMinimal:
+        base_width = kPerfMinimalWidthPx;
+        break;
+    case kLevelStandard:
+        base_width = kPerfStandardWidthPx;
+        break;
+    case kLevelDetailed:
+        base_width = kPerfDetailedWidthPx;
+        break;
+    default:
+        return 0.0f;
+    }
+    if (!(scale > 0.0f) || !std::isfinite(scale)) return 0.0f;
+    return base_width * kPerfScale * scale;
+}
+
 int PerfRowCount(int level, int upscaler_row) {
     switch (level) {
     case kLevelMinimal:
-        return 1;
+        return 2;
     case kLevelStandard:
-        return 3;
+        return 6;
     case kLevelDetailed:
         return 9 + (upscaler_row ? 1 : 0);
     default:
@@ -286,6 +305,14 @@ void FormatUptime(char* out, size_t size, float seconds) {
     const unsigned minutes = (total / 60u) % 60u;
     const unsigned secs = total % 60u;
     std::snprintf(out, size, "%02u:%02u:%02u", hours, minutes, secs);
+}
+
+float GpuEstimateMs(const DebugStats& stats) {
+    if (!(stats.frame_last_ms > 0.0f) || !std::isfinite(stats.frame_last_ms)) return -1.0f;
+    if (stats.prep_ms < 0.0f || !std::isfinite(stats.prep_ms)) return -1.0f;
+    if (stats.pipeline_wait_ms < 0.0f || !std::isfinite(stats.pipeline_wait_ms)) return -1.0f;
+    const float estimate = stats.frame_last_ms - stats.prep_ms - stats.pipeline_wait_ms;
+    return estimate > 0.0f ? estimate : 0.0f;
 }
 
 } // namespace debug_overlay
