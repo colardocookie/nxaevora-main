@@ -166,8 +166,8 @@ void HudPlacement() {
 }
 
 void DetailedPlacement() {
-    const float detailed_w = 640.0f;
-    const float detailed_h = 432.0f;
+    const float detailed_w = 680.0f;
+    const float detailed_h = 459.0f;
     for (int corner = 0; corner < debug_overlay::kCornerCount; ++corner) {
         debug_overlay::OverlayPlacementInput in = Base();
         in.perf_shown = true;
@@ -221,6 +221,79 @@ void DetailedPlacement() {
     }
 }
 
+void MinimalStandardPlacement() {
+    const int levels[] = {debug_overlay::kLevelMinimal, debug_overlay::kLevelStandard};
+    const float heights[] = {153.0f, 204.0f};
+    for (int i = 0; i < 2; ++i) {
+        const int level = levels[i];
+        const float width = debug_overlay::PerfCardWidthPx(level, 1.0f);
+        assert(Near(width, 272.0f));
+        const float height = heights[i];
+        for (int corner = 0; corner < debug_overlay::kCornerCount; ++corner) {
+            debug_overlay::OverlayPlacementInput in = Base();
+            in.perf_shown = true;
+            in.perf_corner = corner;
+            in.perf_w = width;
+            in.perf_h = height;
+            const debug_overlay::OverlayPlacement out = debug_overlay::PlaceOverlays(in);
+            assert(Near(out.perf.w, width));
+            assert(Near(out.perf.x, CornerX(corner, width)));
+            assert(Near(out.perf.y, CornerY(corner, height)));
+        }
+        // A narrow viewport clamps the panel to screen_w - 2 * margin.
+        {
+            debug_overlay::OverlayPlacementInput in = Base();
+            in.screen_w = 250.0f;
+            in.perf_shown = true;
+            in.perf_corner = debug_overlay::kCornerTopRight;
+            in.perf_w = width;
+            in.perf_h = height;
+            const debug_overlay::OverlayPlacement out = debug_overlay::PlaceOverlays(in);
+            assert(Near(out.perf.w, 250.0f - 2.0f * kMargin));
+            assert(Near(out.perf.x, kMargin));
+            assert(Near(out.perf.y, kMargin));
+        }
+        // HUD X-overlap moves the panel below the HUD; the input stacks below it.
+        {
+            debug_overlay::OverlayPlacementInput in = Base();
+            in.perf_shown = true;
+            in.input_shown = true;
+            in.hud_shown = true;
+            in.perf_corner = debug_overlay::kCornerTopLeft;
+            in.input_corner = debug_overlay::kCornerTopLeft;
+            in.perf_w = width;
+            in.perf_h = height;
+            in.hud_w = 1200.0f;
+            const debug_overlay::OverlayPlacement out = debug_overlay::PlaceOverlays(in);
+            assert(Near(out.perf.y, kMargin + kHudH + kGap));
+            assert(Near(out.input.y, out.perf.y + height + kGap));
+        }
+    }
+}
+
+void PerfCardMetrics() {
+    assert(debug_overlay::kPerfMinimalWidthPx == 320.0f);
+    assert(debug_overlay::kPerfStandardWidthPx == 320.0f);
+    assert(debug_overlay::kPerfScale == 0.85f);
+    assert(debug_overlay::kPerfMinimalGraphHeightPx == 50.0f);
+    assert(debug_overlay::kPerfStandardGraphHeightPx == 64.0f);
+    assert(debug_overlay::kPerfCompactRingDiameterPx == 42.0f);
+    assert(debug_overlay::kPerfStandardStatsCount == 2);
+    assert(Near(debug_overlay::PerfCardWidthPx(debug_overlay::kLevelOff, 1.0f), 0.0f));
+    assert(Near(debug_overlay::PerfCardWidthPx(debug_overlay::kLevelMinimal, 1.0f), 272.0f));
+    assert(Near(debug_overlay::PerfCardWidthPx(debug_overlay::kLevelStandard, 1.0f), 272.0f));
+    assert(Near(debug_overlay::PerfCardWidthPx(debug_overlay::kLevelDetailed, 1.0f), 680.0f));
+    assert(Near(debug_overlay::PerfCardWidthPx(debug_overlay::kLevelMinimal, 1.5f), 408.0f));
+    assert(Near(debug_overlay::PerfCardWidthPx(debug_overlay::kLevelStandard, 2.0f), 544.0f));
+    assert(Near(debug_overlay::PerfCardWidthPx(debug_overlay::kLevelDetailed, 0.5f), 340.0f));
+    assert(Near(debug_overlay::PerfCardWidthPx(debug_overlay::kLevelMinimal, 0.0f), 0.0f));
+    assert(Near(debug_overlay::PerfCardWidthPx(debug_overlay::kLevelMinimal, -1.0f), 0.0f));
+    assert(Near(debug_overlay::PerfCardWidthPx(debug_overlay::kLevelMinimal, NAN), 0.0f));
+    assert(Near(debug_overlay::PerfCardWidthPx(debug_overlay::kLevelMinimal, INFINITY), 0.0f));
+    assert(Near(debug_overlay::PerfCardWidthPx(-1, 1.0f), 0.0f));
+    assert(Near(debug_overlay::PerfCardWidthPx(debug_overlay::kLevelCount, 1.0f), 0.0f));
+}
+
 void FormatFallback() {
     const char* const dash = "\xE2\x80\x94";
     char out[64];
@@ -264,12 +337,18 @@ void BoundBadgeRules() {
 
 void Rows() {
     assert(debug_overlay::PerfRowCount(debug_overlay::kLevelOff, 0) == 0);
-    assert(debug_overlay::PerfRowCount(debug_overlay::kLevelMinimal, 0) == 1);
-    assert(debug_overlay::PerfRowCount(debug_overlay::kLevelStandard, 0) == 3);
+    // Minimal: header and the bottom row of rings with RAM/VRAM.
+    assert(debug_overlay::PerfRowCount(debug_overlay::kLevelMinimal, 0) == 2);
+    // Standard: header, stats, latency, rings, RAM and VRAM.
+    assert(debug_overlay::PerfRowCount(debug_overlay::kLevelStandard, 0) == 6);
     // Detailed: Load, Memory, Prep/busy, Waits/uploads, Render, Scaling, Anti-aliasing,
     // Frame limit, V-sync (the Upscaler row adds one while it shows).
     assert(debug_overlay::PerfRowCount(debug_overlay::kLevelDetailed, 0) == 9);
     assert(debug_overlay::PerfRowCount(debug_overlay::kLevelDetailed, 1) == 10);
+    assert(debug_overlay::PerfRowCount(debug_overlay::kLevelMinimal, 1) ==
+           debug_overlay::PerfRowCount(debug_overlay::kLevelMinimal, 0));
+    assert(debug_overlay::PerfRowCount(debug_overlay::kLevelStandard, 1) ==
+           debug_overlay::PerfRowCount(debug_overlay::kLevelStandard, 0));
     assert(debug_overlay::PerfRowCount(debug_overlay::kLevelMinimal, 0) <
            debug_overlay::PerfRowCount(debug_overlay::kLevelStandard, 0));
     assert(debug_overlay::PerfRowCount(debug_overlay::kLevelStandard, 0) <
@@ -431,6 +510,8 @@ int main() {
     SameCorner();
     HudPlacement();
     DetailedPlacement();
+    MinimalStandardPlacement();
+    PerfCardMetrics();
     FormatFallback();
     BoundBadgeRules();
     Rows();

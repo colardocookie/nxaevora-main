@@ -53,12 +53,31 @@ bool AppendText(char* out, size_t size, const char* text) {
 
 } // namespace
 
+float PerfCardWidthPx(int level, float scale) {
+    float base_width = 0.0f;
+    switch (level) {
+    case kLevelMinimal:
+        base_width = kPerfMinimalWidthPx;
+        break;
+    case kLevelStandard:
+        base_width = kPerfStandardWidthPx;
+        break;
+    case kLevelDetailed:
+        base_width = kPerfDetailedWidthPx;
+        break;
+    default:
+        return 0.0f;
+    }
+    if (!(scale > 0.0f) || !std::isfinite(scale)) return 0.0f;
+    return base_width * kPerfScale * scale;
+}
+
 int PerfRowCount(int level, int upscaler_row) {
     switch (level) {
     case kLevelMinimal:
-        return 1;
+        return 2;
     case kLevelStandard:
-        return 3;
+        return 6;
     case kLevelDetailed:
         return 9 + (upscaler_row ? 1 : 0);
     default:

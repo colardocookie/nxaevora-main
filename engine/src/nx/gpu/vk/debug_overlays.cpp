@@ -41,15 +41,11 @@ constexpr float kOverlayCardPaddingPx = 12.0f;
 constexpr float kOverlayCardCornerPx = 12.0f;
 constexpr int kOverlayFadeMs = 150;
 
-constexpr float kPerfMinimalWidthPx = 200.0f;
-constexpr float kPerfStandardWidthPx = 240.0f;
-// The Detailed panel renders at 0.80 of the theme scale (640 px wide at scale 1.0).
-constexpr float kPerfDetailedScale = 0.80f;
-constexpr float kPerfDetailedWidthPx = 800.0f;
 constexpr float kPerfDetailedPadXPx = 18.0f;
 constexpr float kPerfDetailedPadYPx = 16.0f;
 constexpr float kPerfDetailedColumnGapPx = 24.0f;
 constexpr float kPerfDetailedSectionGapPx = 13.0f;
+constexpr float kPerfMinimalSectionGapPx = 11.0f;
 constexpr float kPerfDetailedBlockGapPx = 6.0f;
 constexpr float kPerfDetailedListGapPx = 4.0f;
 constexpr float kPerfDetailedKvGapPx = 4.0f;
@@ -80,13 +76,11 @@ constexpr float kPerfDetailedGraphTroughAlpha = 0.55f;
 constexpr int kPerfDetailedStatsCols = 3;
 constexpr int kPerfDetailedStatsCount = 6;
 constexpr int kPerfDetailedChipMax = 4;
-constexpr float kPerfValueColumnPx = 76.0f;
-constexpr float kPerfRowGapPx = 3.0f;
-constexpr float kPerfGraphGapPx = 4.0f;
-constexpr float kPerfSectionGapPx = 6.0f;
 constexpr float kPerfFpsLargePx = 28.0f;
-constexpr float kPerfFpsLabelGapPx = 4.0f;
-constexpr float kEngineLineAlpha = 0.6f;
+
+static_assert(kPerfCompactRingDiameterPx == md3::kRingGaugeCompactDiameterPx,
+              "the compact ring metric matches the MD3 widget");
+static_assert(kPerfStandardStatsCount == 2, "the Standard stats row has two items");
 
 constexpr float kShowcaseWidthPx = 220.0f;
 constexpr float kShowcaseHeightPx = 120.0f;
@@ -129,7 +123,6 @@ constexpr int kHudLineMax = 768;
 
 constexpr int kValueTextMax = 32;
 constexpr int kLineTextMax = 192;
-constexpr float kMiBPerGiB = 1024.0f;
 constexpr float kGameTargetMs = 1000.0f / 30.0f;
 constexpr float kMillisecondsPerSecond = 1000.0f;
 const char* const kUnknownValue = "\xE2\x80\x94"; // em dash
@@ -263,22 +256,6 @@ void EndOverlayWindow() {
     ImGui::PopStyleVar(3);
 }
 
-void DrawPerfRow(ImDrawList* draw, const ImVec2& card_pos, const ImVec2& card_size, float y, float row_height,
-                 float scale, float alpha, const char* label, const char* first, const char* second) {
-    const md3::Theme& theme = md3::CurrentTheme();
-    const float pad = kOverlayCardPaddingPx * scale;
-    const float right2 = card_pos.x + card_size.x - pad;
-    const float right1 = right2 - kPerfValueColumnPx * scale;
-    const ImVec2 label_size = TextSize(label, theme.body_medium);
-    TextAt(draw, label, ImVec2(card_pos.x + pad, y + (row_height - label_size.y) * 0.5f), theme.body_medium,
-           md3::ToImU32(theme.scheme.on_surface_variant), alpha);
-    const float value_y = y + (row_height - theme.label_large) * 0.5f;
-    if (first != nullptr)
-        TextRightAt(draw, first, right1, value_y, theme.label_large, md3::ToImU32(theme.scheme.on_surface), alpha);
-    if (second != nullptr)
-        TextRightAt(draw, second, right2, value_y, theme.label_large, md3::ToImU32(theme.scheme.on_surface), alpha);
-}
-
 struct DetailedMetrics {
     float section_gap, block_gap, list_gap, kv_gap;
     float line_medium, line_large, line_title;
@@ -291,10 +268,10 @@ struct DetailedMetrics {
     float memory_height, vram_height, transfers_height, runtime_height, footer_height;
 };
 
-// A copy of the theme with the whole Detailed panel scaled by kPerfDetailedScale.
-md3::Theme DetailedTheme(const md3::Theme& base) {
+// A copy of the theme with the whole performance panel scaled by kPerfScale.
+md3::Theme PerfTheme(const md3::Theme& base) {
     md3::Theme scaled = base;
-    const float f = kPerfDetailedScale;
+    const float f = kPerfScale;
     scaled.scale = base.scale * f;
     scaled.corner_small = base.corner_small * f;
     scaled.corner_medium = base.corner_medium * f;
@@ -391,39 +368,91 @@ float DetailedRightHeight(const DetailedMetrics& m) {
            4.0f * m.section_gap;
 }
 
-void PerfCardSize(int level, int upscaler_row, float scale, const ImguiFrame* frame, float viewport_width,
-                  float* width, float* height) {
+struct MinimalMetrics {
+    float section_gap, line_medium, line_title;
+    float badge_height, header_height, graph_height;
+    float ring_height, kv_gap, bottom_height;
+};
+
+MinimalMetrics ComputeMinimalMetrics(const md3::Theme& theme) {
+    const float s = theme.scale;
+    MinimalMetrics m{};
+    m.section_gap = kPerfMinimalSectionGapPx * s;
+    m.line_medium = LineHeight(theme.label_medium);
+    m.line_title = LineHeight(theme.title_medium);
+    m.badge_height = m.line_medium + 2.0f * kPerfDetailedBadgePadYPx * s;
+    m.header_height = std::max(kPerfFpsLargePx * s,
+                               m.line_title + kPerfDetailedHeaderMsGapPx * s + m.badge_height);
+    m.graph_height = kPerfMinimalGraphHeightPx * s;
+    m.ring_height = kPerfCompactRingDiameterPx * s + kPerfDetailedRingLabelGapPx * s + m.line_medium;
+    m.kv_gap = kPerfDetailedKvGapPx * s;
+    m.bottom_height = std::max(m.ring_height, 2.0f * m.line_medium + m.kv_gap);
+    return m;
+}
+
+float MinimalHeight(const MinimalMetrics& m) {
+    return m.header_height + m.graph_height + m.bottom_height + 2.0f * m.section_gap;
+}
+
+DetailedMetrics ComputeStandardMetrics(const md3::Theme& theme) {
+    const float s = theme.scale;
+    DetailedMetrics m{};
+    m.section_gap = kPerfDetailedSectionGapPx * s;
+    m.block_gap = kPerfDetailedBlockGapPx * s;
+    m.kv_gap = kPerfDetailedKvGapPx * s;
+    m.line_medium = LineHeight(theme.label_medium);
+    m.line_large = LineHeight(theme.label_large);
+    m.line_title = LineHeight(theme.title_medium);
+    m.badge_height = m.line_medium + 2.0f * kPerfDetailedBadgePadYPx * s;
+    m.header_height = std::max(kPerfDetailedFpsPx * s,
+                               m.line_title + kPerfDetailedHeaderMsGapPx * s + m.badge_height);
+    m.graph_height = kPerfStandardGraphHeightPx * s;
+    m.stat_cell_height = m.line_title + m.line_medium;
+    m.stats_height = m.stat_cell_height;
+    m.bar_height = md3::kSegmentedBarHeightPx * s;
+    m.latency_height = m.line_large + m.block_gap + m.bar_height;
+    m.ring_height = kPerfCompactRingDiameterPx * s + kPerfDetailedRingLabelGapPx * s + m.line_medium;
+    m.memory_height = 2.0f * m.line_medium + m.kv_gap;
+    return m;
+}
+
+float StandardHeight(const DetailedMetrics& m) {
+    return m.header_height + m.graph_height + m.stats_height + m.latency_height + m.ring_height + m.memory_height +
+           5.0f * m.section_gap;
+}
+
+void PerfCardSize(int level, float scale, const ImguiFrame* frame, float viewport_width, float* width,
+                  float* height) {
     const md3::Theme& theme = md3::CurrentTheme();
-    const float pad = kOverlayCardPaddingPx * scale;
-    const float row_height = theme.label_large;
-    const int rows = PerfRowCount(level, upscaler_row);
-    const float base_width = level == kLevelMinimal    ? kPerfMinimalWidthPx
-                             : level == kLevelStandard ? kPerfStandardWidthPx
-                                                       : kPerfDetailedWidthPx * kPerfDetailedScale;
-    if (width != nullptr) *width = base_width * scale;
+    const float card_width = PerfCardWidthPx(level, scale);
+    if (width != nullptr) *width = card_width;
     if (height == nullptr) return;
+    const md3::Theme perf_theme = PerfTheme(theme);
     if (level == kLevelDetailed) {
-        const md3::Theme detailed_theme = DetailedTheme(theme);
-        float panel_w = base_width * scale;
+        float panel_w = card_width;
         const float limit = viewport_width - 2.0f * kOverlayMarginPx * scale;
         if (!(panel_w <= limit)) panel_w = limit;
         if (!(panel_w > 0.0f)) panel_w = 0.0f;
-        const float pad_x = kPerfDetailedPadXPx * detailed_theme.scale;
-        const float column_gap = kPerfDetailedColumnGapPx * detailed_theme.scale;
+        const float pad_x = kPerfDetailedPadXPx * perf_theme.scale;
+        const float column_gap = kPerfDetailedColumnGapPx * perf_theme.scale;
         const float col_w = (panel_w - 2.0f * pad_x - column_gap) * 0.5f;
         const char* chips[kPerfDetailedChipMax] = {};
         if (frame != nullptr) DetailedChipsForFrame(*frame, chips);
-        const DetailedMetrics m = ComputeDetailedMetrics(detailed_theme, col_w, chips, kPerfDetailedChipMax);
+        const DetailedMetrics m = ComputeDetailedMetrics(perf_theme, col_w, chips, kPerfDetailedChipMax);
         const float left = DetailedLeftHeight(m);
         const float right = DetailedRightHeight(m);
-        *height = 2.0f * kPerfDetailedPadYPx * detailed_theme.scale + std::max(left, right);
+        *height = 2.0f * kPerfDetailedPadYPx * perf_theme.scale + std::max(left, right);
         return;
     }
-    float value = 2.0f * pad;
-    value += static_cast<float>(rows) * row_height;
-    if (rows > 1) value += static_cast<float>(rows - 1) * kPerfRowGapPx * scale;
-    if (level >= kLevelStandard) value += md3::kFrameGraphHeightPx * scale + kPerfGraphGapPx * scale;
-    *height = value;
+    if (level == kLevelStandard) {
+        *height = 2.0f * kPerfDetailedPadYPx * perf_theme.scale + StandardHeight(ComputeStandardMetrics(perf_theme));
+        return;
+    }
+    if (level == kLevelMinimal) {
+        *height = 2.0f * kPerfDetailedPadYPx * perf_theme.scale + MinimalHeight(ComputeMinimalMetrics(perf_theme));
+        return;
+    }
+    *height = 0.0f;
 }
 
 void ShowcaseCardSize(float scale, float* width, float* height) {
@@ -432,15 +461,11 @@ void ShowcaseCardSize(float scale, float* width, float* height) {
     if (height != nullptr) *height = kShowcaseHeightPx * scale + 2.0f * pad;
 }
 
-void GbTenths(char* out, size_t size, int megabytes) {
-    DashedTenths(out, size, megabytes < 0 ? -1.0f : static_cast<float>(megabytes) / kMiBPerGiB);
-}
-
 void FrameTimes(char* out, size_t size, const DebugStats& stats) {
     char last[kValueTextMax], max[kValueTextMax];
-    DashedTenths(last, sizeof last, stats.frame_last_ms);
-    DashedTenths(max, sizeof max, stats.frame_max_ms);
-    std::snprintf(out, size, "%s/%s ms", last, max);
+    FormatDashedTenths(last, sizeof last, stats.frame_last_ms, nullptr);
+    FormatDashedTenths(max, sizeof max, stats.frame_max_ms, nullptr);
+    std::snprintf(out, size, "%s / %s ms", last, max);
 }
 
 float GpuEstimateMs(const DebugStats& stats) {
@@ -476,19 +501,18 @@ void FormatPercentFloat(char* out, size_t size, float percent) {
 }
 
 void DrawSegmentedBarAt(const ImVec2& pos, const float* fractions, const ImU32* colors, int count, float width,
-                        float budget_tick, float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+                        float budget_tick, float alpha, const md3::Theme& theme) {
     ImGui::SetCursorScreenPos(pos);
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
     md3::SegmentedBar(fractions, colors, count, width, budget_tick, theme.scale);
     ImGui::PopStyleVar();
 }
 
-void DrawRingGaugeAt(const ImVec2& pos, float fraction, ImU32 color, const char* percent_text, float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+void DrawRingGaugeAt(const ImVec2& pos, float fraction, md3::RingGaugeSize size, ImU32 color,
+                     const char* percent_text, float alpha, const md3::Theme& theme) {
     ImGui::SetCursorScreenPos(pos);
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
-    md3::RingGauge(fraction, md3::RingGaugeSize::kDetailed, color, percent_text, theme.scale);
+    md3::RingGauge(fraction, size, color, percent_text, theme.scale);
     ImGui::PopStyleVar();
 }
 
@@ -501,8 +525,8 @@ float DrawSectionHeaderAt(float x, float y, const char* title, const char* meta,
     return y + DetailedSectionHeaderHeight(theme, meta);
 }
 
-void DrawKvRow(ImDrawList* draw, float x, float width, float y, const char* key, const char* value, float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+void DrawKvRow(ImDrawList* draw, float x, float width, float y, const char* key, const char* value,
+               const md3::Theme& theme, float alpha) {
     TextAt(draw, key, ImVec2(x, y), theme.label_medium, md3::ToImU32(theme.scheme.on_surface_variant), alpha);
     MediumTextRightAt(value, x + width, y, theme.label_medium, md3::ToImU32(theme.scheme.on_surface), alpha);
 }
@@ -516,7 +540,7 @@ void DrawBetweenRow(ImDrawList* draw, float x, float width, float y, const char*
 
 void DrawPoolItem(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m, const char* name,
                   const char* value, ImU32 dot_color, float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+    const md3::Theme theme = PerfTheme(md3::CurrentTheme());
     const float dot = kPerfDetailedDotPx * theme.scale;
     draw->AddCircleFilled(ImVec2(x + dot * 0.5f, y + m.line_medium * 0.5f), dot * 0.5f,
                           md3::FadeColor(dot_color, alpha));
@@ -525,21 +549,41 @@ void DrawPoolItem(ImDrawList* draw, float x, float width, float y, const Detaile
     MediumTextRightAt(value, x + width, y, theme.label_medium, md3::ToImU32(theme.scheme.on_surface), alpha);
 }
 
-float DrawDetailedHeader(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
-                         const DebugStats& stats, float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+void DrawPerfFps(const md3::Theme& theme, const char* fps, float x, float y, float fps_px, float alpha) {
     const float s = theme.scale;
     ImFont* medium = theme.medium_font;
-    const float large_px = kPerfDetailedFpsPx * s;
-    const float baseline = y + TextAscent(medium, large_px);
-    char fps[kValueTextMax], ms[kValueTextMax];
-    FormatDashedTenths(fps, sizeof fps, stats.fps, nullptr);
-    FormatDashedTenths(ms, sizeof ms, stats.frame_last_ms, "ms");
-    MediumTextAt(fps, ImVec2(x, y), large_px, md3::ToImU32(theme.scheme.on_surface), alpha);
-    const float fps_w = TextWidthFont(fps, large_px, medium);
+    const float baseline = y + TextAscent(medium, fps_px);
+    MediumTextAt(fps, ImVec2(x, y), fps_px, md3::ToImU32(theme.scheme.on_surface), alpha);
+    const float fps_w = TextWidthFont(fps, fps_px, medium);
     MediumTextAt("FPS", ImVec2(x + fps_w + kPerfDetailedFpsUnitGapPx * s,
                               baseline - TextAscent(medium, theme.label_large)),
                  theme.label_large, md3::ToImU32(theme.scheme.primary), alpha);
+}
+
+float PerfBadgeWidth(const md3::Theme& theme, const char* badge) {
+    if (badge == nullptr) return 0.0f;
+    return TextWidthFont(badge, theme.label_medium, theme.medium_font) +
+           2.0f * kPerfDetailedBadgePadXPx * theme.scale;
+}
+
+void DrawPerfBadge(ImDrawList* draw, const md3::Theme& theme, const char* badge, float x, float y, float height,
+                   float alpha) {
+    if (badge == nullptr) return;
+    const float s = theme.scale;
+    draw->AddRectFilled(ImVec2(x, y), ImVec2(x + PerfBadgeWidth(theme, badge), y + height),
+                        md3::FadeColor(md3::ToImU32(theme.scheme.secondary_container), alpha),
+                        kPerfDetailedBadgeCornerPx * s);
+    MediumTextAt(badge, ImVec2(x + kPerfDetailedBadgePadXPx * s, y + kPerfDetailedBadgePadYPx * s), theme.label_medium,
+                 md3::ToImU32(theme.scheme.on_secondary_container), alpha);
+}
+
+float DrawDetailedHeader(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
+                         const md3::Theme& theme, const DebugStats& stats, float alpha) {
+    const float s = theme.scale;
+    char fps[kValueTextMax], ms[kValueTextMax];
+    FormatDashedTenths(fps, sizeof fps, stats.fps, nullptr);
+    FormatDashedTenths(ms, sizeof ms, stats.frame_last_ms, "ms");
+    DrawPerfFps(theme, fps, x, y, kPerfDetailedFpsPx * s, alpha);
     const float right = x + width;
     MediumTextRightAt(ms, right, y, theme.title_medium, md3::ToImU32(theme.scheme.on_surface), alpha);
 
@@ -549,19 +593,12 @@ float DrawDetailedHeader(ImDrawList* draw, float x, float width, float y, const 
     FormatDashedTenths(gpu_value, sizeof gpu_value, GpuEstimateMs(stats), "ms");
     std::snprintf(gpu_text, sizeof gpu_text, "Other/GPU %s", gpu_value);
     const float gpu_w = TextWidth(gpu_text, theme.label_medium);
-    const float badge_w = badge != nullptr
-                              ? TextWidthFont(badge, theme.label_medium, medium) +
-                                    2.0f * kPerfDetailedBadgePadXPx * s
-                              : 0.0f;
+    const float badge_w = PerfBadgeWidth(theme, badge);
     const float badge_gap = badge != nullptr ? kPerfDetailedBadgeGapPx * s : 0.0f;
     float row_x = right - (badge_w + badge_gap + gpu_w);
     if (row_x < x) row_x = x;
     if (badge != nullptr) {
-        draw->AddRectFilled(ImVec2(row_x, bound_y), ImVec2(row_x + badge_w, bound_y + m.badge_height),
-                            md3::FadeColor(md3::ToImU32(theme.scheme.secondary_container), alpha),
-                            kPerfDetailedBadgeCornerPx * s);
-        MediumTextAt(badge, ImVec2(row_x + kPerfDetailedBadgePadXPx * s, bound_y + kPerfDetailedBadgePadYPx * s),
-                     theme.label_medium, md3::ToImU32(theme.scheme.on_secondary_container), alpha);
+        DrawPerfBadge(draw, theme, badge, row_x, bound_y, m.badge_height, alpha);
         row_x += badge_w + badge_gap;
     }
     TextAt(draw, gpu_text, ImVec2(row_x, bound_y + kPerfDetailedBadgePadYPx * s), theme.label_medium,
@@ -569,18 +606,17 @@ float DrawDetailedHeader(ImDrawList* draw, float x, float width, float y, const 
     return y + m.header_height;
 }
 
-float DrawDetailedGraph(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
-                        const DebugStats& stats, const ImguiFrame& frame, float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+float DrawPerfGraph(ImDrawList* draw, float x, float width, float y, float graph_height, const md3::Theme& theme,
+                    const DebugStats& stats, const ImguiFrame& frame, float alpha) {
     const float s = theme.scale;
-    draw->AddRectFilled(ImVec2(x, y), ImVec2(x + width, y + m.graph_height),
+    draw->AddRectFilled(ImVec2(x, y), ImVec2(x + width, y + graph_height),
                         md3::FadeColor(md3::ToImU32(theme.scheme.surface_container_lowest),
                                        kPerfDetailedGraphTroughAlpha * alpha),
                         theme.corner_small);
     const float graph_x = x + kPerfDetailedGraphPadXPx * s;
     const float graph_y = y + kPerfDetailedGraphPadYPx * s;
     const float graph_w = width - 2.0f * kPerfDetailedGraphPadXPx * s;
-    const float graph_h = m.graph_height - 2.0f * kPerfDetailedGraphPadYPx * s;
+    const float graph_h = graph_height - 2.0f * kPerfDetailedGraphPadYPx * s;
     if (graph_w > 0.0f && graph_h > 0.0f) {
         ImGui::SetCursorScreenPos(ImVec2(graph_x, graph_y));
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
@@ -588,12 +624,12 @@ float DrawDetailedGraph(ImDrawList* draw, float x, float width, float y, const D
                             FrameTargetMs(frame.fps_limit), ImVec2(graph_w, graph_h), s);
         ImGui::PopStyleVar();
     }
-    return y + m.graph_height;
+    return y + graph_height;
 }
 
 float DrawDetailedStats(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
                         const DebugStats& stats, float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+    const md3::Theme theme = PerfTheme(md3::CurrentTheme());
     const float s = theme.scale;
     static const char* const kLabels[kPerfDetailedStatsCount] = {
         "Avg ms", "1% low fps", "0.1% low fps", "Min ms", "Max ms", "99th pct ms",
@@ -622,9 +658,21 @@ float DrawDetailedStats(ImDrawList* draw, float x, float width, float y, const D
     return y + m.stats_height;
 }
 
+void LatencyFractions(const DebugStats& stats, float fractions[3]) {
+    fractions[0] = 0.0f;
+    fractions[1] = 0.0f;
+    fractions[2] = 0.0f;
+    const float total_ms = stats.frame_last_ms;
+    if (total_ms > 0.0f && std::isfinite(total_ms)) {
+        fractions[0] = md3::ProgressFraction(stats.prep_ms / total_ms);
+        fractions[1] = md3::ProgressFraction(stats.pipeline_wait_ms / total_ms);
+        fractions[2] = md3::ProgressFraction(GpuEstimateMs(stats) / total_ms);
+    }
+}
+
 float DrawDetailedLatency(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
                           const DebugStats& stats, float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+    const md3::Theme theme = PerfTheme(md3::CurrentTheme());
     const float s = theme.scale;
     char total[kValueTextMax];
     FormatDashedTenths(total, sizeof total, stats.frame_last_ms, "ms");
@@ -635,16 +683,11 @@ float DrawDetailedLatency(ImDrawList* draw, float x, float width, float y, const
            theme.label_medium, md3::ToImU32(theme.scheme.on_surface_variant), alpha);
     MediumTextRightAt(total, x + width, y, theme.label_large, md3::ToImU32(theme.scheme.on_surface), alpha);
     float bar_y = y + m.line_large + m.block_gap;
-    float fractions[3] = {0.0f, 0.0f, 0.0f};
-    const float total_ms = stats.frame_last_ms;
-    if (total_ms > 0.0f && std::isfinite(total_ms)) {
-        fractions[0] = md3::ProgressFraction(stats.prep_ms / total_ms);
-        fractions[1] = md3::ProgressFraction(stats.pipeline_wait_ms / total_ms);
-        fractions[2] = md3::ProgressFraction(GpuEstimateMs(stats) / total_ms);
-    }
+    float fractions[3];
+    LatencyFractions(stats, fractions);
     const ImU32 colors[3] = {md3::ToImU32(theme.scheme.primary), md3::ToImU32(theme.scheme.error),
                              md3::ToImU32(theme.scheme.tertiary)};
-    DrawSegmentedBarAt(ImVec2(x, bar_y), fractions, colors, 3, width, -1.0f, alpha);
+    DrawSegmentedBarAt(ImVec2(x, bar_y), fractions, colors, 3, width, -1.0f, alpha, theme);
     bar_y += m.bar_height + m.block_gap;
 
     char prep[kValueTextMax], wait[kValueTextMax], gpu[kValueTextMax];
@@ -670,7 +713,7 @@ float DrawDetailedLatency(ImDrawList* draw, float x, float width, float y, const
 
 float DrawDetailedCpu(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m, const DebugStats& stats,
                       float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+    const md3::Theme theme = PerfTheme(md3::CurrentTheme());
     const float s = theme.scale;
     y = DrawSectionHeaderAt(x, y, "CPU", "Host CPU", theme.scheme.tertiary, alpha, theme);
     const float diameter = md3::kRingGaugeDiameterPx * s;
@@ -682,9 +725,11 @@ float DrawDetailedCpu(ImDrawList* draw, float x, float width, float y, const Det
     const float process_fraction = stats.cpu_percent >= 0.0f && std::isfinite(stats.cpu_percent)
                                        ? md3::ProgressFraction(stats.cpu_percent / 100.0f)
                                        : 0.0f;
-    DrawRingGaugeAt(ImVec2(x, y), system_fraction, md3::ToImU32(theme.scheme.tertiary), system_text, alpha);
+    DrawRingGaugeAt(ImVec2(x, y), system_fraction, md3::RingGaugeSize::kDetailed,
+                    md3::ToImU32(theme.scheme.tertiary), system_text, alpha, theme);
     const float process_x = x + diameter + kPerfDetailedRingGapPx * s;
-    DrawRingGaugeAt(ImVec2(process_x, y), process_fraction, md3::ToImU32(theme.scheme.primary), process_text, alpha);
+    DrawRingGaugeAt(ImVec2(process_x, y), process_fraction, md3::RingGaugeSize::kDetailed,
+                    md3::ToImU32(theme.scheme.primary), process_text, alpha, theme);
     const float label_center_y = y + diameter + kPerfDetailedRingLabelGapPx * s + m.line_medium * 0.5f;
     TextCentered(draw, "System", ImVec2(x + diameter * 0.5f, label_center_y), theme.label_medium,
                  md3::ToImU32(theme.scheme.on_surface_variant), alpha);
@@ -702,7 +747,7 @@ float DrawDetailedCpu(ImDrawList* draw, float x, float width, float y, const Det
 
 void DrawDetailedChips(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
                        const char* const* chips, int count, float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+    const md3::Theme theme = PerfTheme(md3::CurrentTheme());
     const float s = theme.scale;
     const float pad_x = kPerfDetailedChipPadXPx * s;
     const float pad_y = kPerfDetailedChipPadYPx * s;
@@ -726,7 +771,7 @@ void DrawDetailedChips(ImDrawList* draw, float x, float width, float y, const De
 
 float DrawDetailedGpu(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m, const DebugStats& stats,
                       const ImguiFrame& frame, float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+    const md3::Theme theme = PerfTheme(md3::CurrentTheme());
     const float s = theme.scale;
     y = DrawSectionHeaderAt(x, y, "GPU", nullptr, theme.scheme.primary, alpha, theme);
     const float diameter = md3::kRingGaugeDiameterPx * s;
@@ -734,7 +779,8 @@ float DrawDetailedGpu(ImDrawList* draw, float x, float width, float y, const Det
     FormatDashedInt(load_text, sizeof load_text, stats.gpu_load, "%d%%");
     const float load_fraction =
         stats.gpu_load >= 0 ? md3::ProgressFraction(static_cast<float>(stats.gpu_load) / 100.0f) : 0.0f;
-    DrawRingGaugeAt(ImVec2(x, y), load_fraction, md3::ToImU32(theme.scheme.primary), load_text, alpha);
+    DrawRingGaugeAt(ImVec2(x, y), load_fraction, md3::RingGaugeSize::kDetailed,
+                    md3::ToImU32(theme.scheme.primary), load_text, alpha, theme);
     TextCentered(draw, "Load",
                  ImVec2(x + diameter * 0.5f,
                         y + diameter + kPerfDetailedRingLabelGapPx * s + m.line_medium * 0.5f),
@@ -753,11 +799,11 @@ float DrawDetailedGpu(ImDrawList* draw, float x, float width, float y, const Det
         FormatDashedInt(power, sizeof power, stats.gpu_power, "%d W");
         float kv_y = y + (m.gpu_visual_height - m.gpu_kv_height) * 0.5f;
         if (kv_y < y) kv_y = y;
-        DrawKvRow(draw, kv_x, kv_w, kv_y, "Clock (core / mem)", clock, alpha);
+        DrawKvRow(draw, kv_x, kv_w, kv_y, "Clock (core / mem)", clock, theme, alpha);
         kv_y += m.line_medium + m.kv_gap;
-        DrawKvRow(draw, kv_x, kv_w, kv_y, "Temperature", temp, alpha);
+        DrawKvRow(draw, kv_x, kv_w, kv_y, "Temperature", temp, theme, alpha);
         kv_y += m.line_medium + m.kv_gap;
-        DrawKvRow(draw, kv_x, kv_w, kv_y, "Power", power, alpha);
+        DrawKvRow(draw, kv_x, kv_w, kv_y, "Power", power, theme, alpha);
     }
     y += m.gpu_visual_height + m.list_gap;
     const int out_w = frame.upscaler_out_w > 0 ? frame.upscaler_out_w : frame.game_w;
@@ -786,7 +832,7 @@ float DrawDetailedGpu(ImDrawList* draw, float x, float width, float y, const Det
 
 float DrawDetailedMemory(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
                          const DebugStats& stats, float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+    const md3::Theme theme = PerfTheme(md3::CurrentTheme());
     const float s = theme.scale;
     y = DrawSectionHeaderAt(x, y, "Memory", nullptr, theme.scheme.secondary, alpha, theme);
     char pair[kLineTextMax];
@@ -804,7 +850,7 @@ float DrawDetailedMemory(ImDrawList* draw, float x, float width, float y, const 
     const ImU32 secondary = md3::ToImU32(theme.scheme.secondary);
     const ImU32 secondary_soft = md3::FadeColor(secondary, kPerfDetailedOtherBarAlpha);
     const ImU32 ram_colors[2] = {secondary, secondary_soft};
-    DrawSegmentedBarAt(ImVec2(x, y), fractions, ram_colors, 2, width, -1.0f, alpha);
+    DrawSegmentedBarAt(ImVec2(x, y), fractions, ram_colors, 2, width, -1.0f, alpha, theme);
     y += m.bar_height + m.list_gap;
     char game[kValueTextMax], other[kValueTextMax];
     FormatGbTenths(game, sizeof game, stats.game_ram_mb);
@@ -820,14 +866,14 @@ float DrawDetailedMemory(ImDrawList* draw, float x, float width, float y, const 
     y += m.line_large + m.block_gap;
     const float commit_fraction[1] = {0.0f};
     const ImU32 commit_colors[1] = {md3::ToImU32(theme.scheme.secondary_container)};
-    DrawSegmentedBarAt(ImVec2(x, y), commit_fraction, commit_colors, 1, width, -1.0f, alpha);
+    DrawSegmentedBarAt(ImVec2(x, y), commit_fraction, commit_colors, 1, width, -1.0f, alpha, theme);
     (void)s;
     return y + m.bar_height;
 }
 
 float DrawDetailedVram(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m, const DebugStats& stats,
                        float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+    const md3::Theme theme = PerfTheme(md3::CurrentTheme());
     char used[kValueTextMax], total[kValueTextMax], meta[kLineTextMax];
     FormatGbTenths(used, sizeof used, stats.vram_used_mb);
     FormatGbTenths(total, sizeof total, stats.vram_total_mb);
@@ -841,7 +887,7 @@ float DrawDetailedVram(ImDrawList* draw, float x, float width, float y, const De
         fractions[0] = md3::ProgressFraction(static_cast<float>(stats.vram_used_mb) /
                                              static_cast<float>(stats.vram_total_mb));
     const ImU32 colors[1] = {md3::ToImU32(theme.scheme.tertiary)};
-    DrawSegmentedBarAt(ImVec2(x, y), fractions, colors, 1, width, -1.0f, alpha);
+    DrawSegmentedBarAt(ImVec2(x, y), fractions, colors, 1, width, -1.0f, alpha, theme);
     y += m.bar_height + m.block_gap;
     char pools[kLineTextMax];
     std::snprintf(pools, sizeof pools, "VRAM pools %s", kUnknownValue);
@@ -851,41 +897,41 @@ float DrawDetailedVram(ImDrawList* draw, float x, float width, float y, const De
 
 float DrawDetailedTransfers(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
                             const DebugStats& stats, float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+    const md3::Theme theme = PerfTheme(md3::CurrentTheme());
     y = DrawSectionHeaderAt(x, y, "Transfers", nullptr, theme.scheme.secondary, alpha, theme);
     char uploads[kValueTextMax];
     const int upload_count = stats.texture_uploads >= 0.0f && std::isfinite(stats.texture_uploads)
                                  ? static_cast<int>(stats.texture_uploads + 0.5f)
                                  : -1;
     FormatDashedInt(uploads, sizeof uploads, upload_count, "%d/f");
-    DrawKvRow(draw, x, width, y, "Texture uploads", uploads, alpha);
+    DrawKvRow(draw, x, width, y, "Texture uploads", uploads, theme, alpha);
     y += m.line_medium + m.kv_gap;
-    DrawKvRow(draw, x, width, y, "Submits pending", kUnknownValue, alpha);
+    DrawKvRow(draw, x, width, y, "Submits pending", kUnknownValue, theme, alpha);
     y += m.line_medium + m.kv_gap;
-    DrawKvRow(draw, x, width, y, "CPU landings / readbacks", kUnknownValue, alpha);
+    DrawKvRow(draw, x, width, y, "CPU landings / readbacks", kUnknownValue, theme, alpha);
     return y + m.line_medium;
 }
 
 float DrawDetailedRuntime(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
                           const DebugStats& stats, float alpha) {
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+    const md3::Theme theme = PerfTheme(md3::CurrentTheme());
     y = DrawSectionHeaderAt(x, y, "Runtime", nullptr, theme.scheme.primary, alpha, theme);
     char wait_value[kValueTextMax];
     FormatDashedTenths(wait_value, sizeof wait_value, stats.pipeline_wait_ms, "ms/f");
-    DrawKvRow(draw, x, width, y, "Pipelines", kUnknownValue, alpha);
+    DrawKvRow(draw, x, width, y, "Pipelines", kUnknownValue, theme, alpha);
     y += m.line_medium + m.kv_gap;
-    DrawKvRow(draw, x, width, y, "Prewarm", kUnknownValue, alpha);
+    DrawKvRow(draw, x, width, y, "Prewarm", kUnknownValue, theme, alpha);
     y += m.line_medium + m.kv_gap;
-    DrawKvRow(draw, x, width, y, "Pipeline wait", wait_value, alpha);
+    DrawKvRow(draw, x, width, y, "Pipeline wait", wait_value, theme, alpha);
     y += m.line_medium + m.kv_gap;
-    DrawKvRow(draw, x, width, y, "Draws / dispatches", kUnknownValue, alpha);
+    DrawKvRow(draw, x, width, y, "Draws / dispatches", kUnknownValue, theme, alpha);
     return y + m.line_medium;
 }
 
 float DrawDetailedFooter(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
                          const DebugStats& stats, float alpha) {
     (void)width;
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+    const md3::Theme theme = PerfTheme(md3::CurrentTheme());
     char uptime[kValueTextMax], line[kLineTextMax];
     FormatUptime(uptime, sizeof uptime, stats.uptime_s);
     const char* commit = stats.commit != nullptr ? stats.commit : kUnknownValue;
@@ -894,10 +940,183 @@ float DrawDetailedFooter(ImDrawList* draw, float x, float width, float y, const 
     return y + m.footer_height;
 }
 
+float DrawMinimalHeader(ImDrawList* draw, float x, float width, float y, const MinimalMetrics& m,
+                        const DebugStats& stats, const md3::Theme& theme, float alpha) {
+    const float s = theme.scale;
+    char fps[kValueTextMax], times[kLineTextMax];
+    FormatDashedTenths(fps, sizeof fps, stats.fps, nullptr);
+    DrawPerfFps(theme, fps, x, y, kPerfFpsLargePx * s, alpha);
+    FrameTimes(times, sizeof times, stats);
+    const float right = x + width;
+    MediumTextRightAt(times, right, y, theme.title_medium, md3::ToImU32(theme.scheme.on_surface), alpha);
+    const char* badge = BoundBadge(stats.cpu_load, stats.gpu_load);
+    if (badge != nullptr) {
+        float badge_x = right - PerfBadgeWidth(theme, badge);
+        if (badge_x < x) badge_x = x;
+        const float bound_y = y + m.line_title + kPerfDetailedHeaderMsGapPx * s;
+        DrawPerfBadge(draw, theme, badge, badge_x, bound_y, m.badge_height, alpha);
+    }
+    return y + m.header_height;
+}
+
+float DrawMinimalBottom(ImDrawList* draw, float x, float width, float y, const MinimalMetrics& m,
+                        const DebugStats& stats, const md3::Theme& theme, float alpha) {
+    const float s = theme.scale;
+    const float diameter = kPerfCompactRingDiameterPx * s;
+    char cpu_text[kValueTextMax], gpu_text[kValueTextMax];
+    FormatDashedInt(cpu_text, sizeof cpu_text, stats.cpu_load, "%d%%");
+    FormatDashedInt(gpu_text, sizeof gpu_text, stats.gpu_load, "%d%%");
+    const float cpu_fraction =
+        stats.cpu_load >= 0 ? md3::ProgressFraction(static_cast<float>(stats.cpu_load) / 100.0f) : 0.0f;
+    const float gpu_fraction =
+        stats.gpu_load >= 0 ? md3::ProgressFraction(static_cast<float>(stats.gpu_load) / 100.0f) : 0.0f;
+    DrawRingGaugeAt(ImVec2(x, y), cpu_fraction, md3::RingGaugeSize::kCompact, md3::ToImU32(theme.scheme.tertiary),
+                    cpu_text, alpha, theme);
+    const float gpu_x = x + diameter + kPerfDetailedRingGapPx * s;
+    DrawRingGaugeAt(ImVec2(gpu_x, y), gpu_fraction, md3::RingGaugeSize::kCompact, md3::ToImU32(theme.scheme.primary),
+                    gpu_text, alpha, theme);
+    const float label_center_y = y + diameter + kPerfDetailedRingLabelGapPx * s + m.line_medium * 0.5f;
+    TextCentered(draw, "CPU", ImVec2(x + diameter * 0.5f, label_center_y), theme.label_medium,
+                 md3::ToImU32(theme.scheme.on_surface_variant), alpha);
+    TextCentered(draw, "GPU", ImVec2(gpu_x + diameter * 0.5f, label_center_y), theme.label_medium,
+                 md3::ToImU32(theme.scheme.on_surface_variant), alpha);
+    const float kv_x = gpu_x + diameter + kPerfDetailedRingGapPx * s;
+    const float kv_w = x + width - kv_x;
+    if (kv_w > 0.0f) {
+        char ram[kLineTextMax], vram[kValueTextMax];
+        FormatGbPair(ram, sizeof ram, stats.ram_used_mb, stats.ram_total_mb);
+        FormatGbTenths(vram, sizeof vram, stats.vram_used_mb);
+        const float kv_height = 2.0f * m.line_medium + m.kv_gap;
+        float kv_y = y + (m.bottom_height - kv_height) * 0.5f;
+        DrawKvRow(draw, kv_x, kv_w, kv_y, "RAM", ram, theme, alpha);
+        kv_y += m.line_medium + m.kv_gap;
+        DrawKvRow(draw, kv_x, kv_w, kv_y, "VRAM", vram, theme, alpha);
+    }
+    return y + m.bottom_height;
+}
+
+void DrawMinimalPerformance(ImDrawList* draw, const ImVec2& origin, const ImVec2& size, const DebugStats& stats,
+                            const ImguiFrame& frame, float alpha) {
+    const md3::Theme theme = PerfTheme(md3::CurrentTheme());
+    const float s = theme.scale;
+    if (!(size.x > 0.0f) || !(size.y > 0.0f)) return;
+    const float pad_x = kPerfDetailedPadXPx * s;
+    const float pad_y = kPerfDetailedPadYPx * s;
+    const float content_w = size.x - 2.0f * pad_x;
+    if (!(content_w > 0.0f) || !(size.y - 2.0f * pad_y > 0.0f)) return;
+    const MinimalMetrics m = ComputeMinimalMetrics(theme);
+    const float x = origin.x + pad_x;
+    float y = origin.y + pad_y;
+    y = DrawMinimalHeader(draw, x, content_w, y, m, stats, theme, alpha);
+    y += m.section_gap;
+    y = DrawPerfGraph(draw, x, content_w, y, m.graph_height, theme, stats, frame, alpha);
+    y += m.section_gap;
+    DrawMinimalBottom(draw, x, content_w, y, m, stats, theme, alpha);
+}
+
+float DrawStandardStats(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
+                        const DebugStats& stats, const md3::Theme& theme, float alpha) {
+    const float s = theme.scale;
+    static const char* const kLabels[kPerfStandardStatsCount] = {"Avg ms", "1% low fps"};
+    char values[kPerfStandardStatsCount][kValueTextMax];
+    FormatMsFromFps(values[0], sizeof values[0], stats.fps);
+    FormatFpsFromMs(values[1], sizeof values[1], stats.low_1pct_ms);
+    const float gap_x = kPerfDetailedStatGapXPx * s;
+    const float cell_w = (width - static_cast<float>(kPerfStandardStatsCount - 1) * gap_x) /
+                         static_cast<float>(kPerfStandardStatsCount);
+    for (int i = 0; i < kPerfStandardStatsCount; ++i) {
+        const float cell_x = x + static_cast<float>(i) * (std::max(0.0f, cell_w) + gap_x);
+        MediumTextAt(values[i], ImVec2(cell_x, y), theme.title_medium, md3::ToImU32(theme.scheme.on_surface), alpha);
+        TextAt(draw, kLabels[i], ImVec2(cell_x, y + m.line_title), theme.label_medium,
+               md3::ToImU32(theme.scheme.on_surface_variant), alpha);
+    }
+    return y + m.stats_height;
+}
+
+float DrawStandardLatency(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
+                          const DebugStats& stats, const md3::Theme& theme, float alpha) {
+    const float s = theme.scale;
+    char total[kValueTextMax];
+    FormatDashedTenths(total, sizeof total, stats.frame_last_ms, "ms");
+    MediumTextAt("Latency", ImVec2(x, y), theme.label_large, md3::ToImU32(theme.scheme.on_surface), alpha);
+    const float label_w = TextWidthFont("Latency", theme.label_large, theme.medium_font);
+    TextAt(draw, "frame breakdown",
+           ImVec2(x + label_w + kPerfDetailedFpsUnitGapPx * s, y + (m.line_large - theme.label_medium) * 0.5f),
+           theme.label_medium, md3::ToImU32(theme.scheme.on_surface_variant), alpha);
+    MediumTextRightAt(total, x + width, y, theme.label_large, md3::ToImU32(theme.scheme.on_surface), alpha);
+    float fractions[3];
+    LatencyFractions(stats, fractions);
+    const ImU32 colors[3] = {md3::ToImU32(theme.scheme.primary), md3::ToImU32(theme.scheme.error),
+                             md3::ToImU32(theme.scheme.tertiary)};
+    DrawSegmentedBarAt(ImVec2(x, y + m.line_large + m.block_gap), fractions, colors, 3, width, -1.0f, alpha, theme);
+    return y + m.latency_height;
+}
+
+float DrawStandardRings(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
+                        const DebugStats& stats, const md3::Theme& theme, float alpha) {
+    (void)width;
+    const float s = theme.scale;
+    const float diameter = kPerfCompactRingDiameterPx * s;
+    char cpu_text[kValueTextMax], gpu_text[kValueTextMax];
+    FormatDashedInt(cpu_text, sizeof cpu_text, stats.cpu_load, "%d%%");
+    FormatDashedInt(gpu_text, sizeof gpu_text, stats.gpu_load, "%d%%");
+    const float cpu_fraction =
+        stats.cpu_load >= 0 ? md3::ProgressFraction(static_cast<float>(stats.cpu_load) / 100.0f) : 0.0f;
+    const float gpu_fraction =
+        stats.gpu_load >= 0 ? md3::ProgressFraction(static_cast<float>(stats.gpu_load) / 100.0f) : 0.0f;
+    DrawRingGaugeAt(ImVec2(x, y), cpu_fraction, md3::RingGaugeSize::kCompact, md3::ToImU32(theme.scheme.tertiary),
+                    cpu_text, alpha, theme);
+    const float gpu_x = x + diameter + kPerfDetailedRingGapPx * s;
+    DrawRingGaugeAt(ImVec2(gpu_x, y), gpu_fraction, md3::RingGaugeSize::kCompact, md3::ToImU32(theme.scheme.primary),
+                    gpu_text, alpha, theme);
+    const float label_center_y = y + diameter + kPerfDetailedRingLabelGapPx * s + m.line_medium * 0.5f;
+    TextCentered(draw, "CPU", ImVec2(x + diameter * 0.5f, label_center_y), theme.label_medium,
+                 md3::ToImU32(theme.scheme.on_surface_variant), alpha);
+    TextCentered(draw, "GPU", ImVec2(gpu_x + diameter * 0.5f, label_center_y), theme.label_medium,
+                 md3::ToImU32(theme.scheme.on_surface_variant), alpha);
+    return y + m.ring_height;
+}
+
+float DrawStandardMemory(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
+                         const DebugStats& stats, const md3::Theme& theme, float alpha) {
+    char ram[kLineTextMax], vram[kValueTextMax];
+    FormatGbPair(ram, sizeof ram, stats.ram_used_mb, stats.ram_total_mb);
+    FormatGbTenths(vram, sizeof vram, stats.vram_used_mb);
+    DrawKvRow(draw, x, width, y, "RAM", ram, theme, alpha);
+    y += m.line_medium + m.kv_gap;
+    DrawKvRow(draw, x, width, y, "VRAM", vram, theme, alpha);
+    return y + m.line_medium;
+}
+
+void DrawStandardPerformance(ImDrawList* draw, const ImVec2& origin, const ImVec2& size, const DebugStats& stats,
+                             const ImguiFrame& frame, float alpha) {
+    const md3::Theme theme = PerfTheme(md3::CurrentTheme());
+    const float s = theme.scale;
+    if (!(size.x > 0.0f) || !(size.y > 0.0f)) return;
+    const float pad_x = kPerfDetailedPadXPx * s;
+    const float pad_y = kPerfDetailedPadYPx * s;
+    const float content_w = size.x - 2.0f * pad_x;
+    if (!(content_w > 0.0f) || !(size.y - 2.0f * pad_y > 0.0f)) return;
+    const DetailedMetrics m = ComputeStandardMetrics(theme);
+    const float x = origin.x + pad_x;
+    float y = origin.y + pad_y;
+    y = DrawDetailedHeader(draw, x, content_w, y, m, theme, stats, alpha);
+    y += m.section_gap;
+    y = DrawPerfGraph(draw, x, content_w, y, m.graph_height, theme, stats, frame, alpha);
+    y += m.section_gap;
+    y = DrawStandardStats(draw, x, content_w, y, m, stats, theme, alpha);
+    y += m.section_gap;
+    y = DrawStandardLatency(draw, x, content_w, y, m, stats, theme, alpha);
+    y += m.section_gap;
+    y = DrawStandardRings(draw, x, content_w, y, m, stats, theme, alpha);
+    y += m.section_gap;
+    DrawStandardMemory(draw, x, content_w, y, m, stats, theme, alpha);
+}
+
 void DrawDetailedPerformance(ImDrawList* draw, const ImVec2& origin, const ImVec2& size, const DebugStats& stats,
                              const ImguiFrame& frame, float alpha, OverlayDrawLists* out) {
     (void)draw;
-    const md3::Theme theme = DetailedTheme(md3::CurrentTheme());
+    const md3::Theme theme = PerfTheme(md3::CurrentTheme());
     const float s = theme.scale;
     if (!(size.x > 0.0f) || !(size.y > 0.0f)) return;
     const float pad_x = kPerfDetailedPadXPx * s;
@@ -922,9 +1141,9 @@ void DrawDetailedPerformance(ImDrawList* draw, const ImVec2& origin, const ImVec
         if (out != nullptr && out->count < OverlayDrawLists::kMaxCount) out->lists[out->count++] = left_draw;
         const float x = ImGui::GetWindowPos().x;
         float y = ImGui::GetWindowPos().y;
-        y = DrawDetailedHeader(left_draw, x, col_w, y, m, stats, alpha);
+        y = DrawDetailedHeader(left_draw, x, col_w, y, m, theme, stats, alpha);
         y += m.section_gap;
-        y = DrawDetailedGraph(left_draw, x, col_w, y, m, stats, frame, alpha);
+        y = DrawPerfGraph(left_draw, x, col_w, y, m.graph_height, theme, stats, frame, alpha);
         y += m.section_gap;
         y = DrawDetailedStats(left_draw, x, col_w, y, m, stats, alpha);
         y += m.section_gap;
@@ -961,7 +1180,6 @@ void DrawDetailedPerformance(ImDrawList* draw, const ImVec2& origin, const ImVec
 OverlayDrawLists DrawPerformanceWindow(const OverlayRect& rect, const ImVec2& viewport_pos, float alpha,
                                        const ImguiFrame& frame) {
     const md3::Theme& theme = md3::CurrentTheme();
-    const float s = theme.scale;
     const int level = g_perf_last_level;
     DebugStats stats{};
     debug_stats_get(&stats);
@@ -973,59 +1191,14 @@ OverlayDrawLists DrawPerformanceWindow(const OverlayRect& rect, const ImVec2& vi
     out.lists[out.count++] = draw;
     if (!ImGui::IsWindowCollapsed()) {
         const ImVec2 origin = ImGui::GetWindowPos();
-        const float corner = level == kLevelDetailed ? DetailedTheme(theme).corner_large : kOverlayCardCornerPx * s;
+        const float corner = PerfTheme(theme).corner_large;
         DrawOverlayCard(draw, origin, size, alpha, theme.scheme.surface_container, corner);
         if (level == kLevelDetailed) {
             DrawDetailedPerformance(draw, origin, size, stats, frame, alpha, &out);
+        } else if (level == kLevelStandard) {
+            DrawStandardPerformance(draw, origin, size, stats, frame, alpha);
         } else {
-        const float pad = kOverlayCardPaddingPx * s;
-        const float row_height = theme.label_large;
-        float y = origin.y + pad;
-        char first[kLineTextMax], second[kLineTextMax];
-        char fps[kValueTextMax], last[kValueTextMax];
-        DashedTenths(fps, sizeof fps, stats.fps);
-        DashedTenths(last, sizeof last, stats.frame_last_ms);
-        char times[kLineTextMax], values[kLineTextMax];
-        if (level >= kLevelStandard) {
-            /* the standard level shows the last and the max frame time in one right column */
-            FrameTimes(times, sizeof times, stats);
-            std::snprintf(values, sizeof values, "%s  %s", fps, times);
-            DrawPerfRow(draw, origin, size, y, row_height, s, alpha, "FPS", nullptr, values);
-        } else {
-            std::snprintf(values, sizeof values, "%s ms", last);
-            DrawPerfRow(draw, origin, size, y, row_height, s, alpha, "FPS", fps, values);
-        }
-        y += row_height + kPerfGraphGapPx * s;
-
-        if (level >= kLevelStandard) {
-            const float graph_width = size.x - 2.0f * pad;
-            const ImVec2 graph_pos(origin.x + pad, y);
-            ImGui::SetCursorScreenPos(graph_pos);
-            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
-            md3::FrameTimeGraph("##overlay_frame_graph", stats.frame_ms, stats.frame_count,
-                                FrameTargetMs(frame.fps_limit),
-                                ImVec2(graph_width, md3::kFrameGraphHeightPx * s));
-            ImGui::PopStyleVar();
-            y += md3::kFrameGraphHeightPx * s + kPerfRowGapPx * s;
-        }
-
-        if (level >= kLevelStandard) {
-            char cpu_load[kValueTextMax], gpu_load[kValueTextMax];
-            DashedInt(cpu_load, sizeof cpu_load, stats.cpu_load, "%d %%");
-            DashedInt(gpu_load, sizeof gpu_load, stats.gpu_load, "%d %%");
-            std::snprintf(first, sizeof first, "CPU %s", cpu_load);
-            std::snprintf(second, sizeof second, "GPU %s", gpu_load);
-            DrawPerfRow(draw, origin, size, y, row_height, s, alpha, "Load", first, second);
-            y += row_height + kPerfRowGapPx * s;
-
-            char ram[kValueTextMax], vram[kValueTextMax];
-            GbTenths(ram, sizeof ram, stats.ram_used_mb);
-            GbTenths(vram, sizeof vram, stats.vram_used_mb);
-            std::snprintf(first, sizeof first, "RAM %s GB", ram);
-            std::snprintf(second, sizeof second, "VRAM %s GB", vram);
-            DrawPerfRow(draw, origin, size, y, row_height, s, alpha, "Memory", first, second);
-            y += row_height + kPerfRowGapPx * s;
-        }
+            DrawMinimalPerformance(draw, origin, size, stats, frame, alpha);
         }
     }
     EndOverlayWindow();
@@ -1284,8 +1457,7 @@ OverlayDrawLists Draw(const ImguiFrame* frame, bool panel_closed) {
     in.perf_corner = stats_corner();
     in.input_corner = vpad_showcase_corner();
     if (perf_shown)
-        PerfCardSize(g_perf_last_level, UpscalerRowShown(frame->upscaler), s, frame, viewport_size.x, &in.perf_w,
-                     &in.perf_h);
+        PerfCardSize(g_perf_last_level, s, frame, viewport_size.x, &in.perf_w, &in.perf_h);
     if (input_shown) ShowcaseCardSize(s, &in.input_w, &in.input_h);
     if (hud_shown) {
         if (hud_list[0] != '\0') {
