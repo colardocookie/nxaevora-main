@@ -18,14 +18,7 @@
 #include "nx/gpu/vk/md3/md3_motion.h"
 #include "nx/gpu/vk/md3/md3_theme.h"
 extern "C" {
-#ifdef __clang__
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wmissing-designated-field-initializers"
-#endif
 #include "nx/gpu/vk/vk.h"
-#ifdef __clang__
-#pragma clang diagnostic pop
-#endif
 #include "nx/runtime/platform/log.h"
 }
 

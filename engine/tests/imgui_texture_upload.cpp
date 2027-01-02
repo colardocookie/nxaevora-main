@@ -853,6 +853,7 @@ static void TestShutdownDestroysObjects(void) {
     assert(g_defers[0].seq < g_shutdown_seq);
     assert(g_queue_submit_calls == 0 && g_queue_wait_calls == 0);
     assert(imgui_glue_ready() == 0);
+    IM_DELETE(tex);
 }
 
 static void TestRecordPathsAndUploadOrder(void) {
@@ -924,6 +925,7 @@ static void TestRecordPathsAndUploadOrder(void) {
     assert(found_defer == 1);
     assert(g_queue_submit_calls == 0 && g_queue_wait_calls == 0);
     assert(imgui_glue_ready() == 0);
+    IM_DELETE(tex);
 }
 
 int main(void) {

@@ -301,11 +301,15 @@ VkDescriptorPool vk_desc_pool_new(void); /* a pool for 1024 sets of the stage la
 static inline void vk_set_write_ubo(VkDescriptorSet set, u32 binding, VkBuffer buf, u64 offset, u64 size) {
     VkDescriptorBufferInfo bi = {buf, offset, size};
     VkWriteDescriptorSet wr = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                               .pNext = NULL,
                                .dstSet = set,
                                .dstBinding = binding,
+                               .dstArrayElement = 0,
                                .descriptorCount = 1,
                                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                               .pBufferInfo = &bi};
+                               .pImageInfo = NULL,
+                               .pBufferInfo = &bi,
+                               .pTexelBufferView = NULL};
     vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
 }
 u32 vk_frame_slot(void);                 /* the frame slot being recorded */
