@@ -92,6 +92,7 @@ modes = {
     "W28_CALL_BATCH": (1, 1),
     "W28_WATCH_SINGLE_TIER": (1, 1),
     "W29_WATCH_PRECISE": (0, 1),
+    "W29_CALL_ONE_FAST": (0, 1),
 }
 keys = [*modes, "PERF_SUBMIT_US", "PERF_FRAMES"]
 prefix = "SNX_ARCEUS_"
@@ -158,6 +159,7 @@ int g_w27_svc_fast;
 int g_nvn_w27_sync_flag, g_nvn_w27_multi_pin, g_nvn_w27_objs_cache;
 int g_nvn_w27_dispatch_fast, g_nvn_w27_defer_unref;
 int g_nvn_w28_objs_striped, g_nvn_w28_call_batch;
+int g_nvn_w29_call_one_fast;
 static int g_w27_watch_fast = -1;
 static void own_watch_w27_fast_set(int on) { g_w27_watch_fast = on; }
 static int g_w28_watch_single_tier = -1;
@@ -208,7 +210,7 @@ for key in modes:
     if key.startswith("ASAGIRI_") or key in ("CALL_ONE", "OP_INLINE"):
         field = "g_nvn_" + key.lower()
     if key in ("W27_SYNC_FLAG", "W27_MULTI_PIN", "W27_OBJS_CACHE", "W27_DISPATCH_FAST", "W27_DEFER_UNREF",
-               "W28_OBJS_STRIPED", "W28_CALL_BATCH"):
+               "W28_OBJS_STRIPED", "W28_CALL_BATCH", "W29_CALL_ONE_FAST"):
         field = "g_nvn_" + key.lower()
     if key in ("W27_SVC_FAST", "W27_WATCH_FAST", "W28_WATCH_SINGLE_TIER", "W29_WATCH_PRECISE"):
         field = "g_" + key.lower()
@@ -234,7 +236,8 @@ def check(overrides, expected):
     expected_full = dict(
         expected,
         w27_logs=sum(1 for k in w27_keys if overrides.get(k) in ("0", "1"))
-        + int(overrides.get("W29_WATCH_PRECISE") == "1"),
+        + int(overrides.get("W29_WATCH_PRECISE") == "1")
+        + int(overrides.get("W29_CALL_ONE_FAST") == "1"),
     )
     if len(actual) != len(names):
         raise AssertionError(actual)

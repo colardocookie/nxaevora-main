@@ -1656,6 +1656,12 @@ int snx_main(int argc, char** argv) {
         if (w29_bad) WARN("w29-watch-precise: '%s' is not 0 or 1, keeping off\n", w29_watch ? w29_watch : "");
         else if (w29_watch_on) LOG("w29-watch-precise: on (262K Fibonacci 32B subline + 262K huge filter)\n");
 #endif
+        int w29_call_bad = 0;
+        const char* w29_call = getenv("SNX_ARCEUS_W29_CALL_ONE_FAST");
+        g_nvn_w29_call_one_fast = nvn_w29_flag_parse(w29_call, &w29_call_bad);
+        if (w29_call_bad) WARN("w29-call-one-fast: '%s' is not 0 or 1, keeping off\n", w29_call ? w29_call : "");
+        else if (g_nvn_w29_call_one_fast)
+            LOG("w29-call-one-fast: on (cacheline-0 summary, inline CALL append, pin credit cache)\n");
     }
     dispatch_init();
     if (g_arm_mod) arm_dispatch_init();

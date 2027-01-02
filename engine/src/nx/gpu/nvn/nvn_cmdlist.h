@@ -587,6 +587,8 @@ static inline int nvn_w28_flag_parse(const char* text, int* bad) {
     if (bad) *bad = 1;
     return 0;
 }
+/* Opt-in W29-R2: command_call_one cacheline-0 summary, inline append, and pin credit cache. */
+extern int g_nvn_w29_call_one_fast;
 /* Strict fail-closed parser for opt-in W29 switches: NULL or "0" -> 0, "1" -> 1, else *bad = 1. */
 static inline int nvn_w29_flag_parse(const char* text, int* bad) {
     if (bad) *bad = 0;
@@ -656,6 +658,11 @@ typedef struct {
     NvnOpPool last_pool;
 } NvnPinBatchSummary;
 typedef struct {
+    uint8_t call_depth;
+    uint8_t has_pool;
+    NvnOpPool last_pool;
+} NvnPinOneSummary;
+typedef struct {
     NvnListSlot** slot; /* each slot is its own allocation, so a pointer from nvn_list_find stays valid while the list lives */
     uint32_t count, cap;
     uint32_t* free_index;
@@ -670,6 +677,9 @@ typedef struct {
     NvnNativeSide* side_pool[NVN_LIST_POOL_MAX];
     uint32_t side_pool_count;
 } NvnListStore;
+/* Lock-free pin for one handle adding delta refs and reading cacheline-0 summary fields. */
+const NvnOpList* nvn_list_try_pin_one(const NvnListStore* s, uint64_t handle, uint32_t delta,
+                                      NvnPinOneSummary* out);
 
 #define NVN_POOL_TRACK_CACHE_MIN_CAPACITY 64u /* open-addressing last-pool summaries; grows at 3/4 load, no eviction */
 #define NVN_POOL_TRACK_CACHE_MAX_LOAD_NUM 3u

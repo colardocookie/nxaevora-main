@@ -67,7 +67,10 @@ static uint64_t g_tex_resolve_gen = 1;
 static uint64_t g_depth_mode_device;
 static uint32_t g_depth_mode_val;
 static void w27_defer_unref_drain(void);
+static void w29_pin_drain_all_quiescent(void);
+static void w29_pin_bank_poll_self(void);
 static void nvn_native_reset_caches(void) {
+    w29_pin_drain_all_quiescent();
     w27_defer_unref_drain();
     __atomic_fetch_add(&g_objs_reset_gen, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_cb_reset_gen, 1u, __ATOMIC_RELEASE);
@@ -4288,6 +4291,7 @@ static void h_command_buffer_add_control_memory(CPU* c, u64 entry) {
         if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
     }
     command_unhold(&hold);
+    w29_pin_bank_poll_self();
 }
 /* Set/GetCopyRowStride and Set/GetCopyImageStride are the library stores and loads at cb+0x88 and cb+0x8C. The value 0
    means the tight stride; patch 2 of U3 reads the fields for the texture copies. */
@@ -4438,6 +4442,7 @@ static void h_command_buffer_end_recording(CPU* c, u64 entry) {
     }
     c->x[0] = handle; /* 0 outside a recording, as in the library */
     command_unhold(&hold);
+    w29_pin_bank_poll_self();
 }
 static int command_record_append(CommandBufferRec* cb, u64 addr, const char* operation, NvnOpCode code,
                                  const void* payload, uint32_t payload_bytes) {
@@ -6107,11 +6112,231 @@ static void command_rollback_calls(const uint64_t* handles, uint32_t count) {
 
 /* The stripe protects the destination. Hold a reference across the unlocked append,
    and commit the staged replay state only when the op owns that reference. */
+/* W29-R2: per-worker 16-entry hot-handle pin credit cache with 2-hit promotion and lock-free hits. */
+#define W29_PIN_CREDIT_SLOTS 16u
+#define W29_PIN_CREDIT_BATCH 16u
+#define W29_PIN_WORKERS_MAX  32u
+typedef struct {
+    uint64_t handle;
+    uint64_t last_miss;
+    uint32_t credits;
+    uint8_t has_pool;
+    NvnOpPool last_pool;
+} W29PinCreditEntry;
+typedef struct {
+    SNX_CACHELINE_ALIGN uint32_t claimed;
+    uint64_t drain_gen;
+    uint32_t active_credits;
+    W29PinCreditEntry slots[W29_PIN_CREDIT_SLOTS];
+} W29PinBank;
+static W29PinBank g_w29_pin_banks[W29_PIN_WORKERS_MAX];
+static uint64_t g_w29_pin_drain_gen = 1u;
+static _Thread_local W29PinBank* t_w29_pin_bank;
+static _Thread_local uint64_t t_w29_pin_bank_rgen;
+static _Thread_local uint64_t t_w29_call_one_credit_hits;
+static _Thread_local uint64_t t_w29_call_one_bulk_pins;
+static _Thread_local uint64_t t_w29_call_one_inline_ops;
+
+static inline uint32_t w29_pin_slot(uint64_t handle) {
+    return (uint32_t)(((handle >> 1) * 2654435761u) & (W29_PIN_CREDIT_SLOTS - 1u));
+}
+
+static void w29_pin_return_refs(uint64_t handle, uint32_t count, int allow_defer) {
+    if (!handle || !count) return;
+    uint64_t buf[W29_PIN_CREDIT_BATCH];
+    while (count) {
+        const uint32_t n = count < W29_PIN_CREDIT_BATCH ? count : W29_PIN_CREDIT_BATCH;
+        for (uint32_t i = 0; i < n; i++) buf[i] = handle;
+        if (allow_defer && __atomic_load_n(&g_nvn_w27_defer_unref, __ATOMIC_RELAXED)) {
+            const uint32_t pushed = w27_defer_unref_push(buf, n);
+            if (pushed < n) {
+                __atomic_fetch_add(&w27_defer_unref_fallbacks, n - pushed, __ATOMIC_RELAXED);
+                command_buffer_drop_immediate(buf + pushed, n - pushed);
+            }
+        } else {
+            command_buffer_drop_immediate(buf, n);
+        }
+        count -= n;
+    }
+}
+
+static void w29_pin_bank_drain_self(W29PinBank* bank, uint64_t dgen, int allow_defer) {
+    if (!bank) return;
+    if (bank->active_credits) {
+        for (uint32_t i = 0; i < W29_PIN_CREDIT_SLOTS; i++) {
+            const uint32_t cr = bank->slots[i].credits;
+            if (cr) {
+                const uint64_t h = bank->slots[i].handle;
+                bank->slots[i].credits = 0;
+                bank->slots[i].handle = 0;
+                w29_pin_return_refs(h, cr, allow_defer);
+            }
+        }
+        bank->active_credits = 0;
+    }
+    memset(bank->slots, 0, sizeof bank->slots);
+    bank->drain_gen = dgen;
+}
+
+static W29PinBank* w29_pin_bank_get(uint64_t dgen) {
+    const uint64_t rgen = __atomic_load_n(&g_cb_reset_gen, __ATOMIC_ACQUIRE);
+    if (t_w29_pin_bank && t_w29_pin_bank_rgen == rgen) {
+        if (t_w29_pin_bank->drain_gen != dgen) w29_pin_bank_drain_self(t_w29_pin_bank, dgen, 1);
+        return t_w29_pin_bank;
+    }
+    t_w29_pin_bank = NULL;
+    for (uint32_t i = 0; i < W29_PIN_WORKERS_MAX; i++) {
+        uint32_t expected = 0;
+        if (__atomic_compare_exchange_n(&g_w29_pin_banks[i].claimed, &expected, 1u, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            memset(g_w29_pin_banks[i].slots, 0, sizeof g_w29_pin_banks[i].slots);
+            g_w29_pin_banks[i].active_credits = 0;
+            g_w29_pin_banks[i].drain_gen = dgen;
+            t_w29_pin_bank = &g_w29_pin_banks[i];
+            t_w29_pin_bank_rgen = rgen;
+            return t_w29_pin_bank;
+        }
+    }
+    return NULL;
+}
+
+static void w29_pin_bank_poll_self(void) {
+    if (!t_w29_pin_bank) return;
+    const uint64_t rgen = __atomic_load_n(&g_cb_reset_gen, __ATOMIC_ACQUIRE);
+    if (t_w29_pin_bank_rgen != rgen) {
+        t_w29_pin_bank = NULL;
+        return;
+    }
+    const uint64_t dgen = __atomic_load_n(&g_w29_pin_drain_gen, __ATOMIC_ACQUIRE);
+    if (t_w29_pin_bank->drain_gen != dgen) w29_pin_bank_drain_self(t_w29_pin_bank, dgen, 1);
+}
+
+static void w29_pin_drain_trigger(void) {
+    if (!__atomic_load_n(&g_nvn_w29_call_one_fast, __ATOMIC_RELAXED) && !t_w29_pin_bank) return;
+    const uint64_t dgen = __atomic_fetch_add(&g_w29_pin_drain_gen, 1u, __ATOMIC_ACQ_REL) + 1u;
+    if (t_w29_pin_bank) {
+        const uint64_t rgen = __atomic_load_n(&g_cb_reset_gen, __ATOMIC_ACQUIRE);
+        if (t_w29_pin_bank_rgen != rgen) t_w29_pin_bank = NULL;
+        else w29_pin_bank_drain_self(t_w29_pin_bank, dgen, 1);
+    }
+}
+
+static void w29_pin_drain_all_quiescent(void) {
+    const int have_lists = lists.count != 0;
+    for (uint32_t i = 0; i < W29_PIN_WORKERS_MAX; i++) {
+        if (!__atomic_load_n(&g_w29_pin_banks[i].claimed, __ATOMIC_ACQUIRE)) continue;
+        if (have_lists && g_w29_pin_banks[i].active_credits) {
+            for (uint32_t s = 0; s < W29_PIN_CREDIT_SLOTS; s++) {
+                const uint32_t cr = g_w29_pin_banks[i].slots[s].credits;
+                if (cr) {
+                    const uint64_t h = g_w29_pin_banks[i].slots[s].handle;
+                    g_w29_pin_banks[i].slots[s].credits = 0;
+                    g_w29_pin_banks[i].slots[s].handle = 0;
+                    w29_pin_return_refs(h, cr, 0);
+                }
+            }
+        }
+        memset(g_w29_pin_banks[i].slots, 0, sizeof g_w29_pin_banks[i].slots);
+        g_w29_pin_banks[i].active_credits = 0;
+        g_w29_pin_banks[i].drain_gen = 0;
+        __atomic_store_n(&g_w29_pin_banks[i].claimed, 0u, __ATOMIC_RELEASE);
+    }
+    t_w29_pin_bank = NULL;
+}
+
+static inline int command_call_one_append_fast(CommandBufferRec* cb, uint64_t handle) {
+    _Static_assert(sizeof(NvnOpCall) == 8u, "NvnOpCall must be 8 bytes");
+    const size_t entry = sizeof(NvnOpHeader) + sizeof(NvnOpCall);
+    if (p2_current() || !cb->recording || cb->open.used > cb->open.cap || cb->open.cap - cb->open.used < entry)
+        return 0;
+    if (g_nvn_oplist_marks) {
+        if (cb->open.marks_lost || cb->open.nmarks >= cb->open.marks_cap || cb->open.used > UINT32_MAX) return 0;
+        cb->open.marks[cb->open.nmarks++] = (uint32_t)cb->open.used;
+    } else {
+        cb->open.marks_lost = 1;
+    }
+    const NvnOpHeader header = {(uint32_t)NVN_OP_CALL, (uint32_t)sizeof(NvnOpCall)};
+    const NvnOpCall op = {handle};
+    uint8_t* dst = cb->open.data + cb->open.used;
+    memcpy(dst, &header, sizeof header);
+    memcpy(dst + sizeof header, &op, sizeof op);
+    cb->open.used += entry;
+    cb->open.ops++;
+    cb->open.has_call = 1;
+    cb->open.asagiri_flat_state = NVN_FLAT_NONE;
+    t_w29_call_one_inline_ops++;
+    return 1;
+}
+
 static void command_call_one(CommandBufferRec* cb, u64 addr, const char* name, uint64_t handle) {
     NvnOpPool pool;
     int seen;
     /* Only command_call_one reaches here after the native, count and
        CALL_ONE checks. The caller has already read the handle once. */
+    if (__atomic_load_n(&g_nvn_w29_call_one_fast, __ATOMIC_RELAXED) && lists.pins && !g_settings.nvn_measure &&
+        !p2_current()) {
+        const uint64_t dgen = __atomic_load_n(&g_w29_pin_drain_gen, __ATOMIC_ACQUIRE);
+        W29PinBank* bank = w29_pin_bank_get(dgen);
+        W29PinCreditEntry* e = bank ? &bank->slots[w29_pin_slot(handle)] : NULL;
+        if (e && e->handle == handle && e->credits > 0) {
+            e->credits--;
+            bank->active_credits--;
+            t_w29_call_one_credit_hits++;
+            const NvnOpCall op = {handle};
+            if (!command_call_one_append_fast(cb, handle) &&
+                !command_record(cb, addr, name, NVN_OP_CALL, &op, sizeof op)) {
+                command_rollback_calls(&handle, 1);
+            } else if (e->has_pool) {
+                command_pool_apply(cb, &e->last_pool);
+            }
+            return;
+        }
+        const uint32_t delta = (e && e->last_miss == handle) ? W29_PIN_CREDIT_BATCH : 1u;
+        NvnPinOneSummary sum = {0};
+        const NvnOpList* target = nvn_list_try_pin_one(&lists, handle, delta, &sum);
+        if (target && sum.call_depth < NVN_CALL_DEPTH_MAX) {
+            if (delta > 1u && bank && e) {
+                if (e->credits > 0) {
+                    const uint64_t old_h = e->handle;
+                    const uint32_t old_cr = e->credits;
+                    e->credits = 0;
+                    e->handle = 0;
+                    bank->active_credits -= old_cr;
+                    w29_pin_return_refs(old_h, old_cr, 1);
+                }
+                e->handle = handle;
+                e->last_miss = handle;
+                e->credits = delta - 1u;
+                e->has_pool = sum.has_pool;
+                if (sum.has_pool) e->last_pool = sum.last_pool;
+                bank->active_credits += delta - 1u;
+                t_w29_call_one_bulk_pins++;
+            } else if (e) {
+                e->last_miss = handle;
+            }
+            const NvnOpCall op = {handle};
+            if (!command_call_one_append_fast(cb, handle) &&
+                !command_record(cb, addr, name, NVN_OP_CALL, &op, sizeof op)) {
+                command_rollback_calls(&handle, 1);
+            } else if (sum.has_pool) {
+                command_pool_apply(cb, &sum.last_pool);
+            }
+            return;
+        }
+        if (target) {
+            if (delta > 1u) w29_pin_return_refs(handle, delta - 1u, 1);
+            list_lock_shared(&lists_lock, W_CALL);
+            seen = command_pool_snapshot(target, 0, 1u, &pool);
+            pm_unlock_shared(&lists_lock);
+            const NvnOpCall op = {handle};
+            if (!command_call_one_append_fast(cb, handle) &&
+                !command_record(cb, addr, name, NVN_OP_CALL, &op, sizeof op))
+                command_rollback_calls(&handle, 1);
+            else if (seen)
+                command_pool_apply(cb, &pool);
+            return;
+        }
+    }
     const NvnOpList* target = lists.pins ? nvn_list_try_pin(&lists, handle) : NULL;
     const int locked = !target;
     if (locked) {
@@ -6159,7 +6384,18 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
                 command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op);
             }
         } else if (count == 1 && g_nvn_call_one && g_nvn_asagiri_native) {
-            command_call_one(cb, c->x[0], name, gr64(c->x[2]));
+            uint64_t handle;
+            if (__atomic_load_n(&g_nvn_w29_call_one_fast, __ATOMIC_RELAXED)) {
+                const u8* src = mem_cpu_access(c->x[2], sizeof handle);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                handle = snx_ld_le64(src);
+#else
+                memcpy(&handle, src, sizeof handle);
+#endif
+            } else {
+                handle = gr64(c->x[2]);
+            }
+            command_call_one(cb, c->x[0], name, handle);
         } else {
             uint64_t stack_handles[64];
             uint64_t* handles = count <= 64u ? stack_handles : malloc((size_t)count * sizeof *handles);
@@ -9618,6 +9854,7 @@ static void queue_scan_list(u64 queue_addr, QueueRec* q, const char* name, const
 #define QUEUE_SUBMIT_STACK_HANDLES 64u
 static void queue_submit_commands(CPU* c, u64 entry) {
     (void)entry;
+    w29_pin_drain_trigger();
     static const char* const name = "nvnQueueSubmitCommands";
     const uint64_t t0 = g_perf_probes ? plat_ns() : 0; /* PERF-33: the lock's wait, the add and the scan apart */
     FrameJob* job = NULL;
@@ -9789,6 +10026,7 @@ static void h_queue_wait_sync(CPU* c, u64 entry) {
 /* nvnQueueFlush: the pending frame goes to the GPU as a job without a window. An empty frame posts nothing. */
 static void h_queue_flush(CPU* c, u64 entry) {
     (void)entry;
+    w29_pin_drain_trigger();
     static const char* const name = "nvnQueueFlush";
     FrameJob* job = NULL;
     SyncNotifyBatch notify;
@@ -9807,6 +10045,7 @@ static void h_queue_flush(CPU* c, u64 entry) {
    releases are done. The wait runs without objs_lock. */
 static void h_queue_finish(CPU* c, u64 entry) {
     (void)entry;
+    w29_pin_drain_trigger();
     static const char* const name = "nvnQueueFinish";
     FrameJob* job = NULL;
     uint32_t id = 0, value = 0;
