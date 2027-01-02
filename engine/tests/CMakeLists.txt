@@ -1288,6 +1288,10 @@ add_executable(snx-test-profile-calc profile_calc.c "${PROJECT_SOURCE_DIR}/src/n
 snx_test_target(snx-test-profile-calc 11)
 add_test(NAME profile_calc COMMAND snx-test-profile-calc)
 
+add_executable(snx-test-wave26-join wave26_join.c)
+snx_test_target(snx-test-wave26-join 11)
+add_test(NAME wave26_join COMMAND snx-test-wave26-join)
+
 add_executable(snx-test-nvn-blend-slots nvn/nvn_blend_slots.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c")
 snx_test_target(snx-test-nvn-blend-slots 11)
 if(NOT WIN32)

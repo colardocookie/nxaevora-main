@@ -13,6 +13,8 @@ int g_nvn_texel_defer;
 #endif
 #include "nx/gpu/nvn/nvn_list_profile.h"
 #include "nx/w25.h"
+#include "nx/w26_mode.h"
+#include "nx/w26_bridge.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -274,8 +276,45 @@ static void asagiri_scratch_free(AsagiriSubmitScratch* s) {
     *s = (AsagiriSubmitScratch){0};
 }
 
+#define ASAGIRI_SCRATCH_EXTENDED_MAX 128u
+#define ASAGIRI_SCRATCH_EXTENDED_BYTES (8u * 1024u * 1024u)
+static int g_asagiri_scratch_keep;
+
+/* Only the larger idle pool is budgeted here. Keep raw byte storage, never
+   validation state or side arrays (epochs have no independent capacity). */
+static int asagiri_scratch_extend(AsagiriSubmitScratch* s) {
+    if (!g_asagiri_scratch_keep || s->cap > ASAGIRI_SCRATCH_EXTENDED_MAX) return 0;
+    size_t left = ASAGIRI_SCRATCH_EXTENDED_BYTES;
+    if (s->cap > left / sizeof *s->buffers) return 0;
+    left -= s->cap * sizeof *s->buffers;
+    if (s->cmd_lists_cap > ASAGIRI_SCRATCH_LISTS_KEEP_MAX) {
+        free(s->cmd_lists);
+        s->cmd_lists = NULL;
+        s->cmd_lists_cap = 0;
+    }
+    if (s->cmd_lists_cap > left / sizeof *s->cmd_lists) return 0;
+    left -= s->cmd_lists_cap * sizeof *s->cmd_lists;
+    for (uint32_t i = 0; i < s->cap; ++i) {
+        NvnAsagiriBuffer* buf = &s->buffers[i];
+        if (buf->cap > ASAGIRI_SCRATCH_BUFFER_KEEP_MAX) {
+            nvn_asagiri_buffer_free(buf);
+            continue;
+        }
+        if (buf->cap > left) return 0;
+        left -= buf->cap;
+        const NvnAsagiriBuffer storage = {.data = buf->data, .cap = buf->cap};
+        buf->data = NULL;
+        if (buf->tex_bind_offsets || buf->tex_bind_epochs || buf->tex_checks)
+            nvn_asagiri_buffer_free(buf);
+        *buf = storage;
+    }
+    if (s->cmd_lists_cap) memset(s->cmd_lists, 0, s->cmd_lists_cap * sizeof *s->cmd_lists);
+    return 1;
+}
+
 static void asagiri_scratch_put(AsagiriSubmitScratch* s) {
-    if (s->cap <= ASAGIRI_SCRATCH_SLOTS_KEEP_MAX) {
+    int keep = s->cap <= ASAGIRI_SCRATCH_SLOTS_KEEP_MAX;
+    if (keep) {
         for (uint32_t i = 0; i < s->cap; i++)
             if (s->buffers[i].cap > ASAGIRI_SCRATCH_BUFFER_KEEP_MAX) nvn_asagiri_buffer_free(&s->buffers[i]);
         if (s->cmd_lists_cap > ASAGIRI_SCRATCH_LISTS_KEEP_MAX) {
@@ -283,6 +322,10 @@ static void asagiri_scratch_put(AsagiriSubmitScratch* s) {
             s->cmd_lists = NULL;
             s->cmd_lists_cap = 0;
         }
+    } else {
+        keep = asagiri_scratch_extend(s);
+    }
+    if (keep) {
         pm_lock(&g_asagiri_in_flight_lock);
         if (!g_asagiri_scratch.cap && !__atomic_load_n(&g_asagiri_shutting_down, __ATOMIC_SEQ_CST)) {
             g_asagiri_scratch = *s;
@@ -1950,6 +1993,84 @@ static int asagiri_profile_env_on(void) {
     return b && b[0] == '1' && b[1] == '\0';
 }
 
+/* The GPU job owner also owns the report windows. Never use this state
+   from completion, CPU acquire or watch invalidation callbacks. */
+static struct {
+    int on;
+    uint64_t ordinal[2];
+    B26Window windows[2];
+} bridge_diag;
+
+static OwnWatchRadix* g_pending_radix;
+enum BridgeMode { BRIDGE_DIAG, BRIDGE_KEEP, BRIDGE_RADIX };
+
+/* An isolated diagnostic overrides implicit defaults. Explicit requests
+   still conflict, and a literal zero in either spelling rolls back that feature. */
+enum { BRIDGE_AUTO = 2 };
+static int bridge_feature(const char* plain, const char* prefixed) {
+    if (!plain && !prefixed) return BRIDGE_AUTO;
+    const int a = plain ? w26_flag(plain) : 1;
+    const int b = prefixed ? w26_flag(prefixed) : 1;
+    if (a < 0 || b < 0) return -1;
+    return a && b;
+}
+
+static int bridge_requested(enum BridgeMode mode, const int flags[3]) {
+    const int flag = flags[mode];
+    if (flag <= 0) return flag;
+    const int disabled = flag == BRIDGE_AUTO ? 0 : -1;
+    if (mode == BRIDGE_DIAG) {
+        if ((flags[BRIDGE_KEEP] && flags[BRIDGE_KEEP] != BRIDGE_AUTO) ||
+            (flags[BRIDGE_RADIX] && flags[BRIDGE_RADIX] != BRIDGE_AUTO)) return -1;
+        if (w26_flag(getenv("ASAGIRI_W26_PIN_VIEW")) || w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_PIN_VIEW")) ||
+            w26_flag(getenv("ASAGIRI_W26_STAGE_FAST")) || w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST"))) return -1;
+    } else if (flags[BRIDGE_DIAG] || flags[BRIDGE_KEEP] < 0 || flags[BRIDGE_RADIX] < 0) return disabled;
+    const char* lazy = getenv("SNX_ARCEUS_ASAGIRI_LAZY_WATCH");
+    const char* alias = getenv("ASAGIRI_PROFILE");
+    if (ASAGIRI_INTERFACE_VERSION < 5u || SNX_ASAGIRI_TYPED_BINDS ||
+        g_nvn_asagiri_lazy_watch != 2 || g_nvn_asagiri_ww_buffers || asagiri_effects_enabled() ||
+        (lazy && strcmp(lazy, "2"))) return disabled;
+    if (mode == BRIDGE_DIAG && (!g_asagiri_profile_on || (alias && w26_flag(alias) != 1) ||
+        w26_flag(getenv("SNX_ARCEUS_ASAGIRI_PROFILE")) != 1 ||
+        w26_flag(getenv("SNX_ARCEUS_PERF_TIMES")) != 1)) return -1;
+    static const char* const conflicts[] = {
+        "SNX_ARCEUS_PROFILE", "SNX_ARCEUS_W23_DIAG", "SNX_ARCEUS_W23_GATES_ONLY",
+        "SNX_ARCEUS_W24_CV", "SNX_ARCEUS_W25_CV", "SNX_ARCEUS_W25_JOIN",
+        "SNX_ARCEUS_W25_COUNT", "SNX_ARCEUS_W25_SPARSE", "SNX_ARCEUS_W26_JOIN",
+        "ASAGIRI_WW_BUFFERS", "SNX_ARCEUS_ASAGIRI_WW_BUFFERS",
+        "ASAGIRI_W24_DIAG", "SNX_ARCEUS_ASAGIRI_W24_DIAG",
+        "ASAGIRI_W26_STAGE_DIAG", "SNX_ARCEUS_ASAGIRI_W26_STAGE_DIAG",
+        "ASAGIRI_W26_PIN_DIAG", "SNX_ARCEUS_ASAGIRI_W26_PIN_DIAG",
+        "ASAGIRI_W26_PIN_EPOCH_DIAG", "SNX_ARCEUS_ASAGIRI_W26_PIN_EPOCH_DIAG",
+        "ASAGIRI_W26_DECODE_DIAG", "SNX_ARCEUS_ASAGIRI_W26_DECODE_DIAG",
+        "ASAGIRI_W26_BUFFER_SHADOW", "SNX_ARCEUS_ASAGIRI_W26_BUFFER_SHADOW",
+        "SNX_ARCEUS_ASAGIRI_W26_PUBLISH_PROBE", "SNX_ARCEUS_ASAGIRI_W26_WATCH_SORT",
+        "SNX_ARCEUS_ASAGIRI_W26_SERIAL_LEAF",
+        "ASAGIRI_W26_PIN_CACHE", "SNX_ARCEUS_ASAGIRI_W26_PIN_CACHE",
+        "ASAGIRI_W26_DECODE_SMALL", "SNX_ARCEUS_ASAGIRI_W26_DECODE_SMALL",
+        "ASAGIRI_W26_INTERVALS", "SNX_ARCEUS_ASAGIRI_W26_INTERVALS",
+        "ASAGIRI_W26_PAGE_INDEX", "SNX_ARCEUS_ASAGIRI_W26_PAGE_INDEX",
+        "ASAGIRI_W26_WRITE_MASK", "SNX_ARCEUS_ASAGIRI_W26_WRITE_MASK",
+        "ASAGIRI_W26_FINISH_RUN", "SNX_ARCEUS_ASAGIRI_W26_FINISH_RUN"
+    };
+    for (size_t k = 0; k < sizeof conflicts / sizeof *conflicts; k++)
+        if (w26_flag(getenv(conflicts[k]))) return disabled;
+    return 1;
+}
+
+static void bridge_flush(void) {
+    char line[2047];
+    for (int kind = 0; kind < 2; kind++) {
+        B26Window* w = &bridge_diag.windows[kind];
+        if (!w->jobs) continue;
+        for (unsigned part = 0; part < 3; ++part) {
+            if (b26_format(line, sizeof line, w, kind, part)) LOG("%s\n", line);
+            else WARN("w26-bridge: truncated=1\n");
+        }
+        *w = (B26Window){0};
+    }
+}
+
 static void asagiri_rb_profile_note(NvnAsagiriReadCaller caller, int is_all, uint64_t entries) {
     if (!g_asagiri_profile_on) return;
     if ((unsigned)caller >= (unsigned)NVN_ASAGIRI_RB_COUNT) caller = NVN_ASAGIRI_RB_OTHER;
@@ -2353,6 +2474,27 @@ int nvn_asagiri_start(void) {
     const char* defer = getenv("SNX_ARCEUS_ASAGIRI_TEXEL_DEFER");
     texel_init(nvn_default_on_parse(defer, NULL));
     g_asagiri_profile_on = asagiri_profile_env_on();
+    memset(&bridge_diag, 0, sizeof bridge_diag);
+    const int flags[] = {
+        [BRIDGE_DIAG] = w26_flag(getenv("SNX_ARCEUS_ASAGIRI_W26_BRIDGE_DIAG")),
+        [BRIDGE_KEEP] = bridge_feature(getenv("ASAGIRI_W26_SCRATCH_KEEP"),
+                                        getenv("SNX_ARCEUS_ASAGIRI_W26_SCRATCH_KEEP")),
+        [BRIDGE_RADIX] = bridge_feature(getenv("ASAGIRI_W26_PENDING_RADIX"),
+                                         getenv("SNX_ARCEUS_ASAGIRI_W26_PENDING_RADIX")),
+    };
+    const int bridge = bridge_requested(BRIDGE_DIAG, flags);
+    const int scratch_keep = bridge_requested(BRIDGE_KEEP, flags);
+    const int radix = bridge_requested(BRIDGE_RADIX, flags);
+    g_pending_radix = radix == 1 ? own_watch_radix_create() : NULL;
+    if (radix < 0) WARN("w26-pending-radix disabled, requires unset or literal 1, V5 split lists, lazy=2, WW buffers off and no conflicting probes\n");
+    if (radix == 1 && !g_pending_radix) WARN("w26-pending-radix allocation failed, using ordinary sort\n");
+    if (g_pending_radix) LOG("w26-pending-radix enabled limit=2048\n");
+    g_asagiri_scratch_keep = scratch_keep == 1;
+    if (scratch_keep < 0) WARN("w26-scratch disabled, requires unset or literal 1, V5 split lists, lazy=2, WW buffers off and no conflicting probes\n");
+    if (g_asagiri_scratch_keep) LOG("w26-scratch enabled slots=128 budget=8388608\n");
+    bridge_diag.on = bridge == 1;
+    if (bridge < 0) WARN("w26-bridge disabled, requires V5 split lists, lazy=2, WW buffers off and isolated profiling\n");
+    if (bridge_diag.on) LOG("w26-bridge enabled version=1 sample=1/32 clock=ns window=600\n");
     own_watch_profile_set(g_asagiri_profile_on);
     nvn_gt_profile_set(g_asagiri_profile_on, g_asagiri_profile_on ? asagiri_mono_ns() : 0);
     const char* diag = getenv("SNX_ARCEUS_W23_DIAG");
@@ -2360,8 +2502,11 @@ int nvn_asagiri_start(void) {
     const int full = diag && !strcmp(diag, "1");
     const int gate_only = gates && !strcmp(gates, "1");
     const int cv = w_cv_mode(getenv("SNX_ARCEUS_W24_CV"), g_asagiri_profile_on, full, gate_only);
-    const int p2 = p2_mode(g_asagiri_profile_on);
-    if (p2 < 0) {
+    const int host_join = w26_requested();
+    const int p2 = host_join ? P2_HOST : p2_mode(g_asagiri_profile_on);
+    if (host_join && (host_join < 0 || !g_asagiri_profile_on || !w_gpu || !w_gpu->edge || !w_gpu->now)) {
+        LOG("w26: invalid flags, conflicting diagnostics or missing host callbacks, disabled\n");
+    } else if (p2 < 0) {
         LOG("w25: invalid flags or conflicting diagnostics, disabled\n");
     } else if (p2 && w_gpu && w_gpu->edge) {
         /* Like WDiag, the buffer lives for the process. A restart must
@@ -2371,13 +2516,23 @@ int nvn_asagiri_start(void) {
             p = calloc(1, sizeof *p);
             if (p) {
                 p->mode = p2;
-                __atomic_store_n(&w_gpu->p2, p, __ATOMIC_RELEASE);
+                if (host_join) p->host.resolution = w26_bracket(w_gpu->now);
+                if (host_join && !p->host.resolution) {
+                    free(p);
+                    p = NULL;
+                } else {
+                    __atomic_store_n(&w_gpu->p2, p, __ATOMIC_RELEASE);
+                }
             }
         }
         if (p && p->mode == p2) {
             __atomic_store_n(&w_gpu->on, W_CV_ONLY, __ATOMIC_RELEASE);
-            LOG("w25: version=1 mode=%d rate=%d limit=%d clock=plat_ns\n", p2, P2_RATE, P2_LIMIT);
-        } else LOG("w25: allocation or restart mismatch, disabled\n");
+            if (host_join) {
+                LOG("w26: version=1 scope=host clock=plat_ns bracket_ns=%llu burst=2/512 joins=unknown\n",
+                    (unsigned long long)p->host.resolution);
+            } else LOG("w25: version=1 mode=%d rate=%d limit=%d clock=plat_ns\n", p2, P2_RATE, P2_LIMIT);
+        } else if (host_join) LOG("w26: allocation, calibration or restart mismatch, disabled\n");
+        else LOG("w25: allocation or restart mismatch, disabled\n");
     } else if (cv < 0) {
         LOG("w24: W24_CV expects 0 or 1 and requires ASAGIRI_PROFILE=1 with W23 diagnostics off, disabled\n");
     } else if (cv && w_gpu) {
@@ -2465,6 +2620,11 @@ void nvn_asagiri_shutdown(void) {
         else
             LOG("asagiri: instance destroyed\n");
     }
+    if (bridge_diag.on) bridge_flush();
+    bridge_diag.on = 0;
+    g_asagiri_scratch_keep = 0;
+    free(g_pending_radix);
+    g_pending_radix = NULL;
     /* Destroy has joined the renderer. Release any submissions it did not complete. */
     pm_lock(&g_asagiri_in_flight_lock);
     g_asagiri_current_submission = NULL;
@@ -3302,7 +3462,7 @@ static int asagiri_ww_buf_prepare(asagiri* instance, u32* out_wseen, int* out_ra
 
 /* Check held GPU-written spans against Windows write-watch before submitting a new frame.
    Sweeps active leaves quietly in large runs, then drops and coalesces dirty spans. */
-static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* out_ran_epoch, int* out_ww_buf_failed) {
+B26_INLINE int asagiri_lazy_watch_prepare(B26Job* b, asagiri* instance, u32* out_wseen, int* out_ran_epoch, int* out_ww_buf_failed) {
     *out_ran_epoch = 0;
     *out_ww_buf_failed = 0;
     if (g_nvn_asagiri_ww_buffers) return asagiri_ww_buf_prepare(instance, out_wseen, out_ran_epoch, out_ww_buf_failed);
@@ -3326,7 +3486,10 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
     }
     vk_unlock();
 
-    const size_t live_n = own_watch_snapshot_live(&g_asagiri_live_snap, &g_asagiri_live_snap_cap);
+    B26_END(b, setup_ns);
+    const size_t live_n = b ? own_watch_snapshot_live_diag(&g_asagiri_live_snap, &g_asagiri_live_snap_cap, b)
+                            : own_watch_snapshot_live(&g_asagiri_live_snap, &g_asagiri_live_snap_cap);
+    if (b) b->c.live = live_n;
     if (g_asagiri_profile_on) __atomic_store_n(&g_asagiri_rb_lazy_live_n, (uint64_t)live_n, __ATOMIC_RELAXED);
     if (!live_n) {
         vk_lock();
@@ -3339,8 +3502,13 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
     if (!asagiri_sweep_buf_reserve(live_n)) return 0;
     AsagiriHostPageSlot pg_cache[256] = {0};
     for (size_t i = 0; i < live_n; i++) {
+        int dup;
         g_asagiri_sweep_hosts[i] =
-            asagiri_cached_gmem_host(pg_cache, g_asagiri_live_snap[i].gva, g_asagiri_live_snap[i].size, NULL);
+            asagiri_cached_gmem_host(pg_cache, g_asagiri_live_snap[i].gva, g_asagiri_live_snap[i].size, b ? &dup : NULL);
+        if (b) {
+            b->c.host_reuse += dup;
+            b->c.host_miss += !g_asagiri_sweep_hosts[i];
+        }
         g_asagiri_sweep_lens[i] = g_asagiri_live_snap[i].size;
     }
     OwnWatchLiveSpan stack_dirty[64];
@@ -3351,15 +3519,22 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
     size_t wide_clean_n = 0;
     int has_wide_clean = 0;
     const uint64_t ww_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
+    B26_END(b, host_ns);
     vk_lock();
+    B26_END(b, vk_wait_ns);
     if (!vk_ww_sweep_hosts_sub(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, live_n)) {
         vk_unlock();
         return 0;
     }
+    B26_END(b, sweep_ns);
     *out_ran_epoch = 1;
     for (size_t i = 0; i < live_n; i++) {
         const OwnWatchLiveSpan* s = &g_asagiri_live_snap[i];
         const u8* host = g_asagiri_sweep_hosts[i];
+        if (b) {
+            if (s->size && s->size - 1 <= 4095 - (s->gva & 4095)) ++b->c.single;
+            else ++b->c.wide;
+        }
         if (!host || vk_ww_page_written_since(host, s->size, s->wseen) != 0) {
             if (dirty_n == dirty_cap) {
                 const size_t next_cap = dirty_cap * 2u;
@@ -3393,12 +3568,21 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
     }
     *out_wseen = vk_ww_now();
     vk_unlock();
+    B26_END(b, class_ns);
     if (ww_t0) __atomic_fetch_add(&g_asagiri_rb_lazy_ww_ns, asagiri_mono_ns() - ww_t0, __ATOMIC_RELAXED);
 
     if (dirty_n) {
         const uint64_t inv_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
-        const size_t dropped_n = own_watch_drop_exact_batch(dirty, dirty_n);
+        if (b) {
+            b->c.dirty = dirty_n;
+            b->c.wide_full = has_wide_clean;
+        }
+        B26_END(b, sync_tail_ns);
+        const size_t dropped_n = b ? own_watch_drop_exact_batch_diag(dirty, dirty_n, b)
+                                   : own_watch_drop_exact_batch(dirty, dirty_n);
+        if (b) b->c.drop = dropped_n;
         if (dropped_n > 1) qsort(dirty, dropped_n, sizeof *dirty, asagiri_dirty_cmp_gva);
+        B26_END(b, sort_ns);
         uint64_t inv_calls = 0;
         for (size_t i = 0; i < dropped_n;) {
             const u64 run_start = dirty[i].gva;
@@ -3432,7 +3616,13 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
                     i++;
                     continue;
                 }
+                if (b && run_tail_single && d_single && d_page >= run_tail_page &&
+                    d_page - run_tail_page <= 1) ++b->c.blocked;
                 break;
+            }
+            if (b) {
+                ++b->c.invalidations;
+                b->c.inv_bytes += run_end - run_start;
             }
             const asagiri_range range = {.size = (uint32_t)sizeof range,
                                          .version = ASAGIRI_INTERFACE_VERSION,
@@ -3444,6 +3634,7 @@ static int asagiri_lazy_watch_prepare(asagiri* instance, u32* out_wseen, int* ou
                 WARN("asagiri: lazy-watch write invalidate failed gva=%llx len=%llu (result %d)\n",
                      (unsigned long long)run_start, (unsigned long long)(run_end - run_start), (int)r);
         }
+        B26_END(b, inv_ns);
         if (inv_t0) {
             __atomic_fetch_add(&g_asagiri_rb_lazy_inv_ns, asagiri_mono_ns() - inv_t0, __ATOMIC_RELAXED);
             __atomic_fetch_add(&g_asagiri_rb_lazy_dirty_n, (uint64_t)dropped_n, __ATOMIC_RELAXED);
@@ -3804,7 +3995,7 @@ static uint32_t asagiri_prepare_lists(const NvnAsagiriBuffer* const* metas, NvnA
     return i;
 }
 
-static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
+B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
     const uint64_t* handles = req->handles;
     const uint32_t count = req->count;
     asagiri* instance = asagiri_instance_load();
@@ -3879,11 +4070,18 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (allow_split && root_pinned == stack_root_pinned && count) memset(root_pinned, 0, count);
     uint32_t i = 0;
     const uint64_t ser_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
+    B26_START(b);
     if (count && (allow_split ? (root_pinned != NULL) : (metas != NULL))) {
         /* Per-root shared lists_lock: lets RenderWorker shared readers run concurrently and yields between roots. */
         for (; i < count; i++) {
             list_lock_shared(lists_lock, W_SERIAL);
             const NvnOpList* list = nvn_list_find(store, handles[i]);
+            if (b && list) {
+                ++b->c.roots;
+                if (list->asagiri_flat_state == NVN_FLAT_READY) ++b->c.ready;
+                else if (list->asagiri_flat_state == NVN_FLAT_CHUNKS) ++b->c.chunks;
+                else ++b->c.raw;
+            }
             int step_ok = 0;
             if (!list) {
             } else if (list->asagiri_flat_state == NVN_FLAT_BUDGET) {
@@ -3893,7 +4091,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                 (void)asagiri_submit_seg_push(&sink, &list->asagiri_flat, handles[i], i, 0, list->asagiri_flat.used);
                 if (allow_split) {
                     if (!list->asagiri_flat.tex_gens_baked ||
-                        nvn_asagiri_sink_note_baked(&sink, &list->asagiri_flat, handles[i], 1)) {
+                        nvn_asagiri_sink_note_baked(b, &sink, &list->asagiri_flat, handles[i], 1)) {
                         root_pinned[i] = 1;
                         step_ok = 1;
                     }
@@ -3906,9 +4104,14 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                     step_ok = 1;
                 }
             } else if (!sink.oom && allow_split) {
+                if (b && list->asagiri_flat_state == NVN_FLAT_READY) {
+                    ++b->c.ready_ref_fail;
+                    ++b->c.ref_fail;
+                }
                 sink.scratch_idx = i;
                 sink.root_handle = handles[i];
-                step_ok = nvn_asagiri_serialize_list_segs(&buffers[i], list, list->side, &serializer, &sink) &&
+                step_ok = (b ? nvn_asagiri_serialize_list_segs_diag(&buffers[i], list, list->side, &serializer, &sink, b)
+                             : nvn_asagiri_serialize_list_segs(&buffers[i], list, list->side, &serializer, &sink)) &&
                           !stats.budget_exhausted;
             } else if (!sink.oom && nvn_asagiri_serialize_list(&buffers[i], list, list->side, &serializer) &&
                        !stats.budget_exhausted) {
@@ -3922,6 +4125,12 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
             pm_unlock_shared(lists_lock);
             if (!step_ok) break;
         }
+    }
+    B26_END(b, root_ns);
+    if (b) {
+        b->c.dead = stats.dead_calls;
+        b->c.depth_stop = stats.depth_skips;
+        b->c.budget = stats.budget_exhausted;
     }
     AsagiriEffectFrameState effect_state = {0};
     uint32_t final_wire_count = wire_count;
@@ -3942,6 +4151,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                     const NvnAsagiriBuffer* flat = sink.validate_items[v].flat;
                     int ok = 1;
                     for (uint32_t k = 0; k < flat->tex_check_count; k++) {
+                        if (b) ++b->c.checks;
                         uint32_t gen = 0;
                         if (!asagiri_lookup_tex_gen(objs, cache, flat->tex_checks[k].texture,
                                                     flat->tex_checks[k].epoch, &gen)) {
@@ -3981,6 +4191,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                 seg->length = buffers[r].used;
             }
             if (gen_t0) __atomic_fetch_add(&g_asagiri_rb_ser_gen_ns, asagiri_mono_ns() - gen_t0, __ATOMIC_RELAXED);
+            B26_END(b, validate_ns);
             if (fail_root != count) {
                 i = fail_root;
             } else if (sink.count > UINT32_MAX - list_offset ||
@@ -3994,6 +4205,17 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                     const void* data = seg->pinned ? (seg->length ? seg->pinned->data + seg->offset : NULL)
                                                    : (seg->length ? buffers[seg->scratch_idx].data + seg->offset : NULL);
                     const size_t len = seg->length;
+                    if (b) {
+                        if (seg->pinned) {
+                            ++b->c.pinned;
+                            b->c.pin_bytes += len;
+                            if (len < 256) { ++b->c.pin_small; b->c.pin_small_bytes += len; }
+                            else if (len < 4096) { ++b->c.pin_mid; b->c.pin_mid_bytes += len; }
+                            else { ++b->c.pin_big; b->c.pin_big_bytes += len; }
+                        }
+                        else { ++b->c.scratch; b->c.scratch_bytes += len; }
+                        b->c.wire_bytes += len;
+                    }
                     cmd_lists[list_offset + s] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
                                                                         .version = ASAGIRI_INTERFACE_VERSION,
                                                                         .data = data,
@@ -4004,6 +4226,11 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     }
     if (metas && metas != stack_metas) free(metas);
     if (root_pinned && root_pinned != stack_root_pinned) free(root_pinned);
+    B26_END(b, wire_ns);
+    if (b) {
+        if (!allow_split || b->c.roots != count || final_wire_count - list_offset != sink.count) b->bad = 1;
+        b->c.wire_n = sink.count;
+    }
     if (ser_t0) __atomic_fetch_add(&g_asagiri_rb_ser_ns, asagiri_mono_ns() - ser_t0, __ATOMIC_RELAXED);
     if (lists_oom) {
         WARN("asagiri: out of memory for %u command list segments\n", sink.count);
@@ -4049,7 +4276,13 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     u32 submit_wseen = 0;
     int prepare_ran_epoch = 0;
     int ww_buf_failed = 0;
-    const int lazy_ww_ok = asagiri_lazy_watch_prepare(instance, &submit_wseen, &prepare_ran_epoch, &ww_buf_failed);
+    B26_START(b);
+    const int lazy_ww_ok = asagiri_lazy_watch_prepare(b, instance, &submit_wseen, &prepare_ran_epoch, &ww_buf_failed);
+    B26_END(b, sync_tail_ns);
+    if (b) {
+        b->c.sync_fail = !lazy_ww_ok;
+        b->c.empty_sync = lazy_ww_ok && !b->c.live;
+    }
     if (ww_buf_failed) {
         WARN("asagiri: write-watch buffer sweep failed, falling back to legacy Vulkan\n");
         asagiri_unpin_all(store, lists_lock, &sink);
@@ -4080,6 +4313,7 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     entry->signal_sem = asagiri_sem(signal, present ? 0 : req->signal_value, present ? 0 : req->signal_stage_mask);
     entry->fence = fence;
     const uint64_t sync_token = asagiri_in_flight_add(entry);
+    if (b) b->serial = sync_token;
 #if ASAGIRI_INTERFACE_VERSION >= 5u
     const int stored = effect_state.valid && asagiri_effects_store_frame(sync_token, frame_number, &effect_state);
     uint8_t* mute_bytes = NULL;
@@ -4149,7 +4383,12 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     if (result == ASAGIRI_RESULT_OK) {
         if (lazy_ww_ok) {
             const uint64_t pub_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
-            const size_t pend_n = own_watch_pending_prepare_merged(&g_asagiri_new_spans, &g_asagiri_new_spans_cap);
+            B26_START(b);
+            if (!b && g_pending_radix) (void)own_watch_pending_try_radix(g_pending_radix);
+            const size_t pend_n = b ? own_watch_pending_prepare_merged_diag(&g_asagiri_new_spans, &g_asagiri_new_spans_cap, b)
+                                    : own_watch_pending_prepare_merged(&g_asagiri_new_spans, &g_asagiri_new_spans_cap);
+            B26_END(b, merge_ns);
+            if (b) b->c.merged = pend_n;
             uint64_t pub_ww_ns = 0;
             int swept = 1;
             u32 clean_wseen = submit_wseen;
@@ -4165,6 +4404,10 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                         const u64 sz = g_asagiri_new_spans[k].size;
                         int dup = 0;
                         u8* host = asagiri_cached_gmem_host(pg_cache, gva, sz, &dup);
+                        if (b) {
+                            b->c.pub_dup += dup;
+                            b->c.pub_miss += !dup && !host;
+                        }
                         if (dup || !host) continue;
                         if (sz && sz <= 4096u && (gva >> 12) == ((gva + sz - 1u) >> 12)) {
                             g_asagiri_sweep_hosts[sweep_n] = host - (gva & 4095u);
@@ -4176,15 +4419,30 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                         sweep_n++;
                     }
                     const uint64_t ww_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
+                    if (b) b->c.pub_hosts = sweep_n;
+                    B26_END(b, pub_host_ns);
                     vk_lock();
+                    B26_END(b, pub_wait_ns);
                     swept = sweep_n ? vk_ww_sweep_hosts_sub(g_asagiri_sweep_hosts, g_asagiri_sweep_lens, sweep_n) : 1;
                     if (swept) clean_wseen = vk_ww_now();
                     vk_unlock();
+                    B26_END(b, pub_sweep_ns);
                     if (ww_t0) pub_ww_ns = asagiri_mono_ns() - ww_t0;
                 }
             }
-            const size_t new_n = own_watch_publish(clean_wseen, NULL, NULL);
-            if (pend_n && !swept) own_watch_acquire(0, UINT64_MAX);
+            B26_END(b, pub_tail_ns);
+            const size_t new_n = b ? own_watch_publish_diag(clean_wseen, NULL, NULL, b)
+                                   : own_watch_publish(clean_wseen, NULL, NULL);
+            if (b) {
+                b->c.empty_pub = !pend_n;
+                b->c.published = new_n;
+                b->c.acquire_all = pend_n && !swept;
+            }
+            B26_END(b, pub_tail_ns);
+            if (pend_n && !swept) {
+                own_watch_acquire(0, UINT64_MAX);
+                B26_END(b, acquire_ns);
+            }
             if (g_asagiri_profile_on) {
                 const uint64_t pub_tot = asagiri_mono_ns() - pub_t0;
                 __atomic_fetch_add(&g_asagiri_rb_lazy_new_n, (uint64_t)new_n, __ATOMIC_RELAXED);
@@ -4194,7 +4452,10 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
                                    __ATOMIC_RELAXED);
             }
         } else {
+            B26_START(b);
             own_watch_flush_bulk(asagiri_land_all, instance);
+            B26_END(b, fallback_ns);
+            if (b) ++b->c.fallback;
         }
     } else {
         own_watch_cancel();
@@ -4212,8 +4473,10 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     g_asagiri_current_submission = NULL;
     g_asagiri_current_sync_done = NULL;
     pm_unlock(&g_asagiri_in_flight_lock);
+    B26_START(b);
     asagiri_unpin_all(store, lists_lock, &sink);
     asagiri_scratch_put(&scratch);
+    B26_END(b, unpin_ns);
     if (result == ASAGIRI_RESULT_OK) {
         if (sync_done_seen && req->has_syncpoint) syncpt_incr(req->syncpoint_id);
         if (present) {
@@ -4282,10 +4545,36 @@ static int asagiri_submit_frame(const NvnAsagiriSubmitReq* req) {
     return 0;
 }
 
+static int bridge_sampled_submit(const NvnAsagiriSubmitReq* req, B26Window* w, uint64_t frame) {
+    B26Job job = {.now = asagiri_mono_ns};
+    const int ok = asagiri_submit_frame(&job, req);
+    b26_fold(w, &job, frame, ok);
+    return ok;
+}
+
+static int bridge_plain_submit(const NvnAsagiriSubmitReq* req) {
+    return asagiri_submit_frame(NULL, req);
+}
+
+static int bridge_measured_submit(const NvnAsagiriSubmitReq* req) {
+    int submitted;
+    const int kind = !!req->is_frame_last;
+    const uint64_t frame = g_asagiri_frame_number + 1;
+    B26Window* w = &bridge_diag.windows[kind];
+    if (b26_sample(bridge_diag.ordinal[kind]++)) {
+        submitted = bridge_sampled_submit(req, w, frame);
+    } else {
+        submitted = asagiri_submit_frame(NULL, req);
+        b26_fold(w, NULL, frame, submitted);
+    }
+    if (w->jobs >= 65536 || bridge_diag.windows[1].jobs >= 600 || !submitted) bridge_flush();
+    return submitted;
+}
+
 int nvn_asagiri_submit_frame_ex(const NvnAsagiriSubmitReq* req) {
     if (req && req->presented) *req->presented = 0;
     if (!req || !asagiri_call_enter()) return 0;
-    const int submitted = asagiri_submit_frame(req);
+    const int submitted = bridge_diag.on ? bridge_measured_submit(req) : bridge_plain_submit(req);
     if (!submitted) {
         /* Land earlier lazy writes before the final invalidation, even for one frame of legacy replay. */
         own_watch_flush();

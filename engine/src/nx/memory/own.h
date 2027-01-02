@@ -92,8 +92,18 @@ void own_watch_write(u64 cpu, u64 size, u64 gva, OwnWatchLand land, void* ctx);
 void own_watch_flush(void);
 void own_watch_flush_bulk(OwnWatchBulkFn bulk_land, void* ctx);
 void own_watch_set_acquire_bulk(OwnWatchAcquireBulkFn bulk_fn);
+struct B26Job;
+size_t own_watch_publish_diag(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap, struct B26Job* b);
+size_t own_watch_pending_prepare_merged_diag(OwnWatchSpan** out_spans, size_t* out_cap, struct B26Job* b);
+size_t own_watch_snapshot_live_diag(OwnWatchLiveSpan** out_buf, size_t* out_cap, struct B26Job* b);
+size_t own_watch_drop_exact_batch_diag(OwnWatchLiveSpan* spans, size_t count, struct B26Job* b);
 size_t own_watch_publish(u32 wseen, OwnWatchSpan** out_new, size_t* out_new_cap);
 size_t own_watch_pending_snapshot(OwnWatchSpan** out_spans, size_t* out_cap);
+/* Optional submission scratch. Free after quiescence. On failure the ordinary
+   prepare path must run on the unchanged thread-local pending spans. */
+typedef struct OwnWatchRadix OwnWatchRadix;
+OwnWatchRadix* own_watch_radix_create(void);
+int own_watch_pending_try_radix(OwnWatchRadix* scratch);
 size_t own_watch_pending_prepare_merged(OwnWatchSpan** out_spans, size_t* out_cap);
 size_t own_watch_snapshot_live(OwnWatchLiveSpan** out_buf, size_t* out_cap);
 void own_watch_refresh_wseen(const OwnWatchSpan* spans, size_t count, u32 expected_wseen, u32 new_wseen);
