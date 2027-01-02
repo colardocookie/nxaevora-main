@@ -58,6 +58,11 @@ static void check(int ok, const char* what) {
     exit(1);
 }
 
+static int near(float a, float b) {
+    float d = a - b;
+    return d < 0.001f && d > -0.001f;
+}
+
 static void test_lows(void) {
     float frames[DEBUG_STATS_RING], copy[DEBUG_STATS_RING];
     int i;
@@ -145,13 +150,15 @@ static void test_stats(void) {
     check(s.cpu_percent >= 0.0f, "cpu_percent with nonzero frames");
     check(!strcmp(s.commit, "test"), "commit is the test one");
     check(s.gpu_clock_mhz == -1 && s.gpu_load == -1, "machine fields stay unknown without a poll");
-    /* the four frame outputs read the latest record, not a mean of the older records */
+    /* prep_ms, pipeline_wait_ms and texture_uploads read the latest record; cpu_ms is the mean over the
+       last AVERAGED_FRAMES (60) records because GetProcessTimes is too coarse for a single frame */
     now += 10000000ull;
     g_fake_cpu_ns += 2000000ull;
     debug_stats_frame(now, 3000000ull, 10, 4);
     debug_stats_get(&s);
     check(s.prep_ms == 3.0f, "prep_ms is the frame's prep time");
-    check(s.cpu_ms == 2.0f, "cpu_ms is the frame's process CPU time");
+    /* cpu_ms: 59 zero records + one 2.0 record over 60 = 2.0/60 */
+    check(near(s.cpu_ms, 2.0f / 60.0f), "cpu_ms is the mean over the averaged frames");
     check(s.pipeline_wait_ms == 10.0f, "pipeline_wait_ms is the frame's wait");
     check(s.texture_uploads == 4.0f, "texture_uploads is the frame's uploads");
     now += 10000000ull;
@@ -159,14 +166,16 @@ static void test_stats(void) {
     debug_stats_frame(now, 7000000ull, 25, 9);
     debug_stats_get(&s);
     check(s.prep_ms == 7.0f, "prep_ms is the latest frame's");
-    check(s.cpu_ms == 5.0f, "cpu_ms is the latest frame's");
+    /* cpu_ms: 58 zero records + 2.0 + 5.0 over 60 = 7.0/60 */
+    check(near(s.cpu_ms, 7.0f / 60.0f), "cpu_ms mean includes the new frame");
     check(s.pipeline_wait_ms == 15.0f, "pipeline_wait_ms is the latest frame's delta");
     check(s.texture_uploads == 5.0f, "texture_uploads is the latest frame's delta");
-    /* a frame with no CPU reading stores -1, and the output keeps -1 (not the stored negative) */
+    /* a frame with no CPU reading stores -1; the mean skips it and averages the remaining valid records */
     g_fake_cpu_ns = 0;
     debug_stats_frame(now, 0, 25, 9);
     debug_stats_get(&s);
-    check(s.cpu_ms == -1.0f, "cpu_ms is -1 with no CPU reading in the latest frame");
+    /* cpu_ms: 57 zero records + 2.0 + 5.0 over 59 valid = 7.0/59 (the -1 record is skipped) */
+    check(near(s.cpu_ms, 7.0f / 59.0f), "cpu_ms mean skips the negative record");
 }
 
 int main(void) {
