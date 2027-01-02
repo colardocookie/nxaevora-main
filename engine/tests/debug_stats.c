@@ -58,7 +58,7 @@ static void check(int ok, const char* what) {
     exit(1);
 }
 
-static int near(float a, float b) {
+static int float_near(float a, float b) {
     float d = a - b;
     return d < 0.001f && d > -0.001f;
 }
@@ -158,7 +158,7 @@ static void test_stats(void) {
     debug_stats_get(&s);
     check(s.prep_ms == 3.0f, "prep_ms is the frame's prep time");
     /* cpu_ms: 59 zero records + one 2.0 record over 60 = 2.0/60 */
-    check(near(s.cpu_ms, 2.0f / 60.0f), "cpu_ms is the mean over the averaged frames");
+    check(float_near(s.cpu_ms, 2.0f / 60.0f), "cpu_ms is the mean over the averaged frames");
     check(s.pipeline_wait_ms == 10.0f, "pipeline_wait_ms is the frame's wait");
     check(s.texture_uploads == 4.0f, "texture_uploads is the frame's uploads");
     now += 10000000ull;
@@ -167,7 +167,7 @@ static void test_stats(void) {
     debug_stats_get(&s);
     check(s.prep_ms == 7.0f, "prep_ms is the latest frame's");
     /* cpu_ms: 58 zero records + 2.0 + 5.0 over 60 = 7.0/60 */
-    check(near(s.cpu_ms, 7.0f / 60.0f), "cpu_ms mean includes the new frame");
+    check(float_near(s.cpu_ms, 7.0f / 60.0f), "cpu_ms mean includes the new frame");
     check(s.pipeline_wait_ms == 15.0f, "pipeline_wait_ms is the latest frame's delta");
     check(s.texture_uploads == 5.0f, "texture_uploads is the latest frame's delta");
     /* a frame with no CPU reading stores -1; the mean skips it and averages the remaining valid records */
@@ -175,7 +175,7 @@ static void test_stats(void) {
     debug_stats_frame(now, 0, 25, 9);
     debug_stats_get(&s);
     /* cpu_ms: 57 zero records + 2.0 + 5.0 over 59 valid = 7.0/59 (the -1 record is skipped) */
-    check(near(s.cpu_ms, 7.0f / 59.0f), "cpu_ms mean skips the negative record");
+    check(float_near(s.cpu_ms, 7.0f / 59.0f), "cpu_ms mean skips the negative record");
 }
 
 int main(void) {
