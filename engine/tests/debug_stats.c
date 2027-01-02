@@ -20,9 +20,18 @@ int plat_thread(PThreadFn fn, void* arg, size_t stack) { return (void)fn, (void)
 void plat_sleep_ns(i64 ns) { (void)ns; }
 void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }
-/* debug_stats.c's platform and build-info stand-ins: the fake clock is the test's */
+/* debug_stats.c's platform, build-info and common stand-ins: the clocks are the test's */
 static uint64_t g_fake_ns;
 u64 plat_ns(void) { return g_fake_ns; }
+static uint64_t g_fake_cpu_ns = 1000000;
+SnxU64 snx_process_cpu_ns(void) { return g_fake_cpu_ns; }
+SnxU64 snx_footprint(void) { return 0; }
+void* snx_library_open(const char* path, char* error, size_t error_size) {
+    (void)path, (void)error, (void)error_size;
+    return NULL;
+}
+void* snx_library_symbol(void* library, const char* name) { (void)library, (void)name; return NULL; }
+void snx_library_close(void* library) { (void)library; }
 const char* snx_build_commit(void) { return "test"; }
 
 static void lows(const float* ms, int n, float want_1pct, float want_01pct, const char* what) {
@@ -95,11 +104,8 @@ static void test_cpu_percent(void) {
 static void test_stats(void) {
     DebugStats s;
     uint64_t now = 1000000000ull;
-    double give_up = snx_seconds() + 2;
-    volatile unsigned spin = 0;
     int i;
-    /* Windows counts process CPU time in 15.6 ms ticks and reads 0 until the first tick */
-    while (!snx_process_cpu_ns() && snx_seconds() < give_up) ++spin;
+    g_fake_cpu_ns = 1000000;
     /* the first present latches the clock; plat_ns() is 0 there and moves after */
     g_fake_ns = 0;
     debug_stats_frame(now, 0, 0, 0);
@@ -139,6 +145,28 @@ static void test_stats(void) {
     check(s.cpu_percent >= 0.0f, "cpu_percent with nonzero frames");
     check(!strcmp(s.commit, "test"), "commit is the test one");
     check(s.gpu_clock_mhz == -1 && s.gpu_load == -1, "machine fields stay unknown without a poll");
+    /* the four frame outputs read the latest record, not a mean of the older records */
+    now += 10000000ull;
+    g_fake_cpu_ns += 2000000ull;
+    debug_stats_frame(now, 3000000ull, 10, 4);
+    debug_stats_get(&s);
+    check(s.prep_ms == 3.0f, "prep_ms is the frame's prep time");
+    check(s.cpu_ms == 2.0f, "cpu_ms is the frame's process CPU time");
+    check(s.pipeline_wait_ms == 10.0f, "pipeline_wait_ms is the frame's wait");
+    check(s.texture_uploads == 4.0f, "texture_uploads is the frame's uploads");
+    now += 10000000ull;
+    g_fake_cpu_ns += 5000000ull;
+    debug_stats_frame(now, 7000000ull, 25, 9);
+    debug_stats_get(&s);
+    check(s.prep_ms == 7.0f, "prep_ms is the latest frame's");
+    check(s.cpu_ms == 5.0f, "cpu_ms is the latest frame's");
+    check(s.pipeline_wait_ms == 15.0f, "pipeline_wait_ms is the latest frame's delta");
+    check(s.texture_uploads == 5.0f, "texture_uploads is the latest frame's delta");
+    /* a frame with no CPU reading stores -1, and the output keeps -1 (not the stored negative) */
+    g_fake_cpu_ns = 0;
+    debug_stats_frame(now, 0, 25, 9);
+    debug_stats_get(&s);
+    check(s.cpu_ms == -1.0f, "cpu_ms is -1 with no CPU reading in the latest frame");
 }
 
 int main(void) {

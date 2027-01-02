@@ -468,14 +468,6 @@ void FrameTimes(char* out, size_t size, const DebugStats& stats) {
     std::snprintf(out, size, "%s / %s ms", last, max);
 }
 
-float GpuEstimateMs(const DebugStats& stats) {
-    if (!(stats.frame_last_ms > 0.0f) || !std::isfinite(stats.frame_last_ms)) return -1.0f;
-    if (stats.prep_ms < 0.0f || !std::isfinite(stats.prep_ms)) return -1.0f;
-    if (stats.pipeline_wait_ms < 0.0f || !std::isfinite(stats.pipeline_wait_ms)) return -1.0f;
-    const float estimate = stats.frame_last_ms - stats.prep_ms - stats.pipeline_wait_ms;
-    return estimate > 0.0f ? estimate : 0.0f;
-}
-
 void FormatFpsFromMs(char* out, size_t size, float ms) {
     if (out == nullptr || size == 0) return;
     if (!std::isfinite(ms) || ms <= 0.0f)
@@ -841,20 +833,28 @@ float DrawDetailedMemory(ImDrawList* draw, float x, float width, float y, const 
                    theme.scheme.on_surface_variant, alpha);
     y += m.line_large + m.block_gap;
     float fractions[2] = {0.0f, 0.0f};
-    if (stats.ram_total_mb > 0 && stats.ram_used_mb >= 0 && stats.game_ram_mb >= 0) {
-        const float total = static_cast<float>(stats.ram_total_mb);
-        fractions[0] = md3::ProgressFraction(static_cast<float>(stats.game_ram_mb) / total);
-        fractions[1] = md3::ProgressFraction((static_cast<float>(stats.ram_used_mb) - static_cast<float>(stats.game_ram_mb)) /
-                                             total);
-    }
     const ImU32 secondary = md3::ToImU32(theme.scheme.secondary);
     const ImU32 secondary_soft = md3::FadeColor(secondary, kPerfDetailedOtherBarAlpha);
     const ImU32 ram_colors[2] = {secondary, secondary_soft};
-    DrawSegmentedBarAt(ImVec2(x, y), fractions, ram_colors, 2, width, -1.0f, alpha, theme);
+    int segments = 2;
+    if (stats.ram_total_mb > 0 && stats.ram_used_mb >= 0) {
+        const float total = static_cast<float>(stats.ram_total_mb);
+        if (stats.game_ram_mb >= 0) {
+            fractions[0] = md3::ProgressFraction(static_cast<float>(stats.game_ram_mb) / total);
+            fractions[1] = md3::ProgressFraction(
+                (static_cast<float>(stats.ram_used_mb) - static_cast<float>(stats.game_ram_mb)) / total);
+        } else {
+            fractions[0] = md3::ProgressFraction(static_cast<float>(stats.ram_used_mb) / total);
+            segments = 1;
+        }
+    }
+    DrawSegmentedBarAt(ImVec2(x, y), fractions, ram_colors, segments, width, -1.0f, alpha, theme);
     y += m.bar_height + m.list_gap;
     char game[kValueTextMax], other[kValueTextMax];
     FormatGbTenths(game, sizeof game, stats.game_ram_mb);
-    const int other_mb = stats.ram_used_mb >= 0 && stats.game_ram_mb >= 0 ? stats.ram_used_mb - stats.game_ram_mb : -1;
+    int other_mb = -1;
+    if (stats.ram_used_mb >= 0 && stats.game_ram_mb >= 0)
+        other_mb = std::max(0, stats.ram_used_mb - stats.game_ram_mb);
     FormatGbTenths(other, sizeof other, other_mb);
     const float half = width * 0.5f;
     DrawPoolItem(draw, x, std::max(0.0f, half - m.list_gap), y, m, "Game", game, secondary, alpha);
@@ -959,8 +959,9 @@ float DrawMinimalHeader(ImDrawList* draw, float x, float width, float y, const M
     return y + m.header_height;
 }
 
-float DrawMinimalBottom(ImDrawList* draw, float x, float width, float y, const MinimalMetrics& m,
-                        const DebugStats& stats, const md3::Theme& theme, float alpha) {
+// Draws the CPU and GPU compact rings and their labels. Returns the ring row advance.
+float DrawCompactRings(ImDrawList* draw, const ImVec2& pos, const DebugStats& stats, const md3::Theme& theme,
+                       float alpha, float line_height) {
     const float s = theme.scale;
     const float diameter = kPerfCompactRingDiameterPx * s;
     char cpu_text[kValueTextMax], gpu_text[kValueTextMax];
@@ -970,17 +971,25 @@ float DrawMinimalBottom(ImDrawList* draw, float x, float width, float y, const M
         stats.cpu_load >= 0 ? md3::ProgressFraction(static_cast<float>(stats.cpu_load) / 100.0f) : 0.0f;
     const float gpu_fraction =
         stats.gpu_load >= 0 ? md3::ProgressFraction(static_cast<float>(stats.gpu_load) / 100.0f) : 0.0f;
-    DrawRingGaugeAt(ImVec2(x, y), cpu_fraction, md3::RingGaugeSize::kCompact, md3::ToImU32(theme.scheme.tertiary),
-                    cpu_text, alpha, theme);
-    const float gpu_x = x + diameter + kPerfDetailedRingGapPx * s;
-    DrawRingGaugeAt(ImVec2(gpu_x, y), gpu_fraction, md3::RingGaugeSize::kCompact, md3::ToImU32(theme.scheme.primary),
-                    gpu_text, alpha, theme);
-    const float label_center_y = y + diameter + kPerfDetailedRingLabelGapPx * s + m.line_medium * 0.5f;
-    TextCentered(draw, "CPU", ImVec2(x + diameter * 0.5f, label_center_y), theme.label_medium,
+    DrawRingGaugeAt(pos, cpu_fraction, md3::RingGaugeSize::kCompact, md3::ToImU32(theme.scheme.tertiary), cpu_text,
+                    alpha, theme);
+    const float gpu_x = pos.x + diameter + kPerfDetailedRingGapPx * s;
+    DrawRingGaugeAt(ImVec2(gpu_x, pos.y), gpu_fraction, md3::RingGaugeSize::kCompact,
+                    md3::ToImU32(theme.scheme.primary), gpu_text, alpha, theme);
+    const float label_center_y = pos.y + diameter + kPerfDetailedRingLabelGapPx * s + line_height * 0.5f;
+    TextCentered(draw, "CPU", ImVec2(pos.x + diameter * 0.5f, label_center_y), theme.label_medium,
                  md3::ToImU32(theme.scheme.on_surface_variant), alpha);
     TextCentered(draw, "GPU", ImVec2(gpu_x + diameter * 0.5f, label_center_y), theme.label_medium,
                  md3::ToImU32(theme.scheme.on_surface_variant), alpha);
-    const float kv_x = gpu_x + diameter + kPerfDetailedRingGapPx * s;
+    return diameter + kPerfDetailedRingLabelGapPx * s + line_height;
+}
+
+float DrawMinimalBottom(ImDrawList* draw, float x, float width, float y, const MinimalMetrics& m,
+                        const DebugStats& stats, const md3::Theme& theme, float alpha) {
+    const float s = theme.scale;
+    DrawCompactRings(draw, ImVec2(x, y), stats, theme, alpha, m.line_medium);
+    const float diameter = kPerfCompactRingDiameterPx * s;
+    const float kv_x = x + 2.0f * (diameter + kPerfDetailedRingGapPx * s);
     const float kv_w = x + width - kv_x;
     if (kv_w > 0.0f) {
         char ram[kLineTextMax], vram[kValueTextMax];
@@ -1052,31 +1061,6 @@ float DrawStandardLatency(ImDrawList* draw, float x, float width, float y, const
     return y + m.latency_height;
 }
 
-float DrawStandardRings(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
-                        const DebugStats& stats, const md3::Theme& theme, float alpha) {
-    (void)width;
-    const float s = theme.scale;
-    const float diameter = kPerfCompactRingDiameterPx * s;
-    char cpu_text[kValueTextMax], gpu_text[kValueTextMax];
-    FormatDashedInt(cpu_text, sizeof cpu_text, stats.cpu_load, "%d%%");
-    FormatDashedInt(gpu_text, sizeof gpu_text, stats.gpu_load, "%d%%");
-    const float cpu_fraction =
-        stats.cpu_load >= 0 ? md3::ProgressFraction(static_cast<float>(stats.cpu_load) / 100.0f) : 0.0f;
-    const float gpu_fraction =
-        stats.gpu_load >= 0 ? md3::ProgressFraction(static_cast<float>(stats.gpu_load) / 100.0f) : 0.0f;
-    DrawRingGaugeAt(ImVec2(x, y), cpu_fraction, md3::RingGaugeSize::kCompact, md3::ToImU32(theme.scheme.tertiary),
-                    cpu_text, alpha, theme);
-    const float gpu_x = x + diameter + kPerfDetailedRingGapPx * s;
-    DrawRingGaugeAt(ImVec2(gpu_x, y), gpu_fraction, md3::RingGaugeSize::kCompact, md3::ToImU32(theme.scheme.primary),
-                    gpu_text, alpha, theme);
-    const float label_center_y = y + diameter + kPerfDetailedRingLabelGapPx * s + m.line_medium * 0.5f;
-    TextCentered(draw, "CPU", ImVec2(x + diameter * 0.5f, label_center_y), theme.label_medium,
-                 md3::ToImU32(theme.scheme.on_surface_variant), alpha);
-    TextCentered(draw, "GPU", ImVec2(gpu_x + diameter * 0.5f, label_center_y), theme.label_medium,
-                 md3::ToImU32(theme.scheme.on_surface_variant), alpha);
-    return y + m.ring_height;
-}
-
 float DrawStandardMemory(ImDrawList* draw, float x, float width, float y, const DetailedMetrics& m,
                          const DebugStats& stats, const md3::Theme& theme, float alpha) {
     char ram[kLineTextMax], vram[kValueTextMax];
@@ -1108,7 +1092,7 @@ void DrawStandardPerformance(ImDrawList* draw, const ImVec2& origin, const ImVec
     y += m.section_gap;
     y = DrawStandardLatency(draw, x, content_w, y, m, stats, theme, alpha);
     y += m.section_gap;
-    y = DrawStandardRings(draw, x, content_w, y, m, stats, theme, alpha);
+    y += DrawCompactRings(draw, ImVec2(x, y), stats, theme, alpha, m.line_medium);
     y += m.section_gap;
     DrawStandardMemory(draw, x, content_w, y, m, stats, theme, alpha);
 }

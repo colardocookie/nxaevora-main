@@ -307,4 +307,12 @@ void FormatUptime(char* out, size_t size, float seconds) {
     std::snprintf(out, size, "%02u:%02u:%02u", hours, minutes, secs);
 }
 
+float GpuEstimateMs(const DebugStats& stats) {
+    if (!(stats.frame_last_ms > 0.0f) || !std::isfinite(stats.frame_last_ms)) return -1.0f;
+    if (stats.prep_ms < 0.0f || !std::isfinite(stats.prep_ms)) return -1.0f;
+    if (stats.pipeline_wait_ms < 0.0f || !std::isfinite(stats.pipeline_wait_ms)) return -1.0f;
+    const float estimate = stats.frame_last_ms - stats.prep_ms - stats.pipeline_wait_ms;
+    return estimate > 0.0f ? estimate : 0.0f;
+}
+
 } // namespace debug_overlay
