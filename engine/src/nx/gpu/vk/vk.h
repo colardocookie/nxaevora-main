@@ -186,11 +186,11 @@ u32 vk_present_before(u64 ago_ns, u32 presents);
 
 /* GPU thread, after frame_done. Borrow a single-sample RGBA8_UNORM image in TRANSFER_SRC_OPTIMAL.
    Success waits ready once and completes the copy. Failure before submission leaves ready untouched. */
-int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, VkImageLayout* layout,
-                       const i32 crop[4]);
+int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, u32 guest_w, u32 guest_h,
+                       VkImageLayout* layout, const i32 crop[4]);
 void vk_present_asagiri_wait_slot(u32 slot_idx);
-int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32 width, u32 height,
-                             VkImageLayout* layout, const i32 crop[4]);
+int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32 width, u32 height, u32 guest_w,
+                             u32 guest_h, VkImageLayout* layout, const i32 crop[4]);
 
 /* cmd.c */
 void vk_cmd_init(void);
