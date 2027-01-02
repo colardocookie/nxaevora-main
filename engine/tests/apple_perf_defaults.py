@@ -91,6 +91,7 @@ modes = {
     "W28_OBJS_STRIPED": (1, 1),
     "W28_CALL_BATCH": (1, 1),
     "W28_WATCH_SINGLE_TIER": (1, 1),
+    "W29_WATCH_PRECISE": (0, 1),
 }
 keys = [*modes, "PERF_SUBMIT_US", "PERF_FRAMES"]
 prefix = "SNX_ARCEUS_"
@@ -161,6 +162,8 @@ static int g_w27_watch_fast = -1;
 static void own_watch_w27_fast_set(int on) { g_w27_watch_fast = on; }
 static int g_w28_watch_single_tier = -1;
 static void own_watch_w28_single_tier_set(int on) { g_w28_watch_single_tier = on; }
+static int g_w29_watch_precise = -1;
+static void own_watch_w29_precise_set(int on) { g_w29_watch_precise = on; }
 static int g_w27_logs = 0;
 int g_nvn_oplist_marks, g_nvn_asagiri_ww_buffers;
 int g_nvn_defer_free, g_nvn_call_one, g_nvn_op_inline;
@@ -207,7 +210,7 @@ for key in modes:
     if key in ("W27_SYNC_FLAG", "W27_MULTI_PIN", "W27_OBJS_CACHE", "W27_DISPATCH_FAST", "W27_DEFER_UNREF",
                "W28_OBJS_STRIPED", "W28_CALL_BATCH"):
         field = "g_nvn_" + key.lower()
-    if key in ("W27_SVC_FAST", "W27_WATCH_FAST", "W28_WATCH_SINGLE_TIER"):
+    if key in ("W27_SVC_FAST", "W27_WATCH_FAST", "W28_WATCH_SINGLE_TIER", "W29_WATCH_PRECISE"):
         field = "g_" + key.lower()
     if key == "LISTS_DEFER_FREE":
         field = "g_nvn_defer_free"
@@ -228,7 +231,11 @@ def check(overrides, expected):
     run_env.update({prefix + name: value for name, value in overrides.items()})
     actual = list(map(int, subprocess.check_output([exe], env=run_env, text=True).split()))
     names = keys + ["prewait", "w27_logs"]
-    expected_full = dict(expected, w27_logs=sum(1 for k in w27_keys if overrides.get(k) in ("0", "1")))
+    expected_full = dict(
+        expected,
+        w27_logs=sum(1 for k in w27_keys if overrides.get(k) in ("0", "1"))
+        + int(overrides.get("W29_WATCH_PRECISE") == "1"),
+    )
     if len(actual) != len(names):
         raise AssertionError(actual)
     for name, value in zip(names, actual):

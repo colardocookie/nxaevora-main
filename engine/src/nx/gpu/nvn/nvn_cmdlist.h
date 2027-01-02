@@ -587,6 +587,15 @@ static inline int nvn_w28_flag_parse(const char* text, int* bad) {
     if (bad) *bad = 1;
     return 0;
 }
+/* Strict fail-closed parser for opt-in W29 switches: NULL or "0" -> 0, "1" -> 1, else *bad = 1. */
+static inline int nvn_w29_flag_parse(const char* text, int* bad) {
+    if (bad) *bad = 0;
+    if (!text) return 0;
+    if (text[0] == '0' && !text[1]) return 0;
+    if (text[0] == '1' && !text[1]) return 1;
+    if (bad) *bad = 1;
+    return 0;
+}
 /* 1 when the list's marks hold every FENCE_SYNC, WAIT_SYNC and CALL op: with the marks on and none lost */
 static inline int nvn_oplist_marked(const NvnOpList* list) { return g_nvn_oplist_marks && !list->marks_lost; }
 

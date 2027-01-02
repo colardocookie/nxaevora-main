@@ -1649,6 +1649,12 @@ int snx_main(int argc, char** argv) {
         own_watch_w28_single_tier_set(w28_watch_on);
         if (w28_bad) WARN("w28-watch-single-tier: '%s' is not 0 or 1, keeping off\n", w28_watch ? w28_watch : "");
         else if (w28_watch) LOG("w28-watch-single-tier: %s (override)\n", w28_watch_on ? "on" : "off");
+        int w29_bad = 0;
+        const char* w29_watch = getenv("SNX_ARCEUS_W29_WATCH_PRECISE");
+        const int w29_watch_on = nvn_w29_flag_parse(w29_watch, &w29_bad);
+        own_watch_w29_precise_set(w29_watch_on);
+        if (w29_bad) WARN("w29-watch-precise: '%s' is not 0 or 1, keeping off\n", w29_watch ? w29_watch : "");
+        else if (w29_watch_on) LOG("w29-watch-precise: on (262K Fibonacci 32B subline + 262K huge filter)\n");
 #endif
     }
     dispatch_init();
