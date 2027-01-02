@@ -390,7 +390,7 @@ static void* w27_prio_stressor(void* arg) {
 
 static void test_w27_svc_fast(void) {
     int bad = 0;
-    CHECK(w27_svc_fast_parse(NULL, &bad) == 0 && !bad, "parse NULL");
+    CHECK(w27_svc_fast_parse(NULL, &bad) == 1 && !bad, "parse NULL default ON");
     CHECK(w27_svc_fast_parse("0", &bad) == 0 && !bad, "parse 0");
     CHECK(w27_svc_fast_parse("1", &bad) == 1 && !bad, "parse 1");
     const char* const invalid[] = {"", "2", "01", "1 ", "true", "-1"};

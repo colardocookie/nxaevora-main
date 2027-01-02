@@ -1990,7 +1990,7 @@ static void test_fixed_recording(void) {
 
 static void test_w27_sync_flag_summary(void) {
     int bad = 0;
-    CHECK(nvn_w27_flag_parse(NULL, &bad) == 0 && !bad);
+    CHECK(nvn_w27_flag_parse(NULL, &bad) == 1 && !bad);
     CHECK(nvn_w27_flag_parse("0", &bad) == 0 && !bad);
     CHECK(nvn_w27_flag_parse("1", &bad) == 1 && !bad);
     CHECK(nvn_w27_flag_parse("", &bad) == 0 && bad == 1);

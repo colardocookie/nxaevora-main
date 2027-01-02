@@ -238,12 +238,12 @@ static inline int kernel_spin_parse(const char* text, int* bad) {
     }
     return v;
 }
-/* Opt-in W27-R2: lock-free core_enter when already holding a core, quiet sync SVC ring (0x1a..0x1d). */
+/* Default-ON W27-R2: lock-free core_enter when already holding a core, quiet sync SVC ring (0x1a..0x1d). */
 extern int g_w27_svc_fast;
 static inline int w27_svc_fast_on(void) { return __atomic_load_n(&g_w27_svc_fast, __ATOMIC_RELAXED) != 0; }
 static inline int w27_svc_fast_parse(const char* text, int* bad) {
     if (bad) *bad = 0;
-    if (!text) return 0;
+    if (!text) return 1;
     if (text[0] == '0' && !text[1]) return 0;
     if (text[0] == '1' && !text[1]) return 1;
     if (bad) *bad = 1;

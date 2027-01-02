@@ -331,7 +331,16 @@ void arceus_clock_init(void) {
     const SnxModInfo* mod = NULL;
     tracing = enabled && !strcmp(enabled, "1");
     const int research_req = research_observing || (research_flag && !strcmp(research_flag, "1"));
-    const int skip_read_mode = (w27_hooks_flag && !strcmp(w27_hooks_flag, "1")) && !tracing && !research_req;
+    int w27_hooks_bad = 0, w27_hooks_on = 1;
+    if (w27_hooks_flag) {
+        if (!strcmp(w27_hooks_flag, "0")) w27_hooks_on = 0;
+        else if (!strcmp(w27_hooks_flag, "1")) w27_hooks_on = 1;
+        else {
+            w27_hooks_bad = 1;
+            w27_hooks_on = 0;
+        }
+    }
+    const int skip_read_mode = w27_hooks_on && !tracing && !research_req;
     experimental = 1;
     for (u32 i = 0; g_mod && i < g_mod->nmods; i++)
         if (!strcmp(g_mod->mods[i].name, "main")) mod = &g_mod->mods[i];
@@ -363,8 +372,10 @@ void arceus_clock_init(void) {
     for (unsigned i = skip_read_mode ? 2u : 0u; i < 3; i++)
         g_disp[(main_base + offsets[i] - g_code_lo) / 4] = wrappers[i];
     arceus_clock_config_apply(config);
-    if (clock_read_skipped)
-        LOG("arceus-clock: W27 clock hooks active (read/mode unhooked, drp_tick per frame)\n");
+    if (w27_hooks_bad)
+        WARN("arceus-clock: SNX_ARCEUS_W27_CLOCK_HOOKS='%s' is not 0 or 1, keeping off\n", w27_hooks_flag);
+    else if (w27_hooks_flag)
+        LOG("arceus-clock: W27 clock hooks %s (override)\n", clock_read_skipped ? "on" : "off");
     if (config.mode == 2)
         LOG("arceus-clock: Arceus 1.1.1 EXPERIMENT: elapsed-time clocks, target_fps=unlocked, tracing=%d\n", tracing);
     else if (config.mode == 0 && config.runtime_rate_override)

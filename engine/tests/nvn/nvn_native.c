@@ -2378,6 +2378,15 @@ static void test_w27_multi_pin(void) {
     assert(!pthread_join(th_a, NULL));
     assert(!pthread_join(th_b, NULL));
 #endif
+    /* 5. Explicit rollback to 0 preserves multi-handle CallCommands behavior. */
+    g_nvn_w27_multi_pin = 0;
+    invoke("nvnCommandBufferBeginRecording", cb_a, 0, 0, 0, 0);
+    invoke("nvnCommandBufferCallCommands", cb_a, 3, h_arr_a, 0, 0);
+    assert(r_a->open.ops == 3 && r_a->texture_pool == POOL_B && r_a->texture_pool_generation == 12);
+    u64 rec_off = invoke("nvnCommandBufferEndRecording", cb_a, 0, 0, 0, 0);
+    assert(rec_off != 0);
+    nvn_list_unref(&lists, rec_off);
+
     invoke("nvnCommandBufferFinalize", cb_a, 0, 0, 0, 0);
     invoke("nvnCommandBufferFinalize", cb_b, 0, 0, 0, 0);
     assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
@@ -2502,6 +2511,14 @@ static void test_w27_objs_cache(void) {
 #endif
     w27_objs_concurrent = 0;
 
+    /* 5. Explicit rollback to 0 bypasses TLS cache cleanly. */
+    g_nvn_w27_objs_cache = 0;
+    const uint64_t bh_before = t_w27_buf_hits, bm_before = t_w27_buf_misses;
+    const u64 m_off = invoke("nvnBufferMap", buf, 0, 0, 0, 0);
+    assert(m_off == STORAGE + 0x100 || m_off == STORAGE + 0x200);
+    invoke("nvnBufferFlushMappedRange", buf, 0, 0x40, 0, 0);
+    assert(t_w27_buf_hits == bh_before && t_w27_buf_misses == bm_before);
+
     invoke("nvnBufferFinalize", buf, 0, 0, 0, 0);
     g_nvn_w27_objs_cache = saved_objs;
     g_nvn_asagiri_native = saved_native;
@@ -2599,6 +2616,13 @@ static void test_w27_dispatch_fast(void) {
     s2->measure_calls = 0;
     native_call(&cpu, addrs[2]);
     assert(s2->measure_calls == 0 && cpu.x[0] == (addrs[2] ^ UINT64_C(0x5A5A)));
+
+    /* 6. Explicit rollback to 0 keeps native_call dispatching cleanly through the 16-slot path. */
+    g_nvn_w27_dispatch_fast = 0;
+    cpu.x[0] = 0;
+    cpu.x[30] = 0x82222220ull;
+    native_call(&cpu, addrs[2]);
+    assert(cpu.x[0] == (addrs[2] ^ UINT64_C(0x5A5A)) && cpu.pc == 0x82222220ull);
 
     memcpy(slots, saved_slots, sizeof slots);
     free(saved_slots);
@@ -2715,6 +2739,17 @@ static void test_w27_defer_unref(void) {
     invoke("nvnCommandBufferAddControlMemory", cb_addr, 0x2000, 0x1000, 0, 0);
     assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 2u);
     nvn_native_reset_caches();
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 0u);
+    assert(nvn_list_live(&lists) == live0);
+
+    /* 6. Explicit rollback to 0 drops owned lists immediately without queuing. */
+    g_nvn_w27_defer_unref = 0;
+    for (int i = 0; i < 2; i++) {
+        invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+        assert(invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0) != 0);
+    }
+    assert(nvn_list_live(&lists) == live0 + 2u);
+    invoke("nvnCommandBufferAddControlMemory", cb_addr, 0x2000, 0x1000, 0, 0);
     assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 0u);
     assert(nvn_list_live(&lists) == live0);
 

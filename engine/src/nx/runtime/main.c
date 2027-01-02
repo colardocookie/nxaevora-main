@@ -84,6 +84,7 @@
 #include "nx/hle/services/services.h"
 #include "nx/hle/services/vi.h"
 #include "nx/memory/mem.h"
+#include "nx/memory/own.h"
 #include "nx/runtime/arm.h"
 #include "nx/runtime/clock.h"
 #include "nx/runtime/gdbstub.h"
@@ -1597,34 +1598,34 @@ int snx_main(int argc, char** argv) {
         const char* w27_svc = getenv("SNX_ARCEUS_W27_SVC_FAST");
         g_w27_svc_fast = w27_svc_fast_parse(w27_svc, &w27_bad);
         if (w27_bad) WARN("w27-svc-fast: '%s' is not 0 or 1, keeping off\n", w27_svc ? w27_svc : "");
-        else if (g_w27_svc_fast) LOG("w27-svc-fast: on (lock-free core_enter, quiet sync SVC ring 0x1a..0x1d)\n");
+        else if (w27_svc) LOG("w27-svc-fast: %s (override)\n", g_w27_svc_fast ? "on" : "off");
         const char* w27_sync = getenv("SNX_ARCEUS_W27_SYNC_FLAG");
         g_nvn_w27_sync_flag = nvn_w27_flag_parse(w27_sync, &w27_bad);
         if (w27_bad) WARN("w27-sync-flag: '%s' is not 0 or 1, keeping off\n", w27_sync ? w27_sync : "");
-        else if (g_nvn_w27_sync_flag) LOG("w27-sync-flag: on (O(1) queue_scan_list subtree skip)\n");
+        else if (w27_sync) LOG("w27-sync-flag: %s (override)\n", g_nvn_w27_sync_flag ? "on" : "off");
         const char* w27_pin = getenv("SNX_ARCEUS_W27_MULTI_PIN");
         g_nvn_w27_multi_pin = nvn_w27_flag_parse(w27_pin, &w27_bad);
         if (w27_bad) WARN("w27-multi-pin: '%s' is not 0 or 1, keeping off\n", w27_pin ? w27_pin : "");
-        else if (g_nvn_w27_multi_pin) LOG("w27-multi-pin: on (lock-free multi-handle CallCommands pin + bulk read)\n");
+        else if (w27_pin) LOG("w27-multi-pin: %s (override)\n", g_nvn_w27_multi_pin ? "on" : "off");
         const char* w27_objs = getenv("SNX_ARCEUS_W27_OBJS_CACHE");
         g_nvn_w27_objs_cache = nvn_w27_flag_parse(w27_objs, &w27_bad);
         if (w27_bad) WARN("w27-objs-cache: '%s' is not 0 or 1, keeping off\n", w27_objs ? w27_objs : "");
-        else if (g_nvn_w27_objs_cache) LOG("w27-objs-cache: on (shared flush lock + seqlock TLS buffer/tex cache)\n");
+        else if (w27_objs) LOG("w27-objs-cache: %s (override)\n", g_nvn_w27_objs_cache ? "on" : "off");
+#if SNX_ASAGIRI_WATCH
         const char* w27_watch = getenv("SNX_ARCEUS_W27_WATCH_FAST");
         const int w27_watch_on = nvn_w27_flag_parse(w27_watch, &w27_bad);
+        own_watch_w27_fast_set(w27_watch_on);
         if (w27_bad) WARN("w27-watch-fast: '%s' is not 0 or 1, keeping off\n", w27_watch ? w27_watch : "");
-        else if (w27_watch_on) {
-            own_watch_w27_fast_set(1);
-            LOG("w27-watch-fast: on (64B subline fast-miss up to 4 KiB + lock-free overlaps)\n");
-        }
+        else if (w27_watch) LOG("w27-watch-fast: %s (override)\n", w27_watch_on ? "on" : "off");
+#endif
         const char* w27_disp = getenv("SNX_ARCEUS_W27_DISPATCH_FAST");
         g_nvn_w27_dispatch_fast = nvn_w27_flag_parse(w27_disp, &w27_bad);
         if (w27_bad) WARN("w27-dispatch-fast: '%s' is not 0 or 1, keeping off\n", w27_disp ? w27_disp : "");
-        else if (g_nvn_w27_dispatch_fast) LOG("w27-dispatch-fast: on (128-slot TLS + single g_nvn_diag_any check)\n");
+        else if (w27_disp) LOG("w27-dispatch-fast: %s (override)\n", g_nvn_w27_dispatch_fast ? "on" : "off");
         const char* w27_unref = getenv("SNX_ARCEUS_W27_DEFER_UNREF");
         g_nvn_w27_defer_unref = nvn_w27_flag_parse(w27_unref, &w27_bad);
         if (w27_bad) WARN("w27-defer-unref: '%s' is not 0 or 1, keeping off\n", w27_unref ? w27_unref : "");
-        else if (g_nvn_w27_defer_unref) LOG("w27-defer-unref: on (bounded deferred list unref queue)\n");
+        else if (w27_unref) LOG("w27-defer-unref: %s (override)\n", g_nvn_w27_defer_unref ? "on" : "off");
     }
     kernel_profile_name = kernel_sdk_name;
     kernel_profile_current = kthread_cur;

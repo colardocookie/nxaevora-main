@@ -5850,8 +5850,8 @@ static void test_w27_clock_hooks(void) {
     unset_flag("SNX_ARCEUS_DIALOGUE_TRACE");
     unset_flag("SNX_ARCEUS_TIMING_RESEARCH");
 
-    /* Default (unset), 0, and malformed values keep all three hooks installed. */
-    const char* const off_vals[] = {NULL, "0", "2", "01", "true"};
+    /* Explicit 0 and malformed values keep all three hooks installed. */
+    const char* const off_vals[] = {"0", "", "2", "01", "true"};
     for (unsigned v = 0; v < sizeof off_vals / sizeof off_vals[0]; v++) {
         memset(w27_mem, 0, sizeof w27_mem);
         memset(w27_disp, 0, sizeof w27_disp);
@@ -5860,8 +5860,7 @@ static void test_w27_clock_hooks(void) {
             gw32(pc, words[i]);
             w27_disp[pc / 4] = origs[i];
         }
-        if (off_vals[v]) flag("SNX_ARCEUS_W27_CLOCK_HOOKS", off_vals[v]);
-        else unset_flag("SNX_ARCEUS_W27_CLOCK_HOOKS");
+        flag("SNX_ARCEUS_W27_CLOCK_HOOKS", off_vals[v]);
         arceus_clock_init();
         assert(clocks_installed && !clock_read_skipped);
         assert(w27_disp[pc0 / 4] == read_clock);
@@ -5869,20 +5868,25 @@ static void test_w27_clock_hooks(void) {
         assert(w27_disp[pc2 / 4] == set_duration);
     }
 
-    /* With SNX_ARCEUS_W27_CLOCK_HOOKS=1 and tracing/research off, only set_duration is hooked. */
-    flag("SNX_ARCEUS_W27_CLOCK_HOOKS", "1");
-    memset(w27_mem, 0, sizeof w27_mem);
-    memset(w27_disp, 0, sizeof w27_disp);
-    for (unsigned i = 0; i < 3; i++) {
-        const u64 pc = base + offsets[i];
-        gw32(pc, words[i]);
-        w27_disp[pc / 4] = origs[i];
+    /* Default (unset) and explicit 1 with tracing/research off hook only set_duration. */
+    const char* const on_vals[] = {NULL, "1"};
+    for (unsigned v = 0; v < sizeof on_vals / sizeof on_vals[0]; v++) {
+        if (on_vals[v]) flag("SNX_ARCEUS_W27_CLOCK_HOOKS", on_vals[v]);
+        else unset_flag("SNX_ARCEUS_W27_CLOCK_HOOKS");
+        memset(w27_mem, 0, sizeof w27_mem);
+        memset(w27_disp, 0, sizeof w27_disp);
+        for (unsigned i = 0; i < 3; i++) {
+            const u64 pc = base + offsets[i];
+            gw32(pc, words[i]);
+            w27_disp[pc / 4] = origs[i];
+        }
+        arceus_clock_init();
+        assert(clocks_installed && clock_read_skipped);
+        assert(w27_disp[pc0 / 4] == w27_orig_read);
+        assert(w27_disp[pc1 / 4] == w27_orig_mode);
+        assert(w27_disp[pc2 / 4] == set_duration);
     }
-    arceus_clock_init();
-    assert(clocks_installed && clock_read_skipped);
-    assert(w27_disp[pc0 / 4] == w27_orig_read);
-    assert(w27_disp[pc1 / 4] == w27_orig_mode);
-    assert(w27_disp[pc2 / 4] == set_duration);
+    unset_flag("SNX_ARCEUS_W27_CLOCK_HOOKS");
 
     /* drp_tick runs on channel 0 main-loop set_duration when read_clock is skipped, not on other channels. */
     w27_orig_calls[0] = w27_orig_calls[1] = w27_orig_calls[2] = 0;
@@ -5905,24 +5909,29 @@ static void test_w27_clock_hooks(void) {
     assert(drp_next_tick == host_ns + 1000000000ull && drp_values.activity == DRP_FIELD);
     assert(w27_orig_calls[2] == 2 && counts[0] == c0_before);
 
-    /* Clock tracing or timing research forces all three hooks back on. */
+    /* Clock tracing or timing research forces all three hooks back on even when unset or 1. */
     const char* const force_keys[] = {"SNX_ARCEUS_CLOCK_TRACE", "SNX_ARCEUS_TIMING_RESEARCH"};
-    for (unsigned k = 0; k < 2; k++) {
-        memset(w27_mem, 0, sizeof w27_mem);
-        memset(w27_disp, 0, sizeof w27_disp);
-        for (unsigned i = 0; i < 3; i++) {
-            const u64 pc = base + offsets[i];
-            gw32(pc, words[i]);
-            w27_disp[pc / 4] = origs[i];
+    for (unsigned v = 0; v < sizeof on_vals / sizeof on_vals[0]; v++) {
+        if (on_vals[v]) flag("SNX_ARCEUS_W27_CLOCK_HOOKS", on_vals[v]);
+        else unset_flag("SNX_ARCEUS_W27_CLOCK_HOOKS");
+        for (unsigned k = 0; k < 2; k++) {
+            memset(w27_mem, 0, sizeof w27_mem);
+            memset(w27_disp, 0, sizeof w27_disp);
+            for (unsigned i = 0; i < 3; i++) {
+                const u64 pc = base + offsets[i];
+                gw32(pc, words[i]);
+                w27_disp[pc / 4] = origs[i];
+            }
+            flag(force_keys[k], "1");
+            arceus_clock_init();
+            assert(clocks_installed && !clock_read_skipped);
+            assert(w27_disp[pc0 / 4] == read_clock);
+            assert(w27_disp[pc1 / 4] == set_mode);
+            assert(w27_disp[pc2 / 4] == set_duration);
+            unset_flag(force_keys[k]);
         }
-        flag(force_keys[k], "1");
-        arceus_clock_init();
-        assert(clocks_installed && !clock_read_skipped);
-        assert(w27_disp[pc0 / 4] == read_clock);
-        assert(w27_disp[pc1 / 4] == set_mode);
-        assert(w27_disp[pc2 / 4] == set_duration);
-        unset_flag(force_keys[k]);
     }
+    unset_flag("SNX_ARCEUS_W27_CLOCK_HOOKS");
     /* research_observing already set in memory also keeps all three hooks installed. */
     research_observing = 1;
     memset(w27_disp, 0, sizeof w27_disp);
@@ -5931,8 +5940,8 @@ static void test_w27_clock_hooks(void) {
     assert(clocks_installed && !clock_read_skipped);
     assert(w27_disp[pc0 / 4] == read_clock);
 
-    /* With W27 off, set_duration does not call drp_tick; read_clock does. */
-    unset_flag("SNX_ARCEUS_W27_CLOCK_HOOKS");
+    /* With explicit rollback SNX_ARCEUS_W27_CLOCK_HOOKS=0, set_duration skips drp_tick and read_clock runs it. */
+    flag("SNX_ARCEUS_W27_CLOCK_HOOKS", "0");
     research_observing = 0;
     for (unsigned i = 0; i < 3; i++) w27_disp[(base + offsets[i]) / 4] = origs[i];
     arceus_clock_init();
