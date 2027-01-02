@@ -5982,6 +5982,13 @@ static void test_w27_clock_hooks(void) {
         assert(clocks_installed && !clock_read_skipped);
         assert(w27_disp[pc0 / 4] == read_clock && w27_disp[pc1 / 4] == set_mode);
         unset_flag("SNX_ARCEUS_TIMING_RESEARCH");
+        flag("SNX_ARCEUS_UI_CLOCK_PROBE", "1");
+        memset(w27_disp, 0, sizeof w27_disp);
+        for (unsigned i = 0; i < 3; i++) w27_disp[(base + offsets[i]) / 4] = origs[i];
+        arceus_clock_init();
+        assert(clocks_installed && !clock_read_skipped);
+        assert(w27_disp[pc0 / 4] == read_clock && w27_disp[pc1 / 4] == set_mode);
+        unset_flag("SNX_ARCEUS_UI_CLOCK_PROBE");
         research_observing = 1;
         memset(w27_disp, 0, sizeof w27_disp);
         for (unsigned i = 0; i < 3; i++) w27_disp[(base + offsets[i]) / 4] = origs[i];

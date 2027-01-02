@@ -83,6 +83,13 @@ int g_own_watch_any;
 int g_w27_watch_fast;
 int g_w28_watch_single_tier;
 static int g_own_watch_landing_full;
+/* Writers hold ranges. Replacements publish the new coverage before removing the old.
+   Mark removals and rebuilds odd so readers cannot combine misses from different tiers. */
+static u64 filter_seq;
+static void filter_seq_step(void) {
+    const u64 seq = __atomic_load_n(&filter_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&filter_seq, seq + 1, __ATOMIC_RELEASE);
+}
 static u32 live_region[LIVE_REGION_SLOTS];
 static u32 live_large_region[LIVE_REGION_SLOTS];
 static u32 live_line[LIVE_LINE_SLOTS];
@@ -333,6 +340,7 @@ static void live_filter_add(u64 lo, u64 hi, u32 delta, int is_landing) {
         }
         live_region_table_add(live_region, lo, hi, delta);
     } else {
+        filter_seq_step();
         if (!single) {
             if (is_landing || (hi - lo) > LIVE_LINE_MAX_SPAN)
                 live_region_table_add(live_large_region, lo, hi, delta);
@@ -341,6 +349,7 @@ static void live_filter_add(u64 lo, u64 hi, u32 delta, int is_landing) {
         }
         if (w27) live_w27_filter_add(lo, hi, delta, is_landing);
         live_region_table_add(live_region, lo, hi, delta);
+        filter_seq_step();
     }
 }
 
@@ -387,30 +396,27 @@ static int live_subline_any(u64 lo, u64 hi) {
     return 0;
 }
 
-/* Lock-free fast-miss check. Reads fine filters before coarse/landing guards to pair with release stores. */
+/* A reader that observes a removal via an acquire load also sees its sequence change.
+   Fall back to ranges rather than retrying when a writer crosses the snapshot. */
 static int watch_fast_miss(u64 lo, u64 hi, u64 size, int w27_fast, int single_tier) {
     if (size >= (UINT64_C(1) << 30)) return 0;
-    if (!live_region_any(lo, hi) && !__atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE))
-        return 1;
-    if (w27_fast && single_tier) {
-        if (size <= LIVE_SUBLINE_MAX_SPAN && !live_subline_any(lo, hi) &&
-            !live_huge_region_any(lo, hi) && !__atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE))
-            return 1;
-        return 0;
+    const u64 seq = __atomic_load_n(&filter_seq, __ATOMIC_ACQUIRE);
+    if (seq & 1u) return 0;
+    if (live_region_any(lo, hi)) {
+        if (w27_fast != __atomic_load_n(&g_w27_watch_fast, __ATOMIC_ACQUIRE)) return 0;
+        if (w27_fast && single_tier != __atomic_load_n(&g_w28_watch_single_tier, __ATOMIC_ACQUIRE)) return 0;
+        const int middle_miss = !single_tier && size <= LIVE_LINE_MAX_SPAN &&
+                                !live_line_any(lo, hi) && !live_large_region_any(lo, hi);
+        if (!middle_miss && (!w27_fast || size > LIVE_SUBLINE_MAX_SPAN ||
+                             live_subline_any(lo, hi) || live_huge_region_any(lo, hi))) return 0;
     }
-    if (size <= LIVE_LINE_MAX_SPAN && !live_line_any(lo, hi) && !live_large_region_any(lo, hi) &&
-        !__atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE) &&
-        !(w27_fast && __atomic_load_n(&g_w28_watch_single_tier, __ATOMIC_ACQUIRE)))
-        return 1;
-    if (w27_fast && size <= LIVE_SUBLINE_MAX_SPAN && !live_subline_any(lo, hi) &&
-        !live_huge_region_any(lo, hi) && !__atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE))
-        return 1;
-    return 0;
+    return !__atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE) &&
+           seq == __atomic_load_n(&filter_seq, __ATOMIC_ACQUIRE);
 }
 
 static void live_middle_filter_rebuild_locked(void) {
-    for (size_t i = 0; i < LIVE_LINE_SLOTS; i++) __atomic_store_n(&live_line[i], 0u, __ATOMIC_RELAXED);
-    for (size_t i = 0; i < LIVE_REGION_SLOTS; i++) __atomic_store_n(&live_large_region[i], 0u, __ATOMIC_RELAXED);
+    for (size_t i = 0; i < LIVE_LINE_SLOTS; i++) __atomic_store_n(&live_line[i], 0u, __ATOMIC_RELEASE);
+    for (size_t i = 0; i < LIVE_REGION_SLOTS; i++) __atomic_store_n(&live_large_region[i], 0u, __ATOMIC_RELEASE);
     for (const Watch* w = live.head; w; w = w->next) {
         if ((w->end - w->cpu) > LIVE_LINE_MAX_SPAN) live_region_table_add(live_large_region, w->cpu, w->end, 1u);
         else live_line_add(w->cpu, w->end, 1u);
@@ -425,9 +431,10 @@ void own_watch_w27_fast_set(int on) {
     const int want = on ? 1 : 0;
     pm_lock(&ranges);
     const int cur = __atomic_load_n(&g_w27_watch_fast, __ATOMIC_RELAXED);
+    filter_seq_step();
     if (want && !cur) {
-        for (size_t i = 0; i < LIVE_SUBLINE_SLOTS; i++) __atomic_store_n(&live_subline[i], 0u, __ATOMIC_RELAXED);
-        for (size_t i = 0; i < LIVE_HUGE_SLOTS; i++) __atomic_store_n(&live_huge_region[i], 0u, __ATOMIC_RELAXED);
+        for (size_t i = 0; i < LIVE_SUBLINE_SLOTS; i++) __atomic_store_n(&live_subline[i], 0u, __ATOMIC_RELEASE);
+        for (size_t i = 0; i < LIVE_HUGE_SLOTS; i++) __atomic_store_n(&live_huge_region[i], 0u, __ATOMIC_RELEASE);
         for (const Watch* w = live.head; w; w = w->next) live_w27_filter_add(w->cpu, w->end, 1u, 0);
         for (int i = 0; i < LANDING_SLOTS_MAX; i++)
             if (landing_slots[i].active && !landing_slots[i].is_wide)
@@ -437,6 +444,7 @@ void own_watch_w27_fast_set(int on) {
         if (__atomic_load_n(&g_w28_watch_single_tier, __ATOMIC_RELAXED)) live_middle_filter_rebuild_locked();
         __atomic_store_n(&g_w27_watch_fast, 0, __ATOMIC_RELEASE);
     }
+    filter_seq_step();
     pm_unlock(&ranges);
 }
 
@@ -444,12 +452,14 @@ void own_watch_w28_single_tier_set(int on) {
     const int want = on ? 1 : 0;
     pm_lock(&ranges);
     const int cur = __atomic_load_n(&g_w28_watch_single_tier, __ATOMIC_RELAXED);
+    filter_seq_step();
     if (want && !cur) {
         __atomic_store_n(&g_w28_watch_single_tier, 1, __ATOMIC_RELEASE);
     } else if (!want && cur) {
         if (__atomic_load_n(&g_w27_watch_fast, __ATOMIC_RELAXED)) live_middle_filter_rebuild_locked();
         __atomic_store_n(&g_w28_watch_single_tier, 0, __ATOMIC_RELEASE);
     }
+    filter_seq_step();
     pm_unlock(&ranges);
 }
 

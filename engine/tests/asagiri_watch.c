@@ -1512,6 +1512,9 @@ static void* w27_watch_mutator_thread(void* arg)
 {
     W27WatchStressCtx* ctx = (W27WatchStressCtx*)arg;
     for (int i = 0; !__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE); i++) {
+        /* The tail stays watched as the prefix is restored and trimmed away. */
+        own_watch_write(0xB10000u, 8192u, 0x10B10000u, w27_stress_land, NULL);
+        own_watch_acquire(0xB10000u, 7168u);
         const u64 base = 0xB20000u + (u64)((i & 3) * 0x1000u);
         own_watch_write(base + 0x000u, 512u, 0x10000000u + base, w27_stress_land, NULL);
         own_watch_write(base + 0x100u, 512u, 0x10000000u + base + 0x100u, w27_stress_land, NULL);
@@ -1579,6 +1582,7 @@ static void wave27_watch_fast_and_overlaps(void) {
 
     /* 6. Concurrent add/remove/trim/acquire/overlap stress under ASan + TSan. */
     W27WatchStressCtx sctx = {0, 0};
+    own_watch_write(0xB10000u, 8192u, 0x10B10000u, w27_stress_land, NULL);
     /* Keep a permanent sentinel watch at 0xB30000..0xB30200 that mutator never touches. */
     own_watch_write(0xB30000u, 512u, 0x10B30000u, w27_stress_land, NULL);
 #ifdef _WIN32
@@ -1594,6 +1598,7 @@ static void wave27_watch_fast_and_overlaps(void) {
         /* Disjoint subline on sentinel page must never spuriously report overlap. */
         assert(own_watch_overlaps(0xB30800u, 512u) == 0);
         own_watch_acquire(0xB30800u, 512u);
+        assert(own_watch_overlaps(0xB11C00u, 512u));
         (void)own_watch_overlaps(0xB20000u + (u64)((i & 3) * 0x1000u), 512u);
         own_watch_acquire(0xB20800u + (u64)((i & 3) * 0x1000u), 512u);
     }
@@ -1659,6 +1664,7 @@ static void wave28_watch_single_tier(void) {
     /* 3. Concurrent stress with single-tier active under ASan + TSan. */
     own_watch_w28_single_tier_set(1);
     W27WatchStressCtx sctx = {0, 0};
+    own_watch_write(0xB10000u, 8192u, 0x10B10000u, w27_stress_land, NULL);
     own_watch_write(0xC30000u, 512u, 0x10C30000u, w27_stress_land, NULL);
 #ifdef _WIN32
     HANDLE mt = CreateThread(NULL, 0, w27_watch_mutator_thread, &sctx, 0, NULL);
@@ -1671,6 +1677,7 @@ static void wave28_watch_single_tier(void) {
         assert(own_watch_overlaps(0xC30100u, 256u) == 1);
         assert(own_watch_overlaps(0xC30800u, 512u) == 0);
         own_watch_acquire(0xC30800u, 512u);
+        assert(own_watch_overlaps(0xB11C00u, 512u));
         (void)own_watch_overlaps(0xB20000u + (u64)((i & 3) * 0x1000u), 512u);
         own_watch_acquire(0xB20800u + (u64)((i & 3) * 0x1000u), 512u);
     }

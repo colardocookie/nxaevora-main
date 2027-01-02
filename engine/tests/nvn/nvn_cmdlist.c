@@ -3,6 +3,7 @@
 /* The host's NVN command lists (gpu/nvn/nvn_cmdlist.c): the op list, the handles of published lists, the references that
    keep a list alive, the release of the lists that CALL ops name, and the owner of a command buffer record. */
 #include "nx/gpu/nvn/nvn_cmdlist.h"
+#include "nx/w25.h"
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -2102,6 +2103,15 @@ static void test_w28_call_batch(void) {
         CHECK(c.handle == dup_handles[i]);
     }
     CHECK(!nvn_oplist_next(&batch_list, &pos, &hdr, &payload));
+    static P2Block profile;
+    p2_local.block = &profile;
+    p2_begin(&p2_local);
+    NvnOpList profiled = {0};
+    CHECK(nvn_oplist_append_calls_batch(&profiled, dup_handles, 6));
+    CHECK(profile.v.operations[P2_APPEND] == 6 && profile.v.bytes == 6 * sizeof(NvnOpCall));
+    CHECK(profiled.used == batch_list.used && !memcmp(profiled.data, batch_list.data, batch_list.used));
+    p2_local = (P2Local){0};
+    nvn_oplist_free(&profiled);
     nvn_oplist_free(&batch_list);
     for (uint32_t i = 0; i < 6; i++) nvn_list_unref(&store, dup_handles[i]);
     CHECK((uint32_t)nvn_list_slot_state(&store, s0) == 1u);
