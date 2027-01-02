@@ -5850,8 +5850,9 @@ static void test_w27_clock_hooks(void) {
     unset_flag("SNX_ARCEUS_DIALOGUE_TRACE");
     unset_flag("SNX_ARCEUS_TIMING_RESEARCH");
 
-    /* Explicit 0 and malformed values keep all three hooks installed. */
-    const char* const off_vals[] = {"0", "", "2", "01", "true"};
+    /* Explicit 0 and malformed values keep all three hooks installed.
+       On Windows _putenv_s(k, "") unsets k, so empty string is tested on POSIX only. */
+    const char* const off_vals[] = {"0", "2", "01", "true", "off"};
     for (unsigned v = 0; v < sizeof off_vals / sizeof off_vals[0]; v++) {
         memset(w27_mem, 0, sizeof w27_mem);
         memset(w27_disp, 0, sizeof w27_disp);
@@ -5867,6 +5868,21 @@ static void test_w27_clock_hooks(void) {
         assert(w27_disp[pc1 / 4] == set_mode);
         assert(w27_disp[pc2 / 4] == set_duration);
     }
+#ifndef _WIN32
+    memset(w27_mem, 0, sizeof w27_mem);
+    memset(w27_disp, 0, sizeof w27_disp);
+    for (unsigned i = 0; i < 3; i++) {
+        const u64 pc = base + offsets[i];
+        gw32(pc, words[i]);
+        w27_disp[pc / 4] = origs[i];
+    }
+    flag("SNX_ARCEUS_W27_CLOCK_HOOKS", "");
+    arceus_clock_init();
+    assert(clocks_installed && !clock_read_skipped);
+    assert(w27_disp[pc0 / 4] == read_clock);
+    assert(w27_disp[pc1 / 4] == set_mode);
+    assert(w27_disp[pc2 / 4] == set_duration);
+#endif
 
     /* Default (unset) and explicit 1 with tracing/research off hook only set_duration. */
     const char* const on_vals[] = {NULL, "1"};
