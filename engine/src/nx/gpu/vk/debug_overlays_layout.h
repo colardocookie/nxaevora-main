@@ -8,6 +8,8 @@
 
 #include <stddef.h>
 
+#include "nx/gpu/vk/debug_stats.h"
+
 namespace debug_overlay {
 
 enum Corner {
@@ -104,6 +106,9 @@ void FormatGbTenths(char* out, size_t size, int megabytes);
 void FormatGbPair(char* out, size_t size, int used_megabytes, int total_megabytes);
 // Formats seconds as HH:MM:SS, or an em dash when negative or not finite.
 void FormatUptime(char* out, size_t size, float seconds);
+// The GPU estimate: frame_last_ms - prep_ms - pipeline_wait_ms clamped to
+// [0, inf), or -1 when frame_last_ms is invalid or prep/wait is invalid.
+float GpuEstimateMs(const DebugStats& stats);
 
 // The widths of the performance panel at scale 1.0. All levels render at
 // kPerfScale of the theme scale (Minimal and Standard 272 px, Detailed 680 px).

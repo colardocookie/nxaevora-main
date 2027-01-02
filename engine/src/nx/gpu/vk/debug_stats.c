@@ -107,7 +107,16 @@ void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait
 /* the record j frames back from the newest, j below g_count. Under g_lock */
 static const FrameRecord* back(int j) { return &g_ring[(g_next + DEBUG_STATS_RING - 1 - j) % DEBUG_STATS_RING]; }
 
-/* the mean of the field over the last AVERAGED_FRAMES, -1 when there are none or a record had no value (< 0) */
+/* the latest record's field, -1 when there is no record or it had no value (< 0). Under g_lock */
+static float latest(size_t offset) {
+    if (g_count == 0) return -1;
+    float v = *(const float*)((const char*)back(0) + offset);
+    return v < 0 ? -1 : v;
+}
+
+/* the mean of the field over the last AVERAGED_FRAMES, -1 when there are none or a record had no value (< 0).
+   Used for cpu_ms only: GetProcessTimes advances in ~15.6 ms steps on Windows, so a single-frame delta is
+   too coarse. Under g_lock */
 static float mean(size_t offset) {
     int n = g_count < AVERAGED_FRAMES ? g_count : AVERAGED_FRAMES, j, used = 0;
     double sum = 0;
@@ -156,10 +165,10 @@ void debug_stats_get(DebugStats* out) {
         ms_win[wn] = r->ms;
         ++wn;
     }
-    out->prep_ms = mean(offsetof(FrameRecord, prep_ms));
+    out->prep_ms = latest(offsetof(FrameRecord, prep_ms));
     out->cpu_ms = mean(offsetof(FrameRecord, cpu_ms));
-    out->pipeline_wait_ms = mean(offsetof(FrameRecord, wait_ms));
-    out->texture_uploads = mean(offsetof(FrameRecord, uploads));
+    out->pipeline_wait_ms = latest(offsetof(FrameRecord, wait_ms));
+    out->texture_uploads = latest(offsetof(FrameRecord, uploads));
     first_set = g_first_set;
     first = g_first_ns;
     out->gpu_load = g_hw.gpu_load;

@@ -20,9 +20,18 @@ int plat_thread(PThreadFn fn, void* arg, size_t stack) { return (void)fn, (void)
 void plat_sleep_ns(i64 ns) { (void)ns; }
 void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }
-/* debug_stats.c's platform and build-info stand-ins: the fake clock is the test's */
+/* debug_stats.c's platform, build-info and common stand-ins: the clocks are the test's */
 static uint64_t g_fake_ns;
 u64 plat_ns(void) { return g_fake_ns; }
+static uint64_t g_fake_cpu_ns = 1000000;
+SnxU64 snx_process_cpu_ns(void) { return g_fake_cpu_ns; }
+SnxU64 snx_footprint(void) { return 0; }
+void* snx_library_open(const char* path, char* error, size_t error_size) {
+    (void)path, (void)error, (void)error_size;
+    return NULL;
+}
+void* snx_library_symbol(void* library, const char* name) { (void)library, (void)name; return NULL; }
+void snx_library_close(void* library) { (void)library; }
 const char* snx_build_commit(void) { return "test"; }
 
 static void lows(const float* ms, int n, float want_1pct, float want_01pct, const char* what) {
@@ -47,6 +56,11 @@ static void check(int ok, const char* what) {
     if (ok) return;
     fprintf(stderr, "debug_stats: FAILED: %s\n", what);
     exit(1);
+}
+
+static int float_near(float a, float b) {
+    float d = a - b;
+    return d < 0.001f && d > -0.001f;
 }
 
 static void test_lows(void) {
@@ -95,11 +109,8 @@ static void test_cpu_percent(void) {
 static void test_stats(void) {
     DebugStats s;
     uint64_t now = 1000000000ull;
-    double give_up = snx_seconds() + 2;
-    volatile unsigned spin = 0;
     int i;
-    /* Windows counts process CPU time in 15.6 ms ticks and reads 0 until the first tick */
-    while (!snx_process_cpu_ns() && snx_seconds() < give_up) ++spin;
+    g_fake_cpu_ns = 1000000;
     /* the first present latches the clock; plat_ns() is 0 there and moves after */
     g_fake_ns = 0;
     debug_stats_frame(now, 0, 0, 0);
@@ -139,6 +150,32 @@ static void test_stats(void) {
     check(s.cpu_percent >= 0.0f, "cpu_percent with nonzero frames");
     check(!strcmp(s.commit, "test"), "commit is the test one");
     check(s.gpu_clock_mhz == -1 && s.gpu_load == -1, "machine fields stay unknown without a poll");
+    /* prep_ms, pipeline_wait_ms and texture_uploads read the latest record; cpu_ms is the mean over the
+       last AVERAGED_FRAMES (60) records because GetProcessTimes is too coarse for a single frame */
+    now += 10000000ull;
+    g_fake_cpu_ns += 2000000ull;
+    debug_stats_frame(now, 3000000ull, 10, 4);
+    debug_stats_get(&s);
+    check(s.prep_ms == 3.0f, "prep_ms is the frame's prep time");
+    /* cpu_ms: 59 zero records + one 2.0 record over 60 = 2.0/60 */
+    check(float_near(s.cpu_ms, 2.0f / 60.0f), "cpu_ms is the mean over the averaged frames");
+    check(s.pipeline_wait_ms == 10.0f, "pipeline_wait_ms is the frame's wait");
+    check(s.texture_uploads == 4.0f, "texture_uploads is the frame's uploads");
+    now += 10000000ull;
+    g_fake_cpu_ns += 5000000ull;
+    debug_stats_frame(now, 7000000ull, 25, 9);
+    debug_stats_get(&s);
+    check(s.prep_ms == 7.0f, "prep_ms is the latest frame's");
+    /* cpu_ms: 58 zero records + 2.0 + 5.0 over 60 = 7.0/60 */
+    check(float_near(s.cpu_ms, 7.0f / 60.0f), "cpu_ms mean includes the new frame");
+    check(s.pipeline_wait_ms == 15.0f, "pipeline_wait_ms is the latest frame's delta");
+    check(s.texture_uploads == 5.0f, "texture_uploads is the latest frame's delta");
+    /* a frame with no CPU reading stores -1; the mean skips it and averages the remaining valid records */
+    g_fake_cpu_ns = 0;
+    debug_stats_frame(now, 0, 25, 9);
+    debug_stats_get(&s);
+    /* cpu_ms: 57 zero records + 2.0 + 5.0 over 59 valid = 7.0/59 (the -1 record is skipped) */
+    check(float_near(s.cpu_ms, 7.0f / 59.0f), "cpu_ms mean skips the negative record");
 }
 
 int main(void) {

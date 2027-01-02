@@ -221,6 +221,30 @@ void DetailedPlacement() {
     }
 }
 
+void NarrowPlacement() {
+    // A screen at or below two margins clamps the panel width to zero.
+    {
+        debug_overlay::OverlayPlacementInput in = Base();
+        in.screen_w = 2.0f * kMargin;
+        in.perf_shown = true;
+        in.perf_corner = debug_overlay::kCornerTopLeft;
+        const debug_overlay::OverlayPlacement out = debug_overlay::PlaceOverlays(in);
+        assert(Near(out.perf.w, 0.0f));
+        assert(Near(out.perf.x, kMargin));
+        assert(Near(out.perf.y, kMargin));
+    }
+    {
+        debug_overlay::OverlayPlacementInput in = Base();
+        in.screen_w = 2.0f * kMargin - 8.0f;
+        in.perf_shown = true;
+        in.perf_corner = debug_overlay::kCornerTopRight;
+        const debug_overlay::OverlayPlacement out = debug_overlay::PlaceOverlays(in);
+        assert(Near(out.perf.w, 0.0f));
+        assert(Near(out.perf.x, in.screen_w - kMargin));
+        assert(Near(out.perf.y, kMargin));
+    }
+}
+
 void MinimalStandardPlacement() {
     const int levels[] = {debug_overlay::kLevelMinimal, debug_overlay::kLevelStandard};
     const float heights[] = {153.0f, 204.0f};
@@ -319,20 +343,62 @@ void FormatFallback() {
     assert(std::strcmp(out, dash) == 0);
     debug_overlay::FormatDashedTenths(out, sizeof out, 2.5f, "ms");
     assert(std::strcmp(out, "2.5 ms") == 0);
+    debug_overlay::FormatDashedTenths(out, sizeof out, NAN, "ms");
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatDashedTenths(out, sizeof out, 2.5f, nullptr);
+    assert(std::strcmp(out, "2.5") == 0);
     debug_overlay::FormatUptime(out, sizeof out, -1.0f);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatUptime(out, sizeof out, NAN);
     assert(std::strcmp(out, dash) == 0);
     debug_overlay::FormatUptime(out, sizeof out, 494.0f);
     assert(std::strcmp(out, "00:08:14") == 0);
     debug_overlay::FormatUptime(out, sizeof out, 0.0f);
     assert(std::strcmp(out, "00:00:00") == 0);
+    debug_overlay::FormatUptime(out, sizeof out, 3600.0f);
+    assert(std::strcmp(out, "01:00:00") == 0);
+    debug_overlay::FormatUptime(out, sizeof out, 3661.0f);
+    assert(std::strcmp(out, "01:01:01") == 0);
 }
 
 void BoundBadgeRules() {
     assert(std::strcmp(debug_overlay::BoundBadge(45, 41), "CPU-bound") == 0);
     assert(std::strcmp(debug_overlay::BoundBadge(10, 90), "GPU-bound") == 0);
+    assert(std::strcmp(debug_overlay::BoundBadge(50, 50), "CPU-bound") == 0);
     assert(debug_overlay::BoundBadge(-1, -1) == nullptr);
     assert(debug_overlay::BoundBadge(-1, 40) == nullptr);
     assert(debug_overlay::BoundBadge(40, -1) == nullptr);
+}
+
+void GpuEstimateMsRules() {
+    DebugStats stats{};
+    stats.frame_last_ms = 16.6f;
+    stats.prep_ms = 3.0f;
+    stats.pipeline_wait_ms = 1.0f;
+    assert(Near(debug_overlay::GpuEstimateMs(stats), 12.6f));
+    stats.frame_last_ms = -1.0f;
+    stats.prep_ms = -1.0f;
+    stats.pipeline_wait_ms = -1.0f;
+    assert(Near(debug_overlay::GpuEstimateMs(stats), -1.0f));
+    stats.frame_last_ms = 10.0f;
+    stats.prep_ms = 6.0f;
+    stats.pipeline_wait_ms = 6.0f;
+    assert(Near(debug_overlay::GpuEstimateMs(stats), 0.0f));
+    stats.frame_last_ms = NAN;
+    stats.prep_ms = 0.0f;
+    stats.pipeline_wait_ms = 0.0f;
+    assert(Near(debug_overlay::GpuEstimateMs(stats), -1.0f));
+    stats.frame_last_ms = INFINITY;
+    stats.prep_ms = 0.0f;
+    stats.pipeline_wait_ms = 0.0f;
+    assert(Near(debug_overlay::GpuEstimateMs(stats), -1.0f));
+    stats.frame_last_ms = 16.0f;
+    stats.prep_ms = NAN;
+    stats.pipeline_wait_ms = 1.0f;
+    assert(Near(debug_overlay::GpuEstimateMs(stats), -1.0f));
+    stats.prep_ms = 2.0f;
+    stats.pipeline_wait_ms = NAN;
+    assert(Near(debug_overlay::GpuEstimateMs(stats), -1.0f));
 }
 
 void Rows() {
@@ -510,10 +576,12 @@ int main() {
     SameCorner();
     HudPlacement();
     DetailedPlacement();
+    NarrowPlacement();
     MinimalStandardPlacement();
     PerfCardMetrics();
     FormatFallback();
     BoundBadgeRules();
+    GpuEstimateMsRules();
     Rows();
     UpscalerText();
     HudWrap();

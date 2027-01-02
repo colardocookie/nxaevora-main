@@ -26,9 +26,10 @@ typedef struct {
     float cpu_percent; /* the process's CPU percent of one core over the averaged frames: 100 * the CPU time and the
                           frame time summed over the records with a CPU reading, -1 when unavailable */
     float uptime_s;    /* seconds since the first present, 0 before the first */
-    /* means over the last frames, -1 with none */
+    /* the latest frame's values, -1 with none; cpu_ms is the mean over the last AVERAGED_FRAMES because
+       GetProcessTimes advances in ~15.6 ms steps on Windows, too coarse for a single frame */
     float prep_ms;         /* the time of a present up to the submit: the render thread's cost of showing a frame */
-    float cpu_ms;          /* the process's CPU time, all threads, for each frame */
+    float cpu_ms;          /* the process's CPU time, all threads, mean over the averaged frames */
     float pipeline_wait_ms; /* the draws' wait for a pipeline that was not ready */
     float texture_uploads; /* uploads from guest memory for each frame */
     /* the machine: percent, degrees C, watts, megabytes, megahertz */
