@@ -2046,6 +2046,14 @@ static void test_w27_sync_flag_summary(void) {
 }
 
 static void test_w28_call_batch(void) {
+    int bad = 0;
+    CHECK(nvn_w28_flag_parse(NULL, &bad) == 1 && !bad);
+    CHECK(nvn_w28_flag_parse("0", &bad) == 0 && !bad);
+    CHECK(nvn_w28_flag_parse("1", &bad) == 1 && !bad);
+    CHECK(nvn_w28_flag_parse("", &bad) == 0 && bad == 1);
+    CHECK(nvn_w28_flag_parse("2", &bad) == 0 && bad == 1);
+    CHECK(nvn_w28_flag_parse("01", &bad) == 0 && bad == 1);
+
     const int saved_marks = g_nvn_oplist_marks, saved_native = g_nvn_asagiri_native;
     g_nvn_oplist_marks = 1;
     g_nvn_asagiri_native = 1;

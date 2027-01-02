@@ -1638,21 +1638,17 @@ int snx_main(int argc, char** argv) {
         const char* w28_objs = getenv("SNX_ARCEUS_W28_OBJS_STRIPED");
         g_nvn_w28_objs_striped = nvn_w28_flag_parse(w28_objs, &w28_bad);
         if (w28_bad) WARN("w28-objs-striped: '%s' is not 0 or 1, keeping off\n", w28_objs ? w28_objs : "");
-        else if (g_nvn_w28_objs_striped)
-            LOG("w28-objs-striped: on (64-stripe buf_seq + 256-slot TLS + lock-free BindTexture + 16-slot CB TLS)\n");
+        else if (w28_objs) LOG("w28-objs-striped: %s (override)\n", g_nvn_w28_objs_striped ? "on" : "off");
         const char* w28_call = getenv("SNX_ARCEUS_W28_CALL_BATCH");
         g_nvn_w28_call_batch = nvn_w28_flag_parse(w28_call, &w28_bad);
         if (w28_bad) WARN("w28-call-batch: '%s' is not 0 or 1, keeping off\n", w28_call ? w28_call : "");
-        else if (g_nvn_w28_call_batch)
-            LOG("w28-call-batch: on (batched CallCommands pin+append with duplicate coalescing)\n");
+        else if (w28_call) LOG("w28-call-batch: %s (override)\n", g_nvn_w28_call_batch ? "on" : "off");
 #if SNX_ASAGIRI_WATCH
         const char* w28_watch = getenv("SNX_ARCEUS_W28_WATCH_SINGLE_TIER");
         const int w28_watch_on = nvn_w28_flag_parse(w28_watch, &w28_bad);
+        own_watch_w28_single_tier_set(w28_watch_on);
         if (w28_bad) WARN("w28-watch-single-tier: '%s' is not 0 or 1, keeping off\n", w28_watch ? w28_watch : "");
-        else if (w28_watch_on) {
-            own_watch_w28_single_tier_set(1);
-            LOG("w28-watch-single-tier: on (single-tier 64B subline filter when w27_watch_fast=1)\n");
-        }
+        else if (w28_watch) LOG("w28-watch-single-tier: %s (override)\n", w28_watch_on ? "on" : "off");
 #endif
     }
     dispatch_init();

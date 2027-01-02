@@ -334,10 +334,14 @@ void arceus_clock_init(void) {
     const SnxModInfo* mod = NULL;
     tracing = enabled && !strcmp(enabled, "1");
     ui_clock_probe = ui_probe_flag && !strcmp(ui_probe_flag, "1");
-    int w28_unhook_bad = 0, w28_unhook_on = 0;
+    int w28_unhook_bad = 0, w28_unhook_on = 1;
     if (w28_unhook_flag) {
-        if (!strcmp(w28_unhook_flag, "1")) w28_unhook_on = 1;
-        else if (strcmp(w28_unhook_flag, "0")) w28_unhook_bad = 1;
+        if (!strcmp(w28_unhook_flag, "0")) w28_unhook_on = 0;
+        else if (!strcmp(w28_unhook_flag, "1")) w28_unhook_on = 1;
+        else {
+            w28_unhook_bad = 1;
+            w28_unhook_on = 0;
+        }
     }
     const int research_req = w28_unhook_on
                                  ? ui_clock_probe
@@ -389,8 +393,8 @@ void arceus_clock_init(void) {
         LOG("arceus-clock: W27 clock hooks %s (override)\n", clock_read_skipped ? "on" : "off");
     if (w28_unhook_bad)
         WARN("arceus-clock: SNX_ARCEUS_W28_CLOCK_UNHOOK='%s' is not 0 or 1, keeping off\n", w28_unhook_flag);
-    else if (w28_unhook_on && clock_read_skipped)
-        LOG("arceus-clock: W28 clock unhook active (read/mode unhooked)\n");
+    else if (w28_unhook_flag)
+        LOG("arceus-clock: W28 clock unhook %s (override)\n", w28_unhook_on ? "on" : "off");
     if (config.mode == 2)
         LOG("arceus-clock: Arceus 1.1.1 EXPERIMENT: elapsed-time clocks, target_fps=unlocked, tracing=%d\n", tracing);
     else if (config.mode == 0 && config.runtime_rate_override)

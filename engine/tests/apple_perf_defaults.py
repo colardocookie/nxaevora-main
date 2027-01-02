@@ -19,9 +19,12 @@ start = main.rindex("        {\n", 0, main.index("            g_nvn_defer_free =
 settings += main[start:main.index("        const char* patch_hash =", start)]
 settings += main[main.index("    int aff_bad;"):main.index("    kernel_init();")]
 w27_settings = main[main.index("    kernel_init();") + len("    kernel_init();"):main.index("    kernel_profile_name =")]
+w28_marker = "    nvn_gt_profile_register_svc(kernel_sync_profile_set, kernel_sync_profile_take);"
+w27_settings += main[main.index(w28_marker) + len(w28_marker):main.index("    dispatch_init();")]
 w27_keys = (
     "W27_SVC_FAST", "W27_SYNC_FLAG", "W27_MULTI_PIN", "W27_OBJS_CACHE",
     "W27_WATCH_FAST", "W27_DISPATCH_FAST", "W27_DEFER_UNREF",
+    "W28_OBJS_STRIPED", "W28_CALL_BATCH", "W28_WATCH_SINGLE_TIER",
 )
 # (Apple default, highest valid mode). These settings also use the Apple value on other platforms.
 shared = {
@@ -85,6 +88,9 @@ modes = {
     "W27_WATCH_FAST": (1, 1),
     "W27_DISPATCH_FAST": (1, 1),
     "W27_DEFER_UNREF": (1, 1),
+    "W28_OBJS_STRIPED": (1, 1),
+    "W28_CALL_BATCH": (1, 1),
+    "W28_WATCH_SINGLE_TIER": (1, 1),
 }
 keys = [*modes, "PERF_SUBMIT_US", "PERF_FRAMES"]
 prefix = "SNX_ARCEUS_"
@@ -150,8 +156,11 @@ int g_kernel_spin;
 int g_w27_svc_fast;
 int g_nvn_w27_sync_flag, g_nvn_w27_multi_pin, g_nvn_w27_objs_cache;
 int g_nvn_w27_dispatch_fast, g_nvn_w27_defer_unref;
+int g_nvn_w28_objs_striped, g_nvn_w28_call_batch;
 static int g_w27_watch_fast = -1;
 static void own_watch_w27_fast_set(int on) { g_w27_watch_fast = on; }
+static int g_w28_watch_single_tier = -1;
+static void own_watch_w28_single_tier_set(int on) { g_w28_watch_single_tier = on; }
 static int g_w27_logs = 0;
 int g_nvn_oplist_marks, g_nvn_asagiri_ww_buffers;
 int g_nvn_defer_free, g_nvn_call_one, g_nvn_op_inline;
@@ -195,9 +204,10 @@ for key in modes:
     field = "g_" + key.lower() if key.startswith("PERF_") else "g_perf_" + key.lower()
     if key.startswith("ASAGIRI_") or key in ("CALL_ONE", "OP_INLINE"):
         field = "g_nvn_" + key.lower()
-    if key in ("W27_SYNC_FLAG", "W27_MULTI_PIN", "W27_OBJS_CACHE", "W27_DISPATCH_FAST", "W27_DEFER_UNREF"):
+    if key in ("W27_SYNC_FLAG", "W27_MULTI_PIN", "W27_OBJS_CACHE", "W27_DISPATCH_FAST", "W27_DEFER_UNREF",
+               "W28_OBJS_STRIPED", "W28_CALL_BATCH"):
         field = "g_nvn_" + key.lower()
-    if key in ("W27_SVC_FAST", "W27_WATCH_FAST"):
+    if key in ("W27_SVC_FAST", "W27_WATCH_FAST", "W28_WATCH_SINGLE_TIER"):
         field = "g_" + key.lower()
     if key == "LISTS_DEFER_FREE":
         field = "g_nvn_defer_free"

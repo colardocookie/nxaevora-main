@@ -2846,7 +2846,7 @@ static void* w28_objs_mutator(void* arg)
 
 static void test_w28_objs_striped(void) {
     int bad = 0;
-    assert(nvn_w28_flag_parse(NULL, &bad) == 0 && !bad);
+    assert(nvn_w28_flag_parse(NULL, &bad) == 1 && !bad);
     assert(nvn_w28_flag_parse("0", &bad) == 0 && !bad);
     assert(nvn_w28_flag_parse("1", &bad) == 1 && !bad);
     assert(nvn_w28_flag_parse("", &bad) == 0 && bad == 1);
@@ -2969,6 +2969,17 @@ static void test_w28_objs_striped(void) {
     u64 h_stress = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
     assert(h_stress != 0);
     nvn_list_unref(&lists, h_stress);
+    /* 7. Explicit rollback g_nvn_w28_objs_striped=0 falls back to W27 global seq + locked BindTexture. */
+    g_nvn_w28_objs_striped = 0;
+    const uint64_t th_off = t_w28_tex_resolve_hits, tm_off = t_w28_tex_resolve_misses;
+    invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
+    invoke("nvnCommandBufferBindTexture", cb_addr, 0, 0, (u64)INDEX, 0);
+    u64 h_off = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
+    assert(h_off != 0 && t_w28_tex_resolve_hits == th_off && t_w28_tex_resolve_misses == tm_off);
+    nvn_list_unref(&lists, h_off);
+    assert(invoke("nvnBufferGetMemoryPool", buf_a, 0, 0, 0, 0) == MEMORY);
+
     invoke("nvnCommandBufferFinalize", cb_addr, 0, 0, 0, 0);
     invoke("nvnBufferFinalize", buf_a, 0, 0, 0, 0);
     invoke("nvnBufferFinalize", buf_other, 0, 0, 0, 0);
