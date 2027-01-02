@@ -844,7 +844,8 @@ static void run_present(u64 handle, int stale) {
     nvn_objtab_find(&objs, MEMORY)->generation = pool_generation;
     assert(window->states[0] == (stale == STALE_WINDOW ? NVN_IMAGE_PRESENTED : NVN_IMAGE_FREE));
     assert(!frames_in_flight);
-    assert(presents == ticks + 1 && g_frames == frames + 1);
+    const int step = !(expect_empty_replay && stale == STALE_TEXTURE);
+    assert(presents == ticks + (unsigned)step && g_frames == frames + step);
 }
 
 static void test_asagiri_jobs(u64 handle) {
@@ -904,10 +905,10 @@ static void test_asagiri_jobs(u64 handle) {
     expect_empty_replay = 1;
     run_present(0, STALE_TEXTURE);
     expect_empty_replay = 0;
-    assert(submits == 12 && drains == 4 && legacy == 4 && replays == 2 && increments == 4 && buffer_shows == 3);
+    assert(submits == 12 && drains == 4 && legacy == 4 && replays == 2 && increments == 4 && buffer_shows == 2);
     active = accept_cmd = 0;
     run_present(handle, STALE_EPOCH); /* Legacy display does not depend on a native epoch. */
-    assert(submits == 12 && drains == 4 && legacy == 5 && replays == 3 && increments == 5 && buffer_shows == 4);
+    assert(submits == 12 && drains == 4 && legacy == 5 && replays == 3 && increments == 5 && buffer_shows == 3);
     active = 1;
     channel.id = GPU_CHANNELS;
     job = new_job(handle);
