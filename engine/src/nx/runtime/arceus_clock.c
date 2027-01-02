@@ -35,8 +35,9 @@ static GuestFn message_original;
 static u64 message_count;
 static u64 water_step_address;
 static int clocks_installed;
-/* Opt-in W27-R1: skip read_clock/set_mode hooks when tracing and research are off. */
+/* Default-ON W27-R1: skip read_clock/set_mode hooks when tracing and research are off. */
 static int clock_read_skipped;
+static int ui_clock_probe;
 /* Optional catch-up for integer timers. Bound recovery to one second after sustained slow frames. */
 #define TIMER_CARRY_LIMIT_NS UINT64_C(1000000000)
 static int timer_carry_fix;
@@ -256,7 +257,7 @@ static void trace_call(CPU* c, u64 entry, unsigned kind) {
     /* At this exact call site X19 is the UI animation owner and X21 is its
        signed clock-mode index; both are callee-saved by the clock getter.
        Observe the real denominator, without altering animation progress. */
-    if (research_observing && kind == 0 && caller == main_base + 0x2b4344c && c->pc == caller) {
+    if ((research_observing || ui_clock_probe) && kind == 0 && caller == main_base + 0x2b4344c && c->pc == caller) {
         const u64 ui_count = __atomic_add_fetch(&ui_clock_research_calls, 1, __ATOMIC_RELAXED);
         if ((ui_count <= 8 || ui_count % 600 == 0) && readable(c->x[0], 16)) {
             const u64 mode = c->x[21], table = main_base + 0x39848e0;
@@ -305,7 +306,7 @@ void arceus_clock_init(void) {
     static const u32 words[3] = {0x8b21d008, 0xf0008fc8, 0x8b21d008};
     static const GuestFn wrappers[3] = {read_clock, set_mode, set_duration};
     const ArceusClockConfig config = arceus_clock_config(__atomic_load_n(&g_opt_fps, __ATOMIC_RELAXED));
-    timing_enabled = clocks_installed = clock_read_skipped = experimental = tracing = 0;
+    timing_enabled = clocks_installed = clock_read_skipped = ui_clock_probe = experimental = tracing = 0;
     target_fps_explicit = config.write_fps;
     /* The throw guard's module, taken before the master and the target are checked, which it does not depend on. */
     throw_guard_mod = NULL;
@@ -327,10 +328,20 @@ void arceus_clock_init(void) {
     const char* message_flag = getenv("SNX_ARCEUS_DIALOGUE_TRACE");
     const char* research_flag = getenv("SNX_ARCEUS_TIMING_RESEARCH");
     const char* w27_hooks_flag = getenv("SNX_ARCEUS_W27_CLOCK_HOOKS");
+    const char* w28_unhook_flag = getenv("SNX_ARCEUS_W28_CLOCK_UNHOOK");
+    const char* ui_probe_flag = getenv("SNX_ARCEUS_UI_CLOCK_PROBE");
     int message_trace = message_flag && !strcmp(message_flag, "1");
     const SnxModInfo* mod = NULL;
     tracing = enabled && !strcmp(enabled, "1");
-    const int research_req = research_observing || (research_flag && !strcmp(research_flag, "1"));
+    ui_clock_probe = ui_probe_flag && !strcmp(ui_probe_flag, "1");
+    int w28_unhook_bad = 0, w28_unhook_on = 0;
+    if (w28_unhook_flag) {
+        if (!strcmp(w28_unhook_flag, "1")) w28_unhook_on = 1;
+        else if (strcmp(w28_unhook_flag, "0")) w28_unhook_bad = 1;
+    }
+    const int research_req = w28_unhook_on
+                                 ? ui_clock_probe
+                                 : (research_observing || (research_flag && !strcmp(research_flag, "1")));
     int w27_hooks_bad = 0, w27_hooks_on = 1;
     if (w27_hooks_flag) {
         if (!strcmp(w27_hooks_flag, "0")) w27_hooks_on = 0;
@@ -376,6 +387,10 @@ void arceus_clock_init(void) {
         WARN("arceus-clock: SNX_ARCEUS_W27_CLOCK_HOOKS='%s' is not 0 or 1, keeping off\n", w27_hooks_flag);
     else if (w27_hooks_flag)
         LOG("arceus-clock: W27 clock hooks %s (override)\n", clock_read_skipped ? "on" : "off");
+    if (w28_unhook_bad)
+        WARN("arceus-clock: SNX_ARCEUS_W28_CLOCK_UNHOOK='%s' is not 0 or 1, keeping off\n", w28_unhook_flag);
+    else if (w28_unhook_on && clock_read_skipped)
+        LOG("arceus-clock: W28 clock unhook active (read/mode unhooked)\n");
     if (config.mode == 2)
         LOG("arceus-clock: Arceus 1.1.1 EXPERIMENT: elapsed-time clocks, target_fps=unlocked, tracing=%d\n", tracing);
     else if (config.mode == 0 && config.runtime_rate_override)
